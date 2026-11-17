@@ -2,6 +2,7 @@
 
 #include "server/HttpServer.hpp"
 #include "server/ChatCodec.hpp"
+#include "WebUiAssets.hpp"
 #include "profile/Profiling.hpp"
 #include "runtime/InferenceClient.hpp"
 #include "utils/Tokenizer.hpp"
@@ -49,6 +50,11 @@ constexpr size_t ClosingChunkBytes = 5;
 constexpr size_t MaxConnections = 128;
 constexpr size_t RecentRecords = 64;
 constexpr int SocketSendBuffer = 16 * 1024;
+
+bool IsWebUiPath(std::string_view path) noexcept {
+    return path == "/" || path == "/index.html" || path == "/app.css" ||
+           path == "/markdown.js" || path == "/app.js" || path == "/favicon.ico";
+}
 
 // Optional diagnostic drain. No file or thread exists for normal serving.
 class WorkerLogCapture {
@@ -990,6 +996,11 @@ void RequestRun::Execute() noexcept {
 } // namespace
 
 int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested) {
+    if (options.host.empty() || std::any_of(options.host.begin(), options.host.end(), [](unsigned char ch) {
+        return ch <= 0x20 || ch == 0x7f;
+    })) {
+        throw std::invalid_argument("Invalid --host");
+    }
     if (options.memorySampleInterval < 0ms || options.memorySampleInterval > 60000ms ||
         (options.memorySampleInterval != 0ms && options.memorySampleInterval < 100ms))
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
@@ -1059,7 +1070,8 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
         const auto& path = request->path();
-        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions") {
+        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
+            !(service->options.enableWebUi && IsWebUiPath(path))) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
         next();
@@ -1092,9 +1104,34 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         catch (const ApiError& error) { reply(JsonResponse(error.ToJson(), error.httpStatus)); }
         catch (const std::exception&) { reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500)); }
     }, {drogon::Post});
+    if (options.enableWebUi) {
+        const auto serveWebUi = [](const drogon::HttpRequestPtr& request, Reply&& reply) {
+            if (request->path() == "/favicon.ico") {
+                auto response = drogon::HttpResponse::newHttpResponse();
+                response->setStatusCode(drogon::k204NoContent);
+                response->addHeader("Cache-Control", "no-cache");
+                reply(response);
+                return;
+            }
+            const auto* asset = FindWebUiAsset(request->path());
+            if (!asset) {
+                reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
+                return;
+            }
+            auto response = drogon::HttpResponse::newHttpResponse();
+            response->setStatusCode(drogon::k200OK);
+            response->setContentTypeString(std::string(asset->contentType));
+            response->addHeader("Cache-Control", "no-cache");
+            response->setBody(std::string(asset->body));
+            reply(response);
+        };
+        for (const char* route : {"/", "/index.html", "/app.css", "/markdown.js", "/app.js", "/favicon.ico"}) {
+            app.registerHandler(route, serveWebUi, {drogon::Get});
+        }
+    }
     app.registerBeginningAdvice([service] {
         Json::Value ready;
-        ready["event"] = "ready"; ready["address"] = "127.0.0.1";
+        ready["event"] = "ready"; ready["address"] = service->options.host;
         ready["port"] = service->options.port; ready["model"] = service->options.modelId;
         ready["backend"] = service->options.backend;
         ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
@@ -1102,7 +1139,7 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         ready["epoch"] = service->client->Snapshot().epoch;
         std::cout << JsonText(ready) << std::endl;
     });
-    app.addListener("127.0.0.1", options.port);
+    app.addListener(options.host, options.port);
     std::atomic<bool> appEnded{false}, shutdownSucceeded{false};
     std::thread shutdownThread;
     try {

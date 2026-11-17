@@ -62,12 +62,22 @@ std::filesystem::path DefaultWorkerExecutable() {
     }
 }
 
+bool ValidHost(std::string_view value) {
+    if (value.empty()) return false;
+    for (const unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7f) return false;
+    }
+    return true;
+}
+
 void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
                  "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16 or qwen4exp_nf4\n"
                  "  --kv-type TYPE              auto (default), bf16, or int8 (qwen4exp_nf4 only)\n"
-                 "  --port N                    Local 127.0.0.1 port (8080)\n"
+                 "  --host ADDR                 Listen address (127.0.0.1)\n"
+                 "  --port N                    Listen port (8080)\n"
+                 "  --no-webui                  Disable built-in WebUI routes\n"
                  "  --model-id NAME             HTTP model name (qwen3 / qwen3.5)\n"
                  "  --context N                 Session capacity, 32..262144 (4096)\n"
                  "  --prefill-chunk-size N       Prefill work per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)\n"
@@ -109,6 +119,7 @@ int main(int argc, char** argv) {
             if (name == "--help" || name == "-h") { Usage(); return 0; }
             if (name == "--mtp") { mtpMode = 1; continue; }
             if (name == "--no-mtp") { mtpMode = 0; continue; }
+            if (name == "--no-webui") { options.enableWebUi = false; continue; }
             if (index + 1 == argc) throw std::invalid_argument("Missing value for " + name);
             const std::string value(argv[++index]);
             if (name == "--worker") options.workerExecutable = std::filesystem::u8path(value);
@@ -116,6 +127,10 @@ int main(int argc, char** argv) {
             else if (name == "--backend") options.backend = value;
             else if (name == "--kv-type") { options.kvType = value; kvTypeProvided = true; }
             else if (name == "--model-id") { options.modelId = value; modelIdProvided = true; }
+            else if (name == "--host") {
+                if (!ValidHost(value)) throw std::invalid_argument("Invalid --host");
+                options.host = value;
+            }
             else if (name == "--port") options.port = static_cast<uint16_t>(Number(value, 1, 65535, name));
             else if (name == "--context") options.contextTokens = static_cast<uint32_t>(Number(value, 32, 262144, name));
             else if (name == "--prefill-chunk-size") { options.prefillChunkSize = static_cast<uint32_t>(Number(value, 1, 8192, name)); prefillChunkProvided = true; }

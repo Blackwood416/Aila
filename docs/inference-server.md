@@ -4,7 +4,7 @@
 
 `AilaServer` 是 Windows x64、普通 MSVC C++17 的本地文本服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16 权重，最多服务 4 个独立 BF16 KV Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。每次 HTTP 请求创建新 Session，多轮聊天通过 `messages` 传入完整历史。
 
-服务固定监听 `127.0.0.1`，支持 HTTP/1.1。宿主不链接 AilaLib、SYCL 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；本轮新增可选的 [连续 decode 合批](continuous-batching.md)，其最终 CPU 集成、Fake Worker HTTP、四模型设备数值、B1 对照、Request/额度恢复及真实 HTTP 功能检查已通过。NF4 的历史验收及此前 BF16 范围见 [验证记录](refactor-validation.md) 第 11–12、18 节，本轮结果另记于第 33 节。
+服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1，并在根路径 `/` 内置 100% 离线 WebUI 工作台（可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；本轮新增可选的 [连续 decode 合批](continuous-batching.md)，其最终 CPU 集成、Fake Worker HTTP、四模型设备数值、B1 对照、Request/额度恢复及真实 HTTP 功能检查已通过。NF4 的历史验收及此前 BF16 范围见 [验证记录](refactor-validation.md) 第 11–12、18 节，本轮结果另记于第 33 节。
 
 ## 构建与运行
 
@@ -50,7 +50,9 @@ $env:AILA_VLM_KV_QUANT = '0'
 | --- | ---: | --- |
 | `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4` 或 `qwen35_bf16`；一个进程加载一个模型 |
 | `--model-id` | `qwen3` / `qwen3.5` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
-| `--port` | 8080 | 1–65535，固定 loopback |
+| `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
+| `--port` | 8080 | 1–65535，监听端口 |
+| `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由（使 `/` 等返回 404） |
 | `--context` | 4096 | 32–4096 token |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
@@ -73,6 +75,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
+| `GET /`、`/index.html`、`/app.css`、`/markdown.js`、`/app.js` | 内置离线 WebUI（多会话聊天、思考折叠与 `/health` 监控）；`--no-webui` 时返回 404 |
 | `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附请求、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前单个模型的 OpenAI 风格模型列表 |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应 |

@@ -200,7 +200,7 @@ Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 
 ### 🌐 HTTP / SSE 服务 (`AilaServer.exe`)
 
-`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`，支持 SSE 流式输出、`tools` 工具调用与思考预算）。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
+`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`，支持 SSE 流式输出、`tools` 工具调用与思考预算），并在 `http://127.0.0.1:8080/` 内置零构建的纯离线 WebUI 工作台（可通过 `--host 0.0.0.0` 对外监听，或 `--no-webui` 关闭 WebUI）。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
 
 ```powershell
 # Qwen3 NF4（默认后端：qwen3_nf4）

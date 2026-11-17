@@ -177,9 +177,32 @@ add_library(AilaServerChat STATIC
 target_include_directories(AilaServerChat PRIVATE "${AILA_REPO_ROOT}/src/templates/jinja")
 target_link_libraries(AilaServerChat PUBLIC AilaServerClient JsonCpp::JsonCpp)
 
+set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
+set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(AILA_WEBUI_ASSETS
+    "${AILA_WEBUI_INPUT_DIR}/index.html"
+    "${AILA_WEBUI_INPUT_DIR}/app.css"
+    "${AILA_WEBUI_INPUT_DIR}/markdown.js"
+    "${AILA_WEBUI_INPUT_DIR}/app.js")
+set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")
+set(AILA_WEBUI_GENERATED_CPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.cpp")
+
+add_custom_command(
+    OUTPUT "${AILA_WEBUI_GENERATED_HPP}" "${AILA_WEBUI_GENERATED_CPP}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT_DIR=${AILA_WEBUI_INPUT_DIR}"
+        "-DOUTPUT_DIR=${AILA_WEBUI_OUTPUT_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedWebUi.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/EmbedWebUi.cmake" ${AILA_WEBUI_ASSETS}
+    COMMENT "Embedding offline WebUI assets into AilaServer"
+    VERBATIM)
+
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
-    "${AILA_REPO_ROOT}/src/server/HttpServer.cpp")
+    "${AILA_REPO_ROOT}/src/server/HttpServer.cpp"
+    "${AILA_WEBUI_GENERATED_HPP}"
+    "${AILA_WEBUI_GENERATED_CPP}")
+target_include_directories(AilaServer PRIVATE "${AILA_WEBUI_OUTPUT_DIR}")
 target_compile_definitions(AilaServer PRIVATE AILA_WORKER_BUILD_ID="${AILA_WORKER_BUILD_ID}")
 target_link_libraries(AilaServer PRIVATE AilaServerChat Drogon::Drogon)
 

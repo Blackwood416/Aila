@@ -1,0 +1,77 @@
+if(NOT DEFINED INPUT_DIR OR NOT DEFINED OUTPUT_DIR)
+    message(FATAL_ERROR "EmbedWebUi.cmake requires -DINPUT_DIR and -DOUTPUT_DIR")
+endif()
+
+file(MAKE_DIRECTORY "${OUTPUT_DIR}")
+
+function(aila_encode_asset filename var_name out_var)
+    set(src_path "${INPUT_DIR}/${filename}")
+    if(NOT EXISTS "${src_path}")
+        message(FATAL_ERROR "Missing WebUI asset: ${src_path}")
+    endif()
+    file(READ "${src_path}" hex_data HEX)
+    if(hex_data STREQUAL "")
+        message(FATAL_ERROR "Empty WebUI asset: ${src_path}")
+    endif()
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," c_bytes "${hex_data}")
+    string(REGEX REPLACE "((0x[0-9a-f][0-9a-f],){24})" "\\1\n    " c_bytes "${c_bytes}")
+    set(${out_var} "constexpr unsigned char ${var_name}[] = {\n    ${c_bytes}\n};\n" PARENT_SCOPE)
+endfunction()
+
+aila_encode_asset("index.html" "kIndexHtmlBytes" index_html_decl)
+aila_encode_asset("app.css" "kAppCssBytes" app_css_decl)
+aila_encode_asset("markdown.js" "kMarkdownJsBytes" markdown_js_decl)
+aila_encode_asset("app.js" "kAppJsBytes" app_js_decl)
+
+file(WRITE "${OUTPUT_DIR}/WebUiAssets.hpp"
+"#pragma once
+
+#include <string_view>
+
+namespace aila::server {
+
+struct WebUiAsset {
+    std::string_view contentType;
+    std::string_view body;
+};
+
+const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept;
+
+} // namespace aila::server
+")
+
+file(WRITE "${OUTPUT_DIR}/WebUiAssets.cpp"
+"#include \"WebUiAssets.hpp\"
+
+namespace aila::server {
+namespace {
+
+${index_html_decl}
+${app_css_decl}
+${markdown_js_decl}
+${app_js_decl}
+} // namespace
+
+const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
+    static const WebUiAsset kIndexHtml{
+        \"text/html; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kIndexHtmlBytes), sizeof(kIndexHtmlBytes))};
+    static const WebUiAsset kAppCss{
+        \"text/css; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kAppCssBytes), sizeof(kAppCssBytes))};
+    static const WebUiAsset kMarkdownJs{
+        \"application/javascript; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kMarkdownJsBytes), sizeof(kMarkdownJsBytes))};
+    static const WebUiAsset kAppJs{
+        \"application/javascript; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kAppJsBytes), sizeof(kAppJsBytes))};
+
+    if (path == \"/\" || path == \"/index.html\") return &kIndexHtml;
+    if (path == \"/app.css\") return &kAppCss;
+    if (path == \"/markdown.js\") return &kMarkdownJs;
+    if (path == \"/app.js\") return &kAppJs;
+    return nullptr;
+}
+
+} // namespace aila::server
+")
