@@ -1,0 +1,619 @@
+#include "server/ServerConfig.hpp"
+
+#include "server/ChatCodec.hpp"
+#include "server/HttpServer.hpp"
+
+#include <Windows.h>
+#include <json/json.h>
+#include <simdjson.h>
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace aila::server {
+namespace {
+
+constexpr size_t kMaxConfigBytes = 256 * 1024;
+constexpr size_t kMinBodyBytes = 64 * 1024;
+constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
+constexpr size_t kMinOutputBytes = 4096;
+constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
+constexpr uint64_t kMinRequestTimeoutMs = 1000;
+constexpr uint64_t kMaxRequestTimeoutMs = 600000;
+constexpr uint64_t kMinStreamStallMs = 100;
+constexpr uint64_t kMaxStreamStallMs = 60000;
+constexpr uint64_t kMinStreamBufferBytes = 32768;
+constexpr uint64_t kMaxStreamBufferBytes = 1024 * 1024;
+
+[[noreturn]] void InvalidParam(const std::string& param, const std::string& message) {
+    throw ApiError(400, "invalid_parameter", message, param);
+}
+
+int ScalarLength(std::string_view value, size_t offset) noexcept {
+    const auto first = static_cast<unsigned char>(value[offset]);
+    if (first < 0x80) return 1;
+    const int length = first >= 0xc2 && first <= 0xdf ? 2 : first >= 0xe0 && first <= 0xef ? 3
+        : first >= 0xf0 && first <= 0xf4 ? 4 : -1;
+    if (length < 0) return -1;
+    for (int index = 1; index < length; ++index) {
+        if (offset + static_cast<size_t>(index) >= value.size()) return 0;
+        const auto byte = static_cast<unsigned char>(value[offset + index]);
+        if (byte < 0x80 || byte > 0xbf) return -1;
+        if (index == 1 && ((first == 0xe0 && byte < 0xa0) || (first == 0xed && byte > 0x9f) ||
+                           (first == 0xf0 && byte < 0x90) || (first == 0xf4 && byte > 0x8f))) return -1;
+    }
+    return length;
+}
+
+bool ValidUtf8(std::string_view value) noexcept {
+    for (size_t offset = 0; offset < value.size();) {
+        const int length = ScalarLength(value, offset);
+        if (length <= 0) return false;
+        offset += static_cast<size_t>(length);
+    }
+    return true;
+}
+
+void ValidateJsonScalars(const Json::Value& value) {
+    if (value.isString()) {
+        if (!ValidUtf8(value.asString())) throw ApiError(400, "invalid_json", "JSON strings must contain valid Unicode");
+    } else if (value.type() == Json::realValue) {
+        if (!std::isfinite(value.asDouble())) throw ApiError(400, "invalid_json", "JSON numbers must be finite");
+    } else if (value.isArray()) {
+        for (const auto& child : value) ValidateJsonScalars(child);
+    } else if (value.isObject()) {
+        for (const auto& name : value.getMemberNames()) {
+            if (!ValidUtf8(name)) throw ApiError(400, "invalid_json", "JSON member names must contain valid Unicode");
+            ValidateJsonScalars(value[name]);
+        }
+    }
+}
+
+void CheckAllowedFields(const Json::Value& object, std::initializer_list<std::string_view> allowed,
+                        const std::string& prefix) {
+    if (!object.isObject()) InvalidParam(prefix, "Expected a JSON object");
+    for (const auto& name : object.getMemberNames()) {
+        if (std::find(allowed.begin(), allowed.end(), name) == allowed.end()) {
+            const auto param = prefix.empty() ? name : prefix + "." + name;
+            InvalidParam(param, "Unsupported config field: " + param);
+        }
+    }
+}
+
+std::string RequireString(const Json::Value& value, const std::string& param, bool allowEmpty, size_t maxBytes) {
+    if (!value.isString()) InvalidParam(param, "Expected a string");
+    auto text = value.asString();
+    if ((!allowEmpty && text.empty()) || text.size() > maxBytes) {
+        InvalidParam(param, "String is empty or exceeds maximum length");
+    }
+    return text;
+}
+
+bool RequireBool(const Json::Value& value, const std::string& param) {
+    if (!value.isBool()) InvalidParam(param, "Expected a boolean");
+    return value.asBool();
+}
+
+uint64_t RequireUnsignedRange(const Json::Value& value, const std::string& param, uint64_t minVal, uint64_t maxVal) {
+    if ((value.type() != Json::intValue && value.type() != Json::uintValue) || !value.isUInt64()) {
+        InvalidParam(param, "Expected an unsigned integer");
+    }
+    const uint64_t number = value.asUInt64();
+    if (number < minVal || number > maxVal) {
+        InvalidParam(param, "Integer is outside the allowed range");
+    }
+    return number;
+}
+
+double RequireTemperature(const Json::Value& value, const std::string& param) {
+    if (!value.isNumeric() || value.isBool()) InvalidParam(param, "Expected a finite number");
+    const double number = value.asDouble();
+    if (!IsValidTemperature(number)) {
+        InvalidParam(param, "Temperature must be in [0, 2] and representable as float when > 0");
+    }
+    return number;
+}
+
+bool HasNonWhitespace(std::string_view text) noexcept {
+    for (const unsigned char ch : text) {
+        if (ch > 0x20 && ch != 0x7f) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool ImmediateConfig::operator==(const ImmediateConfig& other) const noexcept {
+    return modelId == other.modelId &&
+           defaultTemperature == other.defaultTemperature &&
+           maxNewTokens == other.maxNewTokens &&
+           maxBodyBytes == other.maxBodyBytes &&
+           maxOutputBytes == other.maxOutputBytes &&
+           requestTimeoutMs == other.requestTimeoutMs &&
+           streamStallMs == other.streamStallMs &&
+           streamBufferBytes == other.streamBufferBytes;
+}
+
+bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const noexcept {
+    return model == other.model &&
+           backend == other.backend &&
+           kvType == other.kvType &&
+           host == other.host &&
+           port == other.port &&
+           enableWebUi == other.enableWebUi &&
+           context == other.context &&
+           prefillChunkSize == other.prefillChunkSize &&
+           sessions == other.sessions &&
+           decodeBatchSize == other.decodeBatchSize &&
+           reuseSessions == other.reuseSessions &&
+           mtp == other.mtp &&
+           mtpMaxContext == other.mtpMaxContext &&
+           warmup == other.warmup &&
+           memorySampleMs == other.memorySampleMs &&
+           maxDeviceBytes == other.maxDeviceBytes &&
+           maxPinnedHostBytes == other.maxPinnedHostBytes &&
+           maxSessionHostBytes == other.maxSessionHostBytes;
+}
+
+std::filesystem::path DefaultConfigPath() {
+    std::vector<wchar_t> buffer(MAX_PATH);
+    for (;;) {
+        const DWORD copied = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (copied == 0) return std::filesystem::path(L"aila-server.json");
+        if (copied < buffer.size()) {
+            const auto exeDir = std::filesystem::path(std::wstring(buffer.data(), copied)).parent_path();
+            return (exeDir / L"aila-server.json").lexically_normal();
+        }
+        if (buffer.size() > (std::numeric_limits<DWORD>::max)() / 2) {
+            return std::filesystem::path(L"aila-server.json");
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
+bool IsValidModelId(std::string_view value) noexcept {
+    if (value.empty() || value.size() > 128) return false;
+    return value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-") == std::string_view::npos;
+}
+
+bool IsValidHost(std::string_view value) noexcept {
+    if (value.empty() || value.size() > 256) return false;
+    for (const unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7f) return false;
+    }
+    return true;
+}
+
+bool IsValidBackend(std::string_view value) noexcept {
+    return value == "qwen3_nf4" || value == "qwen35_nf4" || value == "qwen35_bf16" || value == "qwen4exp_nf4";
+}
+
+bool IsValidKvType(std::string_view value) noexcept {
+    return value == "auto" || value == "bf16" || value == "int8";
+}
+
+bool IsValidMtpMode(std::string_view value) noexcept {
+    return value == "auto" || value == "on" || value == "off";
+}
+
+bool IsValidTemperature(double value) noexcept {
+    return std::isfinite(value) && value >= 0.0 && value <= 2.0 &&
+           !(value > 0.0 && static_cast<float>(value) <= 0.0f);
+}
+
+bool IsValidMemorySampleMs(uint64_t value) noexcept {
+    return value == 0 || (value >= 100 && value <= 60000);
+}
+
+Json::Value ParseStrictConfigJson(std::string_view body) {
+    if (body.size() > kMaxConfigBytes) {
+        throw ApiError(413, "request_too_large", "Config payload exceeds maximum allowed size");
+    }
+    if (body.empty() || !ValidUtf8(body)) {
+        throw ApiError(400, "invalid_json", "Config payload must be a UTF-8 JSON object");
+    }
+    simdjson::dom::parser syntaxParser;
+    simdjson::dom::element syntaxRoot;
+    if (syntaxParser.parse(body.data(), body.size()).get(syntaxRoot) != simdjson::SUCCESS) {
+        throw ApiError(400, "invalid_json", "Config payload must contain valid JSON syntax");
+    }
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    builder["allowComments"] = false;
+    builder["allowTrailingCommas"] = false;
+    builder["strictRoot"] = true;
+    builder["allowDroppedNullPlaceholders"] = false;
+    builder["allowNumericKeys"] = false;
+    builder["allowSingleQuotes"] = false;
+    builder["stackLimit"] = 32;
+    builder["failIfExtra"] = true;
+    builder["rejectDupKeys"] = true;
+    builder["allowSpecialFloats"] = false;
+    builder["skipBom"] = false;
+    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value root;
+    std::string errors;
+    bool parsed = false;
+    try {
+        parsed = reader->parse(body.data(), body.data() + body.size(), &root, &errors);
+    } catch (const Json::Exception&) {
+        throw ApiError(400, "invalid_json", "Config payload exceeds JSON structure limits");
+    }
+    if (!parsed || !root.isObject()) {
+        throw ApiError(400, "invalid_json", "Config payload must be a strict JSON object without duplicate keys");
+    }
+    ValidateJsonScalars(root);
+    return root;
+}
+
+void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel) {
+    if ((!allowEmptyModel && !HasNonWhitespace(config.model)) || config.model.size() > 4096) {
+        InvalidParam("restart_required.model", "Model directory must be a non-empty path");
+    }
+    if (!IsValidBackend(config.backend)) {
+        InvalidParam("restart_required.backend", "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16 or qwen4exp_nf4");
+    }
+    if (!IsValidKvType(config.kvType)) {
+        InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
+    }
+    if (config.kvType == "int8" && config.backend != "qwen4exp_nf4") {
+        InvalidParam("restart_required.kv_type", "kv_type int8 is only supported by qwen4exp_nf4");
+    }
+    if (!IsValidHost(config.host)) {
+        InvalidParam("restart_required.host", "host must be non-empty without whitespace or control characters");
+    }
+    if (config.port < 1) {
+        InvalidParam("restart_required.port", "port must be in 1..65535");
+    }
+    if (config.context < 32 || config.context > 262144) {
+        InvalidParam("restart_required.context", "context must be in 32..262144");
+    }
+    if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
+        InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
+    }
+    if (config.sessions < 1 || config.sessions > 4) {
+        InvalidParam("restart_required.sessions", "sessions must be in 1..4");
+    }
+    if (config.decodeBatchSize < 1 || config.decodeBatchSize > 4 || config.decodeBatchSize > config.sessions) {
+        InvalidParam("restart_required.decode_batch_size", "decode_batch_size must be in 1..4 and <= sessions");
+    }
+    if (!IsValidMtpMode(config.mtp)) {
+        InvalidParam("restart_required.mtp", "mtp must be auto, on or off");
+    }
+    if (config.mtpMaxContext < 2 || config.mtpMaxContext > 262144) {
+        InvalidParam("restart_required.mtp_max_context", "mtp_max_context must be in 2..262144");
+    }
+    if (!IsValidMemorySampleMs(config.memorySampleMs)) {
+        InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
+    }
+}
+
+void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
+                      uint32_t maxNewTokensCeiling, bool allowEmptyModel,
+                      ConfigPresence* presence) {
+    CheckAllowedFields(root, {"immediate", "restart_required"}, "");
+
+    if (root.isMember("immediate")) {
+        const auto& imm = root["immediate"];
+        CheckAllowedFields(imm, {
+            "model_id", "default_temperature", "max_new_tokens", "max_body_bytes",
+            "max_output_bytes", "request_timeout_ms", "stream_stall_ms", "stream_buffer_bytes"
+        }, "immediate");
+
+        if (imm.isMember("model_id")) {
+            auto value = RequireString(imm["model_id"], "immediate.model_id", false, 128);
+            if (!IsValidModelId(value)) {
+                InvalidParam("immediate.model_id", "model_id must contain 1..128 ASCII model-name characters");
+            }
+            target.immediate.modelId = std::move(value);
+            if (presence) presence->modelId = true;
+        }
+        if (imm.isMember("default_temperature")) {
+            target.immediate.defaultTemperature = RequireTemperature(imm["default_temperature"], "immediate.default_temperature");
+            if (presence) presence->defaultTemperature = true;
+        }
+        if (imm.isMember("max_new_tokens")) {
+            const uint32_t ceiling = std::max<uint32_t>(1, maxNewTokensCeiling);
+            target.immediate.maxNewTokens = static_cast<uint32_t>(
+                RequireUnsignedRange(imm["max_new_tokens"], "immediate.max_new_tokens", 1, ceiling));
+            if (presence) presence->maxNewTokens = true;
+        }
+        if (imm.isMember("max_body_bytes")) {
+            target.immediate.maxBodyBytes = RequireUnsignedRange(imm["max_body_bytes"], "immediate.max_body_bytes",
+                                                                 kMinBodyBytes, kMaxBodyBytes);
+            if (presence) presence->maxBodyBytes = true;
+        }
+        if (imm.isMember("max_output_bytes")) {
+            target.immediate.maxOutputBytes = RequireUnsignedRange(imm["max_output_bytes"], "immediate.max_output_bytes",
+                                                                   kMinOutputBytes, kMaxOutputBytes);
+            if (presence) presence->maxOutputBytes = true;
+        }
+        if (imm.isMember("request_timeout_ms")) {
+            target.immediate.requestTimeoutMs = RequireUnsignedRange(imm["request_timeout_ms"], "immediate.request_timeout_ms",
+                                                                     kMinRequestTimeoutMs, kMaxRequestTimeoutMs);
+            if (presence) presence->requestTimeoutMs = true;
+        }
+        if (imm.isMember("stream_stall_ms")) {
+            target.immediate.streamStallMs = RequireUnsignedRange(imm["stream_stall_ms"], "immediate.stream_stall_ms",
+                                                                  kMinStreamStallMs, kMaxStreamStallMs);
+            if (presence) presence->streamStallMs = true;
+        }
+        if (imm.isMember("stream_buffer_bytes")) {
+            target.immediate.streamBufferBytes = RequireUnsignedRange(imm["stream_buffer_bytes"], "immediate.stream_buffer_bytes",
+                                                                      kMinStreamBufferBytes, kMaxStreamBufferBytes);
+            if (presence) presence->streamBufferBytes = true;
+        }
+    }
+
+    if (root.isMember("restart_required")) {
+        const auto& rr = root["restart_required"];
+        CheckAllowedFields(rr, {
+            "model", "backend", "kv_type", "host", "port", "enable_webui", "context",
+            "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
+            "mtp", "mtp_max_context", "warmup", "memory_sample_ms",
+            "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes"
+        }, "restart_required");
+
+        if (rr.isMember("model")) {
+            target.restartRequired.model = RequireString(rr["model"], "restart_required.model", false, 4096);
+            if (presence) presence->model = true;
+        }
+        if (rr.isMember("backend")) {
+            target.restartRequired.backend = RequireString(rr["backend"], "restart_required.backend", false, 64);
+            if (presence) presence->backend = true;
+        }
+        if (rr.isMember("kv_type")) {
+            target.restartRequired.kvType = RequireString(rr["kv_type"], "restart_required.kv_type", false, 32);
+            if (presence) presence->kvType = true;
+        }
+        if (rr.isMember("host")) {
+            target.restartRequired.host = RequireString(rr["host"], "restart_required.host", false, 256);
+            if (presence) presence->host = true;
+        }
+        if (rr.isMember("port")) {
+            target.restartRequired.port = static_cast<uint16_t>(
+                RequireUnsignedRange(rr["port"], "restart_required.port", 1, 65535));
+            if (presence) presence->port = true;
+        }
+        if (rr.isMember("enable_webui")) {
+            target.restartRequired.enableWebUi = RequireBool(rr["enable_webui"], "restart_required.enable_webui");
+            if (presence) presence->enableWebUi = true;
+        }
+        if (rr.isMember("context")) {
+            target.restartRequired.context = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["context"], "restart_required.context", 32, 262144));
+            if (presence) presence->context = true;
+        }
+        if (rr.isMember("prefill_chunk_size")) {
+            target.restartRequired.prefillChunkSize = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["prefill_chunk_size"], "restart_required.prefill_chunk_size", 1, 8192));
+            if (presence) presence->prefillChunkSize = true;
+        }
+        if (rr.isMember("sessions")) {
+            target.restartRequired.sessions = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["sessions"], "restart_required.sessions", 1, 4));
+            if (presence) presence->sessions = true;
+        }
+        if (rr.isMember("decode_batch_size")) {
+            target.restartRequired.decodeBatchSize = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["decode_batch_size"], "restart_required.decode_batch_size", 1, 4));
+            if (presence) presence->decodeBatchSize = true;
+        }
+        if (rr.isMember("reuse_sessions")) {
+            target.restartRequired.reuseSessions = RequireBool(rr["reuse_sessions"], "restart_required.reuse_sessions");
+            if (presence) presence->reuseSessions = true;
+        }
+        if (rr.isMember("mtp")) {
+            target.restartRequired.mtp = RequireString(rr["mtp"], "restart_required.mtp", false, 16);
+            if (presence) presence->mtp = true;
+        }
+        if (rr.isMember("mtp_max_context")) {
+            target.restartRequired.mtpMaxContext = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["mtp_max_context"], "restart_required.mtp_max_context", 2, 262144));
+            if (presence) presence->mtpMaxContext = true;
+        }
+        if (rr.isMember("warmup")) {
+            target.restartRequired.warmup = RequireBool(rr["warmup"], "restart_required.warmup");
+            if (presence) presence->warmup = true;
+        }
+        if (rr.isMember("memory_sample_ms")) {
+            const uint64_t val = RequireUnsignedRange(rr["memory_sample_ms"], "restart_required.memory_sample_ms", 0, 60000);
+            if (!IsValidMemorySampleMs(val)) {
+                InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
+            }
+            target.restartRequired.memorySampleMs = val;
+            if (presence) presence->memorySampleMs = true;
+        }
+        if (rr.isMember("max_device_bytes")) {
+            target.restartRequired.maxDeviceBytes = RequireUnsignedRange(
+                rr["max_device_bytes"], "restart_required.max_device_bytes", 0, (std::numeric_limits<uint64_t>::max)());
+            if (presence) presence->maxDeviceBytes = true;
+        }
+        if (rr.isMember("max_pinned_host_bytes")) {
+            target.restartRequired.maxPinnedHostBytes = RequireUnsignedRange(
+                rr["max_pinned_host_bytes"], "restart_required.max_pinned_host_bytes", 0, (std::numeric_limits<uint64_t>::max)());
+            if (presence) presence->maxPinnedHostBytes = true;
+        }
+        if (rr.isMember("max_session_host_bytes")) {
+            target.restartRequired.maxSessionHostBytes = RequireUnsignedRange(
+                rr["max_session_host_bytes"], "restart_required.max_session_host_bytes", 0, (std::numeric_limits<uint64_t>::max)());
+            if (presence) presence->maxSessionHostBytes = true;
+        }
+    }
+
+    ValidateRestartRequiredConfig(target.restartRequired, allowEmptyModel);
+}
+
+void LoadConfigFile(const std::filesystem::path& path, PersistentServerConfig& target,
+                    ConfigPresence& presence) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        throw std::runtime_error("Cannot open config file: " + path.u8string());
+    }
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    if (!file && !file.eof()) {
+        throw std::runtime_error("Failed reading config file: " + path.u8string());
+    }
+    const std::string content = buffer.str();
+    const Json::Value root = ParseStrictConfigJson(content);
+    ApplyConfigPatch(root, target, 32768, true, &presence);
+}
+
+void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentServerConfig& config) {
+    if (path.empty()) {
+        throw std::runtime_error("Config file path is empty");
+    }
+    const auto parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent);
+    }
+    const auto tempPath = std::filesystem::path(path.native() + L".tmp");
+    {
+        std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            throw std::runtime_error("Cannot open temporary config file for writing: " + tempPath.u8string());
+        }
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "  ";
+        writer["emitUTF8"] = true;
+        writer["useSpecialFloats"] = false;
+        const std::string text = Json::writeString(writer, ToJson(config)) + "\n";
+        file.write(text.data(), static_cast<std::streamsize>(text.size()));
+        file.flush();
+        if (!file) {
+            throw std::runtime_error("Failed writing temporary config file: " + tempPath.u8string());
+        }
+    }
+    if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        std::error_code ec;
+        std::filesystem::remove(tempPath, ec);
+        throw std::runtime_error("Failed replacing config file (Win32 error " + std::to_string(err) + ")");
+    }
+}
+
+Json::Value ToJson(const ImmediateConfig& config) {
+    Json::Value value(Json::objectValue);
+    value["model_id"] = config.modelId;
+    value["default_temperature"] = config.defaultTemperature;
+    value["max_new_tokens"] = Json::UInt(config.maxNewTokens);
+    value["max_body_bytes"] = Json::UInt64(config.maxBodyBytes);
+    value["max_output_bytes"] = Json::UInt64(config.maxOutputBytes);
+    value["request_timeout_ms"] = Json::UInt64(config.requestTimeoutMs);
+    value["stream_stall_ms"] = Json::UInt64(config.streamStallMs);
+    value["stream_buffer_bytes"] = Json::UInt64(config.streamBufferBytes);
+    return value;
+}
+
+Json::Value ToJson(const RestartRequiredConfig& config) {
+    Json::Value value(Json::objectValue);
+    value["model"] = config.model;
+    value["backend"] = config.backend;
+    value["kv_type"] = config.kvType;
+    value["host"] = config.host;
+    value["port"] = Json::UInt(config.port);
+    value["enable_webui"] = config.enableWebUi;
+    value["context"] = Json::UInt(config.context);
+    value["prefill_chunk_size"] = Json::UInt(config.prefillChunkSize);
+    value["sessions"] = Json::UInt(config.sessions);
+    value["decode_batch_size"] = Json::UInt(config.decodeBatchSize);
+    value["reuse_sessions"] = config.reuseSessions;
+    value["mtp"] = config.mtp;
+    value["mtp_max_context"] = Json::UInt(config.mtpMaxContext);
+    value["warmup"] = config.warmup;
+    value["memory_sample_ms"] = Json::UInt64(config.memorySampleMs);
+    value["max_device_bytes"] = Json::UInt64(config.maxDeviceBytes);
+    value["max_pinned_host_bytes"] = Json::UInt64(config.maxPinnedHostBytes);
+    value["max_session_host_bytes"] = Json::UInt64(config.maxSessionHostBytes);
+    return value;
+}
+
+Json::Value ToJson(const PersistentServerConfig& config) {
+    Json::Value value(Json::objectValue);
+    value["immediate"] = ToJson(config.immediate);
+    value["restart_required"] = ToJson(config.restartRequired);
+    return value;
+}
+
+Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
+                                  bool persistentLoaded,
+                                  bool restartPending,
+                                  const PersistentServerConfig& active,
+                                  const PersistentServerConfig& saved,
+                                  uint32_t maxNewTokensCeiling,
+                                  uint32_t contextTokens) {
+    Json::Value value(Json::objectValue);
+    value["config_path"] = configPath.u8string();
+    value["persistent_loaded"] = persistentLoaded;
+    value["restart_pending"] = restartPending;
+    value["active"] = ToJson(active);
+    value["saved"] = ToJson(saved);
+    Json::Value limits(Json::objectValue);
+    limits["max_new_tokens_ceiling"] = Json::UInt(maxNewTokensCeiling);
+    limits["context_tokens"] = Json::UInt(contextTokens);
+    value["limits"] = std::move(limits);
+    return value;
+}
+
+ImmediateConfig ExtractImmediateConfig(const ServerOptions& options) {
+    ImmediateConfig config;
+    config.modelId = options.modelId;
+    config.defaultTemperature = options.defaultTemperature;
+    config.maxNewTokens = options.maxNewTokens;
+    config.maxBodyBytes = options.maxBodyBytes;
+    config.maxOutputBytes = options.maxOutputBytes;
+    config.requestTimeoutMs = static_cast<uint64_t>(options.requestTimeout.count());
+    config.streamStallMs = static_cast<uint64_t>(options.streamStallTimeout.count());
+    config.streamBufferBytes = options.streamBufferBytes;
+    return config;
+}
+
+RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options) {
+    RestartRequiredConfig config;
+    config.model = options.modelDirectory.u8string();
+    config.backend = options.backend;
+    config.kvType = options.configuredKvType;
+    config.host = options.host;
+    config.port = options.port;
+    config.enableWebUi = options.enableWebUi;
+    config.context = options.contextTokens;
+    config.prefillChunkSize = options.prefillChunkSize;
+    config.sessions = options.maxSessions;
+    config.decodeBatchSize = options.maxDecodeBatchSize;
+    config.reuseSessions = options.reuseSessions;
+    config.mtp = options.mtp;
+    config.mtpMaxContext = options.mtpMaxContext;
+    config.warmup = options.warmup;
+    config.memorySampleMs = static_cast<uint64_t>(options.memorySampleInterval.count());
+    config.maxDeviceBytes = options.maxDeviceBytes;
+    config.maxPinnedHostBytes = options.maxPinnedHostBytes;
+    config.maxSessionHostBytes = options.maxSessionHostBytes;
+    return config;
+}
+
+void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat) {
+    options.modelId = immediate.modelId;
+    options.defaultTemperature = immediate.defaultTemperature;
+    options.maxNewTokens = immediate.maxNewTokens;
+    options.maxBodyBytes = static_cast<size_t>(immediate.maxBodyBytes);
+    options.maxOutputBytes = static_cast<size_t>(immediate.maxOutputBytes);
+    options.requestTimeout = std::chrono::milliseconds(immediate.requestTimeoutMs);
+    options.streamStallTimeout = std::chrono::milliseconds(immediate.streamStallMs);
+    options.streamBufferBytes = static_cast<size_t>(immediate.streamBufferBytes);
+
+    chat.modelId = immediate.modelId;
+    chat.defaultTemperature = immediate.defaultTemperature;
+    chat.maxNewTokens = immediate.maxNewTokens;
+    chat.maxBodyBytes = static_cast<size_t>(immediate.maxBodyBytes);
+    chat.maxOutputBytes = static_cast<size_t>(immediate.maxOutputBytes);
+}
+
+} // namespace aila::server

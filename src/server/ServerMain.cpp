@@ -2,7 +2,6 @@
 
 #include <Windows.h>
 #include <charconv>
-#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -62,17 +61,10 @@ std::filesystem::path DefaultWorkerExecutable() {
     }
 }
 
-bool ValidHost(std::string_view value) {
-    if (value.empty()) return false;
-    for (const unsigned char ch : value) {
-        if (ch <= 0x20 || ch == 0x7f) return false;
-    }
-    return true;
-}
-
 void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
+                 "  --config PATH               Persistent JSON config file (default: aila-server.json beside AilaServer.exe)\n"
                  "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16 or qwen4exp_nf4\n"
                  "  --kv-type TYPE              auto (default), bf16, or int8 (qwen4exp_nf4 only)\n"
                  "  --host ADDR                 Listen address (127.0.0.1)\n"
@@ -110,58 +102,115 @@ int main(int argc, char** argv) {
         aila::server::ServerOptions options;
         options.expectedBuildId = AILA_WORKER_BUILD_ID;
         options.kvType = "auto";
-        bool modelIdProvided = false;
-        bool kvTypeProvided = false;
-        bool prefillChunkProvided = false;
-        bool noWarmup = false;
-        int mtpMode = -1;
-        uint32_t mtpMaxContext = 0;
+        options.configuredKvType = "auto";
+
+        aila::server::ConfigPresence cliProvided;
+        bool configProvided = false;
+        std::filesystem::path cliConfigPath;
+
         for (int index = 1; index < argc; ++index) {
             const std::string name(argv[index]);
             if (name == "--help" || name == "-h") { Usage(); return 0; }
-            if (name == "--mtp") { mtpMode = 1; continue; }
-            if (name == "--no-mtp") { mtpMode = 0; continue; }
-            if (name == "--no-webui") { options.enableWebUi = false; continue; }
-            if (name == "--no-warmup") { noWarmup = true; continue; }
+            if (name == "--mtp") { options.mtp = "on"; cliProvided.mtp = true; continue; }
+            if (name == "--no-mtp") { options.mtp = "off"; cliProvided.mtp = true; continue; }
+            if (name == "--no-webui") { options.enableWebUi = false; cliProvided.enableWebUi = true; continue; }
+            if (name == "--no-warmup") { options.warmup = false; cliProvided.warmup = true; continue; }
             if (index + 1 == argc) throw std::invalid_argument("Missing value for " + name);
             const std::string value(argv[++index]);
             if (name == "--worker") options.workerExecutable = std::filesystem::u8path(value);
-            else if (name == "--model") options.modelDirectory = std::filesystem::u8path(value);
-            else if (name == "--backend") options.backend = value;
-            else if (name == "--kv-type") { options.kvType = value; kvTypeProvided = true; }
-            else if (name == "--model-id") { options.modelId = value; modelIdProvided = true; }
-            else if (name == "--host") {
-                if (!ValidHost(value)) throw std::invalid_argument("Invalid --host");
-                options.host = value;
+            else if (name == "--config") {
+                if (value.empty()) throw std::invalid_argument("Invalid --config");
+                cliConfigPath = std::filesystem::u8path(value);
+                configProvided = true;
             }
-            else if (name == "--port") options.port = static_cast<uint16_t>(Number(value, 1, 65535, name));
-            else if (name == "--context") options.contextTokens = static_cast<uint32_t>(Number(value, 32, 262144, name));
-            else if (name == "--prefill-chunk-size") { options.prefillChunkSize = static_cast<uint32_t>(Number(value, 1, 8192, name)); prefillChunkProvided = true; }
-            else if (name == "--mtp-max-context") mtpMaxContext = static_cast<uint32_t>(Number(value, 2, 262144, name));
-            else if (name == "--reuse-sessions") options.reuseSessions = Number(value, 0, 1, name) != 0;
-            else if (name == "--sessions") options.maxSessions = static_cast<uint32_t>(Number(value, 1, 4, name));
-            else if (name == "--decode-batch-size") options.maxDecodeBatchSize = static_cast<uint32_t>(Number(value, 1, 4, name));
-            else if (name == "--max-new-tokens") options.maxNewTokens = static_cast<uint32_t>(Number(value, 1, 32768, name));
+            else if (name == "--model") { options.modelDirectory = std::filesystem::u8path(value); cliProvided.model = true; }
+            else if (name == "--backend") { options.backend = value; cliProvided.backend = true; }
+            else if (name == "--kv-type") { options.configuredKvType = value; cliProvided.kvType = true; }
+            else if (name == "--model-id") { options.modelId = value; cliProvided.modelId = true; }
+            else if (name == "--host") {
+                if (!aila::server::IsValidHost(value)) throw std::invalid_argument("Invalid --host");
+                options.host = value;
+                cliProvided.host = true;
+            }
+            else if (name == "--port") { options.port = static_cast<uint16_t>(Number(value, 1, 65535, name)); cliProvided.port = true; }
+            else if (name == "--context") { options.contextTokens = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.context = true; }
+            else if (name == "--prefill-chunk-size") { options.prefillChunkSize = static_cast<uint32_t>(Number(value, 1, 8192, name)); cliProvided.prefillChunkSize = true; }
+            else if (name == "--mtp-max-context") { options.mtpMaxContext = static_cast<uint32_t>(Number(value, 2, 262144, name)); cliProvided.mtpMaxContext = true; }
+            else if (name == "--reuse-sessions") { options.reuseSessions = Number(value, 0, 1, name) != 0; cliProvided.reuseSessions = true; }
+            else if (name == "--sessions") { options.maxSessions = static_cast<uint32_t>(Number(value, 1, 4, name)); cliProvided.sessions = true; }
+            else if (name == "--decode-batch-size") { options.maxDecodeBatchSize = static_cast<uint32_t>(Number(value, 1, 4, name)); cliProvided.decodeBatchSize = true; }
+            else if (name == "--max-new-tokens") { options.maxNewTokens = static_cast<uint32_t>(Number(value, 1, 32768, name)); cliProvided.maxNewTokens = true; }
             else if (name == "--default-temperature") {
                 char* end = nullptr;
                 const double parsed = std::strtod(value.c_str(), &end);
-                if (value.empty() || !end || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0 || parsed > 2.0 || (parsed > 0.0 && static_cast<float>(parsed) <= 0.0f))
+                if (value.empty() || !end || *end != '\0' || !aila::server::IsValidTemperature(parsed))
                     throw std::invalid_argument("Invalid --default-temperature");
                 options.defaultTemperature = parsed;
+                cliProvided.defaultTemperature = true;
             }
-            else if (name == "--max-body-bytes") options.maxBodyBytes = static_cast<size_t>(Number(value, 65536, 4 * 1024 * 1024, name));
-            else if (name == "--max-output-bytes") options.maxOutputBytes = static_cast<size_t>(Number(value, 4096, 4 * 1024 * 1024, name));
-            else if (name == "--max-device-bytes") options.maxDeviceBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
-            else if (name == "--max-pinned-host-bytes") options.maxPinnedHostBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
-            else if (name == "--max-session-host-bytes") options.maxSessionHostBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
-            else if (name == "--memory-sample-ms") options.memorySampleInterval = std::chrono::milliseconds(Number(value, 0, 60000, name));
-            else if (name == "--stream-buffer-bytes") options.streamBufferBytes = static_cast<size_t>(Number(value, 32768, 1024 * 1024, name));
-            else if (name == "--stream-stall-ms") options.streamStallTimeout = std::chrono::milliseconds(Number(value, 100, 60000, name));
-            else if (name == "--request-timeout-ms") options.requestTimeout = std::chrono::milliseconds(Number(value, 1000, 600000, name));
+            else if (name == "--max-body-bytes") { options.maxBodyBytes = static_cast<size_t>(Number(value, 65536, 4 * 1024 * 1024, name)); cliProvided.maxBodyBytes = true; }
+            else if (name == "--max-output-bytes") { options.maxOutputBytes = static_cast<size_t>(Number(value, 4096, 4 * 1024 * 1024, name)); cliProvided.maxOutputBytes = true; }
+            else if (name == "--max-device-bytes") { options.maxDeviceBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name); cliProvided.maxDeviceBytes = true; }
+            else if (name == "--max-pinned-host-bytes") { options.maxPinnedHostBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name); cliProvided.maxPinnedHostBytes = true; }
+            else if (name == "--max-session-host-bytes") { options.maxSessionHostBytes = Number(value, 0, (std::numeric_limits<uint64_t>::max)(), name); cliProvided.maxSessionHostBytes = true; }
+            else if (name == "--memory-sample-ms") {
+                const uint64_t ms = Number(value, 0, 60000, name);
+                if (!aila::server::IsValidMemorySampleMs(ms)) throw std::invalid_argument("Invalid --memory-sample-ms");
+                options.memorySampleInterval = std::chrono::milliseconds(ms);
+                cliProvided.memorySampleMs = true;
+            }
+            else if (name == "--stream-buffer-bytes") { options.streamBufferBytes = static_cast<size_t>(Number(value, 32768, 1024 * 1024, name)); cliProvided.streamBufferBytes = true; }
+            else if (name == "--stream-stall-ms") { options.streamStallTimeout = std::chrono::milliseconds(Number(value, 100, 60000, name)); cliProvided.streamStallMs = true; }
+            else if (name == "--request-timeout-ms") { options.requestTimeout = std::chrono::milliseconds(Number(value, 1000, 600000, name)); cliProvided.requestTimeoutMs = true; }
             else if (name == "--shutdown-file") options.shutdownFile = std::filesystem::u8path(value);
             else if (name == "--report") options.reportFile = std::filesystem::u8path(value);
             else throw std::invalid_argument("Unknown option " + name);
         }
+
+        options.configFile = configProvided ? cliConfigPath : aila::server::DefaultConfigPath();
+        options.configFile = std::filesystem::absolute(options.configFile).lexically_normal();
+
+        aila::server::PersistentServerConfig fileConfig;
+        aila::server::ConfigPresence filePresence;
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(options.configFile, ec)) {
+                if (ec || !std::filesystem::is_regular_file(options.configFile, ec)) {
+                    throw std::invalid_argument("Config path exists but is not a regular file: " + options.configFile.u8string());
+                }
+                aila::server::LoadConfigFile(options.configFile, fileConfig, filePresence);
+                options.persistentConfigLoaded = true;
+
+                if (!cliProvided.model && filePresence.model) options.modelDirectory = std::filesystem::u8path(fileConfig.restartRequired.model);
+                if (!cliProvided.backend && filePresence.backend) options.backend = fileConfig.restartRequired.backend;
+                if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
+                if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
+                if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
+                if (!cliProvided.enableWebUi && filePresence.enableWebUi) options.enableWebUi = fileConfig.restartRequired.enableWebUi;
+                if (!cliProvided.context && filePresence.context) options.contextTokens = fileConfig.restartRequired.context;
+                if (!cliProvided.prefillChunkSize && filePresence.prefillChunkSize) options.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;
+                if (!cliProvided.sessions && filePresence.sessions) options.maxSessions = fileConfig.restartRequired.sessions;
+                if (!cliProvided.decodeBatchSize && filePresence.decodeBatchSize) options.maxDecodeBatchSize = fileConfig.restartRequired.decodeBatchSize;
+                if (!cliProvided.reuseSessions && filePresence.reuseSessions) options.reuseSessions = fileConfig.restartRequired.reuseSessions;
+                if (!cliProvided.mtp && filePresence.mtp) options.mtp = fileConfig.restartRequired.mtp;
+                if (!cliProvided.mtpMaxContext && filePresence.mtpMaxContext) options.mtpMaxContext = fileConfig.restartRequired.mtpMaxContext;
+                if (!cliProvided.warmup && filePresence.warmup) options.warmup = fileConfig.restartRequired.warmup;
+                if (!cliProvided.memorySampleMs && filePresence.memorySampleMs) options.memorySampleInterval = std::chrono::milliseconds(fileConfig.restartRequired.memorySampleMs);
+                if (!cliProvided.maxDeviceBytes && filePresence.maxDeviceBytes) options.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
+                if (!cliProvided.maxPinnedHostBytes && filePresence.maxPinnedHostBytes) options.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
+                if (!cliProvided.maxSessionHostBytes && filePresence.maxSessionHostBytes) options.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+
+                if (!cliProvided.modelId && filePresence.modelId) options.modelId = fileConfig.immediate.modelId;
+                if (!cliProvided.defaultTemperature && filePresence.defaultTemperature) options.defaultTemperature = fileConfig.immediate.defaultTemperature;
+                if (!cliProvided.maxNewTokens && filePresence.maxNewTokens) options.maxNewTokens = fileConfig.immediate.maxNewTokens;
+                if (!cliProvided.maxBodyBytes && filePresence.maxBodyBytes) options.maxBodyBytes = static_cast<size_t>(fileConfig.immediate.maxBodyBytes);
+                if (!cliProvided.maxOutputBytes && filePresence.maxOutputBytes) options.maxOutputBytes = static_cast<size_t>(fileConfig.immediate.maxOutputBytes);
+                if (!cliProvided.requestTimeoutMs && filePresence.requestTimeoutMs) options.requestTimeout = std::chrono::milliseconds(fileConfig.immediate.requestTimeoutMs);
+                if (!cliProvided.streamStallMs && filePresence.streamStallMs) options.streamStallTimeout = std::chrono::milliseconds(fileConfig.immediate.streamStallMs);
+                if (!cliProvided.streamBufferBytes && filePresence.streamBufferBytes) options.streamBufferBytes = static_cast<size_t>(fileConfig.immediate.streamBufferBytes);
+            }
+        }
+
         if (options.workerExecutable.empty()) {
             options.workerExecutable = DefaultWorkerExecutable();
         }
@@ -174,14 +223,16 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "--worker is required (auto-lookup checked aila_runtime\\AilaWorker.exe and AilaWorker.exe beside AilaServer.exe)");
         }
-        if (options.backend != "qwen3_nf4" && options.backend != "qwen35_nf4" &&
-            options.backend != "qwen35_bf16" && options.backend != "qwen4exp_nf4")
+        if (!aila::server::IsValidBackend(options.backend))
             throw std::invalid_argument("--backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16 or qwen4exp_nf4");
-        if (!prefillChunkProvided && options.backend == "qwen4exp_nf4")
+        if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && options.backend == "qwen4exp_nf4")
             options.prefillChunkSize = 8192;
-        if (!kvTypeProvided) {
-            if (const char* value = std::getenv("AILA_SERVER_KV_TYPE")) options.kvType = value;
+        if (!cliProvided.kvType && !filePresence.kvType) {
+            if (const char* value = std::getenv("AILA_SERVER_KV_TYPE")) options.configuredKvType = value;
         }
+        if (!aila::server::IsValidKvType(options.configuredKvType))
+            throw std::invalid_argument("--kv-type must be auto, bf16 or int8");
+        options.kvType = options.configuredKvType;
         if (options.kvType == "auto") {
             const char* envQuant = std::getenv("AILA_KV_QUANT");
             const char* envFmt = std::getenv("AILA_KV_QUANT_FORMAT");
@@ -197,16 +248,23 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--kv-type must be auto, bf16 or int8");
         if (options.kvType == "int8" && options.backend != "qwen4exp_nf4")
             throw std::invalid_argument("--kv-type int8 is only supported by qwen4exp_nf4");
-        if (mtpMode == 1) {
+        if (options.mtp == "on") {
             _putenv_s("AILA_Q4E_SERVER_MTP", "1");
-        } else if (mtpMode == 0) {
+        } else if (options.mtp == "off") {
             _putenv_s("AILA_Q4E_SERVER_MTP", "0");
             _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
         }
-        if (mtpMaxContext >= 2) {
-            _putenv_s("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(mtpMaxContext).c_str());
+        if (cliProvided.mtpMaxContext || filePresence.mtpMaxContext) {
+            _putenv_s("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(options.mtpMaxContext).c_str());
+        } else if (const char* envMtpCtx = std::getenv("AILA_Q4E_MTP_MAX_CONTEXT")) {
+            uint64_t parsedCtx = 0;
+            const std::string_view sv(envMtpCtx);
+            const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsedCtx);
+            if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 262144) {
+                options.mtpMaxContext = static_cast<uint32_t>(parsedCtx);
+            }
         }
-        if (noWarmup) {
+        if (!options.warmup) {
             _putenv_s("AILA_INIT_WARMUP", "0");
         } else {
             const char* existingWarmup = std::getenv("AILA_INIT_WARMUP");
@@ -220,15 +278,58 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (!modelIdProvided) options.modelId = options.backend == "qwen3_nf4" ? "qwen3"
-            : options.backend == "qwen4exp_nf4" ? "qwen4exp" : "qwen3.5";
-        if (options.modelId.empty() || options.modelId.size() > 128 ||
-            options.modelId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-") != std::string::npos)
+        if (!cliProvided.modelId && !filePresence.modelId) {
+            options.modelId = options.backend == "qwen3_nf4" ? "qwen3"
+                : options.backend == "qwen4exp_nf4" ? "qwen4exp" : "qwen3.5";
+        }
+        if (!aila::server::IsValidModelId(options.modelId))
             throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
         if (options.maxNewTokens >= options.contextTokens)
             options.maxNewTokens = options.contextTokens - 1;
         options.workerExecutable = std::filesystem::absolute(options.workerExecutable).lexically_normal();
         options.modelDirectory = std::filesystem::absolute(options.modelDirectory).lexically_normal();
+
+        if (options.persistentConfigLoaded) {
+            aila::server::PersistentServerConfig saved;
+            saved.immediate = aila::server::ExtractImmediateConfig(options);
+            saved.restartRequired = aila::server::ExtractRestartRequiredConfig(options);
+            if (filePresence.modelId) saved.immediate.modelId = fileConfig.immediate.modelId;
+            if (filePresence.defaultTemperature) saved.immediate.defaultTemperature = fileConfig.immediate.defaultTemperature;
+            if (filePresence.maxNewTokens) saved.immediate.maxNewTokens = fileConfig.immediate.maxNewTokens;
+            if (filePresence.maxBodyBytes) saved.immediate.maxBodyBytes = fileConfig.immediate.maxBodyBytes;
+            if (filePresence.maxOutputBytes) saved.immediate.maxOutputBytes = fileConfig.immediate.maxOutputBytes;
+            if (filePresence.requestTimeoutMs) saved.immediate.requestTimeoutMs = fileConfig.immediate.requestTimeoutMs;
+            if (filePresence.streamStallMs) saved.immediate.streamStallMs = fileConfig.immediate.streamStallMs;
+            if (filePresence.streamBufferBytes) saved.immediate.streamBufferBytes = fileConfig.immediate.streamBufferBytes;
+
+            if (filePresence.model) {
+                const auto fileModelNorm = std::filesystem::absolute(std::filesystem::u8path(fileConfig.restartRequired.model)).lexically_normal();
+                saved.restartRequired.model = (fileModelNorm == options.modelDirectory)
+                    ? options.modelDirectory.u8string()
+                    : fileConfig.restartRequired.model;
+            }
+            if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;
+            if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
+            if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
+            if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
+            if (filePresence.enableWebUi) saved.restartRequired.enableWebUi = fileConfig.restartRequired.enableWebUi;
+            if (filePresence.context) saved.restartRequired.context = fileConfig.restartRequired.context;
+            if (filePresence.prefillChunkSize) saved.restartRequired.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;
+            if (filePresence.sessions) saved.restartRequired.sessions = fileConfig.restartRequired.sessions;
+            if (filePresence.decodeBatchSize) saved.restartRequired.decodeBatchSize = fileConfig.restartRequired.decodeBatchSize;
+            if (filePresence.reuseSessions) saved.restartRequired.reuseSessions = fileConfig.restartRequired.reuseSessions;
+            if (filePresence.mtp) saved.restartRequired.mtp = fileConfig.restartRequired.mtp;
+            if (filePresence.mtpMaxContext) saved.restartRequired.mtpMaxContext = fileConfig.restartRequired.mtpMaxContext;
+            if (filePresence.warmup) saved.restartRequired.warmup = fileConfig.restartRequired.warmup;
+            if (filePresence.memorySampleMs) saved.restartRequired.memorySampleMs = fileConfig.restartRequired.memorySampleMs;
+            if (filePresence.maxDeviceBytes) saved.restartRequired.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
+            if (filePresence.maxPinnedHostBytes) saved.restartRequired.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
+            if (filePresence.maxSessionHostBytes) saved.restartRequired.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+
+            options.initialSavedConfig = std::move(saved);
+            options.hasInitialSavedConfig = true;
+        }
+
         SetConsoleCtrlHandler(ConsoleControl, TRUE);
         const int result = aila::server::RunHttpServer(options, stopRequested);
         SetConsoleCtrlHandler(ConsoleControl, FALSE);

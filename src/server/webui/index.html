@@ -60,6 +60,11 @@
           <button id="health-pill" class="health-pill" type="button" data-i18n-title="healthTitle">
             <span class="status-dot"></span>
             <span id="health-pill-text">Connecting</span>
+            <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
+          </button>
+          <button id="config-btn" class="btn btn-sm" type="button" data-i18n-title="configBtnTitle">
+            <span id="config-restart-dot" class="restart-dot hidden"></span>
+            <span data-i18n="configBtn">Server Config</span>
           </button>
           <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
             <span data-i18n="langLabel">中文</span>
@@ -191,7 +196,7 @@
       <div class="modal-header">
         <div>
           <h2 id="health-modal-title" data-i18n="healthModalTitle">Server Health &amp; Telemetry</h2>
-          <span id="health-updated-at" class="muted" data-i18n="healthPollingIdle">Polling every 2.5s while open</span>
+          <span id="health-updated-at" class="muted" data-i18n="healthPollingIdle">Polling every 1s while open</span>
         </div>
         <div class="modal-actions">
           <button id="health-refresh-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="refresh">Refresh</button>
@@ -199,6 +204,29 @@
         </div>
       </div>
       <div id="health-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="config-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="config-header-meta">
+          <div class="config-title-row">
+            <h2 id="config-modal-title" data-i18n="configModalTitle">Server Configuration</h2>
+            <span id="config-restart-badge" class="badge badge-warn hidden" data-i18n="restartPendingBadge">Restart pending</span>
+          </div>
+          <div id="config-path-line" class="muted mono"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="config-reload-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="configReload">Reload</button>
+          <button id="config-save-btn" class="btn btn-primary btn-sm" type="button" data-i18n="configSave">Save &amp; Apply</button>
+          <button id="config-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="config-banner" class="config-banner hidden"></div>
+        <div id="config-form-body"></div>
+      </div>
     </div>
   </div>
 </body>

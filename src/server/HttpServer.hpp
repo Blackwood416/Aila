@@ -1,5 +1,7 @@
 #pragma once
 
+#include "server/ServerConfig.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -12,14 +14,17 @@ namespace aila::server {
 struct ServerOptions {
     std::filesystem::path workerExecutable;
     std::filesystem::path modelDirectory;
+    std::filesystem::path configFile;
     std::filesystem::path shutdownFile;
     std::filesystem::path reportFile;
     std::string expectedBuildId;
     std::string modelId = "qwen3";
     std::string backend = "qwen3_nf4";
-    // "bf16" (default) or "int8"; the int8 layout must also be selected inside
-    // the worker (AILA_KV_QUANT=1 + AILA_KV_QUANT_FORMAT=int8).
+    // Active resolved KV type ("bf16" or "int8"); the int8 layout must also be
+    // selected inside the worker (AILA_KV_QUANT=1 + AILA_KV_QUANT_FORMAT=int8).
     std::string kvType = "bf16";
+    // Configured KV selection before "auto" resolution ("auto", "bf16", or "int8").
+    std::string configuredKvType = "auto";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     bool enableWebUi = true;
@@ -28,6 +33,9 @@ struct ServerOptions {
     uint32_t contextTokens = 4096;
     uint32_t prefillChunkSize = 512;
     bool reuseSessions = false;
+    std::string mtp = "auto";
+    uint32_t mtpMaxContext = 32768;
+    bool warmup = true;
     uint32_t maxNewTokens = 1024;
     double defaultTemperature = 0.6;
     size_t maxBodyBytes = 65536;
@@ -41,6 +49,9 @@ struct ServerOptions {
     std::chrono::milliseconds drainTimeout{2000};
     // Opt-in CPU ledger observation. Zero leaves the original report/traffic unchanged.
     std::chrono::milliseconds memorySampleInterval{0};
+    bool persistentConfigLoaded = false;
+    bool hasInitialSavedConfig = false;
+    PersistentServerConfig initialSavedConfig;
 };
 
 // A local HTTP/1.1 text service. Device code is confined to the independently

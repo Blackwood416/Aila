@@ -201,6 +201,7 @@ add_custom_command(
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpServer.cpp"
+    "${AILA_REPO_ROOT}/src/server/ServerConfig.cpp"
     "${AILA_WEBUI_GENERATED_HPP}"
     "${AILA_WEBUI_GENERATED_CPP}")
 target_include_directories(AilaServer PRIVATE "${AILA_WEBUI_OUTPUT_DIR}")

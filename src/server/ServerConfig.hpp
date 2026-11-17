@@ -1,0 +1,123 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+namespace Json {
+class Value;
+}
+
+namespace aila::server {
+
+struct ChatSettings;
+struct ServerOptions;
+
+struct ImmediateConfig {
+    std::string modelId = "qwen3";
+    double defaultTemperature = 0.6;
+    uint32_t maxNewTokens = 1024;
+    uint64_t maxBodyBytes = 65536;
+    uint64_t maxOutputBytes = 262144;
+    uint64_t requestTimeoutMs = 120000;
+    uint64_t streamStallMs = 5000;
+    uint64_t streamBufferBytes = 65536;
+
+    bool operator==(const ImmediateConfig& other) const noexcept;
+    bool operator!=(const ImmediateConfig& other) const noexcept { return !(*this == other); }
+};
+
+struct RestartRequiredConfig {
+    std::string model;
+    std::string backend = "qwen3_nf4";
+    std::string kvType = "auto";
+    std::string host = "127.0.0.1";
+    uint16_t port = 8080;
+    bool enableWebUi = true;
+    uint32_t context = 4096;
+    uint32_t prefillChunkSize = 512;
+    uint32_t sessions = 4;
+    uint32_t decodeBatchSize = 1;
+    bool reuseSessions = false;
+    std::string mtp = "auto";
+    uint32_t mtpMaxContext = 32768;
+    bool warmup = true;
+    uint64_t memorySampleMs = 0;
+    uint64_t maxDeviceBytes = 0;
+    uint64_t maxPinnedHostBytes = 0;
+    uint64_t maxSessionHostBytes = 0;
+
+    bool operator==(const RestartRequiredConfig& other) const noexcept;
+    bool operator!=(const RestartRequiredConfig& other) const noexcept { return !(*this == other); }
+};
+
+struct PersistentServerConfig {
+    ImmediateConfig immediate;
+    RestartRequiredConfig restartRequired;
+};
+
+struct ConfigPresence {
+    bool modelId = false;
+    bool defaultTemperature = false;
+    bool maxNewTokens = false;
+    bool maxBodyBytes = false;
+    bool maxOutputBytes = false;
+    bool requestTimeoutMs = false;
+    bool streamStallMs = false;
+    bool streamBufferBytes = false;
+
+    bool model = false;
+    bool backend = false;
+    bool kvType = false;
+    bool host = false;
+    bool port = false;
+    bool enableWebUi = false;
+    bool context = false;
+    bool prefillChunkSize = false;
+    bool sessions = false;
+    bool decodeBatchSize = false;
+    bool reuseSessions = false;
+    bool mtp = false;
+    bool mtpMaxContext = false;
+    bool warmup = false;
+    bool memorySampleMs = false;
+    bool maxDeviceBytes = false;
+    bool maxPinnedHostBytes = false;
+    bool maxSessionHostBytes = false;
+};
+
+std::filesystem::path DefaultConfigPath();
+bool IsValidModelId(std::string_view value) noexcept;
+bool IsValidHost(std::string_view value) noexcept;
+bool IsValidBackend(std::string_view value) noexcept;
+bool IsValidKvType(std::string_view value) noexcept;
+bool IsValidMtpMode(std::string_view value) noexcept;
+bool IsValidTemperature(double value) noexcept;
+bool IsValidMemorySampleMs(uint64_t value) noexcept;
+
+Json::Value ParseStrictConfigJson(std::string_view body);
+void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);
+void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
+                      uint32_t maxNewTokensCeiling, bool allowEmptyModel,
+                      ConfigPresence* presence = nullptr);
+void LoadConfigFile(const std::filesystem::path& path, PersistentServerConfig& target,
+                    ConfigPresence& presence);
+void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentServerConfig& config);
+
+Json::Value ToJson(const ImmediateConfig& config);
+Json::Value ToJson(const RestartRequiredConfig& config);
+Json::Value ToJson(const PersistentServerConfig& config);
+Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
+                                  bool persistentLoaded,
+                                  bool restartPending,
+                                  const PersistentServerConfig& active,
+                                  const PersistentServerConfig& saved,
+                                  uint32_t maxNewTokensCeiling,
+                                  uint32_t contextTokens);
+
+ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
+RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);
+void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat);
+
+} // namespace aila::server

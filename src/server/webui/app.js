@@ -30,12 +30,23 @@
     settings: { ...DEFAULT_SETTINGS },
     server: {
       modelId: 'qwen3',
+      backend: 'qwen3_nf4',
+      kvType: 'bf16',
+      host: '127.0.0.1',
+      port: 8080,
       contextLength: 4096,
       maxCompletionTokens: 1024,
+      maxNewTokensCeiling: 4095,
       maxSessions: 4,
       maxDecodeBatchSize: 1,
-      backend: 'qwen3_nf4',
+      reuseSessions: false,
+      defaultTemperature: 0.6,
+      prefillChunkSize: 512,
+      restartPending: false,
+      status: 'connecting',
+      activeRequests: 0,
     },
+    configData: null,
     activeStreams: new Map(), // sessionId -> { abortController, assistantMsg, thinkTimer }
     editIndex: null,
     viewMode: 'single', // 'single' | 'grid'
@@ -43,6 +54,7 @@
     paneSessionIds: [],
     healthTimer: null,
     lastHealth: null,
+    healthReachable: false,
   };
 
   function uid() {
@@ -158,18 +170,19 @@
 
   function syncSettingsInputs() {
     clampSettings();
-    $('param-system').value = state.settings.systemPrompt || '';
+    const active = document.activeElement;
+    if (active !== $('param-system')) $('param-system').value = state.settings.systemPrompt || '';
     $('param-thinking').checked = Boolean(state.settings.enableThinking);
-    $('param-thinking-budget').value = state.settings.maxThinkingTokens;
+    if (active !== $('param-thinking-budget')) $('param-thinking-budget').value = state.settings.maxThinkingTokens;
     $('param-max-tokens').max = String(state.server.maxCompletionTokens);
-    $('param-max-tokens').value = state.settings.maxTokens;
+    if (active !== $('param-max-tokens')) $('param-max-tokens').value = state.settings.maxTokens;
     $('param-max-limit').textContent = '(1–' + state.server.maxCompletionTokens + ')';
-    $('param-temperature').value = state.settings.temperature;
+    if (active !== $('param-temperature')) $('param-temperature').value = state.settings.temperature;
     $('val-temperature').textContent = Number(state.settings.temperature).toFixed(2);
-    $('param-top-p').value = state.settings.topP;
+    if (active !== $('param-top-p')) $('param-top-p').value = state.settings.topP;
     $('val-top-p').textContent = Number(state.settings.topP).toFixed(2);
-    $('param-top-k').value = state.settings.topK;
-    $('param-rep-penalty').value = state.settings.repetitionPenalty;
+    if (active !== $('param-top-k')) $('param-top-k').value = state.settings.topK;
+    if (active !== $('param-rep-penalty')) $('param-rep-penalty').value = state.settings.repetitionPenalty;
   }
 
   function readSettingsFromInputs() {
@@ -185,6 +198,7 @@
     $('val-temperature').textContent = state.settings.temperature.toFixed(2);
     $('val-top-p').textContent = state.settings.topP.toFixed(2);
     saveState();
+    updateModelUi();
   }
 
   function splitInlineThink(content) {
@@ -218,8 +232,19 @@
     return { reasoning, content, thinkingActive };
   }
 
+  function translateStatus(raw) {
+    if (!raw) return t('status_offline');
+    const key = 'status_' + String(raw).toLowerCase();
+    const translated = t(key);
+    return translated === key ? String(raw) : translated;
+  }
+
+  function formatDurationSec(ms) {
+    return ((Math.max(0, Number(ms) || 0)) / 1000).toFixed(1);
+  }
+
   function formatThinkHeader(msg, thinkingActive) {
-    const sec = ((msg.thinkMs || 0) / 1000).toFixed(1);
+    const sec = formatDurationSec(msg.thinkMs || 0);
     if (thinkingActive) {
       return '<span class="pulse-dot"></span><span>' + esc(t('thinkingLiveFmt', { sec })) + '</span>';
     }
@@ -243,41 +268,159 @@
     });
   }
 
-  function buildAssistantInnerHtml(msg, idx, isLast, isLive, sessionStreaming, compact) {
+  function formatHeaderMetrics(msg, isLive) {
+    const elapsedMs = isLive && msg.startedAtPerf ? (performance.now() - msg.startedAtPerf) : (msg.genMs || 0);
+    const parts = [];
+    if (elapsedMs > 0) parts.push(formatDurationSec(elapsedMs) + 's');
+    if (msg.usage && msg.usage.completion_tokens > 0 && elapsedMs > 0) {
+      parts.push((msg.usage.completion_tokens / (elapsedMs / 1000)).toFixed(1) + ' tok/s');
+    }
+    return parts.join(' · ');
+  }
+
+  function ensureAssistantShell(el, idx) {
+    let bubble = el.querySelector(':scope > .msg-bubble');
+    if (bubble) return bubble;
+    el.innerHTML =
+      '<div class="msg-bubble">' +
+      '<div class="msg-header">' +
+      '<div class="msg-header-left">' +
+      '<span class="msg-role-badge"></span>' +
+      '<span class="msg-model-name"></span>' +
+      '<span class="msg-live-pill hidden"><span class="pulse-dot"></span><span class="msg-live-text"></span></span>' +
+      '</div>' +
+      '<div class="msg-header-right"></div>' +
+      '</div>' +
+      '<div class="msg-content"></div>' +
+      '<div class="msg-error hidden"></div>' +
+      '</div>' +
+      '<div class="msg-footer"></div>';
+    el.dataset.idx = String(idx);
+    return el.querySelector(':scope > .msg-bubble');
+  }
+
+  function syncAssistantElement(el, msg, idx, isLast, isLive, sessionStreaming, compact) {
+    el.dataset.idx = String(idx);
+    const bubble = ensureAssistantShell(el, idx);
     const { reasoning, content, thinkingActive } = getMessageParts(msg, isLive);
-    let html = '<div class="msg-bubble">';
+
+    const roleBadge = bubble.querySelector('.msg-role-badge');
+    const roleLabel = t('assistantBadge');
+    if (roleBadge.textContent !== roleLabel) roleBadge.textContent = roleLabel;
+
+    const modelEl = bubble.querySelector('.msg-model-name');
+    const modelName = msg.model || state.server.modelId || '';
+    if (modelEl.textContent !== modelName) modelEl.textContent = modelName;
+
+    const livePill = bubble.querySelector('.msg-live-pill');
+    livePill.classList.toggle('hidden', !isLive);
+    if (isLive) {
+      const liveText = thinkingActive
+        ? t('thinkingLiveFmt', { sec: formatDurationSec(msg.thinkMs || 0) })
+        : t('generating');
+      const liveTextEl = livePill.querySelector('.msg-live-text');
+      if (liveTextEl.textContent !== liveText) liveTextEl.textContent = liveText;
+    }
+
+    const headerRight = bubble.querySelector('.msg-header-right');
+    const headerMeta = formatHeaderMetrics(msg, isLive);
+    if (headerRight.textContent !== headerMeta) headerRight.textContent = headerMeta;
+
+    const contentEl = bubble.querySelector(':scope > .msg-content');
+    let box = bubble.querySelector(':scope > .thinking-box');
     if (reasoning || thinkingActive) {
       const expanded = msg.thinkExpanded !== undefined ? msg.thinkExpanded : thinkingActive;
-      html += '<div class="thinking-box" data-msg-idx="' + idx + '">' +
-        '<button class="thinking-toggle" type="button">' +
-        '<span class="thinking-label">' + formatThinkHeader(msg, thinkingActive) + '</span>' +
-        '<span>' + esc(t(expanded ? 'hide' : 'show')) + '</span>' +
-        '</button>' +
-        '<div class="thinking-body' + (expanded ? '' : ' hidden') + '">' + esc(reasoning) + '</div>' +
-        '</div>';
-    }
-    if (content) {
-      html += '<div class="msg-content">' + renderMd(content) + '</div>';
-    } else if (isLive && !reasoning) {
-      html += '<div class="msg-content muted">' + esc(t('generating')) + '</div>';
-    } else {
-      html += '<div class="msg-content"></div>';
-    }
-    if (msg.error) {
-      html += '<div class="msg-error">' + esc(msg.error) + '</div>';
-    }
-    html += '</div><div class="msg-footer">';
-    if (!isLive) {
-      html += '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>';
-      if (!compact && isLast && !sessionStreaming) {
-        html += '<button class="btn btn-ghost btn-xs regen-btn" type="button">' + esc(t('regenerate')) + '</button>';
+      if (!box) {
+        box = document.createElement('div');
+        box.className = 'thinking-box';
+        box.innerHTML =
+          '<button class="thinking-toggle" type="button">' +
+          '<span class="thinking-label"></span>' +
+          '<span class="thinking-toggle-action"></span>' +
+          '</button>' +
+          '<div class="thinking-body" tabindex="0"></div>';
+        bubble.insertBefore(box, contentEl);
       }
-      if (msg.stopped) html += '<span class="muted">' + esc(t('stopped')) + '</span>';
-      const usageLine = formatUsageLine(msg);
-      if (usageLine) html += '<span class="muted">' + esc(usageLine) + '</span>';
+      box.dataset.msgIdx = String(idx);
+
+      const labelEl = box.querySelector('.thinking-label');
+      const labelHtml = formatThinkHeader(msg, thinkingActive);
+      if (labelEl._lastHtml !== labelHtml) {
+        labelEl._lastHtml = labelHtml;
+        labelEl.innerHTML = labelHtml;
+      }
+
+      const toggleActionEl = box.querySelector('.thinking-toggle-action');
+      const toggleLabel = t(expanded ? 'hide' : 'show');
+      if (toggleActionEl.textContent !== toggleLabel) toggleActionEl.textContent = toggleLabel;
+
+      const bodyEl = box.querySelector('.thinking-body');
+      const wasHidden = bodyEl.classList.contains('hidden');
+      const stickToBottom = !wasHidden && (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 24);
+      bodyEl.classList.toggle('hidden', !expanded);
+
+      const prevText = bodyEl._renderedText || '';
+      if (reasoning !== prevText) {
+        if (
+          prevText.length > 0 &&
+          reasoning.startsWith(prevText) &&
+          bodyEl.firstChild &&
+          bodyEl.firstChild.nodeType === Node.TEXT_NODE &&
+          bodyEl.childNodes.length === 1
+        ) {
+          bodyEl.firstChild.appendData(reasoning.slice(prevText.length));
+        } else {
+          bodyEl.textContent = reasoning;
+        }
+        bodyEl._renderedText = reasoning;
+      }
+
+      if (expanded && (stickToBottom || wasHidden)) {
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+      }
+    } else if (box) {
+      box.remove();
     }
-    html += '</div>';
-    return html;
+
+    const contentKey = content ? ('md:' + content) : (isLive && !reasoning ? 'gen' : 'empty');
+    if (contentEl._contentKey !== contentKey) {
+      contentEl._contentKey = contentKey;
+      if (content) {
+        contentEl.className = 'msg-content';
+        contentEl.innerHTML = renderMd(content);
+      } else if (isLive && !reasoning) {
+        contentEl.className = 'msg-content muted';
+        contentEl.textContent = t('generating');
+      } else {
+        contentEl.className = 'msg-content';
+        contentEl.innerHTML = '';
+      }
+    }
+
+    const errEl = bubble.querySelector(':scope > .msg-error');
+    if (msg.error) {
+      errEl.classList.remove('hidden');
+      if (errEl.textContent !== msg.error) errEl.textContent = msg.error;
+    } else {
+      errEl.classList.add('hidden');
+      if (errEl.textContent) errEl.textContent = '';
+    }
+
+    const footerEl = el.querySelector(':scope > .msg-footer');
+    let footerHtml = '';
+    if (!isLive) {
+      footerHtml += '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>';
+      if (!compact && isLast && !sessionStreaming) {
+        footerHtml += '<button class="btn btn-ghost btn-xs regen-btn" type="button">' + esc(t('regenerate')) + '</button>';
+      }
+      if (msg.stopped) footerHtml += '<span class="muted">' + esc(t('stopped')) + '</span>';
+      const usageLine = formatUsageLine(msg);
+      if (usageLine) footerHtml += '<span class="muted">' + esc(usageLine) + '</span>';
+    }
+    if (footerEl._footerHtml !== footerHtml) {
+      footerEl._footerHtml = footerHtml;
+      footerEl.innerHTML = footerHtml;
+    }
   }
 
   function renderSessionMessagesInto(container, session, compact) {
@@ -299,7 +442,7 @@
             : '') +
           '</div>';
       } else {
-        el.innerHTML = buildAssistantInnerHtml(msg, idx, isLast, isLive, sessionStreaming, compact);
+        syncAssistantElement(el, msg, idx, isLast, isLive, sessionStreaming, compact);
       }
       container.appendChild(el);
     });
@@ -405,19 +548,27 @@
     }
   }
 
-  function updateLiveAssistantDom(sessionId) {
+  function isThinkingBodyFocused(msgEl) {
+    const active = document.activeElement;
+    return Boolean(active && msgEl && msgEl.contains(active) && active.classList.contains('thinking-body'));
+  }
+
+  function updateAssistantDomForSession(sessionId, isLive) {
     const session = getSessionById(sessionId);
     if (!session || !session.messages.length) return;
     const idx = session.messages.length - 1;
     const msg = session.messages[idx];
+    const sessionStreaming = isSessionStreaming(sessionId);
 
     if (state.viewMode === 'single' && sessionId === state.activeId) {
       const el = $('chat-messages').querySelector('.msg[data-idx="' + idx + '"]');
       if (el) {
         const scrollEl = $('chat-scroll');
         const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
-        el.innerHTML = buildAssistantInnerHtml(msg, idx, true, true, true, false);
-        if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
+        syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming, false);
+        if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
       }
     }
 
@@ -429,8 +580,49 @@
         const el = msgBox && msgBox.querySelector('.msg[data-idx="' + idx + '"]');
         if (el) {
           const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 80;
-          el.innerHTML = buildAssistantInnerHtml(msg, idx, true, true, true, true);
-          if (nearBottom) msgBox.scrollTop = msgBox.scrollHeight;
+          syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming, true);
+          if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+            msgBox.scrollTop = msgBox.scrollHeight;
+          }
+        }
+      }
+    }
+  }
+
+  function updateLiveAssistantDom(sessionId) {
+    updateAssistantDomForSession(sessionId, true);
+  }
+
+  function updateConcurrentPaneChrome(sessionId) {
+    if (state.viewMode !== 'grid') return;
+    const panes = $('concurrent-grid').querySelectorAll('.concurrent-pane');
+    for (const pane of panes) {
+      if (pane.dataset.sessionId !== sessionId) continue;
+      const live = isSessionStreaming(sessionId);
+      pane.classList.toggle('is-streaming', live);
+      const clearBtn = pane.querySelector('.pane-clear-btn');
+      if (clearBtn) clearBtn.disabled = live;
+      const left = pane.querySelector('.pane-header-left');
+      if (left) {
+        const existingDot = left.querySelector('.pulse-dot');
+        const existingBadge = left.querySelector('.pane-live-badge');
+        if (live && !existingDot) {
+          left.insertAdjacentHTML('beforeend', '<span class="pulse-dot"></span><span class="muted pane-live-badge">' + esc(t('streamingBadge')) + '</span>');
+        } else if (!live) {
+          if (existingDot) existingDot.remove();
+          if (existingBadge) existingBadge.remove();
+        }
+      }
+      const footer = pane.querySelector('.pane-composer');
+      if (footer) {
+        const oldBtn = footer.querySelector('.pane-send-btn, .pane-stop-btn');
+        if (oldBtn) {
+          const nextBtn = document.createElement('button');
+          nextBtn.type = 'button';
+          nextBtn.dataset.sessionId = sessionId;
+          nextBtn.className = live ? 'btn btn-danger btn-xs pane-stop-btn' : 'btn btn-primary btn-xs pane-send-btn';
+          nextBtn.textContent = t(live ? 'stop' : 'send');
+          oldBtn.replaceWith(nextBtn);
         }
       }
     }
@@ -462,6 +654,7 @@
       renderConcurrentGrid();
     }
     renderComposerState();
+    updateModelUi();
   }
 
   function setEditMode(idx) {
@@ -517,15 +710,34 @@
 
   function updateThinkingLabels(sessionId, assistantMsg) {
     const html = formatThinkHeader(assistantMsg, true);
+    const liveThinkText = t('thinkingLiveFmt', { sec: formatDurationSec(assistantMsg.thinkMs || 0) });
+    const headerMeta = formatHeaderMetrics(assistantMsg, true);
+    const updateContainer = (container) => {
+      if (!container) return;
+      const msgEl = container.querySelector('.msg:last-child');
+      if (!msgEl) return;
+      const label = msgEl.querySelector('.thinking-label');
+      if (label && label._lastHtml !== html) {
+        label._lastHtml = html;
+        label.innerHTML = html;
+      }
+      const liveTextEl = msgEl.querySelector('.msg-live-text');
+      if (liveTextEl && assistantMsg.thinkingActive && liveTextEl.textContent !== liveThinkText) {
+        liveTextEl.textContent = liveThinkText;
+      }
+      const headerRight = msgEl.querySelector('.msg-header-right');
+      if (headerRight && headerRight.textContent !== headerMeta) {
+        headerRight.textContent = headerMeta;
+      }
+    };
     if (state.viewMode === 'single' && sessionId === state.activeId) {
-      const label = $('chat-messages').querySelector('.msg:last-child .thinking-label');
-      if (label) label.innerHTML = html;
+      updateContainer($('chat-messages'));
     }
     if (state.viewMode === 'grid') {
       for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
-        if (pane.dataset.sessionId !== sessionId) continue;
-        const label = pane.querySelector('.pane-messages .msg:last-child .thinking-label');
-        if (label) label.innerHTML = html;
+        if (pane.dataset.sessionId === sessionId) {
+          updateContainer(pane.querySelector('.pane-messages'));
+        }
       }
     }
   }
@@ -548,10 +760,12 @@
     const assistantMsg = {
       id: uid(),
       role: 'assistant',
+      model: state.server.modelId,
       content: '',
       reasoning: '',
       thinkMs: 0,
       genMs: 0,
+      startedAtPerf: startedAt,
       thinkingActive: false,
       thinkExpanded: undefined,
       usage: null,
@@ -565,9 +779,16 @@
       abortController: new AbortController(),
       assistantMsg,
       thinkTimer: null,
+      liveTimer: null,
     };
     state.activeStreams.set(session.id, streamCtx);
     renderAll();
+    scheduleHealthPoll();
+    setTimeout(() => refreshHealth(), 150);
+
+    streamCtx.liveTimer = setInterval(() => {
+      updateThinkingLabels(session.id, assistantMsg);
+    }, 200);
 
     let thinkStartedAt = null;
     const stopThinkTimer = () => {
@@ -664,11 +885,21 @@
     } finally {
       finishThinking();
       stopThinkTimer();
+      if (streamCtx.liveTimer) {
+        clearInterval(streamCtx.liveTimer);
+        streamCtx.liveTimer = null;
+      }
       assistantMsg.genMs = Math.max(1, performance.now() - startedAt);
+      delete assistantMsg.startedAtPerf;
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
       saveState();
-      renderAll();
+      updateAssistantDomForSession(session.id, false);
+      renderSessions();
+      renderComposerState();
+      updateConcurrentPaneChrome(session.id);
+      updateModelUi();
+      scheduleHealthPoll();
       refreshHealth();
     }
   }
@@ -756,14 +987,19 @@
 
     let html = '<div class="health-grid">';
     html += '<div class="health-card"><h3>' + esc(t('cardModel')) + '</h3>' +
-      kvRow(t('lblStatus'), h.status) +
+      kvRow(t('lblStatus'), translateStatus(h.status)) +
       kvRow(t('lblModel'), h.model) +
       kvRow(t('lblBackend'), h.backend) +
+      kvRow(t('lblKvType'), h.kv_type || state.server.kvType) +
+      kvRow(t('lblListenAddr'), (h.host || state.server.host) + ':' + (h.port ?? state.server.port)) +
       kvRow(t('lblContextTokens'), h.context_tokens) +
       kvRow(t('lblMaxNewTokens'), h.max_new_tokens) +
+      kvRow(t('lblPrefillChunk'), h.prefill_chunk_size ?? state.server.prefillChunkSize) +
+      kvRow(t('lblDefaultTemp'), h.default_temperature ?? state.server.defaultTemperature) +
       kvRow(t('lblMaxSessions'), h.max_sessions ?? state.server.maxSessions) +
       kvRow(t('lblDecodeBatch'), h.max_decode_batch_size) +
-      kvRow(t('lblActiveRequests'), h.active_requests) + '</div>';
+      kvRow(t('lblActiveRequests'), h.active_requests) +
+      kvRow(t('lblRestartPending'), h.restart_pending ? t('yes') : t('no')) + '</div>';
 
     html += '<div class="health-card"><h3>' + esc(t('cardPrefix')) + '</h3>' +
       kvRow(t('lblEnabled'), pc.enabled ? t('yes') : t('no')) +
@@ -775,7 +1011,8 @@
       kvRow(t('lblModelResident'), formatBytes(mem.model_resident_device_bytes_at_load)) +
       kvRow(t('lblSessionDevResv'), formatBytes(mem.session_device_reservation_bytes)) +
       kvRow(t('lblSessionHostResv'), formatBytes(mem.session_host_reservation_bytes)) +
-      kvRow(t('lblMaxDeviceBytes'), mem.max_device_bytes ? formatBytes(mem.max_device_bytes) : t('unlimited'));
+      kvRow(t('lblMaxDeviceBytes'), mem.max_device_bytes ? formatBytes(mem.max_device_bytes) : t('unlimited')) +
+      kvRow(t('lblMemorySampleMs'), (h.memory_sample_ms || 0) > 0 ? (h.memory_sample_ms + ' ms') : t('memorySamplingDisabled'));
     if (rm && rm.memory) {
       html += kvRow(t('lblLiveDevice'), formatBytes(rm.memory.device_bytes)) +
         kvRow(t('lblPeakDevice'), formatBytes(rm.memory.peak_device_bytes));
@@ -796,10 +1033,32 @@
       kvRow(t('lblConnActive'), conn.active ?? 0) +
       kvRow(t('lblConnAccepted'), conn.accepted ?? 0) +
       kvRow(t('lblPeakPending'), formatBytes(tr.peak_pending_bytes ?? 0)) +
-      kvRow(t('lblPauseTicks'), tr.pause_ticks ?? 0) + '</div>';
+      kvRow(t('lblPauseTicks'), tr.pause_ticks ?? 0) +
+      kvRow(t('lblMaxBodyBytes'), formatBytes(h.max_body_bytes ?? 0)) +
+      kvRow(t('lblMaxOutputBytes'), formatBytes(h.max_output_bytes ?? 0)) +
+      kvRow(t('lblRequestTimeoutMs'), (h.request_timeout_ms ?? 0) + ' ms') +
+      kvRow(t('lblStreamStallMs'), (h.stream_stall_ms ?? 0) + ' ms') + '</div>';
     html += '</div>';
 
+    const activeDetail = Array.isArray(h.active_requests_detail) ? h.active_requests_detail : [];
+    html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('activeRequestsTitle')) + '</h3>';
+    html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
+      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th>' + esc(t('colCachedPrompt')) +
+      '</th><th>' + esc(t('colPeakPending')) + '</th><th>' + esc(t('colPauses')) + '</th>' +
+      '</tr></thead><tbody>';
+    if (!activeDetail.length) {
+      html += '<tr><td colspan="5" class="muted">' + esc(t('noActiveRequests')) + '</td></tr>';
+    } else {
+      for (const r of activeDetail) {
+        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td>' +
+          esc(r.cached_prompt_tokens ?? 0) + '</td><td>' + esc(formatBytes(r.peak_pending_bytes ?? 0)) +
+          '</td><td>' + esc(r.pause_ticks ?? 0) + '</td></tr>';
+      }
+    }
+    html += '</tbody></table></div>';
+
     const recent = Array.isArray(h.recent_requests) ? h.recent_requests.slice().reverse() : [];
+    html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('recentRequestsTitle')) + '</h3>';
     html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
       '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th>' + esc(t('colGenerated')) +
       '</th><th>' + esc(t('colCachedPrompt')) + '</th><th>' + esc(t('colPeakPending')) + '</th><th>' + esc(t('colPauses')) + '</th>' +
@@ -808,7 +1067,7 @@
       html += '<tr><td colspan="6" class="muted">' + esc(t('noCompletedRequests')) + '</td></tr>';
     } else {
       for (const r of recent) {
-        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.status) + '</td><td>' +
+        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td>' +
           esc(r.generated_tokens ?? '-') + '</td><td>' + esc(r.cached_prompt_tokens ?? 0) +
           '</td><td>' + esc(formatBytes(r.peak_pending_bytes ?? 0)) + '</td><td>' + esc(r.pause_ticks ?? 0) + '</td></tr>';
       }
@@ -817,50 +1076,136 @@
     $('health-body').innerHTML = html;
   }
 
-  function updateModelUi() {
-    $('model-badge').textContent = state.server.modelId;
-    $('context-hint').textContent = t('contextHintFmt', {
-      ctx: state.server.contextLength,
-      gen: state.server.maxCompletionTokens,
-      sessions: state.server.maxSessions,
-      batch: state.server.maxDecodeBatchSize,
-    });
-    $('empty-model-meta').textContent = t('emptyMetaFmt', {
-      model: state.server.modelId,
-      ctx: state.server.contextLength,
-      sessions: state.server.maxSessions,
-      batch: state.server.maxDecodeBatchSize,
-    });
-    syncSettingsInputs();
+  function activeSessionStats() {
+    const session = getActiveSession();
+    if (!session || !Array.isArray(session.messages)) return { turns: 0, chars: 0 };
+    let turns = 0;
+    let chars = 0;
+    for (const m of session.messages) {
+      if (m.role === 'user') turns++;
+      if (m.content) chars += String(m.content).length;
+      if (m.reasoning) chars += String(m.reasoning).length;
+    }
+    return { turns, chars };
   }
 
-  async function refreshHealth() {
+  function updateHealthPillDisplay() {
     const pill = $('health-pill');
-    try {
-      const resp = await fetch('/health');
-      const data = await resp.json();
-      state.lastHealth = data;
-      if (data.max_sessions) state.server.maxSessions = Number(data.max_sessions) || state.server.maxSessions;
-      if (data.max_decode_batch_size) state.server.maxDecodeBatchSize = Number(data.max_decode_batch_size) || 1;
-      if (data.backend) state.server.backend = data.backend;
-      const ok = resp.ok && data.status === 'ok';
+    const h = state.lastHealth;
+    if (!state.healthReachable || !h) {
+      pill.classList.remove('ok');
+      pill.classList.add('err');
+      $('health-pill-text').textContent = state.lastHealth === null && state.server.status === 'connecting'
+        ? t('healthConnecting')
+        : t('healthOffline');
+    } else {
+      const ok = h.status === 'ok';
       pill.classList.toggle('ok', ok);
       pill.classList.toggle('err', !ok);
       $('health-pill-text').textContent = t('healthActiveFmt', {
-        status: data.status,
-        active: data.active_requests ?? 0,
+        status: translateStatus(h.status),
+        active: h.active_requests ?? 0,
         max: state.server.maxSessions,
       });
+    }
+    const pending = Boolean(state.server.restartPending);
+    $('health-restart-tag').classList.toggle('hidden', !pending);
+    $('config-restart-dot').classList.toggle('hidden', !pending);
+  }
+
+  function updateModelUi() {
+    $('model-badge').textContent = state.server.modelId;
+    const stats = activeSessionStats();
+    const liveStatus = state.healthReachable
+      ? translateStatus(state.server.status)
+      : (state.server.status === 'connecting' ? t('healthConnecting') : t('status_offline'));
+    $('context-hint').textContent = t('contextHintFmt', {
+      model: state.server.modelId,
+      backend: state.server.backend,
+      kv: state.server.kvType,
+      ctx: state.server.contextLength,
+      userGen: state.settings.maxTokens,
+      serverGen: state.server.maxCompletionTokens,
+      active: state.server.activeRequests ?? 0,
+      sessions: state.server.maxSessions,
+      batch: state.server.maxDecodeBatchSize,
+      cache: t(state.server.reuseSessions ? 'cacheOn' : 'cacheOff'),
+      turns: stats.turns,
+      chars: stats.chars,
+      status: liveStatus,
+      pending: state.server.restartPending ? t('pendingRestartSuffix') : '',
+    });
+    $('empty-model-meta').textContent = t('emptyMetaFmt', {
+      model: state.server.modelId,
+      backend: state.server.backend,
+      kv: state.server.kvType,
+      ctx: state.server.contextLength,
+      sessions: state.server.maxSessions,
+      batch: state.server.maxDecodeBatchSize,
+    });
+    const concInfo = $('concurrent-server-info');
+    if (concInfo) {
+      concInfo.textContent = t('concurrentInfoFmt', {
+        sessions: state.server.maxSessions,
+        batch: state.server.maxDecodeBatchSize,
+      });
+    }
+    syncSettingsInputs();
+    updateHealthPillDisplay();
+  }
+
+  function applyHealthSnapshot(data, ok) {
+    state.lastHealth = data;
+    state.healthReachable = Boolean(ok || data);
+    if (data) {
+      state.server.status = data.status || 'ok';
+      if (data.model) state.server.modelId = data.model;
+      if (data.backend) state.server.backend = data.backend;
+      if (data.kv_type) state.server.kvType = data.kv_type;
+      if (data.host) state.server.host = data.host;
+      if (data.port) state.server.port = Number(data.port) || state.server.port;
+      if (data.context_tokens) state.server.contextLength = Number(data.context_tokens) || state.server.contextLength;
+      if (data.max_new_tokens) state.server.maxCompletionTokens = Number(data.max_new_tokens) || state.server.maxCompletionTokens;
+      if (data.prefill_chunk_size) state.server.prefillChunkSize = Number(data.prefill_chunk_size) || state.server.prefillChunkSize;
+      if (data.default_temperature !== undefined) state.server.defaultTemperature = Number(data.default_temperature);
+      if (data.max_sessions) state.server.maxSessions = Number(data.max_sessions) || state.server.maxSessions;
+      if (data.max_decode_batch_size) state.server.maxDecodeBatchSize = Number(data.max_decode_batch_size) || 1;
+      if (data.prefix_cache && data.prefix_cache.enabled !== undefined) {
+        state.server.reuseSessions = Boolean(data.prefix_cache.enabled);
+      }
+      state.server.activeRequests = Number(data.active_requests) || 0;
+      state.server.restartPending = Boolean(data.restart_pending);
+    }
+  }
+
+  async function refreshHealth() {
+    try {
+      const resp = await fetch('/health');
+      const data = await resp.json();
+      applyHealthSnapshot(data, resp.ok && data.status === 'ok');
+      updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) {
         $('health-updated-at').textContent = t('healthUpdatedFmt', { time: new Date().toLocaleTimeString() });
         renderHealthModal(data);
       }
     } catch {
-      pill.classList.remove('ok');
-      pill.classList.add('err');
-      $('health-pill-text').textContent = t('healthOffline');
+      state.healthReachable = false;
+      state.server.status = 'offline';
+      updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) renderHealthModal(null);
     }
+  }
+
+  function scheduleHealthPoll() {
+    if (state.healthTimer) {
+      clearInterval(state.healthTimer);
+      state.healthTimer = null;
+    }
+    const modalOpen = !$('health-modal').classList.contains('hidden');
+    const streaming = anyStreaming();
+    if (document.hidden && !modalOpen && !streaming) return;
+    const intervalMs = (modalOpen || streaming) ? 1000 : 4000;
+    state.healthTimer = setInterval(refreshHealth, intervalMs);
   }
 
   async function loadModelInfo() {
@@ -880,10 +1225,215 @@
   function openHealthModal(open) {
     const modal = $('health-modal');
     modal.classList.toggle('hidden', !open);
-    if (state.healthTimer) { clearInterval(state.healthTimer); state.healthTimer = null; }
+    if (open) refreshHealth();
+    scheduleHealthPoll();
+  }
+
+  function applyConfigSnapshot(cfg) {
+    if (!cfg || !cfg.active) return;
+    state.configData = cfg;
+    const imm = cfg.active.immediate || {};
+    const rr = cfg.active.restart_required || {};
+    if (imm.model_id) state.server.modelId = imm.model_id;
+    if (imm.max_new_tokens) state.server.maxCompletionTokens = Number(imm.max_new_tokens) || state.server.maxCompletionTokens;
+    if (imm.default_temperature !== undefined) state.server.defaultTemperature = Number(imm.default_temperature);
+    if (rr.backend) state.server.backend = rr.backend;
+    if (rr.context) state.server.contextLength = Number(rr.context) || state.server.contextLength;
+    if (rr.sessions) state.server.maxSessions = Number(rr.sessions) || state.server.maxSessions;
+    if (rr.decode_batch_size) state.server.maxDecodeBatchSize = Number(rr.decode_batch_size) || 1;
+    if (rr.reuse_sessions !== undefined) state.server.reuseSessions = Boolean(rr.reuse_sessions);
+    if (rr.prefill_chunk_size) state.server.prefillChunkSize = Number(rr.prefill_chunk_size) || state.server.prefillChunkSize;
+    if (cfg.limits && cfg.limits.max_new_tokens_ceiling) {
+      state.server.maxNewTokensCeiling = Number(cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling;
+    }
+    state.server.restartPending = Boolean(cfg.restart_pending);
+    updateModelUi();
+  }
+
+  function showConfigBanner(kind, message) {
+    const banner = $('config-banner');
+    if (!message) {
+      banner.className = 'config-banner hidden';
+      banner.textContent = '';
+      return;
+    }
+    banner.className = 'config-banner ' + kind;
+    banner.textContent = message;
+  }
+
+  function cfgInputField(section, key, type, labelKey, hintText, activeVal, savedVal, attrs = {}) {
+    const isPending = savedVal !== activeVal;
+    const id = 'cfg-' + section + '-' + key;
+    let control = '';
+    if (type === 'bool') {
+      control = '<label class="config-check-row"><span>' + esc(t(labelKey)) + '</span>' +
+        '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="bool" type="checkbox"' +
+        (savedVal ? ' checked' : '') + '></label>';
+    } else if (type === 'select') {
+      const opts = (attrs.options || []).map((opt) =>
+        '<option value="' + esc(opt) + '"' + (String(savedVal) === opt ? ' selected' : '') + '>' + esc(opt) + '</option>'
+      ).join('');
+      control = '<select id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="text">' + opts + '</select>';
+    } else {
+      const attrParts = [];
+      if (attrs.min !== undefined) attrParts.push('min="' + attrs.min + '"');
+      if (attrs.max !== undefined) attrParts.push('max="' + attrs.max + '"');
+      if (attrs.step !== undefined) attrParts.push('step="' + attrs.step + '"');
+      control = '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="' + type + '" type="' +
+        (type === 'int' || type === 'float' ? 'number' : 'text') + '" value="' + esc(String(savedVal ?? '')) + '" ' + attrParts.join(' ') + '>';
+    }
+
+    return '<div class="config-field' + (isPending ? ' is-pending' : '') + '">' +
+      '<div class="config-field-head"><span>' + esc(t(labelKey)) + '</span>' +
+      (isPending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
+      '</div>' +
+      control +
+      '<div class="config-field-hint">' + esc(hintText) +
+      (isPending ? ' · <strong>' + esc(t('cfgActiveValFmt', { val: String(activeVal) })) + '</strong>' : '') +
+      '</div></div>';
+  }
+
+  function renderConfigModal() {
+    const cfg = state.configData;
+    if (!cfg) return;
+    const actImm = (cfg.active && cfg.active.immediate) || {};
+    const savImm = (cfg.saved && cfg.saved.immediate) || actImm;
+    const actRr = (cfg.active && cfg.active.restart_required) || {};
+    const savRr = (cfg.saved && cfg.saved.restart_required) || actRr;
+    const ceiling = (cfg.limits && cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling || 1024;
+
+    $('config-path-line').textContent = t('configPathFmt', {
+      path: cfg.config_path || '',
+      loaded: t(cfg.persistent_loaded ? 'configLoadedYes' : 'configLoadedNo'),
+    });
+    $('config-restart-badge').classList.toggle('hidden', !cfg.restart_pending);
+
+    let html = '<section class="config-section">' +
+      '<div class="config-section-head"><div><h3>' + esc(t('cfgImmediateTitle')) + '</h3>' +
+      '<div class="muted">' + esc(t('cfgImmediateDesc')) + '</div></div>' +
+      '<span class="badge badge-ok">' + esc(t('cfgImmediateBadge')) + '</span></div>' +
+      '<div class="config-grid">' +
+      cfgInputField('immediate', 'model_id', 'text', 'cfgModelId', t('cfgModelIdHint'), actImm.model_id, savImm.model_id) +
+      cfgInputField('immediate', 'default_temperature', 'float', 'cfgDefaultTemp', t('cfgDefaultTempHint'), actImm.default_temperature, savImm.default_temperature, { min: 0, max: 2, step: 0.05 }) +
+      cfgInputField('immediate', 'max_new_tokens', 'int', 'cfgMaxNewTokens', t('cfgMaxNewTokensHint', { ceiling }), actImm.max_new_tokens, savImm.max_new_tokens, { min: 1, max: ceiling, step: 1 }) +
+      cfgInputField('immediate', 'max_body_bytes', 'int', 'cfgMaxBodyBytes', t('cfgMaxBodyBytesHint'), actImm.max_body_bytes, savImm.max_body_bytes, { min: 65536, max: 4194304, step: 1024 }) +
+      cfgInputField('immediate', 'max_output_bytes', 'int', 'cfgMaxOutputBytes', t('cfgMaxOutputBytesHint'), actImm.max_output_bytes, savImm.max_output_bytes, { min: 4096, max: 4194304, step: 1024 }) +
+      cfgInputField('immediate', 'request_timeout_ms', 'int', 'cfgRequestTimeoutMs', t('cfgRequestTimeoutMsHint'), actImm.request_timeout_ms, savImm.request_timeout_ms, { min: 1000, max: 600000, step: 1000 }) +
+      cfgInputField('immediate', 'stream_stall_ms', 'int', 'cfgStreamStallMs', t('cfgStreamStallMsHint'), actImm.stream_stall_ms, savImm.stream_stall_ms, { min: 100, max: 60000, step: 100 }) +
+      cfgInputField('immediate', 'stream_buffer_bytes', 'int', 'cfgStreamBufferBytes', t('cfgStreamBufferBytesHint'), actImm.stream_buffer_bytes, savImm.stream_buffer_bytes, { min: 32768, max: 1048576, step: 1024 }) +
+      '</div></section>';
+
+    html += '<section class="config-section">' +
+      '<div class="config-section-head"><div><h3>' + esc(t('cfgRestartTitle')) + '</h3>' +
+      '<div class="muted">' + esc(t('cfgRestartDesc')) + '</div></div>' +
+      '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
+      '<div class="config-grid">' +
+      cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4'] }) +
+      cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
+      cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
+      cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
+      cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
+      cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 262144, step: 64 }) +
+      cfgInputField('restart_required', 'prefill_chunk_size', 'int', 'cfgPrefillChunk', t('cfgPrefillChunkHint'), actRr.prefill_chunk_size, savRr.prefill_chunk_size, { min: 1, max: 8192, step: 64 }) +
+      cfgInputField('restart_required', 'sessions', 'int', 'cfgSessions', t('cfgSessionsHint'), actRr.sessions, savRr.sessions, { min: 1, max: 4, step: 1 }) +
+      cfgInputField('restart_required', 'decode_batch_size', 'int', 'cfgDecodeBatch', t('cfgDecodeBatchHint'), actRr.decode_batch_size, savRr.decode_batch_size, { min: 1, max: 4, step: 1 }) +
+      cfgInputField('restart_required', 'reuse_sessions', 'bool', 'cfgReuseSessions', t('cfgReuseSessionsHint'), actRr.reuse_sessions, savRr.reuse_sessions) +
+      cfgInputField('restart_required', 'mtp', 'select', 'cfgMtp', t('cfgMtpHint'), actRr.mtp, savRr.mtp, { options: ['auto', 'on', 'off'] }) +
+      cfgInputField('restart_required', 'mtp_max_context', 'int', 'cfgMtpMaxContext', t('cfgMtpMaxContextHint'), actRr.mtp_max_context, savRr.mtp_max_context, { min: 2, max: 262144, step: 1024 }) +
+      cfgInputField('restart_required', 'warmup', 'bool', 'cfgWarmup', t('cfgWarmupHint'), actRr.warmup, savRr.warmup) +
+      cfgInputField('restart_required', 'memory_sample_ms', 'int', 'cfgMemorySampleMs', t('cfgMemorySampleMsHint'), actRr.memory_sample_ms, savRr.memory_sample_ms, { min: 0, max: 60000, step: 100 }) +
+      cfgInputField('restart_required', 'max_device_bytes', 'int', 'cfgMaxDeviceBytes', t('cfgMaxDeviceBytesHint'), actRr.max_device_bytes, savRr.max_device_bytes, { min: 0, step: 1048576 }) +
+      cfgInputField('restart_required', 'max_pinned_host_bytes', 'int', 'cfgMaxPinnedHostBytes', t('cfgMaxPinnedHostBytesHint'), actRr.max_pinned_host_bytes, savRr.max_pinned_host_bytes, { min: 0, step: 1048576 }) +
+      cfgInputField('restart_required', 'max_session_host_bytes', 'int', 'cfgMaxSessionHostBytes', t('cfgMaxSessionHostBytesHint'), actRr.max_session_host_bytes, savRr.max_session_host_bytes, { min: 0, step: 1048576 }) +
+      '</div></section>';
+
+    $('config-form-body').innerHTML = html;
+  }
+
+  async function loadServerConfig(showErrors = false) {
+    try {
+      const resp = await fetch('/api/config');
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+      }
+      applyConfigSnapshot(data);
+      if (!$('config-modal').classList.contains('hidden')) {
+        renderConfigModal();
+      }
+      return true;
+    } catch (err) {
+      if (showErrors) {
+        showConfigBanner('err', t('configLoadFailed', { err: err.message || String(err) }));
+      }
+      return false;
+    }
+  }
+
+  function openConfigModal(open) {
+    const modal = $('config-modal');
+    modal.classList.toggle('hidden', !open);
     if (open) {
-      refreshHealth();
-      state.healthTimer = setInterval(refreshHealth, 2500);
+      showConfigBanner(null, '');
+      loadServerConfig(true);
+    }
+  }
+
+  async function saveServerConfig() {
+    const bodyEl = $('config-form-body');
+    const payload = { immediate: {}, restart_required: {} };
+    for (const input of bodyEl.querySelectorAll('[data-section][data-key]')) {
+      const section = input.dataset.section;
+      const key = input.dataset.key;
+      const kind = input.dataset.type;
+      if (kind === 'bool') {
+        payload[section][key] = Boolean(input.checked);
+      } else if (kind === 'int') {
+        const raw = input.value.trim();
+        if (!/^\d+$/.test(raw)) {
+          showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a non-negative integer' }));
+          return;
+        }
+        payload[section][key] = Number(raw);
+      } else if (kind === 'float') {
+        const num = Number(input.value);
+        if (!Number.isFinite(num)) {
+          showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a finite number' }));
+          return;
+        }
+        payload[section][key] = num;
+      } else {
+        payload[section][key] = input.value;
+      }
+    }
+
+    const saveBtn = $('config-save-btn');
+    saveBtn.disabled = true;
+    saveBtn.textContent = t('configSaving');
+    try {
+      const resp = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
+        throw new Error(msg);
+      }
+      applyConfigSnapshot(data);
+      renderConfigModal();
+      await refreshHealth();
+      showConfigBanner(
+        data.restart_pending ? 'warn' : 'ok',
+        t(data.restart_pending ? 'configSavedRestart' : 'configSavedImmediate')
+      );
+    } catch (err) {
+      showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = t('configSave');
     }
   }
 
@@ -929,17 +1479,11 @@
     window.AilaI18n.setLang(nextLang);
     updateModelUi();
     renderAll();
-    if (state.lastHealth) {
-      $('health-pill-text').textContent = t('healthActiveFmt', {
-        status: state.lastHealth.status,
-        active: state.lastHealth.active_requests ?? 0,
-        max: state.server.maxSessions,
-      });
-      if (!$('health-modal').classList.contains('hidden')) {
-        renderHealthModal(state.lastHealth);
-      }
-    } else {
-      $('health-pill-text').textContent = t('healthConnecting');
+    if (!$('health-modal').classList.contains('hidden') && state.lastHealth) {
+      renderHealthModal(state.lastHealth);
+    }
+    if (!$('config-modal').classList.contains('hidden') && state.configData) {
+      renderConfigModal();
     }
   }
 
@@ -1135,6 +1679,25 @@
     $('health-modal').addEventListener('click', (e) => {
       if (e.target === $('health-modal')) openHealthModal(false);
     });
+
+    $('config-btn').addEventListener('click', () => openConfigModal(true));
+    $('config-close-btn').addEventListener('click', () => openConfigModal(false));
+    $('config-reload-btn').addEventListener('click', () => {
+      showConfigBanner(null, '');
+      loadServerConfig(true);
+    });
+    $('config-save-btn').addEventListener('click', saveServerConfig);
+    $('config-modal').addEventListener('click', (e) => {
+      if (e.target === $('config-modal')) openConfigModal(false);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshHealth();
+      scheduleHealthPoll();
+    });
+    window.addEventListener('focus', () => {
+      refreshHealth();
+    });
   }
 
   async function init() {
@@ -1158,8 +1721,10 @@
     syncSettingsInputs();
     renderAll();
     await loadModelInfo();
+    await loadServerConfig(false);
     await refreshHealth();
     updateModelUi();
+    scheduleHealthPoll();
     if (state.viewMode === 'grid') renderConcurrentGrid();
   }
 

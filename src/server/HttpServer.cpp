@@ -2,6 +2,7 @@
 
 #include "server/HttpServer.hpp"
 #include "server/ChatCodec.hpp"
+#include "server/ServerConfig.hpp"
 #include "WebUiAssets.hpp"
 #include "profile/Profiling.hpp"
 #include "runtime/InferenceClient.hpp"
@@ -247,10 +248,20 @@ public:
         std::shared_ptr<host::InferenceSession> session;
         std::vector<int32_t> tokens;
     };
+    struct ConfigSnapshot {
+        ServerOptions options;
+        ChatSettings chat;
+    };
+
     Service(ServerOptions options, std::shared_ptr<host::InferenceClient> client,
-            std::shared_ptr<host::InferenceModel> model, std::shared_ptr<const Tokenizer> tokenizer)
+            std::shared_ptr<host::InferenceModel> model, std::shared_ptr<const Tokenizer> tokenizer,
+            uint32_t maxNewTokensCeiling)
         : options(std::move(options)), client(std::move(client)), model(std::move(model)),
-          tokenizer(std::move(tokenizer)), pool(this->options.maxSessions) {
+          tokenizer(std::move(tokenizer)), pool(this->options.maxSessions),
+          maxNewTokensCeiling(maxNewTokensCeiling) {
+        if (this->options.configFile.empty()) {
+            this->options.configFile = DefaultConfigPath();
+        }
         chat.modelId = this->options.modelId;
         chat.maxContextTokens = this->model->Info().maxSequenceLength;
         chat.maxPromptTokens = chat.maxContextTokens;
@@ -261,8 +272,59 @@ public:
         chat.defaultTemperature = this->options.defaultTemperature;
         chat.family = this->options.backend == "qwen3_nf4" ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp : ModelFamily::Qwen35Hybrid;
+        persistentLoaded = this->options.persistentConfigLoaded;
+        if (this->options.hasInitialSavedConfig) {
+            savedConfig = this->options.initialSavedConfig;
+        } else {
+            savedConfig.immediate = ExtractImmediateConfig(this->options);
+            savedConfig.restartRequired = ExtractRestartRequiredConfig(this->options);
+        }
+        restartPending = false;
     }
     ~Service() { StopMemorySampling(); }
+
+    ConfigSnapshot SnapshotConfig() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return {options, chat};
+    }
+
+    std::chrono::milliseconds SnapshotRequestTimeout() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return options.requestTimeout;
+    }
+
+    std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return {options.streamBufferBytes, options.streamStallTimeout};
+    }
+
+    Json::Value GetConfigReport() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        const PersistentServerConfig activeConfig{
+            ExtractImmediateConfig(options),
+            ExtractRestartRequiredConfig(options)
+        };
+        return BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
+                                     activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+    }
+
+    Json::Value UpdateConfig(std::string_view body) {
+        const Json::Value root = ParseStrictConfigJson(body);
+        std::lock_guard<std::mutex> lock(mutex);
+        PersistentServerConfig nextSaved = savedConfig;
+        ApplyConfigPatch(root, nextSaved, maxNewTokensCeiling, false, nullptr);
+        SaveConfigFileAtomic(options.configFile, nextSaved);
+        ApplyImmediateConfig(nextSaved.immediate, options, chat);
+        savedConfig = std::move(nextSaved);
+        persistentLoaded = true;
+        const PersistentServerConfig activeConfig{
+            ExtractImmediateConfig(options),
+            ExtractRestartRequiredConfig(options)
+        };
+        restartPending = (savedConfig.restartRequired != activeConfig.restartRequired);
+        return BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
+                                     activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+    }
 
     // Only whole completed states are reusable: recurrent models cannot roll
     // back to an arbitrary common prefix. Remove a lease under the CPU lock;
@@ -431,11 +493,12 @@ public:
             throw ApiError(415, "unsupported_media_type", "Use application/json");
         if (!request->getHeader("content-encoding").empty() && request->getHeader("content-encoding") != "identity")
             throw ApiError(415, "unsupported_content_encoding", "Compressed request bodies are not supported");
-        if (request->body().size() > options.maxBodyBytes)
+        const auto snap = SnapshotConfig();
+        if (request->body().size() > snap.options.maxBodyBytes)
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
         identity.id = "chatcmpl-" + client->Snapshot().epoch.substr(0, 12) + "-" + std::to_string(++nextId);
-        identity.model = options.modelId;
+        identity.model = snap.options.modelId;
         identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         auto run = std::make_shared<RequestRun>(shared_from_this(), connection, std::move(callback),
@@ -547,12 +610,23 @@ public:
             stopping.load() && snapshot.status == wire::DomainStatus::Ready ? "stopping" : std::string(wire::to_string(snapshot.status));
         value["model"] = options.modelId;
         value["backend"] = options.backend;
+        value["kv_type"] = options.kvType;
+        value["host"] = options.host;
+        value["port"] = Json::UInt(options.port);
         value["max_sessions"] = options.maxSessions;
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
         value["max_new_tokens"] = chat.maxNewTokens;
         value["prefill_chunk_size"] = chat.prefillChunkSize;
+        value["default_temperature"] = chat.defaultTemperature;
         value["max_body_bytes"] = Json::UInt64(chat.maxBodyBytes);
+        value["max_output_bytes"] = Json::UInt64(options.maxOutputBytes);
+        value["request_timeout_ms"] = Json::Int64(options.requestTimeout.count());
+        value["stream_stall_ms"] = Json::Int64(options.streamStallTimeout.count());
+        value["stream_buffer_bytes"] = Json::UInt64(options.streamBufferBytes);
+        value["memory_sample_ms"] = Json::Int64(options.memorySampleInterval.count());
+        value["restart_pending"] = restartPending;
+        value["config_path"] = options.configFile.u8string();
         value["prefix_cache"]["enabled"] = options.reuseSessions;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
@@ -594,6 +668,16 @@ public:
             }
         }
         value["active_requests"] = Json::UInt64(active.size());
+        value["active_requests_detail"] = Json::Value(Json::arrayValue);
+        for (const auto& entry : active) {
+            Json::Value detail(Json::objectValue);
+            detail["id"] = entry.second.record.id;
+            detail["status"] = entry.second.record.status;
+            detail["cached_prompt_tokens"] = Json::UInt64(entry.second.record.cachedPromptTokens);
+            detail["peak_pending_bytes"] = Json::UInt64(entry.second.record.peakPending);
+            detail["pause_ticks"] = Json::UInt64(entry.second.record.pauses);
+            value["active_requests_detail"].append(std::move(detail));
+        }
         auto& counters = value["counters"];
         counters["admitted"] = Json::UInt64(admitted); counters["rejected"] = Json::UInt64(rejected);
         counters["completed"] = Json::UInt64(completed); counters["failed"] = Json::UInt64(failed);
@@ -658,13 +742,17 @@ private:
     Clock::time_point memoryObservedAt{};
     const char* memoryError = nullptr;
     uint64_t memorySamples = 0, memoryBusySamples = 0, memoryFailures = 0;
+    uint32_t maxNewTokensCeiling = 1024;
+    PersistentServerConfig savedConfig;
+    bool persistentLoaded = false;
+    bool restartPending = false;
 };
 
 RequestRun::RequestRun(std::shared_ptr<Service> service, const trantor::TcpConnectionPtr& connection,
                        Reply reply, std::string body, ChatIdentity identity)
     : owner(service), connection(connection), key(connection.get()), loop(connection->getLoop()),
       reply(std::move(reply)), body(std::move(body)), identity(std::move(identity)),
-      deadline(Clock::now() + service->options.requestTimeout) {}
+      deadline(Clock::now() + service->SnapshotRequestTimeout()) {}
 
 bool RequestRun::Alive() {
     if (!cancelled.load() && Clock::now() >= deadline) Cancel("request_timeout");
@@ -809,7 +897,7 @@ void RequestRun::Pump() {
     std::string frame;
     { std::lock_guard<std::mutex> lock(mutex); if (!framePending) return; frame = stagedFrame; }
     const size_t pending = conn->pendingWriteBytes();
-    const size_t limit = service->options.streamBufferBytes;
+    const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
     service->Observe(this, pending, frame.size(), false);
     // Unsupported TLS/file/synchronous-stream nodes fail closed. The getter
     // counts actual ordinary/async buffer bytes, including earlier HTTP writes.
@@ -818,7 +906,7 @@ void RequestRun::Pump() {
     if (required > limit - pending) {
         service->Observe(this, pending, frame.size(), true);
         if (stalledAt == Clock::time_point{}) stalledAt = Clock::now();
-        if (Clock::now() - stalledAt >= service->options.streamStallTimeout) { Cancel("slow_client"); return; }
+        if (Clock::now() - stalledAt >= stallTimeout) { Cancel("slow_client"); return; }
         SchedulePump();
         return;
     }
@@ -921,7 +1009,8 @@ void RequestRun::Execute() noexcept {
     };
     try {
         if (!service || !Alive()) throw ApiError(503, "server_stopping", "Request cancelled before preparation");
-        auto prepared = PrepareChat(body, *service->tokenizer, service->chat);
+        const auto configSnap = service->SnapshotConfig();
+        auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
         if (service->options.reuseSessions) {
@@ -948,7 +1037,7 @@ void RequestRun::Execute() noexcept {
         }
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
         prepared.cachedPromptTokens = cachedPromptTokens;
-        output = std::make_unique<ChatOutput>(identity, prepared, service->options.maxOutputBytes);
+        output = std::make_unique<ChatOutput>(identity, prepared, configSnap.options.maxOutputBytes);
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
             prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
         service->ObserveCache(this, cachedPromptTokens);
@@ -1021,10 +1110,13 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     clientOptions.limits.maxPromptTokens = options.contextTokens;
     clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
         options.contextTokens * uint32_t{sizeof(int32_t)});
-    clientOptions.limits.maxGeneratedTokens = options.maxNewTokens;
+    const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
+        ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
+        : options.maxNewTokens;
+    clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
     clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
     clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
-        uint64_t(options.maxSessions) * (options.contextTokens + options.maxNewTokens));
+        uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
     clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
     clientOptions.handshakeTimeout = 10s;
     clientOptions.commandTimeout = 120s;
@@ -1054,14 +1146,18 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
     if (tokenizer->vocab_size() <= 0 || static_cast<uint32_t>(tokenizer->vocab_size()) > model->Info().vocabSize)
         throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
-    auto service = std::make_shared<Service>(options, client, model, tokenizer);
+    const uint32_t maxNewTokensCeiling = model->Info().maxSequenceLength > 1
+        ? std::min<uint32_t>(negotiatedMaxGenerated, model->Info().maxSequenceLength - 1)
+        : 1;
+    auto service = std::make_shared<Service>(options, client, model, tokenizer, maxNewTokensCeiling);
     auto& app = drogon::app();
     app.setLogLevel(trantor::Logger::kWarn).setThreadNum(2);
     app.disableSigtermHandling();
     app.enableGzip(false).enableBrotli(false).enableRequestStream(false);
-    app.setClientMaxBodySize(options.maxBodyBytes).setClientMaxMemoryBodySize(options.maxBodyBytes);
+    constexpr size_t kProtocolMaxBodyBytes = 4 * 1024 * 1024;
+    app.setClientMaxBodySize(kProtocolMaxBodyBytes).setClientMaxMemoryBodySize(kProtocolMaxBodyBytes);
     app.setMaxConnectionNum(MaxConnections).setMaxConnectionNumPerIP(MaxConnections);
-    app.setIdleConnectionTimeout(static_cast<size_t>(options.requestTimeout.count() / 1000 + 10));
+    app.setIdleConnectionTimeout(static_cast<size_t>(std::max<int64_t>(options.requestTimeout.count() / 1000 + 10, 610)));
     app.setAfterAcceptSockOptCallback([service](int descriptor) { service->SocketOptions(descriptor); });
     app.setConnectionCallback([service](const trantor::TcpConnectionPtr& connection) { service->Connected(connection); });
     app.registerPreRoutingAdvice([service](const drogon::HttpRequestPtr& request,
@@ -1073,8 +1169,8 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
         const auto& path = request->path();
-        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
-            !(service->options.enableWebUi && IsWebUiPath(path))) {
+        const bool allowWebUiPath = service->options.enableWebUi && (IsWebUiPath(path) || path == "/api/config");
+        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" && !allowWebUiPath) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
         next();
@@ -1092,13 +1188,14 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         reply(JsonResponse(JsonText(report), status));
     }, {drogon::Get});
     app.registerHandler("/v1/models", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+        const auto snap = service->SnapshotConfig();
         Json::Value value;
         value["object"] = "list";
         Json::Value item;
-        item["id"] = service->options.modelId; item["object"] = "model";
+        item["id"] = snap.options.modelId; item["object"] = "model";
         item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-        item["context_length"] = service->chat.maxContextTokens;
-        item["max_completion_tokens"] = service->chat.maxNewTokens;
+        item["context_length"] = snap.chat.maxContextTokens;
+        item["max_completion_tokens"] = snap.chat.maxNewTokens;
         value["data"] = Json::Value(Json::arrayValue); value["data"].append(item);
         reply(JsonResponse(JsonText(value)));
     }, {drogon::Get});
@@ -1131,6 +1228,25 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/app.js", "/favicon.ico"}) {
             app.registerHandler(route, serveWebUi, {drogon::Get});
         }
+        app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+            reply(JsonResponse(JsonText(service->GetConfigReport())));
+        }, {drogon::Get});
+        app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+            try {
+                const auto& contentType = request->getHeader("content-type");
+                if (!contentType.empty()) {
+                    const auto delimiter = contentType.find(';');
+                    if (contentType.substr(0, delimiter) != "application/json") {
+                        throw ApiError(415, "unsupported_media_type", "Use application/json");
+                    }
+                }
+                reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
+            } catch (const ApiError& error) {
+                reply(JsonResponse(error.ToJson(), error.httpStatus));
+            } catch (const std::exception& error) {
+                reply(JsonResponse(ApiError(500, "config_save_failed", std::string(error.what()).substr(0, 512)).ToJson(), 500));
+            }
+        }, {drogon::Post});
     }
     app.registerBeginningAdvice([service] {
         Json::Value ready;

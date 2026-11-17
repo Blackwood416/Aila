@@ -48,11 +48,12 @@ $env:AILA_VLM_KV_QUANT = '0'
 
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
-| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4` 或 `qwen35_bf16`；一个进程加载一个模型 |
-| `--model-id` | `qwen3` / `qwen3.5` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
+| `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
+| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16` 或 `qwen4exp_nf4`；一个进程加载一个模型 |
+| `--model-id` | `qwen3` / `qwen3.5` / `qwen4exp` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
-| `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由（使 `/` 等返回 404） |
+| `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由及 `/api/config`（使 `/` 与 `/api/config` 等返回 404） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–4096 token |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
@@ -76,8 +77,9 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、思考折叠与 `/health` 监控）；`--no-webui` 时返回 404 |
-| `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附请求、IPC 和连接计数 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、思考折叠、实时 `/health` 监控与服务配置弹窗）；`--no-webui` 时返回 404 |
+| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置，明确区分即时生效参数（`immediate`：`model_id`、`default_temperature`、`max_new_tokens`、`max_body_bytes`、`max_output_bytes`、`request_timeout_ms`、`stream_stall_ms`、`stream_buffer_bytes`）与需重启生效参数（`restart_required`：模型/后端/KV/监听/上下文/并发/MTP/预热/内存限额等）；`--no-webui` 时返回 404 |
+| `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附请求（含 `active_requests_detail`）、配置摘要（含 `restart_pending`）、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前单个模型的 OpenAI 风格模型列表 |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应 |
 

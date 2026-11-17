@@ -205,7 +205,7 @@ Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 
 ### 🌐 HTTP / SSE Server (`AilaServer.exe`)
 
-`AilaServer.exe` exposes an OpenAI-compatible local HTTP/1.1 API (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE streaming, `tools`, and reasoning budget) along with a zero-build built-in offline WebUI at `http://127.0.0.1:8080/` (bind elsewhere with `--host 0.0.0.0`, or disable the WebUI with `--no-webui`). In the release layout it automatically finds `aila_runtime\AilaWorker.exe` beside itself:
+`AilaServer.exe` exposes an OpenAI-compatible local HTTP/1.1 API (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE streaming, `tools`, and reasoning budget) along with a zero-build built-in offline WebUI at `http://127.0.0.1:8080/` (bind elsewhere with `--host 0.0.0.0`, or disable the WebUI and `/api/config` with `--no-webui`). It supports persistent JSON configuration via `--config PATH` (default: `aila-server.json` beside `AilaServer.exe`, loaded at startup only when present, with explicit CLI flags taking precedence) and an in-UI **Server Config** modal (`GET`/`POST /api/config`) splitting **Immediate** hot-reload settings from **Restart Required** engine settings. In the release layout it automatically finds `aila_runtime\AilaWorker.exe` beside itself:
 
 ```powershell
 # Qwen3 NF4 (default backend: qwen3_nf4)
