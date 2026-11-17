@@ -182,6 +182,7 @@ set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/index.html"
     "${AILA_WEBUI_INPUT_DIR}/app.css"
+    "${AILA_WEBUI_INPUT_DIR}/i18n.js"
     "${AILA_WEBUI_INPUT_DIR}/markdown.js"
     "${AILA_WEBUI_INPUT_DIR}/app.js")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")

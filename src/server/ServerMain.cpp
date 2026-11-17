@@ -78,6 +78,7 @@ void Usage() {
                  "  --host ADDR                 Listen address (127.0.0.1)\n"
                  "  --port N                    Listen port (8080)\n"
                  "  --no-webui                  Disable built-in WebUI routes\n"
+                 "  --no-warmup                 Skip worker init warmup during startup\n"
                  "  --model-id NAME             HTTP model name (qwen3 / qwen3.5)\n"
                  "  --context N                 Session capacity, 32..262144 (4096)\n"
                  "  --prefill-chunk-size N       Prefill work per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)\n"
@@ -112,6 +113,7 @@ int main(int argc, char** argv) {
         bool modelIdProvided = false;
         bool kvTypeProvided = false;
         bool prefillChunkProvided = false;
+        bool noWarmup = false;
         int mtpMode = -1;
         uint32_t mtpMaxContext = 0;
         for (int index = 1; index < argc; ++index) {
@@ -120,6 +122,7 @@ int main(int argc, char** argv) {
             if (name == "--mtp") { mtpMode = 1; continue; }
             if (name == "--no-mtp") { mtpMode = 0; continue; }
             if (name == "--no-webui") { options.enableWebUi = false; continue; }
+            if (name == "--no-warmup") { noWarmup = true; continue; }
             if (index + 1 == argc) throw std::invalid_argument("Missing value for " + name);
             const std::string value(argv[++index]);
             if (name == "--worker") options.workerExecutable = std::filesystem::u8path(value);
@@ -202,6 +205,20 @@ int main(int argc, char** argv) {
         }
         if (mtpMaxContext >= 2) {
             _putenv_s("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(mtpMaxContext).c_str());
+        }
+        if (noWarmup) {
+            _putenv_s("AILA_INIT_WARMUP", "0");
+        } else {
+            const char* existingWarmup = std::getenv("AILA_INIT_WARMUP");
+            if (!existingWarmup || existingWarmup[0] == '\0') {
+                _putenv_s("AILA_INIT_WARMUP", "1");
+            }
+            if (options.maxDecodeBatchSize > 1) {
+                const char* existingBatch = std::getenv("AILA_INIT_WARMUP_BATCH");
+                if (!existingBatch || existingBatch[0] == '\0') {
+                    _putenv_s("AILA_INIT_WARMUP_BATCH", std::to_string(options.maxDecodeBatchSize).c_str());
+                }
+            }
         }
         if (!modelIdProvided) options.modelId = options.backend == "qwen3_nf4" ? "qwen3"
             : options.backend == "qwen4exp_nf4" ? "qwen4exp" : "qwen3.5";

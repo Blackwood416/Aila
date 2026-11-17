@@ -53,6 +53,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
 | `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由（使 `/` 等返回 404） |
+| `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–4096 token |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
@@ -75,7 +76,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /`、`/index.html`、`/app.css`、`/markdown.js`、`/app.js` | 内置离线 WebUI（多会话聊天、思考折叠与 `/health` 监控）；`--no-webui` 时返回 404 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、思考折叠与 `/health` 监控）；`--no-webui` 时返回 404 |
 | `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附请求、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前单个模型的 OpenAI 风格模型列表 |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应 |

@@ -905,72 +905,145 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     lock.unlock();
     auto* warmup_state = loaded.get();
     auto model = std::shared_ptr<LoadedModel>(new LoadedModel(std::move(loaded)));
-    // Opt-in first-use warmup for the Qwen4Exp worker path. The worker loads
-    // through ModelFactory::LoadQwen4Exp (this function), so the legacy
-    // InferenceEngine::init warmup never runs and the first real prefill pays
-    // ~80 s of first-touch kernel setup. One production-shaped chunk plus one
-    // decode step moves that cost into the load phase. Skipped while a hotset
-    // export is active so synthetic routes cannot pollute the profile.
-    static const int warmup_mode = aila::env::read_int_raw("AILA_INIT_WARMUP", -1);
-    if (qwen4exp && warmup_mode == 1 &&
-        aila::env::read_string("AILA_Q4E_HOTSET_EXPORT", "").empty()) {
-        auto* backend = dynamic_cast<Qwen4ExpBnb4Backend*>(warmup_state->backend.get());
-        if (!backend) {
-            AILA_LOG_WARN("[Q4E Warmup] Qwen4Exp backend unavailable; skipping warmup");
+    // Opt-in first-use warmup for the shared-model worker path. The worker loads
+    // through LoadedModel::Load* (this function), so the legacy
+    // InferenceEngine::init warmup never runs and the first real request would
+    // otherwise pay first-touch SYCL/oneDNN JIT setup. AilaServer enables
+    // AILA_INIT_WARMUP=1 by default so the server is hot before reporting ready.
+    const int warmup_mode = aila::env::read_int_raw("AILA_INIT_WARMUP", -1);
+    if (warmup_mode == 1 &&
+        (!qwen4exp || aila::env::read_string("AILA_Q4E_HOTSET_EXPORT", "").empty())) {
+        if (qwen4exp) {
+            auto* backend = dynamic_cast<Qwen4ExpBnb4Backend*>(warmup_state->backend.get());
+            if (!backend) {
+                AILA_LOG_WARN("[Q4E Warmup] Qwen4Exp backend unavailable; skipping warmup");
+            } else {
+                int warmup_rows = aila::env::read_int_raw("AILA_INIT_WARMUP_ROWS", 16);
+                warmup_rows = std::clamp(warmup_rows, 1, warmup_state->options.maxSequenceLength);
+                const auto warmup_start = std::chrono::steady_clock::now();
+                backend->SetColdEpochEnabled(false);
+                double prefill_ms = 0.0;
+                double decode_ms = 0.0;
+                std::string failure;
+                try {
+                    auto session = model->CreateSession();
+                    // Varied ids: a constant dummy id leaves the PLE gather (and
+                    // part of routing) for the first real request, which costs
+                    // ~20 s on this model.
+                    const int warmup_vocab = std::max(1, warmup_state->vocabSize);
+                    std::vector<int> warmup_ids(static_cast<size_t>(warmup_rows));
+                    for (int row = 0; row < warmup_rows; ++row) {
+                        warmup_ids[static_cast<size_t>(row)] = (row * 4099 + 12345) % warmup_vocab;
+                    }
+                    (void)session->ForwardLogits(warmup_ids);
+                    backend->WarmupPrefillKernels(warmup_state->device->context);
+                    const auto prefill_end = std::chrono::steady_clock::now();
+                    std::vector<int> decode_ids{warmup_ids.back()};
+                    (void)session->ForwardLogits(decode_ids);
+                    if (warmup_state->mtp) {
+                        session->Reset();
+                        std::vector<int> mtp_seed{warmup_ids[0], warmup_ids[1 % warmup_ids.size()]};
+                        (void)session->ForwardLogits(mtp_seed);
+                        (void)session->ExecuteWindow(warmup_ids[2 % warmup_ids.size()],
+                                                     [](int) { return false; }, 2);
+                        for (int w = 2; w <= warmup_state->mtp->ConfiguredWidth(); ++w) {
+                            (void)session->ExecuteWindow(warmup_ids[(1 + w) % warmup_ids.size()],
+                                                         [](int) { return true; }, w);
+                        }
+                        warmup_state->mtp->ResetStats();
+                    }
+                    const auto decode_end = std::chrono::steady_clock::now();
+                    prefill_ms = std::chrono::duration<double, std::milli>(
+                        prefill_end - warmup_start).count();
+                    decode_ms = std::chrono::duration<double, std::milli>(
+                        decode_end - prefill_end).count();
+                    session->Reset();
+                } catch (const std::exception& error) {
+                    failure = error.what();
+                } catch (...) {
+                    failure = "unknown error";
+                }
+                backend->SetColdEpochEnabled(true);
+                const double total_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - warmup_start).count();
+                if (failure.empty()) {
+                    AILA_LOG_INFO("[Q4E Warmup] rows=%d prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
+                                  warmup_rows, prefill_ms, decode_ms, total_ms);
+                } else {
+                    AILA_LOG_WARN("[Q4E Warmup] failed after %.1f ms: %s", total_ms, failure.c_str());
+                }
+                warmup_state->device->CheckUsable();
+            }
         } else {
-            int warmup_rows = aila::env::read_int_raw("AILA_INIT_WARMUP_ROWS", 16);
-            warmup_rows = std::clamp(warmup_rows, 1, warmup_state->options.maxSequenceLength);
             const auto warmup_start = std::chrono::steady_clock::now();
-            backend->SetColdEpochEnabled(false);
             double prefill_ms = 0.0;
             double decode_ms = 0.0;
             std::string failure;
             try {
-                auto session = model->CreateSession();
-                // Varied ids: a constant dummy id leaves the PLE gather (and
-                // part of routing) for the first real request, which costs
-                // ~20 s on this model.
                 const int warmup_vocab = std::max(1, warmup_state->vocabSize);
+                const int warmup_rows = std::min(2, warmup_state->options.maxSequenceLength);
                 std::vector<int> warmup_ids(static_cast<size_t>(warmup_rows));
                 for (int row = 0; row < warmup_rows; ++row) {
                     warmup_ids[static_cast<size_t>(row)] = (row * 4099 + 12345) % warmup_vocab;
                 }
+                auto session = model->CreateSession();
                 (void)session->ForwardLogits(warmup_ids);
-                backend->WarmupPrefillKernels(warmup_state->device->context);
                 const auto prefill_end = std::chrono::steady_clock::now();
-                std::vector<int> decode_ids{warmup_ids.back()};
-                (void)session->ForwardLogits(decode_ids);
-                if (warmup_state->mtp) {
-                    session->Reset();
-                    std::vector<int> mtp_seed{warmup_ids[0], warmup_ids[1 % warmup_ids.size()]};
-                    (void)session->ForwardLogits(mtp_seed);
-                    (void)session->ExecuteWindow(warmup_ids[2 % warmup_ids.size()],
-                                                 [](int) { return false; }, 2);
-                    for (int w = 2; w <= warmup_state->mtp->ConfiguredWidth(); ++w) {
-                        (void)session->ExecuteWindow(warmup_ids[(1 + w) % warmup_ids.size()],
-                                                     [](int) { return true; }, w);
+                if (warmup_state->options.maxSequenceLength > warmup_rows) {
+                    (void)session->ForwardLogits({warmup_ids.back()});
+                }
+                const int batch_rows = std::clamp(
+                    aila::env::read_int_raw("AILA_INIT_WARMUP_BATCH", 1),
+                    1, static_cast<int>(MaxDecodeBatchSize));
+                if (batch_rows > 1 &&
+                    warmup_state->options.maxSessions >= static_cast<size_t>(batch_rows) &&
+                    session->DecodeBatchKey() != nullptr &&
+                    warmup_state->options.maxSequenceLength >= warmup_rows + 1) {
+                    try {
+                        std::vector<std::shared_ptr<SessionState>> batch_sessions;
+                        batch_sessions.reserve(static_cast<size_t>(batch_rows));
+                        batch_sessions.push_back(session);
+                        for (int r = 1; r < batch_rows; ++r) {
+                            auto peer = model->CreateSession();
+                            (void)peer->ForwardLogits(warmup_ids);
+                            batch_sessions.push_back(std::move(peer));
+                        }
+                        if (batch_rows > 2) {
+                            (void)SessionState::ForwardDecodeBatchLogits(
+                                {batch_sessions[0], batch_sessions[1]},
+                                {warmup_ids.back(), warmup_ids.back()});
+                        }
+                        std::vector<int> batch_tokens(static_cast<size_t>(batch_rows), warmup_ids.back());
+                        (void)SessionState::ForwardDecodeBatchLogits(batch_sessions, batch_tokens);
+                        for (auto& s : batch_sessions) {
+                            s->Reset();
+                        }
+                    } catch (const std::exception& batch_err) {
+                        AILA_LOG_WARN("[Model Warmup] batch=%d warmup skipped: %s",
+                                      batch_rows, batch_err.what());
+                        session->Reset();
                     }
-                    warmup_state->mtp->ResetStats();
+                } else {
+                    session->Reset();
                 }
                 const auto decode_end = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(
                     prefill_end - warmup_start).count();
                 decode_ms = std::chrono::duration<double, std::milli>(
                     decode_end - prefill_end).count();
-                session->Reset();
             } catch (const std::exception& error) {
                 failure = error.what();
             } catch (...) {
                 failure = "unknown error";
             }
-            backend->SetColdEpochEnabled(true);
             const double total_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - warmup_start).count();
             if (failure.empty()) {
-                AILA_LOG_INFO("[Q4E Warmup] rows=%d prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
-                              warmup_rows, prefill_ms, decode_ms, total_ms);
+                AILA_LOG_INFO("[Model Warmup] family=%s prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
+                              hybrid ? (denseWeights ? "qwen35_bf16" : "qwen35_nf4") : "qwen3_nf4",
+                              prefill_ms, decode_ms, total_ms);
             } else {
-                AILA_LOG_WARN("[Q4E Warmup] failed after %.1f ms: %s", total_ms, failure.c_str());
+                AILA_LOG_WARN("[Model Warmup] failed after %.1f ms: %s", total_ms, failure.c_str());
             }
             warmup_state->device->CheckUsable();
         }

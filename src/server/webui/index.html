@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aila Workbench</title>
   <link rel="stylesheet" href="/app.css">
+  <script defer src="/i18n.js"></script>
   <script defer src="/markdown.js"></script>
   <script defer src="/app.js"></script>
 </head>
@@ -20,16 +21,16 @@
           </svg>
           <span class="brand-name">Aila</span>
         </div>
-        <button id="new-chat-btn" class="btn btn-primary btn-sm" type="button" title="New chat">
+        <button id="new-chat-btn" class="btn btn-primary btn-sm" type="button" data-i18n-title="newChatTitle">
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M12 5v14M5 12h14"/>
           </svg>
-          <span>New</span>
+          <span data-i18n="newChat">New</span>
         </button>
       </div>
       <div id="session-list" class="session-list" role="list"></div>
       <div class="sidebar-footer">
-        <button id="clear-sessions-btn" class="btn btn-ghost btn-sm btn-block" type="button">
+        <button id="clear-sessions-btn" class="btn btn-ghost btn-sm btn-block" type="button" data-i18n="clearAllSessions">
           Clear All Sessions
         </button>
       </div>
@@ -38,7 +39,7 @@
     <main class="main-pane">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="sidebar-toggle" class="icon-btn" type="button" title="Toggle sessions">
+          <button id="sidebar-toggle" class="icon-btn" type="button" data-i18n-title="toggleSessions">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>
             </svg>
@@ -49,11 +50,21 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <button id="health-pill" class="health-pill" type="button" title="Open live /health monitor">
+          <button id="view-mode-btn" class="btn btn-sm" type="button" data-i18n-title="viewToggleTitle">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+              <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+            </svg>
+            <span id="view-mode-label" data-i18n="viewConcurrent">Concurrent</span>
+          </button>
+          <button id="health-pill" class="health-pill" type="button" data-i18n-title="healthTitle">
             <span class="status-dot"></span>
             <span id="health-pill-text">Connecting</span>
           </button>
-          <button id="theme-btn" class="icon-btn" type="button" title="Toggle light/dark theme">
+          <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
+            <span data-i18n="langLabel">中文</span>
+          </button>
+          <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme">
             <svg id="theme-icon-sun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
             </svg>
@@ -61,7 +72,7 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
             </svg>
           </button>
-          <button id="params-toggle" class="icon-btn" type="button" title="Toggle generation parameters">
+          <button id="params-toggle" class="icon-btn" type="button" data-i18n-title="toggleParams">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
               <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
@@ -73,76 +84,102 @@
         </div>
       </header>
 
-      <section id="chat-scroll" class="chat-scroll">
-        <div id="empty-state" class="empty-state">
-          <div class="empty-card">
-            <h2>Aila Local Inference Workbench</h2>
-            <p id="empty-model-meta" class="muted">Offline OpenAI-compatible chat &amp; live engine telemetry.</p>
-            <div class="starter-grid">
-              <button class="starter-chip" type="button" data-prompt="Explain how SYCL subgroups improve NF4 quantized matrix-vector multiplication on Intel Arc GPUs.">Explain NF4 subgroup GEMV</button>
-              <button class="starter-chip" type="button" data-prompt="Write a concise C++17 thread-safe ring buffer with zero dynamic allocations.">C++17 ring buffer</button>
-              <button class="starter-chip" type="button" data-prompt="Compare DeltaNet linear attention and grouped-query full attention in a markdown table.">Compare DeltaNet vs GQA</button>
+      <div id="single-view" class="single-view">
+        <section id="chat-scroll" class="chat-scroll">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-card">
+              <h2 data-i18n="emptyTitle">Aila Local Inference Workbench</h2>
+              <p class="muted" data-i18n="emptySubtitle">Offline OpenAI-compatible chat, concurrent batching &amp; live engine telemetry.</p>
+              <p id="empty-model-meta" class="muted"></p>
+              <div class="starter-grid">
+                <button class="starter-chip" type="button" data-i18n="starter1Label" data-i18n-prompt="starter1Prompt">Explain NF4 subgroup GEMV</button>
+                <button class="starter-chip" type="button" data-i18n="starter2Label" data-i18n-prompt="starter2Prompt">C++17 ring buffer</button>
+                <button class="starter-chip" type="button" data-i18n="starter3Label" data-i18n-prompt="starter3Prompt">Compare DeltaNet vs GQA</button>
+              </div>
+            </div>
+          </div>
+          <div id="chat-messages" class="chat-messages"></div>
+        </section>
+
+        <footer class="composer-wrap">
+          <div id="edit-banner" class="edit-banner hidden">
+            <span data-i18n="editBanner">Editing message — sending will branch from here</span>
+            <button id="cancel-edit-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="cancel">Cancel</button>
+          </div>
+          <div class="composer">
+            <textarea id="prompt-input" rows="1" data-i18n-placeholder="inputPlaceholder" aria-label="Message input"></textarea>
+            <div class="composer-actions">
+              <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="stop">Stop</button>
+              <button id="send-btn" class="btn btn-primary btn-sm" type="button" data-i18n="send">Send</button>
+            </div>
+          </div>
+          <div class="composer-meta">
+            <span id="context-hint" class="muted">Context: --</span>
+            <span class="muted" data-i18n="offlineBadge">100% offline &middot; localStorage persisted</span>
+          </div>
+        </footer>
+      </div>
+
+      <section id="concurrent-view" class="concurrent-view hidden">
+        <div class="concurrent-toolbar">
+          <div class="concurrent-toolbar-left">
+            <strong data-i18n="concurrentTitle">Concurrent Multi-Session Arena</strong>
+            <span id="concurrent-server-info" class="badge"></span>
+          </div>
+          <div class="concurrent-toolbar-right">
+            <div class="slot-switcher" role="group" aria-label="Concurrent panes">
+              <button class="btn btn-xs slot-count-btn" type="button" data-slots="2">2</button>
+              <button class="btn btn-xs slot-count-btn" type="button" data-slots="3">3</button>
+              <button class="btn btn-xs slot-count-btn" type="button" data-slots="4">4</button>
             </div>
           </div>
         </div>
-        <div id="chat-messages" class="chat-messages"></div>
+        <div id="concurrent-batch-hint" class="concurrent-hint hidden"></div>
+        <div class="broadcast-bar">
+          <input id="broadcast-input" type="text" data-i18n-placeholder="broadcastPlaceholder" aria-label="Broadcast prompt">
+          <button id="broadcast-send-btn" class="btn btn-primary btn-sm" type="button" data-i18n="broadcastSend">Send All</button>
+          <button id="broadcast-stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="broadcastStopAll">Stop All</button>
+        </div>
+        <div id="concurrent-grid" class="concurrent-grid"></div>
       </section>
-
-      <footer class="composer-wrap">
-        <div id="edit-banner" class="edit-banner hidden">
-          <span>Editing message — sending will branch from here</span>
-          <button id="cancel-edit-btn" class="btn btn-ghost btn-xs" type="button">Cancel</button>
-        </div>
-        <div class="composer">
-          <textarea id="prompt-input" rows="1" placeholder="Send a message (Enter to send, Shift+Enter for newline)..." aria-label="Message input"></textarea>
-          <div class="composer-actions">
-            <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button">Stop</button>
-            <button id="send-btn" class="btn btn-primary btn-sm" type="button">Send</button>
-          </div>
-        </div>
-        <div class="composer-meta">
-          <span id="context-hint" class="muted">Context: --</span>
-          <span class="muted">100% offline &middot; localStorage persisted</span>
-        </div>
-      </footer>
     </main>
 
     <aside id="params-drawer" class="params-drawer" aria-label="Generation parameters">
       <div class="drawer-header">
-        <h2>Parameters</h2>
-        <button id="reset-params-btn" class="btn btn-ghost btn-xs" type="button">Reset</button>
+        <h2 data-i18n="paramsTitle">Parameters</h2>
+        <button id="reset-params-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="reset">Reset</button>
       </div>
       <div class="drawer-body">
         <label class="field">
-          <span>System Prompt</span>
-          <textarea id="param-system" rows="4" placeholder="Optional system instruction..."></textarea>
+          <span data-i18n="systemPrompt">System Prompt</span>
+          <textarea id="param-system" rows="4" data-i18n-placeholder="systemPlaceholder"></textarea>
         </label>
         <label class="field-row">
-          <span>Enable Thinking</span>
+          <span data-i18n="enableThinking">Enable Thinking</span>
           <input id="param-thinking" type="checkbox">
         </label>
         <label class="field">
-          <span>Thinking Budget <small class="muted">(0 = unlimited)</small></span>
+          <span><span data-i18n="thinkingBudget">Thinking Budget</span> <small class="muted" data-i18n="thinkingUnlimitedHint">(0 = unlimited)</small></span>
           <input id="param-thinking-budget" type="number" min="0" max="32768" step="64">
         </label>
         <label class="field">
-          <span>Max Tokens <small id="param-max-limit" class="muted"></small></span>
+          <span><span data-i18n="maxTokens">Max Tokens</span> <small id="param-max-limit" class="muted"></small></span>
           <input id="param-max-tokens" type="number" min="1" max="32768" step="1">
         </label>
         <label class="field">
-          <span>Temperature <small id="val-temperature" class="muted"></small></span>
+          <span><span data-i18n="temperature">Temperature</span> <small id="val-temperature" class="muted"></small></span>
           <input id="param-temperature" type="range" min="0" max="2" step="0.05">
         </label>
         <label class="field">
-          <span>Top P <small id="val-top-p" class="muted"></small></span>
+          <span><span data-i18n="topP">Top P</span> <small id="val-top-p" class="muted"></small></span>
           <input id="param-top-p" type="range" min="0.05" max="1" step="0.05">
         </label>
         <label class="field">
-          <span>Top K</span>
+          <span data-i18n="topK">Top K</span>
           <input id="param-top-k" type="number" min="0" max="1000" step="1">
         </label>
         <label class="field">
-          <span>Repetition Penalty</span>
+          <span data-i18n="repPenalty">Repetition Penalty</span>
           <input id="param-rep-penalty" type="number" min="0.5" max="2" step="0.05">
         </label>
       </div>
@@ -153,12 +190,12 @@
     <div class="modal-card">
       <div class="modal-header">
         <div>
-          <h2 id="health-modal-title">Server Health &amp; Telemetry</h2>
-          <span id="health-updated-at" class="muted">Polling every 2.5s while open</span>
+          <h2 id="health-modal-title" data-i18n="healthModalTitle">Server Health &amp; Telemetry</h2>
+          <span id="health-updated-at" class="muted" data-i18n="healthPollingIdle">Polling every 2.5s while open</span>
         </div>
         <div class="modal-actions">
-          <button id="health-refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
-          <button id="health-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+          <button id="health-refresh-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="refresh">Refresh</button>
+          <button id="health-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
         </div>
       </div>
       <div id="health-body" class="modal-body"></div>

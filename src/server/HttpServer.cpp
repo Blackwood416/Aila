@@ -53,7 +53,8 @@ constexpr int SocketSendBuffer = 16 * 1024;
 
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
-           path == "/markdown.js" || path == "/app.js" || path == "/favicon.ico";
+           path == "/i18n.js" || path == "/markdown.js" || path == "/app.js" ||
+           path == "/favicon.ico";
 }
 
 // Optional diagnostic drain. No file or thread exists for normal serving.
@@ -546,6 +547,7 @@ public:
             stopping.load() && snapshot.status == wire::DomainStatus::Ready ? "stopping" : std::string(wire::to_string(snapshot.status));
         value["model"] = options.modelId;
         value["backend"] = options.backend;
+        value["max_sessions"] = options.maxSessions;
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
         value["max_new_tokens"] = chat.maxNewTokens;
@@ -1042,9 +1044,10 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     modelOptions.allocationLimits = wire::AllocationLimits{
         options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
     std::shared_ptr<host::InferenceModel> model;
-    if (options.backend == "qwen3_nf4") model = client->LoadQwen3(options.modelDirectory.u8string(), modelOptions);
-    else if (options.backend == "qwen35_nf4") model = client->LoadQwen35(options.modelDirectory.u8string(), modelOptions);
-    else if (options.backend == "qwen35_bf16") model = client->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions);
+    // Allow generous startup time for SYCL/oneDNN JIT warmup before reporting ready.
+    if (options.backend == "qwen3_nf4") model = client->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
+    else if (options.backend == "qwen35_nf4") model = client->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
+    else if (options.backend == "qwen35_bf16") model = client->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
     // Complete physical residency preloads the CPU complement as well as GPU
     // weights. Its startup deadline is separate from ordinary control RPCs.
     else if (options.backend == "qwen4exp_nf4") model = client->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
@@ -1125,7 +1128,7 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/markdown.js", "/app.js", "/favicon.ico"}) {
+        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/app.js", "/favicon.ico"}) {
             app.registerHandler(route, serveWebUi, {drogon::Get});
         }
     }
@@ -1134,6 +1137,7 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         ready["event"] = "ready"; ready["address"] = service->options.host;
         ready["port"] = service->options.port; ready["model"] = service->options.modelId;
         ready["backend"] = service->options.backend;
+        ready["max_sessions"] = service->options.maxSessions;
         ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
         ready["worker_build_id"] = service->options.expectedBuildId;
         ready["epoch"] = service->client->Snapshot().epoch;

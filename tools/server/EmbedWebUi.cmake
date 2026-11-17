@@ -20,6 +20,7 @@ endfunction()
 
 aila_encode_asset("index.html" "kIndexHtmlBytes" index_html_decl)
 aila_encode_asset("app.css" "kAppCssBytes" app_css_decl)
+aila_encode_asset("i18n.js" "kI18nJsBytes" i18n_js_decl)
 aila_encode_asset("markdown.js" "kMarkdownJsBytes" markdown_js_decl)
 aila_encode_asset("app.js" "kAppJsBytes" app_js_decl)
 
@@ -48,6 +49,7 @@ namespace {
 
 ${index_html_decl}
 ${app_css_decl}
+${i18n_js_decl}
 ${markdown_js_decl}
 ${app_js_decl}
 } // namespace
@@ -59,6 +61,9 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     static const WebUiAsset kAppCss{
         \"text/css; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kAppCssBytes), sizeof(kAppCssBytes))};
+    static const WebUiAsset kI18nJs{
+        \"application/javascript; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kI18nJsBytes), sizeof(kI18nJsBytes))};
     static const WebUiAsset kMarkdownJs{
         \"application/javascript; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kMarkdownJsBytes), sizeof(kMarkdownJsBytes))};
@@ -68,6 +73,7 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
 
     if (path == \"/\" || path == \"/index.html\") return &kIndexHtml;
     if (path == \"/app.css\") return &kAppCss;
+    if (path == \"/i18n.js\") return &kI18nJs;
     if (path == \"/markdown.js\") return &kMarkdownJs;
     if (path == \"/app.js\") return &kAppJs;
     return nullptr;
