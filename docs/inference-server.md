@@ -49,7 +49,12 @@ $env:AILA_VLM_KV_QUANT = '0'
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16` 或 `qwen4exp_nf4`；一个进程加载一个模型 |
+| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_tts` 或 `yolo26` |
+| `--asr-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
+| `--asr-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / TTS Worker 最大序列长度 |
+| `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |
+| `--log-file` | 空 | 可选 UTF-8 日志落盘文件路径（stderr 始终输出结构化日志，stdout 仅保留 `ready` 与关闭摘要） |
+| `--env` | 无 | 可重复传入 `KEY=VALUE`，在启动 Worker 前写入进程环境；受保护的运行时键自动附加到 `AILA_WORKER_ENV_PASSTHROUGH` |
 | `--model-id` | `qwen3` / `qwen3.5` / `qwen4exp` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
@@ -78,11 +83,15 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、思考折叠、实时 `/health` 监控与服务配置弹窗）；`--no-webui` 时返回 404 |
-| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置，明确区分即时生效参数（`immediate`：`model_id`、`default_temperature`、`max_new_tokens`、`max_body_bytes`、`max_output_bytes`、`request_timeout_ms`、`stream_stall_ms`、`stream_buffer_bytes`）与需重启生效参数（`restart_required`：模型/后端/KV/监听/上下文/并发/MTP/预热/内存限额等）；`--no-webui` 时返回 404 |
-| `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附请求（含 `active_requests_detail`）、配置摘要（含 `restart_pending`）、IPC 和连接计数 |
-| `GET /v1/models` | 返回当前单个模型的 OpenAI 风格模型列表 |
-| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、多模态实验室 ASR/TTS/YOLO、实时日志查看器、`/health` 监控与含完整环境变量目录的服务配置弹窗）；`--no-webui` 时返回 404 |
+| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听等）；`--no-webui` 时返回 404 |
+| `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
+| `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
+| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表 |
+| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
+| `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，返回 `json`/`verbose_json`/`text`） |
+| `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64` 声音克隆，返回 `audio/wav` 或原始 `pcm`） |
+| `POST /v1/vision/detections` | YOLO26 目标检测（支持 `multipart/form-data` `image`/`file` 或 JSON `image_base64`/`image_url`，返回边界框、置信度与类别） |
 
 示例：
 

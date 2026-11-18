@@ -200,7 +200,7 @@ Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 
 ### 🌐 HTTP / SSE 服务 (`AilaServer.exe`)
 
-`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`，支持 SSE 流式输出、`tools` 工具调用与思考预算），并在 `http://127.0.0.1:8080/` 内置零构建的纯离线 WebUI 工作台（可通过 `--host 0.0.0.0` 对外监听，或 `--no-webui` 关闭 WebUI 与 `/api/config`）。已完成前缀的会话缓存复用（`--reuse-sessions 1`）默认在全部后端（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`）上开启，如需关闭可传入 `--reuse-sessions 0`。支持通过 `--config PATH` 读取/保存持久化 JSON 配置（默认读取同目录 `aila-server.json`，仅在文件存在时加载，显式 CLI 参数优先于配置文件），并在 WebUI 中提供 **服务配置** 弹窗（`GET`/`POST /api/config`），清晰区分**即时生效**参数与**需要重启生效**的引擎/监听参数。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
+`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 支持 SSE 流式输出、`tools` 与思考预算，并可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech`、`POST /v1/vision/detections`），并在 `http://127.0.0.1:8080/` 内置零构建的纯离线 WebUI 工作台（可通过 `--host 0.0.0.0` 对外监听，或 `--no-webui` 关闭 WebUI、`/api/config` 与 `/api/logs`）。服务内置结构化日志与 Worker 日志转发（`--log-level`、`--log-file` 及 WebUI **运行日志** 弹窗）、**多模态实验室**（ASR/TTS/YOLO）、已完成前缀会话复用（`--reuse-sessions 1`）、持久化 JSON 配置（`--config PATH`，默认读取同目录 `aila-server.json`），以及 **服务配置** 弹窗（`GET`/`POST /api/config`），清晰区分**即时生效**参数（含 `log_level` 热更新）与**需重启生效**参数（含完整 `restart_required.env` / `--env KEY=VALUE` 环境变量配置）。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
 
 ```powershell
 # Qwen3 NF4（默认后端：qwen3_nf4）

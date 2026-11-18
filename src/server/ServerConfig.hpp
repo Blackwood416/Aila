@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -16,6 +17,7 @@ struct ServerOptions;
 
 struct ImmediateConfig {
     std::string modelId = "qwen3";
+    std::string logLevel = "info";
     double defaultTemperature = 0.6;
     uint32_t maxNewTokens = 1024;
     uint64_t maxBodyBytes = 65536;
@@ -35,6 +37,12 @@ struct RestartRequiredConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     bool enableWebUi = true;
+    std::string logFile;
+    std::string asrModel;
+    std::string ttsModel;
+    std::string yoloModel;
+    uint32_t asrMaxSeq = 4096;
+    uint32_t ttsMaxSeq = 4096;
     uint32_t context = 4096;
     uint32_t prefillChunkSize = 512;
     uint32_t sessions = 4;
@@ -47,6 +55,7 @@ struct RestartRequiredConfig {
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
+    std::map<std::string, std::string> env;
 
     bool operator==(const RestartRequiredConfig& other) const noexcept;
     bool operator!=(const RestartRequiredConfig& other) const noexcept { return !(*this == other); }
@@ -59,6 +68,7 @@ struct PersistentServerConfig {
 
 struct ConfigPresence {
     bool modelId = false;
+    bool logLevel = false;
     bool defaultTemperature = false;
     bool maxNewTokens = false;
     bool maxBodyBytes = false;
@@ -73,6 +83,12 @@ struct ConfigPresence {
     bool host = false;
     bool port = false;
     bool enableWebUi = false;
+    bool logFile = false;
+    bool asrModel = false;
+    bool ttsModel = false;
+    bool yoloModel = false;
+    bool asrMaxSeq = false;
+    bool ttsMaxSeq = false;
     bool context = false;
     bool prefillChunkSize = false;
     bool sessions = false;
@@ -85,6 +101,7 @@ struct ConfigPresence {
     bool maxDeviceBytes = false;
     bool maxPinnedHostBytes = false;
     bool maxSessionHostBytes = false;
+    bool env = false;
 };
 
 std::filesystem::path DefaultConfigPath();
@@ -95,6 +112,8 @@ bool IsValidKvType(std::string_view value) noexcept;
 bool IsValidMtpMode(std::string_view value) noexcept;
 bool IsValidTemperature(double value) noexcept;
 bool IsValidMemorySampleMs(uint64_t value) noexcept;
+bool IsValidEnvKey(std::string_view value) noexcept;
+bool IsValidEnvValue(std::string_view value) noexcept;
 
 Json::Value ParseStrictConfigJson(std::string_view body);
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);

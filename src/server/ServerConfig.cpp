@@ -1,7 +1,9 @@
 #include "server/ServerConfig.hpp"
 
 #include "server/ChatCodec.hpp"
+#include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
+#include "server/ServerLog.hpp"
 
 #include <Windows.h>
 #include <json/json.h>
@@ -132,6 +134,7 @@ bool HasNonWhitespace(std::string_view text) noexcept {
 
 bool ImmediateConfig::operator==(const ImmediateConfig& other) const noexcept {
     return modelId == other.modelId &&
+           logLevel == other.logLevel &&
            defaultTemperature == other.defaultTemperature &&
            maxNewTokens == other.maxNewTokens &&
            maxBodyBytes == other.maxBodyBytes &&
@@ -148,6 +151,12 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            host == other.host &&
            port == other.port &&
            enableWebUi == other.enableWebUi &&
+           logFile == other.logFile &&
+           asrModel == other.asrModel &&
+           ttsModel == other.ttsModel &&
+           yoloModel == other.yoloModel &&
+           asrMaxSeq == other.asrMaxSeq &&
+           ttsMaxSeq == other.ttsMaxSeq &&
            context == other.context &&
            prefillChunkSize == other.prefillChunkSize &&
            sessions == other.sessions &&
@@ -159,7 +168,8 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            memorySampleMs == other.memorySampleMs &&
            maxDeviceBytes == other.maxDeviceBytes &&
            maxPinnedHostBytes == other.maxPinnedHostBytes &&
-           maxSessionHostBytes == other.maxSessionHostBytes;
+           maxSessionHostBytes == other.maxSessionHostBytes &&
+           env == other.env;
 }
 
 std::filesystem::path DefaultConfigPath() {
@@ -192,7 +202,9 @@ bool IsValidHost(std::string_view value) noexcept {
 }
 
 bool IsValidBackend(std::string_view value) noexcept {
-    return value == "qwen3_nf4" || value == "qwen35_nf4" || value == "qwen35_bf16" || value == "qwen4exp_nf4";
+    return value == "qwen3_nf4" || value == "qwen35_nf4" || value == "qwen35_bf16" ||
+           value == "qwen4exp_nf4" || value == "qwen3_asr" || value == "qwen3_tts" ||
+           value == "yolo26";
 }
 
 bool IsValidKvType(std::string_view value) noexcept {
@@ -210,6 +222,19 @@ bool IsValidTemperature(double value) noexcept {
 
 bool IsValidMemorySampleMs(uint64_t value) noexcept {
     return value == 0 || (value >= 100 && value <= 60000);
+}
+
+bool IsValidEnvKey(std::string_view value) noexcept {
+    if (value.empty() || value.size() > 256 || !ValidUtf8(value)) return false;
+    for (const unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7f || ch == '=') return false;
+    }
+    return true;
+}
+
+bool IsValidEnvValue(std::string_view value) noexcept {
+    if (value.size() > 4096 || !ValidUtf8(value)) return false;
+    return value.find('\0') == std::string_view::npos;
 }
 
 Json::Value ParseStrictConfigJson(std::string_view body) {
@@ -254,11 +279,16 @@ Json::Value ParseStrictConfigJson(std::string_view body) {
 }
 
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel) {
-    if ((!allowEmptyModel && !HasNonWhitespace(config.model)) || config.model.size() > 4096) {
-        InvalidParam("restart_required.model", "Model directory must be a non-empty path");
+    const bool hasAnyModel = HasNonWhitespace(config.model) || HasNonWhitespace(config.asrModel) ||
+                             HasNonWhitespace(config.ttsModel) || HasNonWhitespace(config.yoloModel);
+    if ((!allowEmptyModel && !hasAnyModel) || config.model.size() > 4096 ||
+        config.asrModel.size() > 4096 || config.ttsModel.size() > 4096 ||
+        config.yoloModel.size() > 4096 || config.logFile.size() > 4096) {
+        InvalidParam("restart_required.model", "At least one model path must be configured and paths must not exceed 4096 bytes");
     }
     if (!IsValidBackend(config.backend)) {
-        InvalidParam("restart_required.backend", "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16 or qwen4exp_nf4");
+        InvalidParam("restart_required.backend",
+                     "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -271,6 +301,12 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (config.port < 1) {
         InvalidParam("restart_required.port", "port must be in 1..65535");
+    }
+    if (config.asrMaxSeq < 32 || config.asrMaxSeq > 262144) {
+        InvalidParam("restart_required.asr_max_seq", "asr_max_seq must be in 32..262144");
+    }
+    if (config.ttsMaxSeq < 32 || config.ttsMaxSeq > 262144) {
+        InvalidParam("restart_required.tts_max_seq", "tts_max_seq must be in 32..262144");
     }
     if (config.context < 32 || config.context > 262144) {
         InvalidParam("restart_required.context", "context must be in 32..262144");
@@ -293,6 +329,17 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidMemorySampleMs(config.memorySampleMs)) {
         InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
     }
+    if (config.env.size() > 256) {
+        InvalidParam("restart_required.env", "env cannot contain more than 256 entries");
+    }
+    for (const auto& [k, v] : config.env) {
+        if (!IsValidEnvKey(k)) {
+            InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
+        }
+        if (!IsValidEnvValue(v)) {
+            InvalidParam("restart_required.env", "Invalid environment variable value for: " + k);
+        }
+    }
 }
 
 void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
@@ -303,7 +350,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("immediate")) {
         const auto& imm = root["immediate"];
         CheckAllowedFields(imm, {
-            "model_id", "default_temperature", "max_new_tokens", "max_body_bytes",
+            "model_id", "log_level", "default_temperature", "max_new_tokens", "max_body_bytes",
             "max_output_bytes", "request_timeout_ms", "stream_stall_ms", "stream_buffer_bytes"
         }, "immediate");
 
@@ -314,6 +361,14 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             }
             target.immediate.modelId = std::move(value);
             if (presence) presence->modelId = true;
+        }
+        if (imm.isMember("log_level")) {
+            auto value = RequireString(imm["log_level"], "immediate.log_level", false, 16);
+            if (!IsValidLogLevelName(value)) {
+                InvalidParam("immediate.log_level", "log_level must be verbose, debug, info, warning or error");
+            }
+            target.immediate.logLevel = std::move(value);
+            if (presence) presence->logLevel = true;
         }
         if (imm.isMember("default_temperature")) {
             target.immediate.defaultTemperature = RequireTemperature(imm["default_temperature"], "immediate.default_temperature");
@@ -355,14 +410,15 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("restart_required")) {
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
-            "model", "backend", "kv_type", "host", "port", "enable_webui", "context",
-            "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
+            "model", "backend", "kv_type", "host", "port", "enable_webui", "log_file",
+            "asr_model", "tts_model", "yolo_model", "asr_max_seq", "tts_max_seq",
+            "context", "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
             "mtp", "mtp_max_context", "warmup", "memory_sample_ms",
-            "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes"
+            "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes", "env"
         }, "restart_required");
 
         if (rr.isMember("model")) {
-            target.restartRequired.model = RequireString(rr["model"], "restart_required.model", false, 4096);
+            target.restartRequired.model = RequireString(rr["model"], "restart_required.model", true, 4096);
             if (presence) presence->model = true;
         }
         if (rr.isMember("backend")) {
@@ -385,6 +441,32 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         if (rr.isMember("enable_webui")) {
             target.restartRequired.enableWebUi = RequireBool(rr["enable_webui"], "restart_required.enable_webui");
             if (presence) presence->enableWebUi = true;
+        }
+        if (rr.isMember("log_file")) {
+            target.restartRequired.logFile = RequireString(rr["log_file"], "restart_required.log_file", true, 4096);
+            if (presence) presence->logFile = true;
+        }
+        if (rr.isMember("asr_model")) {
+            target.restartRequired.asrModel = RequireString(rr["asr_model"], "restart_required.asr_model", true, 4096);
+            if (presence) presence->asrModel = true;
+        }
+        if (rr.isMember("tts_model")) {
+            target.restartRequired.ttsModel = RequireString(rr["tts_model"], "restart_required.tts_model", true, 4096);
+            if (presence) presence->ttsModel = true;
+        }
+        if (rr.isMember("yolo_model")) {
+            target.restartRequired.yoloModel = RequireString(rr["yolo_model"], "restart_required.yolo_model", true, 4096);
+            if (presence) presence->yoloModel = true;
+        }
+        if (rr.isMember("asr_max_seq")) {
+            target.restartRequired.asrMaxSeq = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["asr_max_seq"], "restart_required.asr_max_seq", 32, 262144));
+            if (presence) presence->asrMaxSeq = true;
+        }
+        if (rr.isMember("tts_max_seq")) {
+            target.restartRequired.ttsMaxSeq = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["tts_max_seq"], "restart_required.tts_max_seq", 32, 262144));
+            if (presence) presence->ttsMaxSeq = true;
         }
         if (rr.isMember("context")) {
             target.restartRequired.context = static_cast<uint32_t>(
@@ -446,6 +528,29 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
                 rr["max_session_host_bytes"], "restart_required.max_session_host_bytes", 0, (std::numeric_limits<uint64_t>::max)());
             if (presence) presence->maxSessionHostBytes = true;
         }
+        if (rr.isMember("env")) {
+            const auto& envObj = rr["env"];
+            if (!envObj.isObject()) {
+                InvalidParam("restart_required.env", "Expected a JSON object mapping string keys to string values");
+            }
+            const auto names = envObj.getMemberNames();
+            if (names.size() > 256) {
+                InvalidParam("restart_required.env", "env cannot contain more than 256 entries");
+            }
+            std::map<std::string, std::string> parsedEnv;
+            for (const auto& k : names) {
+                if (!IsValidEnvKey(k)) {
+                    InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
+                }
+                const auto val = RequireString(envObj[k], "restart_required.env." + k, true, 4096);
+                if (!IsValidEnvValue(val)) {
+                    InvalidParam("restart_required.env." + k, "Invalid environment variable value");
+                }
+                parsedEnv.emplace(k, val);
+            }
+            target.restartRequired.env = std::move(parsedEnv);
+            if (presence) presence->env = true;
+        }
     }
 
     ValidateRestartRequiredConfig(target.restartRequired, allowEmptyModel);
@@ -503,6 +608,7 @@ void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentSer
 Json::Value ToJson(const ImmediateConfig& config) {
     Json::Value value(Json::objectValue);
     value["model_id"] = config.modelId;
+    value["log_level"] = config.logLevel;
     value["default_temperature"] = config.defaultTemperature;
     value["max_new_tokens"] = Json::UInt(config.maxNewTokens);
     value["max_body_bytes"] = Json::UInt64(config.maxBodyBytes);
@@ -521,6 +627,12 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["host"] = config.host;
     value["port"] = Json::UInt(config.port);
     value["enable_webui"] = config.enableWebUi;
+    value["log_file"] = config.logFile;
+    value["asr_model"] = config.asrModel;
+    value["tts_model"] = config.ttsModel;
+    value["yolo_model"] = config.yoloModel;
+    value["asr_max_seq"] = Json::UInt(config.asrMaxSeq);
+    value["tts_max_seq"] = Json::UInt(config.ttsMaxSeq);
     value["context"] = Json::UInt(config.context);
     value["prefill_chunk_size"] = Json::UInt(config.prefillChunkSize);
     value["sessions"] = Json::UInt(config.sessions);
@@ -533,6 +645,11 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["max_device_bytes"] = Json::UInt64(config.maxDeviceBytes);
     value["max_pinned_host_bytes"] = Json::UInt64(config.maxPinnedHostBytes);
     value["max_session_host_bytes"] = Json::UInt64(config.maxSessionHostBytes);
+    Json::Value envObj(Json::objectValue);
+    for (const auto& [k, v] : config.env) {
+        envObj[k] = v;
+    }
+    value["env"] = std::move(envObj);
     return value;
 }
 
@@ -560,12 +677,15 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
     limits["max_new_tokens_ceiling"] = Json::UInt(maxNewTokensCeiling);
     limits["context_tokens"] = Json::UInt(contextTokens);
     value["limits"] = std::move(limits);
+    value["env_catalog"] = EnvCatalogToJson();
+    value["active_env_effective"] = BuildActiveEnvEffectiveJson(active.restartRequired.env, saved.restartRequired.env);
     return value;
 }
 
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options) {
     ImmediateConfig config;
     config.modelId = options.modelId;
+    config.logLevel = options.logLevel;
     config.defaultTemperature = options.defaultTemperature;
     config.maxNewTokens = options.maxNewTokens;
     config.maxBodyBytes = options.maxBodyBytes;
@@ -584,6 +704,12 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.host = options.host;
     config.port = options.port;
     config.enableWebUi = options.enableWebUi;
+    config.logFile = options.logFile.u8string();
+    config.asrModel = options.asrModelDirectory.u8string();
+    config.ttsModel = options.ttsModelDirectory.u8string();
+    config.yoloModel = options.yoloModelDirectory.u8string();
+    config.asrMaxSeq = options.asrMaxSeq;
+    config.ttsMaxSeq = options.ttsMaxSeq;
     config.context = options.contextTokens;
     config.prefillChunkSize = options.prefillChunkSize;
     config.sessions = options.maxSessions;
@@ -596,11 +722,13 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.maxDeviceBytes = options.maxDeviceBytes;
     config.maxPinnedHostBytes = options.maxPinnedHostBytes;
     config.maxSessionHostBytes = options.maxSessionHostBytes;
+    config.env = options.env;
     return config;
 }
 
 void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat) {
     options.modelId = immediate.modelId;
+    options.logLevel = immediate.logLevel;
     options.defaultTemperature = immediate.defaultTemperature;
     options.maxNewTokens = immediate.maxNewTokens;
     options.maxBodyBytes = static_cast<size_t>(immediate.maxBodyBytes);

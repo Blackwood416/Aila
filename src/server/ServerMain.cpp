@@ -1,4 +1,6 @@
 #include "server/HttpServer.hpp"
+#include "server/EnvCatalog.hpp"
+#include "server/ServerLog.hpp"
 
 #include <Windows.h>
 #include <charconv>
@@ -65,10 +67,18 @@ void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
                  "  --config PATH               Persistent JSON config file (default: aila-server.json beside AilaServer.exe)\n"
-                 "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16 or qwen4exp_nf4\n"
+                 "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26\n"
+                 "  --asr-model PATH            Co-host Qwen3-ASR model directory\n"
+                 "  --tts-model PATH            Co-host Qwen3-TTS model directory\n"
+                 "  --yolo-model PATH           Co-host YOLO26 model directory\n"
+                 "  --asr-max-seq N             Max sequence length for ASR worker, 32..262144 (4096)\n"
+                 "  --tts-max-seq N             Max sequence length for TTS worker, 32..262144 (4096)\n"
                  "  --kv-type TYPE              auto (default), bf16, or int8 (qwen4exp_nf4 only)\n"
                  "  --host ADDR                 Listen address (127.0.0.1)\n"
                  "  --port N                    Listen port (8080)\n"
+                 "  --log-level LEVEL           verbose, debug, info (default), warning, error\n"
+                 "  --log-file PATH             Optional UTF-8 server log file sink\n"
+                 "  --env KEY=VALUE             Set worker/runtime environment variable (repeatable)\n"
                  "  --no-webui                  Disable built-in WebUI routes\n"
                  "  --no-warmup                 Skip worker init warmup during startup\n"
                  "  --model-id NAME             HTTP model name (qwen3 / qwen3.5)\n"
@@ -105,6 +115,7 @@ int main(int argc, char** argv) {
         options.configuredKvType = "auto";
 
         aila::server::ConfigPresence cliProvided;
+        std::map<std::string, std::string> cliEnvOverrides;
         bool configProvided = false;
         std::filesystem::path cliConfigPath;
 
@@ -124,6 +135,37 @@ int main(int argc, char** argv) {
                 configProvided = true;
             }
             else if (name == "--model") { options.modelDirectory = std::filesystem::u8path(value); cliProvided.model = true; }
+            else if (name == "--asr-model") { options.asrModelDirectory = std::filesystem::u8path(value); cliProvided.asrModel = true; }
+            else if (name == "--tts-model") { options.ttsModelDirectory = std::filesystem::u8path(value); cliProvided.ttsModel = true; }
+            else if (name == "--yolo-model") { options.yoloModelDirectory = std::filesystem::u8path(value); cliProvided.yoloModel = true; }
+            else if (name == "--asr-max-seq") { options.asrMaxSeq = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.asrMaxSeq = true; }
+            else if (name == "--tts-max-seq") { options.ttsMaxSeq = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.ttsMaxSeq = true; }
+            else if (name == "--log-level") {
+                const auto parsed = aila::server::TryParseLogLevel(value);
+                if (!parsed) throw std::invalid_argument("Invalid --log-level: " + value);
+                options.logLevel = aila::server::CanonicalLogLevelName(*parsed);
+                cliProvided.logLevel = true;
+            }
+            else if (name == "--log-file") {
+                options.logFile = std::filesystem::u8path(value);
+                cliProvided.logFile = true;
+            }
+            else if (name == "--env") {
+                const auto eq = value.find('=');
+                if (eq == std::string::npos || eq == 0) {
+                    throw std::invalid_argument("Invalid --env (expected KEY=VALUE): " + value);
+                }
+                const std::string envKey = value.substr(0, eq);
+                const std::string envVal = value.substr(eq + 1);
+                if (!aila::server::IsValidEnvKey(envKey)) {
+                    throw std::invalid_argument("Invalid --env key: " + envKey);
+                }
+                if (!aila::server::IsValidEnvValue(envVal)) {
+                    throw std::invalid_argument("Invalid --env value for: " + envKey);
+                }
+                cliEnvOverrides[envKey] = envVal;
+                cliProvided.env = true;
+            }
             else if (name == "--backend") { options.backend = value; cliProvided.backend = true; }
             else if (name == "--kv-type") { options.configuredKvType = value; cliProvided.kvType = true; }
             else if (name == "--model-id") { options.modelId = value; cliProvided.modelId = true; }
@@ -181,7 +223,23 @@ int main(int argc, char** argv) {
                 aila::server::LoadConfigFile(options.configFile, fileConfig, filePresence);
                 options.persistentConfigLoaded = true;
 
-                if (!cliProvided.model && filePresence.model) options.modelDirectory = std::filesystem::u8path(fileConfig.restartRequired.model);
+                if (!cliProvided.model && filePresence.model && !fileConfig.restartRequired.model.empty()) {
+                    options.modelDirectory = std::filesystem::u8path(fileConfig.restartRequired.model);
+                }
+                if (!cliProvided.asrModel && filePresence.asrModel && !fileConfig.restartRequired.asrModel.empty()) {
+                    options.asrModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.asrModel);
+                }
+                if (!cliProvided.ttsModel && filePresence.ttsModel && !fileConfig.restartRequired.ttsModel.empty()) {
+                    options.ttsModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.ttsModel);
+                }
+                if (!cliProvided.yoloModel && filePresence.yoloModel && !fileConfig.restartRequired.yoloModel.empty()) {
+                    options.yoloModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.yoloModel);
+                }
+                if (!cliProvided.asrMaxSeq && filePresence.asrMaxSeq) options.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+                if (!cliProvided.ttsMaxSeq && filePresence.ttsMaxSeq) options.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
+                if (!cliProvided.logFile && filePresence.logFile && !fileConfig.restartRequired.logFile.empty()) {
+                    options.logFile = std::filesystem::u8path(fileConfig.restartRequired.logFile);
+                }
                 if (!cliProvided.backend && filePresence.backend) options.backend = fileConfig.restartRequired.backend;
                 if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
                 if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
@@ -201,6 +259,7 @@ int main(int argc, char** argv) {
                 if (!cliProvided.maxSessionHostBytes && filePresence.maxSessionHostBytes) options.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
 
                 if (!cliProvided.modelId && filePresence.modelId) options.modelId = fileConfig.immediate.modelId;
+                if (!cliProvided.logLevel && filePresence.logLevel) options.logLevel = fileConfig.immediate.logLevel;
                 if (!cliProvided.defaultTemperature && filePresence.defaultTemperature) options.defaultTemperature = fileConfig.immediate.defaultTemperature;
                 if (!cliProvided.maxNewTokens && filePresence.maxNewTokens) options.maxNewTokens = fileConfig.immediate.maxNewTokens;
                 if (!cliProvided.maxBodyBytes && filePresence.maxBodyBytes) options.maxBodyBytes = static_cast<size_t>(fileConfig.immediate.maxBodyBytes);
@@ -211,10 +270,43 @@ int main(int argc, char** argv) {
             }
         }
 
+        options.env = fileConfig.restartRequired.env;
+        for (const auto& [k, v] : cliEnvOverrides) {
+            options.env[k] = v;
+        }
+        if (options.env.size() > 256) {
+            throw std::invalid_argument("Too many --env / config env entries (max 256)");
+        }
+        options.appliedEnvCount = aila::server::ApplyStartupEnvOverrides(fileConfig.restartRequired.env, cliEnvOverrides);
+
+        if (!cliProvided.logLevel && !filePresence.logLevel) {
+            if (const auto envLog = aila::server::ReadProcessEnvUtf8("AILA_LOG_LEVEL"); envLog && !envLog->empty()) {
+                options.logLevel = aila::server::CanonicalLogLevelName(aila::log_level_from_string(*envLog));
+            }
+        }
+
+        if (!aila::server::IsValidBackend(options.backend)) {
+            throw std::invalid_argument(
+                "--backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26");
+        }
+        // Single-modality convenience: --backend qwen3_asr|qwen3_tts|yolo26 with --model PATH
+        if ((options.backend == "qwen3_asr" || options.backend == "qwen3_tts" || options.backend == "yolo26") &&
+            !options.modelDirectory.empty()) {
+            if (options.backend == "qwen3_asr" && options.asrModelDirectory.empty()) {
+                options.asrModelDirectory = std::move(options.modelDirectory);
+            } else if (options.backend == "qwen3_tts" && options.ttsModelDirectory.empty()) {
+                options.ttsModelDirectory = std::move(options.modelDirectory);
+            } else if (options.backend == "yolo26" && options.yoloModelDirectory.empty()) {
+                options.yoloModelDirectory = std::move(options.modelDirectory);
+            }
+            options.modelDirectory.clear();
+        }
+
         if (options.workerExecutable.empty()) {
             options.workerExecutable = DefaultWorkerExecutable();
         }
-        if (options.modelDirectory.empty()) {
+        if (options.modelDirectory.empty() && options.asrModelDirectory.empty() &&
+            options.ttsModelDirectory.empty() && options.yoloModelDirectory.empty()) {
             Usage();
             throw std::invalid_argument("--model is required");
         }
@@ -223,8 +315,6 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "--worker is required (auto-lookup checked aila_runtime\\AilaWorker.exe and AilaWorker.exe beside AilaServer.exe)");
         }
-        if (!aila::server::IsValidBackend(options.backend))
-            throw std::invalid_argument("--backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16 or qwen4exp_nf4");
         if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && options.backend == "qwen4exp_nf4")
             options.prefillChunkSize = 8192;
         if (!cliProvided.kvType && !filePresence.kvType) {
@@ -280,20 +370,33 @@ int main(int argc, char** argv) {
         }
         if (!cliProvided.modelId && !filePresence.modelId) {
             options.modelId = options.backend == "qwen3_nf4" ? "qwen3"
-                : options.backend == "qwen4exp_nf4" ? "qwen4exp" : "qwen3.5";
+                : options.backend == "qwen4exp_nf4" ? "qwen4exp"
+                : options.backend == "qwen3_asr" ? "qwen3-asr"
+                : options.backend == "qwen3_tts" ? "qwen3-tts"
+                : options.backend == "yolo26" ? "yolo26" : "qwen3.5";
         }
         if (!aila::server::IsValidModelId(options.modelId))
             throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
         if (options.maxNewTokens >= options.contextTokens)
             options.maxNewTokens = options.contextTokens - 1;
         options.workerExecutable = std::filesystem::absolute(options.workerExecutable).lexically_normal();
-        options.modelDirectory = std::filesystem::absolute(options.modelDirectory).lexically_normal();
+        if (!options.modelDirectory.empty())
+            options.modelDirectory = std::filesystem::absolute(options.modelDirectory).lexically_normal();
+        if (!options.asrModelDirectory.empty())
+            options.asrModelDirectory = std::filesystem::absolute(options.asrModelDirectory).lexically_normal();
+        if (!options.ttsModelDirectory.empty())
+            options.ttsModelDirectory = std::filesystem::absolute(options.ttsModelDirectory).lexically_normal();
+        if (!options.yoloModelDirectory.empty())
+            options.yoloModelDirectory = std::filesystem::absolute(options.yoloModelDirectory).lexically_normal();
+        if (!options.logFile.empty())
+            options.logFile = std::filesystem::absolute(options.logFile).lexically_normal();
 
         if (options.persistentConfigLoaded) {
             aila::server::PersistentServerConfig saved;
             saved.immediate = aila::server::ExtractImmediateConfig(options);
             saved.restartRequired = aila::server::ExtractRestartRequiredConfig(options);
             if (filePresence.modelId) saved.immediate.modelId = fileConfig.immediate.modelId;
+            if (filePresence.logLevel) saved.immediate.logLevel = fileConfig.immediate.logLevel;
             if (filePresence.defaultTemperature) saved.immediate.defaultTemperature = fileConfig.immediate.defaultTemperature;
             if (filePresence.maxNewTokens) saved.immediate.maxNewTokens = fileConfig.immediate.maxNewTokens;
             if (filePresence.maxBodyBytes) saved.immediate.maxBodyBytes = fileConfig.immediate.maxBodyBytes;
@@ -303,11 +406,21 @@ int main(int argc, char** argv) {
             if (filePresence.streamBufferBytes) saved.immediate.streamBufferBytes = fileConfig.immediate.streamBufferBytes;
 
             if (filePresence.model) {
-                const auto fileModelNorm = std::filesystem::absolute(std::filesystem::u8path(fileConfig.restartRequired.model)).lexically_normal();
-                saved.restartRequired.model = (fileModelNorm == options.modelDirectory)
-                    ? options.modelDirectory.u8string()
-                    : fileConfig.restartRequired.model;
+                if (fileConfig.restartRequired.model.empty()) {
+                    saved.restartRequired.model.clear();
+                } else {
+                    const auto fileModelNorm = std::filesystem::absolute(std::filesystem::u8path(fileConfig.restartRequired.model)).lexically_normal();
+                    saved.restartRequired.model = (!options.modelDirectory.empty() && fileModelNorm == options.modelDirectory)
+                        ? options.modelDirectory.u8string()
+                        : fileConfig.restartRequired.model;
+                }
             }
+            if (filePresence.asrModel) saved.restartRequired.asrModel = fileConfig.restartRequired.asrModel;
+            if (filePresence.ttsModel) saved.restartRequired.ttsModel = fileConfig.restartRequired.ttsModel;
+            if (filePresence.yoloModel) saved.restartRequired.yoloModel = fileConfig.restartRequired.yoloModel;
+            if (filePresence.asrMaxSeq) saved.restartRequired.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+            if (filePresence.ttsMaxSeq) saved.restartRequired.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
+            if (filePresence.logFile) saved.restartRequired.logFile = fileConfig.restartRequired.logFile;
             if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;
             if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
             if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
@@ -325,6 +438,7 @@ int main(int argc, char** argv) {
             if (filePresence.maxDeviceBytes) saved.restartRequired.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
             if (filePresence.maxPinnedHostBytes) saved.restartRequired.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
             if (filePresence.maxSessionHostBytes) saved.restartRequired.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+            if (filePresence.env) saved.restartRequired.env = fileConfig.restartRequired.env;
 
             options.initialSavedConfig = std::move(saved);
             options.hasInitialSavedConfig = true;

@@ -2,7 +2,10 @@
 
 #include "server/HttpServer.hpp"
 #include "server/ChatCodec.hpp"
+#include "server/EnvCatalog.hpp"
+#include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
+#include "server/ServerLog.hpp"
 #include "WebUiAssets.hpp"
 #include "profile/Profiling.hpp"
 #include "runtime/InferenceClient.hpp"
@@ -10,19 +13,27 @@
 #include "utils/EnvUtils.hpp"
 
 #include <drogon/drogon.h>
+#include <drogon/MultiPart.h>
+#include <simdjson.h>
 #include <trantor/net/TcpConnection.h>
+#include <trantor/utils/Logger.h>
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -54,31 +65,45 @@ constexpr int SocketSendBuffer = 16 * 1024;
 
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
-           path == "/i18n.js" || path == "/markdown.js" || path == "/app.js" ||
-           path == "/favicon.ico";
+           path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
+           path == "/app.js" || path == "/favicon.ico";
 }
 
-// Optional diagnostic drain. No file or thread exists for normal serving.
+// Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
 class WorkerLogCapture {
 public:
     explicit WorkerLogCapture(std::shared_ptr<host::InferenceClient> client) {
+        if (!client) return;
         const auto path = aila::env::read_string("AILA_SERVER_WORKER_LOG", "");
-        if (path.empty()) return;
-        file.open(std::filesystem::u8path(path), std::ios::binary);
-        if (!file) throw std::runtime_error("Cannot open worker diagnostic log");
-        client->SetLogLevel(1);
+        if (!path.empty()) {
+            file.open(std::filesystem::u8path(path), std::ios::binary);
+            if (!file) throw std::runtime_error("Cannot open worker diagnostic log");
+        }
+        const int initLevel = std::max(0, static_cast<int>(DefaultServerLog().Level()));
+        try { client->SetLogLevel(static_cast<uint32_t>(initLevel), 5s); } catch (...) {}
         reader = std::thread([this, client] {
             try {
                 uint64_t dropped = 0;
                 for (;;) {
                     const auto entry = client->ReadLog(stopping.load() ? 0ms : 50ms);
                     dropped = entry.droppedLogs;
-                    if (entry.event) file << entry.event->message << '\n';
+                    if (entry.event) {
+                        DefaultServerLog().Log(
+                            ClampWorkerLogLevel(entry.event->level), "worker:llm", entry.event->message);
+                        if (file.is_open()) file << entry.event->message << '\n';
+                    }
                     if (entry.status == host::InferenceReadStatus::Closed ||
                         (stopping.load() && entry.status == host::InferenceReadStatus::Timeout)) break;
                 }
-                file << "[WorkerLogCapture] host_dropped=" << dropped << '\n';
-            } catch (const std::exception& e) { file << "[WorkerLogCapture] error=" << e.what() << '\n'; }
+                if (file.is_open()) file << "[WorkerLogCapture] host_dropped=" << dropped << '\n';
+                if (dropped > 0) {
+                    DefaultServerLog().Warn("worker:llm",
+                        "Host log queue dropped " + std::to_string(dropped) + " worker log entry(ies)");
+                }
+            } catch (const std::exception& e) {
+                if (file.is_open()) file << "[WorkerLogCapture] error=" << e.what() << '\n';
+                DefaultServerLog().Warn("worker:llm", std::string("Log reader stopped: ") + e.what());
+            }
         });
     }
     ~WorkerLogCapture() { stopping.store(true); if (reader.joinable()) reader.join(); }
@@ -260,15 +285,20 @@ public:
 
     Service(ServerOptions options, std::shared_ptr<host::InferenceClient> client,
             std::shared_ptr<host::InferenceModel> model, std::shared_ptr<const Tokenizer> tokenizer,
-            uint32_t maxNewTokensCeiling)
+            uint32_t maxNewTokensCeiling,
+            std::shared_ptr<MediaWorkerClient> asrWorker,
+            std::shared_ptr<MediaWorkerClient> ttsWorker,
+            std::shared_ptr<MediaWorkerClient> yoloWorker)
         : options(std::move(options)), client(std::move(client)), model(std::move(model)),
-          tokenizer(std::move(tokenizer)), pool(this->options.maxSessions),
+          tokenizer(std::move(tokenizer)),
+          asrWorker(std::move(asrWorker)), ttsWorker(std::move(ttsWorker)), yoloWorker(std::move(yoloWorker)),
+          pool(this->options.maxSessions), mediaPool(4),
           maxNewTokensCeiling(maxNewTokensCeiling) {
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
         }
         chat.modelId = this->options.modelId;
-        chat.maxContextTokens = this->model->Info().maxSequenceLength;
+        chat.maxContextTokens = this->model ? this->model->Info().maxSequenceLength : this->options.contextTokens;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(this->options.prefillChunkSize, chat.maxPromptTokens);
         chat.maxBodyBytes = this->options.maxBodyBytes;
@@ -315,20 +345,54 @@ public:
 
     Json::Value UpdateConfig(std::string_view body) {
         const Json::Value root = ParseStrictConfigJson(body);
-        std::lock_guard<std::mutex> lock(mutex);
-        PersistentServerConfig nextSaved = savedConfig;
-        ApplyConfigPatch(root, nextSaved, maxNewTokensCeiling, false, nullptr);
-        SaveConfigFileAtomic(options.configFile, nextSaved);
-        ApplyImmediateConfig(nextSaved.immediate, options, chat);
-        savedConfig = std::move(nextSaved);
-        persistentLoaded = true;
-        const PersistentServerConfig activeConfig{
-            ExtractImmediateConfig(options),
-            ExtractRestartRequiredConfig(options)
-        };
-        restartPending = (savedConfig.restartRequired != activeConfig.restartRequired);
-        return BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
-                                     activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+        std::string appliedLogLevel;
+        std::shared_ptr<host::InferenceClient> llmClient;
+        std::shared_ptr<MediaWorkerClient> asr;
+        std::shared_ptr<MediaWorkerClient> tts;
+        std::shared_ptr<MediaWorkerClient> yolo;
+        Json::Value payload;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            PersistentServerConfig nextSaved = savedConfig;
+            ApplyConfigPatch(root, nextSaved, maxNewTokensCeiling, false, nullptr);
+            SaveConfigFileAtomic(options.configFile, nextSaved);
+            const std::string prevLogLevel = options.logLevel;
+            ApplyImmediateConfig(nextSaved.immediate, options, chat);
+            savedConfig = std::move(nextSaved);
+            persistentLoaded = true;
+            const PersistentServerConfig activeConfig{
+                ExtractImmediateConfig(options),
+                ExtractRestartRequiredConfig(options)
+            };
+            restartPending = (savedConfig.restartRequired != activeConfig.restartRequired);
+            payload = BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
+                                            activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+            if (options.logLevel != prevLogLevel || root.isMember("immediate") && root["immediate"].isMember("log_level")) {
+                appliedLogLevel = options.logLevel;
+                llmClient = client;
+                asr = asrWorker;
+                tts = ttsWorker;
+                yolo = yoloWorker;
+            }
+        }
+        if (!appliedLogLevel.empty()) {
+            const auto parsedLevel = TryParseLogLevel(appliedLogLevel).value_or(aila::LogLevel::Info);
+            SyncLogLevelsToRuntime(parsedLevel);
+            const int workerLevel = std::max(0, static_cast<int>(parsedLevel));
+            if (llmClient && llmClient->Snapshot().status == wire::DomainStatus::Ready) {
+                try { llmClient->SetLogLevel(static_cast<uint32_t>(workerLevel), 2s); }
+                catch (const std::exception& e) {
+                    DefaultServerLog().Warn("config", std::string("Failed pushing log_level to LLM worker: ") + e.what());
+                }
+            }
+            if (asr) asr->SetLogLevel(workerLevel);
+            if (tts) tts->SetLogLevel(workerLevel);
+            if (yolo) yolo->SetLogLevel(workerLevel);
+        }
+        DefaultServerLog().Info("config",
+            std::string("Updated configuration (restart_pending=") + (restartPending ? "true" : "false") +
+            ", log_level=" + options.logLevel + ")");
+        return payload;
     }
 
     // Remove a reusable session lease under the CPU lock; all RPC, reset,
@@ -398,7 +462,7 @@ public:
     }
 
     void StartMemorySampling() {
-        if (options.memorySampleInterval == 0ms) return;
+        if (!client || options.memorySampleInterval == 0ms) return;
         memorySamplingStopped = false; // Started before the shutdown thread/HTTP loop.
         memoryThread = std::thread([this] {
             std::unique_lock<std::mutex> lock(mutex);
@@ -493,7 +557,11 @@ public:
     }
 
     void Handle(const drogon::HttpRequestPtr& request, Reply callback) {
-        if (stopping.load() || client->Snapshot().status != wire::DomainStatus::Ready)
+        if (stopping.load())
+            throw ApiError(503, "worker_unavailable", "The inference service is stopping");
+        if (!client || !model || !tokenizer)
+            throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
+        if (client->Snapshot().status != wire::DomainStatus::Ready)
             throw ApiError(503, "worker_unavailable", "The inference service is not ready");
         auto connection = request->getConnectionPtr().lock();
         if (!connection || !connection->connected()) return;
@@ -602,9 +670,18 @@ public:
     bool FinishShutdown() {
         StopMemorySampling();
         bool graceful = true;
-        try { client->Shutdown(30s); }
-        catch (const std::exception& error) { graceful = false; std::cerr << "Worker shutdown: " << error.what() << '\n'; }
+        if (client) {
+            try { client->Shutdown(30s); }
+            catch (const std::exception& error) {
+                graceful = false;
+                DefaultServerLog().Error("worker:llm", std::string("Worker shutdown error: ") + error.what());
+            }
+        }
+        if (asrWorker) asrWorker->Shutdown();
+        if (ttsWorker) ttsWorker->Shutdown();
+        if (yoloWorker) yoloWorker->Shutdown();
         pool.Stop();
+        mediaPool.Stop();
         std::unique_lock<std::mutex> lock(mutex);
         const bool idleNow = idle.wait_for(lock, options.drainTimeout, [&] { return active.empty() && connections.empty(); });
         shutdownGraceful = graceful && idleNow;
@@ -613,16 +690,44 @@ public:
     }
 
     Json::Value Report() const {
-        const auto snapshot = client->Snapshot(); // No RPC or device lock on an HTTP loop.
+        wire::DomainStatus llmStatus = wire::DomainStatus::Ready;
+        std::string llmEpoch;
+        std::string llmError;
+        uint64_t llmOutstanding = 0;
+        uint64_t llmPending = 0;
+        if (client) {
+            const auto snapshot = client->Snapshot(); // No RPC or device lock on an HTTP loop.
+            llmStatus = snapshot.status;
+            llmEpoch = snapshot.epoch;
+            llmError = snapshot.error;
+            llmOutstanding = snapshot.outstandingRequests;
+            llmPending = snapshot.pendingCommands;
+        }
+        const bool asrHealthy = !asrWorker || asrWorker->IsHealthy();
+        const bool ttsHealthy = !ttsWorker || ttsWorker->IsHealthy();
+        const bool yoloHealthy = !yoloWorker || yoloWorker->IsHealthy();
+        const bool allHealthy = (!client || llmStatus == wire::DomainStatus::Ready) &&
+                                asrHealthy && ttsHealthy && yoloHealthy;
+
         std::lock_guard<std::mutex> lock(mutex);
         Json::Value value;
-        value["status"] = snapshot.status == wire::DomainStatus::Ready && !stopping.load() ? "ok" :
-            stopping.load() && snapshot.status == wire::DomainStatus::Ready ? "stopping" : std::string(wire::to_string(snapshot.status));
+        value["status"] = allHealthy && !stopping.load() ? "ok" :
+            stopping.load() && allHealthy ? "stopping" :
+            client ? std::string(wire::to_string(llmStatus)) : "faulted";
         value["model"] = options.modelId;
         value["backend"] = options.backend;
         value["kv_type"] = options.kvType;
         value["host"] = options.host;
         value["port"] = Json::UInt(options.port);
+        value["log_level"] = options.logLevel;
+        value["modalities"]["llm"] = static_cast<bool>(model);
+        value["modalities"]["asr"] = static_cast<bool>(asrWorker);
+        value["modalities"]["tts"] = static_cast<bool>(ttsWorker);
+        value["modalities"]["yolo"] = static_cast<bool>(yoloWorker);
+        value["modality_models"]["llm"] = model ? options.modelDirectory.u8string() : "";
+        value["modality_models"]["asr"] = asrWorker ? asrWorker->ModelDirectory().u8string() : "";
+        value["modality_models"]["tts"] = ttsWorker ? ttsWorker->ModelDirectory().u8string() : "";
+        value["modality_models"]["yolo"] = yoloWorker ? yoloWorker->ModelDirectory().u8string() : "";
         value["max_sessions"] = options.maxSessions;
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
@@ -641,7 +746,7 @@ public:
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
         value["prefix_cache"]["reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        if (model->Info().memory) {
+        if (model && model->Info().memory) {
             const auto& memory = *model->Info().memory;
             auto& budget = value["memory"];
             budget["max_device_bytes"] = Json::UInt64(memory.limits.maxDeviceBytes);
@@ -651,10 +756,10 @@ public:
             budget["session_host_reservation_bytes"] = Json::UInt64(memory.sessionHostReservationBytes);
             budget["session_device_reservation_bytes"] = Json::UInt64(model->Info().sessionReservationBytes);
         }
-        if (options.memorySampleInterval != 0ms) {
+        if (options.memorySampleInterval != 0ms && client) {
             auto& sample = value["runtime_memory"];
             sample["interval_ms"] = Json::Int64(options.memorySampleInterval.count());
-            sample["epoch"] = snapshot.epoch;
+            sample["epoch"] = llmEpoch;
             sample["samples"] = Json::UInt64(memorySamples);
             sample["busy_samples"] = Json::UInt64(memoryBusySamples);
             sample["failures"] = Json::UInt64(memoryFailures);
@@ -701,10 +806,11 @@ public:
         transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
         transport["pause_ticks"] = Json::UInt64(pauseTicks);
         auto& ipc = value["ipc"];
-        ipc["status"] = std::string(wire::to_string(snapshot.status)); ipc["epoch"] = snapshot.epoch;
-        if (!snapshot.error.empty()) ipc["error"] = snapshot.error;
-        ipc["outstanding_requests"] = Json::UInt64(snapshot.outstandingRequests);
-        ipc["pending_commands"] = Json::UInt64(snapshot.pendingCommands);
+        ipc["status"] = client ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
+        ipc["epoch"] = llmEpoch;
+        if (!llmError.empty()) ipc["error"] = llmError;
+        ipc["outstanding_requests"] = Json::UInt64(llmOutstanding);
+        ipc["pending_commands"] = Json::UInt64(llmPending);
         auto& sockets = value["connections"];
         sockets["active"] = Json::UInt64(connections.size()); sockets["accepted"] = Json::UInt64(connectionsAccepted);
         sockets["closed"] = Json::UInt64(connectionsClosed); sockets["reused_rejected"] = Json::UInt64(reusedRejected);
@@ -723,12 +829,20 @@ public:
     std::shared_ptr<host::InferenceClient> client;
     std::shared_ptr<host::InferenceModel> model;
     std::shared_ptr<const Tokenizer> tokenizer;
+    std::shared_ptr<MediaWorkerClient> asrWorker;
+    std::shared_ptr<MediaWorkerClient> ttsWorker;
+    std::shared_ptr<MediaWorkerClient> yoloWorker;
     std::atomic<bool> stopping{false};
+
+    bool PostMediaJob(std::function<void()> job) {
+        return mediaPool.Post(std::move(job));
+    }
 
 private:
     struct Connection { std::weak_ptr<trantor::TcpConnection> connection; std::weak_ptr<RequestRun> run; uint64_t requests; };
     struct Active { std::shared_ptr<RequestRun> run; Record record; };
     JobPool pool;
+    JobPool mediaPool;
     mutable std::mutex mutex;
     std::condition_variable idle;
     std::map<const trantor::TcpConnection*, Connection> connections;
@@ -986,6 +1100,7 @@ void RequestRun::CloseOnLoop(bool force) {
 }
 
 void RequestRun::Execute() noexcept {
+    const auto requestStart = Clock::now();
     auto service = owner.lock();
     std::shared_ptr<host::InferenceSession> session;
     std::shared_ptr<host::InferenceRequest> request;
@@ -993,7 +1108,11 @@ void RequestRun::Execute() noexcept {
     std::optional<uint64_t> generated;
     std::vector<int32_t> completedTokens;
     uint64_t cachedPromptTokens = 0;
+    size_t lcpTokens = 0;
+    size_t truncRestored = 0;
     std::string outcome = "failed";
+    std::string finishReason;
+    std::string errorReason;
     auto releaseInference = [&] {
         // Release stays on the request job, never the HTTP loop. Publish the
         // reusable session before the terminal tells the agent to continue.
@@ -1023,6 +1142,7 @@ void RequestRun::Execute() noexcept {
         auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
+        const size_t totalPromptTokens = prepared.promptIds.size();
         if (service->options.reuseSessions) {
             completedTokens = prepared.promptIds;
             completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
@@ -1036,11 +1156,13 @@ void RequestRun::Execute() noexcept {
                 auto cached = service->TakeSession(prepared.promptIds);
                 session = std::move(cached.session);
                 if (session) {
+                    lcpTokens = cached.commonPrefix;
                     if (cached.commonPrefix == 0) {
                         session->Reset(budget);
                         cachedPromptTokens = 0;
                     } else if (cached.commonPrefix == cached.cachedTokens) {
                         cachedPromptTokens = cached.commonPrefix;
+                        truncRestored = cached.commonPrefix;
                     } else {
                         const auto truncated = session->Truncate(static_cast<uint32_t>(cached.commonPrefix), budget);
                         size_t restored = 0;
@@ -1054,6 +1176,7 @@ void RequestRun::Execute() noexcept {
                                 cached.cachedTokens, cached.commonPrefix, restored);
                         }
                         cachedPromptTokens = restored;
+                        truncRestored = restored;
                     }
                 }
                 if (!session) session = service->model->CreateSession(budget);
@@ -1065,6 +1188,13 @@ void RequestRun::Execute() noexcept {
             }
         }
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
+        DefaultServerLog().Info("http",
+            "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
+            " stream=" + (streaming ? "true" : "false") +
+            " prompt_tokens=" + std::to_string(totalPromptTokens) +
+            " cached_tokens=" + std::to_string(cachedPromptTokens) +
+            " lcp=" + std::to_string(lcpTokens) +
+            " trunc_restored=" + std::to_string(truncRestored));
         prepared.cachedPromptTokens = cachedPromptTokens;
         output = std::make_unique<ChatOutput>(identity, prepared, configSnap.options.maxOutputBytes);
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
@@ -1080,6 +1210,10 @@ void RequestRun::Execute() noexcept {
                 throw ApiError(502, "incomplete_inference", "Worker closed the request without a terminal event");
             if (next.event->terminal) {
                 generated = next.event->summary.generatedTokens;
+                finishReason = std::string(wire::to_string(next.event->summary.endReason));
+                if (!next.event->summary.message.empty()) {
+                    errorReason = next.event->summary.message;
+                }
                 auto summary = next.event->summary;
                 // HTTP usage covers the complete rendered prompt; IPC accounts
                 // only for the uncached suffix submitted to this Request.
@@ -1096,21 +1230,340 @@ void RequestRun::Execute() noexcept {
             if (streaming && !OfferAll(std::move(frames))) break;
         }
     } catch (const ApiError& error) {
+        errorReason = error.what();
         try { SendError(error, output.get()); } catch (...) { Cancel("response_failed"); }
     } catch (const host::InferenceClientError& error) {
+        errorReason = error.what();
         try { SendError(ClientError(error), output.get()); } catch (...) { Cancel("response_failed"); }
     } catch (const std::exception& error) {
+        errorReason = error.what();
         try { SendError(ApiError(500, "inference_error", std::string(error.what()).substr(0, 1024)), output.get()); }
         catch (...) { Cancel("response_failed"); }
     } catch (...) {
+        errorReason = "Unknown request failure";
         try { SendError(ApiError(500, "inference_error", "Unknown request failure"), output.get()); }
         catch (...) { Cancel("response_failed"); }
     }
     releaseInference();
     if (cancelled.load()) outcome = CancellationReason();
     else if (ioFailed.load()) outcome = "failed";
+    const auto durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - requestStart).count();
+    std::ostringstream logLine;
+    logLine.imbue(std::locale::classic());
+    logLine << "finished id=" << identity.id
+            << " status=" << outcome
+            << " finish_reason=" << (finishReason.empty() ? "-" : finishReason)
+            << " generated_tokens=" << (generated ? std::to_string(*generated) : "0")
+            << " duration_ms=" << durationMs;
+    if (generated && durationMs > 0) {
+        const double tps = static_cast<double>(*generated) / (static_cast<double>(durationMs) / 1000.0);
+        logLine << " tok_per_s=" << std::fixed << std::setprecision(2) << tps;
+    }
+    if (!errorReason.empty()) {
+        logLine << " error=" << errorReason;
+    }
+    if (outcome == "completed") {
+        DefaultServerLog().Info("http", logLine.str());
+    } else {
+        DefaultServerLog().Warn("http", logLine.str());
+    }
     if (service) service->Outcome(this, std::move(outcome), generated);
     JobFinished();
+}
+
+std::string MediaContentTypeBase(const drogon::HttpRequestPtr& request) {
+    const auto& raw = request->getHeader("content-type");
+    const auto semi = raw.find(';');
+    std::string base = raw.substr(0, semi);
+    while (!base.empty() && (base.back() == ' ' || base.back() == '\t')) base.pop_back();
+    for (char& ch : base) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return base;
+}
+
+std::string DecodeBase64Field(std::string_view raw, std::string_view fieldName) {
+    if (raw.rfind("data:", 0) == 0) {
+        const auto comma = raw.find(',');
+        if (comma == std::string_view::npos) {
+            throw ApiError(400, "invalid_parameter", "Malformed data URI", std::string(fieldName));
+        }
+        const auto header = raw.substr(0, comma);
+        if (header.find(";base64") == std::string_view::npos) {
+            throw ApiError(400, "invalid_parameter", "Data URI must be base64-encoded", std::string(fieldName));
+        }
+        raw.remove_prefix(comma + 1);
+    }
+    std::string out;
+    if (!DecodeBase64Strict(raw, out) || out.empty()) {
+        throw ApiError(400, "invalid_parameter", "Invalid or empty base64 payload", std::string(fieldName));
+    }
+    return out;
+}
+
+bool ParseDoubleStr(std::string_view text, double& out) noexcept {
+    if (text.empty()) return false;
+    std::string tmp(text);
+    char* end = nullptr;
+    out = std::strtod(tmp.c_str(), &end);
+    return end && *end == '\0' && std::isfinite(out);
+}
+
+bool ParseIntStr(std::string_view text, int& out) noexcept {
+    if (text.empty()) return false;
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), out);
+    return res.ec == std::errc{} && res.ptr == text.data() + text.size();
+}
+
+struct ParsedAsrHttp {
+    std::string audioBytes;
+    std::string filenameExt = ".wav";
+    std::string language;
+    std::string prompt;
+    std::string responseFormat = "json";
+    float segmentSec = 0.0f;
+    std::optional<double> temperature;
+};
+
+ParsedAsrHttp ParseAsrHttpRequest(const drogon::HttpRequestPtr& request) {
+    ParsedAsrHttp parsed;
+    const auto ct = MediaContentTypeBase(request);
+    if (ct == "multipart/form-data") {
+        drogon::MultiPartParser mp;
+        if (mp.parse(request) != 0) {
+            throw ApiError(400, "invalid_request", "Malformed multipart/form-data body");
+        }
+        const auto& files = mp.getFiles();
+        const drogon::HttpFile* audioFile = nullptr;
+        for (const auto& f : files) {
+            if (f.getItemName() == "file" || f.getItemName() == "audio") {
+                audioFile = &f;
+                break;
+            }
+        }
+        if (!audioFile && !files.empty()) audioFile = &files.front();
+        if (!audioFile || audioFile->fileLength() == 0) {
+            throw ApiError(400, "invalid_parameter", "Missing audio file upload ('file')", "file");
+        }
+        parsed.audioBytes.assign(audioFile->fileContent());
+        const auto ext = audioFile->getFileExtension();
+        if (!ext.empty()) parsed.filenameExt = "." + std::string(ext);
+
+        const auto& params = mp.getParameters();
+        if (auto it = params.find("language"); it != params.end()) parsed.language = it->second;
+        if (auto it = params.find("prompt"); it != params.end()) parsed.prompt = it->second;
+        if (auto it = params.find("response_format"); it != params.end() && !it->second.empty()) {
+            parsed.responseFormat = it->second;
+        }
+        if (auto it = params.find("temperature"); it != params.end() && !it->second.empty()) {
+            double v = 0.0;
+            if (!ParseDoubleStr(it->second, v) || v < 0.0 || v > 2.0) {
+                throw ApiError(400, "invalid_parameter", "temperature must be in [0, 2]", "temperature");
+            }
+            parsed.temperature = v;
+        }
+        if (auto it = params.find("segment_sec"); it != params.end() && !it->second.empty()) {
+            double v = 0.0;
+            if (!ParseDoubleStr(it->second, v) || v < 0.0) {
+                throw ApiError(400, "invalid_parameter", "segment_sec must be >= 0", "segment_sec");
+            }
+            parsed.segmentSec = static_cast<float>(v);
+        }
+    } else if (ct == "application/json") {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root;
+        simdjson::dom::object obj;
+        if (parser.parse(request->body().data(), request->body().size()).get(root) != simdjson::SUCCESS ||
+            root.get_object().get(obj) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_json", "Expected a valid JSON object");
+        }
+        std::string_view b64;
+        if (obj["audio_base64"].get_string().get(b64) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_parameter", "audio_base64 is required", "audio_base64");
+        }
+        parsed.audioBytes = DecodeBase64Field(b64, "audio_base64");
+        std::string_view sv;
+        if (obj["ext"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+            parsed.filenameExt = std::string(sv);
+        } else if (obj["filename"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+            const auto dot = sv.rfind('.');
+            if (dot != std::string_view::npos) parsed.filenameExt = std::string(sv.substr(dot));
+        }
+        if (obj["language"].get_string().get(sv) == simdjson::SUCCESS) parsed.language.assign(sv);
+        if (obj["prompt"].get_string().get(sv) == simdjson::SUCCESS) parsed.prompt.assign(sv);
+        if (obj["response_format"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+            parsed.responseFormat.assign(sv);
+        }
+        double d = 0.0;
+        if (obj["temperature"].get_double().get(d) == simdjson::SUCCESS) {
+            if (!std::isfinite(d) || d < 0.0 || d > 2.0) {
+                throw ApiError(400, "invalid_parameter", "temperature must be in [0, 2]", "temperature");
+            }
+            parsed.temperature = d;
+        }
+        if (obj["segment_sec"].get_double().get(d) == simdjson::SUCCESS) {
+            if (!std::isfinite(d) || d < 0.0) {
+                throw ApiError(400, "invalid_parameter", "segment_sec must be >= 0", "segment_sec");
+            }
+            parsed.segmentSec = static_cast<float>(d);
+        }
+    } else {
+        throw ApiError(415, "unsupported_media_type", "Use multipart/form-data or application/json");
+    }
+
+    if (parsed.responseFormat != "json" && parsed.responseFormat != "verbose_json" &&
+        parsed.responseFormat != "text") {
+        throw ApiError(400, "invalid_parameter", "response_format must be json, verbose_json or text", "response_format");
+    }
+    return parsed;
+}
+
+TtsRequestParams ParseTtsHttpRequest(const drogon::HttpRequestPtr& request) {
+    if (MediaContentTypeBase(request) != "application/json") {
+        throw ApiError(415, "unsupported_media_type", "Use application/json");
+    }
+    simdjson::dom::parser parser;
+    simdjson::dom::element root;
+    simdjson::dom::object obj;
+    if (parser.parse(request->body().data(), request->body().size()).get(root) != simdjson::SUCCESS ||
+        root.get_object().get(obj) != simdjson::SUCCESS) {
+        throw ApiError(400, "invalid_json", "Expected a valid JSON object");
+    }
+
+    TtsRequestParams params;
+    std::string_view sv;
+    if (obj["input"].get_string().get(sv) != simdjson::SUCCESS || sv.empty()) {
+        throw ApiError(400, "invalid_parameter", "input must be a non-empty string", "input");
+    }
+    params.text.assign(sv);
+
+    if (obj["speaker"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        params.voice.assign(sv);
+    } else if (obj["voice"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        params.voice.assign(sv);
+    }
+    if (obj["instruct"].get_string().get(sv) == simdjson::SUCCESS) params.instruct.assign(sv);
+    if (obj["language"].get_string().get(sv) == simdjson::SUCCESS) params.language.assign(sv);
+    if (obj["response_format"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        params.format.assign(sv);
+    }
+    if (params.format != "wav" && params.format != "pcm") {
+        throw ApiError(400, "invalid_parameter", "response_format must be wav or pcm", "response_format");
+    }
+    if (obj["reference_audio_base64"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        params.referenceAudioBytes = DecodeBase64Field(sv, "reference_audio_base64");
+    }
+    if (obj["reference_audio_ext"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        params.referenceAudioExt.assign(sv);
+    }
+    if (obj["reference_text"].get_string().get(sv) == simdjson::SUCCESS) params.referenceText.assign(sv);
+
+    int64_t iv = 0;
+    if (obj["voice_clone_mode"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 0 || iv > 2) throw ApiError(400, "invalid_parameter", "voice_clone_mode must be 0..2", "voice_clone_mode");
+        params.voiceCloneMode = static_cast<int>(iv);
+    }
+    if (obj["top_k"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 0 || iv > 10000) throw ApiError(400, "invalid_parameter", "top_k out of range", "top_k");
+        params.topK = static_cast<int>(iv);
+    }
+    if (obj["max_tokens"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 1 || iv > 32768) throw ApiError(400, "invalid_parameter", "max_tokens must be in 1..32768", "max_tokens");
+        params.maxTokens = static_cast<int>(iv);
+    }
+    double dv = 0.0;
+    if (obj["temperature"].get_double().get(dv) == simdjson::SUCCESS) {
+        if (!std::isfinite(dv) || dv < 0.0 || dv > 2.0) throw ApiError(400, "invalid_parameter", "temperature must be in [0, 2]", "temperature");
+        params.temperature = dv;
+    }
+    if (obj["top_p"].get_double().get(dv) == simdjson::SUCCESS) {
+        if (!std::isfinite(dv) || dv <= 0.0 || dv > 1.0) throw ApiError(400, "invalid_parameter", "top_p must be in (0, 1]", "top_p");
+        params.topP = dv;
+    }
+    if (obj["repetition_penalty"].get_double().get(dv) == simdjson::SUCCESS) {
+        if (!std::isfinite(dv) || dv <= 0.0 || dv > 10.0) throw ApiError(400, "invalid_parameter", "repetition_penalty must be > 0", "repetition_penalty");
+        params.repetitionPenalty = dv;
+    }
+    return params;
+}
+
+struct ParsedVisionHttp {
+    std::string imageBytes;
+    float confidence = 0.25f;
+    int maxDetections = 100;
+};
+
+ParsedVisionHttp ParseVisionHttpRequest(const drogon::HttpRequestPtr& request) {
+    ParsedVisionHttp parsed;
+    const auto ct = MediaContentTypeBase(request);
+    if (ct == "multipart/form-data") {
+        drogon::MultiPartParser mp;
+        if (mp.parse(request) != 0) {
+            throw ApiError(400, "invalid_request", "Malformed multipart/form-data body");
+        }
+        const auto& files = mp.getFiles();
+        const drogon::HttpFile* imageFile = nullptr;
+        for (const auto& f : files) {
+            if (f.getItemName() == "image" || f.getItemName() == "file") {
+                imageFile = &f;
+                break;
+            }
+        }
+        if (!imageFile && !files.empty()) imageFile = &files.front();
+        if (!imageFile || imageFile->fileLength() == 0) {
+            throw ApiError(400, "invalid_parameter", "Missing image file upload ('image' or 'file')", "image");
+        }
+        parsed.imageBytes.assign(imageFile->fileContent());
+        const auto& params = mp.getParameters();
+        if (auto it = params.find("confidence"); it != params.end() && !it->second.empty()) {
+            double v = 0.0;
+            if (!ParseDoubleStr(it->second, v) || v < 0.0 || v > 1.0) {
+                throw ApiError(400, "invalid_parameter", "confidence must be in [0, 1]", "confidence");
+            }
+            parsed.confidence = static_cast<float>(v);
+        }
+        if (auto it = params.find("max_detections"); it != params.end() && !it->second.empty()) {
+            int v = 0;
+            if (!ParseIntStr(it->second, v) || v < 1 || v > 300) {
+                throw ApiError(400, "invalid_parameter", "max_detections must be in [1, 300]", "max_detections");
+            }
+            parsed.maxDetections = v;
+        }
+    } else if (ct == "application/json") {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root;
+        simdjson::dom::object obj;
+        if (parser.parse(request->body().data(), request->body().size()).get(root) != simdjson::SUCCESS ||
+            root.get_object().get(obj) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_json", "Expected a valid JSON object");
+        }
+        std::string_view sv;
+        if (obj["image_base64"].get_string().get(sv) == simdjson::SUCCESS) {
+            parsed.imageBytes = DecodeBase64Field(sv, "image_base64");
+        } else if (obj["image_url"].get_string().get(sv) == simdjson::SUCCESS) {
+            if (sv.rfind("data:", 0) != 0) {
+                throw ApiError(400, "invalid_parameter", "Only data:...;base64,... image_url URIs are supported", "image_url");
+            }
+            parsed.imageBytes = DecodeBase64Field(sv, "image_url");
+        } else {
+            throw ApiError(400, "invalid_parameter", "image_base64 or image_url is required", "image_base64");
+        }
+        double dv = 0.0;
+        if (obj["confidence"].get_double().get(dv) == simdjson::SUCCESS) {
+            if (!std::isfinite(dv) || dv < 0.0 || dv > 1.0) {
+                throw ApiError(400, "invalid_parameter", "confidence must be in [0, 1]", "confidence");
+            }
+            parsed.confidence = static_cast<float>(dv);
+        }
+        int64_t iv = 0;
+        if (obj["max_detections"].get_int64().get(iv) == simdjson::SUCCESS) {
+            if (iv < 1 || iv > 300) {
+                throw ApiError(400, "invalid_parameter", "max_detections must be in [1, 300]", "max_detections");
+            }
+            parsed.maxDetections = static_cast<int>(iv);
+        }
+    } else {
+        throw ApiError(415, "unsupported_media_type", "Use multipart/form-data or application/json");
+    }
+    return parsed;
 }
 
 } // namespace
@@ -1124,67 +1577,154 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     if (options.memorySampleInterval < 0ms || options.memorySampleInterval > 60000ms ||
         (options.memorySampleInterval != 0ms && options.memorySampleInterval < 100ms))
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
-    const auto capability = wire::model_capability(options.backend, options.kvType);
-    if (capability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
-    wire::Limits serverLimits;
-    serverLimits.maxActiveRequests = options.maxSessions;
-    wire::ValidationError batchingError;
-    if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, serverLimits, batchingError))
-        throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
-    aila::set_log_level(aila::LogLevel::Warning);
-    auto tokenizer = std::make_shared<Tokenizer>();
-    if (!tokenizer->load(options.modelDirectory.u8string())) throw std::runtime_error("Could not load the model tokenizer");
-    host::InferenceClientOptions clientOptions;
-    clientOptions.limits.maxActiveRequests = options.maxSessions;
-    clientOptions.limits.maxPromptTokens = options.contextTokens;
-    clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
-        options.contextTokens * uint32_t{sizeof(int32_t)});
-    const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
-        ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
-        : options.maxNewTokens;
-    clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
-    clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
-    clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
-        uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
-    clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
-    clientOptions.handshakeTimeout = 10s;
-    clientOptions.commandTimeout = 120s;
-    clientOptions.shutdownTimeout = 30s;
-    if (std::find(clientOptions.requiredCapabilities.begin(), clientOptions.requiredCapabilities.end(), capability) ==
-        clientOptions.requiredCapabilities.end()) clientOptions.requiredCapabilities.emplace_back(capability);
-    clientOptions.requiredCapabilities.emplace_back("allocation_limits_v1");
-    if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
-    if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
-    auto client = host::InferenceClient::Start(options.workerExecutable.parent_path(), options.workerExecutable,
-                                              options.expectedBuildId, clientOptions);
-    WorkerLogCapture workerLog(client);
-    host::InferenceModelOptions modelOptions;
-    modelOptions.maxSequenceLength = options.contextTokens;
-    modelOptions.maxSessions = options.maxSessions;
-    modelOptions.kvType = options.kvType;
-    modelOptions.allocationLimits = wire::AllocationLimits{
-        options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
+
+    const auto initialLogLevel = TryParseLogLevel(options.logLevel).value_or(aila::LogLevel::Info);
+    if (!options.logFile.empty()) {
+        std::string fileErr;
+        if (!DefaultServerLog().OpenFile(options.logFile, &fileErr)) {
+            throw std::runtime_error(fileErr.empty() ? "Cannot open --log-file" : fileErr);
+        }
+    }
+    InstallAilaLogBridge();
+    InstallTrantorLogBridge();
+    SyncLogLevelsToRuntime(initialLogLevel);
+
+    const bool hasLlm = !options.modelDirectory.empty();
+    const bool hasAsr = !options.asrModelDirectory.empty();
+    const bool hasTts = !options.ttsModelDirectory.empty();
+    const bool hasYolo = !options.yoloModelDirectory.empty();
+
+    {
+        std::string mods;
+        auto addMod = [&](const char* name, bool on) {
+            if (!on) return;
+            if (!mods.empty()) mods += ',';
+            mods += name;
+        };
+        addMod("llm", hasLlm);
+        addMod("asr", hasAsr);
+        addMod("tts", hasTts);
+        addMod("yolo", hasYolo);
+        DefaultServerLog().Info("server",
+            "Starting AilaServer build=" + options.expectedBuildId +
+            " listen=" + options.host + ":" + std::to_string(options.port) +
+            " config=" + (options.persistentConfigLoaded ? "loaded" : "defaults") +
+            "(" + options.configFile.u8string() + ")" +
+            " modalities=[" + mods + "]" +
+            " context=" + std::to_string(options.contextTokens) +
+            " sessions=" + std::to_string(options.maxSessions) +
+            " decode_batch=" + std::to_string(options.maxDecodeBatchSize) +
+            " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
+            " log_level=" + CanonicalLogLevelName(initialLogLevel) +
+            " env_overrides=" + std::to_string(options.appliedEnvCount));
+    }
+
+    std::shared_ptr<Tokenizer> tokenizer;
+    std::shared_ptr<host::InferenceClient> client;
+    std::unique_ptr<WorkerLogCapture> workerLog;
     std::shared_ptr<host::InferenceModel> model;
-    // Allow generous startup time for SYCL/oneDNN JIT warmup before reporting ready.
-    if (options.backend == "qwen3_nf4") model = client->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
-    else if (options.backend == "qwen35_nf4") model = client->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
-    else if (options.backend == "qwen35_bf16") model = client->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
-    // Complete physical residency preloads the CPU complement as well as GPU
-    // weights. Its startup deadline is separate from ordinary control RPCs.
-    else if (options.backend == "qwen4exp_nf4") model = client->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
-    else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
-    if (tokenizer->vocab_size() <= 0 || static_cast<uint32_t>(tokenizer->vocab_size()) > model->Info().vocabSize)
-        throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
-    const uint32_t maxNewTokensCeiling = model->Info().maxSequenceLength > 1
-        ? std::min<uint32_t>(negotiatedMaxGenerated, model->Info().maxSequenceLength - 1)
-        : 1;
-    auto service = std::make_shared<Service>(options, client, model, tokenizer, maxNewTokensCeiling);
+    uint32_t maxNewTokensCeiling = std::max<uint32_t>(options.maxNewTokens, 32768);
+
+    if (hasLlm) {
+        const auto capability = wire::model_capability(options.backend, options.kvType);
+        if (capability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
+        wire::Limits serverLimits;
+        serverLimits.maxActiveRequests = options.maxSessions;
+        wire::ValidationError batchingError;
+        if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, serverLimits, batchingError))
+            throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
+
+        tokenizer = std::make_shared<Tokenizer>();
+        if (!tokenizer->load(options.modelDirectory.u8string())) throw std::runtime_error("Could not load the model tokenizer");
+
+        host::InferenceClientOptions clientOptions;
+        clientOptions.limits.maxActiveRequests = options.maxSessions;
+        clientOptions.limits.maxPromptTokens = options.contextTokens;
+        clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
+            options.contextTokens * uint32_t{sizeof(int32_t)});
+        const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
+            ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
+            : options.maxNewTokens;
+        clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
+        clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
+        clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
+            uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
+        clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
+        clientOptions.handshakeTimeout = 10s;
+        clientOptions.commandTimeout = 120s;
+        clientOptions.shutdownTimeout = 30s;
+        if (std::find(clientOptions.requiredCapabilities.begin(), clientOptions.requiredCapabilities.end(), capability) ==
+            clientOptions.requiredCapabilities.end()) clientOptions.requiredCapabilities.emplace_back(capability);
+        clientOptions.requiredCapabilities.emplace_back("allocation_limits_v1");
+        if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
+        if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
+
+        DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string());
+        const auto loadStart = Clock::now();
+        client = host::InferenceClient::Start(options.workerExecutable.parent_path(), options.workerExecutable,
+                                              options.expectedBuildId, clientOptions);
+        workerLog = std::make_unique<WorkerLogCapture>(client);
+        host::InferenceModelOptions modelOptions;
+        modelOptions.maxSequenceLength = options.contextTokens;
+        modelOptions.maxSessions = options.maxSessions;
+        modelOptions.kvType = options.kvType;
+        modelOptions.allocationLimits = wire::AllocationLimits{
+            options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
+        DefaultServerLog().Info("worker:llm",
+            "Loading LLM model backend=" + options.backend + " kv_type=" + options.kvType +
+            " path=" + options.modelDirectory.u8string() + " warmup=" + (options.warmup ? "on" : "off"));
+        if (options.backend == "qwen3_nf4") model = client->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
+        else if (options.backend == "qwen35_nf4") model = client->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
+        else if (options.backend == "qwen35_bf16") model = client->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
+        else if (options.backend == "qwen4exp_nf4") model = client->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
+        else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
+        if (tokenizer->vocab_size() <= 0 || static_cast<uint32_t>(tokenizer->vocab_size()) > model->Info().vocabSize)
+            throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
+        maxNewTokensCeiling = model->Info().maxSequenceLength > 1
+            ? std::min<uint32_t>(negotiatedMaxGenerated, model->Info().maxSequenceLength - 1)
+            : 1;
+        const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
+        DefaultServerLog().Info("worker:llm",
+            "LLM model ready in " + std::to_string(loadMs) + " ms (epoch=" + client->Snapshot().epoch +
+            ", max_seq=" + std::to_string(model->Info().maxSequenceLength) + ")");
+    }
+
+    const int mediaLogLevel = std::max(0, static_cast<int>(initialLogLevel));
+    std::shared_ptr<MediaWorkerClient> asrWorker;
+    std::shared_ptr<MediaWorkerClient> ttsWorker;
+    std::shared_ptr<MediaWorkerClient> yoloWorker;
+
+    auto startMediaWorker = [&](std::shared_ptr<MediaWorkerClient>& dst,
+                                const std::string& modality,
+                                const std::filesystem::path& modelDir,
+                                int maxSeq) {
+        if (modelDir.empty()) return;
+        DefaultServerLog().Info("worker:" + modality,
+            "Starting " + modality + " worker model=" + modelDir.u8string() +
+            " max_seq=" + std::to_string(maxSeq));
+        const auto t0 = Clock::now();
+        dst = std::make_shared<MediaWorkerClient>(
+            modality, options.workerExecutable, modelDir, options.expectedBuildId,
+            maxSeq, DefaultServerLog());
+        dst->Start(mediaLogLevel);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        DefaultServerLog().Info("worker:" + modality,
+            modality + " worker ready in " + std::to_string(ms) + " ms");
+    };
+
+    startMediaWorker(asrWorker, "asr", options.asrModelDirectory, static_cast<int>(options.asrMaxSeq));
+    startMediaWorker(ttsWorker, "tts", options.ttsModelDirectory, static_cast<int>(options.ttsMaxSeq));
+    startMediaWorker(yoloWorker, "yolo", options.yoloModelDirectory, 1);
+
+    auto service = std::make_shared<Service>(
+        options, client, model, tokenizer, maxNewTokensCeiling, asrWorker, ttsWorker, yoloWorker);
     auto& app = drogon::app();
-    app.setLogLevel(trantor::Logger::kWarn).setThreadNum(2);
+    app.setThreadNum(2);
+    SyncLogLevelsToRuntime(initialLogLevel);
     app.disableSigtermHandling();
     app.enableGzip(false).enableBrotli(false).enableRequestStream(false);
-    constexpr size_t kProtocolMaxBodyBytes = 4 * 1024 * 1024;
-    app.setClientMaxBodySize(kProtocolMaxBodyBytes).setClientMaxMemoryBodySize(kProtocolMaxBodyBytes);
+    constexpr size_t kMediaMaxBodyBytes = 32 * 1024 * 1024;
+    app.setClientMaxBodySize(kMediaMaxBodyBytes).setClientMaxMemoryBodySize(kMediaMaxBodyBytes);
     app.setMaxConnectionNum(MaxConnections).setMaxConnectionNumPerIP(MaxConnections);
     app.setIdleConnectionTimeout(static_cast<size_t>(std::max<int64_t>(options.requestTimeout.count() / 1000 + 10, 610)));
     app.setAfterAcceptSockOptCallback([service](int descriptor) { service->SocketOptions(descriptor); });
@@ -1198,8 +1738,12 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
         const auto& path = request->path();
-        const bool allowWebUiPath = service->options.enableWebUi && (IsWebUiPath(path) || path == "/api/config");
-        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" && !allowWebUiPath) {
+        const bool allowWebUiPath = service->options.enableWebUi &&
+            (IsWebUiPath(path) || path == "/api/config" || path == "/api/logs");
+        const bool allowMediaPath =
+            path == "/v1/audio/transcriptions" || path == "/v1/audio/speech" || path == "/v1/vision/detections";
+        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
+            !allowMediaPath && !allowWebUiPath) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
         next();
@@ -1214,25 +1758,236 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     app.registerHandler("/health", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         auto report = service->Report();
         const int status = report["status"].asString() == "ok" ? 200 : 503;
+        if (status >= 400) {
+            DefaultServerLog().Warn("http", "GET /health status=" + std::to_string(status));
+        } else {
+            DefaultServerLog().Verbose("http", "GET /health status=200");
+        }
         reply(JsonResponse(JsonText(report), status));
     }, {drogon::Get});
     app.registerHandler("/v1/models", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         const auto snap = service->SnapshotConfig();
         Json::Value value;
         value["object"] = "list";
-        Json::Value item;
-        item["id"] = snap.options.modelId; item["object"] = "model";
-        item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-        item["context_length"] = snap.chat.maxContextTokens;
-        item["max_completion_tokens"] = snap.chat.maxNewTokens;
-        value["data"] = Json::Value(Json::arrayValue); value["data"].append(item);
+        value["data"] = Json::Value(Json::arrayValue);
+        if (service->model) {
+            Json::Value item;
+            item["id"] = snap.options.modelId; item["object"] = "model";
+            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
+            item["context_length"] = snap.chat.maxContextTokens;
+            item["max_completion_tokens"] = snap.chat.maxNewTokens;
+            value["data"].append(std::move(item));
+        }
+        if (service->asrWorker) {
+            Json::Value item;
+            item["id"] = "qwen3-asr"; item["object"] = "model";
+            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
+            item["modality"] = "asr";
+            item["context_length"] = snap.options.asrMaxSeq;
+            value["data"].append(std::move(item));
+        }
+        if (service->ttsWorker) {
+            Json::Value item;
+            item["id"] = "qwen3-tts"; item["object"] = "model";
+            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
+            item["modality"] = "tts";
+            item["context_length"] = snap.options.ttsMaxSeq;
+            value["data"].append(std::move(item));
+        }
+        if (service->yoloWorker) {
+            Json::Value item;
+            item["id"] = "yolo26"; item["object"] = "model";
+            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
+            item["modality"] = "vision";
+            value["data"].append(std::move(item));
+        }
         reply(JsonResponse(JsonText(value)));
     }, {drogon::Get});
     app.registerHandler("/v1/chat/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
         try { service->Handle(request, reply); }
-        catch (const ApiError& error) { reply(JsonResponse(error.ToJson(), error.httpStatus)); }
-        catch (const std::exception&) { reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500)); }
+        catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/chat/completions status=" + std::to_string(error.httpStatus) +
+                " code=" + error.code + " msg=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        }
+        catch (const std::exception& e) {
+            DefaultServerLog().Error("http", std::string("dispatch_failed POST /v1/chat/completions: ") + e.what());
+            reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
+        }
     }, {drogon::Post});
+
+    app.registerHandler("/v1/audio/transcriptions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try {
+            if (!service->asrWorker) {
+                throw ApiError(503, "model_not_loaded", "No ASR model is loaded (--asr-model)");
+            }
+            auto parsed = std::make_shared<ParsedAsrHttp>(ParseAsrHttpRequest(request));
+            const size_t audioBytesCount = parsed->audioBytes.size();
+            auto sharedReply = std::make_shared<Reply>(std::move(reply));
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount] {
+                const auto t0 = Clock::now();
+                DefaultServerLog().Info("http",
+                    "admitted POST /v1/audio/transcriptions bytes=" + std::to_string(audioBytesCount) +
+                    " ext=" + parsed->filenameExt + " format=" + parsed->responseFormat);
+                try {
+                    const auto res = service->asrWorker->Transcribe(
+                        parsed->audioBytes, parsed->filenameExt, parsed->language,
+                        parsed->prompt, parsed->segmentSec, 1, parsed->temperature);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Info("http",
+                        "finished POST /v1/audio/transcriptions status=200 language=" + res.language +
+                        " text_bytes=" + std::to_string(res.text.size()) +
+                        " duration_ms=" + std::to_string(ms));
+                    if (parsed->responseFormat == "text") {
+                        auto resp = drogon::HttpResponse::newHttpResponse();
+                        resp->setStatusCode(drogon::k200OK);
+                        resp->setContentTypeString("text/plain; charset=utf-8");
+                        resp->addHeader("Cache-Control", "no-store");
+                        resp->setBody(res.text);
+                        (*sharedReply)(resp);
+                    } else {
+                        Json::Value out(Json::objectValue);
+                        out["text"] = res.text;
+                        out["language"] = res.language;
+                        out["duration_ms"] = Json::Int64(ms);
+                        (*sharedReply)(JsonResponse(JsonText(out), 200));
+                    }
+                } catch (const MediaWorkerError& err) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Warn("http",
+                        "failed POST /v1/audio/transcriptions status=" + std::to_string(err.HttpStatus()) +
+                        " duration_ms=" + std::to_string(ms) + " error=" + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
+                } catch (const std::exception& err) {
+                    DefaultServerLog().Error("http", std::string("failed POST /v1/audio/transcriptions: ") + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(500, "asr_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
+            }
+        } catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/audio/transcriptions status=" + std::to_string(error.httpStatus) +
+                " error=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "asr_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/v1/audio/speech", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try {
+            if (!service->ttsWorker) {
+                throw ApiError(503, "model_not_loaded", "No TTS model is loaded (--tts-model)");
+            }
+            auto params = std::make_shared<TtsRequestParams>(ParseTtsHttpRequest(request));
+            const size_t textLen = params->text.size();
+            auto sharedReply = std::make_shared<Reply>(std::move(reply));
+            if (!service->PostMediaJob([service, params, sharedReply, textLen] {
+                const auto t0 = Clock::now();
+                DefaultServerLog().Info("http",
+                    "admitted POST /v1/audio/speech chars=" + std::to_string(textLen) +
+                    " format=" + params->format +
+                    (params->voice.empty() ? "" : " speaker=" + params->voice));
+                try {
+                    auto res = service->ttsWorker->Synthesize(*params);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Info("http",
+                        "finished POST /v1/audio/speech status=200 bytes=" + std::to_string(res.audioBytes.size()) +
+                        " duration_ms=" + std::to_string(ms));
+                    auto resp = drogon::HttpResponse::newHttpResponse();
+                    resp->setStatusCode(drogon::k200OK);
+                    resp->setContentTypeString(params->format == "pcm" ? "application/octet-stream" : "audio/wav");
+                    resp->addHeader("Cache-Control", "no-store");
+                    resp->setBody(std::move(res.audioBytes));
+                    (*sharedReply)(resp);
+                } catch (const MediaWorkerError& err) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Warn("http",
+                        "failed POST /v1/audio/speech status=" + std::to_string(err.HttpStatus()) +
+                        " duration_ms=" + std::to_string(ms) + " error=" + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
+                } catch (const std::exception& err) {
+                    DefaultServerLog().Error("http", std::string("failed POST /v1/audio/speech: ") + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(500, "tts_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
+            }
+        } catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/audio/speech status=" + std::to_string(error.httpStatus) +
+                " error=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "tts_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/v1/vision/detections", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try {
+            if (!service->yoloWorker) {
+                throw ApiError(503, "model_not_loaded", "No YOLO vision model is loaded (--yolo-model)");
+            }
+            auto parsed = std::make_shared<ParsedVisionHttp>(ParseVisionHttpRequest(request));
+            const size_t imgBytes = parsed->imageBytes.size();
+            auto sharedReply = std::make_shared<Reply>(std::move(reply));
+            if (!service->PostMediaJob([service, parsed, sharedReply, imgBytes] {
+                const auto t0 = Clock::now();
+                DefaultServerLog().Info("http",
+                    "admitted POST /v1/vision/detections bytes=" + std::to_string(imgBytes) +
+                    " confidence=" + std::to_string(parsed->confidence) +
+                    " max_detections=" + std::to_string(parsed->maxDetections));
+                try {
+                    const auto detections = service->yoloWorker->DetectEncoded(
+                        parsed->imageBytes, parsed->confidence, parsed->maxDetections);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Info("http",
+                        "finished POST /v1/vision/detections status=200 count=" + std::to_string(detections.size()) +
+                        " duration_ms=" + std::to_string(ms));
+                    Json::Value out(Json::objectValue);
+                    out["object"] = "vision.detection.list";
+                    out["model"] = "yolo26";
+                    out["count"] = Json::UInt64(detections.size());
+                    out["duration_ms"] = Json::Int64(ms);
+                    Json::Value arr(Json::arrayValue);
+                    for (const auto& d : detections) {
+                        Json::Value item(Json::objectValue);
+                        item["x1"] = d.x1;
+                        item["y1"] = d.y1;
+                        item["x2"] = d.x2;
+                        item["y2"] = d.y2;
+                        item["confidence"] = d.confidence;
+                        item["class_id"] = d.classId;
+                        item["class_name"] = d.className;
+                        arr.append(std::move(item));
+                    }
+                    out["detections"] = std::move(arr);
+                    (*sharedReply)(JsonResponse(JsonText(out), 200));
+                } catch (const MediaWorkerError& err) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Warn("http",
+                        "failed POST /v1/vision/detections status=" + std::to_string(err.HttpStatus()) +
+                        " duration_ms=" + std::to_string(ms) + " error=" + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
+                } catch (const std::exception& err) {
+                    DefaultServerLog().Error("http", std::string("failed POST /v1/vision/detections: ") + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(500, "vision_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
+            }
+        } catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/vision/detections status=" + std::to_string(error.httpStatus) +
+                " error=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "vision_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
     if (options.enableWebUi) {
         const auto serveWebUi = [](const drogon::HttpRequestPtr& request, Reply&& reply) {
             if (request->path() == "/favicon.ico") {
@@ -1254,10 +2009,11 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/app.js", "/favicon.ico"}) {
+        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/app.js", "/favicon.ico"}) {
             app.registerHandler(route, serveWebUi, {drogon::Get});
         }
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+            DefaultServerLog().Debug("http", "GET /api/config");
             reply(JsonResponse(JsonText(service->GetConfigReport())));
         }, {drogon::Get});
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
@@ -1271,11 +2027,49 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
             } catch (const ApiError& error) {
+                DefaultServerLog().Warn("config", std::string("POST /api/config rejected: ") + error.what());
                 reply(JsonResponse(error.ToJson(), error.httpStatus));
             } catch (const std::exception& error) {
+                DefaultServerLog().Error("config", std::string("POST /api/config failed: ") + error.what());
                 reply(JsonResponse(ApiError(500, "config_save_failed", std::string(error.what()).substr(0, 512)).ToJson(), 500));
             }
         }, {drogon::Post});
+        app.registerHandler("/api/logs", [](const drogon::HttpRequestPtr& request, Reply&& reply) {
+            try {
+                uint64_t since = 0;
+                const auto& sinceStr = request->getParameter("since");
+                if (!sinceStr.empty()) {
+                    const auto res = std::from_chars(sinceStr.data(), sinceStr.data() + sinceStr.size(), since);
+                    if (res.ec != std::errc{} || res.ptr != sinceStr.data() + sinceStr.size()) {
+                        throw ApiError(400, "invalid_parameter", "since must be an unsigned integer", "since");
+                    }
+                }
+                size_t limit = 200;
+                const auto& limitStr = request->getParameter("limit");
+                if (!limitStr.empty()) {
+                    size_t parsedLimit = 0;
+                    const auto res = std::from_chars(limitStr.data(), limitStr.data() + limitStr.size(), parsedLimit);
+                    if (res.ec != std::errc{} || res.ptr != limitStr.data() + limitStr.size() ||
+                        parsedLimit < 1 || parsedLimit > ServerLog::kDefaultMaxEntries) {
+                        throw ApiError(400, "invalid_parameter", "limit must be in 1..500", "limit");
+                    }
+                    limit = parsedLimit;
+                }
+                std::optional<aila::LogLevel> minLevel;
+                const auto& levelStr = request->getParameter("level");
+                if (!levelStr.empty()) {
+                    minLevel = TryParseLogLevel(levelStr);
+                    if (!minLevel) {
+                        throw ApiError(400, "invalid_parameter", "Invalid log level filter", "level");
+                    }
+                }
+                DefaultServerLog().Verbose("http", "GET /api/logs");
+                reply(JsonResponse(JsonText(DefaultServerLog().QueryJson(since, limit, minLevel))));
+            } catch (const ApiError& error) {
+                DefaultServerLog().Warn("http", std::string("GET /api/logs rejected: ") + error.what());
+                reply(JsonResponse(error.ToJson(), error.httpStatus));
+            }
+        }, {drogon::Get});
     }
     app.registerBeginningAdvice([service] {
         Json::Value ready;
@@ -1285,7 +2079,14 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         ready["max_sessions"] = service->options.maxSessions;
         ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
         ready["worker_build_id"] = service->options.expectedBuildId;
-        ready["epoch"] = service->client->Snapshot().epoch;
+        ready["epoch"] = service->client ? service->client->Snapshot().epoch : "media-only";
+        ready["modalities"]["llm"] = static_cast<bool>(service->model);
+        ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
+        ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
+        ready["modalities"]["yolo"] = static_cast<bool>(service->yoloWorker);
+        DefaultServerLog().Info("server",
+            "HTTP server listening on http://" + service->options.host + ":" +
+            std::to_string(service->options.port) + " (ready)");
         std::cout << JsonText(ready) << std::endl;
     });
     app.addListener(options.host, options.port);
@@ -1301,6 +2102,7 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             }
             std::this_thread::sleep_for(25ms);
         }
+        DefaultServerLog().Info("server", "Shutdown requested; draining active requests and workers");
         service->BeginShutdown();
         shutdownSucceeded.store(service->FinishShutdown());
         if (!appEnded.load()) app.getLoop()->queueInLoop([&app] { app.quit(); });
@@ -1319,6 +2121,9 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         file.close();
         if (!file) throw std::runtime_error("Could not write the server shutdown report");
     }
+    DefaultServerLog().Info("server",
+        std::string("AilaServer shutdown ") + (shutdownSucceeded.load() ? "complete" : "failed"));
+    DefaultServerLog().CloseFile();
     std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
     return shutdownSucceeded.load() ? 0 : 2;
 }

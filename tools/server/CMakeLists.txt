@@ -152,6 +152,7 @@ add_library(AilaServerClient STATIC
     "${AILA_REPO_ROOT}/src/runtime/InferencePipeTransport.cpp"
     "${AILA_REPO_ROOT}/src/runtime/RuntimeDirectory.cpp"
     "${AILA_REPO_ROOT}/src/runtime/ChildEnvironment.cpp"
+    "${AILA_REPO_ROOT}/src/runtime/WorkerProcess.cpp"
     "${AILA_REPO_ROOT}/src/ipc/Win32Pipe.cpp")
 target_link_libraries(AilaServerClient PUBLIC AilaServerProtocol Threads::Threads)
 
@@ -184,6 +185,7 @@ set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/app.css"
     "${AILA_WEBUI_INPUT_DIR}/i18n.js"
     "${AILA_WEBUI_INPUT_DIR}/markdown.js"
+    "${AILA_WEBUI_INPUT_DIR}/extras.js"
     "${AILA_WEBUI_INPUT_DIR}/app.js")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")
 set(AILA_WEBUI_GENERATED_CPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.cpp")
@@ -198,15 +200,21 @@ add_custom_command(
     COMMENT "Embedding offline WebUI assets into AilaServer"
     VERBATIM)
 
+add_library(AilaServerCore STATIC
+    "${AILA_REPO_ROOT}/src/server/ServerConfig.cpp"
+    "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
+    "${AILA_REPO_ROOT}/src/server/MediaWorkerClient.cpp"
+    "${AILA_REPO_ROOT}/src/server/EnvCatalog.cpp")
+target_link_libraries(AilaServerCore PUBLIC AilaServerChat Drogon::Drogon)
+
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpServer.cpp"
-    "${AILA_REPO_ROOT}/src/server/ServerConfig.cpp"
     "${AILA_WEBUI_GENERATED_HPP}"
     "${AILA_WEBUI_GENERATED_CPP}")
 target_include_directories(AilaServer PRIVATE "${AILA_WEBUI_OUTPUT_DIR}")
 target_compile_definitions(AilaServer PRIVATE AILA_WORKER_BUILD_ID="${AILA_WORKER_BUILD_ID}")
-target_link_libraries(AilaServer PRIVATE AilaServerChat Drogon::Drogon)
+target_link_libraries(AilaServer PRIVATE AilaServerCore)
 
 enable_testing()
 add_executable(AilaServerChannelTests "${AILA_REPO_ROOT}/tests/server/ChannelTests.cpp")
@@ -231,6 +239,11 @@ target_compile_definitions(AilaServerPipeTests PRIVATE
 target_link_libraries(AilaServerPipeTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerPipeTests COMMAND AilaServerPipeTests)
 set_tests_properties(AilaServerPipeTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
+
+add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.cpp")
+target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
+add_test(NAME AilaServerV4Tests COMMAND AilaServerV4Tests)
+set_tests_properties(AilaServerV4Tests PROPERTIES LABELS "cpu;server;v4" TIMEOUT 30)
 
 message(STATUS "AilaServer external Worker identity: ${AILA_WORKER_BUILD_ID}")
 message(STATUS "AilaServer fake Worker: ${AILA_FAKE_WORKER_PATH}")

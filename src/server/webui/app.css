@@ -351,6 +351,81 @@ html, body { height: 100%; margin: 0; font-family: var(--font); background: var(
 .api-compat-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
 
 .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 20; }
+.logs-auto-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+.logs-toolbar {
+  display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 16px;
+  border-bottom: 1px solid var(--border); background: var(--surface-alt);
+}
+.logs-toolbar select, .logs-toolbar input {
+  padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 12.5px;
+}
+.logs-toolbar input { flex: 1; min-width: 180px; }
+.logs-body {
+  font-family: var(--mono); font-size: 12px; line-height: 1.45;
+  background: var(--bg); min-height: 300px; max-height: 58vh; overflow-y: auto; gap: 3px;
+}
+.log-line { display: flex; gap: 6px; padding: 2px 6px; border-radius: 4px; word-break: break-word; }
+.log-line:hover { background: var(--surface-alt); }
+.log-ts { color: var(--text-muted); flex-shrink: 0; }
+.log-lvl { font-weight: 700; flex-shrink: 0; min-width: 72px; }
+.log-src { color: var(--accent); flex-shrink: 0; }
+.log-msg { white-space: pre-wrap; min-width: 0; flex: 1; }
+.log-lv-error .log-lvl { color: var(--danger); }
+.log-lv-warning .log-lvl { color: var(--warn); }
+.log-lv-info .log-lvl { color: var(--ok); }
+.log-lv-debug .log-lvl, .log-lv-verbose .log-lvl { color: var(--text-muted); }
+
+.media-status-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.media-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.media-panel { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+.media-panel textarea {
+  width: 100%; padding: 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13px; resize: vertical;
+}
+.media-actions-row { display: flex; gap: 8px; align-items: center; }
+.media-result-box {
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--surface-alt);
+}
+.media-result-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.media-result-text { margin: 8px 0 0; white-space: pre-wrap; font-family: var(--font); font-size: 13.5px; }
+.yolo-canvas-wrap {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px; background: var(--surface-alt);
+  display: flex; justify-content: center; overflow: auto; max-height: 460px;
+}
+.yolo-canvas-wrap canvas { max-width: 100%; height: auto; border-radius: 4px; }
+
+.env-controls-bar { display: flex; gap: 8px; }
+.env-controls-bar input {
+  flex: 1; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 12.5px;
+}
+.env-group-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.env-grid { max-height: 360px; overflow-y: auto; padding-right: 4px; }
+.env-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.env-badge-scrubbed { background: rgba(217, 119, 6, 0.14); color: var(--warn); }
+.env-safety-note { font-size: 11px; color: var(--warn); line-height: 1.35; }
+.env-custom-box {
+  border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 8px;
+}
+.env-custom-title { font-size: 12.5px; font-weight: 600; }
+.env-custom-add { display: flex; gap: 8px; flex-wrap: wrap; }
+.env-custom-add input {
+  flex: 1; min-width: 150px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-family: var(--mono); font-size: 12.5px;
+}
+.env-custom-list { display: flex; flex-direction: column; gap: 6px; }
+.env-custom-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
+}
+.env-custom-row.is-pending { border-color: rgba(217, 119, 6, 0.7); }
+.env-custom-key { font-size: 12px; font-weight: 600; min-width: 180px; }
+.env-custom-val {
+  flex: 1; padding: 4px 7px; border-radius: 5px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-family: var(--mono); font-size: 12px;
+}
+
 @media (max-width: 960px) {
   .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; }
   .params-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 30; }

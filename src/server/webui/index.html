@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/app.css">
   <script defer src="/i18n.js"></script>
   <script defer src="/markdown.js"></script>
+  <script defer src="/extras.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -67,6 +68,12 @@
             <span class="status-dot"></span>
             <span id="health-pill-text">Connecting</span>
             <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
+          </button>
+          <button id="media-btn" class="btn btn-sm" type="button" data-i18n-title="mediaBtnTitle">
+            <span data-i18n="mediaBtn">Media Lab</span>
+          </button>
+          <button id="logs-btn" class="btn btn-sm" type="button" data-i18n-title="logsBtnTitle">
+            <span data-i18n="logsBtn">Logs</span>
           </button>
           <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
             <span data-i18n="apiBtn">API</span>
@@ -250,6 +257,71 @@
         </div>
       </div>
       <div id="api-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="logs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="logs-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="logs-modal-title" data-i18n="logsModalTitle">Server &amp; Worker Logs</h2>
+          <span id="logs-meta-line" class="muted mono"></span>
+        </div>
+        <div class="modal-actions">
+          <label class="logs-auto-toggle">
+            <input id="logs-auto-checkbox" type="checkbox" checked>
+            <span data-i18n="logsAutoRefresh">Auto-refresh</span>
+          </label>
+          <button id="logs-bottom-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="logsScrollBottom">Bottom</button>
+          <button id="logs-copy-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="copy">Copy</button>
+          <button id="logs-clear-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="logsClear">Clear</button>
+          <button id="logs-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+        </div>
+      </div>
+      <div class="logs-toolbar">
+        <select id="logs-level-filter" aria-label="Level filter">
+          <option value="verbose">verbose+</option>
+          <option value="debug">debug+</option>
+          <option value="info" selected>info+</option>
+          <option value="warning">warning+</option>
+          <option value="error">error</option>
+        </select>
+        <select id="logs-source-filter" aria-label="Source filter">
+          <option value="">All sources</option>
+          <option value="server">server</option>
+          <option value="http">http</option>
+          <option value="config">config</option>
+          <option value="aila">aila</option>
+          <option value="worker:llm">worker:llm</option>
+          <option value="worker:asr">worker:asr</option>
+          <option value="worker:tts">worker:tts</option>
+          <option value="worker:yolo">worker:yolo</option>
+        </select>
+        <input id="logs-search-input" type="search" data-i18n-placeholder="logsSearchPlaceholder" aria-label="Filter log text">
+      </div>
+      <div id="logs-body" class="modal-body logs-body"></div>
+    </div>
+  </div>
+
+  <div id="media-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="media-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="media-modal-title" data-i18n="mediaModalTitle">Multimodal Lab</h2>
+          <div id="media-status-pills" class="media-status-pills"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="media-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="media-tabs" role="tablist">
+          <button class="btn btn-sm media-tab-btn btn-active" type="button" data-media-tab="asr" data-i18n="mediaTabAsr">ASR Speech-to-Text</button>
+          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="tts" data-i18n="mediaTabTts">TTS Text-to-Speech</button>
+          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="yolo" data-i18n="mediaTabYolo">YOLO Object Detection</button>
+        </div>
+        <div id="media-lab-body"></div>
+      </div>
     </div>
   </div>
 </body>

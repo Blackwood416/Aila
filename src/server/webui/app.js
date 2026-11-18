@@ -1444,6 +1444,7 @@
       }
       state.server.activeRequests = Number(data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
+      if (window.AilaExtras) window.AilaExtras.onHealthUpdate(data);
     }
   }
 
@@ -1583,6 +1584,7 @@
       '<span class="badge badge-ok">' + esc(t('cfgImmediateBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('immediate', 'model_id', 'text', 'cfgModelId', t('cfgModelIdHint'), actImm.model_id, savImm.model_id) +
+      cfgInputField('immediate', 'log_level', 'select', 'cfgLogLevel', t('cfgLogLevelHint'), actImm.log_level || 'info', savImm.log_level || 'info', { options: ['verbose', 'debug', 'info', 'warning', 'error'] }) +
       cfgInputField('immediate', 'default_temperature', 'float', 'cfgDefaultTemp', t('cfgDefaultTempHint'), actImm.default_temperature, savImm.default_temperature, { min: 0, max: 2, step: 0.05 }) +
       cfgInputField('immediate', 'max_new_tokens', 'int', 'cfgMaxNewTokens', t('cfgMaxNewTokensHint', { ceiling }), actImm.max_new_tokens, savImm.max_new_tokens, { min: 1, max: ceiling, step: 1 }) +
       cfgInputField('immediate', 'max_body_bytes', 'int', 'cfgMaxBodyBytes', t('cfgMaxBodyBytesHint'), actImm.max_body_bytes, savImm.max_body_bytes, { min: 65536, max: 4194304, step: 1024 }) +
@@ -1598,11 +1600,17 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'qwen3_asr', 'qwen3_tts', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
       cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
+      cfgInputField('restart_required', 'log_file', 'text', 'cfgLogFile', t('cfgLogFileHint'), actRr.log_file || '', savRr.log_file || '') +
+      cfgInputField('restart_required', 'asr_model', 'text', 'cfgAsrModel', t('cfgAsrModelHint'), actRr.asr_model || '', savRr.asr_model || '') +
+      cfgInputField('restart_required', 'tts_model', 'text', 'cfgTtsModel', t('cfgTtsModelHint'), actRr.tts_model || '', savRr.tts_model || '') +
+      cfgInputField('restart_required', 'yolo_model', 'text', 'cfgYoloModel', t('cfgYoloModelHint'), actRr.yolo_model || '', savRr.yolo_model || '') +
+      cfgInputField('restart_required', 'asr_max_seq', 'int', 'cfgAsrMaxSeq', t('cfgAsrMaxSeqHint'), actRr.asr_max_seq ?? 4096, savRr.asr_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
+      cfgInputField('restart_required', 'tts_max_seq', 'int', 'cfgTtsMaxSeq', t('cfgTtsMaxSeqHint'), actRr.tts_max_seq ?? 4096, savRr.tts_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'prefill_chunk_size', 'int', 'cfgPrefillChunk', t('cfgPrefillChunkHint'), actRr.prefill_chunk_size, savRr.prefill_chunk_size, { min: 1, max: 8192, step: 64 }) +
       cfgInputField('restart_required', 'sessions', 'int', 'cfgSessions', t('cfgSessionsHint'), actRr.sessions, savRr.sessions, { min: 1, max: 4, step: 1 }) +
@@ -1617,6 +1625,10 @@
       cfgInputField('restart_required', 'max_session_host_bytes', 'int', 'cfgMaxSessionHostBytes', t('cfgMaxSessionHostBytesHint'), actRr.max_session_host_bytes, savRr.max_session_host_bytes, { min: 0, step: 1048576 }) +
       '</div></section>';
 
+    if (window.AilaExtras) {
+      html += window.AilaExtras.renderConfigExtraHtml(cfg);
+    }
+
     $('config-form-body').innerHTML = html;
   }
 
@@ -1628,6 +1640,7 @@
         throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
       }
       applyConfigSnapshot(data);
+      if (window.AilaExtras) window.AilaExtras.onConfigLoaded(data);
       if (!$('config-modal').classList.contains('hidden')) {
         renderConfigModal();
       }
@@ -1676,6 +1689,7 @@
         payload[section][key] = input.value;
       }
     }
+    if (window.AilaExtras) window.AilaExtras.collectConfigExtra(payload);
 
     const saveBtn = $('config-save-btn');
     saveBtn.disabled = true;
@@ -1692,6 +1706,7 @@
         throw new Error(msg);
       }
       applyConfigSnapshot(data);
+      if (window.AilaExtras) window.AilaExtras.onConfigLoaded(data);
       renderConfigModal();
       await refreshHealth();
       showConfigBanner(
@@ -1820,7 +1835,8 @@
       '  }\n' +
       '}\n';
 
-    return { curl: curlCode, python: pyCode, js: jsCode };
+    const mm = window.AilaExtras ? window.AilaExtras.buildMultimodalExamples(baseUrl) : { curl: '', python: '', js: '' };
+    return { curl: curlCode + mm.curl, python: pyCode + mm.python, js: jsCode + mm.js };
   }
 
   function renderApiModal() {
@@ -1870,7 +1886,11 @@
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/health</span><span class="muted">' + esc(t('apiEpHealthDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/v1/models</span><span class="muted">' + esc(t('apiEpModelsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/chat/completions</span><span class="muted">' + esc(t('apiEpChatDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/transcriptions</span><span class="muted">' + esc(t('apiEpAsrDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/speech</span><span class="muted">' + esc(t('apiEpTtsDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/vision/detections</span><span class="muted">' + esc(t('apiEpYoloDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET / POST</span><span class="api-ep-path">/api/config</span><span class="muted">' + esc(t('apiEpConfigDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/api/logs</span><span class="muted">' + esc(t('apiEpLogsDesc')) + '</span></div>' +
       '</div>' +
       '</section>';
 
@@ -1970,6 +1990,7 @@
     if (!$('api-modal').classList.contains('hidden')) {
       renderApiModal();
     }
+    if (window.AilaExtras) window.AilaExtras.onLangChange();
   }
 
   function bindEvents() {
@@ -2306,6 +2327,12 @@
 
     if (!state.sessions.length) createSession(true);
     bindEvents();
+    if (window.AilaExtras) {
+      window.AilaExtras.init({
+        getConfigData: () => state.configData,
+        showConfigBanner,
+      });
+    }
     syncSettingsInputs();
     renderAll();
     await loadModelInfo();

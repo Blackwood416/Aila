@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 
 namespace aila::server {
@@ -14,11 +15,16 @@ namespace aila::server {
 struct ServerOptions {
     std::filesystem::path workerExecutable;
     std::filesystem::path modelDirectory;
+    std::filesystem::path asrModelDirectory;
+    std::filesystem::path ttsModelDirectory;
+    std::filesystem::path yoloModelDirectory;
+    std::filesystem::path logFile;
     std::filesystem::path configFile;
     std::filesystem::path shutdownFile;
     std::filesystem::path reportFile;
     std::string expectedBuildId;
     std::string modelId = "qwen3";
+    std::string logLevel = "info";
     std::string backend = "qwen3_nf4";
     // Active resolved KV type ("bf16" or "int8"); the int8 layout must also be
     // selected inside the worker (AILA_KV_QUANT=1 + AILA_KV_QUANT_FORMAT=int8).
@@ -31,6 +37,8 @@ struct ServerOptions {
     uint32_t maxSessions = 4;
     uint32_t maxDecodeBatchSize = 1;
     uint32_t contextTokens = 4096;
+    uint32_t asrMaxSeq = 4096;
+    uint32_t ttsMaxSeq = 4096;
     uint32_t prefillChunkSize = 512;
     bool reuseSessions = true;
     std::string mtp = "auto";
@@ -49,6 +57,8 @@ struct ServerOptions {
     std::chrono::milliseconds drainTimeout{2000};
     // Opt-in CPU ledger observation. Zero leaves the original report/traffic unchanged.
     std::chrono::milliseconds memorySampleInterval{0};
+    std::map<std::string, std::string> env;
+    size_t appliedEnvCount = 0;
     bool persistentConfigLoaded = false;
     bool hasInitialSavedConfig = false;
     PersistentServerConfig initialSavedConfig;
