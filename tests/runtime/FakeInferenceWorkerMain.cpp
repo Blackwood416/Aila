@@ -151,10 +151,20 @@ public:
     int Capacity() const override { return capacity; }
     int VocabSize() const override { return VocabularySize; }
     size_t CacheBytes() const override { return static_cast<size_t>(capacity) * 16; }
-    void Reset() override { length = 0; toolOutput.clear(); toolCursor = 0; }
+    void Reset() override {
+        history.clear();
+        length = 0;
+        toolOutput.clear();
+        toolCursor = 0;
+        toolSelected = false;
+    }
     int Truncate(int value) override {
         if (value < 0 || value > length) throw std::invalid_argument("Invalid fake cache truncation");
+        history.resize(static_cast<size_t>(value));
         length = value;
+        toolOutput.clear();
+        toolCursor = 0;
+        toolSelected = false;
         return value;
     }
     core::ExecutionResult Forward(const std::vector<int>& ids, const core::SamplingInput* sampling,
@@ -181,9 +191,13 @@ public:
             (void)TerminateProcess(GetCurrentProcess(), 79);
             std::abort();
         }
+        history.insert(history.end(), ids.begin(), ids.end());
         length += static_cast<int>(ids.size());
         core::ExecutionResult result;
-        if (httpTools) SelectToolOutput(ids);
+        if (httpTools && !toolSelected) {
+            SelectToolOutput(history);
+            if (sampling != nullptr) toolSelected = true;
+        }
         if (sampling) {
             if (httpTools) result.tokenId = toolCursor < toolOutput.size() ? toolOutput[toolCursor++] : 2001;
             else result.tokenId = legacyText ? 'A' + (ids.back() + length + 1) % 26 : (ids.back() + length + 1) % 1000;
@@ -197,8 +211,10 @@ private:
     std::shared_ptr<void> owner;
     bool legacyText;
     bool httpTools;
+    std::vector<int> history;
     std::vector<int> toolOutput;
     size_t toolCursor = 0;
+    bool toolSelected = false;
 
     void SelectToolOutput(const std::vector<int>& ids) {
         // This model name and these markers exist only in the HTTP CPU tool

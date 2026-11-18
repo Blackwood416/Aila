@@ -276,7 +276,18 @@ def validate_usage(value, maximum):
     completion = integer(value.get("completion_tokens"), "usage.completion_tokens", 1)
     check(completion <= maximum, f"Generated {completion} tokens, requested at most {maximum}")
     check(integer(value.get("total_tokens"), "usage.total_tokens") == prompt + completion, "Usage counts do not add up")
+    if "prompt_tokens_details" in value:
+        details = value["prompt_tokens_details"]
+        check(isinstance(details, dict), "Invalid usage.prompt_tokens_details object")
+        cached = integer(details.get("cached_tokens"), "usage.prompt_tokens_details.cached_tokens", 0)
+        check(cached <= prompt, "Cached prompt tokens exceed prompt_tokens")
     return value
+
+
+def semantic_usage(usage):
+    if usage is None:
+        return None
+    return {key: value for key, value in usage.items() if key != "prompt_tokens_details"}
 
 
 def validate_tool_calls(calls):
@@ -318,7 +329,7 @@ def validate_completion(value, maximum, model_id, allow_tools=False):
     usage = validate_usage(value.get("usage"), maximum)
     semantic = {
         "content": message["content"] or "", "reasoning_content": message.get("reasoning_content", ""),
-        "finish_reason": choice["finish_reason"], "usage": usage,
+        "finish_reason": choice["finish_reason"], "usage": semantic_usage(usage),
     }
     if calls is not None:
         semantic["tool_calls"] = calls
@@ -525,7 +536,7 @@ class SseClient:
 
     def semantic(self):
         result = {"content": "".join(self.content), "reasoning_content": "".join(self.reasoning),
-                  "finish_reason": self.finish_reason, "usage": self.usage}
+                  "finish_reason": self.finish_reason, "usage": semantic_usage(self.usage)}
         if self.tool_calls:
             result["tool_calls"] = self.tool_calls
         return result
@@ -801,7 +812,7 @@ class Runner:
         if self.mode == "fake":
             check(semantic["usage"]["completion_tokens"] == payload["max_tokens"], "Fake JSON response lost tokens")
         return semantic, {"id": value["id"], **timing, "content_sha256": sha256(semantic["content"]),
-                          "reasoning_sha256": sha256(semantic["reasoning_content"]), "usage": semantic["usage"]}
+                          "reasoning_sha256": sha256(semantic["reasoning_content"]), "usage": value.get("usage")}
 
     def stream(self, label, payload, **kwargs):
         return SseClient(self, label, payload, **kwargs)

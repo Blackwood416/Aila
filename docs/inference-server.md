@@ -58,6 +58,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--context` | 4096 | 32–4096 token |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
+| `--reuse-sessions` | 1 | `0/1`；默认开启，跨请求复用完全一致的已完成 token 前缀（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |

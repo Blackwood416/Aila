@@ -39,7 +39,7 @@
       maxNewTokensCeiling: 4095,
       maxSessions: 4,
       maxDecodeBatchSize: 1,
-      reuseSessions: false,
+      reuseSessions: true,
       defaultTemperature: 0.6,
       prefillChunkSize: 512,
       restartPending: false,
@@ -49,6 +49,9 @@
     configData: null,
     activeStreams: new Map(), // sessionId -> { abortController, assistantMsg, thinkTimer }
     editIndex: null,
+    paneEditIndex: new Map(), // paneIdx -> msgIdx
+    searchQuery: '',
+    apiTab: 'curl',
     viewMode: 'single', // 'single' | 'grid'
     gridCount: 2,
     paneSessionIds: [],
@@ -134,7 +137,75 @@
     }
     saveState();
     if (activate) renderAll();
+    else refreshPaneSelectOptions();
     return s;
+  }
+
+  function cloneSessionMessages(messages) {
+    if (!Array.isArray(messages)) return [];
+    return messages.map((m) => {
+      const copy = {
+        id: uid(),
+        role: m.role,
+        content: m.content !== undefined ? String(m.content) : '',
+      };
+      if (m.role === 'assistant') {
+        if (m.model) copy.model = m.model;
+        if (m.reasoning) copy.reasoning = String(m.reasoning);
+        if (m.thinkMs) copy.thinkMs = Number(m.thinkMs) || 0;
+        if (m.genMs) copy.genMs = Number(m.genMs) || 0;
+        copy.thinkingActive = false;
+        if (m.thinkExpanded !== undefined) copy.thinkExpanded = Boolean(m.thinkExpanded);
+        if (m.usage) copy.usage = JSON.parse(JSON.stringify(m.usage));
+        if (m.error) copy.error = String(m.error);
+        if (m.stopped) copy.stopped = true;
+      }
+      return copy;
+    });
+  }
+
+  function forkSession(sourceSession, upToIndex = null) {
+    if (!sourceSession) return null;
+    const msgs = Array.isArray(sourceSession.messages) ? sourceSession.messages : [];
+    const endIdx = (upToIndex !== null && upToIndex !== undefined)
+      ? Math.max(0, Math.min(msgs.length, Number(upToIndex) + 1))
+      : msgs.length;
+    const baseTitle = isDefaultTitle(sourceSession.title) ? t('newChatSessionTitle') : sourceSession.title;
+    const forked = {
+      id: uid(),
+      title: (baseTitle + t('forkSuffix')).slice(0, 80),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: cloneSessionMessages(msgs.slice(0, endIdx)),
+    };
+    state.sessions.unshift(forked);
+    if (state.viewMode === 'single') {
+      state.activeId = forked.id;
+      state.editIndex = null;
+      saveState();
+      renderAll();
+    } else {
+      saveState();
+      renderSessions();
+      refreshPaneSelectOptions();
+    }
+    return forked;
+  }
+
+  function sessionMatchesQuery(session, query) {
+    const needle = String(query || '').trim().toLowerCase();
+    if (!needle) return true;
+    const displayTitle = (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title).toLowerCase();
+    if (displayTitle.includes(needle) || String(session.title || '').toLowerCase().includes(needle)) {
+      return true;
+    }
+    if (Array.isArray(session.messages)) {
+      for (const m of session.messages) {
+        if (m.content && String(m.content).toLowerCase().includes(needle)) return true;
+        if (m.reasoning && String(m.reasoning).toLowerCase().includes(needle)) return true;
+      }
+    }
+    return false;
   }
 
   function ensureSession() {
@@ -199,6 +270,7 @@
     $('val-top-p').textContent = state.settings.topP.toFixed(2);
     saveState();
     updateModelUi();
+    if (!$('api-modal').classList.contains('hidden')) renderApiModal();
   }
 
   function splitInlineThink(content) {
@@ -382,7 +454,8 @@
       box.remove();
     }
 
-    const contentKey = content ? ('md:' + content) : (isLive && !reasoning ? 'gen' : 'empty');
+    const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
+    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning ? 'gen' : 'empty');
     if (contentEl._contentKey !== contentKey) {
       contentEl._contentKey = contentKey;
       if (content) {
@@ -410,8 +483,9 @@
     let footerHtml = '';
     if (!isLive) {
       footerHtml += '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>';
-      if (!compact && isLast && !sessionStreaming) {
-        footerHtml += '<button class="btn btn-ghost btn-xs regen-btn" type="button">' + esc(t('regenerate')) + '</button>';
+      if (!sessionStreaming) {
+        footerHtml += '<button class="btn btn-ghost btn-xs regen-btn" type="button" data-idx="' + idx + '">' + esc(t('regenerate')) + '</button>';
+        footerHtml += '<button class="btn btn-ghost btn-xs fork-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('fork')) + '</button>';
       }
       if (msg.stopped) footerHtml += '<span class="muted">' + esc(t('stopped')) + '</span>';
       const usageLine = formatUsageLine(msg);
@@ -423,7 +497,7 @@
     }
   }
 
-  function renderSessionMessagesInto(container, session, compact) {
+  function renderSessionMessagesInto(container, session) {
     const msgs = session ? session.messages : [];
     const sessionStreaming = session ? isSessionStreaming(session.id) : false;
     container.innerHTML = '';
@@ -437,12 +511,14 @@
         el.innerHTML =
           '<div class="msg-bubble">' + esc(msg.content) + '</div>' +
           '<div class="msg-footer">' +
-          (!compact && !sessionStreaming
-            ? '<button class="btn btn-ghost btn-xs edit-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('edit')) + '</button>'
+          (!sessionStreaming
+            ? '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>' +
+              '<button class="btn btn-ghost btn-xs edit-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('edit')) + '</button>' +
+              '<button class="btn btn-ghost btn-xs fork-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('fork')) + '</button>'
             : '') +
           '</div>';
       } else {
-        syncAssistantElement(el, msg, idx, isLast, isLive, sessionStreaming, compact);
+        syncAssistantElement(el, msg, idx, isLast, isLive, sessionStreaming);
       }
       container.appendChild(el);
     });
@@ -451,7 +527,24 @@
   function renderSessions() {
     const list = $('session-list');
     list.innerHTML = '';
-    for (const s of state.sessions) {
+    const query = (state.searchQuery || '').trim();
+    const visible = query ? state.sessions.filter((s) => sessionMatchesQuery(s, query)) : state.sessions;
+
+    const clearBtn = $('session-search-clear');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !query);
+    const metaEl = $('session-search-meta');
+    if (metaEl) {
+      metaEl.classList.toggle('hidden', !query);
+      if (query) {
+        metaEl.textContent = t('sessionSearchCountFmt', { matched: visible.length, total: state.sessions.length });
+      }
+    }
+    const emptyEl = $('session-search-empty');
+    if (emptyEl) {
+      emptyEl.classList.toggle('hidden', !(query && visible.length === 0));
+    }
+
+    for (const s of visible) {
       const item = document.createElement('div');
       const live = isSessionStreaming(s.id);
       item.className = 'session-item' + (s.id === state.activeId ? ' active' : '');
@@ -462,6 +555,7 @@
         (live ? '<span class="session-live-dot" title="' + esc(t('streamingBadge')) + '"></span>' : '') +
         '<span class="session-name">' + esc(displayTitle) + '</span>' +
         '<span class="session-actions">' +
+        '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
         (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
         '</span>';
@@ -469,15 +563,163 @@
     }
   }
 
-  function renderSingleMessages() {
+  function renderSingleMessages(preserveScroll = false) {
     const session = getActiveSession();
     const msgs = session ? session.messages : [];
     const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
     $('session-title').textContent = title;
     $('empty-state').classList.toggle('hidden', msgs.length > 0);
-    renderSessionMessagesInto($('chat-messages'), session, false);
     const scrollEl = $('chat-scroll');
-    scrollEl.scrollTop = scrollEl.scrollHeight;
+    const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
+    const prevTop = scrollEl.scrollTop;
+    renderSessionMessagesInto($('chat-messages'), session);
+    if (preserveScroll && !nearBottom) {
+      scrollEl.scrollTop = prevTop;
+    } else {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    }
+  }
+
+  function buildPaneSelectOptionsHtml(selectedId) {
+    let optionsHtml = '';
+    for (const s of state.sessions) {
+      const sTitle = isDefaultTitle(s.title) ? t('newChatSessionTitle') : s.title;
+      optionsHtml += '<option value="' + esc(s.id) + '"' + (s.id === selectedId ? ' selected' : '') + '>' + esc(sTitle) + '</option>';
+    }
+    return optionsHtml;
+  }
+
+  function refreshPaneSelectOptions() {
+    if (state.viewMode !== 'grid') return;
+    const grid = $('concurrent-grid');
+    if (!grid) return;
+    for (const pane of grid.querySelectorAll('.concurrent-pane')) {
+      const sel = pane.querySelector('.pane-select');
+      const sid = pane.dataset.sessionId;
+      if (sel) {
+        sel.innerHTML = buildPaneSelectOptionsHtml(sid);
+        sel.value = sid;
+      }
+    }
+  }
+
+  function autoResizePaneInput(el) {
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(120, el.scrollHeight) + 'px';
+  }
+
+  function buildConcurrentPaneElement(paneIdx) {
+    const pane = document.createElement('div');
+    pane.className = 'concurrent-pane';
+    pane.dataset.paneIdx = String(paneIdx);
+    pane.innerHTML =
+      '<div class="pane-header">' +
+      '<div class="pane-header-left">' +
+      '<strong class="pane-label"></strong>' +
+      '<select class="pane-select" data-pane-idx="' + paneIdx + '"></select>' +
+      '</div>' +
+      '<button class="btn btn-ghost btn-xs pane-clear-btn" type="button">' + esc(t('paneClear')) + '</button>' +
+      '</div>' +
+      '<div class="pane-messages"></div>' +
+      '<div class="pane-edit-banner hidden">' +
+      '<span class="pane-edit-label"></span>' +
+      '<button class="btn btn-ghost btn-xs pane-cancel-edit-btn" type="button"></button>' +
+      '</div>' +
+      '<div class="pane-composer">' +
+      '<textarea class="pane-input" rows="1"></textarea>' +
+      '<button class="btn btn-primary btn-xs pane-send-btn" type="button"></button>' +
+      '</div>';
+    return pane;
+  }
+
+  function syncConcurrentPane(paneIdx, opts = {}) {
+    if (state.viewMode !== 'grid') return;
+    const grid = $('concurrent-grid');
+    const pane = grid.querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
+    if (!pane) {
+      renderConcurrentGrid();
+      return;
+    }
+    const sid = state.paneSessionIds[paneIdx];
+    const session = getSessionById(sid);
+    const live = isSessionStreaming(sid);
+    pane.dataset.sessionId = sid;
+    pane.classList.toggle('is-streaming', live);
+
+    const labelEl = pane.querySelector('.pane-label');
+    if (labelEl) labelEl.textContent = t('paneLabelFmt', { n: paneIdx + 1 });
+
+    const sel = pane.querySelector('.pane-select');
+    if (sel) {
+      sel.dataset.paneIdx = String(paneIdx);
+      sel.innerHTML = buildPaneSelectOptionsHtml(sid);
+      sel.value = sid;
+    }
+
+    const clearBtn = pane.querySelector('.pane-clear-btn');
+    if (clearBtn) {
+      clearBtn.dataset.sessionId = sid;
+      clearBtn.dataset.paneIdx = String(paneIdx);
+      clearBtn.disabled = live;
+      clearBtn.textContent = t('paneClear');
+    }
+
+    const body = pane.querySelector('.pane-messages');
+    if (body) {
+      const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+      const prevTop = body.scrollTop;
+      renderSessionMessagesInto(body, session);
+      if (opts.preserveScroll && !nearBottom) {
+        body.scrollTop = prevTop;
+      } else {
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+
+    if (live && state.paneEditIndex.has(paneIdx)) {
+      state.paneEditIndex.delete(paneIdx);
+    }
+    const editing = !live && state.paneEditIndex.has(paneIdx);
+    const editBanner = pane.querySelector('.pane-edit-banner');
+    if (editBanner) {
+      editBanner.classList.toggle('hidden', !editing);
+      const editLabel = editBanner.querySelector('.pane-edit-label');
+      if (editLabel) editLabel.textContent = t('paneEditBanner');
+      const cancelBtn = editBanner.querySelector('.pane-cancel-edit-btn');
+      if (cancelBtn) {
+        cancelBtn.textContent = t('cancel');
+        cancelBtn.dataset.paneIdx = String(paneIdx);
+      }
+    }
+
+    const input = pane.querySelector('.pane-input');
+    if (input) {
+      input.dataset.sessionId = sid;
+      input.dataset.paneIdx = String(paneIdx);
+      input.placeholder = t('panePlaceholder');
+      if (opts.clearInput) {
+        input.value = '';
+        autoResizePaneInput(input);
+      }
+    }
+
+    updateConcurrentPaneChrome(sid);
+  }
+
+  function renderConcurrentPaneBySession(sessionId, opts = {}) {
+    if (state.viewMode !== 'grid') return;
+    ensurePaneSessions();
+    const grid = $('concurrent-grid');
+    if (!grid.querySelector('.concurrent-pane')) {
+      renderConcurrentGrid();
+      return;
+    }
+    for (let i = 0; i < state.gridCount; i++) {
+      if (state.paneSessionIds[i] === sessionId) {
+        syncConcurrentPane(i, opts);
+      }
+    }
   }
 
   function renderConcurrentGrid() {
@@ -502,49 +744,19 @@
 
     const grid = $('concurrent-grid');
     grid.className = 'concurrent-grid' + (state.gridCount === 3 ? ' cols-3' : state.gridCount === 4 ? ' cols-4' : '');
-    grid.innerHTML = '';
+
+    for (const existing of Array.from(grid.querySelectorAll('.concurrent-pane'))) {
+      if (Number(existing.dataset.paneIdx) >= state.gridCount) {
+        state.paneEditIndex.delete(Number(existing.dataset.paneIdx));
+        existing.remove();
+      }
+    }
 
     for (let i = 0; i < state.gridCount; i++) {
-      const sid = state.paneSessionIds[i];
-      const session = getSessionById(sid);
-      const live = isSessionStreaming(sid);
-      const pane = document.createElement('div');
-      pane.className = 'concurrent-pane' + (live ? ' is-streaming' : '');
-      pane.dataset.paneIdx = String(i);
-      pane.dataset.sessionId = sid;
-
-      const header = document.createElement('div');
-      header.className = 'pane-header';
-      let optionsHtml = '';
-      for (const s of state.sessions) {
-        const sTitle = isDefaultTitle(s.title) ? t('newChatSessionTitle') : s.title;
-        optionsHtml += '<option value="' + esc(s.id) + '"' + (s.id === sid ? ' selected' : '') + '>' + esc(sTitle) + '</option>';
+      if (!grid.querySelector('.concurrent-pane[data-pane-idx="' + i + '"]')) {
+        grid.appendChild(buildConcurrentPaneElement(i));
       }
-      header.innerHTML =
-        '<div class="pane-header-left">' +
-        '<strong>' + esc(t('paneLabelFmt', { n: i + 1 })) + '</strong>' +
-        '<select class="pane-select" data-pane-idx="' + i + '">' + optionsHtml + '</select>' +
-        (live ? '<span class="pulse-dot"></span><span class="muted">' + esc(t('streamingBadge')) + '</span>' : '') +
-        '</div>' +
-        '<button class="btn btn-ghost btn-xs pane-clear-btn" type="button" data-session-id="' + esc(sid) + '"' + (live ? ' disabled' : '') + '>' + esc(t('paneClear')) + '</button>';
-
-      const body = document.createElement('div');
-      body.className = 'pane-messages';
-      renderSessionMessagesInto(body, session, true);
-
-      const footer = document.createElement('div');
-      footer.className = 'pane-composer';
-      footer.innerHTML =
-        '<input class="pane-input" type="text" data-session-id="' + esc(sid) + '" placeholder="' + esc(t('panePlaceholder')) + '">' +
-        (live
-          ? '<button class="btn btn-danger btn-xs pane-stop-btn" type="button" data-session-id="' + esc(sid) + '">' + esc(t('stop')) + '</button>'
-          : '<button class="btn btn-primary btn-xs pane-send-btn" type="button" data-session-id="' + esc(sid) + '">' + esc(t('send')) + '</button>');
-
-      pane.appendChild(header);
-      pane.appendChild(body);
-      pane.appendChild(footer);
-      grid.appendChild(pane);
-      body.scrollTop = body.scrollHeight;
+      syncConcurrentPane(i);
     }
   }
 
@@ -565,7 +777,7 @@
       if (el) {
         const scrollEl = $('chat-scroll');
         const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
-        syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming, false);
+        syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
         if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
           scrollEl.scrollTop = scrollEl.scrollHeight;
         }
@@ -580,7 +792,7 @@
         const el = msgBox && msgBox.querySelector('.msg[data-idx="' + idx + '"]');
         if (el) {
           const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 80;
-          syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming, true);
+          syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
           if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
             msgBox.scrollTop = msgBox.scrollHeight;
           }
@@ -659,7 +871,7 @@
 
   function setEditMode(idx) {
     const session = getActiveSession();
-    if (!session || isSessionStreaming(session.id)) return;
+    if (!session || isSessionStreaming(session.id) || !session.messages[idx]) return;
     state.editIndex = idx;
     $('prompt-input').value = session.messages[idx].content;
     autoResizeInput();
@@ -672,6 +884,43 @@
     $('prompt-input').value = '';
     autoResizeInput();
     renderComposerState();
+  }
+
+  function setPaneEditMode(paneIdx, session, idx) {
+    if (!session || isSessionStreaming(session.id) || !session.messages[idx]) return;
+    const pane = $('concurrent-grid').querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
+    if (!pane) return;
+    state.paneEditIndex.set(paneIdx, idx);
+    const banner = pane.querySelector('.pane-edit-banner');
+    if (banner) {
+      banner.classList.remove('hidden');
+      const lbl = banner.querySelector('.pane-edit-label');
+      if (lbl) lbl.textContent = t('paneEditBanner');
+      const btn = banner.querySelector('.pane-cancel-edit-btn');
+      if (btn) {
+        btn.textContent = t('cancel');
+        btn.dataset.paneIdx = String(paneIdx);
+      }
+    }
+    const input = pane.querySelector('.pane-input');
+    if (input) {
+      input.value = session.messages[idx].content;
+      autoResizePaneInput(input);
+      input.focus();
+    }
+  }
+
+  function cancelPaneEdit(paneIdx) {
+    state.paneEditIndex.delete(paneIdx);
+    const pane = $('concurrent-grid').querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
+    if (!pane) return;
+    const banner = pane.querySelector('.pane-edit-banner');
+    if (banner) banner.classList.add('hidden');
+    const input = pane.querySelector('.pane-input');
+    if (input) {
+      input.value = '';
+      autoResizePaneInput(input);
+    }
   }
 
   function autoResizeInput() {
@@ -782,7 +1031,14 @@
       liveTimer: null,
     };
     state.activeStreams.set(session.id, streamCtx);
-    renderAll();
+    renderSessions();
+    if (state.viewMode === 'single') {
+      if (session.id === state.activeId) renderSingleMessages();
+    } else {
+      renderConcurrentPaneBySession(session.id);
+    }
+    renderComposerState();
+    updateModelUi();
     scheduleHealthPoll();
     setTimeout(() => refreshHealth(), 150);
 
@@ -894,10 +1150,13 @@
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
       saveState();
-      updateAssistantDomForSession(session.id, false);
+      if (state.viewMode === 'single' && session.id === state.activeId) {
+        renderSingleMessages(true);
+      } else if (state.viewMode === 'grid') {
+        renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+      }
       renderSessions();
       renderComposerState();
-      updateConcurrentPaneChrome(session.id);
       updateModelUi();
       scheduleHealthPoll();
       refreshHealth();
@@ -947,13 +1206,19 @@
     await Promise.all(jobs);
   }
 
-  async function regenerateLast() {
-    const session = getActiveSession();
-    if (!session || !session.messages.length || isSessionStreaming(session.id)) return;
-    if (session.messages[session.messages.length - 1].role === 'assistant') {
-      session.messages.pop();
-    }
+  async function regenerateAt(session, idx) {
+    if (!session || !Array.isArray(session.messages) || isSessionStreaming(session.id)) return;
+    const targetIdx = Number(idx);
+    if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= session.messages.length) return;
+    if (session.messages[targetIdx].role !== 'assistant') return;
+    session.messages = session.messages.slice(0, targetIdx);
     if (!session.messages.length) return;
+    if (state.viewMode === 'single' && state.activeId === session.id) {
+      state.editIndex = null;
+    }
+    for (const [pIdx, pSid] of state.paneSessionIds.entries()) {
+      if (pSid === session.id) state.paneEditIndex.delete(pIdx);
+    }
     saveState();
     await streamAssistantResponse(session);
   }
@@ -1152,6 +1417,10 @@
     }
     syncSettingsInputs();
     updateHealthPillDisplay();
+    const apiModal = $('api-modal');
+    if (apiModal && !apiModal.classList.contains('hidden')) {
+      renderApiModal();
+    }
   }
 
   function applyHealthSnapshot(data, ok) {
@@ -1437,6 +1706,207 @@
     }
   }
 
+  function getApiBaseUrl() {
+    const origin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : '';
+    if (origin && origin !== 'null' && /^https?:\/\//i.test(origin)) {
+      return origin.replace(/\/+$/, '');
+    }
+    const host = (state.server.host === '0.0.0.0' || !state.server.host) ? '127.0.0.1' : state.server.host;
+    return 'http://' + host + ':' + (state.server.port || 8080);
+  }
+
+  function buildApiExamples(baseUrl) {
+    clampSettings();
+    const model = state.server.modelId || 'qwen3';
+    const sys = (state.settings.systemPrompt || '').trim();
+    const messages = [];
+    if (sys) messages.push({ role: 'system', content: sys });
+    messages.push({ role: 'user', content: 'Explain SYCL subgroup GEMV in 3 bullet points.' });
+
+    const commonBody = {
+      model,
+      messages,
+      max_tokens: state.settings.maxTokens,
+      temperature: state.settings.temperature,
+      top_p: state.settings.topP,
+      top_k: state.settings.topK,
+      repetition_penalty: state.settings.repetitionPenalty,
+      enable_thinking: Boolean(state.settings.enableThinking),
+    };
+    if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
+      commonBody.max_thinking_tokens = state.settings.maxThinkingTokens;
+    }
+
+    const nonStreamJson = JSON.stringify({ ...commonBody, stream: false }, null, 2);
+    const streamJson = JSON.stringify({ ...commonBody, stream: true, stream_options: { include_usage: true } }, null, 2);
+
+    const curlCode =
+      '# 1. Health & telemetry check\n' +
+      'curl -s "' + baseUrl + '/health"\n\n' +
+      '# 2. Non-streaming chat completion\n' +
+      'curl -s "' + baseUrl + '/v1/chat/completions" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'' + nonStreamJson.replace(/'/g, "'\\''") + '\'\n\n' +
+      '# 3. Streaming SSE chat completion\n' +
+      'curl -N "' + baseUrl + '/v1/chat/completions" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'' + streamJson.replace(/'/g, "'\\''") + '\'';
+
+    const pyExtra = {
+      enable_thinking: Boolean(state.settings.enableThinking),
+      top_k: state.settings.topK,
+      repetition_penalty: state.settings.repetitionPenalty,
+    };
+    if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
+      pyExtra.max_thinking_tokens = state.settings.maxThinkingTokens;
+    }
+
+    const pyCode =
+      'from openai import OpenAI\n\n' +
+      'client = OpenAI(\n' +
+      '    base_url=' + JSON.stringify(baseUrl + '/v1') + ',\n' +
+      '    api_key="aila-local",\n' +
+      ')\n\n' +
+      'stream = client.chat.completions.create(\n' +
+      '    model=' + JSON.stringify(model) + ',\n' +
+      '    messages=' + JSON.stringify(messages, null, 4).replace(/\n/g, '\n    ') + ',\n' +
+      '    max_tokens=' + state.settings.maxTokens + ',\n' +
+      '    temperature=' + state.settings.temperature + ',\n' +
+      '    top_p=' + state.settings.topP + ',\n' +
+      '    stream=True,\n' +
+      '    stream_options={"include_usage": True},\n' +
+      '    extra_body=' + JSON.stringify(pyExtra, null, 4)
+        .replace(/: true\b/g, ': True')
+        .replace(/: false\b/g, ': False')
+        .replace(/\n/g, '\n    ') + ',\n' +
+      ')\n\n' +
+      'for chunk in stream:\n' +
+      '    if chunk.choices:\n' +
+      '        delta = chunk.choices[0].delta\n' +
+      '        reasoning = getattr(delta, "reasoning_content", None)\n' +
+      '        if reasoning:\n' +
+      '            print(reasoning, end="", flush=True)\n' +
+      '        if delta.content:\n' +
+      '            print(delta.content, end="", flush=True)\n' +
+      '    if chunk.usage:\n' +
+      '        print("\\nUsage:", chunk.usage)\n';
+
+    const jsCode =
+      'const resp = await fetch(' + JSON.stringify(baseUrl + '/v1/chat/completions') + ', {\n' +
+      '  method: "POST",\n' +
+      '  headers: { "Content-Type": "application/json" },\n' +
+      '  body: JSON.stringify(' + streamJson.replace(/\n/g, '\n  ') + '),\n' +
+      '});\n' +
+      'if (!resp.ok) throw new Error(await resp.text());\n\n' +
+      'const reader = resp.body.getReader();\n' +
+      'const decoder = new TextDecoder("utf-8");\n' +
+      'let buffer = "";\n\n' +
+      'while (true) {\n' +
+      '  const { value, done } = await reader.read();\n' +
+      '  if (done) break;\n' +
+      '  buffer += decoder.decode(value, { stream: true });\n' +
+      '  const lines = buffer.split(/\\r?\\n/);\n' +
+      '  buffer = lines.pop() || "";\n' +
+      '  for (const raw of lines) {\n' +
+      '    const line = raw.trim();\n' +
+      '    if (!line.startsWith("data:")) continue;\n' +
+      '    const data = line.slice(5).trim();\n' +
+      '    if (data === "[DONE]") break;\n' +
+      '    const chunk = JSON.parse(data);\n' +
+      '    const delta = chunk.choices?.[0]?.delta;\n' +
+      '    if (delta?.reasoning_content) process.stdout?.write?.(delta.reasoning_content);\n' +
+      '    if (delta?.content) console.log(delta.content);\n' +
+      '    if (chunk.usage) console.log("Usage:", chunk.usage);\n' +
+      '  }\n' +
+      '}\n';
+
+    return { curl: curlCode, python: pyCode, js: jsCode };
+  }
+
+  function renderApiModal() {
+    const bodyEl = $('api-body');
+    if (!bodyEl) return;
+    const baseUrl = getApiBaseUrl();
+    const openaiBase = baseUrl + '/v1';
+    const host = state.server.host || '127.0.0.1';
+    const port = state.server.port || 8080;
+    const addr = host + ':' + port;
+    const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
+    const key = JSON.stringify([
+      lang,
+      state.apiTab,
+      baseUrl,
+      addr,
+      state.server.modelId,
+      state.server.contextLength,
+      state.server.maxCompletionTokens,
+      state.settings,
+    ]);
+    if (bodyEl._apiRenderKey === key) return;
+    bodyEl._apiRenderKey = key;
+
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const examples = buildApiExamples(baseUrl);
+    const activeCode = examples[state.apiTab] || examples.curl;
+    const activeLangLabel = state.apiTab === 'python' ? 'python' : (state.apiTab === 'js' ? 'javascript' : 'bash');
+
+    let html = '';
+    html += '<section class="api-section">' +
+      '<div class="api-url-bar">' +
+      '<div class="api-url-main">' +
+      '<span class="muted">' + esc(t('apiBaseUrlLabel')) + ' · ' + esc(t('apiListenLabel')) + ': <span class="mono">' + esc(addr) + '</span></span>' +
+      '<span class="api-url-code" id="api-openai-base-url">' + esc(openaiBase) + '</span>' +
+      '</div>' +
+      '<button id="api-copy-base-btn" class="btn btn-primary btn-sm" type="button" data-copy-text="' + esc(openaiBase) + '">' + esc(t('apiCopyBaseUrl')) + '</button>' +
+      '</div>' +
+      '<div class="api-bind-note' + (isLoopback ? '' : ' ok') + '">' +
+      esc(isLoopback ? t('apiBindLoopbackNote', { addr, port }) : t('apiBindPublicNote', { addr, port })) +
+      '</div>' +
+      '</section>';
+
+    html += '<section class="api-section">' +
+      '<h3>' + esc(t('apiEndpointsTitle')) + '</h3>' +
+      '<div class="api-endpoints">' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/health</span><span class="muted">' + esc(t('apiEpHealthDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/v1/models</span><span class="muted">' + esc(t('apiEpModelsDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/chat/completions</span><span class="muted">' + esc(t('apiEpChatDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET / POST</span><span class="api-ep-path">/api/config</span><span class="muted">' + esc(t('apiEpConfigDesc')) + '</span></div>' +
+      '</div>' +
+      '</section>';
+
+    html += '<section class="api-section">' +
+      '<h3>' + esc(t('apiExamplesTitle')) + '</h3>' +
+      '<div class="api-tabs" role="tablist">' +
+      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'curl' ? ' btn-active' : '') + '" type="button" data-api-tab="curl">' + esc(t('apiTabCurl')) + '</button>' +
+      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'python' ? ' btn-active' : '') + '" type="button" data-api-tab="python">' + esc(t('apiTabPython')) + '</button>' +
+      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'js' ? ' btn-active' : '') + '" type="button" data-api-tab="js">' + esc(t('apiTabJs')) + '</button>' +
+      '</div>' +
+      '<div class="code-block"><div class="code-header"><span>' + esc(activeLangLabel) +
+      '</span><button class="btn btn-ghost btn-xs copy-code-btn" type="button">' + esc(t('copy')) + '</button></div>' +
+      '<pre><code>' + window.AilaMarkdown.highlightCode(activeCode) + '</code></pre></div>' +
+      '</section>';
+
+    html += '<section class="api-section">' +
+      '<h3>' + esc(t('apiCompatTitle')) + '</h3>' +
+      '<ul class="api-compat-list">' +
+      '<li>' + esc(t('apiCompatThinking')) + '</li>' +
+      '<li>' + esc(t('apiCompatSampling')) + '</li>' +
+      '<li>' + esc(t('apiCompatLimits', { maxGen: state.server.maxCompletionTokens, ctx: state.server.contextLength })) + '</li>' +
+      '<li>' + esc(t('apiCompatStrict')) + '</li>' +
+      '</ul>' +
+      '</section>';
+
+    bodyEl.innerHTML = html;
+  }
+
+  function openApiModal(open) {
+    const modal = $('api-modal');
+    modal.classList.toggle('hidden', !open);
+    if (open) {
+      renderApiModal();
+    }
+  }
+
   async function handleMessageClick(e, session) {
     const thinkBtn = e.target.closest('.thinking-toggle');
     if (thinkBtn) {
@@ -1465,10 +1935,22 @@
     if (copyMsgBtn) {
       const msg = session && session.messages[Number(copyMsgBtn.dataset.idx)];
       if (msg) {
-        await navigator.clipboard.writeText(msg.content || '').catch(() => {});
+        await navigator.clipboard.writeText(msg.content || msg.reasoning || '').catch(() => {});
         copyMsgBtn.textContent = t('copied');
         setTimeout(() => { copyMsgBtn.textContent = t('copy'); }, 1200);
       }
+      return true;
+    }
+
+    const regenBtn = e.target.closest('.regen-btn');
+    if (regenBtn) {
+      if (session) await regenerateAt(session, Number(regenBtn.dataset.idx));
+      return true;
+    }
+
+    const forkMsgBtn = e.target.closest('.fork-msg-btn');
+    if (forkMsgBtn) {
+      if (session) forkSession(session, Number(forkMsgBtn.dataset.idx));
       return true;
     }
 
@@ -1484,6 +1966,9 @@
     }
     if (!$('config-modal').classList.contains('hidden') && state.configData) {
       renderConfigModal();
+    }
+    if (!$('api-modal').classList.contains('hidden')) {
+      renderApiModal();
     }
   }
 
@@ -1547,53 +2032,84 @@
       }
     });
 
+    const submitPaneInput = (pane, paneIdx, session) => {
+      const input = pane.querySelector('.pane-input');
+      if (!input || !session || isSessionStreaming(session.id)) return;
+      const val = input.value;
+      if (!val.trim()) return;
+      if (state.paneEditIndex.has(paneIdx)) {
+        const editIdx = state.paneEditIndex.get(paneIdx);
+        state.paneEditIndex.delete(paneIdx);
+        session.messages = session.messages.slice(0, editIdx);
+        const banner = pane.querySelector('.pane-edit-banner');
+        if (banner) banner.classList.add('hidden');
+      }
+      input.value = '';
+      autoResizePaneInput(input);
+      sendToSession(session, val);
+    };
+
     $('concurrent-grid').addEventListener('change', (e) => {
       const sel = e.target.closest('.pane-select');
       if (!sel) return;
       const paneIdx = Number(sel.dataset.paneIdx);
+      state.paneEditIndex.delete(paneIdx);
       state.paneSessionIds[paneIdx] = sel.value;
       saveState();
-      renderConcurrentGrid();
+      syncConcurrentPane(paneIdx, { clearInput: true });
+    });
+
+    $('concurrent-grid').addEventListener('input', (e) => {
+      const input = e.target.closest('.pane-input');
+      if (input) autoResizePaneInput(input);
     });
 
     $('concurrent-grid').addEventListener('click', async (e) => {
       const pane = e.target.closest('.concurrent-pane');
       if (!pane) return;
+      const paneIdx = Number(pane.dataset.paneIdx);
       const sid = pane.dataset.sessionId;
       const session = getSessionById(sid);
-      if (await handleMessageClick(e, session)) return;
+      const editBtn = e.target.closest('.edit-msg-btn');
+      if (editBtn) {
+        setPaneEditMode(paneIdx, session, Number(editBtn.dataset.idx));
+        return;
+      }
+      if (e.target.closest('.pane-cancel-edit-btn')) {
+        cancelPaneEdit(paneIdx);
+        return;
+      }
       if (e.target.closest('.pane-clear-btn')) {
         if (session && !isSessionStreaming(sid)) {
+          state.paneEditIndex.delete(paneIdx);
           session.messages = [];
           saveState();
-          renderConcurrentGrid();
+          syncConcurrentPane(paneIdx);
+          renderSessions();
+          updateModelUi();
         }
         return;
       }
       if (e.target.closest('.pane-send-btn')) {
-        const input = pane.querySelector('.pane-input');
-        if (input && session) {
-          const val = input.value;
-          input.value = '';
-          sendToSession(session, val);
-        }
+        submitPaneInput(pane, paneIdx, session);
         return;
       }
       if (e.target.closest('.pane-stop-btn')) {
         stopSessionStream(sid);
+        return;
       }
+      await handleMessageClick(e, session);
     });
 
     $('concurrent-grid').addEventListener('keydown', (e) => {
       const input = e.target.closest('.pane-input');
-      if (!input || e.key !== 'Enter' || e.isComposing) return;
+      if (!input || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       e.preventDefault();
-      const session = getSessionById(input.dataset.sessionId);
-      if (session && !isSessionStreaming(session.id)) {
-        const val = input.value;
-        input.value = '';
-        sendToSession(session, val);
-      }
+      const pane = input.closest('.concurrent-pane');
+      if (!pane) return;
+      const paneIdx = Number(pane.dataset.paneIdx);
+      const session = getSessionById(pane.dataset.sessionId);
+      submitPaneInput(pane, paneIdx, session);
     });
 
     $('new-chat-btn').addEventListener('click', () => {
@@ -1607,27 +2123,71 @@
       if (anyStreaming()) return;
       state.sessions = [];
       state.paneSessionIds = [];
+      state.paneEditIndex.clear();
       createSession(true);
+    });
+
+    $('session-search-input').addEventListener('input', (e) => {
+      state.searchQuery = e.target.value;
+      renderSessions();
+    });
+    $('session-search-clear').addEventListener('click', () => {
+      state.searchQuery = '';
+      $('session-search-input').value = '';
+      renderSessions();
+      $('session-search-input').focus();
     });
 
     $('session-list').addEventListener('click', (e) => {
       const item = e.target.closest('.session-item');
       if (!item) return;
       const id = item.dataset.id;
+      if (e.target.closest('.fork-session-btn')) {
+        const s = getSessionById(id);
+        if (s) forkSession(s);
+        return;
+      }
       if (e.target.closest('.delete-session-btn')) {
         if (isSessionStreaming(id)) return;
         state.sessions = state.sessions.filter((s) => s.id !== id);
         state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
         if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
-        if (!state.sessions.length) createSession(true);
-        else { saveState(); renderAll(); }
+        if (!state.sessions.length) {
+          state.paneEditIndex.clear();
+          createSession(true);
+        } else if (state.viewMode === 'grid') {
+          ensurePaneSessions();
+          saveState();
+          renderSessions();
+          for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
+            const pIdx = Number(pane.dataset.paneIdx);
+            if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
+              state.paneEditIndex.delete(pIdx);
+              syncConcurrentPane(pIdx, { clearInput: true });
+            }
+          }
+          refreshPaneSelectOptions();
+          updateModelUi();
+        } else {
+          saveState();
+          renderAll();
+        }
         return;
       }
       if (e.target.closest('.rename-session-btn')) {
         const s = getSessionById(id);
         if (!s) return;
         const name = window.prompt(t('renamePrompt'), s.title);
-        if (name !== null && name.trim()) { s.title = name.trim().slice(0, 80); saveState(); renderAll(); }
+        if (name !== null && name.trim()) {
+          s.title = name.trim().slice(0, 80);
+          saveState();
+          if (state.viewMode === 'grid') {
+            renderSessions();
+            refreshPaneSelectOptions();
+          } else {
+            renderAll();
+          }
+        }
         return;
       }
       state.activeId = id;
@@ -1641,8 +2201,7 @@
       const session = getActiveSession();
       if (await handleMessageClick(e, session)) return;
       const editBtn = e.target.closest('.edit-msg-btn');
-      if (editBtn) { setEditMode(Number(editBtn.dataset.idx)); return; }
-      if (e.target.closest('.regen-btn')) { regenerateLast(); }
+      if (editBtn) { setEditMode(Number(editBtn.dataset.idx)); }
     });
 
     $('empty-state').addEventListener('click', (e) => {
@@ -1671,6 +2230,7 @@
       state.settings = { ...DEFAULT_SETTINGS };
       syncSettingsInputs();
       saveState();
+      updateModelUi();
     });
 
     $('health-pill').addEventListener('click', () => openHealthModal(true));
@@ -1678,6 +2238,34 @@
     $('health-refresh-btn').addEventListener('click', refreshHealth);
     $('health-modal').addEventListener('click', (e) => {
       if (e.target === $('health-modal')) openHealthModal(false);
+    });
+
+    $('api-btn').addEventListener('click', () => openApiModal(true));
+    $('api-close-btn').addEventListener('click', () => openApiModal(false));
+    $('api-modal').addEventListener('click', (e) => {
+      if (e.target === $('api-modal')) openApiModal(false);
+    });
+    $('api-body').addEventListener('click', async (e) => {
+      const tabBtn = e.target.closest('.api-tab-btn');
+      if (tabBtn) {
+        state.apiTab = tabBtn.dataset.apiTab || 'curl';
+        renderApiModal();
+        return;
+      }
+      const copyBaseBtn = e.target.closest('#api-copy-base-btn');
+      if (copyBaseBtn) {
+        await navigator.clipboard.writeText(copyBaseBtn.dataset.copyText || '').catch(() => {});
+        copyBaseBtn.textContent = t('copied');
+        setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
+        return;
+      }
+      const copyCodeBtn = e.target.closest('.copy-code-btn');
+      if (copyCodeBtn) {
+        const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
+        await navigator.clipboard.writeText(code).catch(() => {});
+        copyCodeBtn.textContent = t('copied');
+        setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
+      }
     });
 
     $('config-btn').addEventListener('click', () => openConfigModal(true));

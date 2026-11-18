@@ -76,7 +76,7 @@ void Usage() {
                  "  --prefill-chunk-size N       Prefill work per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)\n"
                  "  --mtp / --no-mtp            Enable or disable speculative MTP decoding (qwen4exp_nf4)\n"
                  "  --mtp-max-context N         Maximum context tracked by MTP (32768)\n"
-                 "  --reuse-sessions N           Reuse exact completed token prefixes, 0/1 (0)\n"
+                 "  --reuse-sessions N           Reuse exact completed token prefixes, 0/1 (1)\n"
                  "  --sessions N                Concurrent requests, 1..4 (4)\n"
                  "  --decode-batch-size N       Compatible decode rows, 1..4 and <= sessions (1)\n"
                  "  --max-new-tokens N          Per-request generation limit, 1..32768 (1024)\n"

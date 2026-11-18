@@ -32,7 +32,7 @@ struct ServerOptions {
     uint32_t maxDecodeBatchSize = 1;
     uint32_t contextTokens = 4096;
     uint32_t prefillChunkSize = 512;
-    bool reuseSessions = false;
+    bool reuseSessions = true;
     std::string mtp = "auto";
     uint32_t mtpMaxContext = 32768;
     bool warmup = true;

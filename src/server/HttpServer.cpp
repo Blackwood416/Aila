@@ -248,6 +248,11 @@ public:
         std::shared_ptr<host::InferenceSession> session;
         std::vector<int32_t> tokens;
     };
+    struct TakeSessionResult {
+        std::shared_ptr<host::InferenceSession> session;
+        size_t cachedTokens = 0;
+        size_t commonPrefix = 0;
+    };
     struct ConfigSnapshot {
         ServerOptions options;
         ChatSettings chat;
@@ -326,44 +331,49 @@ public:
                                      activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
     }
 
-    // Only whole completed states are reusable: recurrent models cannot roll
-    // back to an arbitrary common prefix. Remove a lease under the CPU lock;
-    // all RPC, reset and teardown work stays on the request job.
-    CachedSession TakeSession(const std::vector<int32_t>& prompt) {
+    // Remove a reusable session lease under the CPU lock; all RPC, reset,
+    // truncate, and teardown work stays on the request job.
+    TakeSessionResult TakeSession(const std::vector<int32_t>& prompt) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!options.reuseSessions || cachedSessions.empty()) return {};
-        size_t selected = 0, longest = 0;
+        const size_t maxPrefix = prompt.size() > 1 ? prompt.size() - 1 : 0;
+        size_t selected = 0, bestLcp = 0;
+        bool bestExact = false;
         for (size_t i = 0; i < cachedSessions.size(); ++i) {
             const auto& tokens = cachedSessions[i].tokens;
-            if (tokens.size() > longest && tokens.size() < prompt.size() &&
-                std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
-                selected = i; longest = tokens.size();
+            const size_t limit = std::min(tokens.size(), maxPrefix);
+            size_t lcp = 0;
+            while (lcp < limit && tokens[lcp] == prompt[lcp]) ++lcp;
+            const bool exact = (lcp == tokens.size());
+            if (lcp > bestLcp || (lcp == bestLcp && exact && !bestExact)) {
+                selected = i;
+                bestLcp = lcp;
+                bestExact = exact;
             }
         }
         if (prefix_diag_enabled()) {
-            // Report why each cached session did or did not qualify: the first
-            // divergence index is what the agent-side re-render has to explain.
             for (size_t i = 0; i < cachedSessions.size(); ++i) {
                 const auto& tokens = cachedSessions[i].tokens;
-                const size_t common = std::min(tokens.size(), prompt.size());
-                size_t diverge = common;
-                for (size_t k = 0; k < common; ++k) {
-                    if (tokens[k] != prompt[k]) { diverge = k; break; }
-                }
-                const bool qualifies = tokens.size() > 0 && tokens.size() < prompt.size() &&
-                                       diverge == tokens.size();
+                const size_t diagCommon = std::min(tokens.size(), prompt.size());
+                size_t diverge = 0;
+                while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
+                const size_t slotLcp = std::min(diverge, maxPrefix);
+                const bool slotExact = (slotLcp == tokens.size());
                 AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu prompt_len=%zu "
-                              "diverge_at=%zu qualifying=%d cached_tok=%lld prompt_tok=%lld",
-                    i, tokens.size(), prompt.size(), diverge, qualifies ? 1 : 0,
+                              "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
+                    i, tokens.size(), prompt.size(), diverge, slotLcp, slotExact ? 1 : 0,
                     diverge < tokens.size() ? (long long)tokens[diverge] : -1,
                     diverge < prompt.size() ? (long long)prompt[diverge] : -1);
             }
-            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu idle=%zu selected_slot=%zu selected_len=%zu",
-                prompt.size(), cachedSessions.size(), selected, longest);
+            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu idle=%zu selected_slot=%zu selected_len=%zu lcp=%zu exact=%d",
+                prompt.size(), cachedSessions.size(), selected,
+                cachedSessions[selected].tokens.size(), bestLcp, bestExact ? 1 : 0);
         }
-        auto result = std::move(cachedSessions[selected]);
+        TakeSessionResult result;
+        result.session = std::move(cachedSessions[selected].session);
+        result.cachedTokens = cachedSessions[selected].tokens.size();
+        result.commonPrefix = bestLcp;
         cachedSessions.erase(cachedSessions.begin() + selected);
-        if (!longest) result.tokens.clear(); // Caller resets before reusing storage.
         return result;
     }
 
@@ -1025,8 +1035,27 @@ void RequestRun::Execute() noexcept {
                 const auto budget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
                 auto cached = service->TakeSession(prepared.promptIds);
                 session = std::move(cached.session);
-                cachedPromptTokens = cached.tokens.size();
-                if (session && !cachedPromptTokens) session->Reset(budget);
+                if (session) {
+                    if (cached.commonPrefix == 0) {
+                        session->Reset(budget);
+                        cachedPromptTokens = 0;
+                    } else if (cached.commonPrefix == cached.cachedTokens) {
+                        cachedPromptTokens = cached.commonPrefix;
+                    } else {
+                        const auto truncated = session->Truncate(static_cast<uint32_t>(cached.commonPrefix), budget);
+                        size_t restored = 0;
+                        if (truncated.contextLength && *truncated.contextLength <= cached.commonPrefix) {
+                            restored = *truncated.contextLength;
+                        } else {
+                            session->Reset(budget);
+                        }
+                        if (prefix_diag_enabled()) {
+                            AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
+                                cached.cachedTokens, cached.commonPrefix, restored);
+                        }
+                        cachedPromptTokens = restored;
+                    }
+                }
                 if (!session) session = service->model->CreateSession(budget);
                 break;
             }

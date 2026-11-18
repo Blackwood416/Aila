@@ -28,6 +28,12 @@
           <span data-i18n="newChat">New</span>
         </button>
       </div>
+      <div class="sidebar-search">
+        <input id="session-search-input" type="search" data-i18n-placeholder="sessionSearchPlaceholder" aria-label="Search sessions">
+        <button id="session-search-clear" class="btn btn-ghost btn-xs hidden" type="button" data-i18n-title="sessionSearchClear">&times;</button>
+      </div>
+      <div id="session-search-meta" class="sidebar-search-meta muted hidden"></div>
+      <div id="session-search-empty" class="sidebar-search-empty muted hidden" data-i18n="sessionSearchEmpty">No matching sessions</div>
       <div id="session-list" class="session-list" role="list"></div>
       <div class="sidebar-footer">
         <button id="clear-sessions-btn" class="btn btn-ghost btn-sm btn-block" type="button" data-i18n="clearAllSessions">
@@ -61,6 +67,9 @@
             <span class="status-dot"></span>
             <span id="health-pill-text">Connecting</span>
             <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
+          </button>
+          <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
+            <span data-i18n="apiBtn">API</span>
           </button>
           <button id="config-btn" class="btn btn-sm" type="button" data-i18n-title="configBtnTitle">
             <span id="config-restart-dot" class="restart-dot hidden"></span>
@@ -227,6 +236,20 @@
         <div id="config-banner" class="config-banner hidden"></div>
         <div id="config-form-body"></div>
       </div>
+    </div>
+  </div>
+  <div id="api-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="api-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="api-modal-title" data-i18n="apiModalTitle">API Endpoints &amp; Integration Examples</h2>
+          <span class="muted" data-i18n="apiModalSubtitle">OpenAI-compatible local HTTP/SSE interface generated from live server &amp; parameter state</span>
+        </div>
+        <div class="modal-actions">
+          <button id="api-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+        </div>
+      </div>
+      <div id="api-body" class="modal-body"></div>
     </div>
   </div>
 </body>
