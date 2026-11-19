@@ -36,7 +36,7 @@ uint64_t Number(std::string_view text, uint64_t minimum, uint64_t maximum, const
     return value;
 }
 
-std::filesystem::path DefaultWorkerExecutable() {
+std::filesystem::path CurrentExecutablePath() {
     std::vector<wchar_t> buffer(MAX_PATH);
     for (;;) {
         const DWORD copied = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -44,23 +44,31 @@ std::filesystem::path DefaultWorkerExecutable() {
             return {};
         }
         if (copied < buffer.size()) {
-            const auto exeDir = std::filesystem::path(std::wstring(buffer.data(), copied)).parent_path();
-            const auto splitWorker = (exeDir / L"aila_runtime" / L"AilaWorker.exe").lexically_normal();
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(splitWorker, ec)) {
-                return splitWorker;
-            }
-            const auto siblingWorker = (exeDir / L"AilaWorker.exe").lexically_normal();
-            if (std::filesystem::is_regular_file(siblingWorker, ec)) {
-                return siblingWorker;
-            }
-            return {};
+            return std::filesystem::path(std::wstring(buffer.data(), copied)).lexically_normal();
         }
         if (buffer.size() > (std::numeric_limits<DWORD>::max)() / 2) {
             return {};
         }
         buffer.resize(buffer.size() * 2);
     }
+}
+
+std::filesystem::path DefaultWorkerExecutable() {
+    const auto exePath = CurrentExecutablePath();
+    if (exePath.empty()) {
+        return {};
+    }
+    const auto exeDir = exePath.parent_path();
+    const auto splitWorker = (exeDir / L"aila_runtime" / L"AilaWorker.exe").lexically_normal();
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(splitWorker, ec)) {
+        return splitWorker;
+    }
+    const auto siblingWorker = (exeDir / L"AilaWorker.exe").lexically_normal();
+    if (std::filesystem::is_regular_file(siblingWorker, ec)) {
+        return siblingWorker;
+    }
+    return {};
 }
 
 void Usage() {
@@ -80,6 +88,7 @@ void Usage() {
                  "  --log-file PATH             Optional UTF-8 server log file sink\n"
                  "  --env KEY=VALUE             Set worker/runtime environment variable (repeatable)\n"
                  "  --no-webui                  Disable built-in WebUI routes\n"
+                 "  --open                      Open WebUI in default browser once HTTP listener is bound\n"
                  "  --no-warmup                 Skip worker init warmup during startup\n"
                  "  --model-id NAME             HTTP model name (qwen3 / qwen3.5)\n"
                  "  --context N                 Session capacity, 32..262144 (4096)\n"
@@ -109,6 +118,7 @@ void Usage() {
 
 int main(int argc, char** argv) {
     try {
+        const std::vector<wchar_t> pristineEnv = aila::server::CaptureEnvironmentBlock();
         aila::server::ServerOptions options;
         options.expectedBuildId = AILA_WORKER_BUILD_ID;
         options.kvType = "auto";
@@ -122,10 +132,7 @@ int main(int argc, char** argv) {
         for (int index = 1; index < argc; ++index) {
             const std::string name(argv[index]);
             if (name == "--help" || name == "-h") { Usage(); return 0; }
-            if (name == "--mtp") { options.mtp = "on"; cliProvided.mtp = true; continue; }
-            if (name == "--no-mtp") { options.mtp = "off"; cliProvided.mtp = true; continue; }
-            if (name == "--no-webui") { options.enableWebUi = false; cliProvided.enableWebUi = true; continue; }
-            if (name == "--no-warmup") { options.warmup = false; cliProvided.warmup = true; continue; }
+            if (aila::server::TryApplyNoValueCliFlag(name, options, cliProvided)) continue;
             if (index + 1 == argc) throw std::invalid_argument("Missing value for " + name);
             const std::string value(argv[++index]);
             if (name == "--worker") options.workerExecutable = std::filesystem::u8path(value);
@@ -444,9 +451,42 @@ int main(int argc, char** argv) {
             options.hasInitialSavedConfig = true;
         }
 
+        bool restartRequested = false;
         SetConsoleCtrlHandler(ConsoleControl, TRUE);
-        const int result = aila::server::RunHttpServer(options, stopRequested);
+        const int result = aila::server::RunHttpServer(options, stopRequested, &restartRequested);
         SetConsoleCtrlHandler(ConsoleControl, FALSE);
+
+        if (restartRequested && result == 0) {
+            const auto exePath = CurrentExecutablePath();
+            if (exePath.empty()) {
+                std::cerr << "AilaServer: failed to resolve executable path for restart\n";
+                return 1;
+            }
+            std::wstring cmdLine = aila::server::BuildRestartCommandLine(
+                exePath, options.workerExecutable, options.configFile,
+                options.shutdownFile, options.reportFile);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            const LPVOID envPtr = pristineEnv.empty() ? nullptr : const_cast<wchar_t*>(pristineEnv.data());
+            if (!CreateProcessW(
+                    exePath.c_str(),
+                    cmdLine.data(),
+                    nullptr,
+                    nullptr,
+                    TRUE,
+                    CREATE_UNICODE_ENVIRONMENT,
+                    envPtr,
+                    nullptr,
+                    &si,
+                    &pi)) {
+                std::cerr << "AilaServer: CreateProcessW restart failed (error=" << GetLastError() << ")\n";
+                return 1;
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            Sleep(100);
+        }
         return result;
     } catch (const std::exception& error) {
         std::cerr << "AilaServer: " << error.what() << '\n';

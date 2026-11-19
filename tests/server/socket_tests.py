@@ -731,7 +731,8 @@ class Runner:
                   "status": value.get("status"), "active_requests": value.get("active_requests")}
         self.health_samples.append(sample)
         check(timing["seconds"] < 2.0, f"Health endpoint blocked for {timing['seconds']:.3f} seconds")
-        self.validate_health(value)
+        if not (allow_fault and value.get("status") == "initializing" and value.get("initializing") is True):
+            self.validate_health(value)
         check(value.get("model") == self.model_id and value.get("backend") == self.backend,
               "Health reports a different served model or backend")
         if getattr(self.args, "decode_batch_size", None) is not None:

@@ -331,24 +331,199 @@
     }
   }
 
+  // ---------- 16kHz Mono PCM16 WAV Recorder Helper ----------
+  function formatClockSec(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const ss = String(totalSec % 60).padStart(2, '0');
+    return mm + ':' + ss;
+  }
+
+  function encodeWavPcm16(float32Samples, sampleRate = 16000) {
+    const len = float32Samples.length;
+    const buffer = new ArrayBuffer(44 + len * 2);
+    const view = new DataView(buffer);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + len * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, len * 2, true);
+    let offset = 44;
+    for (let i = 0; i < len; i++) {
+      const s = Math.max(-1, Math.min(1, float32Samples[i] || 0));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  }
+
+  async function decodeAndResampleTo16kWav(blob) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) throw new Error('Web Audio API is not supported in this browser');
+    const ctx = new AudioCtx();
+    let audioBuf;
+    try {
+      const arr = await blob.arrayBuffer();
+      audioBuf = await ctx.decodeAudioData(arr);
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+    const targetRate = 16000;
+    const frameCount = Math.max(1, Math.ceil(audioBuf.duration * targetRate));
+    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OfflineCtx) throw new Error('OfflineAudioContext is not supported in this browser');
+    const offline = new OfflineCtx(1, frameCount, targetRate);
+    const src = offline.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    return encodeWavPcm16(rendered.getChannelData(0), targetRate);
+  }
+
+  function createAudioRecorder(opts = {}) {
+    let stream = null;
+    let recorder = null;
+    let chunks = [];
+    let timer = null;
+    let startedAt = 0;
+    let active = false;
+
+    const cleanupStream = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((tr) => { try { tr.stop(); } catch { /* ignore */ } });
+        stream = null;
+      }
+      active = false;
+    };
+
+    return {
+      isRecording: () => active,
+      async start() {
+        if (active) return;
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          throw new Error(t('micUnavailableHint'));
+        }
+        if (typeof MediaRecorder !== 'function') {
+          throw new Error('MediaRecorder is not supported in this browser');
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        startedAt = performance.now();
+        active = true;
+        recorder.start();
+        if (typeof opts.onTick === 'function') {
+          opts.onTick(0, '00:00');
+          timer = setInterval(() => {
+            if (!active) return;
+            const elapsed = performance.now() - startedAt;
+            opts.onTick(elapsed, formatClockSec(elapsed));
+          }, 250);
+        }
+      },
+      async stop() {
+        if (!active || !recorder) return null;
+        const durationMs = Math.max(0, performance.now() - startedAt);
+        const rawBlob = await new Promise((resolve, reject) => {
+          recorder.onstop = () => {
+            const mime = (recorder && recorder.mimeType) || 'audio/webm';
+            resolve(new Blob(chunks, { type: mime }));
+          };
+          recorder.onerror = (ev) => reject((ev && ev.error) || new Error('MediaRecorder failed'));
+          try {
+            recorder.stop();
+          } catch (err) {
+            reject(err);
+          }
+        }).finally(() => {
+          cleanupStream();
+          recorder = null;
+          chunks = [];
+        });
+        const wavBlob = await decodeAndResampleTo16kWav(rawBlob);
+        const file = new File([wavBlob], 'mic-recording.wav', { type: 'audio/wav' });
+        return { blob: wavBlob, file, durationMs };
+      },
+      cancel() {
+        if (recorder && recorder.state !== 'inactive') {
+          try { recorder.stop(); } catch { /* ignore */ }
+        }
+        cleanupStream();
+        recorder = null;
+        chunks = [];
+      },
+    };
+  }
+
   // ---------- Multimodal Lab State ----------
+  const TTS_SPEAKER_PRESETS = ['vivian', 'serena', 'uncle_fu', 'ryan', 'aiden', 'ono_anna', 'sohee', 'eric', 'dylan'];
+  const TTS_LANG_PRESETS = ['Chinese', 'English', 'Japanese', 'Korean', 'German', 'French', 'Spanish', 'Russian', 'Italian', 'Portuguese'];
+
   const mediaState = {
     tab: 'asr',
     modalities: { llm: false, asr: false, tts: false, yolo: false },
+    asrFile: null,
+    asrLang: '',
+    asrPrompt: '',
+    asrSeg: '0',
+    asrRecording: false,
+    asrRecClock: '00:00',
+    asrRecorder: null,
     asrResult: null,
     asrError: '',
     asrBusy: false,
-    ttsAudioUrl: '',
+    ttsText: '',
+    ttsVoice: '',
+    ttsInstruct: '',
+    ttsLang: '',
     ttsFormat: 'wav',
+    ttsRefText: '',
+    ttsAudioUrl: '',
     ttsDurationMs: 0,
     ttsError: '',
     ttsBusy: false,
+    yoloFile: null,
+    yoloConf: '0.25',
+    yoloMaxDet: '100',
     yoloImageUrl: '',
     yoloDetections: null,
     yoloDurationMs: 0,
     yoloError: '',
     yoloBusy: false,
   };
+
+  function captureMediaInputsBeforeRender() {
+    if ($('media-asr-lang')) mediaState.asrLang = $('media-asr-lang').value;
+    if ($('media-asr-prompt')) mediaState.asrPrompt = $('media-asr-prompt').value;
+    if ($('media-asr-seg')) mediaState.asrSeg = $('media-asr-seg').value;
+    if ($('media-tts-text')) mediaState.ttsText = $('media-tts-text').value;
+    if ($('media-tts-voice')) mediaState.ttsVoice = $('media-tts-voice').value;
+    if ($('media-tts-instruct')) mediaState.ttsInstruct = $('media-tts-instruct').value;
+    if ($('media-tts-lang')) mediaState.ttsLang = $('media-tts-lang').value;
+    if ($('media-tts-format')) mediaState.ttsFormat = $('media-tts-format').value || 'wav';
+    if ($('media-tts-ref-text')) mediaState.ttsRefText = $('media-tts-ref-text').value;
+    if ($('media-yolo-conf')) mediaState.yoloConf = $('media-yolo-conf').value;
+    if ($('media-yolo-max')) mediaState.yoloMaxDet = $('media-yolo-max').value;
+  }
 
   function updateMediaStatusPills() {
     const pills = $('media-status-pills');
@@ -394,7 +569,8 @@
     img.src = imgUrl;
   }
 
-  function renderMediaLab() {
+  function renderMediaLab(preserveInputs = false) {
+    if (preserveInputs) captureMediaInputsBeforeRender();
     updateMediaStatusPills();
     for (const btn of document.querySelectorAll('.media-tab-btn')) {
       btn.classList.toggle('btn-active', btn.dataset.mediaTab === mediaState.tab);
@@ -409,17 +585,25 @@
       if (!loaded) {
         html += '<div class="config-banner warn">' + esc(t('asrNotLoadedHint')) + '</div>';
       }
-      html += '<div class="media-panel"><div class="config-grid">' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrFileLabel')) + '</span></div>' +
-        '<input id="media-asr-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
+      const asrFileName = mediaState.asrFile ? mediaState.asrFile.name : '';
+      html += '<div class="media-panel">' +
+        '<div id="media-asr-dropzone" class="media-dropzone" tabindex="0">' +
+        '<div>' + esc(t('asrDropHint')) + '</div>' +
+        (asrFileName ? '<div class="media-dropzone-file mono">' + esc(asrFileName) + '</div>' : '') +
+        '<input id="media-asr-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
+        '</div>' +
+        '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrLanguageLabel')) + '</span></div>' +
-        '<input id="media-asr-lang" type="text" placeholder="e.g. Chinese / English"></div>' +
+        '<input id="media-asr-lang" type="text" value="' + esc(mediaState.asrLang) + '" placeholder="e.g. Chinese / English"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrPromptLabel')) + '</span></div>' +
-        '<input id="media-asr-prompt" type="text" placeholder=""></div>' +
+        '<input id="media-asr-prompt" type="text" value="' + esc(mediaState.asrPrompt) + '" placeholder=""></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrSegmentLabel')) + '</span></div>' +
-        '<input id="media-asr-seg" type="number" min="0" step="1" value="0"></div>' +
+        '<input id="media-asr-seg" type="number" min="0" step="1" value="' + esc(mediaState.asrSeg || '0') + '"></div>' +
         '</div>' +
         '<div class="media-actions-row">' +
+        '<button id="media-asr-mic-btn" class="btn btn-sm' + (mediaState.asrRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
+        (mediaState.asrBusy || !loaded ? ' disabled' : '') + '>' +
+        esc(mediaState.asrRecording ? t('asrMicStop', { sec: mediaState.asrRecClock }) : t('asrMicStart')) + '</button>' +
         '<button id="media-asr-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.asrBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.asrBusy ? 'asrRunning' : 'asrRunBtn')) + '</button></div>';
       if (mediaState.asrError) {
@@ -442,22 +626,39 @@
       if (!loaded) {
         html += '<div class="config-banner warn">' + esc(t('ttsNotLoadedHint')) + '</div>';
       }
+      const speakerChips = TTS_SPEAKER_PRESETS.map((sp) =>
+        '<button type="button" class="btn btn-xs preset-chip' + (mediaState.ttsVoice === sp ? ' btn-active' : '') +
+        '" data-tts-voice="' + esc(sp) + '">' + esc(sp) + '</button>'
+      ).join('');
+      const langChips = TTS_LANG_PRESETS.map((lg) =>
+        '<button type="button" class="btn btn-xs preset-chip' + (mediaState.ttsLang === lg ? ' btn-active' : '') +
+        '" data-tts-lang="' + esc(lg) + '">' + esc(lg) + '</button>'
+      ).join('');
+      const speakerOpts = TTS_SPEAKER_PRESETS.map((sp) => '<option value="' + esc(sp) + '">').join('');
+      const langOpts = TTS_LANG_PRESETS.map((lg) => '<option value="' + esc(lg) + '">').join('');
+
       html += '<div class="media-panel">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
-        '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!"></textarea></div>' +
+        '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoiceLabel')) + '</span></div>' +
-        '<input id="media-tts-voice" type="text" placeholder="e.g. Vivian"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsInstructLabel')) + '</span></div>' +
-        '<input id="media-tts-instruct" type="text" placeholder=""></div>' +
+        '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">' +
+        '<datalist id="tts-speaker-presets">' + speakerOpts + '</datalist>' +
+        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsSpeakerPresetsLabel')) + '</span>' + speakerChips + '</div></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsLanguageLabel')) + '</span></div>' +
-        '<input id="media-tts-lang" type="text" placeholder="e.g. Chinese / English"></div>' +
+        '<input id="media-tts-lang" type="text" list="tts-lang-presets" value="' + esc(mediaState.ttsLang) + '" placeholder="e.g. Chinese / English">' +
+        '<datalist id="tts-lang-presets">' + langOpts + '</datalist>' +
+        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + langChips + '</div></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsInstructLabel')) + '</span></div>' +
+        '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder=""></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsFormatLabel')) + '</span></div>' +
-        '<select id="media-tts-format"><option value="wav">wav (24kHz PCM16)</option><option value="pcm">pcm (raw 24kHz PCM16)</option></select></div>' +
+        '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
+        '>wav (24kHz PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
+        '>pcm (raw 24kHz PCM16)</option></select></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefAudioLabel')) + '</span></div>' +
         '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefTextLabel')) + '</span></div>' +
-        '<input id="media-tts-ref-text" type="text" placeholder=""></div>' +
+        '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
         '</div>' +
         '<div class="media-actions-row">' +
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
@@ -483,17 +684,27 @@
     if (!loaded) {
       html += '<div class="config-banner warn">' + esc(t('yoloNotLoadedHint')) + '</div>';
     }
-    html += '<div class="media-panel"><div class="config-grid">' +
-      '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloImageLabel')) + '</span></div>' +
-      '<input id="media-yolo-file" type="file" accept="image/*"></div>' +
-      '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloConfLabel')) + '</span><span id="yolo-conf-val" class="mono">0.25</span></div>' +
-      '<input id="media-yolo-conf" type="range" min="0.05" max="0.95" step="0.05" value="0.25"></div>' +
+    const yoloFileName = mediaState.yoloFile ? mediaState.yoloFile.name : '';
+    html += '<div class="media-panel">' +
+      '<div id="media-yolo-dropzone" class="media-dropzone" tabindex="0">' +
+      '<div>' + esc(t('yoloDropHint')) + '</div>' +
+      (yoloFileName ? '<div class="media-dropzone-file mono">' + esc(yoloFileName) + '</div>' : '') +
+      '<input id="media-yolo-file" class="media-drop-input" type="file" accept="image/*">' +
+      '</div>' +
+      '<div class="config-grid">' +
+      '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloConfLabel')) + '</span><span id="yolo-conf-val" class="mono">' +
+      esc(Number(mediaState.yoloConf || 0.25).toFixed(2)) + '</span></div>' +
+      '<input id="media-yolo-conf" type="range" min="0.05" max="0.95" step="0.05" value="' + esc(mediaState.yoloConf || '0.25') + '"></div>' +
       '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloMaxDetLabel')) + '</span></div>' +
-      '<input id="media-yolo-max" type="number" min="1" max="300" value="100"></div>' +
+      '<input id="media-yolo-max" type="number" min="1" max="300" value="' + esc(mediaState.yoloMaxDet || '100') + '"></div>' +
       '</div>' +
       '<div class="media-actions-row">' +
       '<button id="media-yolo-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.yoloBusy || !loaded ? ' disabled' : '') + '>' +
-      esc(t(mediaState.yoloBusy ? 'yoloRunning' : 'yoloRunBtn')) + '</button></div>';
+      esc(t(mediaState.yoloBusy ? 'yoloRunning' : 'yoloRunBtn')) + '</button>' +
+      (mediaState.yoloImageUrl
+        ? '<button id="media-yolo-download" class="btn btn-sm" type="button">' + esc(t('yoloDownloadPng')) + '</button>'
+        : '') +
+      '</div>';
     if (mediaState.yoloError) {
       html += '<div class="config-banner err">' + esc(mediaState.yoloError) + '</div>';
     }
@@ -537,18 +748,20 @@
   }
 
   async function runAsrLab() {
+    captureMediaInputsBeforeRender();
     const fileInput = $('media-asr-file');
-    const file = fileInput && fileInput.files && fileInput.files[0];
+    const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.asrFile;
     if (!file) {
       mediaState.asrError = 'Please select an audio file first.';
-      renderMediaLab();
+      renderMediaLab(true);
       return;
     }
+    mediaState.asrFile = file;
     const fd = new FormData();
-    fd.append('file', file, file.name);
-    const lang = ($('media-asr-lang') ? $('media-asr-lang').value : '').trim();
-    const prompt = ($('media-asr-prompt') ? $('media-asr-prompt').value : '').trim();
-    const seg = ($('media-asr-seg') ? $('media-asr-seg').value : '').trim();
+    fd.append('file', file, file.name || 'audio.wav');
+    const lang = (mediaState.asrLang || '').trim();
+    const prompt = (mediaState.asrPrompt || '').trim();
+    const seg = (mediaState.asrSeg || '').trim();
     if (lang) fd.append('language', lang);
     if (prompt) fd.append('prompt', prompt);
     if (seg) fd.append('segment_sec', seg);
@@ -569,19 +782,58 @@
     }
   }
 
+  async function toggleAsrLabMic() {
+    captureMediaInputsBeforeRender();
+    if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
+      try {
+        const res = await mediaState.asrRecorder.stop();
+        mediaState.asrRecording = false;
+        if (res && res.file) {
+          mediaState.asrFile = res.file;
+          await runAsrLab();
+          return;
+        }
+      } catch (err) {
+        mediaState.asrRecording = false;
+        mediaState.asrError = t('micPermissionErr', { err: err.message || String(err) });
+      }
+      renderMediaLab();
+      return;
+    }
+    mediaState.asrError = '';
+    mediaState.asrRecClock = '00:00';
+    mediaState.asrRecorder = createAudioRecorder({
+      onTick(_ms, clockStr) {
+        mediaState.asrRecClock = clockStr;
+        const btn = $('media-asr-mic-btn');
+        if (btn) btn.textContent = t('asrMicStop', { sec: clockStr });
+      },
+    });
+    try {
+      await mediaState.asrRecorder.start();
+      mediaState.asrRecording = true;
+      renderMediaLab();
+    } catch (err) {
+      mediaState.asrRecording = false;
+      mediaState.asrError = t('micPermissionErr', { err: err.message || String(err) });
+      renderMediaLab();
+    }
+  }
+
   async function runTtsLab() {
-    const text = ($('media-tts-text') ? $('media-tts-text').value : '').trim();
+    captureMediaInputsBeforeRender();
+    const text = (mediaState.ttsText || '').trim();
     if (!text) {
       mediaState.ttsError = 'Please enter text to synthesize.';
       renderMediaLab();
       return;
     }
-    const format = ($('media-tts-format') ? $('media-tts-format').value : 'wav') || 'wav';
+    const format = mediaState.ttsFormat || 'wav';
     const payload = { input: text, response_format: format };
-    const voice = ($('media-tts-voice') ? $('media-tts-voice').value : '').trim();
-    const instruct = ($('media-tts-instruct') ? $('media-tts-instruct').value : '').trim();
-    const lang = ($('media-tts-lang') ? $('media-tts-lang').value : '').trim();
-    const refText = ($('media-tts-ref-text') ? $('media-tts-ref-text').value : '').trim();
+    const voice = (mediaState.ttsVoice || '').trim();
+    const instruct = (mediaState.ttsInstruct || '').trim();
+    const lang = (mediaState.ttsLang || '').trim();
+    const refText = (mediaState.ttsRefText || '').trim();
     if (voice) payload.voice = voice;
     if (instruct) payload.instruct = instruct;
     if (lang) payload.language = lang;
@@ -624,18 +876,30 @@
     }
   }
 
+  function setYoloPreviewFile(file) {
+    if (!file) return;
+    mediaState.yoloFile = file;
+    mediaState.yoloError = '';
+    mediaState.yoloDetections = null;
+    if (mediaState.yoloImageUrl) URL.revokeObjectURL(mediaState.yoloImageUrl);
+    mediaState.yoloImageUrl = URL.createObjectURL(file);
+    renderMediaLab(true);
+  }
+
   async function runYoloLab() {
+    captureMediaInputsBeforeRender();
     const fileInput = $('media-yolo-file');
-    const file = fileInput && fileInput.files && fileInput.files[0];
+    const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.yoloFile;
     if (!file) {
       mediaState.yoloError = 'Please select an image file first.';
       renderMediaLab();
       return;
     }
-    const conf = ($('media-yolo-conf') ? $('media-yolo-conf').value : '0.25');
-    const maxDet = ($('media-yolo-max') ? $('media-yolo-max').value : '100');
+    mediaState.yoloFile = file;
+    const conf = mediaState.yoloConf || '0.25';
+    const maxDet = mediaState.yoloMaxDet || '100';
     const fd = new FormData();
-    fd.append('image', file, file.name);
+    fd.append('image', file, file.name || 'image.png');
     fd.append('confidence', conf);
     fd.append('max_detections', maxDet);
 
@@ -659,12 +923,31 @@
     }
   }
 
+  function downloadYoloAnnotatedPng() {
+    const canvas = $('yolo-preview-canvas');
+    if (!canvas) return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'aila_yolo_annotated.png';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, 'image/png');
+  }
+
   function openMediaModal(open) {
     const modal = $('media-modal');
     if (!modal) return;
     modal.classList.toggle('hidden', !open);
     if (open) {
       renderMediaLab();
+    } else if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
+      mediaState.asrRecorder.cancel();
+      mediaState.asrRecording = false;
     }
   }
 
@@ -712,13 +995,70 @@
       $('media-modal').addEventListener('click', (e) => {
         const tabBtn = e.target.closest('.media-tab-btn');
         if (tabBtn) {
+          captureMediaInputsBeforeRender();
           mediaState.tab = tabBtn.dataset.mediaTab || 'asr';
           renderMediaLab();
           return;
         }
+        const voiceChip = e.target.closest('[data-tts-voice]');
+        if (voiceChip) {
+          captureMediaInputsBeforeRender();
+          mediaState.ttsVoice = voiceChip.dataset.ttsVoice || '';
+          renderMediaLab();
+          return;
+        }
+        const langChip = e.target.closest('[data-tts-lang]');
+        if (langChip) {
+          captureMediaInputsBeforeRender();
+          mediaState.ttsLang = langChip.dataset.ttsLang || '';
+          renderMediaLab();
+          return;
+        }
+        if (e.target.closest('#media-asr-mic-btn')) { toggleAsrLabMic(); return; }
         if (e.target.closest('#media-asr-run')) { runAsrLab(); return; }
         if (e.target.closest('#media-tts-run')) { runTtsLab(); return; }
         if (e.target.closest('#media-yolo-run')) { runYoloLab(); return; }
+        if (e.target.closest('#media-yolo-download')) { downloadYoloAnnotatedPng(); return; }
+        const dropZone = e.target.closest('.media-dropzone');
+        if (dropZone && !e.target.classList.contains('media-drop-input')) {
+          const inp = dropZone.querySelector('input[type="file"]');
+          if (inp) inp.click();
+        }
+      });
+      $('media-modal').addEventListener('change', (e) => {
+        if (e.target.id === 'media-asr-file' && e.target.files && e.target.files[0]) {
+          mediaState.asrFile = e.target.files[0];
+          mediaState.asrError = '';
+          renderMediaLab(true);
+        } else if (e.target.id === 'media-yolo-file' && e.target.files && e.target.files[0]) {
+          setYoloPreviewFile(e.target.files[0]);
+        }
+      });
+      $('media-modal').addEventListener('dragover', (e) => {
+        const dz = e.target.closest('.media-dropzone');
+        if (dz) {
+          e.preventDefault();
+          dz.classList.add('drag-over');
+        }
+      });
+      $('media-modal').addEventListener('dragleave', (e) => {
+        const dz = e.target.closest('.media-dropzone');
+        if (dz) dz.classList.remove('drag-over');
+      });
+      $('media-modal').addEventListener('drop', (e) => {
+        const dz = e.target.closest('.media-dropzone');
+        if (!dz) return;
+        e.preventDefault();
+        dz.classList.remove('drag-over');
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!file) return;
+        if (dz.id === 'media-asr-dropzone') {
+          mediaState.asrFile = file;
+          mediaState.asrError = '';
+          renderMediaLab(true);
+        } else if (dz.id === 'media-yolo-dropzone') {
+          setYoloPreviewFile(file);
+        }
       });
       $('media-modal').addEventListener('input', (e) => {
         if (e.target.id === 'media-yolo-conf' && $('yolo-conf-val')) {
@@ -726,9 +1066,42 @@
         }
       });
     }
+    document.addEventListener('paste', (e) => {
+      const modal = $('media-modal');
+      if (!modal || modal.classList.contains('hidden') || mediaState.tab !== 'yolo') return;
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            setYoloPreviewFile(file);
+            return;
+          }
+        }
+      }
+    });
   }
 
   window.AilaExtras = {
+    createAudioRecorder,
+    openMediaTab(tab) {
+      if (tab === 'asr' || tab === 'tts' || tab === 'yolo') {
+        mediaState.tab = tab;
+      }
+      openMediaModal(true);
+    },
+    renderLogLinesHtml(entries) {
+      return (entries || []).map((e) =>
+        '<div class="log-line log-lv-' + esc(e.level) + '">' +
+        '<span class="log-ts">' + esc(e.timestamp) + '</span>' +
+        '<span class="log-lvl">[' + esc(String(e.level || '').toUpperCase()) + ']</span>' +
+        '<span class="log-src">[' + esc(e.source) + ']</span>' +
+        '<span class="log-msg">' + esc(e.message) + '</span>' +
+        '</div>'
+      ).join('');
+    },
     init(ctx) {
       hostCtx = ctx;
       bindUiEvents();

@@ -744,4 +744,93 @@ void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& optio
     chat.maxOutputBytes = static_cast<size_t>(immediate.maxOutputBytes);
 }
 
+namespace {
+
+std::wstring QuoteWin32CommandLineArg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out;
+    out.push_back(L'"');
+    for (auto it = arg.begin();; ++it) {
+        size_t backslashes = 0;
+        while (it != arg.end() && *it == L'\\') {
+            ++it;
+            ++backslashes;
+        }
+        if (it == arg.end()) {
+            out.append(backslashes * 2, L'\\');
+            break;
+        }
+        if (*it == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+} // namespace
+
+bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, ConfigPresence& cliProvided) noexcept {
+    if (name == "--mtp") { options.mtp = "on"; cliProvided.mtp = true; return true; }
+    if (name == "--no-mtp") { options.mtp = "off"; cliProvided.mtp = true; return true; }
+    if (name == "--no-webui") { options.enableWebUi = false; cliProvided.enableWebUi = true; return true; }
+    if (name == "--no-warmup") { options.warmup = false; cliProvided.warmup = true; return true; }
+    if (name == "--open") { options.openBrowser = true; return true; }
+    return false;
+}
+
+std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port) {
+    std::string connectHost;
+    if (host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]") {
+        connectHost = "127.0.0.1";
+    } else if (host.find(':') != std::string_view::npos && host.front() != '[') {
+        connectHost = "[" + std::string(host) + "]";
+    } else {
+        connectHost = std::string(host);
+    }
+    return "http://" + connectHost + ":" + std::to_string(port) + "/";
+}
+
+std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
+                                     const std::filesystem::path& workerExecutable,
+                                     const std::filesystem::path& configFile,
+                                     const std::filesystem::path& shutdownFile,
+                                     const std::filesystem::path& reportFile) {
+    std::wstring cmd = QuoteWin32CommandLineArg(exePath.wstring());
+    cmd += L" --worker ";
+    cmd += QuoteWin32CommandLineArg(workerExecutable.wstring());
+    cmd += L" --config ";
+    cmd += QuoteWin32CommandLineArg(configFile.wstring());
+    if (!shutdownFile.empty()) {
+        cmd += L" --shutdown-file ";
+        cmd += QuoteWin32CommandLineArg(shutdownFile.wstring());
+    }
+    if (!reportFile.empty()) {
+        cmd += L" --report ";
+        cmd += QuoteWin32CommandLineArg(reportFile.wstring());
+    }
+    return cmd;
+}
+
+std::vector<wchar_t> CaptureEnvironmentBlock() {
+    LPWCH raw = GetEnvironmentStringsW();
+    if (!raw) return {};
+    const wchar_t* begin = raw;
+    const wchar_t* cursor = begin;
+    while (*cursor != L'\0') {
+        while (*cursor != L'\0') ++cursor;
+        ++cursor;
+    }
+    ++cursor; // Include the final double-NUL terminator.
+    std::vector<wchar_t> block(begin, cursor);
+    FreeEnvironmentStringsW(raw);
+    return block;
+}
+
 } // namespace aila::server

@@ -807,11 +807,13 @@ class HealthClient:
                 require((response.getheader("Content-Type") or "").lower().startswith("application/json"), "Health is not JSON")
                 value = strict_json(body)
                 self.log.append({"observed_ns": time.perf_counter_ns(), "label": label, "latency_seconds": elapsed, "health": value})
-                validate_health(value, self.args.model_id, self.args.backend, allow_starting,
-                                self.args.decode_batch_size)
-                if self.epoch is None:
-                    self.epoch = value["ipc"]["epoch"]
-                require(value["ipc"]["epoch"] == self.epoch, "Worker epoch changed during the run")
+                if not (allow_starting and response.status == 503 and
+                        value.get("status") == "initializing" and value.get("initializing") is True):
+                    validate_health(value, self.args.model_id, self.args.backend, allow_starting,
+                                    self.args.decode_batch_size)
+                    if self.epoch is None:
+                        self.epoch = value["ipc"]["epoch"]
+                    require(value["ipc"]["epoch"] == self.epoch, "Worker epoch changed during the run")
                 return value
             finally:
                 connection.close()

@@ -112,7 +112,12 @@
               <h2 data-i18n="emptyTitle">Aila Local Inference Workbench</h2>
               <p class="muted" data-i18n="emptySubtitle">Offline OpenAI-compatible chat, concurrent batching &amp; live engine telemetry.</p>
               <p id="empty-model-meta" class="muted"></p>
-              <div class="starter-grid">
+              <div id="empty-media-only-box" class="empty-media-only-box hidden">
+                <div class="empty-media-only-title" data-i18n="mediaOnlyTitle">Multimodal-Only Server Mode</div>
+                <p class="muted" data-i18n="mediaOnlyDesc">No LLM chat model is loaded in this session. Open a loaded modality directly in Multimodal Lab:</p>
+                <div id="empty-media-only-actions" class="empty-media-only-actions"></div>
+              </div>
+              <div id="empty-starter-grid" class="starter-grid">
                 <button class="starter-chip" type="button" data-i18n="starter1Label" data-i18n-prompt="starter1Prompt">Explain NF4 subgroup GEMV</button>
                 <button class="starter-chip" type="button" data-i18n="starter2Label" data-i18n-prompt="starter2Prompt">C++17 ring buffer</button>
                 <button class="starter-chip" type="button" data-i18n="starter3Label" data-i18n-prompt="starter3Prompt">Compare DeltaNet vs GQA</button>
@@ -130,6 +135,15 @@
           <div class="composer">
             <textarea id="prompt-input" rows="1" data-i18n-placeholder="inputPlaceholder" aria-label="Message input"></textarea>
             <div class="composer-actions">
+              <button id="mic-btn" class="btn btn-sm hidden" type="button" data-i18n-title="micBtnTitle" aria-label="Voice input">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="23"/>
+                  <line x1="8" y1="23" x2="16" y2="23"/>
+                </svg>
+                <span id="mic-btn-label" class="hidden"></span>
+              </button>
               <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="stop">Stop</button>
               <button id="send-btn" class="btn btn-primary btn-sm" type="button" data-i18n="send">Send</button>
             </div>
@@ -236,6 +250,7 @@
         <div class="modal-actions">
           <button id="config-reload-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="configReload">Reload</button>
           <button id="config-save-btn" class="btn btn-primary btn-sm" type="button" data-i18n="configSave">Save &amp; Apply</button>
+          <button id="config-save-restart-btn" class="btn btn-warn btn-sm" type="button" data-i18n="configSaveRestart">Save &amp; Restart</button>
           <button id="config-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
         </div>
       </div>
@@ -321,6 +336,27 @@
           <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="yolo" data-i18n="mediaTabYolo">YOLO Object Detection</button>
         </div>
         <div id="media-lab-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="init-overlay" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="init-overlay-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="init-header-left">
+          <span class="pulse-dot"></span>
+          <h2 id="init-overlay-title" data-i18n="initOverlayTitle">Engine Initializing...</h2>
+          <span id="init-stage-badge" class="badge badge-warn">starting</span>
+        </div>
+        <span id="init-waiting-hint" class="muted" data-i18n="initWaitingHint">HTTP endpoint is live. Waiting for models to finish loading...</span>
+      </div>
+      <div class="modal-body">
+        <div id="init-detail-text" class="muted mono"></div>
+        <div id="init-modality-pills" class="init-modality-pills"></div>
+        <div class="init-logs-section">
+          <div class="init-logs-title" data-i18n="initLogsTitle">Live Startup Logs</div>
+          <div id="init-logs-box" class="logs-body init-logs-box"></div>
+        </div>
       </div>
     </div>
   </div>

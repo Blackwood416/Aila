@@ -58,6 +58,18 @@
     healthTimer: null,
     lastHealth: null,
     healthReachable: false,
+    modalities: { llm: true, asr: false, tts: false, yolo: false },
+    ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
+    micRecorder: null,
+    micRecording: false,
+    micBusy: false,
+    initUi: {
+      active: false,
+      restarting: false,
+      targetUrl: '',
+      logTimer: null,
+      pollTimer: null,
+    },
   };
 
   function uid() {
@@ -70,6 +82,47 @@
 
   function anyStreaming() {
     return state.activeStreams.size > 0;
+  }
+
+  function revokeTtsForMessageId(msgId) {
+    if (!msgId) return;
+    const entry = state.ttsRuntime.get(msgId);
+    if (entry && entry.url) {
+      URL.revokeObjectURL(entry.url);
+    }
+    state.ttsRuntime.delete(msgId);
+  }
+
+  function revokeTtsForSession(session) {
+    if (!session || !Array.isArray(session.messages)) return;
+    for (const m of session.messages) {
+      revokeTtsForMessageId(m.id);
+    }
+  }
+
+  function revokeAllTts() {
+    for (const entry of state.ttsRuntime.values()) {
+      if (entry && entry.url) URL.revokeObjectURL(entry.url);
+    }
+    state.ttsRuntime.clear();
+  }
+
+  function cleanTextForTts(raw) {
+    let text = String(raw || '');
+    text = text.replace(/<think>[\s\S]*?<\/think>/g, '');
+    text = text.replace(/```[\w-]*\n?/g, '').replace(/```/g, '');
+    text = text.replace(/`([^`]+)`/g, '$1');
+    text = text.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/__([^_]+)__/g, '$1');
+    text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+    return text.trim();
+  }
+
+  function formatStreamPhaseText(msg) {
+    const started = msg.streamStartAt || msg.startedAtPerf || performance.now();
+    const sec = formatDurationSec(performance.now() - started);
+    const queued = state.activeStreams.size > state.server.maxSessions ||
+      (state.server.maxSessions > 1 && state.server.activeRequests >= state.server.maxSessions);
+    return t(queued ? 'streamWaitQueuedFmt' : 'streamWaitPrefillFmt', { sec });
   }
 
   function loadJson(key, fallback) {
@@ -399,6 +452,22 @@
     if (headerRight.textContent !== headerMeta) headerRight.textContent = headerMeta;
 
     const contentEl = bubble.querySelector(':scope > .msg-content');
+    let phaseEl = bubble.querySelector(':scope > .stream-phase-hint');
+    const showWaitPhase = Boolean(isLive && msg.streamPhase === 'waiting' && !reasoning && !content);
+    if (showWaitPhase) {
+      if (!phaseEl) {
+        phaseEl = document.createElement('div');
+        phaseEl.className = 'stream-phase-hint';
+        phaseEl.innerHTML = '<span class="pulse-dot"></span><span class="stream-phase-text"></span>';
+        bubble.insertBefore(phaseEl, contentEl);
+      }
+      const phaseText = formatStreamPhaseText(msg);
+      const phaseTextEl = phaseEl.querySelector('.stream-phase-text');
+      if (phaseTextEl && phaseTextEl.textContent !== phaseText) phaseTextEl.textContent = phaseText;
+    } else if (phaseEl) {
+      phaseEl.remove();
+    }
+
     let box = bubble.querySelector(':scope > .thinking-box');
     if (reasoning || thinkingActive) {
       const expanded = msg.thinkExpanded !== undefined ? msg.thinkExpanded : thinkingActive;
@@ -455,13 +524,13 @@
     }
 
     const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
-    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning ? 'gen' : 'empty');
+    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? 'gen' : 'empty');
     if (contentEl._contentKey !== contentKey) {
       contentEl._contentKey = contentKey;
       if (content) {
         contentEl.className = 'msg-content';
         contentEl.innerHTML = renderMd(content);
-      } else if (isLive && !reasoning) {
+      } else if (isLive && !reasoning && !showWaitPhase) {
         contentEl.className = 'msg-content muted';
         contentEl.textContent = t('generating');
       } else {
@@ -479,10 +548,38 @@
       if (errEl.textContent) errEl.textContent = '';
     }
 
+    const ttsState = msg.id ? state.ttsRuntime.get(msg.id) : null;
+    let ttsBar = bubble.querySelector(':scope > .msg-tts-bar');
+    if (ttsState && ((ttsState.open && ttsState.url) || ttsState.error)) {
+      if (!ttsBar) {
+        ttsBar = document.createElement('div');
+        ttsBar.className = 'msg-tts-bar';
+        bubble.appendChild(ttsBar);
+      }
+      const ttsKey = ttsState.error ? ('err:' + ttsState.error) : ('url:' + ttsState.url);
+      if (ttsBar._ttsKey !== ttsKey) {
+        ttsBar._ttsKey = ttsKey;
+        if (ttsState.error) {
+          ttsBar.innerHTML = '<div class="muted" style="color:var(--danger);">' + esc(ttsState.error) + '</div>';
+        } else {
+          ttsBar.innerHTML = '<audio controls autoplay src="' + esc(ttsState.url) + '"></audio>';
+        }
+      }
+    } else if (ttsBar) {
+      ttsBar.remove();
+    }
+
     const footerEl = el.querySelector(':scope > .msg-footer');
     let footerHtml = '';
     if (!isLive) {
       footerHtml += '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>';
+      if (state.modalities.tts && content.trim()) {
+        const ttsLabelKey = (ttsState && ttsState.loading)
+          ? 'ttsSynthesizing'
+          : (ttsState && ttsState.open && ttsState.url) ? 'ttsHideAudio' : 'ttsReadAloud';
+        footerHtml += '<button class="btn btn-ghost btn-xs tts-msg-btn" type="button" data-idx="' + idx + '"' +
+          (ttsState && ttsState.loading ? ' disabled' : '') + '>' + esc(t(ttsLabelKey)) + '</button>';
+      }
       if (!sessionStreaming) {
         footerHtml += '<button class="btn btn-ghost btn-xs regen-btn" type="button" data-idx="' + idx + '">' + esc(t('regenerate')) + '</button>';
         footerHtml += '<button class="btn btn-ghost btn-xs fork-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('fork')) + '</button>';
@@ -978,6 +1075,13 @@
       if (headerRight && headerRight.textContent !== headerMeta) {
         headerRight.textContent = headerMeta;
       }
+      if (assistantMsg.streamPhase === 'waiting') {
+        const phaseTextEl = msgEl.querySelector('.stream-phase-text');
+        if (phaseTextEl) {
+          const phaseText = formatStreamPhaseText(assistantMsg);
+          if (phaseTextEl.textContent !== phaseText) phaseTextEl.textContent = phaseText;
+        }
+      }
     };
     if (state.viewMode === 'single' && sessionId === state.activeId) {
       updateContainer($('chat-messages'));
@@ -1015,6 +1119,8 @@
       thinkMs: 0,
       genMs: 0,
       startedAtPerf: startedAt,
+      streamStartAt: startedAt,
+      streamPhase: 'waiting',
       thinkingActive: false,
       thinkExpanded: undefined,
       usage: null,
@@ -1115,17 +1221,21 @@
           if (!choice || !choice.delta) continue;
           const delta = choice.delta;
           if (delta.reasoning_content) {
+            assistantMsg.streamPhase = 'thinking';
             ensureThinkTimer();
             assistantMsg.reasoning += delta.reasoning_content;
           }
           if (delta.content) {
             if (!assistantMsg.reasoning && (assistantMsg.content + delta.content).includes('<think>')) {
+              assistantMsg.streamPhase = 'thinking';
               ensureThinkTimer();
             } else {
+              assistantMsg.streamPhase = 'answering';
               finishThinking();
             }
             assistantMsg.content += delta.content;
             if (!assistantMsg.reasoning && assistantMsg.content.includes('</think>')) {
+              assistantMsg.streamPhase = 'answering';
               finishThinking();
             }
           }
@@ -1147,6 +1257,8 @@
       }
       assistantMsg.genMs = Math.max(1, performance.now() - startedAt);
       delete assistantMsg.startedAtPerf;
+      delete assistantMsg.streamStartAt;
+      delete assistantMsg.streamPhase;
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
       saveState();
@@ -1354,6 +1466,54 @@
     return { turns, chars };
   }
 
+  function updateComposerMicUi() {
+    const btn = $('mic-btn');
+    if (!btn) return;
+    const show = Boolean(state.modalities && state.modalities.asr);
+    btn.classList.toggle('hidden', !show);
+    btn.disabled = Boolean(state.micBusy);
+    btn.classList.toggle('is-recording', Boolean(state.micRecording));
+    btn.title = t(state.micRecording ? 'micStopTitle' : 'micBtnTitle');
+    const lbl = $('mic-btn-label');
+    if (lbl) {
+      if (state.micBusy) {
+        lbl.textContent = t('micTranscribing');
+        lbl.classList.remove('hidden');
+      } else if (state.micRecording) {
+        lbl.classList.remove('hidden');
+      } else {
+        lbl.textContent = '';
+        lbl.classList.add('hidden');
+      }
+    }
+  }
+
+  function updateEmptyStateModalities() {
+    const box = $('empty-media-only-box');
+    const starterGrid = $('empty-starter-grid');
+    const actions = $('empty-media-only-actions');
+    if (!box || !starterGrid || !actions) return;
+    const h = state.lastHealth;
+    const mods = state.modalities || {};
+    const mediaOnly = Boolean(h && h.status === 'ok' && mods.llm === false);
+    box.classList.toggle('hidden', !mediaOnly);
+    starterGrid.classList.toggle('hidden', mediaOnly);
+    if (!mediaOnly) return;
+    const defs = [
+      ['asr', 'openAsrLab'],
+      ['tts', 'openTtsLab'],
+      ['yolo', 'openYoloLab'],
+    ];
+    let html = '';
+    for (const [key, labelKey] of defs) {
+      if (mods[key]) {
+        html += '<button class="btn btn-primary btn-sm empty-open-media-btn" type="button" data-media-tab="' +
+          esc(key) + '">' + esc(t(labelKey)) + '</button>';
+      }
+    }
+    actions.innerHTML = html;
+  }
+
   function updateHealthPillDisplay() {
     const pill = $('health-pill');
     const h = state.lastHealth;
@@ -1363,6 +1523,10 @@
       $('health-pill-text').textContent = state.lastHealth === null && state.server.status === 'connecting'
         ? t('healthConnecting')
         : t('healthOffline');
+    } else if (h.status === 'initializing' || h.initializing === true) {
+      pill.classList.remove('ok');
+      pill.classList.remove('err');
+      $('health-pill-text').textContent = translateStatus('initializing');
     } else {
       const ok = h.status === 'ok';
       pill.classList.toggle('ok', ok);
@@ -1408,6 +1572,8 @@
       sessions: state.server.maxSessions,
       batch: state.server.maxDecodeBatchSize,
     });
+    updateEmptyStateModalities();
+    updateComposerMicUi();
     const concInfo = $('concurrent-server-info');
     if (concInfo) {
       concInfo.textContent = t('concurrentInfoFmt', {
@@ -1423,7 +1589,87 @@
     }
   }
 
+  function renderInitOverlay(h) {
+    const overlay = $('init-overlay');
+    if (!overlay) return;
+    if (state.initUi.restarting) {
+      $('init-overlay-title').textContent = t('restartingTitle');
+      const badge = $('init-stage-badge');
+      badge.className = 'badge badge-warn';
+      badge.textContent = t('configRestarting');
+      $('init-waiting-hint').textContent = t('restartingDetailFmt', { url: state.initUi.targetUrl || getApiBaseUrl() });
+      $('init-detail-text').textContent = '';
+      $('init-modality-pills').innerHTML = '';
+      return;
+    }
+    if (!h) return;
+    $('init-overlay-title').textContent = t('initOverlayTitle');
+    const stage = h.init_stage || 'starting';
+    const stageKey = 'initStage_' + stage;
+    const stageLabel = t(stageKey) === stageKey ? stage : t(stageKey);
+    const badge = $('init-stage-badge');
+    badge.className = 'badge ' + (stage === 'failed' ? 'badge-err' : stage === 'ready' ? 'badge-ok' : 'badge-warn');
+    badge.textContent = stageLabel;
+    $('init-waiting-hint').textContent = t('initWaitingHint');
+    $('init-detail-text').textContent = h.init_detail ? String(h.init_detail) : '';
+
+    const planned = h.planned_modalities || {};
+    const readyMods = h.modalities || {};
+    const modOrder = ['llm', 'asr', 'tts', 'yolo'];
+    const pillsHtml = modOrder
+      .filter((m) => planned[m])
+      .map((m) => {
+        const isDone = Boolean(readyMods[m]);
+        const isLoading = !isDone && stage === ('loading_' + m);
+        const cls = isDone ? 'badge-ok' : isLoading ? 'badge-warn' : '';
+        const stLabel = t(isDone ? 'initModReady' : isLoading ? 'initModLoading' : 'initModPending');
+        return '<span class="badge ' + cls + '">' + esc(m.toUpperCase()) + ': ' + esc(stLabel) + '</span>';
+      })
+      .join('');
+    $('init-modality-pills').innerHTML = pillsHtml;
+  }
+
+  async function pollInitLogs() {
+    const box = $('init-logs-box');
+    if (!box || !state.initUi.active || state.initUi.restarting) return;
+    try {
+      const resp = await fetch('/api/logs?limit=25');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (window.AilaExtras && typeof window.AilaExtras.renderLogLinesHtml === 'function') {
+        box.innerHTML = entries.length
+          ? window.AilaExtras.renderLogLinesHtml(entries)
+          : '<div class="muted" style="padding:8px;">' + esc(t('logsEmpty')) + '</div>';
+        box.scrollTop = box.scrollHeight;
+      }
+    } catch { /* ignore transient poll errors */ }
+  }
+
+  function showInitOverlay(show, opts = {}) {
+    const overlay = $('init-overlay');
+    if (!overlay) return;
+    state.initUi.active = Boolean(show);
+    state.initUi.restarting = Boolean(opts.restarting);
+    if (opts.targetUrl !== undefined) state.initUi.targetUrl = opts.targetUrl;
+    overlay.classList.toggle('hidden', !show);
+    if (state.initUi.logTimer) {
+      clearInterval(state.initUi.logTimer);
+      state.initUi.logTimer = null;
+    }
+    if (show) {
+      renderInitOverlay(state.lastHealth);
+      if (!state.initUi.restarting) {
+        pollInitLogs();
+        state.initUi.logTimer = setInterval(pollInitLogs, 800);
+      }
+    }
+  }
+
   function applyHealthSnapshot(data, ok) {
+    const prevTts = Boolean(state.modalities.tts);
+    const prevAsr = Boolean(state.modalities.asr);
+    const prevLlm = Boolean(state.modalities.llm);
     state.lastHealth = data;
     state.healthReachable = Boolean(ok || data);
     if (data) {
@@ -1442,9 +1688,32 @@
       if (data.prefix_cache && data.prefix_cache.enabled !== undefined) {
         state.server.reuseSessions = Boolean(data.prefix_cache.enabled);
       }
+      if (data.modalities) {
+        state.modalities = {
+          llm: Boolean(data.modalities.llm),
+          asr: Boolean(data.modalities.asr),
+          tts: Boolean(data.modalities.tts),
+          yolo: Boolean(data.modalities.yolo),
+        };
+      }
       state.server.activeRequests = Number(data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
       if (window.AilaExtras) window.AilaExtras.onHealthUpdate(data);
+      if (!state.initUi.restarting) {
+        const isInit = data.status === 'initializing' || data.initializing === true;
+        if (isInit) {
+          if (!state.initUi.active) showInitOverlay(true);
+          else renderInitOverlay(data);
+        } else if (state.initUi.active) {
+          showInitOverlay(false);
+          loadModelInfo();
+          loadServerConfig(false);
+        }
+      }
+      if (prevTts !== state.modalities.tts || prevAsr !== state.modalities.asr || prevLlm !== state.modalities.llm) {
+        if (state.viewMode === 'single') renderSingleMessages(true);
+        else renderConcurrentGrid();
+      }
     }
   }
 
@@ -1471,10 +1740,12 @@
       clearInterval(state.healthTimer);
       state.healthTimer = null;
     }
+    if (state.initUi.restarting) return;
     const modalOpen = !$('health-modal').classList.contains('hidden');
     const streaming = anyStreaming();
-    if (document.hidden && !modalOpen && !streaming) return;
-    const intervalMs = (modalOpen || streaming) ? 1000 : 4000;
+    const initializing = state.initUi.active;
+    if (document.hidden && !modalOpen && !streaming && !initializing) return;
+    const intervalMs = initializing ? 500 : (modalOpen || streaming) ? 1000 : 4000;
     state.healthTimer = setInterval(refreshHealth, intervalMs);
   }
 
@@ -1662,7 +1933,7 @@
     }
   }
 
-  async function saveServerConfig() {
+  function collectConfigPayload() {
     const bodyEl = $('config-form-body');
     const payload = { immediate: {}, restart_required: {} };
     for (const input of bodyEl.querySelectorAll('[data-section][data-key]')) {
@@ -1675,14 +1946,14 @@
         const raw = input.value.trim();
         if (!/^\d+$/.test(raw)) {
           showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a non-negative integer' }));
-          return;
+          return null;
         }
         payload[section][key] = Number(raw);
       } else if (kind === 'float') {
         const num = Number(input.value);
         if (!Number.isFinite(num)) {
           showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a finite number' }));
-          return;
+          return null;
         }
         payload[section][key] = num;
       } else {
@@ -1690,6 +1961,12 @@
       }
     }
     if (window.AilaExtras) window.AilaExtras.collectConfigExtra(payload);
+    return payload;
+  }
+
+  async function saveServerConfig() {
+    const payload = collectConfigPayload();
+    if (!payload) return;
 
     const saveBtn = $('config-save-btn');
     saveBtn.disabled = true;
@@ -1718,6 +1995,71 @@
     } finally {
       saveBtn.disabled = false;
       saveBtn.textContent = t('configSave');
+    }
+  }
+
+  async function saveAndRestartServer() {
+    const payload = collectConfigPayload();
+    if (!payload) return;
+    if (!window.confirm(t('confirmRestartServer'))) return;
+
+    const saveBtn = $('config-save-btn');
+    const restartBtn = $('config-save-restart-btn');
+    saveBtn.disabled = true;
+    restartBtn.disabled = true;
+    restartBtn.textContent = t('configRestarting');
+    try {
+      const resp = await fetch('/api/restart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data || !data.restarting) {
+        const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
+        throw new Error(msg);
+      }
+      const targetPort = Number(data.port) || state.server.port || 8080;
+      const targetUrl = window.location.protocol + '//' + window.location.hostname + ':' + targetPort;
+      const currentPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80));
+      const sameOrigin = targetPort === currentPort;
+
+      openConfigModal(false);
+      showInitOverlay(true, { restarting: true, targetUrl });
+      if (state.healthTimer) {
+        clearInterval(state.healthTimer);
+        state.healthTimer = null;
+      }
+
+      // Allow old server process time to close sockets and unbind port before polling.
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        try {
+          if (sameOrigin) {
+            const hResp = await fetch('/health', { cache: 'no-store' });
+            const hData = await hResp.json().catch(() => null);
+            if (hData && (hResp.ok || hData.initializing === true || hData.status === 'initializing' || hData.status === 'ok')) {
+              window.location.reload();
+              return;
+            }
+          } else {
+            await fetch(targetUrl + '/health', { mode: 'no-cors', cache: 'no-store' });
+            window.location.href = targetUrl + '/';
+            return;
+          }
+        } catch { /* server not yet bound; keep polling */ }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      showInitOverlay(false);
+      openConfigModal(true);
+      showConfigBanner('err', t('restartTimeoutErr', { url: targetUrl }));
+    } catch (err) {
+      showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+    } finally {
+      saveBtn.disabled = false;
+      restartBtn.disabled = false;
+      restartBtn.textContent = t('configSaveRestart');
     }
   }
 
@@ -1927,6 +2269,109 @@
     }
   }
 
+  async function toggleChatMic() {
+    if (!window.AilaExtras || typeof window.AilaExtras.createAudioRecorder !== 'function') return;
+    if (state.micBusy) return;
+    if (state.micRecorder && state.micRecorder.isRecording()) {
+      state.micRecording = false;
+      state.micBusy = true;
+      updateComposerMicUi();
+      try {
+        const res = await state.micRecorder.stop();
+        if (res && res.file) {
+          const fd = new FormData();
+          fd.append('file', res.file, res.file.name || 'mic-recording.wav');
+          const resp = await fetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok) {
+            throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+          }
+          const recognized = String((data && data.text) || '').trim();
+          if (recognized) {
+            const input = $('prompt-input');
+            const cur = input.value;
+            input.value = cur ? (cur.trimEnd() + ' ' + recognized) : recognized;
+            autoResizeInput();
+            input.focus();
+          }
+        }
+      } catch (err) {
+        window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+      } finally {
+        state.micBusy = false;
+        updateComposerMicUi();
+      }
+      return;
+    }
+
+    state.micRecorder = window.AilaExtras.createAudioRecorder({
+      onTick(_ms, clockStr) {
+        const lbl = $('mic-btn-label');
+        if (lbl && state.micRecording) {
+          lbl.textContent = clockStr;
+          lbl.classList.remove('hidden');
+        }
+      },
+    });
+    try {
+      await state.micRecorder.start();
+      state.micRecording = true;
+      updateComposerMicUi();
+    } catch (err) {
+      state.micRecording = false;
+      updateComposerMicUi();
+      window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+    }
+  }
+
+  async function toggleMessageTts(session, idx) {
+    const msg = session && session.messages[idx];
+    if (!msg || !msg.id) return;
+    const existing = state.ttsRuntime.get(msg.id);
+    if (existing && existing.loading) return;
+    if (existing && existing.url) {
+      existing.open = !existing.open;
+      existing.error = '';
+      if (!existing.open) {
+        const container = state.viewMode === 'single' ? $('chat-messages') : $('concurrent-grid');
+        const audio = container && container.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
+        if (audio) audio.pause();
+      }
+      updateAssistantDomForSession(session.id, false);
+      if (state.viewMode === 'single') renderSingleMessages(true);
+      else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+      return;
+    }
+    const text = cleanTextForTts(msg.content || '');
+    if (!text) return;
+    state.ttsRuntime.set(msg.id, { url: '', loading: true, open: true, error: '' });
+    if (state.viewMode === 'single') renderSingleMessages(true);
+    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+    try {
+      const resp = await fetch('/v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: text, response_format: 'wav' }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => null);
+        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      state.ttsRuntime.set(msg.id, { url, loading: false, open: true, error: '' });
+    } catch (err) {
+      state.ttsRuntime.set(msg.id, {
+        url: '',
+        loading: false,
+        open: true,
+        error: t('ttsMsgErrorFmt', { err: err.message || String(err) }),
+      });
+    }
+    if (state.viewMode === 'single') renderSingleMessages(true);
+    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+  }
+
   async function handleMessageClick(e, session) {
     const thinkBtn = e.target.closest('.thinking-toggle');
     if (thinkBtn) {
@@ -1959,6 +2404,12 @@
         copyMsgBtn.textContent = t('copied');
         setTimeout(() => { copyMsgBtn.textContent = t('copy'); }, 1200);
       }
+      return true;
+    }
+
+    const ttsMsgBtn = e.target.closest('.tts-msg-btn');
+    if (ttsMsgBtn) {
+      if (session) await toggleMessageTts(session, Number(ttsMsgBtn.dataset.idx));
       return true;
     }
 
@@ -2102,6 +2553,7 @@
       }
       if (e.target.closest('.pane-clear-btn')) {
         if (session && !isSessionStreaming(sid)) {
+          revokeTtsForSession(session);
           state.paneEditIndex.delete(paneIdx);
           session.messages = [];
           saveState();
@@ -2142,6 +2594,7 @@
 
     $('clear-sessions-btn').addEventListener('click', () => {
       if (anyStreaming()) return;
+      revokeAllTts();
       state.sessions = [];
       state.paneSessionIds = [];
       state.paneEditIndex.clear();
@@ -2170,6 +2623,8 @@
       }
       if (e.target.closest('.delete-session-btn')) {
         if (isSessionStreaming(id)) return;
+        const targetSession = getSessionById(id);
+        if (targetSession) revokeTtsForSession(targetSession);
         state.sessions = state.sessions.filter((s) => s.id !== id);
         state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
         if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
@@ -2226,10 +2681,16 @@
     });
 
     $('empty-state').addEventListener('click', (e) => {
+      const mediaBtn = e.target.closest('.empty-open-media-btn');
+      if (mediaBtn && window.AilaExtras && typeof window.AilaExtras.openMediaTab === 'function') {
+        window.AilaExtras.openMediaTab(mediaBtn.dataset.mediaTab);
+        return;
+      }
       const chip = e.target.closest('.starter-chip');
       if (chip) sendMessage(chip.dataset.prompt);
     });
 
+    if ($('mic-btn')) $('mic-btn').addEventListener('click', toggleChatMic);
     $('send-btn').addEventListener('click', () => sendMessage());
     $('stop-btn').addEventListener('click', () => stopSessionStream(state.activeId));
     $('cancel-edit-btn').addEventListener('click', cancelEdit);
@@ -2296,6 +2757,7 @@
       loadServerConfig(true);
     });
     $('config-save-btn').addEventListener('click', saveServerConfig);
+    if ($('config-save-restart-btn')) $('config-save-restart-btn').addEventListener('click', saveAndRestartServer);
     $('config-modal').addEventListener('click', (e) => {
       if (e.target === $('config-modal')) openConfigModal(false);
     });
@@ -2335,9 +2797,11 @@
     }
     syncSettingsInputs();
     renderAll();
-    await loadModelInfo();
-    await loadServerConfig(false);
     await refreshHealth();
+    await loadServerConfig(false);
+    if (!state.initUi.active) {
+      await loadModelInfo();
+    }
     updateModelUi();
     scheduleHealthPoll();
     if (state.viewMode === 'grid') renderConcurrentGrid();

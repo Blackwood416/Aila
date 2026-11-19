@@ -203,6 +203,59 @@ void TestMediaHelpers() {
            std::abs(dets[0].confidence - 0.9f) < 1e-5f, "ParseDetectionResultJson mismatch");
 }
 
+void TestCliOpenAndRestartHelpers() {
+    using namespace aila::server;
+
+    ServerOptions opts;
+    ConfigPresence presence;
+    Expect(!opts.openBrowser, "openBrowser should default to false");
+    Expect(TryApplyNoValueCliFlag("--open", opts, presence), "--open flag should be recognized");
+    Expect(opts.openBrowser, "--open should set openBrowser=true");
+    Expect(!presence.enableWebUi && !presence.warmup && !presence.mtp,
+           "--open must not mark any persistent config field as provided");
+    Expect(!TryApplyNoValueCliFlag("--unknown-flag", opts, presence), "Unknown flag must return false");
+
+    Expect(BuildBrowserLaunchUrl("0.0.0.0", 8080) == "http://127.0.0.1:8080/", "0.0.0.0 browser URL mismatch");
+    Expect(BuildBrowserLaunchUrl("::", 18095) == "http://127.0.0.1:18095/", ":: browser URL mismatch");
+    Expect(BuildBrowserLaunchUrl("::1", 8080) == "http://[::1]:8080/", "::1 browser URL mismatch");
+    Expect(BuildBrowserLaunchUrl("127.0.0.1", 9000) == "http://127.0.0.1:9000/", "loopback browser URL mismatch");
+
+    const std::wstring cmd = BuildRestartCommandLine(
+        LR"(C:\Program Files\Aila\AilaServer.exe)",
+        LR"(C:\Program Files\Aila\aila_runtime\AilaWorker.exe)",
+        LR"(C:\Aila\aila-server.json)",
+        LR"(C:\Aila\shutdown.flag)",
+        LR"(C:\Aila\report.json)");
+    Expect(cmd.find(LR"("C:\Program Files\Aila\AilaServer.exe")") == 0, "Exe path should be quoted");
+    Expect(cmd.find(LR"(--worker "C:\Program Files\Aila\aila_runtime\AilaWorker.exe")") != std::wstring::npos,
+           "Restart command line must include quoted --worker");
+    Expect(cmd.find(LR"(--config C:\Aila\aila-server.json)") != std::wstring::npos,
+           "Restart command line must include --config");
+    Expect(cmd.find(L"--shutdown-file") != std::wstring::npos && cmd.find(L"--report") != std::wstring::npos,
+           "Restart command line must preserve --shutdown-file and --report");
+    Expect(cmd.find(L"--port") == std::wstring::npos && cmd.find(L"--host") == std::wstring::npos &&
+           cmd.find(L"--model") == std::wstring::npos && cmd.find(L"--open") == std::wstring::npos,
+           "Restart command line must omit --port/--host/--model/--open so saved config is authoritative");
+
+    _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"keep_me");
+    _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
+    const auto block = CaptureEnvironmentBlock();
+    _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"mutated_later");
+    Expect(block.size() >= 2 && block[block.size() - 1] == L'\0' && block[block.size() - 2] == L'\0',
+           "Captured environment block must be double-NUL terminated");
+    std::wstring joined;
+    for (const wchar_t* p = block.data(); *p != L'\0'; p += wcslen(p) + 1) {
+        joined.append(p);
+        joined.push_back(L'\n');
+    }
+    Expect(joined.find(L"AILA_TEST_PRISTINE_BEFORE=keep_me\n") != std::wstring::npos,
+           "Captured environment block missing pre-existing variable");
+    Expect(joined.find(L"AILA_TEST_PRISTINE_AFTER=") == std::wstring::npos,
+           "Captured environment block must not reflect later _wputenv_s mutations");
+    _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"");
+    _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
+}
+
 } // namespace
 
 int main() {
@@ -210,6 +263,7 @@ int main() {
         TestServerLog();
         TestServerConfigAndEnv();
         TestMediaHelpers();
+        TestCliOpenAndRestartHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

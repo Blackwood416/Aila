@@ -1,4 +1,6 @@
 #include <winsock2.h>
+#include <Windows.h>
+#include <shellapi.h>
 
 #include "server/HttpServer.hpp"
 #include "server/ChatCodec.hpp"
@@ -67,6 +69,18 @@ bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
            path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
            path == "/app.js" || path == "/favicon.ico";
+}
+
+std::string TrimAsciiWhitespace(std::string_view text) {
+    size_t start = 0;
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) {
+        ++start;
+    }
+    size_t end = text.size();
+    while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(text.substr(start, end - start));
 }
 
 // Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
@@ -282,23 +296,26 @@ public:
         ServerOptions options;
         ChatSettings chat;
     };
+    struct PlannedModalities {
+        bool llm = false;
+        bool asr = false;
+        bool tts = false;
+        bool yolo = false;
+    };
 
-    Service(ServerOptions options, std::shared_ptr<host::InferenceClient> client,
-            std::shared_ptr<host::InferenceModel> model, std::shared_ptr<const Tokenizer> tokenizer,
-            uint32_t maxNewTokensCeiling,
-            std::shared_ptr<MediaWorkerClient> asrWorker,
-            std::shared_ptr<MediaWorkerClient> ttsWorker,
-            std::shared_ptr<MediaWorkerClient> yoloWorker)
-        : options(std::move(options)), client(std::move(client)), model(std::move(model)),
-          tokenizer(std::move(tokenizer)),
-          asrWorker(std::move(asrWorker)), ttsWorker(std::move(ttsWorker)), yoloWorker(std::move(yoloWorker)),
+    Service(ServerOptions options, uint32_t maxNewTokensCeiling)
+        : options(std::move(options)),
           pool(this->options.maxSessions), mediaPool(4),
           maxNewTokensCeiling(maxNewTokensCeiling) {
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
         }
+        plannedModalities.llm = !this->options.modelDirectory.empty();
+        plannedModalities.asr = !this->options.asrModelDirectory.empty();
+        plannedModalities.tts = !this->options.ttsModelDirectory.empty();
+        plannedModalities.yolo = !this->options.yoloModelDirectory.empty();
         chat.modelId = this->options.modelId;
-        chat.maxContextTokens = this->model ? this->model->Info().maxSequenceLength : this->options.contextTokens;
+        chat.maxContextTokens = this->options.contextTokens;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(this->options.prefillChunkSize, chat.maxPromptTokens);
         chat.maxBodyBytes = this->options.maxBodyBytes;
@@ -317,6 +334,42 @@ public:
         restartPending = false;
     }
     ~Service() { StopMemorySampling(); }
+
+    void SetInitProgress(std::string stage, std::string detail = {}) {
+        std::lock_guard<std::mutex> lock(mutex);
+        initStage = std::move(stage);
+        initDetail = std::move(detail);
+    }
+
+    void SetInitFailed(std::string detail) {
+        std::lock_guard<std::mutex> lock(mutex);
+        initStage = "failed";
+        initDetail = std::move(detail);
+        initFailed = true;
+    }
+
+    void PublishLlm(std::shared_ptr<host::InferenceClient> loadedClient,
+                    std::unique_ptr<WorkerLogCapture> loadedLog,
+                    std::shared_ptr<host::InferenceModel> loadedModel,
+                    std::shared_ptr<const Tokenizer> loadedTokenizer,
+                    uint32_t newCeiling) {
+        std::lock_guard<std::mutex> lock(mutex);
+        client = std::move(loadedClient);
+        workerLog = std::move(loadedLog);
+        model = std::move(loadedModel);
+        tokenizer = std::move(loadedTokenizer);
+        chat.maxContextTokens = model ? model->Info().maxSequenceLength : options.contextTokens;
+        chat.maxPromptTokens = chat.maxContextTokens;
+        chat.prefillChunkSize = std::min(options.prefillChunkSize, chat.maxPromptTokens);
+        maxNewTokensCeiling = newCeiling;
+    }
+
+    void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (modality == "asr") asrWorker = std::move(worker);
+        else if (modality == "tts") ttsWorker = std::move(worker);
+        else if (modality == "yolo") yoloWorker = std::move(worker);
+    }
 
     ConfigSnapshot SnapshotConfig() const {
         std::lock_guard<std::mutex> lock(mutex);
@@ -344,6 +397,9 @@ public:
     }
 
     Json::Value UpdateConfig(std::string_view body) {
+        if (!ready.load()) {
+            throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+        }
         const Json::Value root = ParseStrictConfigJson(body);
         std::string appliedLogLevel;
         std::shared_ptr<host::InferenceClient> llmClient;
@@ -393,6 +449,39 @@ public:
             std::string("Updated configuration (restart_pending=") + (restartPending ? "true" : "false") +
             ", log_level=" + options.logLevel + ")");
         return payload;
+    }
+
+    Json::Value RequestRestart(std::string_view body) {
+        if (!ready.load()) {
+            throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+        }
+        if (stopping.load() || restartInitiated.exchange(true)) {
+            throw ApiError(503, "server_stopping", "Server is already stopping or restarting");
+        }
+        try {
+            const std::string trimmed = TrimAsciiWhitespace(body);
+            if (!trimmed.empty()) {
+                UpdateConfig(trimmed);
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            if (trimmed.empty()) {
+                std::error_code ec;
+                if (!std::filesystem::exists(options.configFile, ec)) {
+                    SaveConfigFileAtomic(options.configFile, savedConfig);
+                    persistentLoaded = true;
+                }
+            }
+            restartRequested.store(true);
+            Json::Value out(Json::objectValue);
+            out["restarting"] = true;
+            out["host"] = savedConfig.restartRequired.host;
+            out["port"] = Json::UInt(savedConfig.restartRequired.port);
+            out["config_path"] = options.configFile.u8string();
+            return out;
+        } catch (...) {
+            restartInitiated.store(false);
+            throw;
+        }
     }
 
     // Remove a reusable session lease under the CPU lock; all RPC, reset,
@@ -559,6 +648,8 @@ public:
     void Handle(const drogon::HttpRequestPtr& request, Reply callback) {
         if (stopping.load())
             throw ApiError(503, "worker_unavailable", "The inference service is stopping");
+        if (!ready.load())
+            throw ApiError(503, "server_initializing", "Models are still loading; please wait");
         if (!client || !model || !tokenizer)
             throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
         if (client->Snapshot().status != wire::DomainStatus::Ready)
@@ -677,6 +768,7 @@ public:
                 DefaultServerLog().Error("worker:llm", std::string("Worker shutdown error: ") + error.what());
             }
         }
+        workerLog.reset();
         if (asrWorker) asrWorker->Shutdown();
         if (ttsWorker) ttsWorker->Shutdown();
         if (yoloWorker) yoloWorker->Shutdown();
@@ -690,44 +782,79 @@ public:
     }
 
     Json::Value Report() const {
+        const bool isReady = ready.load();
+        std::shared_ptr<host::InferenceClient> snapClient;
+        std::shared_ptr<host::InferenceModel> snapModel;
+        std::shared_ptr<MediaWorkerClient> snapAsr;
+        std::shared_ptr<MediaWorkerClient> snapTts;
+        std::shared_ptr<MediaWorkerClient> snapYolo;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            snapClient = client;
+            snapModel = model;
+            snapAsr = asrWorker;
+            snapTts = ttsWorker;
+            snapYolo = yoloWorker;
+        }
         wire::DomainStatus llmStatus = wire::DomainStatus::Ready;
         std::string llmEpoch;
         std::string llmError;
         uint64_t llmOutstanding = 0;
         uint64_t llmPending = 0;
-        if (client) {
-            const auto snapshot = client->Snapshot(); // No RPC or device lock on an HTTP loop.
+        if (snapClient) {
+            const auto snapshot = snapClient->Snapshot(); // No RPC or device lock on an HTTP loop.
             llmStatus = snapshot.status;
             llmEpoch = snapshot.epoch;
             llmError = snapshot.error;
             llmOutstanding = snapshot.outstandingRequests;
             llmPending = snapshot.pendingCommands;
         }
-        const bool asrHealthy = !asrWorker || asrWorker->IsHealthy();
-        const bool ttsHealthy = !ttsWorker || ttsWorker->IsHealthy();
-        const bool yoloHealthy = !yoloWorker || yoloWorker->IsHealthy();
-        const bool allHealthy = (!client || llmStatus == wire::DomainStatus::Ready) &&
+        const bool asrHealthy = !snapAsr || snapAsr->IsHealthy();
+        const bool ttsHealthy = !snapTts || snapTts->IsHealthy();
+        const bool yoloHealthy = !snapYolo || snapYolo->IsHealthy();
+        const bool allHealthy = (!snapClient || llmStatus == wire::DomainStatus::Ready) &&
                                 asrHealthy && ttsHealthy && yoloHealthy;
 
         std::lock_guard<std::mutex> lock(mutex);
         Json::Value value;
-        value["status"] = allHealthy && !stopping.load() ? "ok" :
-            stopping.load() && allHealthy ? "stopping" :
-            client ? std::string(wire::to_string(llmStatus)) : "faulted";
+        const bool isStopping = stopping.load();
+        if (!isReady) {
+            if (isStopping) {
+                value["status"] = "stopping";
+                value["initializing"] = false;
+            } else if (initFailed) {
+                value["status"] = "faulted";
+                value["initializing"] = false;
+            } else {
+                value["status"] = "initializing";
+                value["initializing"] = true;
+            }
+        } else {
+            value["status"] = allHealthy && !isStopping ? "ok" :
+                isStopping && allHealthy ? "stopping" :
+                snapClient ? std::string(wire::to_string(llmStatus)) : "faulted";
+            value["initializing"] = false;
+        }
+        value["init_stage"] = initStage;
+        value["init_detail"] = initDetail;
+        value["planned_modalities"]["llm"] = plannedModalities.llm;
+        value["planned_modalities"]["asr"] = plannedModalities.asr;
+        value["planned_modalities"]["tts"] = plannedModalities.tts;
+        value["planned_modalities"]["yolo"] = plannedModalities.yolo;
         value["model"] = options.modelId;
         value["backend"] = options.backend;
         value["kv_type"] = options.kvType;
         value["host"] = options.host;
         value["port"] = Json::UInt(options.port);
         value["log_level"] = options.logLevel;
-        value["modalities"]["llm"] = static_cast<bool>(model);
-        value["modalities"]["asr"] = static_cast<bool>(asrWorker);
-        value["modalities"]["tts"] = static_cast<bool>(ttsWorker);
-        value["modalities"]["yolo"] = static_cast<bool>(yoloWorker);
-        value["modality_models"]["llm"] = model ? options.modelDirectory.u8string() : "";
-        value["modality_models"]["asr"] = asrWorker ? asrWorker->ModelDirectory().u8string() : "";
-        value["modality_models"]["tts"] = ttsWorker ? ttsWorker->ModelDirectory().u8string() : "";
-        value["modality_models"]["yolo"] = yoloWorker ? yoloWorker->ModelDirectory().u8string() : "";
+        value["modalities"]["llm"] = static_cast<bool>(snapModel);
+        value["modalities"]["asr"] = static_cast<bool>(snapAsr);
+        value["modalities"]["tts"] = static_cast<bool>(snapTts);
+        value["modalities"]["yolo"] = static_cast<bool>(snapYolo);
+        value["modality_models"]["llm"] = snapModel ? options.modelDirectory.u8string() : "";
+        value["modality_models"]["asr"] = snapAsr ? snapAsr->ModelDirectory().u8string() : "";
+        value["modality_models"]["tts"] = snapTts ? snapTts->ModelDirectory().u8string() : "";
+        value["modality_models"]["yolo"] = snapYolo ? snapYolo->ModelDirectory().u8string() : "";
         value["max_sessions"] = options.maxSessions;
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
@@ -746,8 +873,8 @@ public:
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
         value["prefix_cache"]["reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        if (model && model->Info().memory) {
-            const auto& memory = *model->Info().memory;
+        if (snapModel && snapModel->Info().memory) {
+            const auto& memory = *snapModel->Info().memory;
             auto& budget = value["memory"];
             budget["max_device_bytes"] = Json::UInt64(memory.limits.maxDeviceBytes);
             budget["max_pinned_host_bytes"] = Json::UInt64(memory.limits.maxPinnedHostBytes);
@@ -756,7 +883,7 @@ public:
             budget["session_host_reservation_bytes"] = Json::UInt64(memory.sessionHostReservationBytes);
             budget["session_device_reservation_bytes"] = Json::UInt64(model->Info().sessionReservationBytes);
         }
-        if (options.memorySampleInterval != 0ms && client) {
+        if (options.memorySampleInterval != 0ms && snapClient) {
             auto& sample = value["runtime_memory"];
             sample["interval_ms"] = Json::Int64(options.memorySampleInterval.count());
             sample["epoch"] = llmEpoch;
@@ -806,7 +933,7 @@ public:
         transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
         transport["pause_ticks"] = Json::UInt64(pauseTicks);
         auto& ipc = value["ipc"];
-        ipc["status"] = client ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
+        ipc["status"] = snapClient ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
         ipc["epoch"] = llmEpoch;
         if (!llmError.empty()) ipc["error"] = llmError;
         ipc["outstanding_requests"] = Json::UInt64(llmOutstanding);
@@ -832,7 +959,16 @@ public:
     std::shared_ptr<MediaWorkerClient> asrWorker;
     std::shared_ptr<MediaWorkerClient> ttsWorker;
     std::shared_ptr<MediaWorkerClient> yoloWorker;
+    std::unique_ptr<WorkerLogCapture> workerLog;
+    PlannedModalities plannedModalities;
     std::atomic<bool> stopping{false};
+    std::atomic<bool> ready{false};
+    std::atomic<bool> initDone{false};
+    std::atomic<bool> restartRequested{false};
+    std::atomic<bool> restartInitiated{false};
+    std::string initStage = "starting";
+    std::string initDetail;
+    bool initFailed = false;
 
     bool PostMediaJob(std::function<void()> job) {
         return mediaPool.Post(std::move(job));
@@ -1568,7 +1704,12 @@ ParsedVisionHttp ParseVisionHttpRequest(const drogon::HttpRequestPtr& request) {
 
 } // namespace
 
-int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested) {
+int RunHttpServer(const ServerOptions& options,
+                  std::atomic<bool>& stopRequested,
+                  bool* restartRequested) {
+    if (restartRequested) {
+        *restartRequested = false;
+    }
     if (options.host.empty() || std::any_of(options.host.begin(), options.host.end(), [](unsigned char ch) {
         return ch <= 0x20 || ch == 0x7f;
     })) {
@@ -1593,6 +1734,17 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
     const bool hasAsr = !options.asrModelDirectory.empty();
     const bool hasTts = !options.ttsModelDirectory.empty();
     const bool hasYolo = !options.yoloModelDirectory.empty();
+
+    std::string llmCapability;
+    if (hasLlm) {
+        llmCapability = wire::model_capability(options.backend, options.kvType);
+        if (llmCapability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
+        wire::Limits serverLimits;
+        serverLimits.maxActiveRequests = options.maxSessions;
+        wire::ValidationError batchingError;
+        if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, serverLimits, batchingError))
+            throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
+    }
 
     {
         std::string mods;
@@ -1619,105 +1771,10 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             " env_overrides=" + std::to_string(options.appliedEnvCount));
     }
 
-    std::shared_ptr<Tokenizer> tokenizer;
-    std::shared_ptr<host::InferenceClient> client;
-    std::unique_ptr<WorkerLogCapture> workerLog;
-    std::shared_ptr<host::InferenceModel> model;
-    uint32_t maxNewTokensCeiling = std::max<uint32_t>(options.maxNewTokens, 32768);
-
-    if (hasLlm) {
-        const auto capability = wire::model_capability(options.backend, options.kvType);
-        if (capability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
-        wire::Limits serverLimits;
-        serverLimits.maxActiveRequests = options.maxSessions;
-        wire::ValidationError batchingError;
-        if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, serverLimits, batchingError))
-            throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
-
-        tokenizer = std::make_shared<Tokenizer>();
-        if (!tokenizer->load(options.modelDirectory.u8string())) throw std::runtime_error("Could not load the model tokenizer");
-
-        host::InferenceClientOptions clientOptions;
-        clientOptions.limits.maxActiveRequests = options.maxSessions;
-        clientOptions.limits.maxPromptTokens = options.contextTokens;
-        clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
-            options.contextTokens * uint32_t{sizeof(int32_t)});
-        const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
-            ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
-            : options.maxNewTokens;
-        clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
-        clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
-        clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
-            uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
-        clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
-        clientOptions.handshakeTimeout = 10s;
-        clientOptions.commandTimeout = 120s;
-        clientOptions.shutdownTimeout = 30s;
-        if (std::find(clientOptions.requiredCapabilities.begin(), clientOptions.requiredCapabilities.end(), capability) ==
-            clientOptions.requiredCapabilities.end()) clientOptions.requiredCapabilities.emplace_back(capability);
-        clientOptions.requiredCapabilities.emplace_back("allocation_limits_v1");
-        if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
-        if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
-
-        DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string());
-        const auto loadStart = Clock::now();
-        client = host::InferenceClient::Start(options.workerExecutable.parent_path(), options.workerExecutable,
-                                              options.expectedBuildId, clientOptions);
-        workerLog = std::make_unique<WorkerLogCapture>(client);
-        host::InferenceModelOptions modelOptions;
-        modelOptions.maxSequenceLength = options.contextTokens;
-        modelOptions.maxSessions = options.maxSessions;
-        modelOptions.kvType = options.kvType;
-        modelOptions.allocationLimits = wire::AllocationLimits{
-            options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
-        DefaultServerLog().Info("worker:llm",
-            "Loading LLM model backend=" + options.backend + " kv_type=" + options.kvType +
-            " path=" + options.modelDirectory.u8string() + " warmup=" + (options.warmup ? "on" : "off"));
-        if (options.backend == "qwen3_nf4") model = client->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
-        else if (options.backend == "qwen35_nf4") model = client->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
-        else if (options.backend == "qwen35_bf16") model = client->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
-        else if (options.backend == "qwen4exp_nf4") model = client->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
-        else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
-        if (tokenizer->vocab_size() <= 0 || static_cast<uint32_t>(tokenizer->vocab_size()) > model->Info().vocabSize)
-            throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
-        maxNewTokensCeiling = model->Info().maxSequenceLength > 1
-            ? std::min<uint32_t>(negotiatedMaxGenerated, model->Info().maxSequenceLength - 1)
-            : 1;
-        const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
-        DefaultServerLog().Info("worker:llm",
-            "LLM model ready in " + std::to_string(loadMs) + " ms (epoch=" + client->Snapshot().epoch +
-            ", max_seq=" + std::to_string(model->Info().maxSequenceLength) + ")");
-    }
-
+    const uint32_t initialMaxNewTokensCeiling = std::max<uint32_t>(options.maxNewTokens, 32768);
     const int mediaLogLevel = std::max(0, static_cast<int>(initialLogLevel));
-    std::shared_ptr<MediaWorkerClient> asrWorker;
-    std::shared_ptr<MediaWorkerClient> ttsWorker;
-    std::shared_ptr<MediaWorkerClient> yoloWorker;
 
-    auto startMediaWorker = [&](std::shared_ptr<MediaWorkerClient>& dst,
-                                const std::string& modality,
-                                const std::filesystem::path& modelDir,
-                                int maxSeq) {
-        if (modelDir.empty()) return;
-        DefaultServerLog().Info("worker:" + modality,
-            "Starting " + modality + " worker model=" + modelDir.u8string() +
-            " max_seq=" + std::to_string(maxSeq));
-        const auto t0 = Clock::now();
-        dst = std::make_shared<MediaWorkerClient>(
-            modality, options.workerExecutable, modelDir, options.expectedBuildId,
-            maxSeq, DefaultServerLog());
-        dst->Start(mediaLogLevel);
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-        DefaultServerLog().Info("worker:" + modality,
-            modality + " worker ready in " + std::to_string(ms) + " ms");
-    };
-
-    startMediaWorker(asrWorker, "asr", options.asrModelDirectory, static_cast<int>(options.asrMaxSeq));
-    startMediaWorker(ttsWorker, "tts", options.ttsModelDirectory, static_cast<int>(options.ttsMaxSeq));
-    startMediaWorker(yoloWorker, "yolo", options.yoloModelDirectory, 1);
-
-    auto service = std::make_shared<Service>(
-        options, client, model, tokenizer, maxNewTokensCeiling, asrWorker, ttsWorker, yoloWorker);
+    auto service = std::make_shared<Service>(options, initialMaxNewTokensCeiling);
     auto& app = drogon::app();
     app.setThreadNum(2);
     SyncLogLevelsToRuntime(initialLogLevel);
@@ -1739,7 +1796,7 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         }
         const auto& path = request->path();
         const bool allowWebUiPath = service->options.enableWebUi &&
-            (IsWebUiPath(path) || path == "/api/config" || path == "/api/logs");
+            (IsWebUiPath(path) || path == "/api/config" || path == "/api/logs" || path == "/api/restart");
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/speech" || path == "/v1/vision/detections";
         if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
@@ -1759,13 +1816,21 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         auto report = service->Report();
         const int status = report["status"].asString() == "ok" ? 200 : 503;
         if (status >= 400) {
-            DefaultServerLog().Warn("http", "GET /health status=" + std::to_string(status));
+            if (report["initializing"].asBool()) {
+                DefaultServerLog().Debug("http", "GET /health status=503 (initializing: " + report["init_stage"].asString() + ")");
+            } else {
+                DefaultServerLog().Warn("http", "GET /health status=" + std::to_string(status));
+            }
         } else {
             DefaultServerLog().Verbose("http", "GET /health status=200");
         }
         reply(JsonResponse(JsonText(report), status));
     }, {drogon::Get});
     app.registerHandler("/v1/models", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+        if (!service->ready.load()) {
+            reply(JsonResponse(ApiError(503, "server_initializing", "Models are still loading; please wait").ToJson(), 503));
+            return;
+        }
         const auto snap = service->SnapshotConfig();
         Json::Value value;
         value["object"] = "list";
@@ -1819,6 +1884,9 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
 
     app.registerHandler("/v1/audio/transcriptions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
         try {
+            if (!service->ready.load()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
             if (!service->asrWorker) {
                 throw ApiError(503, "model_not_loaded", "No ASR model is loaded (--asr-model)");
             }
@@ -1878,6 +1946,9 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
 
     app.registerHandler("/v1/audio/speech", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
         try {
+            if (!service->ready.load()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
             if (!service->ttsWorker) {
                 throw ApiError(503, "model_not_loaded", "No TTS model is loaded (--tts-model)");
             }
@@ -1927,6 +1998,9 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
 
     app.registerHandler("/v1/vision/detections", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
         try {
+            if (!service->ready.load()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
             if (!service->yoloWorker) {
                 throw ApiError(503, "model_not_loaded", "No YOLO vision model is loaded (--yolo-model)");
             }
@@ -2014,10 +2088,15 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         }
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
             DefaultServerLog().Debug("http", "GET /api/config");
-            reply(JsonResponse(JsonText(service->GetConfigReport())));
+            Json::Value report = service->GetConfigReport();
+            report["initializing"] = !service->ready.load();
+            reply(JsonResponse(JsonText(report)));
         }, {drogon::Get});
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
             try {
+                if (!service->ready.load()) {
+                    throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+                }
                 const auto& contentType = request->getHeader("content-type");
                 if (!contentType.empty()) {
                     const auto delimiter = contentType.find(';');
@@ -2032,6 +2111,35 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             } catch (const std::exception& error) {
                 DefaultServerLog().Error("config", std::string("POST /api/config failed: ") + error.what());
                 reply(JsonResponse(ApiError(500, "config_save_failed", std::string(error.what()).substr(0, 512)).ToJson(), 500));
+            }
+        }, {drogon::Post});
+        app.registerHandler("/api/restart", [service, &app, &stopRequested](const drogon::HttpRequestPtr& request, Reply&& reply) {
+            try {
+                if (!service->ready.load()) {
+                    throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+                }
+                if (service->stopping.load()) {
+                    throw ApiError(503, "server_stopping", "Server is stopping");
+                }
+                const auto& contentType = request->getHeader("content-type");
+                if (!contentType.empty()) {
+                    const auto delimiter = contentType.find(';');
+                    if (contentType.substr(0, delimiter) != "application/json") {
+                        throw ApiError(415, "unsupported_media_type", "Use application/json");
+                    }
+                }
+                const Json::Value out = service->RequestRestart(request->body());
+                DefaultServerLog().Info("server",
+                    "Restart requested via /api/restart (target=" + out["host"].asString() + ":" +
+                    std::to_string(out["port"].asUInt()) + ")");
+                reply(JsonResponse(JsonText(out), 202));
+                app.getLoop()->runAfter(0.15, [&stopRequested] { stopRequested.store(true); });
+            } catch (const ApiError& error) {
+                DefaultServerLog().Warn("server", std::string("POST /api/restart rejected: ") + error.what());
+                reply(JsonResponse(error.ToJson(), error.httpStatus));
+            } catch (const std::exception& error) {
+                DefaultServerLog().Error("server", std::string("POST /api/restart failed: ") + error.what());
+                reply(JsonResponse(ApiError(500, "restart_failed", std::string(error.what()).substr(0, 512)).ToJson(), 500));
             }
         }, {drogon::Post});
         app.registerHandler("/api/logs", [](const drogon::HttpRequestPtr& request, Reply&& reply) {
@@ -2071,48 +2179,254 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
             }
         }, {drogon::Get});
     }
-    app.registerBeginningAdvice([service] {
-        Json::Value ready;
-        ready["event"] = "ready"; ready["address"] = service->options.host;
-        ready["port"] = service->options.port; ready["model"] = service->options.modelId;
-        ready["backend"] = service->options.backend;
-        ready["max_sessions"] = service->options.maxSessions;
-        ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
-        ready["worker_build_id"] = service->options.expectedBuildId;
-        ready["epoch"] = service->client ? service->client->Snapshot().epoch : "media-only";
-        ready["modalities"]["llm"] = static_cast<bool>(service->model);
-        ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
-        ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
-        ready["modalities"]["yolo"] = static_cast<bool>(service->yoloWorker);
+    std::mutex initSyncMutex;
+    std::condition_variable initSyncCv;
+    bool loopStarted = false;
+    std::exception_ptr initException;
+    std::atomic<bool> appEnded{false}, shutdownSucceeded{false};
+
+    app.registerBeginningAdvice([service, &initSyncMutex, &initSyncCv, &loopStarted] {
+        {
+            std::lock_guard<std::mutex> lock(initSyncMutex);
+            loopStarted = true;
+        }
+        initSyncCv.notify_all();
         DefaultServerLog().Info("server",
-            "HTTP server listening on http://" + service->options.host + ":" +
-            std::to_string(service->options.port) + " (ready)");
-        std::cout << JsonText(ready) << std::endl;
+            "HTTP server bound on http://" + service->options.host + ":" +
+            std::to_string(service->options.port) + " (initializing models)");
+        if (service->options.openBrowser && service->options.enableWebUi) {
+            const std::string urlUtf8 = BuildBrowserLaunchUrl(service->options.host, service->options.port);
+            const int needed = MultiByteToWideChar(
+                CP_UTF8, 0, urlUtf8.data(), static_cast<int>(urlUtf8.size()), nullptr, 0);
+            if (needed > 0) {
+                std::wstring urlW(static_cast<size_t>(needed), L'\0');
+                MultiByteToWideChar(
+                    CP_UTF8, 0, urlUtf8.data(), static_cast<int>(urlUtf8.size()), urlW.data(), needed);
+                ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
     });
     app.addListener(options.host, options.port);
-    std::atomic<bool> appEnded{false}, shutdownSucceeded{false};
+
+    std::thread initThread;
     std::thread shutdownThread;
     try {
-        service->StartMemorySampling();
-        shutdownThread = std::thread([&] {
-        while (!stopRequested.load() && !appEnded.load()) {
-            if (!options.shutdownFile.empty()) {
-                std::error_code error;
-                if (std::filesystem::exists(options.shutdownFile, error)) stopRequested.store(true);
+        initThread = std::thread([&] {
+            auto finishInitSignal = [&] {
+                service->initDone.store(true);
+                initSyncCv.notify_all();
+            };
+            std::shared_ptr<host::InferenceClient> loadedClient;
+            std::unique_ptr<WorkerLogCapture> loadedLog;
+            std::shared_ptr<MediaWorkerClient> loadedAsr;
+            std::shared_ptr<MediaWorkerClient> loadedTts;
+            std::shared_ptr<MediaWorkerClient> loadedYolo;
+            try {
+                {
+                    std::unique_lock<std::mutex> lock(initSyncMutex);
+                    initSyncCv.wait(lock, [&] { return loopStarted || stopRequested.load() || appEnded.load(); });
+                }
+                if (stopRequested.load() || appEnded.load()) {
+                    service->SetInitProgress("stopping");
+                    finishInitSignal();
+                    return;
+                }
+
+                if (hasLlm) {
+                    service->SetInitProgress("loading_llm", options.modelDirectory.u8string());
+                    auto loadedTokenizer = std::make_shared<Tokenizer>();
+                    if (!loadedTokenizer->load(options.modelDirectory.u8string())) {
+                        throw std::runtime_error("Could not load the model tokenizer");
+                    }
+                    if (stopRequested.load()) {
+                        service->SetInitProgress("stopping");
+                        finishInitSignal();
+                        return;
+                    }
+
+                    host::InferenceClientOptions clientOptions;
+                    clientOptions.limits.maxActiveRequests = options.maxSessions;
+                    clientOptions.limits.maxPromptTokens = options.contextTokens;
+                    clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
+                        options.contextTokens * uint32_t{sizeof(int32_t)});
+                    const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
+                        ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
+                        : options.maxNewTokens;
+                    clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
+                    clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
+                    clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
+                        uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
+                    clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
+                    clientOptions.handshakeTimeout = 10s;
+                    clientOptions.commandTimeout = 120s;
+                    clientOptions.shutdownTimeout = 30s;
+                    if (std::find(clientOptions.requiredCapabilities.begin(), clientOptions.requiredCapabilities.end(), llmCapability) ==
+                        clientOptions.requiredCapabilities.end()) clientOptions.requiredCapabilities.emplace_back(llmCapability);
+                    clientOptions.requiredCapabilities.emplace_back("allocation_limits_v1");
+                    if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
+                    if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
+
+                    DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string());
+                    const auto loadStart = Clock::now();
+                    loadedClient = host::InferenceClient::Start(
+                        options.workerExecutable.parent_path(), options.workerExecutable,
+                        options.expectedBuildId, clientOptions);
+                    loadedLog = std::make_unique<WorkerLogCapture>(loadedClient);
+
+                    host::InferenceModelOptions modelOptions;
+                    modelOptions.maxSequenceLength = options.contextTokens;
+                    modelOptions.maxSessions = options.maxSessions;
+                    modelOptions.kvType = options.kvType;
+                    modelOptions.allocationLimits = wire::AllocationLimits{
+                        options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
+                    DefaultServerLog().Info("worker:llm",
+                        "Loading LLM model backend=" + options.backend + " kv_type=" + options.kvType +
+                        " path=" + options.modelDirectory.u8string() + " warmup=" + (options.warmup ? "on" : "off"));
+
+                    std::shared_ptr<host::InferenceModel> loadedModel;
+                    if (options.backend == "qwen3_nf4") loadedModel = loadedClient->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
+                    else if (options.backend == "qwen35_nf4") loadedModel = loadedClient->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
+                    else if (options.backend == "qwen35_bf16") loadedModel = loadedClient->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
+                    else if (options.backend == "qwen4exp_nf4") loadedModel = loadedClient->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
+                    else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
+
+                    if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > loadedModel->Info().vocabSize)
+                        throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
+                    const uint32_t newCeiling = loadedModel->Info().maxSequenceLength > 1
+                        ? std::min<uint32_t>(negotiatedMaxGenerated, loadedModel->Info().maxSequenceLength - 1)
+                        : 1;
+                    const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
+                    DefaultServerLog().Info("worker:llm",
+                        "LLM model ready in " + std::to_string(loadMs) + " ms (epoch=" + loadedClient->Snapshot().epoch +
+                        ", max_seq=" + std::to_string(loadedModel->Info().maxSequenceLength) + ")");
+                    service->PublishLlm(std::move(loadedClient), std::move(loadedLog),
+                                        std::move(loadedModel), std::move(loadedTokenizer), newCeiling);
+                }
+
+                auto startMediaWorker = [&](std::shared_ptr<MediaWorkerClient>& holder,
+                                            const std::string& modality,
+                                            const std::filesystem::path& modelDir,
+                                            int maxSeq) {
+                    if (modelDir.empty() || stopRequested.load()) return;
+                    service->SetInitProgress("loading_" + modality, modelDir.u8string());
+                    DefaultServerLog().Info("worker:" + modality,
+                        "Starting " + modality + " worker model=" + modelDir.u8string() +
+                        " max_seq=" + std::to_string(maxSeq));
+                    const auto t0 = Clock::now();
+                    holder = std::make_shared<MediaWorkerClient>(
+                        modality, options.workerExecutable, modelDir, options.expectedBuildId,
+                        maxSeq, DefaultServerLog());
+                    holder->Start(mediaLogLevel);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Info("worker:" + modality,
+                        modality + " worker ready in " + std::to_string(ms) + " ms");
+                    service->PublishMediaWorker(modality, std::move(holder));
+                };
+
+                startMediaWorker(loadedAsr, "asr", options.asrModelDirectory, static_cast<int>(options.asrMaxSeq));
+                startMediaWorker(loadedTts, "tts", options.ttsModelDirectory, static_cast<int>(options.ttsMaxSeq));
+                startMediaWorker(loadedYolo, "yolo", options.yoloModelDirectory, 1);
+
+                if (stopRequested.load() || appEnded.load()) {
+                    service->SetInitProgress("stopping");
+                    finishInitSignal();
+                    return;
+                }
+
+                service->StartMemorySampling();
+                service->SetInitProgress("ready");
+                service->ready.store(true);
+
+                Json::Value ready;
+                ready["event"] = "ready"; ready["address"] = service->options.host;
+                ready["port"] = service->options.port; ready["model"] = service->options.modelId;
+                ready["backend"] = service->options.backend;
+                ready["max_sessions"] = service->options.maxSessions;
+                ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
+                ready["worker_build_id"] = service->options.expectedBuildId;
+                ready["epoch"] = service->client ? service->client->Snapshot().epoch : "media-only";
+                ready["modalities"]["llm"] = static_cast<bool>(service->model);
+                ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
+                ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
+                ready["modalities"]["yolo"] = static_cast<bool>(service->yoloWorker);
+                DefaultServerLog().Info("server",
+                    "HTTP server listening on http://" + service->options.host + ":" +
+                    std::to_string(service->options.port) + " (ready)");
+                std::cout << JsonText(ready) << std::endl;
+                finishInitSignal();
+            } catch (const std::exception& error) {
+                if (loadedClient) {
+                    try { loadedClient->Shutdown(5s); } catch (...) {}
+                }
+                loadedLog.reset();
+                if (loadedAsr) loadedAsr->Shutdown();
+                if (loadedTts) loadedTts->Shutdown();
+                if (loadedYolo) loadedYolo->Shutdown();
+                initException = std::current_exception();
+                service->SetInitFailed(error.what());
+                finishInitSignal();
+                stopRequested.store(true);
+            } catch (...) {
+                if (loadedClient) {
+                    try { loadedClient->Shutdown(5s); } catch (...) {}
+                }
+                loadedLog.reset();
+                if (loadedAsr) loadedAsr->Shutdown();
+                if (loadedTts) loadedTts->Shutdown();
+                if (loadedYolo) loadedYolo->Shutdown();
+                initException = std::current_exception();
+                service->SetInitFailed("Unknown initialization error");
+                finishInitSignal();
+                stopRequested.store(true);
             }
-            std::this_thread::sleep_for(25ms);
-        }
-        DefaultServerLog().Info("server", "Shutdown requested; draining active requests and workers");
-        service->BeginShutdown();
-        shutdownSucceeded.store(service->FinishShutdown());
-        if (!appEnded.load()) app.getLoop()->queueInLoop([&app] { app.quit(); });
         });
-    } catch (...) { service->StopMemorySampling(); throw; }
+
+        shutdownThread = std::thread([&] {
+            while (!stopRequested.load() && !appEnded.load()) {
+                if (!options.shutdownFile.empty()) {
+                    std::error_code error;
+                    if (std::filesystem::exists(options.shutdownFile, error)) stopRequested.store(true);
+                }
+                std::this_thread::sleep_for(25ms);
+            }
+            {
+                std::unique_lock<std::mutex> lock(initSyncMutex);
+                initSyncCv.wait(lock, [&] { return service->initDone.load(); });
+            }
+            DefaultServerLog().Info("server", "Shutdown requested; draining active requests and workers");
+            service->BeginShutdown();
+            shutdownSucceeded.store(service->FinishShutdown());
+            if (!appEnded.load()) app.getLoop()->queueInLoop([&app] { app.quit(); });
+        });
+    } catch (...) {
+        appEnded.store(true);
+        stopRequested.store(true);
+        initSyncCv.notify_all();
+        if (initThread.joinable()) initThread.join();
+        if (shutdownThread.joinable()) shutdownThread.join();
+        service->StopMemorySampling();
+        throw;
+    }
+
     try { app.run(); }
-    catch (...) { appEnded.store(true); stopRequested.store(true); shutdownThread.join(); throw; }
+    catch (...) {
+        appEnded.store(true);
+        stopRequested.store(true);
+        initSyncCv.notify_all();
+        if (initThread.joinable()) initThread.join();
+        if (shutdownThread.joinable()) shutdownThread.join();
+        throw;
+    }
     appEnded.store(true);
     stopRequested.store(true);
-    shutdownThread.join();
+    initSyncCv.notify_all();
+    if (initThread.joinable()) initThread.join();
+    if (shutdownThread.joinable()) shutdownThread.join();
+    if (initException) {
+        DefaultServerLog().CloseFile();
+        std::rethrow_exception(initException);
+    }
+
     const auto report = service->Report();
     if (!options.reportFile.empty()) {
         if (!options.reportFile.parent_path().empty()) std::filesystem::create_directories(options.reportFile.parent_path());
@@ -2125,6 +2439,9 @@ int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested
         std::string("AilaServer shutdown ") + (shutdownSucceeded.load() ? "complete" : "failed"));
     DefaultServerLog().CloseFile();
     std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
+    if (restartRequested) {
+        *restartRequested = service->restartRequested.load();
+    }
     return shutdownSucceeded.load() ? 0 : 2;
 }
 

@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Json {
 class Value;
@@ -138,5 +139,14 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);
 void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat);
+
+bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, ConfigPresence& cliProvided) noexcept;
+std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port);
+std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
+                                     const std::filesystem::path& workerExecutable,
+                                     const std::filesystem::path& configFile,
+                                     const std::filesystem::path& shutdownFile = {},
+                                     const std::filesystem::path& reportFile = {});
+std::vector<wchar_t> CaptureEnvironmentBlock();
 
 } // namespace aila::server

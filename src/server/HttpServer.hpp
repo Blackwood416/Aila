@@ -34,6 +34,7 @@ struct ServerOptions {
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     bool enableWebUi = true;
+    bool openBrowser = false;
     uint32_t maxSessions = 4;
     uint32_t maxDecodeBatchSize = 1;
     uint32_t contextTokens = 4096;
@@ -66,6 +67,8 @@ struct ServerOptions {
 
 // A local HTTP/1.1 text service. Device code is confined to the independently
 // launched Worker; HTTP loops only touch ordinary C++ host state and sockets.
-int RunHttpServer(const ServerOptions& options, std::atomic<bool>& stopRequested);
+int RunHttpServer(const ServerOptions& options,
+                  std::atomic<bool>& stopRequested,
+                  bool* restartRequested = nullptr);
 
 } // namespace aila::server

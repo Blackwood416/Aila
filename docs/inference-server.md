@@ -58,7 +58,8 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--model-id` | `qwen3` / `qwen3.5` / `qwen4exp` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
-| `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由及 `/api/config`（使 `/` 与 `/api/config` 等返回 404） |
+| `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由、`/api/config`、`/api/logs` 与 `/api/restart`（使相关端点返回 404） |
+| `--open` | false | 绑定 HTTP 监听端口后立即调用默认浏览器打开 WebUI（仅 CLI 生效，不写入 `aila-server.json`；`0.0.0.0` / `::` 自动映射为 `127.0.0.1`） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–4096 token |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
@@ -83,11 +84,12 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（中英文 i18n、单聊/多路并发推理对比、多模态实验室 ASR/TTS/YOLO、实时日志查看器、`/health` 监控与含完整环境变量目录的服务配置弹窗）；`--no-webui` 时返回 404 |
-| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听等）；`--no-webui` 时返回 404 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、多模态实验室 ASR/TTS/YOLO 拖拽与剪贴板粘贴/标注图导出、实时日志查看器、`/health` 监控与服务配置弹窗）；`--no-webui` 时返回 404 |
+| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听等）；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
+| `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
-| `GET /health` | 就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
-| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表 |
+| `GET /health` | 早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
+| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表（初始化期间返回 503 `server_initializing`） |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
 | `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，返回 `json`/`verbose_json`/`text`） |
 | `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64` 声音克隆，返回 `audio/wav` 或原始 `pcm`） |
@@ -245,3 +247,23 @@ python tests/server/tool_socket_tests.py --server ./build-refactor-server/AilaSe
 ```
 
 Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模型组验证实际生成的调用与单请求参考，不能要求模型稳定生成专门的损坏输出。Qwen3.5 的 GPU 用例明确要求完整 XML 格式：0.8B NF4 在原较短请求中漏生成 `<function=weather>`，逐 token 记录与独立词表解码确认该错误来自模型输出，服务正确返回 502；原失败、格式明确后成功的诊断均保留。因此这些用例验收协议、解码与会话隔离，不代表任意自然语言请求的工具调用成功率。GPU 执行由外层机器守卫、Windows Job 和 watchdog 串行管理，独立旧 Server 的普通文本对照与工具验证分别留档。
+
+## 用户体验改进清单（UX Backlog）
+
+按真实普通用户体感梳理的服务端与 WebUI 体验改进项（**1–4 项已完成**，**5–11 项待后续迭代**）：
+
+1. **早期 HTTP 就绪与加载进度页 + `--open` 自动打开浏览器** *(已实现)*：服务先绑定 HTTP 端口再异步加载 LLM/ASR/TTS/YOLO 模型；加载期间 `/health` 返回 `503` + `init_stage`，WebUI 显示实时初始化进度与日志流并在就绪后自动切入工作台；新增 `--open` 参数于监听绑定后自动拉起默认浏览器。
+2. **WebUI 一键「保存并重启服务」（`POST /api/restart`）** *(已实现)*：支持将当前/已编辑配置持久化到 `aila-server.json` 后受控释放 Worker 与监听端口，并以纯净初始 OS 环境块及 `--worker` + `--config` 自重启 `AilaServer.exe`（避免旧 CLI 参数或上一轮 `_putenv_s` 覆盖新配置），前端自动轮询目标地址直到重新就绪并跳转刷新。
+3. **多模态融入主对话与实验室操作效率提升** *(已实现)*：
+   - 对话输入框支持麦克风语音输入（浏览器录制并重采样编码为 16kHz 单声道 PCM16 WAV 送入 `/v1/audio/transcriptions`）；
+   - 助手回复操作栏支持一键朗读（调用 `/v1/audio/speech` 在气泡下方内联播放）；
+   - 多模态实验室 ASR/YOLO 支持拖拽文件、`Ctrl+V` 剪贴板粘贴图片、TTS 音色/语言快捷预设（`vivian`、`serena`、`uncle_fu` 等），YOLO 支持下载带检测框的标注 PNG。
+4. **首 Token 前排队/Prefill 等待状态反馈** *(已实现)*：从发出请求到首 token 到达之间在气泡内显示动态阶段提示与已等待秒数（如等待推理槽位 / 正在处理上下文 Prefill），消除长提示词等待期间空白光标带来的“假死”感。
+5. **危险操作二次确认 + 会话导出/导入与重命名** *(待后续)*：「清空所有会话」增加确认；支持会话重命名、导出 Markdown / JSON 与备份导入。
+6. **键盘快捷键与全局 Toast 反馈** *(待后续)*：支持 `Esc` 关闭最上层弹窗/抽屉、操作成功轻量 Toast 提示、以及 `Enter` / `Ctrl+Enter` 发送方式切换。
+7. **顶栏自适应精简** *(待后续)*：将 `.topbar-actions` 现有 10 个按钮在窄屏/半屏下合理分组折叠，避免挤压标题与模型徽章。
+8. **纯多模态（无 LLM）模式首页引导** *(待后续)*：当 `modalities.llm === false` 时隐藏默认文本对话引导卡，直接展示已加载模态快捷入口（本轮先在 `#empty-state` 提供基础检测与提示，后续深化专属工作区）。
+9. **CORS 跨域支持** *(待后续)*：处理 `OPTIONS` 预检请求并返回 `Access-Control-Allow-*` 响应头，方便 Cherry Studio / 浏览器端第三方客户端直连。
+10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(待后续)*：配合 `--host 0.0.0.0` 提供 `Authorization: Bearer` 校验及 WebUI Token 录入弹窗。
+11. **错误提示友好化映射** *(待后续)*：将 413 超限、上下文溢出、音频解码失败、超时等底层报错翻译为带参数调整建议的中英文引导。
+
