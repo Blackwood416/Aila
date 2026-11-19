@@ -7,6 +7,137 @@
 
   let hostCtx = null;
 
+  // ---------- Global Toast System ----------
+  function showToast(message, kind = 'info', durationMs = 2400) {
+    const container = $('toast-container');
+    if (!container || !message) return;
+    const allowed = kind === 'ok' || kind === 'warn' || kind === 'err' ? kind : 'info';
+    while (container.children.length >= 4) {
+      container.firstElementChild.remove();
+    }
+    const toast = document.createElement('div');
+    toast.className = 'toast toast-' + allowed;
+    toast.setAttribute('role', 'status');
+    const dot = document.createElement('span');
+    dot.className = 'toast-dot';
+    const text = document.createElement('span');
+    text.textContent = String(message);
+    toast.appendChild(dot);
+    toast.appendChild(text);
+    container.appendChild(toast);
+
+    let removed = false;
+    const dismiss = () => {
+      if (removed) return;
+      removed = true;
+      toast.classList.remove('is-visible');
+      setTimeout(() => { if (toast.parentNode) toast.remove(); }, 200);
+    };
+    toast.addEventListener('click', dismiss);
+    requestAnimationFrame(() => toast.classList.add('is-visible'));
+    const ms = Math.max(800, Number(durationMs) || 2400);
+    setTimeout(dismiss, ms);
+  }
+
+  window.AilaToast = { show: showToast };
+
+  // ---------- Session Export / Import & Media-Only Helpers ----------
+  function sanitizeFilename(name, fallback = 'aila-session') {
+    const cleaned = String(name || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+|\.+$/g, '');
+    return (cleaned || fallback).slice(0, 64);
+  }
+
+  function downloadTextFile(filename, content, mimeType = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function buildBackupFilename() {
+    const d = new Date();
+    const yyyy = String(d.getFullYear());
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return 'aila-sessions-backup-' + yyyy + mm + dd + '.json';
+  }
+
+  function buildSessionMarkdown(session, opts = {}) {
+    const title = opts.title || (session && session.title) || 'Aila Chat';
+    const ts = new Date((session && (session.updatedAt || session.createdAt)) || Date.now()).toISOString();
+    const msgs = (session && Array.isArray(session.messages)) ? session.messages : [];
+    const lastModel = msgs.slice().reverse().find((m) => m && m.model)?.model || opts.modelId || '';
+    const lines = [
+      '# ' + title,
+      '',
+      '- **Exported / Updated:** ' + ts,
+    ];
+    if (lastModel) lines.push('- **Model:** `' + lastModel + '`');
+    lines.push('', '---', '');
+
+    for (const m of msgs) {
+      if (!m) continue;
+      if (m.role === 'user') {
+        lines.push('## User', '', String(m.content || ''), '');
+      } else if (m.role === 'assistant') {
+        lines.push('## Assistant', '');
+        const parts = typeof opts.getParts === 'function'
+          ? opts.getParts(m)
+          : { reasoning: m.reasoning || '', content: m.content || '' };
+        const reasoning = String(parts.reasoning || '').trim();
+        if (reasoning) {
+          const quoted = reasoning.split(/\r?\n/).map((ln) => '> ' + ln).join('\n');
+          lines.push('<details>', '<summary>Thinking</summary>', '', quoted, '', '</details>', '');
+        }
+        const answer = String(parts.content || '');
+        if (answer) lines.push(answer, '');
+        if (m.error) lines.push('> **Error:** ' + String(m.error), '');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  function renderMediaOnlyCardsHtml(mods) {
+    const defs = [
+      { key: 'asr', titleKey: 'openAsrLab', descKey: 'mediaCapAsrDesc', ep: '/v1/audio/transcriptions' },
+      { key: 'tts', titleKey: 'openTtsLab', descKey: 'mediaCapTtsDesc', ep: '/v1/audio/speech' },
+      { key: 'yolo', titleKey: 'openYoloLab', descKey: 'mediaCapYoloDesc', ep: '/v1/vision/detections' },
+    ];
+    const loadedCards = [];
+    const unloadedNames = [];
+    for (const d of defs) {
+      if (mods && mods[d.key]) {
+        loadedCards.push(
+          '<button class="media-cap-card empty-open-media-btn" type="button" data-media-tab="' + esc(d.key) + '">' +
+          '<div class="media-cap-head">' +
+          '<span class="media-cap-title">' + esc(t(d.titleKey)) + '</span>' +
+          '<span class="badge badge-ok">' + esc(t('mediaLoaded')) + '</span>' +
+          '</div>' +
+          '<div class="media-cap-endpoint">' + esc(d.ep) + '</div>' +
+          '<div class="media-cap-desc">' + esc(t(d.descKey)) + '</div>' +
+          '</button>'
+        );
+      } else {
+        unloadedNames.push(d.key.toUpperCase());
+      }
+    }
+    return {
+      cardsHtml: loadedCards.join(''),
+      unloadedText: !loadedCards.length
+        ? t('mediaOnlyNoneLoaded')
+        : (unloadedNames.length ? t('mediaOnlyUnloadedFmt', { mods: unloadedNames.join(', ') }) : ''),
+    };
+  }
+
   // ---------- Env Config Editor State ----------
   const envState = {
     draftEnv: null, // Map<string, string> of saved/edited restart_required.env
@@ -936,6 +1067,7 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(t('toastYoloDownloaded'), 'ok');
     }, 'image/png');
   }
 
@@ -982,6 +1114,7 @@
         const lines = Array.from(b.querySelectorAll('.log-line')).map((el) => el.textContent).join('\n');
         await navigator.clipboard.writeText(lines).catch(() => {});
         $('logs-copy-btn').textContent = t('copied');
+        showToast(t('toastCopiedLogs'), 'ok');
         setTimeout(() => { $('logs-copy-btn').textContent = t('copy'); }, 1200);
       });
     }
@@ -1086,6 +1219,14 @@
 
   window.AilaExtras = {
     createAudioRecorder,
+    showToast,
+    openLogsModal,
+    openMediaModal,
+    sanitizeFilename,
+    downloadTextFile,
+    buildBackupFilename,
+    buildSessionMarkdown,
+    renderMediaOnlyCardsHtml,
     openMediaTab(tab) {
       if (tab === 'asr' || tab === 'tts' || tab === 'yolo') {
         mediaState.tab = tab;

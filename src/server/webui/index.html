@@ -37,6 +37,12 @@
       <div id="session-search-empty" class="sidebar-search-empty muted hidden" data-i18n="sessionSearchEmpty">No matching sessions</div>
       <div id="session-list" class="session-list" role="list"></div>
       <div class="sidebar-footer">
+        <div class="sidebar-footer-row">
+          <button id="export-md-btn" class="btn btn-sm" type="button" data-i18n="exportMdBtn" data-i18n-title="exportMdTitle">Export .md</button>
+          <button id="export-json-btn" class="btn btn-sm" type="button" data-i18n="exportJsonBtn" data-i18n-title="exportJsonTitle">Backup</button>
+          <button id="import-json-btn" class="btn btn-sm" type="button" data-i18n="importJsonBtn" data-i18n-title="importJsonTitle">Import</button>
+          <input id="import-json-file" class="hidden" type="file" accept=".json,application/json">
+        </div>
         <button id="clear-sessions-btn" class="btn btn-ghost btn-sm btn-block" type="button" data-i18n="clearAllSessions">
           Clear All Sessions
         </button>
@@ -72,27 +78,36 @@
           <button id="media-btn" class="btn btn-sm" type="button" data-i18n-title="mediaBtnTitle">
             <span data-i18n="mediaBtn">Media Lab</span>
           </button>
-          <button id="logs-btn" class="btn btn-sm" type="button" data-i18n-title="logsBtnTitle">
-            <span data-i18n="logsBtn">Logs</span>
-          </button>
-          <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
-            <span data-i18n="apiBtn">API</span>
-          </button>
           <button id="config-btn" class="btn btn-sm" type="button" data-i18n-title="configBtnTitle">
             <span id="config-restart-dot" class="restart-dot hidden"></span>
             <span data-i18n="configBtn">Server Config</span>
           </button>
-          <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
-            <span data-i18n="langLabel">中文</span>
-          </button>
-          <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme">
-            <svg id="theme-icon-sun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
-            </svg>
-            <svg id="theme-icon-moon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-            </svg>
-          </button>
+          <div id="topbar-more-wrap" class="topbar-more-wrap">
+            <button id="topbar-more-btn" class="btn btn-sm topbar-more-btn" type="button" aria-haspopup="true" aria-expanded="false" data-i18n-title="topbarMoreTitle">
+              <span data-i18n="topbarMoreBtn">More</span>
+              <span aria-hidden="true">&#9662;</span>
+            </button>
+            <div id="topbar-more-menu" class="topbar-more-menu">
+              <button id="logs-btn" class="btn btn-sm" type="button" data-i18n-title="logsBtnTitle">
+                <span data-i18n="logsBtn">Logs</span>
+              </button>
+              <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
+                <span data-i18n="apiBtn">API</span>
+              </button>
+              <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
+                <span data-i18n="langLabel">中文</span>
+              </button>
+              <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme">
+                <svg id="theme-icon-sun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
+                </svg>
+                <svg id="theme-icon-moon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                </svg>
+                <span class="topbar-theme-label" data-i18n="themeBtnLabel">Theme</span>
+              </button>
+            </div>
+          </div>
           <button id="params-toggle" class="icon-btn" type="button" data-i18n-title="toggleParams">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
@@ -116,6 +131,7 @@
                 <div class="empty-media-only-title" data-i18n="mediaOnlyTitle">Multimodal-Only Server Mode</div>
                 <p class="muted" data-i18n="mediaOnlyDesc">No LLM chat model is loaded in this session. Open a loaded modality directly in Multimodal Lab:</p>
                 <div id="empty-media-only-actions" class="empty-media-only-actions"></div>
+                <div id="empty-media-only-unloaded" class="empty-media-only-unloaded muted"></div>
               </div>
               <div id="empty-starter-grid" class="starter-grid">
                 <button class="starter-chip" type="button" data-i18n="starter1Label" data-i18n-prompt="starter1Prompt">Explain NF4 subgroup GEMV</button>
@@ -150,6 +166,7 @@
           </div>
           <div class="composer-meta">
             <span id="context-hint" class="muted">Context: --</span>
+            <span id="composer-key-hint" class="muted"></span>
             <span class="muted" data-i18n="offlineBadge">100% offline &middot; localStorage persisted</span>
           </div>
         </footer>
@@ -216,6 +233,13 @@
         <label class="field">
           <span data-i18n="repPenalty">Repetition Penalty</span>
           <input id="param-rep-penalty" type="number" min="0.5" max="2" step="0.05">
+        </label>
+        <label class="field">
+          <span data-i18n="sendKeyMode">Send Shortcut</span>
+          <select id="param-send-mode">
+            <option value="enter" data-i18n="sendModeEnter">Enter (Shift+Enter newline)</option>
+            <option value="ctrl-enter" data-i18n="sendModeCtrlEnter">Ctrl+Enter (Enter newline)</option>
+          </select>
         </label>
       </div>
     </aside>
@@ -360,5 +384,7 @@
       </div>
     </div>
   </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>

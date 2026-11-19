@@ -7,6 +7,7 @@
   const STORAGE_THEME = 'aila.theme.v1';
   const STORAGE_VIEW = 'aila.viewMode.v1';
   const STORAGE_GRID_COUNT = 'aila.gridCount.v1';
+  const STORAGE_SEND_MODE = 'aila.sendKeyMode.v1';
 
   const DEFAULT_SETTINGS = {
     systemPrompt: '',
@@ -23,6 +24,11 @@
   const esc = (s) => window.AilaMarkdown.escapeHtml(s);
   const renderMd = (s) => window.AilaMarkdown.render(s);
   const t = (k, vars) => window.AilaI18n.t(k, vars);
+  const showToast = (msg, kind = 'info', ms = 2400) => {
+    if (window.AilaToast && typeof window.AilaToast.show === 'function') {
+      window.AilaToast.show(msg, kind, ms);
+    }
+  };
 
   const state = {
     sessions: [],
@@ -54,11 +60,13 @@
     apiTab: 'curl',
     viewMode: 'single', // 'single' | 'grid'
     gridCount: 2,
+    sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
     healthTimer: null,
     lastHealth: null,
     healthReachable: false,
     modalities: { llm: true, asr: false, tts: false, yolo: false },
+    autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
     micRecording: false,
@@ -242,6 +250,7 @@
       renderSessions();
       refreshPaneSelectOptions();
     }
+    showToast(t('toastSessionForked'), 'ok');
     return forked;
   }
 
@@ -307,6 +316,9 @@
     $('val-top-p').textContent = Number(state.settings.topP).toFixed(2);
     if (active !== $('param-top-k')) $('param-top-k').value = state.settings.topK;
     if (active !== $('param-rep-penalty')) $('param-rep-penalty').value = state.settings.repetitionPenalty;
+    if ($('param-send-mode') && active !== $('param-send-mode')) {
+      $('param-send-mode').value = state.sendKeyMode;
+    }
   }
 
   function readSettingsFromInputs() {
@@ -660,12 +672,135 @@
     }
   }
 
+  function isMediaOnlyMode() {
+    return Boolean(state.lastHealth && state.lastHealth.status === 'ok' && state.modalities && state.modalities.llm === false);
+  }
+
+  function isSendKeyEvent(e) {
+    if (e.key !== 'Enter' || e.isComposing) return false;
+    if (state.sendKeyMode === 'ctrl-enter') {
+      return Boolean(e.ctrlKey || e.metaKey);
+    }
+    return !e.shiftKey;
+  }
+
+  function updateSendModeUi() {
+    const ctrlEnter = state.sendKeyMode === 'ctrl-enter';
+    const mediaOnly = isMediaOnlyMode();
+    const sel = $('param-send-mode');
+    if (sel && sel.value !== state.sendKeyMode) sel.value = state.sendKeyMode;
+
+    const promptInput = $('prompt-input');
+    if (promptInput) {
+      promptInput.placeholder = mediaOnly
+        ? t('mediaOnlyInputPlaceholder')
+        : t(ctrlEnter ? 'inputPlaceholderCtrlEnter' : 'inputPlaceholder');
+    }
+    const keyHint = $('composer-key-hint');
+    if (keyHint) {
+      keyHint.textContent = mediaOnly
+        ? ''
+        : t(ctrlEnter ? 'composerHintCtrlEnter' : 'composerHintEnter');
+    }
+    const panePh = t(ctrlEnter ? 'panePlaceholderCtrlEnter' : 'panePlaceholder');
+    for (const el of document.querySelectorAll('.pane-input')) {
+      el.placeholder = panePh;
+    }
+  }
+
+  function exportActiveSessionMarkdown() {
+    const session = getActiveSession();
+    if (!session || !window.AilaExtras) return;
+    const title = isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title;
+    const md = window.AilaExtras.buildSessionMarkdown(session, {
+      title,
+      modelId: state.server.modelId,
+      getParts: (m) => getMessageParts(m, false),
+    });
+    const filename = window.AilaExtras.sanitizeFilename(title, 'aila-session') + '.md';
+    window.AilaExtras.downloadTextFile(filename, md, 'text/markdown;charset=utf-8');
+    showToast(t('toastExportedMd', { file: filename }), 'ok');
+  }
+
+  function exportAllSessionsJson() {
+    if (!window.AilaExtras) return;
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      activeId: state.activeId,
+      settings: state.settings,
+      sessions: state.sessions,
+    };
+    const filename = window.AilaExtras.buildBackupFilename();
+    window.AilaExtras.downloadTextFile(filename, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+    showToast(t('toastExportedJson', { count: state.sessions.length }), 'ok');
+  }
+
+  async function importSessionsFromFile(file) {
+    if (!file) return;
+    let parsed;
+    try {
+      const text = await file.text();
+      parsed = JSON.parse(text);
+    } catch {
+      showToast(t('toastImportInvalid'), 'err', 3200);
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.sessions)) {
+      showToast(t('toastImportInvalid'), 'err', 3200);
+      return;
+    }
+    const existingIds = new Set(state.sessions.map((s) => s.id));
+    const imported = [];
+    for (const entry of parsed.sessions) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.messages)) continue;
+      let nextId = (typeof entry.id === 'string' && entry.id.trim()) ? entry.id.trim() : uid();
+      if (existingIds.has(nextId)) {
+        nextId = uid();
+      }
+      existingIds.add(nextId);
+      const validMsgs = entry.messages.filter((m) => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant'));
+      const rawTitle = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim().slice(0, 80) : t('newChatSessionTitle');
+      imported.push({
+        id: nextId,
+        title: rawTitle,
+        createdAt: Number(entry.createdAt) || Date.now(),
+        updatedAt: Number(entry.updatedAt) || Date.now(),
+        messages: cloneSessionMessages(validMsgs),
+      });
+    }
+    if (!imported.length) {
+      showToast(t('toastImportEmpty'), 'warn', 2800);
+      return;
+    }
+
+    state.sessions = [...imported, ...state.sessions];
+    const activeSession = getActiveSession();
+    if (
+      state.viewMode === 'single' &&
+      (!activeSession || (activeSession.messages.length === 0 && !isSessionStreaming(activeSession.id)))
+    ) {
+      state.activeId = imported[0].id;
+      state.editIndex = null;
+    }
+    saveState();
+    renderSessions();
+    refreshPaneSelectOptions();
+    if (state.viewMode === 'single') {
+      renderSingleMessages();
+    }
+    updateModelUi();
+    showToast(t('toastImportedSessions', { count: imported.length }), 'ok');
+  }
+
   function renderSingleMessages(preserveScroll = false) {
     const session = getActiveSession();
     const msgs = session ? session.messages : [];
     const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
+    const mediaOnly = isMediaOnlyMode();
     $('session-title').textContent = title;
-    $('empty-state').classList.toggle('hidden', msgs.length > 0);
+    $('empty-state').classList.toggle('hidden', !mediaOnly && msgs.length > 0);
+    $('chat-messages').classList.toggle('hidden', mediaOnly);
     const scrollEl = $('chat-scroll');
     const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
     const prevTop = scrollEl.scrollTop;
@@ -794,7 +929,7 @@
     if (input) {
       input.dataset.sessionId = sid;
       input.dataset.paneIdx = String(paneIdx);
-      input.placeholder = t('panePlaceholder');
+      input.placeholder = t(state.sendKeyMode === 'ctrl-enter' ? 'panePlaceholderCtrlEnter' : 'panePlaceholder');
       if (opts.clearInput) {
         input.value = '';
         autoResizePaneInput(input);
@@ -1287,6 +1422,7 @@
   }
 
   async function sendMessage(overrideText) {
+    if (isMediaOnlyMode()) return;
     const session = ensureSession();
     if (isSessionStreaming(session.id)) return;
     const text = (overrideText !== undefined ? overrideText : $('prompt-input').value).trim();
@@ -1469,9 +1605,10 @@
   function updateComposerMicUi() {
     const btn = $('mic-btn');
     if (!btn) return;
+    const mediaOnly = isMediaOnlyMode();
     const show = Boolean(state.modalities && state.modalities.asr);
     btn.classList.toggle('hidden', !show);
-    btn.disabled = Boolean(state.micBusy);
+    btn.disabled = Boolean(state.micBusy) || mediaOnly;
     btn.classList.toggle('is-recording', Boolean(state.micRecording));
     btn.title = t(state.micRecording ? 'micStopTitle' : 'micBtnTitle');
     const lbl = $('mic-btn-label');
@@ -1492,26 +1629,44 @@
     const box = $('empty-media-only-box');
     const starterGrid = $('empty-starter-grid');
     const actions = $('empty-media-only-actions');
+    const unloadedEl = $('empty-media-only-unloaded');
     if (!box || !starterGrid || !actions) return;
-    const h = state.lastHealth;
     const mods = state.modalities || {};
-    const mediaOnly = Boolean(h && h.status === 'ok' && mods.llm === false);
+    const mediaOnly = isMediaOnlyMode();
     box.classList.toggle('hidden', !mediaOnly);
     starterGrid.classList.toggle('hidden', mediaOnly);
-    if (!mediaOnly) return;
-    const defs = [
-      ['asr', 'openAsrLab'],
-      ['tts', 'openTtsLab'],
-      ['yolo', 'openYoloLab'],
-    ];
-    let html = '';
-    for (const [key, labelKey] of defs) {
-      if (mods[key]) {
-        html += '<button class="btn btn-primary btn-sm empty-open-media-btn" type="button" data-media-tab="' +
-          esc(key) + '">' + esc(t(labelKey)) + '</button>';
+    if (mediaOnly && window.AilaExtras && typeof window.AilaExtras.renderMediaOnlyCardsHtml === 'function') {
+      const rendered = window.AilaExtras.renderMediaOnlyCardsHtml(mods);
+      actions.innerHTML = rendered.cardsHtml;
+      if (unloadedEl) {
+        unloadedEl.textContent = rendered.unloadedText || '';
+        unloadedEl.classList.toggle('hidden', !rendered.unloadedText);
+      }
+    } else if (unloadedEl) {
+      unloadedEl.textContent = '';
+      unloadedEl.classList.add('hidden');
+    }
+
+    const promptEl = $('prompt-input');
+    const sendBtn = $('send-btn');
+    if (promptEl) promptEl.disabled = mediaOnly;
+    if (sendBtn) sendBtn.disabled = mediaOnly;
+
+    const viewBtn = $('view-mode-btn');
+    const paramsToggle = $('params-toggle');
+    if (viewBtn) viewBtn.classList.toggle('hidden', mediaOnly);
+    if (paramsToggle) paramsToggle.classList.toggle('hidden', mediaOnly);
+    if (mediaOnly) {
+      const drawer = $('params-drawer');
+      if (drawer && !drawer.classList.contains('collapsed')) {
+        drawer.classList.add('collapsed');
+      }
+      if (state.viewMode === 'grid') {
+        state.viewMode = 'single';
+        renderViewToggle();
+        renderSingleMessages();
       }
     }
-    actions.innerHTML = html;
   }
 
   function updateHealthPillDisplay() {
@@ -1543,37 +1698,46 @@
   }
 
   function updateModelUi() {
-    $('model-badge').textContent = state.server.modelId;
+    const mediaOnly = isMediaOnlyMode();
+    const loadedMods = ['asr', 'tts', 'yolo'].filter((m) => Boolean(state.modalities && state.modalities[m])).map((m) => m.toUpperCase());
+    $('model-badge').textContent = mediaOnly
+      ? (loadedMods.length ? loadedMods.join('+') : 'media-only')
+      : state.server.modelId;
     const stats = activeSessionStats();
     const liveStatus = state.healthReachable
       ? translateStatus(state.server.status)
       : (state.server.status === 'connecting' ? t('healthConnecting') : t('status_offline'));
-    $('context-hint').textContent = t('contextHintFmt', {
-      model: state.server.modelId,
-      backend: state.server.backend,
-      kv: state.server.kvType,
-      ctx: state.server.contextLength,
-      userGen: state.settings.maxTokens,
-      serverGen: state.server.maxCompletionTokens,
-      active: state.server.activeRequests ?? 0,
-      sessions: state.server.maxSessions,
-      batch: state.server.maxDecodeBatchSize,
-      cache: t(state.server.reuseSessions ? 'cacheOn' : 'cacheOff'),
-      turns: stats.turns,
-      chars: stats.chars,
-      status: liveStatus,
-      pending: state.server.restartPending ? t('pendingRestartSuffix') : '',
-    });
-    $('empty-model-meta').textContent = t('emptyMetaFmt', {
-      model: state.server.modelId,
-      backend: state.server.backend,
-      kv: state.server.kvType,
-      ctx: state.server.contextLength,
-      sessions: state.server.maxSessions,
-      batch: state.server.maxDecodeBatchSize,
-    });
+    $('context-hint').textContent = mediaOnly
+      ? t('mediaOnlyContextHint', { mods: loadedMods.join(', ') || '-', status: liveStatus })
+      : t('contextHintFmt', {
+          model: state.server.modelId,
+          backend: state.server.backend,
+          kv: state.server.kvType,
+          ctx: state.server.contextLength,
+          userGen: state.settings.maxTokens,
+          serverGen: state.server.maxCompletionTokens,
+          active: state.server.activeRequests ?? 0,
+          sessions: state.server.maxSessions,
+          batch: state.server.maxDecodeBatchSize,
+          cache: t(state.server.reuseSessions ? 'cacheOn' : 'cacheOff'),
+          turns: stats.turns,
+          chars: stats.chars,
+          status: liveStatus,
+          pending: state.server.restartPending ? t('pendingRestartSuffix') : '',
+        });
+    $('empty-model-meta').textContent = mediaOnly
+      ? t('mediaOnlyMetaHint', { mods: loadedMods.join(', ') || '-' })
+      : t('emptyMetaFmt', {
+          model: state.server.modelId,
+          backend: state.server.backend,
+          kv: state.server.kvType,
+          ctx: state.server.contextLength,
+          sessions: state.server.maxSessions,
+          batch: state.server.maxDecodeBatchSize,
+        });
     updateEmptyStateModalities();
     updateComposerMicUi();
+    updateSendModeUi();
     const concInfo = $('concurrent-server-info');
     if (concInfo) {
       concInfo.textContent = t('concurrentInfoFmt', {
@@ -1713,6 +1877,13 @@
       if (prevTts !== state.modalities.tts || prevAsr !== state.modalities.asr || prevLlm !== state.modalities.llm) {
         if (state.viewMode === 'single') renderSingleMessages(true);
         else renderConcurrentGrid();
+      }
+      if (!state.autoOpenedMediaOnly && !state.initUi.active && !state.initUi.restarting && isMediaOnlyMode()) {
+        state.autoOpenedMediaOnly = true;
+        const firstTab = ['asr', 'tts', 'yolo'].find((m) => Boolean(state.modalities[m]));
+        if (firstTab && window.AilaExtras && typeof window.AilaExtras.openMediaTab === 'function') {
+          window.AilaExtras.openMediaTab(firstTab);
+        }
       }
     }
   }
@@ -1989,6 +2160,11 @@
       showConfigBanner(
         data.restart_pending ? 'warn' : 'ok',
         t(data.restart_pending ? 'configSavedRestart' : 'configSavedImmediate')
+      );
+      showToast(
+        t(data.restart_pending ? 'configSavedRestart' : 'configSavedImmediate'),
+        data.restart_pending ? 'warn' : 'ok',
+        3200
       );
     } catch (err) {
       showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
@@ -2293,6 +2469,7 @@
             input.value = cur ? (cur.trimEnd() + ' ' + recognized) : recognized;
             autoResizeInput();
             input.focus();
+            showToast(t('toastMicInserted'), 'ok');
           }
         }
       } catch (err) {
@@ -2392,6 +2569,7 @@
       const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
       await navigator.clipboard.writeText(code).catch(() => {});
       copyCodeBtn.textContent = t('copied');
+      showToast(t('toastCopiedCode'), 'ok');
       setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
       return true;
     }
@@ -2402,6 +2580,7 @@
       if (msg) {
         await navigator.clipboard.writeText(msg.content || msg.reasoning || '').catch(() => {});
         copyMsgBtn.textContent = t('copied');
+        showToast(t('toastCopiedMessage'), 'ok');
         setTimeout(() => { copyMsgBtn.textContent = t('copy'); }, 1200);
       }
       return true;
@@ -2468,6 +2647,39 @@
       $('sidebar').classList.add('collapsed');
       $('params-drawer').classList.add('collapsed');
     }
+
+    const closeTopbarMoreMenu = () => {
+      const menu = $('topbar-more-menu');
+      const btn = $('topbar-more-btn');
+      if (menu) menu.classList.remove('is-open');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    };
+
+    if ($('topbar-more-btn')) {
+      $('topbar-more-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const menu = $('topbar-more-menu');
+        if (!menu) return;
+        const nextOpen = !menu.classList.contains('is-open');
+        menu.classList.toggle('is-open', nextOpen);
+        $('topbar-more-btn').setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+      });
+    }
+    if ($('topbar-more-menu')) {
+      $('topbar-more-menu').addEventListener('click', (e) => {
+        if (e.target.closest('button')) closeTopbarMoreMenu();
+      });
+    }
+    document.addEventListener('click', (e) => {
+      const wrap = $('topbar-more-wrap');
+      if (wrap && !wrap.contains(e.target)) {
+        closeTopbarMoreMenu();
+      }
+    });
+    window.addEventListener('resize', () => {
+      if (window.innerWidth >= 1180) closeTopbarMoreMenu();
+      updateBackdrop();
+    });
 
     $('theme-btn').addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme');
@@ -2576,7 +2788,7 @@
 
     $('concurrent-grid').addEventListener('keydown', (e) => {
       const input = e.target.closest('.pane-input');
-      if (!input || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      if (!input || !isSendKeyEvent(e)) return;
       e.preventDefault();
       const pane = input.closest('.concurrent-pane');
       if (!pane) return;
@@ -2592,13 +2804,33 @@
       createSession(true);
     });
 
+    if ($('export-md-btn')) {
+      $('export-md-btn').addEventListener('click', exportActiveSessionMarkdown);
+    }
+    if ($('export-json-btn')) {
+      $('export-json-btn').addEventListener('click', exportAllSessionsJson);
+    }
+    if ($('import-json-btn') && $('import-json-file')) {
+      $('import-json-btn').addEventListener('click', () => $('import-json-file').click());
+      $('import-json-file').addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        try {
+          if (file) await importSessionsFromFile(file);
+        } finally {
+          e.target.value = '';
+        }
+      });
+    }
+
     $('clear-sessions-btn').addEventListener('click', () => {
       if (anyStreaming()) return;
+      if (!window.confirm(t('confirmClearAllSessions'))) return;
       revokeAllTts();
       state.sessions = [];
       state.paneSessionIds = [];
       state.paneEditIndex.clear();
       createSession(true);
+      showToast(t('toastClearedAllSessions'), 'info');
     });
 
     $('session-search-input').addEventListener('input', (e) => {
@@ -2624,6 +2856,10 @@
       if (e.target.closest('.delete-session-btn')) {
         if (isSessionStreaming(id)) return;
         const targetSession = getSessionById(id);
+        if (targetSession && Array.isArray(targetSession.messages) && targetSession.messages.length > 0) {
+          const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
+          if (!window.confirm(t('confirmDeleteSession', { title }))) return;
+        }
         if (targetSession) revokeTtsForSession(targetSession);
         state.sessions = state.sessions.filter((s) => s.id !== id);
         state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
@@ -2663,6 +2899,7 @@
           } else {
             renderAll();
           }
+          showToast(t('toastSessionRenamed'), 'ok');
         }
         return;
       }
@@ -2697,16 +2934,22 @@
 
     $('prompt-input').addEventListener('input', autoResizeInput);
     $('prompt-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        sendMessage();
-      }
+      if (!isSendKeyEvent(e)) return;
+      e.preventDefault();
+      sendMessage();
     });
 
     for (const id of ['param-system', 'param-thinking', 'param-thinking-budget', 'param-max-tokens',
       'param-temperature', 'param-top-p', 'param-top-k', 'param-rep-penalty']) {
       $(id).addEventListener('input', readSettingsFromInputs);
       $(id).addEventListener('change', readSettingsFromInputs);
+    }
+    if ($('param-send-mode')) {
+      $('param-send-mode').addEventListener('change', (e) => {
+        state.sendKeyMode = e.target.value === 'ctrl-enter' ? 'ctrl-enter' : 'enter';
+        try { localStorage.setItem(STORAGE_SEND_MODE, state.sendKeyMode); } catch { /* ignore */ }
+        updateSendModeUi();
+      });
     }
     $('reset-params-btn').addEventListener('click', () => {
       state.settings = { ...DEFAULT_SETTINGS };
@@ -2738,6 +2981,7 @@
       if (copyBaseBtn) {
         await navigator.clipboard.writeText(copyBaseBtn.dataset.copyText || '').catch(() => {});
         copyBaseBtn.textContent = t('copied');
+        showToast(t('toastCopiedBaseUrl'), 'ok');
         setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
         return;
       }
@@ -2746,6 +2990,7 @@
         const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
         await navigator.clipboard.writeText(code).catch(() => {});
         copyCodeBtn.textContent = t('copied');
+        showToast(t('toastCopiedCode'), 'ok');
         setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
       }
     });
@@ -2760,6 +3005,53 @@
     if ($('config-save-restart-btn')) $('config-save-restart-btn').addEventListener('click', saveAndRestartServer);
     $('config-modal').addEventListener('click', (e) => {
       if (e.target === $('config-modal')) openConfigModal(false);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.isComposing) return;
+      const initOverlay = $('init-overlay');
+      const restartOverlay = $('restart-overlay');
+      if (
+        state.initUi.active ||
+        state.initUi.restarting ||
+        (initOverlay && !initOverlay.classList.contains('hidden')) ||
+        (restartOverlay && !restartOverlay.classList.contains('hidden'))
+      ) {
+        return;
+      }
+      const openModals = [
+        { id: 'media-modal', close: () => window.AilaExtras && window.AilaExtras.openMediaModal(false) },
+        { id: 'logs-modal', close: () => window.AilaExtras && window.AilaExtras.openLogsModal(false) },
+        { id: 'api-modal', close: () => openApiModal(false) },
+        { id: 'config-modal', close: () => openConfigModal(false) },
+        { id: 'health-modal', close: () => openHealthModal(false) },
+      ];
+      for (const m of openModals) {
+        const el = $(m.id);
+        if (el && !el.classList.contains('hidden')) {
+          e.preventDefault();
+          m.close();
+          return;
+        }
+      }
+      const moreMenu = $('topbar-more-menu');
+      if (moreMenu && moreMenu.classList.contains('is-open')) {
+        e.preventDefault();
+        closeTopbarMoreMenu();
+        return;
+      }
+      const backdrop = $('backdrop');
+      if (backdrop && !backdrop.classList.contains('hidden')) {
+        e.preventDefault();
+        $('sidebar').classList.add('collapsed');
+        $('params-drawer').classList.add('collapsed');
+        updateBackdrop();
+        return;
+      }
+      if (state.editIndex !== null && document.activeElement === $('prompt-input')) {
+        e.preventDefault();
+        cancelEdit();
+      }
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -2786,6 +3078,10 @@
     if (savedView === 'grid' || savedView === 'single') state.viewMode = savedView;
     const savedGrid = Number(localStorage.getItem(STORAGE_GRID_COUNT));
     if (savedGrid >= 2 && savedGrid <= 4) state.gridCount = savedGrid;
+    try {
+      const savedSendMode = localStorage.getItem(STORAGE_SEND_MODE);
+      if (savedSendMode === 'enter' || savedSendMode === 'ctrl-enter') state.sendKeyMode = savedSendMode;
+    } catch { /* ignore */ }
 
     if (!state.sessions.length) createSession(true);
     bindEvents();
