@@ -58,6 +58,8 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--model-id` | `qwen3` / `qwen3.5` / `qwen4exp` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
+| `--cors-origin` | `*` | CORS `Access-Control-Allow-Origin` 响应头（`*`、指定 Origin，或 `none`/`off` 关闭）；支持持久化到 `restart_required.cors_origin` |
+| `--api-key` | 空 | 可选 Bearer 鉴权密钥（未指定且配置文件未设置时回退 `AILA_SERVER_API_KEY` 环境变量；显式传入 `""` 或省略则关闭鉴权）；拒绝控制字符/换行/NUL |
 | `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由、`/api/config`、`/api/logs` 与 `/api/restart`（使相关端点返回 404） |
 | `--open` | false | 绑定 HTTP 监听端口后立即调用默认浏览器打开 WebUI（仅 CLI 生效，不写入 `aila-server.json`；`0.0.0.0` / `::` 自动映射为 `127.0.0.1`） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
@@ -84,16 +86,22 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、多模态实验室 ASR/TTS/YOLO 拖拽与剪贴板粘贴/标注图导出、实时日志查看器、`/health` 监控与服务配置弹窗）；`--no-webui` 时返回 404 |
-| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听等）；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
+| `OPTIONS *` | CORS 预检请求，在鉴权与路由校验前直接返回 `204 No Content`（`Cache-Control: no-store`）；启用 CORS 时附带 `Access-Control-Allow-*` 响应头（无需 `Authorization`） |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、多模态实验室 ASR/TTS/YOLO 拖拽与剪贴板粘贴/标注图导出、实时日志查看器、`/health` 监控、服务配置、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
+| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听/`cors_origin`/`api_key` 等）；`GET` 响应严格脱敏，仅返回 `api_key_configured` 布尔值而不回传明文 `api_key`；`POST` 省略 `api_key` 时保留现有密钥，传空串 `""` 清除；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
 | `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
-| `GET /health` | 早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
+| `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表（初始化期间返回 503 `server_initializing`） |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
 | `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，返回 `json`/`verbose_json`/`text`） |
 | `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64` 声音克隆，返回 `audio/wav` 或原始 `pcm`） |
 | `POST /v1/vision/detections` | YOLO26 目标检测（支持 `multipart/form-data` `image`/`file` 或 JSON `image_base64`/`image_url`，返回边界框、置信度与类别） |
+
+当启用 `--api-key`（或 `AILA_SERVER_API_KEY` / `aila-server.json` 中的 `restart_required.api_key`）时：
+- **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js`、`/favicon.ico`）。
+- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
+- 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
 
 示例：
 
@@ -250,7 +258,7 @@ Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模
 
 ## 用户体验改进清单（UX Backlog）
 
-按真实普通用户体感梳理的服务端与 WebUI 体验改进项（**1–8 项已完成**，**9–11 项待后续迭代**）：
+按真实普通用户体感梳理的服务端与 WebUI 体验改进项（**1–11 项均已完成**）：
 
 1. **早期 HTTP 就绪与加载进度页 + `--open` 自动打开浏览器** *(已实现)*：服务先绑定 HTTP 端口再异步加载 LLM/ASR/TTS/YOLO 模型；加载期间 `/health` 返回 `503` + `init_stage`，WebUI 显示实时初始化进度与日志流并在就绪后自动切入工作台；新增 `--open` 参数于监听绑定后自动拉起默认浏览器。
 2. **WebUI 一键「保存并重启服务」（`POST /api/restart`）** *(已实现)*：支持将当前/已编辑配置持久化到 `aila-server.json` 后受控释放 Worker 与监听端口，并以纯净初始 OS 环境块及 `--worker` + `--config` 自重启 `AilaServer.exe`（避免旧 CLI 参数或上一轮 `_putenv_s` 覆盖新配置），前端自动轮询目标地址直到重新就绪并跳转刷新。
@@ -263,7 +271,7 @@ Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模
 6. **键盘快捷键与全局 Toast 反馈** *(已完成)*：支持 `Esc` 按优先级关闭最上层弹窗/菜单/抽屉/编辑态、全局操作轻量 Toast 提示、以及 `Enter` / `Ctrl+Enter` 发送快捷键切换（`localStorage` 持久化并同步单聊/并发窗格）。
 7. **顶栏自适应精简** *(已完成)*：将 `.topbar-actions` 次要操作（日志、API、语言、主题）收拢进 `#topbar-more-wrap` 响应式分组（宽屏 `>= 1180px` 内联平铺，中窄屏自动折叠为弹出菜单），避免挤压标题与模型徽章。
 8. **纯多模态（无 LLM）模式首页引导** *(已完成)*：当 `modalities.llm === false` 时禁用对话输入并隐藏并发/参数入口，在首页直接呈现可点击的已加载模态能力卡片与未加载提示，并在首次就绪时自动打开首个已加载模态实验室。
-9. **CORS 跨域支持** *(待后续)*：处理 `OPTIONS` 预检请求并返回 `Access-Control-Allow-*` 响应头，方便 Cherry Studio / 浏览器端第三方客户端直连。
-10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(待后续)*：配合 `--host 0.0.0.0` 提供 `Authorization: Bearer` 校验及 WebUI Token 录入弹窗。
-11. **错误提示友好化映射** *(待后续)*：将 413 超限、上下文溢出、音频解码失败、超时等底层报错翻译为带参数调整建议的中英文引导。
+9. **CORS 跨域支持** *(已完成)*：新增 `--cors-origin`（默认 `*`，`none`/`off` 可关闭）及 `restart_required.cors_origin`；`registerPreRoutingAdvice` 在鉴权与路由检查之前处理 `OPTIONS` 预检返回 `204 No Content`，`registerPreSendingAdvice` 为所有 JSON/SSE/4xx/5xx/OPTIONS 响应统一附加 `Access-Control-Allow-*` 响应头，支持 Cherry Studio / LobeChat / 浏览器端客户端直连。
+10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(已完成)*：支持 `--api-key`、环境变量 `AILA_SERVER_API_KEY` 与 `aila-server.json` 持久化重启；对 `/v1/*` 与 `/api/*` 执行常量时间 Bearer 校验（无效返回 401 + `WWW-Authenticate`），保留 `OPTIONS`、`/health`（含 `auth_required`）及静态 WebUI 页面公开访问；`GET /api/config` 仅返回 `api_key_configured` 不泄露明文；WebUI 内置 `#auth-modal` 登录弹窗（`localStorage` 持久化并自动注入 Bearer 头）、顶栏入口及 `#api-modal` 自动示例集成。
+11. **错误提示友好化映射** *(已完成)*：新增共享 `formatFriendlyError` 中英文映射器，将 401 鉴权失败、413 超限、上下文溢出（`context_length_exceeded`）、429 槽位繁忙、503 初始化/模型未加载、超时/流式停滞、音视频/图片解码失败及网络断连翻译为带可操作参数建议的提示卡片，并在聊天错误框、多模态实验室与服务配置横幅中保留可折叠原始报错详情。
 

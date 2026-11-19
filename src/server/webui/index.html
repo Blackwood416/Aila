@@ -88,6 +88,10 @@
               <span aria-hidden="true">&#9662;</span>
             </button>
             <div id="topbar-more-menu" class="topbar-more-menu">
+              <button id="auth-btn" class="btn btn-sm" type="button" data-i18n-title="authBtnTitle">
+                <span id="auth-btn-dot" class="restart-dot hidden"></span>
+                <span data-i18n="authBtn">API Key</span>
+              </button>
               <button id="logs-btn" class="btn btn-sm" type="button" data-i18n-title="logsBtnTitle">
                 <span data-i18n="logsBtn">Logs</span>
               </button>
@@ -380,6 +384,32 @@
         <div class="init-logs-section">
           <div class="init-logs-title" data-i18n="initLogsTitle">Live Startup Logs</div>
           <div id="init-logs-box" class="logs-body init-logs-box"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card modal-card-narrow">
+      <div class="modal-header">
+        <div>
+          <h2 id="auth-modal-title" data-i18n="authModalTitle">API Key Authentication</h2>
+          <span id="auth-modal-subtitle" class="muted" data-i18n="authModalSubtitle">Enter the Bearer API key configured on AilaServer (--api-key).</span>
+        </div>
+        <div class="modal-actions">
+          <button id="auth-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="auth-modal-banner" class="config-banner hidden"></div>
+        <label class="field">
+          <span data-i18n="authKeyLabel">Bearer API Key</span>
+          <input id="auth-key-input" type="password" autocomplete="off" data-i18n-placeholder="authKeyPlaceholder">
+        </label>
+        <div class="muted" id="auth-modal-hint" data-i18n="authStorageHint">Stored locally in this browser (localStorage) and sent as Authorization: Bearer ... on API requests.</div>
+        <div class="auth-modal-actions">
+          <button id="auth-clear-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="authClearBtn">Clear Saved Key</button>
+          <button id="auth-save-btn" class="btn btn-primary btn-sm" type="button" data-i18n="authSaveBtn">Save &amp; Retry</button>
         </div>
       </div>
     </div>

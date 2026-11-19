@@ -150,6 +150,8 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            kvType == other.kvType &&
            host == other.host &&
            port == other.port &&
+           corsOrigin == other.corsOrigin &&
+           apiKey == other.apiKey &&
            enableWebUi == other.enableWebUi &&
            logFile == other.logFile &&
            asrModel == other.asrModel &&
@@ -237,6 +239,79 @@ bool IsValidEnvValue(std::string_view value) noexcept {
     return value.find('\0') == std::string_view::npos;
 }
 
+bool IsValidCorsOrigin(std::string_view value) noexcept {
+    if (value.empty() || value.size() > 512 || !ValidUtf8(value)) return false;
+    for (const unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7f) return false;
+    }
+    return true;
+}
+
+bool IsCorsEnabled(std::string_view corsOrigin) noexcept {
+    if (corsOrigin.empty()) return false;
+    auto eqInsensitive = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const unsigned char ca = static_cast<unsigned char>(a[i]);
+            const unsigned char cb = static_cast<unsigned char>(b[i]);
+            const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+            const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+            if (la != lb) return false;
+        }
+        return true;
+    };
+    return !eqInsensitive(corsOrigin, "none") && !eqInsensitive(corsOrigin, "off");
+}
+
+bool IsValidApiKey(std::string_view value) noexcept {
+    if (value.size() > 512 || !ValidUtf8(value)) return false;
+    for (const unsigned char ch : value) {
+        if (ch < 0x20 || ch == 0x7f) return false;
+    }
+    return true;
+}
+
+bool ConstantTimeEqual(std::string_view a, std::string_view b) noexcept {
+    volatile unsigned char diff = (a.size() == b.size()) ? 0 : 1;
+    const size_t maxLen = (std::max)(a.size(), b.size());
+    for (size_t i = 0; i < maxLen; ++i) {
+        const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff = static_cast<unsigned char>(diff | (ca ^ cb));
+    }
+    return diff == 0;
+}
+
+std::optional<std::string_view> ExtractBearerToken(std::string_view authHeader) noexcept {
+    while (!authHeader.empty() && (authHeader.front() == ' ' || authHeader.front() == '\t')) {
+        authHeader.remove_prefix(1);
+    }
+    while (!authHeader.empty() && (authHeader.back() == ' ' || authHeader.back() == '\t')) {
+        authHeader.remove_suffix(1);
+    }
+    constexpr std::string_view kPrefix = "bearer";
+    if (authHeader.size() <= kPrefix.size()) return std::nullopt;
+    for (size_t i = 0; i < kPrefix.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(authHeader[i]);
+        const unsigned char lower = (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
+        if (lower != static_cast<unsigned char>(kPrefix[i])) return std::nullopt;
+    }
+    if (authHeader[kPrefix.size()] != ' ' && authHeader[kPrefix.size()] != '\t') return std::nullopt;
+    authHeader.remove_prefix(kPrefix.size());
+    while (!authHeader.empty() && (authHeader.front() == ' ' || authHeader.front() == '\t')) {
+        authHeader.remove_prefix(1);
+    }
+    if (authHeader.empty()) return std::nullopt;
+    return authHeader;
+}
+
+bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expectedApiKey) noexcept {
+    if (expectedApiKey.empty()) return true;
+    const auto token = ExtractBearerToken(authHeader);
+    if (!token) return false;
+    return ConstantTimeEqual(*token, expectedApiKey);
+}
+
 Json::Value ParseStrictConfigJson(std::string_view body) {
     if (body.size() > kMaxConfigBytes) {
         throw ApiError(413, "request_too_large", "Config payload exceeds maximum allowed size");
@@ -301,6 +376,12 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (config.port < 1) {
         InvalidParam("restart_required.port", "port must be in 1..65535");
+    }
+    if (!IsValidCorsOrigin(config.corsOrigin)) {
+        InvalidParam("restart_required.cors_origin", "cors_origin must be non-empty without whitespace or control characters");
+    }
+    if (!IsValidApiKey(config.apiKey)) {
+        InvalidParam("restart_required.api_key", "api_key must not contain control characters or exceed 512 bytes");
     }
     if (config.asrMaxSeq < 32 || config.asrMaxSeq > 262144) {
         InvalidParam("restart_required.asr_max_seq", "asr_max_seq must be in 32..262144");
@@ -410,7 +491,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("restart_required")) {
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
-            "model", "backend", "kv_type", "host", "port", "enable_webui", "log_file",
+            "model", "backend", "kv_type", "host", "port", "cors_origin", "api_key",
+            "enable_webui", "log_file",
             "asr_model", "tts_model", "yolo_model", "asr_max_seq", "tts_max_seq",
             "context", "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
             "mtp", "mtp_max_context", "warmup", "memory_sample_ms",
@@ -437,6 +519,18 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             target.restartRequired.port = static_cast<uint16_t>(
                 RequireUnsignedRange(rr["port"], "restart_required.port", 1, 65535));
             if (presence) presence->port = true;
+        }
+        if (rr.isMember("cors_origin")) {
+            target.restartRequired.corsOrigin = RequireString(rr["cors_origin"], "restart_required.cors_origin", false, 512);
+            if (presence) presence->corsOrigin = true;
+        }
+        if (rr.isMember("api_key")) {
+            auto key = RequireString(rr["api_key"], "restart_required.api_key", true, 512);
+            if (!IsValidApiKey(key)) {
+                InvalidParam("restart_required.api_key", "api_key must not contain control characters or exceed 512 bytes");
+            }
+            target.restartRequired.apiKey = std::move(key);
+            if (presence) presence->apiKey = true;
         }
         if (rr.isMember("enable_webui")) {
             target.restartRequired.enableWebUi = RequireBool(rr["enable_webui"], "restart_required.enable_webui");
@@ -626,6 +720,8 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["kv_type"] = config.kvType;
     value["host"] = config.host;
     value["port"] = Json::UInt(config.port);
+    value["cors_origin"] = config.corsOrigin;
+    value["api_key"] = config.apiKey;
     value["enable_webui"] = config.enableWebUi;
     value["log_file"] = config.logFile;
     value["asr_model"] = config.asrModel;
@@ -660,6 +756,18 @@ Json::Value ToJson(const PersistentServerConfig& config) {
     return value;
 }
 
+namespace {
+
+Json::Value ToRedactedApiConfigJson(const PersistentServerConfig& config) {
+    Json::Value value = ToJson(config);
+    auto& rr = value["restart_required"];
+    rr["api_key_configured"] = !config.restartRequired.apiKey.empty();
+    rr.removeMember("api_key");
+    return value;
+}
+
+} // namespace
+
 Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
                                   bool persistentLoaded,
                                   bool restartPending,
@@ -671,8 +779,8 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
     value["config_path"] = configPath.u8string();
     value["persistent_loaded"] = persistentLoaded;
     value["restart_pending"] = restartPending;
-    value["active"] = ToJson(active);
-    value["saved"] = ToJson(saved);
+    value["active"] = ToRedactedApiConfigJson(active);
+    value["saved"] = ToRedactedApiConfigJson(saved);
     Json::Value limits(Json::objectValue);
     limits["max_new_tokens_ceiling"] = Json::UInt(maxNewTokensCeiling);
     limits["context_tokens"] = Json::UInt(contextTokens);
@@ -703,6 +811,8 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.kvType = options.configuredKvType;
     config.host = options.host;
     config.port = options.port;
+    config.corsOrigin = options.corsOrigin;
+    config.apiKey = options.apiKey;
     config.enableWebUi = options.enableWebUi;
     config.logFile = options.logFile.u8string();
     config.asrModel = options.asrModelDirectory.u8string();
@@ -782,6 +892,27 @@ bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, Confi
     if (name == "--no-webui") { options.enableWebUi = false; cliProvided.enableWebUi = true; return true; }
     if (name == "--no-warmup") { options.warmup = false; cliProvided.warmup = true; return true; }
     if (name == "--open") { options.openBrowser = true; return true; }
+    return false;
+}
+
+bool TryApplyValueCliFlag(std::string_view name, std::string_view value,
+                          ServerOptions& options, ConfigPresence& cliProvided) {
+    if (name == "--cors-origin") {
+        if (!IsValidCorsOrigin(value)) {
+            throw std::invalid_argument("Invalid --cors-origin");
+        }
+        options.corsOrigin = std::string(value);
+        cliProvided.corsOrigin = true;
+        return true;
+    }
+    if (name == "--api-key") {
+        if (!IsValidApiKey(value)) {
+            throw std::invalid_argument("Invalid --api-key");
+        }
+        options.apiKey = std::string(value);
+        cliProvided.apiKey = true;
+        return true;
+    }
     return false;
 }
 

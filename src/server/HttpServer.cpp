@@ -868,6 +868,7 @@ public:
         value["stream_buffer_bytes"] = Json::UInt64(options.streamBufferBytes);
         value["memory_sample_ms"] = Json::Int64(options.memorySampleInterval.count());
         value["restart_pending"] = restartPending;
+        value["auth_required"] = !options.apiKey.empty();
         value["config_path"] = options.configFile.u8string();
         value["prefix_cache"]["enabled"] = options.reuseSessions;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
@@ -1794,23 +1795,50 @@ int RunHttpServer(const ServerOptions& options,
         if (request->version() != drogon::Version::kHttp11 || !request->getHeader("upgrade").empty()) {
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
+        if (request->method() == drogon::Options) {
+            auto response = drogon::HttpResponse::newHttpResponse();
+            response->setStatusCode(drogon::k204NoContent);
+            response->addHeader("Cache-Control", "no-store");
+            reply(response);
+            return;
+        }
         const auto& path = request->path();
-        const bool allowWebUiPath = service->options.enableWebUi &&
-            (IsWebUiPath(path) || path == "/api/config" || path == "/api/logs" || path == "/api/restart");
+        const bool allowWebUiAsset = service->options.enableWebUi && IsWebUiPath(path);
+        const bool allowWebUiApi = service->options.enableWebUi &&
+            (path == "/api/config" || path == "/api/logs" || path == "/api/restart");
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/speech" || path == "/v1/vision/detections";
         if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
-            !allowMediaPath && !allowWebUiPath) {
+            !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
+        }
+        if (!service->options.apiKey.empty()) {
+            const bool isPublicPath = (path == "/health") || allowWebUiAsset;
+            if (!isPublicPath) {
+                const std::string authHeader = request->getHeader("authorization");
+                if (!IsAuthorizedBearerHeader(authHeader, service->options.apiKey)) {
+                    auto response = JsonResponse(
+                        ApiError(401, "invalid_api_key", "Invalid or missing API key").ToJson(), 401);
+                    response->addHeader("WWW-Authenticate", "Bearer realm=\"AilaServer\"");
+                    reply(response);
+                    return;
+                }
+            }
         }
         next();
     });
-    app.registerPreSendingAdvice([](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& response) {
+    app.registerPreSendingAdvice([service](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& response) {
         // Drogon 1.9.11 skips asyncStreamCallback when its internal close flag
         // is true. Own the final close in RequestRun, including callers that
         // explicitly send Connection: close; advertise that ownership on wire.
         response->setCloseConnection(!response->asyncStreamCallback());
         response->addHeader("Connection", "close");
+        if (IsCorsEnabled(service->options.corsOrigin)) {
+            response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
+            response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+            response->addHeader("Access-Control-Max-Age", "86400");
+        }
     });
     app.registerHandler("/health", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         auto report = service->Report();

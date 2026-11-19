@@ -33,6 +33,8 @@ struct ServerOptions {
     std::string configuredKvType = "auto";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
+    std::string corsOrigin = "*";
+    std::string apiKey;
     bool enableWebUi = true;
     bool openBrowser = false;
     uint32_t maxSessions = 4;

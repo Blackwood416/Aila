@@ -8,6 +8,7 @@
   const STORAGE_VIEW = 'aila.viewMode.v1';
   const STORAGE_GRID_COUNT = 'aila.gridCount.v1';
   const STORAGE_SEND_MODE = 'aila.sendKeyMode.v1';
+  const STORAGE_API_KEY = 'aila.apiKey.v1';
 
   const DEFAULT_SETTINGS = {
     systemPrompt: '',
@@ -49,9 +50,12 @@
       defaultTemperature: 0.6,
       prefillChunkSize: 512,
       restartPending: false,
+      authRequired: false,
       status: 'connecting',
       activeRequests: 0,
     },
+    apiKey: '',
+    authPromptDismissed: false,
     configData: null,
     activeStreams: new Map(), // sessionId -> { abortController, assistantMsg, thinkTimer }
     editIndex: null,
@@ -83,6 +87,75 @@
   function uid() {
     return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   }
+
+  function updateAuthUi() {
+    const btn = $('auth-btn');
+    const dot = $('auth-btn-dot');
+    if (dot) {
+      dot.classList.toggle('hidden', !(state.server.authRequired && !state.apiKey));
+    }
+    if (btn) {
+      btn.classList.toggle('btn-active', Boolean(state.apiKey));
+    }
+  }
+
+  function openAuthModal(open, opts = {}) {
+    const modal = $('auth-modal');
+    if (!modal) return;
+    modal.classList.toggle('hidden', !open);
+    if (!open) {
+      if (opts.dismissed) state.authPromptDismissed = true;
+      return;
+    }
+    const input = $('auth-key-input');
+    if (input) {
+      input.value = state.apiKey || '';
+      setTimeout(() => { input.focus(); input.select(); }, 20);
+    }
+    const banner = $('auth-modal-banner');
+    if (banner) {
+      if (opts.reason === 'unauthorized') {
+        banner.className = 'config-banner err';
+        banner.textContent = t('authUnauthorizedBanner');
+      } else if (state.server.authRequired) {
+        banner.className = 'config-banner warn';
+        banner.textContent = t('authRequiredBanner');
+      } else {
+        banner.className = 'config-banner';
+        banner.textContent = t('authNotRequiredBanner');
+      }
+    }
+  }
+
+  async function apiFetch(url, init = {}) {
+    const fetchInit = (init && typeof init === 'object') ? { ...init } : {};
+    const skipAuthPrompt = Boolean(fetchInit.skipAuthPrompt);
+    delete fetchInit.skipAuthPrompt;
+    const isProtectedUrl = typeof url === 'string' && (url.startsWith('/v1/') || url.startsWith('/api/'));
+    if (isProtectedUrl && state.apiKey) {
+      const headers = new Headers(fetchInit.headers || {});
+      if (!headers.has('Authorization')) {
+        headers.set('Authorization', 'Bearer ' + state.apiKey);
+      }
+      fetchInit.headers = headers;
+    }
+    const resp = await fetch(url, fetchInit);
+    if (resp.status === 401) {
+      state.server.authRequired = true;
+      updateAuthUi();
+      if (!skipAuthPrompt) {
+        openAuthModal(true, { reason: 'unauthorized' });
+      }
+    }
+    return resp;
+  }
+
+  window.AilaAuth = {
+    apiFetch,
+    getApiKey: () => state.apiKey,
+    isAuthRequired: () => Boolean(state.server.authRequired),
+    openAuthModal: (opts) => openAuthModal(true, opts),
+  };
 
   function isSessionStreaming(sessionId) {
     return Boolean(sessionId && state.activeStreams.has(sessionId));
@@ -219,6 +292,7 @@
         if (m.thinkExpanded !== undefined) copy.thinkExpanded = Boolean(m.thinkExpanded);
         if (m.usage) copy.usage = JSON.parse(JSON.stringify(m.usage));
         if (m.error) copy.error = String(m.error);
+        if (m.errorInfo && typeof m.errorInfo === 'object') copy.errorInfo = { ...m.errorInfo };
         if (m.stopped) copy.stopped = true;
       }
       return copy;
@@ -552,12 +626,23 @@
     }
 
     const errEl = bubble.querySelector(':scope > .msg-error');
-    if (msg.error) {
+    if (msg.error || msg.errorInfo) {
       errEl.classList.remove('hidden');
-      if (errEl.textContent !== msg.error) errEl.textContent = msg.error;
+      const errKey = lang + ':' + JSON.stringify(msg.errorInfo || msg.error);
+      if (errEl._errKey !== errKey) {
+        errEl._errKey = errKey;
+        if (window.AilaExtras && typeof window.AilaExtras.renderFriendlyErrorHtml === 'function') {
+          errEl.innerHTML = window.AilaExtras.renderFriendlyErrorHtml(msg.errorInfo || { message: msg.error, context: 'chat' });
+        } else {
+          errEl.textContent = msg.error || '';
+        }
+      }
     } else {
       errEl.classList.add('hidden');
-      if (errEl.textContent) errEl.textContent = '';
+      if (errEl._errKey) {
+        errEl._errKey = '';
+        errEl.innerHTML = '';
+      }
     }
 
     const ttsState = msg.id ? state.ttsRuntime.get(msg.id) : null;
@@ -1315,7 +1400,7 @@
     };
 
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await apiFetch('/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildPayload(history)),
@@ -1323,6 +1408,9 @@
       });
 
       if (!resp.ok) {
+        if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+          throw await window.AilaExtras.buildErrorFromResponse(resp, 'chat');
+        }
         let msg = 'HTTP ' + resp.status;
         try {
           const errJson = await resp.json();
@@ -1350,7 +1438,13 @@
           if (data === '[DONE]') { streamDone = true; break; }
           let chunk;
           try { chunk = JSON.parse(data); } catch { continue; }
-          if (chunk.error) throw new Error(chunk.error.message || 'Inference failed');
+          if (chunk.error) {
+            const sseErr = new Error(chunk.error.message || 'Inference failed');
+            sseErr.apiCode = chunk.error.code || '';
+            sseErr.rawMessage = chunk.error.message || 'Inference failed';
+            sseErr.errorContext = 'chat';
+            throw sseErr;
+          }
           if (chunk.usage) assistantMsg.usage = chunk.usage;
           const choice = chunk.choices && chunk.choices[0];
           if (!choice || !choice.delta) continue;
@@ -1380,6 +1474,10 @@
     } catch (err) {
       if (err && err.name === 'AbortError') {
         assistantMsg.stopped = true;
+      } else if (window.AilaExtras && typeof window.AilaExtras.errorToInfo === 'function') {
+        const errInfo = window.AilaExtras.errorToInfo(err, 'chat');
+        assistantMsg.errorInfo = errInfo;
+        assistantMsg.error = window.AilaExtras.formatFriendlyError(errInfo).summary;
       } else {
         assistantMsg.error = (err && err.message) ? err.message : 'Request failed';
       }
@@ -1797,7 +1895,7 @@
     const box = $('init-logs-box');
     if (!box || !state.initUi.active || state.initUi.restarting) return;
     try {
-      const resp = await fetch('/api/logs?limit=25');
+      const resp = await apiFetch('/api/logs?limit=25', { skipAuthPrompt: true });
       if (!resp.ok) return;
       const data = await resp.json();
       const entries = Array.isArray(data.entries) ? data.entries : [];
@@ -1862,6 +1960,8 @@
       }
       state.server.activeRequests = Number(data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
+      state.server.authRequired = Boolean(data.auth_required);
+      updateAuthUi();
       if (window.AilaExtras) window.AilaExtras.onHealthUpdate(data);
       if (!state.initUi.restarting) {
         const isInit = data.status === 'initializing' || data.initializing === true;
@@ -1870,9 +1970,20 @@
           else renderInitOverlay(data);
         } else if (state.initUi.active) {
           showInitOverlay(false);
-          loadModelInfo();
-          loadServerConfig(false);
+          loadModelInfo(true);
+          loadServerConfig(false, true);
         }
+      }
+      if (
+        state.server.authRequired &&
+        !state.apiKey &&
+        !state.authPromptDismissed &&
+        !state.initUi.active &&
+        !state.initUi.restarting &&
+        $('auth-modal') &&
+        $('auth-modal').classList.contains('hidden')
+      ) {
+        openAuthModal(true, { reason: 'required' });
       }
       if (prevTts !== state.modalities.tts || prevAsr !== state.modalities.asr || prevLlm !== state.modalities.llm) {
         if (state.viewMode === 'single') renderSingleMessages(true);
@@ -1920,9 +2031,10 @@
     state.healthTimer = setInterval(refreshHealth, intervalMs);
   }
 
-  async function loadModelInfo() {
+  async function loadModelInfo(skipAuthPrompt = false) {
     try {
-      const resp = await fetch('/v1/models');
+      const resp = await apiFetch('/v1/models', { skipAuthPrompt });
+      if (!resp.ok) return;
       const data = await resp.json();
       const first = data && Array.isArray(data.data) ? data.data[0] : null;
       if (first) {
@@ -1966,11 +2078,20 @@
     const banner = $('config-banner');
     if (!message) {
       banner.className = 'config-banner hidden';
-      banner.textContent = '';
+      banner.innerHTML = '';
       return;
     }
     banner.className = 'config-banner ' + kind;
-    banner.textContent = message;
+    if (
+      kind === 'err' &&
+      typeof message === 'object' &&
+      window.AilaExtras &&
+      typeof window.AilaExtras.renderFriendlyErrorHtml === 'function'
+    ) {
+      banner.innerHTML = window.AilaExtras.renderFriendlyErrorHtml(message);
+    } else {
+      banner.textContent = String(message);
+    }
   }
 
   function cfgInputField(section, key, type, labelKey, hintText, activeVal, savedVal, attrs = {}) {
@@ -2046,6 +2167,26 @@
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
+      cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? '*', savRr.cors_origin ?? '*') +
+      (() => {
+        const actConf = Boolean(actRr.api_key_configured);
+        const savConf = Boolean(savRr.api_key_configured);
+        const pending = savConf !== actConf;
+        const badgeCls = savConf ? 'badge-ok' : '';
+        const badgeLbl = t(savConf ? 'cfgApiKeyConfigured' : 'cfgApiKeyUnset');
+        const ph = t(savConf ? 'cfgApiKeyKeepPlaceholder' : 'cfgApiKeyNewPlaceholder');
+        return '<div class="config-field' + (pending ? ' is-pending' : '') + '">' +
+          '<div class="config-field-head"><span>' + esc(t('cfgApiKey')) + '</span>' +
+          '<div style="display:flex;align-items:center;gap:6px;">' +
+          '<span id="cfg-api-key-status" class="badge ' + badgeCls + '">' + esc(badgeLbl) + '</span>' +
+          (pending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
+          '</div></div>' +
+          '<div class="cfg-secret-row">' +
+          '<input id="cfg-restart_required-api_key" type="password" autocomplete="new-password" data-configured="' + (savConf ? '1' : '0') + '" data-clear="0" placeholder="' + esc(ph) + '">' +
+          '<button id="cfg-api-key-clear-btn" class="btn btn-ghost btn-xs" type="button">' + esc(t('cfgApiKeyClearBtn')) + '</button>' +
+          '</div>' +
+          '<div id="cfg-api-key-hint" class="config-field-hint">' + esc(t('cfgApiKeyHint')) + '</div></div>';
+      })() +
       cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
       cfgInputField('restart_required', 'log_file', 'text', 'cfgLogFile', t('cfgLogFileHint'), actRr.log_file || '', savRr.log_file || '') +
       cfgInputField('restart_required', 'asr_model', 'text', 'cfgAsrModel', t('cfgAsrModelHint'), actRr.asr_model || '', savRr.asr_model || '') +
@@ -2074,13 +2215,17 @@
     $('config-form-body').innerHTML = html;
   }
 
-  async function loadServerConfig(showErrors = false) {
+  async function loadServerConfig(showErrors = false, skipAuthPrompt = false) {
     try {
-      const resp = await fetch('/api/config');
-      const data = await resp.json();
+      const resp = await apiFetch('/api/config', { skipAuthPrompt });
       if (!resp.ok) {
-        throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+        if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+          throw await window.AilaExtras.buildErrorFromResponse(resp, 'config');
+        }
+        const errData = await resp.json().catch(() => null);
+        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
       }
+      const data = await resp.json();
       applyConfigSnapshot(data);
       if (window.AilaExtras) window.AilaExtras.onConfigLoaded(data);
       if (!$('config-modal').classList.contains('hidden')) {
@@ -2089,7 +2234,11 @@
       return true;
     } catch (err) {
       if (showErrors) {
-        showConfigBanner('err', t('configLoadFailed', { err: err.message || String(err) }));
+        if (window.AilaExtras && typeof window.AilaExtras.errorToInfo === 'function') {
+          showConfigBanner('err', window.AilaExtras.errorToInfo(err, 'config'));
+        } else {
+          showConfigBanner('err', t('configLoadFailed', { err: err.message || String(err) }));
+        }
       }
       return false;
     }
@@ -2131,6 +2280,14 @@
         payload[section][key] = input.value;
       }
     }
+    const apiKeyInput = $('cfg-restart_required-api_key');
+    if (apiKeyInput) {
+      if (apiKeyInput.value.length > 0) {
+        payload.restart_required.api_key = apiKeyInput.value;
+      } else if (apiKeyInput.dataset.clear === '1') {
+        payload.restart_required.api_key = '';
+      }
+    }
     if (window.AilaExtras) window.AilaExtras.collectConfigExtra(payload);
     return payload;
   }
@@ -2143,16 +2300,19 @@
     saveBtn.disabled = true;
     saveBtn.textContent = t('configSaving');
     try {
-      const resp = await fetch('/api/config', {
+      const resp = await apiFetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await resp.json();
       if (!resp.ok) {
-        const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
-        throw new Error(msg);
+        if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+          throw await window.AilaExtras.buildErrorFromResponse(resp, 'config');
+        }
+        const errData = await resp.json().catch(() => null);
+        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
       }
+      const data = await resp.json();
       applyConfigSnapshot(data);
       if (window.AilaExtras) window.AilaExtras.onConfigLoaded(data);
       renderConfigModal();
@@ -2167,7 +2327,11 @@
         3200
       );
     } catch (err) {
-      showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+      if (window.AilaExtras && typeof window.AilaExtras.errorToInfo === 'function') {
+        showConfigBanner('err', window.AilaExtras.errorToInfo(err, 'config'));
+      } else {
+        showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+      }
     } finally {
       saveBtn.disabled = false;
       saveBtn.textContent = t('configSave');
@@ -2185,15 +2349,21 @@
     restartBtn.disabled = true;
     restartBtn.textContent = t('configRestarting');
     try {
-      const resp = await fetch('/api/restart', {
+      const resp = await apiFetch('/api/restart', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!resp.ok) {
+        if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+          throw await window.AilaExtras.buildErrorFromResponse(resp, 'config');
+        }
+        const errData = await resp.json().catch(() => null);
+        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
+      }
       const data = await resp.json().catch(() => null);
-      if (!resp.ok || !data || !data.restarting) {
-        const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
-        throw new Error(msg);
+      if (!data || !data.restarting) {
+        throw new Error('Invalid restart response');
       }
       const targetPort = Number(data.port) || state.server.port || 8080;
       const targetUrl = window.location.protocol + '//' + window.location.hostname + ':' + targetPort;
@@ -2231,7 +2401,11 @@
       openConfigModal(true);
       showConfigBanner('err', t('restartTimeoutErr', { url: targetUrl }));
     } catch (err) {
-      showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+      if (window.AilaExtras && typeof window.AilaExtras.errorToInfo === 'function') {
+        showConfigBanner('err', window.AilaExtras.errorToInfo(err, 'config'));
+      } else {
+        showConfigBanner('err', t('configSaveFailed', { err: err.message || String(err) }));
+      }
     } finally {
       saveBtn.disabled = false;
       restartBtn.disabled = false;
@@ -2273,15 +2447,20 @@
     const nonStreamJson = JSON.stringify({ ...commonBody, stream: false }, null, 2);
     const streamJson = JSON.stringify({ ...commonBody, stream: true, stream_options: { include_usage: true } }, null, 2);
 
+    const authReq = Boolean(state.server.authRequired);
+    const curlAuth = authReq ? '  -H "Authorization: Bearer YOUR_API_KEY" \\\n' : '';
+
     const curlCode =
       '# 1. Health & telemetry check\n' +
       'curl -s "' + baseUrl + '/health"\n\n' +
       '# 2. Non-streaming chat completion\n' +
       'curl -s "' + baseUrl + '/v1/chat/completions" \\\n' +
+      curlAuth +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'' + nonStreamJson.replace(/'/g, "'\\''") + '\'\n\n' +
       '# 3. Streaming SSE chat completion\n' +
       'curl -N "' + baseUrl + '/v1/chat/completions" \\\n' +
+      curlAuth +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'' + streamJson.replace(/'/g, "'\\''") + '\'';
 
@@ -2298,7 +2477,7 @@
       'from openai import OpenAI\n\n' +
       'client = OpenAI(\n' +
       '    base_url=' + JSON.stringify(baseUrl + '/v1') + ',\n' +
-      '    api_key="aila-local",\n' +
+      '    api_key=' + JSON.stringify(authReq ? 'YOUR_API_KEY' : 'aila-local') + ',\n' +
       ')\n\n' +
       'stream = client.chat.completions.create(\n' +
       '    model=' + JSON.stringify(model) + ',\n' +
@@ -2324,10 +2503,14 @@
       '    if chunk.usage:\n' +
       '        print("\\nUsage:", chunk.usage)\n';
 
+    const jsHeaders = authReq
+      ? '{ "Content-Type": "application/json", "Authorization": "Bearer YOUR_API_KEY" }'
+      : '{ "Content-Type": "application/json" }';
+
     const jsCode =
       'const resp = await fetch(' + JSON.stringify(baseUrl + '/v1/chat/completions') + ', {\n' +
       '  method: "POST",\n' +
-      '  headers: { "Content-Type": "application/json" },\n' +
+      '  headers: ' + jsHeaders + ',\n' +
       '  body: JSON.stringify(' + streamJson.replace(/\n/g, '\n  ') + '),\n' +
       '});\n' +
       'if (!resp.ok) throw new Error(await resp.text());\n\n' +
@@ -2353,7 +2536,7 @@
       '  }\n' +
       '}\n';
 
-    const mm = window.AilaExtras ? window.AilaExtras.buildMultimodalExamples(baseUrl) : { curl: '', python: '', js: '' };
+    const mm = window.AilaExtras ? window.AilaExtras.buildMultimodalExamples(baseUrl, authReq) : { curl: '', python: '', js: '' };
     return { curl: curlCode + mm.curl, python: pyCode + mm.python, js: jsCode + mm.js };
   }
 
@@ -2374,6 +2557,7 @@
       state.server.modelId,
       state.server.contextLength,
       state.server.maxCompletionTokens,
+      state.server.authRequired,
       state.settings,
     ]);
     if (bodyEl._apiRenderKey === key) return;
@@ -2396,6 +2580,12 @@
       '<div class="api-bind-note' + (isLoopback ? '' : ' ok') + '">' +
       esc(isLoopback ? t('apiBindLoopbackNote', { addr, port }) : t('apiBindPublicNote', { addr, port })) +
       '</div>' +
+      (state.server.authRequired
+        ? '<div class="api-url-bar" style="margin-top:4px;">' +
+          '<span style="font-size:12px;">' + esc(t('apiAuthRequiredNote')) + '</span>' +
+          '<button id="api-open-auth-btn" class="btn btn-sm" type="button">' + esc(t('apiAuthOpenBtn')) + '</button>' +
+          '</div>'
+        : '') +
       '</section>';
 
     html += '<section class="api-section">' +
@@ -2457,11 +2647,15 @@
         if (res && res.file) {
           const fd = new FormData();
           fd.append('file', res.file, res.file.name || 'mic-recording.wav');
-          const resp = await fetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
-          const data = await resp.json().catch(() => null);
+          const resp = await apiFetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
           if (!resp.ok) {
-            throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+            if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+              throw await window.AilaExtras.buildErrorFromResponse(resp, 'asr');
+            }
+            const errData = await resp.json().catch(() => null);
+            throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
           }
+          const data = await resp.json().catch(() => null);
           const recognized = String((data && data.text) || '').trim();
           if (recognized) {
             const input = $('prompt-input');
@@ -2473,7 +2667,12 @@
           }
         }
       } catch (err) {
-        window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+        if (window.AilaExtras && typeof window.AilaExtras.formatFriendlyError === 'function') {
+          const f = window.AilaExtras.formatFriendlyError(window.AilaExtras.errorToInfo(err, 'asr'));
+          showToast(f.summary + (f.hint ? ' — ' + f.hint : ''), 'err', 4500);
+        } else {
+          window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+        }
       } finally {
         state.micBusy = false;
         updateComposerMicUi();
@@ -2525,12 +2724,15 @@
     if (state.viewMode === 'single') renderSingleMessages(true);
     else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
     try {
-      const resp = await fetch('/v1/audio/speech', {
+      const resp = await apiFetch('/v1/audio/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: text, response_format: 'wav' }),
       });
       if (!resp.ok) {
+        if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
+          throw await window.AilaExtras.buildErrorFromResponse(resp, 'tts');
+        }
         const errData = await resp.json().catch(() => null);
         throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
       }
@@ -2538,11 +2740,16 @@
       const url = URL.createObjectURL(blob);
       state.ttsRuntime.set(msg.id, { url, loading: false, open: true, error: '' });
     } catch (err) {
+      let errText = t('ttsMsgErrorFmt', { err: err.message || String(err) });
+      if (window.AilaExtras && typeof window.AilaExtras.formatFriendlyError === 'function') {
+        const f = window.AilaExtras.formatFriendlyError(window.AilaExtras.errorToInfo(err, 'tts'));
+        errText = f.summary + (f.hint ? ' — ' + f.hint : '');
+      }
       state.ttsRuntime.set(msg.id, {
         url: '',
         loading: false,
         open: true,
-        error: t('ttsMsgErrorFmt', { err: err.message || String(err) }),
+        error: errText,
       });
     }
     if (state.viewMode === 'single') renderSingleMessages(true);
@@ -2985,6 +3192,10 @@
         setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
         return;
       }
+      if (e.target.closest('#api-open-auth-btn')) {
+        openAuthModal(true, { reason: state.server.authRequired ? 'required' : 'manual' });
+        return;
+      }
       const copyCodeBtn = e.target.closest('.copy-code-btn');
       if (copyCodeBtn) {
         const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
@@ -3004,8 +3215,83 @@
     $('config-save-btn').addEventListener('click', saveServerConfig);
     if ($('config-save-restart-btn')) $('config-save-restart-btn').addEventListener('click', saveAndRestartServer);
     $('config-modal').addEventListener('click', (e) => {
-      if (e.target === $('config-modal')) openConfigModal(false);
+      if (e.target === $('config-modal')) { openConfigModal(false); return; }
+      if (e.target.closest('#cfg-api-key-clear-btn')) {
+        const inp = $('cfg-restart_required-api_key');
+        if (inp) {
+          inp.value = '';
+          inp.dataset.clear = '1';
+          const statusBadge = $('cfg-api-key-status');
+          if (statusBadge) {
+            statusBadge.className = 'badge badge-warn';
+            statusBadge.textContent = t('cfgApiKeyWillClear');
+          }
+        }
+      }
     });
+    $('config-modal').addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'cfg-restart_required-api_key' && e.target.value.length > 0) {
+        e.target.dataset.clear = '0';
+        const statusBadge = $('cfg-api-key-status');
+        if (statusBadge) {
+          statusBadge.className = 'badge badge-warn';
+          statusBadge.textContent = t('cfgPendingTag');
+        }
+      }
+    });
+
+    if ($('auth-btn')) {
+      $('auth-btn').addEventListener('click', () => openAuthModal(true, { reason: state.server.authRequired ? 'required' : 'manual' }));
+    }
+    if ($('auth-close-btn')) {
+      $('auth-close-btn').addEventListener('click', () => openAuthModal(false, { dismissed: true }));
+    }
+    if ($('auth-modal')) {
+      $('auth-modal').addEventListener('click', (e) => {
+        if (e.target === $('auth-modal')) openAuthModal(false, { dismissed: true });
+      });
+    }
+    const submitAuthKey = async () => {
+      const inp = $('auth-key-input');
+      const nextKey = (inp ? inp.value : '').trim();
+      state.apiKey = nextKey;
+      state.authPromptDismissed = false;
+      try {
+        if (nextKey) localStorage.setItem(STORAGE_API_KEY, nextKey);
+        else localStorage.removeItem(STORAGE_API_KEY);
+      } catch { /* ignore */ }
+      openAuthModal(false);
+      updateAuthUi();
+      showToast(t(nextKey ? 'authSavedToast' : 'authClearedToast'), nextKey ? 'ok' : 'info');
+      await refreshHealth();
+      if (!state.initUi.active) {
+        await loadServerConfig(!$('config-modal').classList.contains('hidden'), true);
+        await loadModelInfo(true);
+      }
+      if (!$('api-modal').classList.contains('hidden')) renderApiModal();
+      if (window.AilaExtras && $('logs-modal') && !$('logs-modal').classList.contains('hidden')) {
+        window.AilaExtras.openLogsModal(true);
+      }
+    };
+    if ($('auth-save-btn')) $('auth-save-btn').addEventListener('click', submitAuthKey);
+    if ($('auth-clear-btn')) {
+      $('auth-clear-btn').addEventListener('click', () => {
+        state.apiKey = '';
+        if ($('auth-key-input')) $('auth-key-input').value = '';
+        try { localStorage.removeItem(STORAGE_API_KEY); } catch { /* ignore */ }
+        updateAuthUi();
+        if (!$('api-modal').classList.contains('hidden')) renderApiModal();
+        showToast(t('authClearedToast'), 'info');
+      });
+    }
+    if ($('auth-key-input')) {
+      $('auth-key-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          submitAuthKey();
+        }
+      });
+    }
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.isComposing) return;
@@ -3020,6 +3306,7 @@
         return;
       }
       const openModals = [
+        { id: 'auth-modal', close: () => openAuthModal(false, { dismissed: true }) },
         { id: 'media-modal', close: () => window.AilaExtras && window.AilaExtras.openMediaModal(false) },
         { id: 'logs-modal', close: () => window.AilaExtras && window.AilaExtras.openLogsModal(false) },
         { id: 'api-modal', close: () => openApiModal(false) },
@@ -3081,6 +3368,8 @@
     try {
       const savedSendMode = localStorage.getItem(STORAGE_SEND_MODE);
       if (savedSendMode === 'enter' || savedSendMode === 'ctrl-enter') state.sendKeyMode = savedSendMode;
+      const savedApiKey = localStorage.getItem(STORAGE_API_KEY);
+      if (savedApiKey) state.apiKey = savedApiKey;
     } catch { /* ignore */ }
 
     if (!state.sessions.length) createSession(true);
@@ -3089,14 +3378,16 @@
       window.AilaExtras.init({
         getConfigData: () => state.configData,
         showConfigBanner,
+        apiFetch,
       });
     }
     syncSettingsInputs();
+    updateAuthUi();
     renderAll();
     await refreshHealth();
-    await loadServerConfig(false);
+    await loadServerConfig(false, true);
     if (!state.initUi.active) {
-      await loadModelInfo();
+      await loadModelInfo(true);
     }
     updateModelUi();
     scheduleHealthPoll();

@@ -7,6 +7,159 @@
 
   let hostCtx = null;
 
+  function doFetch(url, init) {
+    if (hostCtx && typeof hostCtx.apiFetch === 'function') {
+      return hostCtx.apiFetch(url, init);
+    }
+    if (window.AilaAuth && typeof window.AilaAuth.apiFetch === 'function') {
+      return window.AilaAuth.apiFetch(url, init);
+    }
+    return fetch(url, init);
+  }
+
+  // ---------- Friendly Actionable Error Mapping ----------
+  function formatFriendlyError(input) {
+    const info = (input && typeof input === 'object')
+      ? input
+      : { message: String(input || '') };
+    const status = Number(info.status ?? info.httpStatus ?? 0) || 0;
+    const code = String(info.code || info.apiCode || '').trim();
+    const message = String(info.message || info.rawMessage || '').trim();
+    const context = String(info.context || info.errorContext || '').trim().toLowerCase();
+    const lcCode = code.toLowerCase();
+    const lcMsg = message.toLowerCase();
+
+    const rawParts = [];
+    if (status > 0) rawParts.push('HTTP ' + status);
+    if (code) rawParts.push(code);
+    const rawPrefix = rawParts.length ? ('[' + rawParts.join(' / ') + '] ') : '';
+    const raw = rawPrefix + (message || (status > 0 ? ('HTTP ' + status) : 'Unknown error'));
+
+    let summary = '';
+    let hint = '';
+
+    if (status === 401 || lcCode === 'invalid_api_key' || lcMsg.includes('invalid or missing api key')) {
+      summary = t('err401Summary');
+      hint = t('err401Hint');
+    } else if (
+      status === 413 ||
+      lcCode === 'payload_too_large' ||
+      lcCode === 'request_too_large' ||
+      lcCode === 'prompt_too_large' ||
+      /max_body_bytes|byte limit|exceeds maximum allowed size|too large|body exceeds/.test(lcMsg)
+    ) {
+      summary = t('err413Summary');
+      hint = t('err413Hint');
+    } else if (
+      lcCode === 'context_length_exceeded' ||
+      lcCode === 'context_overflow' ||
+      /context_overflow|exceeds.*context|do not fit.*context|exceeds the session capacity/.test(lcMsg)
+    ) {
+      summary = t('errCtxSummary');
+      hint = t('errCtxHint');
+    } else if (status === 429 || lcCode === 'server_busy') {
+      summary = t('err429Summary');
+      hint = t('err429Hint');
+    } else if (lcCode === 'server_initializing' || (status === 503 && /still loading|initializing/.test(lcMsg))) {
+      summary = t('errInitSummary');
+      hint = t('errInitHint');
+    } else if (lcCode === 'model_not_loaded' || (status === 503 && /not loaded|no .* model is loaded/.test(lcMsg))) {
+      let mod = 'LLM';
+      let field = 'model';
+      let flag = '--model';
+      if (context === 'asr' || lcMsg.includes('asr') || lcMsg.includes('--asr-model')) {
+        mod = 'ASR'; field = 'asr_model'; flag = '--asr-model';
+      } else if (context === 'tts' || lcMsg.includes('tts') || lcMsg.includes('--tts-model')) {
+        mod = 'TTS'; field = 'tts_model'; flag = '--tts-model';
+      } else if (context === 'yolo' || lcMsg.includes('yolo') || lcMsg.includes('--yolo-model')) {
+        mod = 'YOLO'; field = 'yolo_model'; flag = '--yolo-model';
+      }
+      summary = t('errModelNotLoadedSummary', { modality: mod });
+      hint = t('errModelNotLoadedHint', { field, flag });
+    } else if (
+      status === 504 ||
+      lcCode === 'inference_timeout' ||
+      /timeout|timed out|stream_stall|stall/.test(lcMsg)
+    ) {
+      summary = t('errTimeoutSummary');
+      hint = t('errTimeoutHint');
+    } else if (
+      status === 415 ||
+      lcCode === 'unsupported_media_type' ||
+      /load_audio|decode|unsupported.*(media|audio|image|format)|invalid.*(wav|audio|image)/.test(lcMsg)
+    ) {
+      summary = t('errMediaFmtSummary');
+      hint = t('errMediaFmtHint');
+    } else if (
+      status === 0 && (
+        lcCode === 'network_error' ||
+        /failed to fetch|networkerror|network error|load failed|err_connection|econnrefused|fetch/.test(lcMsg)
+      )
+    ) {
+      summary = t('errNetworkSummary');
+      hint = t('errNetworkHint');
+    } else {
+      summary = message || t('errUnknownSummary');
+      hint = t('errUnknownHint');
+    }
+
+    return { summary, hint, raw };
+  }
+
+  function renderFriendlyErrorHtml(input) {
+    const formatted = formatFriendlyError(input);
+    const showRaw = Boolean(formatted.raw && formatted.raw !== formatted.summary);
+    return '<div class="friendly-err">' +
+      '<div class="friendly-err-summary">' + esc(formatted.summary) + '</div>' +
+      (formatted.hint ? '<div class="friendly-err-hint">' + esc(formatted.hint) + '</div>' : '') +
+      (showRaw
+        ? '<details class="friendly-err-raw"><summary>' + esc(t('errRawToggle')) + '</summary><pre class="mono">' + esc(formatted.raw) + '</pre></details>'
+        : '') +
+      '</div>';
+  }
+
+  async function buildErrorFromResponse(resp, context) {
+    let code = '';
+    let message = 'HTTP ' + resp.status;
+    try {
+      const text = await resp.text();
+      if (text) {
+        try {
+          const data = JSON.parse(text);
+          if (data && data.error) {
+            if (data.error.code) code = String(data.error.code);
+            if (data.error.message) message = String(data.error.message);
+          } else {
+            message = text.slice(0, 300);
+          }
+        } catch {
+          message = text.slice(0, 300);
+        }
+      }
+    } catch { /* ignore body read failure */ }
+    const err = new Error(message);
+    err.httpStatus = resp.status;
+    err.apiCode = code;
+    err.rawMessage = message;
+    err.errorContext = context || '';
+    return err;
+  }
+
+  function errorToInfo(err, context) {
+    if (err && typeof err === 'object' && !(err instanceof Error) && (err.status !== undefined || err.code !== undefined || err.message !== undefined)) {
+      return { ...err, context: err.context || context || '' };
+    }
+    if (err && typeof err === 'object') {
+      return {
+        status: Number(err.httpStatus ?? err.status ?? 0) || 0,
+        code: String(err.apiCode ?? err.code ?? ''),
+        message: String(err.rawMessage ?? err.message ?? err),
+        context: String(err.errorContext ?? err.context ?? context ?? ''),
+      };
+    }
+    return { status: 0, code: '', message: String(err || ''), context: context || '' };
+  }
+
   // ---------- Global Toast System ----------
   function showToast(message, kind = 'info', durationMs = 2400) {
     const container = $('toast-container');
@@ -416,7 +569,7 @@
 
   async function pollLogs() {
     try {
-      const resp = await fetch('/api/logs?since=' + encodeURIComponent(String(logState.latestSeq)) + '&limit=500');
+      const resp = await doFetch('/api/logs?since=' + encodeURIComponent(String(logState.latestSeq)) + '&limit=500');
       if (!resp.ok) return;
       const data = await resp.json();
       if (data.level) logState.serverLevel = data.level;
@@ -738,7 +891,7 @@
         '<button id="media-asr-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.asrBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.asrBusy ? 'asrRunning' : 'asrRunBtn')) + '</button></div>';
       if (mediaState.asrError) {
-        html += '<div class="config-banner err">' + esc(mediaState.asrError) + '</div>';
+        html += '<div class="config-banner err">' + (typeof mediaState.asrError === 'string' ? esc(mediaState.asrError) : renderFriendlyErrorHtml(mediaState.asrError)) + '</div>';
       }
       if (mediaState.asrResult) {
         html += '<div class="media-result-box">' +
@@ -795,7 +948,7 @@
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
       if (mediaState.ttsError) {
-        html += '<div class="config-banner err">' + esc(mediaState.ttsError) + '</div>';
+        html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
       }
       if (mediaState.ttsAudioUrl) {
         html += '<div class="media-result-box">' +
@@ -837,7 +990,7 @@
         : '') +
       '</div>';
     if (mediaState.yoloError) {
-      html += '<div class="config-banner err">' + esc(mediaState.yoloError) + '</div>';
+      html += '<div class="config-banner err">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
     }
     if (mediaState.yoloImageUrl) {
       html += '<div class="yolo-canvas-wrap"><canvas id="yolo-preview-canvas"></canvas></div>';
@@ -901,12 +1054,12 @@
     mediaState.asrError = '';
     renderMediaLab();
     try {
-      const resp = await fetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
+      const resp = await doFetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
+      if (!resp.ok) throw await buildErrorFromResponse(resp, 'asr');
       const data = await resp.json();
-      if (!resp.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
       mediaState.asrResult = data;
     } catch (err) {
-      mediaState.asrError = err.message || String(err);
+      mediaState.asrError = errorToInfo(err, 'asr');
     } finally {
       mediaState.asrBusy = false;
       renderMediaLab();
@@ -986,21 +1139,20 @@
     renderMediaLab();
     const t0 = performance.now();
     try {
-      const resp = await fetch('/v1/audio/speech', {
+      const resp = await doFetch('/v1/audio/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       if (!resp.ok) {
-        const errData = await resp.json().catch(() => null);
-        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
+        throw await buildErrorFromResponse(resp, 'tts');
       }
       const blob = await resp.blob();
       mediaState.ttsAudioUrl = URL.createObjectURL(blob);
       mediaState.ttsFormat = format;
       mediaState.ttsDurationMs = Math.round(performance.now() - t0);
     } catch (err) {
-      mediaState.ttsError = err.message || String(err);
+      mediaState.ttsError = errorToInfo(err, 'tts');
     } finally {
       mediaState.ttsBusy = false;
       renderMediaLab();
@@ -1041,13 +1193,13 @@
     mediaState.yoloDetections = null;
     renderMediaLab();
     try {
-      const resp = await fetch('/v1/vision/detections', { method: 'POST', body: fd });
+      const resp = await doFetch('/v1/vision/detections', { method: 'POST', body: fd });
+      if (!resp.ok) throw await buildErrorFromResponse(resp, 'yolo');
       const data = await resp.json();
-      if (!resp.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
       mediaState.yoloDetections = Array.isArray(data.detections) ? data.detections : [];
       mediaState.yoloDurationMs = Number(data.duration_ms) || 0;
     } catch (err) {
-      mediaState.yoloError = err.message || String(err);
+      mediaState.yoloError = errorToInfo(err, 'yolo');
     } finally {
       mediaState.yoloBusy = false;
       renderMediaLab();
@@ -1219,6 +1371,10 @@
 
   window.AilaExtras = {
     createAudioRecorder,
+    formatFriendlyError,
+    renderFriendlyErrorHtml,
+    buildErrorFromResponse,
+    errorToInfo,
     showToast,
     openLogsModal,
     openMediaModal,
@@ -1274,27 +1430,35 @@
       if (isLogsModalOpen()) renderLogsModal();
       if ($('media-modal') && !$('media-modal').classList.contains('hidden')) renderMediaLab();
     },
-    buildMultimodalExamples(baseUrl) {
+    buildMultimodalExamples(baseUrl, authRequired = false) {
+      const curlAuth = authRequired ? '  -H "Authorization: Bearer YOUR_API_KEY" \\\n' : '';
+      const pyHeadersArg = authRequired ? ', headers={"Authorization": "Bearer YOUR_API_KEY"}' : '';
+      const jsHeaders = authRequired
+        ? '{ "Content-Type": "application/json", "Authorization": "Bearer YOUR_API_KEY" }'
+        : '{ "Content-Type": "application/json" }';
       return {
         curl: '\n\n# 4. ASR speech-to-text\n' +
           'curl -s "' + baseUrl + '/v1/audio/transcriptions" \\\n' +
+          curlAuth +
           '  -F "file=@sample.wav" -F "response_format=json"\n\n' +
           '# 5. TTS text-to-speech\n' +
           'curl -s "' + baseUrl + '/v1/audio/speech" \\\n' +
+          curlAuth +
           '  -H "Content-Type: application/json" \\\n' +
           '  -d \'{"input":"你好，欢迎使用 Aila 推理服务。","response_format":"wav"}\' -o speech.wav\n\n' +
           '# 6. YOLO26 object detection\n' +
           'curl -s "' + baseUrl + '/v1/vision/detections" \\\n' +
+          curlAuth +
           '  -F "image=@photo.jpg" -F "confidence=0.25" -F "max_detections=50"',
         python: '\n# Multimodal endpoints (ASR / TTS / YOLO)\n' +
           'import requests\n' +
-          'asr = requests.post("' + baseUrl + '/v1/audio/transcriptions", files={"file": open("sample.wav", "rb")}).json()\n' +
-          'wav = requests.post("' + baseUrl + '/v1/audio/speech", json={"input": "Hello Aila", "response_format": "wav"}).content\n' +
-          'det = requests.post("' + baseUrl + '/v1/vision/detections", files={"image": open("photo.jpg", "rb")}, data={"confidence": "0.25"}).json()\n',
+          'asr = requests.post("' + baseUrl + '/v1/audio/transcriptions", files={"file": open("sample.wav", "rb")}' + pyHeadersArg + ').json()\n' +
+          'wav = requests.post("' + baseUrl + '/v1/audio/speech", json={"input": "Hello Aila", "response_format": "wav"}' + pyHeadersArg + ').content\n' +
+          'det = requests.post("' + baseUrl + '/v1/vision/detections", files={"image": open("photo.jpg", "rb")}, data={"confidence": "0.25"}' + pyHeadersArg + ').json()\n',
         js: '\n// Multimodal endpoints (ASR / TTS / YOLO)\n' +
           'const ttsResp = await fetch("' + baseUrl + '/v1/audio/speech", {\n' +
           '  method: "POST",\n' +
-          '  headers: { "Content-Type": "application/json" },\n' +
+          '  headers: ' + jsHeaders + ',\n' +
           '  body: JSON.stringify({ input: "Hello Aila", response_format: "wav" }),\n' +
           '});\n' +
           'const wavBlob = await ttsResp.blob();\n',

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,8 @@ struct RestartRequiredConfig {
     std::string kvType = "auto";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
+    std::string corsOrigin = "*";
+    std::string apiKey;
     bool enableWebUi = true;
     std::string logFile;
     std::string asrModel;
@@ -83,6 +86,8 @@ struct ConfigPresence {
     bool kvType = false;
     bool host = false;
     bool port = false;
+    bool corsOrigin = false;
+    bool apiKey = false;
     bool enableWebUi = false;
     bool logFile = false;
     bool asrModel = false;
@@ -115,6 +120,12 @@ bool IsValidTemperature(double value) noexcept;
 bool IsValidMemorySampleMs(uint64_t value) noexcept;
 bool IsValidEnvKey(std::string_view value) noexcept;
 bool IsValidEnvValue(std::string_view value) noexcept;
+bool IsValidCorsOrigin(std::string_view value) noexcept;
+bool IsCorsEnabled(std::string_view corsOrigin) noexcept;
+bool IsValidApiKey(std::string_view value) noexcept;
+bool ConstantTimeEqual(std::string_view a, std::string_view b) noexcept;
+std::optional<std::string_view> ExtractBearerToken(std::string_view authHeader) noexcept;
+bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expectedApiKey) noexcept;
 
 Json::Value ParseStrictConfigJson(std::string_view body);
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);
@@ -141,6 +152,8 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
 void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat);
 
 bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, ConfigPresence& cliProvided) noexcept;
+bool TryApplyValueCliFlag(std::string_view name, std::string_view value,
+                          ServerOptions& options, ConfigPresence& cliProvided);
 std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port);
 std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      const std::filesystem::path& workerExecutable,

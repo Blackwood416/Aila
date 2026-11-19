@@ -84,6 +84,8 @@ void Usage() {
                  "  --kv-type TYPE              auto (default), bf16, or int8 (qwen4exp_nf4 only)\n"
                  "  --host ADDR                 Listen address (127.0.0.1)\n"
                  "  --port N                    Listen port (8080)\n"
+                 "  --cors-origin VALUE         CORS Allow-Origin header (*, origin URL, or none/off)\n"
+                 "  --api-key VALUE             Optional Bearer API key (or AILA_SERVER_API_KEY env)\n"
                  "  --log-level LEVEL           verbose, debug, info (default), warning, error\n"
                  "  --log-file PATH             Optional UTF-8 server log file sink\n"
                  "  --env KEY=VALUE             Set worker/runtime environment variable (repeatable)\n"
@@ -135,6 +137,7 @@ int main(int argc, char** argv) {
             if (aila::server::TryApplyNoValueCliFlag(name, options, cliProvided)) continue;
             if (index + 1 == argc) throw std::invalid_argument("Missing value for " + name);
             const std::string value(argv[++index]);
+            if (aila::server::TryApplyValueCliFlag(name, value, options, cliProvided)) continue;
             if (name == "--worker") options.workerExecutable = std::filesystem::u8path(value);
             else if (name == "--config") {
                 if (value.empty()) throw std::invalid_argument("Invalid --config");
@@ -251,6 +254,8 @@ int main(int argc, char** argv) {
                 if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
                 if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
                 if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
+                if (!cliProvided.corsOrigin && filePresence.corsOrigin) options.corsOrigin = fileConfig.restartRequired.corsOrigin;
+                if (!cliProvided.apiKey && filePresence.apiKey) options.apiKey = fileConfig.restartRequired.apiKey;
                 if (!cliProvided.enableWebUi && filePresence.enableWebUi) options.enableWebUi = fileConfig.restartRequired.enableWebUi;
                 if (!cliProvided.context && filePresence.context) options.contextTokens = fileConfig.restartRequired.context;
                 if (!cliProvided.prefillChunkSize && filePresence.prefillChunkSize) options.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;
@@ -289,6 +294,14 @@ int main(int argc, char** argv) {
         if (!cliProvided.logLevel && !filePresence.logLevel) {
             if (const auto envLog = aila::server::ReadProcessEnvUtf8("AILA_LOG_LEVEL"); envLog && !envLog->empty()) {
                 options.logLevel = aila::server::CanonicalLogLevelName(aila::log_level_from_string(*envLog));
+            }
+        }
+        if (!cliProvided.apiKey && options.apiKey.empty()) {
+            if (const auto envKey = aila::server::ReadProcessEnvUtf8("AILA_SERVER_API_KEY"); envKey && !envKey->empty()) {
+                if (!aila::server::IsValidApiKey(*envKey)) {
+                    throw std::invalid_argument("Invalid AILA_SERVER_API_KEY");
+                }
+                options.apiKey = *envKey;
             }
         }
 
@@ -432,6 +445,8 @@ int main(int argc, char** argv) {
             if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
             if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
             if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
+            if (filePresence.corsOrigin) saved.restartRequired.corsOrigin = fileConfig.restartRequired.corsOrigin;
+            if (filePresence.apiKey) saved.restartRequired.apiKey = fileConfig.restartRequired.apiKey;
             if (filePresence.enableWebUi) saved.restartRequired.enableWebUi = fileConfig.restartRequired.enableWebUi;
             if (filePresence.context) saved.restartRequired.context = fileConfig.restartRequired.context;
             if (filePresence.prefillChunkSize) saved.restartRequired.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;

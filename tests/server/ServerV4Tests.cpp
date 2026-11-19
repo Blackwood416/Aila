@@ -256,6 +256,101 @@ void TestCliOpenAndRestartHelpers() {
     _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
 }
 
+void TestCorsAndApiKeyAuth() {
+    using namespace aila::server;
+
+    // Constant-time equality and Bearer header parsing.
+    Expect(ConstantTimeEqual("", ""), "ConstantTimeEqual empty");
+    Expect(ConstantTimeEqual("secret-123", "secret-123"), "ConstantTimeEqual match");
+    Expect(!ConstantTimeEqual("secret-123", "secret-124"), "ConstantTimeEqual same-len mismatch");
+    Expect(!ConstantTimeEqual("secret", "secret-123"), "ConstantTimeEqual shorter");
+    Expect(!ConstantTimeEqual("secret-123", "secret"), "ConstantTimeEqual longer");
+
+    Expect(ExtractBearerToken("Bearer abc-123") == std::optional<std::string_view>{"abc-123"}, "Bearer exact");
+    Expect(ExtractBearerToken("  bearer   abc-123  ") == std::optional<std::string_view>{"abc-123"}, "Bearer trim/case");
+    Expect(!ExtractBearerToken("Basic abc-123").has_value(), "Basic scheme rejected");
+    Expect(!ExtractBearerToken("Bearer   ").has_value(), "Empty bearer rejected");
+    Expect(!ExtractBearerToken("Bearertoken").has_value(), "Missing space after Bearer rejected");
+    Expect(IsAuthorizedBearerHeader("", ""), "Empty expected key allows unauthenticated");
+    Expect(IsAuthorizedBearerHeader("Bearer topsecret", "topsecret"), "Matching Bearer authorized");
+    Expect(!IsAuthorizedBearerHeader("Bearer wrong", "topsecret"), "Wrong Bearer rejected");
+    Expect(!IsAuthorizedBearerHeader("", "topsecret"), "Missing header rejected");
+
+    // Validation helpers.
+    Expect(IsValidCorsOrigin("*") && IsCorsEnabled("*"), "* CORS valid and enabled");
+    Expect(IsValidCorsOrigin("http://localhost:3000") && IsCorsEnabled("http://localhost:3000"), "Origin CORS valid");
+    Expect(IsValidCorsOrigin("none") && !IsCorsEnabled("none"), "none disables CORS");
+    Expect(IsValidCorsOrigin("OFF") && !IsCorsEnabled("OFF"), "OFF disables CORS");
+    Expect(!IsValidCorsOrigin("") && !IsValidCorsOrigin("http://bad origin") && !IsValidCorsOrigin("http://bad\n"),
+           "Invalid CORS origins rejected");
+    Expect(IsValidApiKey("") && IsValidApiKey("sk-aila-123"), "Valid API keys accepted");
+    Expect(!IsValidApiKey("bad\nkey") && !IsValidApiKey("bad\rkey") && !IsValidApiKey(std::string_view("bad\0key", 7)),
+           "Control chars in API key rejected");
+
+    // CLI value flag parsing.
+    ServerOptions opts;
+    ConfigPresence cli;
+    Expect(opts.corsOrigin == "*" && opts.apiKey.empty(), "ServerOptions CORS/API key defaults");
+    Expect(TryApplyValueCliFlag("--cors-origin", "https://webui.local", opts, cli), "--cors-origin handled");
+    Expect(cli.corsOrigin && opts.corsOrigin == "https://webui.local", "--cors-origin stored");
+    Expect(TryApplyValueCliFlag("--api-key", "cli-secret", opts, cli), "--api-key handled");
+    Expect(cli.apiKey && opts.apiKey == "cli-secret", "--api-key stored");
+    Expect(TryApplyValueCliFlag("--api-key", "", opts, cli) && opts.apiKey.empty(), "Explicit empty --api-key disables auth");
+    Expect(!TryApplyValueCliFlag("--unknown-opt", "val", opts, cli), "Unknown flag returns false");
+    ExpectThrows([&] { TryApplyValueCliFlag("--cors-origin", "bad\r\n", opts, cli); }, "--cors-origin CR/LF rejected");
+    ExpectThrows([&] { TryApplyValueCliFlag("--api-key", "bad\nkey", opts, cli); }, "--api-key LF rejected");
+    ExpectThrows([&] { TryApplyValueCliFlag("--api-key", std::string_view("bad\0key", 7), opts, cli); }, "--api-key NUL rejected");
+
+    // Config patch, persistence JSON, and BuildApiConfigPayload secret masking.
+    PersistentServerConfig active;
+    active.restartRequired.model = "models/qwen3";
+    PersistentServerConfig saved = active;
+
+    const Json::Value setPatch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "cors_origin": "http://127.0.0.1:5173",
+            "api_key": "super-secret-token-xyz"
+        }
+    })");
+    ApplyConfigPatch(setPatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.corsOrigin == "http://127.0.0.1:5173", "cors_origin patch");
+    Expect(saved.restartRequired.apiKey == "super-secret-token-xyz", "api_key patch");
+    Expect(ToJson(saved)["restart_required"]["api_key"].asString() == "super-secret-token-xyz",
+           "ToJson preserves api_key for disk persistence");
+
+    const Json::Value apiPayload = BuildApiConfigPayload(
+        std::filesystem::path(L"C:\\Aila\\aila-server.json"),
+        true, true, active, saved, 32768, 4096);
+    Expect(!apiPayload["active"]["restart_required"].isMember("api_key"),
+           "BuildApiConfigPayload must omit active api_key");
+    Expect(!apiPayload["saved"]["restart_required"].isMember("api_key"),
+           "BuildApiConfigPayload must omit saved api_key");
+    Expect(!apiPayload["active"]["restart_required"]["api_key_configured"].asBool(),
+           "active api_key_configured must be false");
+    Expect(apiPayload["saved"]["restart_required"]["api_key_configured"].asBool(),
+           "saved api_key_configured must be true");
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string apiJsonText = Json::writeString(writer, apiPayload);
+    Expect(apiJsonText.find("super-secret-token-xyz") == std::string::npos,
+           "BuildApiConfigPayload must never emit plaintext API key");
+
+    // Omitting api_key in patch must preserve existing key.
+    const Json::Value preservePatch = ParseStrictConfigJson(R"({"immediate":{"max_new_tokens":512}})");
+    ApplyConfigPatch(preservePatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.apiKey == "super-secret-token-xyz", "Omitting api_key preserves existing key");
+
+    // Empty api_key in patch must clear existing key.
+    const Json::Value clearPatch = ParseStrictConfigJson(R"({"restart_required":{"api_key":""}})");
+    ApplyConfigPatch(clearPatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.apiKey.empty(), "Empty api_key clears existing key");
+
+    // Control characters in config patch must fail.
+    const Json::Value badPatch = ParseStrictConfigJson(R"({"restart_required":{"api_key":"bad\nsecret"}})");
+    ExpectThrows([&] { ApplyConfigPatch(badPatch, saved, 4096, false, nullptr); },
+                 "Control chars in restart_required.api_key must fail");
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +359,7 @@ int main() {
         TestServerConfigAndEnv();
         TestMediaHelpers();
         TestCliOpenAndRestartHelpers();
+        TestCorsAndApiKeyAuth();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {
