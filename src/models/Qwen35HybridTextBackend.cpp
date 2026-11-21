@@ -350,10 +350,189 @@ void Qwen35HybridTextBackend::run_decode_jm_matvec_custom(
 }
 
 // Multi-row decode variants: one launch for 2..4 independent sequences. Each
-// (sequence, output row) pair still uses the original subgroup size, vec8/FMA
-// order and reduce_over_group, so a batched row is numerically identical to the
-// single-row kernel. Groups are ordered so all sequences of the same weight row
-// are adjacent, letting L2 serve one weight row to every sequence.
+// subgroup loads a BF16 weight chunk once and reuses it across ReuseRows
+// sequences while keeping every sequence's exact B1 vec8/FMA chain and
+// reduce_over_group order, so results stay bitwise identical to B1 with 1/B
+// weight traffic.
+namespace {
+
+template <int ReuseRows, int SgSize>
+void run_decode_jm_matvec_rows_impl(Context& ctx,
+                                    const bf16* input_base,
+                                    const bf16* weight_ptr,
+                                    bf16* output_base,
+                                    int in_dim,
+                                    int out_dim) {
+    using vec8 = sycl::vec<bf16, 8>;
+    constexpr int wg_size = 256;
+    constexpr int rows_per_group = wg_size / SgSize;
+    constexpr int vec_width = 8;
+    const int vec_chunks = in_dim / vec_width;
+    const int tail_start = vec_chunks * vec_width;
+    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
+    const size_t num_groups =
+        (static_cast<size_t>(out_dim) + rows_per_group - 1) / rows_per_group;
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size),
+                              sycl::range<1>(wg_size)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SgSize)]] {
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
+                float acc[ReuseRows] = {};
+
+                if (row < out_dim) {
+                    const vec8* weight_row = weight_vec + static_cast<size_t>(row) * vec_chunks;
+                    for (int chunk = lane; chunk < vec_chunks; chunk += SgSize) {
+                        if (chunk + SgSize < vec_chunks) {
+                            sycl::ext::oneapi::experimental::prefetch(weight_row + chunk + SgSize);
+                        }
+                        const vec8 w_v = weight_row[chunk];
+                        float wf[vec_width];
+                        #pragma unroll
+                        for (int i = 0; i < vec_width; ++i) {
+                            wf[i] = static_cast<float>(w_v[i]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 in_v = *reinterpret_cast<const vec8*>(
+                                input_base + static_cast<size_t>(r) * in_dim + chunk * vec_width);
+                            #pragma unroll
+                            for (int i = 0; i < vec_width; ++i) {
+                                acc[r] = sycl::fma(static_cast<float>(in_v[i]), wf[i], acc[r]);
+                            }
+                        }
+                    }
+
+                    for (int k = tail_start + lane; k < in_dim; k += SgSize) {
+                        const float wf = static_cast<float>(weight_ptr[static_cast<size_t>(row) * in_dim + k]);
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            acc[r] = sycl::fma(
+                                static_cast<float>(input_base[static_cast<size_t>(r) * in_dim + k]),
+                                wf, acc[r]);
+                        }
+                    }
+                }
+
+                float sum[ReuseRows];
+                #pragma unroll
+                for (int r = 0; r < ReuseRows; ++r) {
+                    sum[r] = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                }
+                if (lane == 0 && row < out_dim) {
+                    #pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        output_base[static_cast<size_t>(r) * out_dim + row] = bf16(sum[r]);
+                    }
+                }
+            });
+    });
+}
+
+template <int ReuseRows, int SgSize, int FfDim, int Hidden>
+void run_decode_ffn_gate_up_swiglu_rows_impl(Context& ctx,
+                                             const bf16* input_base,
+                                             const bf16* weight_ptr,
+                                             bf16* output_base) {
+    using vec8 = sycl::vec<bf16, 8>;
+    constexpr int wg_size = 256;
+    constexpr int rows_per_group = wg_size / SgSize;
+    constexpr int vec_width = 8;
+    constexpr int vec_chunks = Hidden / vec_width;
+    constexpr int tail_start = vec_chunks * vec_width;
+    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
+    const size_t num_groups =
+        (static_cast<size_t>(FfDim) + rows_per_group - 1) / rows_per_group;
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size),
+                              sycl::range<1>(wg_size)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SgSize)]] {
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
+                float gate_acc[ReuseRows] = {};
+                float up_acc[ReuseRows] = {};
+
+                if (row < FfDim) {
+                    const vec8* gate_row = weight_vec + static_cast<size_t>(row) * vec_chunks;
+                    const vec8* up_row = weight_vec + static_cast<size_t>(FfDim + row) * vec_chunks;
+                    for (int chunk = lane; chunk < vec_chunks; chunk += SgSize) {
+                        if (chunk + SgSize < vec_chunks) {
+                            sycl::ext::oneapi::experimental::prefetch(gate_row + chunk + SgSize);
+                            sycl::ext::oneapi::experimental::prefetch(up_row + chunk + SgSize);
+                        }
+                        const vec8 gate_v = gate_row[chunk];
+                        float gf[vec_width];
+                        #pragma unroll
+                        for (int i = 0; i < vec_width; ++i) {
+                            gf[i] = static_cast<float>(gate_v[i]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 in_v = *reinterpret_cast<const vec8*>(
+                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
+                            #pragma unroll
+                            for (int i = 0; i < vec_width; ++i) {
+                                gate_acc[r] = sycl::fma(static_cast<float>(in_v[i]), gf[i], gate_acc[r]);
+                            }
+                        }
+                        const vec8 up_v = up_row[chunk];
+                        float uf[vec_width];
+                        #pragma unroll
+                        for (int i = 0; i < vec_width; ++i) {
+                            uf[i] = static_cast<float>(up_v[i]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 in_v = *reinterpret_cast<const vec8*>(
+                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
+                            #pragma unroll
+                            for (int i = 0; i < vec_width; ++i) {
+                                up_acc[r] = sycl::fma(static_cast<float>(in_v[i]), uf[i], up_acc[r]);
+                            }
+                        }
+                    }
+
+                    for (int k = tail_start + lane; k < Hidden; k += SgSize) {
+                        const float gw = static_cast<float>(weight_ptr[static_cast<size_t>(row) * Hidden + k]);
+                        const float uw = static_cast<float>(weight_ptr[static_cast<size_t>(FfDim + row) * Hidden + k]);
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float in_v = static_cast<float>(input_base[static_cast<size_t>(r) * Hidden + k]);
+                            gate_acc[r] = sycl::fma(in_v, gw, gate_acc[r]);
+                            up_acc[r] = sycl::fma(in_v, uw, up_acc[r]);
+                        }
+                    }
+                }
+
+                float gate_sum[ReuseRows];
+                float up_sum[ReuseRows];
+                #pragma unroll
+                for (int r = 0; r < ReuseRows; ++r) {
+                    gate_sum[r] = sycl::reduce_over_group(sg, gate_acc[r], sycl::plus<float>());
+                    up_sum[r] = sycl::reduce_over_group(sg, up_acc[r], sycl::plus<float>());
+                }
+
+                if (lane == 0 && row < FfDim) {
+                    #pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        const float silu_gate = gate_sum[r] / (1.0f + sycl::native::exp(-gate_sum[r]));
+                        output_base[static_cast<size_t>(r) * FfDim + row] = bf16(silu_gate * up_sum[r]);
+                    }
+                }
+            });
+    });
+}
+
+} // namespace
+
 void Qwen35HybridTextBackend::run_decode_jm_matvec_rows(
     Context& ctx, Tensor& input, const Tensor& weight_jm,
     int in_dim, int out_dim, Tensor& output, int rows) {
@@ -372,55 +551,16 @@ void Qwen35HybridTextBackend::run_decode_jm_matvec_rows(
         }
         return;
     }
-    using vec8 = sycl::vec<bf16, 8>;
     const bf16* input_base = static_cast<const bf16*>(input.data());
     const bf16* weight_ptr = static_cast<const bf16*>(weight_jm.data());
     bf16* output_base = static_cast<bf16*>(output.data());
-
-    constexpr int sg_size = kDecodeFfnSubgroup;
-    constexpr int vec_width = 8;
-    const int vec_chunks = in_dim / vec_width;
-    const int tail_start = vec_chunks * vec_width;
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(out_dim) * rows * sg_size),
-                              sycl::range<1>(sg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
-                auto sg = item.get_sub_group();
-                const size_t group = item.get_group(0);
-                // row varies slowest so every sequence reads the same weights together.
-                const int row = static_cast<int>(group / static_cast<size_t>(rows));
-                const int sequence = static_cast<int>(group % static_cast<size_t>(rows));
-                const int lane = static_cast<int>(item.get_local_id(0));
-                const bf16* input_ptr = input_base + static_cast<size_t>(sequence) * in_dim;
-                const bf16* input_row_bytes = input_ptr;
-                const vec8* input_vec = reinterpret_cast<const vec8*>(input_row_bytes);
-                const vec8* weight_row = weight_vec + row * vec_chunks;
-                float acc = 0.0f;
-
-                for (int chunk = lane; chunk < vec_chunks; chunk += sg_size) {
-                    vec8 in_v = input_vec[chunk];
-                    vec8 w_v = weight_row[chunk];
-                    for (int i = 0; i < vec_width; ++i) {
-                        acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(w_v[i]), acc);
-                    }
-                }
-
-                for (int k = tail_start + lane; k < in_dim; k += sg_size) {
-                    acc = sycl::fma(static_cast<float>(input_ptr[k]),
-                                    static_cast<float>(weight_ptr[row * in_dim + k]),
-                                    acc);
-                }
-
-                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-
-                if (lane == 0) {
-                    (output_base + static_cast<size_t>(sequence) * out_dim)[row] = bf16(acc);
-                }
-            });
-    });
+    if (rows == 2) {
+        run_decode_jm_matvec_rows_impl<2, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
+    } else if (rows == 3) {
+        run_decode_jm_matvec_rows_impl<3, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
+    } else {
+        run_decode_jm_matvec_rows_impl<4, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
+    }
 }
 
 void Qwen35HybridTextBackend::run_decode_ffn_gate_up_swiglu_rows(
@@ -432,61 +572,19 @@ void Qwen35HybridTextBackend::run_decode_ffn_gate_up_swiglu_rows(
         run_decode_ffn_gate_up_swiglu_custom(ctx, layer, input, output);
         return;
     }
-    using vec8 = sycl::vec<bf16, 8>;
     const bf16* input_base = static_cast<const bf16*>(input.data());
     const bf16* weight_ptr = static_cast<const bf16*>(layer.gate_up_weight_jm->data());
     bf16* output_base = static_cast<bf16*>(output.data());
-
-    constexpr int sg_size = kDecodeFfnSubgroup;
-    constexpr int ff_dim = kDecodeFfnIntermediate;
-    constexpr int hidden = kDecodeFfnHidden;
-    constexpr int vec_width = 8;
-    const int vec_chunks = hidden / vec_width;
-    const int tail_start = vec_chunks * vec_width;
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(ff_dim) * rows * sg_size),
-                              sycl::range<1>(sg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
-                auto sg = item.get_sub_group();
-                const size_t group = item.get_group(0);
-                const int row = static_cast<int>(group / static_cast<size_t>(rows));
-                const int sequence = static_cast<int>(group % static_cast<size_t>(rows));
-                const int lane = static_cast<int>(item.get_local_id(0));
-                const bf16* input_ptr = input_base + static_cast<size_t>(sequence) * hidden;
-                const vec8* input_vec = reinterpret_cast<const vec8*>(input_ptr);
-                const vec8* gate_row = weight_vec + row * vec_chunks;
-                const vec8* up_row = weight_vec + (ff_dim + row) * vec_chunks;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-
-                for (int chunk = lane; chunk < vec_chunks; chunk += sg_size) {
-                    vec8 in_v = input_vec[chunk];
-                    vec8 gate_v = gate_row[chunk];
-                    vec8 up_v = up_row[chunk];
-                    for (int i = 0; i < vec_width; ++i) {
-                        gate_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(gate_v[i]), gate_acc);
-                        up_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(up_v[i]), up_acc);
-                    }
-                }
-
-                for (int k = tail_start + lane; k < hidden; k += sg_size) {
-                    const float in_v = static_cast<float>(input_ptr[k]);
-                    gate_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[row * hidden + k]), gate_acc);
-                    up_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[(ff_dim + row) * hidden + k]), up_acc);
-                }
-
-                gate_acc = sycl::reduce_over_group(sg, gate_acc, sycl::plus<float>());
-                up_acc = sycl::reduce_over_group(sg, up_acc, sycl::plus<float>());
-
-                if (lane == 0) {
-                    const float silu_gate = gate_acc / (1.0f + sycl::native::exp(-gate_acc));
-                    (output_base + static_cast<size_t>(sequence) * ff_dim)[row] = bf16(silu_gate * up_acc);
-                }
-            });
-    });
+    if (rows == 2) {
+        run_decode_ffn_gate_up_swiglu_rows_impl<2, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    } else if (rows == 3) {
+        run_decode_ffn_gate_up_swiglu_rows_impl<3, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    } else {
+        run_decode_ffn_gate_up_swiglu_rows_impl<4, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    }
 }
 
 Qwen35HybridTextBackend::Qwen35HybridTextBackend()
@@ -1260,6 +1358,247 @@ void Qwen35HybridTextBackend::run_linear_delta_decode_gpu(Context& ctx, Layer& l
                                                           Tensor& qkv_src, Tensor& z_src,
                                                           Tensor& a_src, Tensor& b_src) {
     run_linear_delta_decode_gpu(ctx, layer, cache, qkv_src, z_src, a_src, b_src, buf_.attn_out);
+}
+
+void Qwen35HybridTextBackend::run_linear_delta_decode_rows_gpu(
+    Context& ctx, Layer& layer, LayerCache* const* caches, int count,
+    Tensor& linear_all_src, Tensor& out_dst) {
+    const int qkv_dim = linear_qkv_dim_;
+    const int z_dim = linear_z_dim_;
+    const int q_dim = linear_q_dim_;
+    const int kv_dim = linear_kv_dim_;
+    const int all_dim = linear_all_dim_;
+    const int num_heads = linear_kv_heads_;
+    const int q_heads = std::max(1, linear_q_heads_);
+    const int head_k_dim = linear_head_dim_;
+    const int head_v_dim = cfg_.linear_value_head_dim;
+    const int kernel = linear_conv_kernel_dim_;
+    const int conv_rows = std::max(0, kernel - 1);
+    const float eps = cfg_.rms_norm_eps;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_k_dim));
+
+    static const bool s_gqa_fastpath_cached = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GQA_FASTPATH", false);
+    const bool default_grouped_fastpath = supports_default_grouped_linear_delta_fastpath(
+        q_heads, num_heads, head_k_dim, head_v_dim, kernel, conv_rows);
+    const bool allow_grouped_fastpath = s_gqa_fastpath_cached || default_grouped_fastpath;
+
+    if (count > 1 && count <= 4 &&
+        supports_linear_delta_gqa_fastpath(q_heads, num_heads, head_k_dim, head_v_dim, kernel, conv_rows,
+                                           allow_grouped_fastpath)) {
+        constexpr int head_dim = 128;
+        constexpr int head_wg = 128;
+        const bool grouped_heads = num_heads > q_heads;
+        const bf16* fused_base = static_cast<const bf16*>(linear_all_src.data());
+        bf16* out_base = static_cast<bf16*>(out_dst.data());
+        const bf16* conv_w_ptr = static_cast<const bf16*>(layer.linear_conv1d_weight->data());
+        const float* norm_w_ptr = static_cast<const float*>(layer.linear_norm_weight->data());
+        const float* a_log_ptr = static_cast<const float*>(layer.linear_A_log->data());
+        const bf16* dt_bias_ptr = static_cast<const bf16*>(layer.linear_dt_bias->data());
+
+        struct TextDeltaRowArgs {
+            float* state_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+            float* conv_state_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+            int conv_head[4] = {0, 0, 0, 0};
+        } row_args;
+        for (int r = 0; r < count; ++r) {
+            row_args.state_ptr[r] = static_cast<float*>(caches[r]->linear_state.data());
+            row_args.conv_state_ptr[r] = caches[r]->linear_conv_state.valid()
+                ? static_cast<float*>(caches[r]->linear_conv_state.data())
+                : nullptr;
+            row_args.conv_head[r] = (conv_rows > 0) ? (caches[r]->linear_conv_head % conv_rows) : 0;
+        }
+
+        ctx.queue().submit([&](sycl::handler& cgh) {
+            sycl::local_accessor<float, 1> q_local(sycl::range<1>(head_dim), cgh);
+            sycl::local_accessor<float, 1> k_local(sycl::range<1>(head_dim), cgh);
+            sycl::local_accessor<float, 1> out_local(sycl::range<1>(head_dim), cgh);
+            sycl::local_accessor<float, 1> head_params(sycl::range<1>(2), cgh);
+
+            cgh.parallel_for(
+                sycl::nd_range<1>(
+                    sycl::range<1>(static_cast<size_t>(count) * num_heads * head_wg),
+                    sycl::range<1>(head_wg)),
+                [=](sycl::nd_item<1> item) {
+                    auto softplus_dev = [](float x) {
+                        if (x > 20.0f) return x;
+                        if (x < -20.0f) return sycl::native::exp(x);
+                        return sycl::log1p(sycl::native::exp(x));
+                    };
+                    auto silu_dev = [](float x) {
+                        return x / (1.0f + sycl::native::exp(-x));
+                    };
+
+                    const int group = static_cast<int>(item.get_group(0));
+                    const int seq = group / num_heads;
+                    const int hv = group % num_heads;
+                    const int hk = linear_delta_key_head_for_value_head(hv, q_heads, num_heads);
+                    const bool write_shared_qk = linear_delta_is_group_leader(hv, q_heads, num_heads);
+                    const int lid = static_cast<int>(item.get_local_id(0));
+
+                    const bf16* fused = fused_base + static_cast<size_t>(seq) * all_dim;
+                    const bf16* qkv_ptr = fused;
+                    const bf16* z_ptr = fused + qkv_dim;
+                    const bf16* a_ptr = z_ptr + z_dim;
+                    const bf16* b_ptr = a_ptr + num_heads;
+                    bf16* out_ptr = out_base + static_cast<size_t>(seq) * kv_dim;
+                    float* state_ptr = row_args.state_ptr[seq];
+                    float* conv_state_ptr = row_args.conv_state_ptr[seq];
+                    const int conv_head = row_args.conv_head[seq];
+                    const int row0 = conv_head;
+                    const int row1 = (conv_head + 1) % conv_rows;
+                    const int row2 = (conv_head + 2) % conv_rows;
+
+                    const int q_base = hk * head_dim;
+                    const int k_base = q_dim + hk * head_dim;
+                    const int v_base = q_dim + q_dim + hv * head_dim;
+                    const int z_base = hv * head_dim;
+                    float* S = state_ptr + static_cast<size_t>(hv) * head_dim * head_dim;
+                    float v_reg = 0.0f;
+                    float z_reg = 0.0f;
+
+                    if (lid < head_dim) {
+                        auto conv_channel = [&](int channel) {
+                            const size_t state0 = static_cast<size_t>(row0) * qkv_dim + channel;
+                            const size_t state1 = static_cast<size_t>(row1) * qkv_dim + channel;
+                            const size_t state2 = static_cast<size_t>(row2) * qkv_dim + channel;
+                            const bf16* w = conv_w_ptr + static_cast<size_t>(channel) * kernel;
+                            float v = conv_state_ptr[state0] * static_cast<float>(w[0]) +
+                                      conv_state_ptr[state1] * static_cast<float>(w[1]) +
+                                      conv_state_ptr[state2] * static_cast<float>(w[2]) +
+                                      static_cast<float>(qkv_ptr[channel]) * static_cast<float>(w[3]);
+                            return silu_dev(v);
+                        };
+
+                        q_local[lid] = conv_channel(q_base + lid);
+                        k_local[lid] = conv_channel(k_base + lid);
+                        v_reg = conv_channel(v_base + lid);
+                        z_reg = static_cast<float>(z_ptr[z_base + lid]);
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    if (!grouped_heads && lid < head_dim) {
+                        size_t dst = static_cast<size_t>(conv_head) * qkv_dim;
+                        if (write_shared_qk) {
+                            conv_state_ptr[dst + q_base + lid] = static_cast<float>(qkv_ptr[q_base + lid]);
+                            conv_state_ptr[dst + k_base + lid] = static_cast<float>(qkv_ptr[k_base + lid]);
+                        }
+                        conv_state_ptr[dst + v_base + lid] = static_cast<float>(qkv_ptr[v_base + lid]);
+                    }
+
+                    float q_sq = (lid < head_dim) ? (q_local[lid] * q_local[lid]) : 0.0f;
+                    float k_sq = (lid < head_dim) ? (k_local[lid] * k_local[lid]) : 0.0f;
+                    q_sq = sycl::reduce_over_group(item.get_group(), q_sq, sycl::plus<float>());
+                    k_sq = sycl::reduce_over_group(item.get_group(), k_sq, sycl::plus<float>());
+                    float q_scale = 1.0f / sycl::sqrt(q_sq + eps);
+                    float k_scale = 1.0f / sycl::sqrt(k_sq + eps);
+
+                    if (lid < head_dim) {
+                        q_local[lid] *= q_scale;
+                        k_local[lid] *= k_scale;
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    if (lid == 0) {
+                        float beta = 1.0f / (1.0f + sycl::native::exp(-static_cast<float>(b_ptr[hv])));
+                        float alpha = static_cast<float>(a_ptr[hv]);
+                        float g_pre = softplus_dev(alpha + static_cast<float>(dt_bias_ptr[hv]))
+                                    * (-sycl::native::exp(a_log_ptr[hv]));
+                        head_params[0] = beta;
+                        head_params[1] = sycl::native::exp(g_pre);
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    float beta = head_params[0];
+                    float decay = head_params[1];
+
+                    if (lid < head_dim) {
+                        const int dv = lid;
+                        float acc = 0.0f;
+                        for (int j = 0; j < head_dim; j += 4) {
+                            const size_t off0 = static_cast<size_t>(j + 0) * head_dim + dv;
+                            const size_t off1 = static_cast<size_t>(j + 1) * head_dim + dv;
+                            const size_t off2 = static_cast<size_t>(j + 2) * head_dim + dv;
+                            const size_t off3 = static_cast<size_t>(j + 3) * head_dim + dv;
+                            float sv0 = S[off0] * decay;
+                            float sv1 = S[off1] * decay;
+                            float sv2 = S[off2] * decay;
+                            float sv3 = S[off3] * decay;
+                            S[off0] = sv0;
+                            S[off1] = sv1;
+                            S[off2] = sv2;
+                            S[off3] = sv3;
+                            acc += sv0 * k_local[j + 0] +
+                                   sv1 * k_local[j + 1] +
+                                   sv2 * k_local[j + 2] +
+                                   sv3 * k_local[j + 3];
+                        }
+
+                        float dval = (v_reg - acc) * beta;
+                        float out = 0.0f;
+                        for (int j = 0; j < head_dim; j += 4) {
+                            const size_t off0 = static_cast<size_t>(j + 0) * head_dim + dv;
+                            const size_t off1 = static_cast<size_t>(j + 1) * head_dim + dv;
+                            const size_t off2 = static_cast<size_t>(j + 2) * head_dim + dv;
+                            const size_t off3 = static_cast<size_t>(j + 3) * head_dim + dv;
+                            float sv0 = S[off0] + k_local[j + 0] * dval;
+                            float sv1 = S[off1] + k_local[j + 1] * dval;
+                            float sv2 = S[off2] + k_local[j + 2] * dval;
+                            float sv3 = S[off3] + k_local[j + 3] * dval;
+                            S[off0] = sv0;
+                            S[off1] = sv1;
+                            S[off2] = sv2;
+                            S[off3] = sv3;
+                            out += sv0 * q_local[j + 0] +
+                                   sv1 * q_local[j + 1] +
+                                   sv2 * q_local[j + 2] +
+                                   sv3 * q_local[j + 3];
+                        }
+                        out_local[dv] = out * scale;
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    float out_sq = (lid < head_dim) ? (out_local[lid] * out_local[lid]) : 0.0f;
+                    out_sq = sycl::reduce_over_group(item.get_group(), out_sq, sycl::plus<float>());
+                    float out_scale = 1.0f / sycl::sqrt(out_sq / static_cast<float>(head_dim) + eps);
+
+                    if (lid < head_dim) {
+                        float n = out_local[lid] * out_scale * norm_w_ptr[lid];
+                        out_ptr[hv * head_dim + lid] = bf16(n * silu_dev(z_reg));
+                    }
+                });
+        });
+
+        if (grouped_heads) {
+            ctx.queue().parallel_for(
+                sycl::range<1>(static_cast<size_t>(count) * static_cast<size_t>(qkv_dim)),
+                [=](sycl::id<1> index) {
+                    const int seq = static_cast<int>(index[0] / static_cast<size_t>(qkv_dim));
+                    const size_t channel = index[0] % static_cast<size_t>(qkv_dim);
+                    const int row = row_args.conv_head[seq];
+                    const bf16* src = fused_base + static_cast<size_t>(seq) * all_dim;
+                    row_args.conv_state_ptr[seq][static_cast<size_t>(row) * qkv_dim + channel] =
+                        static_cast<float>(src[channel]);
+                });
+        }
+        for (int r = 0; r < count; ++r) {
+            caches[r]->device_state_dirty = true;
+            if (conv_rows > 0) {
+                caches[r]->linear_conv_head = (row_args.conv_head[r] + 1) % conv_rows;
+            }
+        }
+        return;
+    }
+
+    for (int r = 0; r < count; ++r) {
+        auto* fused = linear_all_src.data_as<bf16>() + static_cast<size_t>(r) * all_dim;
+        auto qkv = Tensor::view(ctx, fused, {1, static_cast<int64_t>(qkv_dim)});
+        auto z = Tensor::view(ctx, fused + qkv_dim, {1, static_cast<int64_t>(z_dim)});
+        auto a = Tensor::view(ctx, fused + qkv_dim + z_dim, {1, static_cast<int64_t>(num_heads)});
+        auto b = Tensor::view(ctx, fused + qkv_dim + z_dim + num_heads, {1, static_cast<int64_t>(num_heads)});
+        auto out = Tensor::view(ctx, out_dst.data_as<bf16>() + static_cast<size_t>(r) * kv_dim,
+                                {1, static_cast<int64_t>(kv_dim)});
+        run_linear_delta_decode_gpu(ctx, layer, *caches[r], qkv, z, a, b, out);
+    }
 }
 
 void Qwen35HybridTextBackend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,

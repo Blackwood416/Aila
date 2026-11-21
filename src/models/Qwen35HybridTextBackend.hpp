@@ -210,6 +210,9 @@ private:
                                      Tensor& qkv_src, Tensor& z_src,
                                      Tensor& a_src, Tensor& b_src,
                                      Tensor& out_dst);
+    void run_linear_delta_decode_rows_gpu(Context& ctx, Layer& layer,
+                                          LayerCache* const* caches, int count,
+                                          Tensor& linear_all_src, Tensor& out_dst);
     void run_linear_delta_prefill_gpu_batched(Context& ctx, Layer& layer, LayerCache& cache,
                                               Tensor& fused_all, Tensor& out_dst, int seq_len);
     bool use_decode_jm_custom_path(int seq_len) const;

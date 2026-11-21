@@ -98,6 +98,9 @@ public:
     // forward: output = input @ weight^T
     // 如果权重已预转置，则计算 input @ weight_ptr
     void forward(Context& ctx, Tensor& input, Tensor& output, int seq_len);
+    // Independent decode rows (1..4): preserves single-row GEMV arithmetic
+    // while reading weights once across all rows when BF16 GEMV is available.
+    void ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int rows);
     // forward with fp32 output (used by large-vocab lm heads to avoid an
     // intermediate bf16 logits buffer).
     void forward_f32(Context& ctx, Tensor& input, Tensor& output, int seq_len);
@@ -230,6 +233,11 @@ namespace ops {
     void rms_norm(Context& ctx, Tensor& input, Tensor& weight,
                   float eps, Tensor& output, int seq_len, int hidden_size);
 
+    // Multi-row decode RMSNorm: executes the exact seq_len==1 body per row
+    // in a single launch, keeping every row bitwise identical to B=1 decode.
+    void rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& weight,
+                              float eps, Tensor& output, int rows, int hidden_size);
+
     // RMSNorm without learned weight (with_scale=false).
     // input/output: [seq_len, hidden_size]
     void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
@@ -244,6 +252,12 @@ namespace ops {
     void fused_add_rms_norm(Context& ctx, Tensor& input, Tensor& residual,
                             Tensor& weight, float eps, Tensor& output,
                             int seq_len, int hidden_size);
+
+    // Multi-row decode FusedAdd-RMSNorm: executes the exact seq_len==1 body
+    // per row (including hidden_size 1024/2048 vec8 specializations) in one launch.
+    void fused_add_rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& residual,
+                                        Tensor& weight, float eps, Tensor& output,
+                                        int rows, int hidden_size);
 
     // Per-head RMSNorm (Qwen3 QK-norm)
     // x: [seq_len, num_heads * head_dim], weight: [head_dim]
@@ -348,6 +362,55 @@ namespace ops {
                                             int rows = 1,
                                             int qkv_row_stride = 0,
                                             const QsaKvStreamWriteTarget* stream_target = nullptr);
+
+    // Per-row target metadata for multi-row decode_prepare_*_rows (1..4 independent sessions).
+    struct DecodePrepareQkvRow {
+        Tensor* k_cache = nullptr;
+        Tensor* v_cache = nullptr;
+        int start_pos = 0;
+        const int* pos_t = nullptr;
+        const int* pos_h = nullptr;
+        const int* pos_w = nullptr;
+        int prompt_pos_len = 0;
+        int text_pos_delta = 0;
+    };
+
+    // Multi-row decode_prepare_qkv for 1..4 independent sequences packed in qkv
+    // with row stride qkv_row_stride ([q | k | v]). Bitwise identical per row to B=1.
+    void decode_prepare_qkv_rows(Context& ctx,
+                                 Tensor& qkv, int qkv_row_stride,
+                                 Tensor& rope_freq,
+                                 Tensor& q_norm_weight, Tensor& k_norm_weight,
+                                 const DecodePrepareQkvRow* rows, int row_count,
+                                 int num_heads_q, int num_kv_heads, int head_dim,
+                                 float eps, float theta);
+
+    // Multi-row decode_prepare_qkv_partial for 1..4 independent sequences packed in full_qkv
+    // with row stride qkv_row_stride ([q | k | v]). Bitwise identical per row to B=1.
+    void decode_prepare_qkv_partial_rows(Context& ctx,
+                                         Tensor& full_qkv, int qkv_row_stride,
+                                         Tensor& q_norm_weight, Tensor& k_norm_weight,
+                                         const DecodePrepareQkvRow* rows, int row_count,
+                                         int num_heads_q, int num_kv_heads, int head_dim,
+                                         float eps, int rotary_dim, float theta,
+                                         bool interleaved = false,
+                                         int mrope_section_t = 0,
+                                         int mrope_section_h = 0,
+                                         int mrope_section_w = 0);
+
+    // Multi-row decode_prepare_qgkv_packed_partial for 1..4 independent sequences packed in full_qkv
+    // with row stride qkv_row_stride ([q_gate_packed | k | v]). Bitwise identical per row to B=1.
+    void decode_prepare_qgkv_packed_partial_rows(Context& ctx,
+                                                 Tensor& full_qkv, int qkv_row_stride,
+                                                 Tensor& q_out, Tensor& gate_out,
+                                                 Tensor& q_norm_weight, Tensor& k_norm_weight,
+                                                 const DecodePrepareQkvRow* rows, int row_count,
+                                                 int num_heads_q, int num_kv_heads, int head_dim,
+                                                 float eps, int rotary_dim, float theta,
+                                                 bool interleaved = false,
+                                                 int mrope_section_t = 0,
+                                                 int mrope_section_h = 0,
+                                                 int mrope_section_w = 0);
 
     // Graph-safe decode preparation. control[start_pos] supplies RoPE and the
     // K/V cache row; control[abort] fail-closes. No host position is required.
@@ -667,6 +730,10 @@ namespace ops {
 
     // Argmax: 将结果写入预先分配好的 d_result 显存指针，避免内部的 allocation 和 sync
     void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result);
+
+    // Batched argmax for 1..N dense logits rows [rows, vocab_size] -> d_results[rows].
+    // Bitwise/tie-break identical to calling argmax() per row in one launch.
+    void argmax_rows(Context& ctx, Tensor& logits, int vocab_size, int rows, int* d_results);
 
     // Top-k sampling with temperature
     int topk_sample(Context& ctx, Tensor& logits, int vocab_size,

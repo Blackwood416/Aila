@@ -114,7 +114,8 @@ struct ExecutionWorkspace {
             tokenCapacity = count;
         }
         if (!sampledId.valid()) {
-            sampledId = Tensor::allocate(context, {1}, dnnl::memory::data_type::s32);
+            sampledId = Tensor::allocate(context, {static_cast<int64_t>(MaxDecodeBatchSize)},
+                                         dnnl::memory::data_type::s32);
         }
     }
 };
@@ -419,7 +420,11 @@ private:
             }
             // No device work may still refer to borrowed input or mutable
             // bindings when the caller destroys/switches the session.
-            context.synchronize();
+            // ReadOutput already drained the in-order queue via synchronous
+            // memcpy_d2h whenever sampling or logits capture was requested.
+            if (model->mtp || (!sampling && !captureLogits)) {
+                context.synchronize();
+            }
             LogSessionBoundary(context, "post", static_cast<int>(tokenIds.size()), prefillRemaining,
                                result.tokenId);
             if (workSummary) {
@@ -518,17 +523,85 @@ public:
                     throw std::runtime_error("Backend returned an invalid dense decode batch logits layout");
                 }
                 using bf16 = sycl::ext::oneapi::bfloat16;
-                for (size_t i = 0; i < rows.size(); ++i) {
-                    Tensor rowLogits = Tensor::view(context,
-                        logits->template data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
-                        {1, static_cast<int64_t>(VocabSize())}, logits->dtype());
-                    auto rowFields = members[i]->TraceFields();
-                    rowFields.phase = ExecutionPhase::Decode;
-                    rowFields.position = members[i]->cache->CurrentLength() - 1;
-                    rowFields.tokenCount = 1;
-                    results[i] = ReadOutput(rowLogits, rows[i].sampling, rows[i].captureLogits, rowFields);
+                const size_t batchCount = rows.size();
+                bool allGreedyNoCapture = batchCount > 1;
+                for (size_t i = 0; i < batchCount; ++i) {
+                    if (!rows[i].sampling || rows[i].sampling->config.do_sample || rows[i].captureLogits) {
+                        allGreedyNoCapture = false;
+                        break;
+                    }
                 }
-                context.synchronize();
+                if (allGreedyNoCapture) {
+                    auto batchSampleFields = fields;
+                    ExecutionScope sampled(device.trace.get(), ExecutionStage::Sampling, batchSampleFields);
+                    ops::argmax_rows(context, *logits, VocabSize(),
+                                     static_cast<int>(batchCount), slot.sampledId.data_as<int>());
+                    std::array<int, MaxDecodeBatchSize> sampledIds{};
+                    context.memcpy_d2h(sampledIds.data(), slot.sampledId.data(), batchCount * sizeof(int));
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        results[i].tokenId = sampledIds[i];
+                    }
+                    sampled.Complete();
+                } else {
+                    // Queue all device-side sampling rows back-to-back onto the in-order
+                    // queue and read back their sampled IDs in a single D2H transfer
+                    // instead of stalling the pipeline per row.
+                    std::array<bool, MaxDecodeBatchSize> deviceSampled{};
+                    bool anyDeviceSampled = false;
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        const auto* sampling = rows[i].sampling;
+                        if (!sampling) continue;
+                        if (!sampling->config.do_sample ||
+                            (!sampling->forceHost && ops::can_use_device_sampling(VocabSize(), sampling->config))) {
+                            Tensor rowLogits = Tensor::view(context,
+                                logits->template data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                                {1, static_cast<int64_t>(VocabSize())}, logits->dtype());
+                            auto rowFields = members[i]->TraceFields();
+                            rowFields.phase = ExecutionPhase::Decode;
+                            rowFields.position = members[i]->cache->CurrentLength() - 1;
+                            rowFields.tokenCount = 1;
+                            ExecutionScope sampled(device.trace.get(), ExecutionStage::Sampling, rowFields);
+                            if (!sampling->config.do_sample) {
+                                ops::argmax(context, rowLogits, VocabSize(), slot.sampledId.data_as<int>() + i);
+                            } else {
+                                std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                                ops::sample_with_config_device(context, rowLogits, VocabSize(), sampling->config,
+                                                               uniform(sampling->rng), slot.sampledId.data_as<int>() + i);
+                            }
+                            deviceSampled[i] = true;
+                            anyDeviceSampled = true;
+                            sampled.Complete();
+                        }
+                    }
+                    bool queueDrained = false;
+                    if (anyDeviceSampled) {
+                        std::array<int, MaxDecodeBatchSize> sampledIds{};
+                        context.memcpy_d2h(sampledIds.data(), slot.sampledId.data(), batchCount * sizeof(int));
+                        queueDrained = true;
+                        for (size_t i = 0; i < batchCount; ++i) {
+                            if (deviceSampled[i]) results[i].tokenId = sampledIds[i];
+                        }
+                    }
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        const bool needHostSample = rows[i].sampling && !deviceSampled[i];
+                        if (!needHostSample && !rows[i].captureLogits) continue;
+                        Tensor rowLogits = Tensor::view(context,
+                            logits->template data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                            {1, static_cast<int64_t>(VocabSize())}, logits->dtype());
+                        auto rowFields = members[i]->TraceFields();
+                        rowFields.phase = ExecutionPhase::Decode;
+                        rowFields.position = members[i]->cache->CurrentLength() - 1;
+                        rowFields.tokenCount = 1;
+                        auto rowOut = ReadOutput(rowLogits, needHostSample ? rows[i].sampling : nullptr,
+                                                 rows[i].captureLogits, rowFields);
+                        if (needHostSample) results[i].tokenId = rowOut.tokenId;
+                        if (rows[i].captureLogits) results[i].logits = std::move(rowOut.logits);
+                        queueDrained = true;
+                    }
+                    if (!queueDrained) {
+                        context.synchronize();
+                    }
+                }
                 stage.Complete();
                 device.CheckUsable();
                 return results;

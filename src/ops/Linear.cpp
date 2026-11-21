@@ -303,14 +303,73 @@ void Linear::ensure_bias_gelu_tanh_primitive(Context& ctx, int seq_len,
     bias_gelu_tanh_cache_.emplace(key, std::move(cp));
 }
 
+void Linear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (rows <= 0) return;
+    if (rows == 1) {
+        forward(ctx, input, output, 1);
+        return;
+    }
+    if (rows <= 4 && aila::env::read_flag("AILA_BF16_GEMV", true) &&
+        input.dtype() == dnnl::memory::data_type::bf16 &&
+        output.dtype() == dnnl::memory::data_type::bf16 &&
+        input.numel() >= static_cast<int64_t>(rows) * in_features_ &&
+        output.numel() >= static_cast<int64_t>(rows) * out_features_) {
+        if (gemv_weight_.valid()) {
+            ops::bf16_gemv_bf16(ctx, gemv_weight_,
+                input.data_as<bf16>(), output.data_as<bf16>(),
+                out_features_, in_features_, rows);
+            return;
+        }
+        // Large-vocab unpreprocessed weights (e.g. tied embed_weight_ on 4B+
+        // models) already live in [out_features, in_features] row-major layout,
+        // matching bf16_gemv_bf16 directly without a transposed copy.
+        if (!preprocessed_ && out_features_ >= 65536 &&
+            weight_ && weight_->valid() &&
+            weight_->dtype() == dnnl::memory::data_type::bf16 &&
+            weight_->ndim() == 2 &&
+            weight_->shape(0) == out_features_ &&
+            weight_->shape(1) == in_features_) {
+            ops::bf16_gemv_bf16(ctx, *weight_,
+                input.data_as<bf16>(), output.data_as<bf16>(),
+                out_features_, in_features_, rows);
+            return;
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        auto row_in = Tensor::view(
+            ctx, input.data_as<bf16>() + static_cast<size_t>(r) * in_features_,
+            {1, static_cast<int64_t>(in_features_)}, input.dtype());
+        auto row_out = Tensor::view(
+            ctx, output.data_as<bf16>() + static_cast<size_t>(r) * out_features_,
+            {1, static_cast<int64_t>(out_features_)}, output.dtype());
+        forward(ctx, row_in, row_out, 1);
+    }
+}
+
 void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
     // Fast path: native bf16 GEMV kernel for single-token decode.
-    // Uses gemv_weight_ (pre-transposed [M,K]) for contiguous memory access.
-    if (seq_len == 1 && aila::env::read_flag("AILA_BF16_GEMV", true) && gemv_weight_.valid()) {
-        ops::bf16_gemv_bf16(ctx, gemv_weight_,
-            input.data_as<bf16>(), output.data_as<bf16>(),
-            out_features_, in_features_);
-        return;
+    // Uses gemv_weight_ (pre-transposed [M,K]) or large-vocab row-major
+    // unpreprocessed weights for contiguous memory access and B1/B4 symmetry.
+    if (seq_len == 1 && aila::env::read_flag("AILA_BF16_GEMV", true) &&
+        input.dtype() == dnnl::memory::data_type::bf16 &&
+        output.dtype() == dnnl::memory::data_type::bf16) {
+        if (gemv_weight_.valid()) {
+            ops::bf16_gemv_bf16(ctx, gemv_weight_,
+                input.data_as<bf16>(), output.data_as<bf16>(),
+                out_features_, in_features_);
+            return;
+        }
+        if (!preprocessed_ && out_features_ >= 65536 &&
+            weight_ && weight_->valid() &&
+            weight_->dtype() == dnnl::memory::data_type::bf16 &&
+            weight_->ndim() == 2 &&
+            weight_->shape(0) == out_features_ &&
+            weight_->shape(1) == in_features_) {
+            ops::bf16_gemv_bf16(ctx, *weight_,
+                input.data_as<bf16>(), output.data_as<bf16>(),
+                out_features_, in_features_);
+            return;
+        }
     }
 
     ensure_primitive(ctx, seq_len);

@@ -315,7 +315,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_MAX_SWAPS_PER_LAYER` | int | `2` | Maximum expert swaps allowed in a single layer per swap interval. |
 | `AILA_Q4E_ADAPTIVE_SWAP_MIN_POS` | int | `48` | Minimum sequence position before online decode expert swaps begin. |
 | `AILA_Q4E_ADAPTIVE_SWAP_DECAY` | bool | `true` | Multiply `Qwen4ExpAdaptiveCache` routing usage counters by `0.50` at end-of-prefill and `0.85` (`0.92` if `AILA_Q4E_ADAPTIVE_SWAP_FREQ <= 8`) after each swap interval. |
-| `AILA_Q4E_VERIFY_LINEAR_REUSE` | int | `3` | 2-row NF4 weight-reuse level during multi-row verification decode (`0` = off, `1` = `2560x16480`, `2` = +`6144x2560`, `3` = +`2560x13312`, `2560x7168`, `2560x1280`, `2560x10240`, `2560x2560`, `640x2560`). |
+| `AILA_Q4E_VERIFY_LINEAR_REUSE` | int | `3` | Multi-row NF4 weight-reuse level for `Bnb4BitLinear::ForwardDecodeRows` (`0` = off / per-row weight reads, `>0` = enable 2..4-row weight reuse for all supported `in_features >= 512` shapes). |
 | `AILA_Q4E_MTP_HIDDEN_REUSE` | bool | `true` | Enable 2-pair NF4 weight reuse for 4-row `2560x2560` MTP draft hidden projections. |
 | `AILA_Q4E_SERVER_MTP` | bool | `false` | Enable speculative MTP draft/verify runtime on `LoadedModel::LoadQwen4ExpNf4` (also enabled when `AILA_Q4E_MTP_DRAFT=1`). |
 | `AILA_Q4E_MTP_WIDTH` | int | `2` | Maximum MTP speculative window width (`2..4`). |

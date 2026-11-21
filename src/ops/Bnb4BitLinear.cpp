@@ -1383,8 +1383,8 @@ void packed_nf4_gemv_gate_up_swiglu_impl(Context& ctx,
             float gate_acc[ReuseRows] = {};
             float up_acc[ReuseRows] = {};
             if (row < intermediate_size) {
-                const int row_byte_base = row * packed_bytes_per_row;
-                const int row_block_base = row * blocks_per_row;
+                const size_t row_byte_base = static_cast<size_t>(row) * packed_bytes_per_row;
+                const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
                 const int packed_bytes_per_block = blocksize / 2;
                 const bool bs64 = (packed_bytes_per_block == 32);
                 int byte_offset = sg_lane * 4;
@@ -1404,41 +1404,37 @@ void packed_nf4_gemv_gate_up_swiglu_impl(Context& ctx,
                     const float ga = gate_absmax[row_block_base + blk_off];
                     const float ua = up_absmax[row_block_base + blk_off];
                     const int ib = byte_offset * 2;
-                    const uint8_t gb0 = static_cast<uint8_t>(g4);
-                    const uint8_t gb1 = static_cast<uint8_t>(g4 >> 8);
-                    const uint8_t gb2 = static_cast<uint8_t>(g4 >> 16);
-                    const uint8_t gb3 = static_cast<uint8_t>(g4 >> 24);
-                    const uint8_t ub0 = static_cast<uint8_t>(u4);
-                    const uint8_t ub1 = static_cast<uint8_t>(u4 >> 8);
-                    const uint8_t ub2 = static_cast<uint8_t>(u4 >> 16);
-                    const uint8_t ub3 = static_cast<uint8_t>(u4 >> 24);
-                    const float gw0 = qmap[gb0 >> 4] * ga, gw1 = qmap[gb0 & 0xF] * ga;
-                    const float gw2 = qmap[gb1 >> 4] * ga, gw3 = qmap[gb1 & 0xF] * ga;
-                    const float gw4 = qmap[gb2 >> 4] * ga, gw5 = qmap[gb2 & 0xF] * ga;
-                    const float gw6 = qmap[gb3 >> 4] * ga, gw7 = qmap[gb3 & 0xF] * ga;
-                    const float uw0 = qmap[ub0 >> 4] * ua, uw1 = qmap[ub0 & 0xF] * ua;
-                    const float uw2 = qmap[ub1 >> 4] * ua, uw3 = qmap[ub1 & 0xF] * ua;
-                    const float uw4 = qmap[ub2 >> 4] * ua, uw5 = qmap[ub2 & 0xF] * ua;
-                    const float uw6 = qmap[ub3 >> 4] * ua, uw7 = qmap[ub3 & 0xF] * ua;
+                    vec8 in_v[ReuseRows];
                     #pragma unroll
                     for (int r = 0; r < ReuseRows; ++r) {
-                        const vec8 in_v = *reinterpret_cast<const vec8*>(input_ptr + static_cast<size_t>(r) * in_features + ib);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[0]), gw0, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[1]), gw1, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[2]), gw2, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[3]), gw3, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[4]), gw4, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[5]), gw5, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[6]), gw6, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(in_v[7]), gw7, gate_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[0]), uw0, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[1]), uw1, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[2]), uw2, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[3]), uw3, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[4]), uw4, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[5]), uw5, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[6]), uw6, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(in_v[7]), uw7, up_acc[r]);
+                        in_v[r] = *reinterpret_cast<const vec8*>(
+                            input_ptr + static_cast<size_t>(r) * in_features + ib);
+                    }
+                    // Stream one dequantized gate+up weight pair at a time across
+                    // all ReuseRows accumulators: cuts live weight registers from
+                    // 16 floats to 2 floats, keeps g4/u4 DRAM loads in parallel,
+                    // and exposes 2*ReuseRows-way independent FMA ILP while
+                    // keeping each row's exact B1 FMA order.
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
+                        const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
+                        const float gw_hi = qmap[gb >> 4] * ga;
+                        const float uw_hi = qmap[ub >> 4] * ua;
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float x = static_cast<float>(in_v[r][k * 2]);
+                            gate_acc[r] = sycl::fma(x, gw_hi, gate_acc[r]);
+                            up_acc[r] = sycl::fma(x, uw_hi, up_acc[r]);
+                        }
+                        const float gw_lo = qmap[gb & 0xF] * ga;
+                        const float uw_lo = qmap[ub & 0xF] * ua;
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float x = static_cast<float>(in_v[r][k * 2 + 1]);
+                            gate_acc[r] = sycl::fma(x, gw_lo, gate_acc[r]);
+                            up_acc[r] = sycl::fma(x, uw_lo, up_acc[r]);
+                        }
                     }
                 }
                 for (; byte_offset < packed_bytes_per_row;
@@ -1510,6 +1506,20 @@ void packed_nf4_gemv_gate_up_swiglu(Context& ctx,
     }
     if (rows == 2) {
         packed_nf4_gemv_gate_up_swiglu_impl<2>(
+            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
+            quant_map_ptr, input_ptr, output_ptr, in_features,
+            intermediate_size, blocksize);
+        return;
+    }
+    if (rows == 3) {
+        packed_nf4_gemv_gate_up_swiglu_impl<3>(
+            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
+            quant_map_ptr, input_ptr, output_ptr, in_features,
+            intermediate_size, blocksize);
+        return;
+    }
+    if (rows == 4) {
+        packed_nf4_gemv_gate_up_swiglu_impl<4>(
             ctx, gate_packed, gate_absmax, up_packed, up_absmax,
             quant_map_ptr, input_ptr, output_ptr, in_features,
             intermediate_size, blocksize);
@@ -1894,9 +1904,13 @@ void packed_nf4_decode_rows_bf16(Context& ctx,
             }
             const int sg_id = lid / sub_group_size;
             const int sg_lane = lid % sub_group_size;
-            const size_t sequence = (item.get_group(0) / groups_per_sequence) * ReuseRows;
-            const int group_row_base = static_cast<int>(item.get_group(0) % groups_per_sequence) *
-                                       static_cast<int>(rows_per_group);
+            const size_t sequence = (ReuseRows > 1 && rows == ReuseRows)
+                ? 0
+                : (item.get_group(0) / groups_per_sequence) * ReuseRows;
+            const int group_row_base = (ReuseRows > 1 && rows == ReuseRows)
+                ? static_cast<int>(item.get_group(0)) * static_cast<int>(rows_per_group)
+                : static_cast<int>(item.get_group(0) % groups_per_sequence) *
+                  static_cast<int>(rows_per_group);
             const int row = group_row_base + sg_id;
             const bf16* input_ptr = input_base + sequence * in_features;
             bf16* out_ptr = output_base + sequence * out_features;
@@ -1909,8 +1923,9 @@ void packed_nf4_decode_rows_bf16(Context& ctx,
             float partial[ReuseRows] = {};
             if (row < out_features) {
                 using vec8 = sycl::vec<bf16, 8>;
-                const int row_byte_base = row * packed_bytes_per_row;
-                const int row_block_base = row * blocks_per_row;
+                const size_t row_byte_base = static_cast<size_t>(row) * packed_bytes_per_row;
+                const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
+                const bool bs64 = (packed_bytes_per_block == 32);
                 int byte_offset = sg_lane * 4;
                 const int stride = static_cast<int>(sub_group_size) * 4;
                 for (; byte_offset + 3 < packed_bytes_per_row;
@@ -1921,39 +1936,41 @@ void packed_nf4_decode_rows_bf16(Context& ctx,
                     }
                     const uint32_t p4 = *reinterpret_cast<const uint32_t*>(
                         packed_ptr + row_byte_base + byte_offset);
-                    const int blk_off = (packed_bytes_per_block == 32)
+                    const int blk_off = bs64
                         ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
                     const float am = absmax_ptr[row_block_base + blk_off];
                     const int ib = byte_offset * 2;
+                    if constexpr (ReuseRows > 1) {
+                        // Load all ReuseRows activation vec8 chunks in parallel
+                        // and stream one dequantized weight at a time across all
+                        // independent partial[r] chains: hides FMA latency and
+                        // SLM QMAP lookup latency while keeping each sequence's
+                        // exact B1 vec8 FMA order.
+                        vec8 in_v[ReuseRows];
+#pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            in_v[r] = *reinterpret_cast<const vec8*>(
+                                input_ptr + static_cast<size_t>(r) * in_features + ib);
+                        }
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const uint8_t b = static_cast<uint8_t>(p4 >> (k * 8));
+                            const float w_hi = float(bf16(quant_map_cache[b >> 4] * am));
+#pragma unroll
+                            for (int r = 0; r < ReuseRows; ++r) {
+                                partial[r] = sycl::fma(float(in_v[r][k * 2]), w_hi, partial[r]);
+                            }
+                            const float w_lo = float(bf16(quant_map_cache[b & 15] * am));
+#pragma unroll
+                            for (int r = 0; r < ReuseRows; ++r) {
+                                partial[r] = sycl::fma(float(in_v[r][k * 2 + 1]), w_lo, partial[r]);
+                            }
+                        }
+                    } else {
                     const uint8_t b0 = static_cast<uint8_t>(p4);
                     const uint8_t b1 = static_cast<uint8_t>(p4 >> 8);
                     const uint8_t b2 = static_cast<uint8_t>(p4 >> 16);
                     const uint8_t b3 = static_cast<uint8_t>(p4 >> 24);
-                    if constexpr (ReuseRows > 1) {
-                        // One dequantization feeds every sequence of the block;
-                        // each sequence keeps the B1 vec8 FMA order.
-                        const float w0 = float(bf16(quant_map_cache[b0 >> 4] * am));
-                        const float w1 = float(bf16(quant_map_cache[b0 & 15] * am));
-                        const float w2 = float(bf16(quant_map_cache[b1 >> 4] * am));
-                        const float w3 = float(bf16(quant_map_cache[b1 & 15] * am));
-                        const float w4 = float(bf16(quant_map_cache[b2 >> 4] * am));
-                        const float w5 = float(bf16(quant_map_cache[b2 & 15] * am));
-                        const float w6 = float(bf16(quant_map_cache[b3 >> 4] * am));
-                        const float w7 = float(bf16(quant_map_cache[b3 & 15] * am));
-#pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const vec8 in_v = *reinterpret_cast<const vec8*>(
-                                input_ptr + static_cast<size_t>(r) * in_features + ib);
-                            partial[r] = sycl::fma(float(in_v[0]), w0, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[1]), w1, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[2]), w2, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[3]), w3, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[4]), w4, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[5]), w5, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[6]), w6, partial[r]);
-                            partial[r] = sycl::fma(float(in_v[7]), w7, partial[r]);
-                        }
-                    } else {
                     const vec8 in_v = *reinterpret_cast<const vec8*>(input_ptr + ib);
                     partial[0] = sycl::fma(static_cast<float>(in_v[0]),
                         static_cast<float>(bf16(quant_map_cache[b0 >> 4] * am)), partial[0]);
@@ -2678,21 +2695,15 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
 
     static const int verify_reuse = aila::env::read_int_raw("AILA_Q4E_VERIFY_LINEAR_REUSE", 3);
     static const bool draft_reuse = aila::env::read_flag("AILA_Q4E_MTP_HIDDEN_REUSE", true);
-    // PLE key/value projections (2560 -> 10240 and 2560 -> 2560) join the same
-    // two-accumulator reuse set so a 2-row verification window stays aligned
-    // with sequential B1 decode for every dense projection.
-    const bool reuse_shape = (verify_reuse > 0 && in_features_ == 2560 && out_features_ == 16480) ||
-        (verify_reuse >= 2 && in_features_ == 6144 && out_features_ == 2560) ||
-        (verify_reuse >= 3 && in_features_ == 2560 &&
-         (out_features_ == 13312 || out_features_ == 7168 || out_features_ == 1280 ||
-          out_features_ == 10240 || out_features_ == 2560)) ||
-        (verify_reuse >= 3 && in_features_ == 640 && out_features_ == 2560);
-    // Four MTP hidden streams share one dequantized weight word per row block.
-    if (rows == 2 && reuse_shape)
+    // Reuse packed NF4 weight reads across 2..4 independent decode rows for all
+    // supported shapes (verify_reuse > 0). Each sequence keeps its own B1 vec8
+    // FMA chain, so results stay bitwise identical to B1.
+    const bool reuse_enabled = verify_reuse > 0;
+    if (rows == 2 && reuse_enabled)
         packed_nf4_decode_rows_bf16<2>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
-    else if (rows == 3 && reuse_shape)
+    else if (rows == 3 && reuse_enabled)
         packed_nf4_decode_rows_bf16<3>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
-    else if (rows == 4 && (reuse_shape ||
+    else if (rows == 4 && (reuse_enabled ||
                            (draft_reuse && in_features_ == 2560 && out_features_ == 2560)))
         packed_nf4_decode_rows_bf16<4>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
     else
@@ -2734,21 +2745,16 @@ bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, T
     }
     const int eff_stride = inputStride > 0 ? inputStride : channels;
     static const int verify_reuse = aila::env::read_int_raw("AILA_Q4E_VERIFY_LINEAR_REUSE", 3);
-    const bool reuse_shape = (verify_reuse > 0 && in_features_ == 2560 && out_features_ == 16480) ||
-        (verify_reuse >= 2 && in_features_ == 6144 && out_features_ == 2560) ||
-        (verify_reuse >= 3 && in_features_ == 2560 &&
-         (out_features_ == 13312 || out_features_ == 7168 || out_features_ == 1280 ||
-          out_features_ == 10240 || out_features_ == 2560)) ||
-        (verify_reuse >= 3 && in_features_ == 640 && out_features_ == 2560);
-    if (rows == 2 && reuse_shape) {
+    const bool reuse_enabled = verify_reuse > 0;
+    if (rows == 2 && reuse_enabled) {
         packed_nf4_decode_rows_bf16<2, true>(ctx, weight_, absmax_f32_, input, output,
             in_features_, out_features_, rows, historyInput, history, channels, ringRow,
             eff_stride, historyRows, saveFirstRowOut, saveFirstRowCols);
-    } else if (rows == 3 && reuse_shape) {
+    } else if (rows == 3 && reuse_enabled) {
         packed_nf4_decode_rows_bf16<3, true>(ctx, weight_, absmax_f32_, input, output,
             in_features_, out_features_, rows, historyInput, history, channels, ringRow,
             eff_stride, historyRows, saveFirstRowOut, saveFirstRowCols);
-    } else if (rows == 4 && reuse_shape) {
+    } else if (rows == 4 && reuse_enabled) {
         packed_nf4_decode_rows_bf16<4, true>(ctx, weight_, absmax_f32_, input, output,
             in_features_, out_features_, rows, historyInput, history, channels, ringRow,
             eff_stride, historyRows, saveFirstRowOut, saveFirstRowCols);
@@ -3417,6 +3423,95 @@ void bf16_moe_front_fused(Context& ctx, const bf16* router_weight,
     });
 }
 
+namespace {
+
+template <int Rows>
+void bf16_gemv_bf16_impl(Context& ctx,
+                         const bf16* weight_ptr,
+                         const bf16* input,
+                         bf16* output,
+                         int M, int K) {
+    using vec8 = sycl::vec<bf16, 8>;
+    constexpr int SG = 16;
+    constexpr int WG = 256;
+    constexpr int rows_per_group = WG / SG;
+    const int K8 = K / 8;
+    const int num_groups = (M + rows_per_group - 1) / rows_per_group;
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(num_groups) * WG, WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
+
+                float acc[Rows] = {};
+
+                if (row < M) {
+                    const bf16* w_row = weight_ptr + static_cast<size_t>(row) * K;
+
+                    const bool do_prefetch = (K >= 2048);
+                    for (int k8 = lane; k8 < K8; k8 += SG) {
+                        if (do_prefetch && k8 + SG < K8) {
+                            sycl::ext::oneapi::experimental::prefetch(w_row + (k8 + SG) * 8);
+                        }
+                        const int k = k8 * 8;
+                        const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
+
+                        if constexpr (Rows == 1) {
+                            const vec8 x_vec = *reinterpret_cast<const vec8*>(input + k);
+                            #pragma unroll
+                            for (int v = 0; v < 8; ++v) {
+                                acc[0] = sycl::fma(static_cast<float>(w_vec[v]),
+                                                   static_cast<float>(x_vec[v]), acc[0]);
+                            }
+                        } else {
+                            vec8 x_vec[Rows];
+                            #pragma unroll
+                            for (int r = 0; r < Rows; ++r) {
+                                x_vec[r] = *reinterpret_cast<const vec8*>(
+                                    input + static_cast<size_t>(r) * K + k);
+                            }
+                            #pragma unroll
+                            for (int v = 0; v < 8; ++v) {
+                                const float wf = static_cast<float>(w_vec[v]);
+                                #pragma unroll
+                                for (int r = 0; r < Rows; ++r) {
+                                    acc[r] = sycl::fma(wf, static_cast<float>(x_vec[r][v]), acc[r]);
+                                }
+                            }
+                        }
+                    }
+
+                    const int tail_start = K8 * 8;
+                    for (int k = tail_start + lane; k < K; k += SG) {
+                        const float wf = static_cast<float>(w_row[k]);
+                        #pragma unroll
+                        for (int r = 0; r < Rows; ++r) {
+                            acc[r] = sycl::fma(wf, static_cast<float>(input[static_cast<size_t>(r) * K + k]), acc[r]);
+                        }
+                    }
+                }
+
+                float total[Rows];
+                #pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    total[r] = sycl::reduce_over_group(sg, acc[r], sycl::plus<>());
+                }
+                if (lane == 0 && row < M) {
+                    #pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        output[static_cast<size_t>(r) * M + row] = bf16(total[r]);
+                    }
+                }
+            });
+    });
+}
+
+} // namespace
+
 void bf16_gemv_bf16(Context& ctx,
                     Tensor& weight,
                     const bf16* input,
@@ -3425,124 +3520,25 @@ void bf16_gemv_bf16(Context& ctx,
                     int rows) {
     if (rows <= 0) return;
     const bf16* weight_ptr = weight.data_as<bf16>();
-    using vec8 = sycl::vec<bf16, 8>;
-
-    constexpr int SG = 16;
-    constexpr int WG = 256;
-
-    int K8 = K / 8;
-    int rows_per_group = WG / SG;
-    int num_groups = (M + rows_per_group - 1) / rows_per_group;
-
-    if (rows == 1) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<1>(static_cast<size_t>(num_groups) * WG, WG),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                    auto sg = item.get_sub_group();
-                    int sg_id = sg.get_group_linear_id();
-                    int lane = sg.get_local_linear_id();
-                    int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
-
-                    float acc = 0.0f;
-
-                    if (row < M) {
-                        const bf16* w_row = weight_ptr + row * K;
-
-                        // Vec8 main loop
-                        for (int k8 = lane; k8 < K8; k8 += SG) {
-                            int k = k8 * 8;
-                            const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
-                            const vec8 x_vec = *reinterpret_cast<const vec8*>(input + k);
-
-                            #pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc += static_cast<float>(w_vec[v]) *
-                                       static_cast<float>(x_vec[v]);
-                            }
-                        }
-
-                        // Scalar tail
-                        int tail_start = K8 * 8;
-                        for (int k = tail_start + lane; k < K; k += SG) {
-                            acc += static_cast<float>(w_row[k]) *
-                                   static_cast<float>(input[k]);
-                        }
-                    }
-
-                    float total = sycl::reduce_over_group(sg, acc, sycl::plus<>());
-                    if (lane == 0 && row < M) {
-                        output[row] = bf16(total);
-                    }
-                });
-        });
-        return;
+    int done = 0;
+    while (done < rows) {
+        const int rem = rows - done;
+        const bf16* in_chunk = input + static_cast<size_t>(done) * K;
+        bf16* out_chunk = output + static_cast<size_t>(done) * M;
+        if (rem >= 4) {
+            bf16_gemv_bf16_impl<4>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
+            done += 4;
+        } else if (rem == 3) {
+            bf16_gemv_bf16_impl<3>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
+            done += 3;
+        } else if (rem == 2) {
+            bf16_gemv_bf16_impl<2>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
+            done += 2;
+        } else {
+            bf16_gemv_bf16_impl<1>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
+            done += 1;
+        }
     }
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(num_groups) * WG, WG),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                int sg_id = sg.get_group_linear_id();
-                int lane = sg.get_local_linear_id();
-                int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
-
-                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-
-                if (row < M) {
-                    const bf16* w_row = weight_ptr + row * K;
-
-                    for (int k8 = lane; k8 < K8; k8 += SG) {
-                        int k = k8 * 8;
-                        const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
-                        const vec8 x0 = *reinterpret_cast<const vec8*>(input + k);
-                        const vec8 x1 = *reinterpret_cast<const vec8*>(input + K + k);
-
-                        #pragma unroll
-                        for (int v = 0; v < 8; v++) {
-                            const float wf = static_cast<float>(w_vec[v]);
-                            acc0 += wf * static_cast<float>(x0[v]);
-                            acc1 += wf * static_cast<float>(x1[v]);
-                        }
-                        if (rows >= 3) {
-                            const vec8 x2 = *reinterpret_cast<const vec8*>(input + 2 * K + k);
-                            #pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc2 += static_cast<float>(w_vec[v]) * static_cast<float>(x2[v]);
-                            }
-                        }
-                        if (rows >= 4) {
-                            const vec8 x3 = *reinterpret_cast<const vec8*>(input + 3 * K + k);
-                            #pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc3 += static_cast<float>(w_vec[v]) * static_cast<float>(x3[v]);
-                            }
-                        }
-                    }
-
-                    int tail_start = K8 * 8;
-                    for (int k = tail_start + lane; k < K; k += SG) {
-                        const float wf = static_cast<float>(w_row[k]);
-                        acc0 += wf * static_cast<float>(input[k]);
-                        acc1 += wf * static_cast<float>(input[K + k]);
-                        if (rows >= 3) acc2 += wf * static_cast<float>(input[2 * K + k]);
-                        if (rows >= 4) acc3 += wf * static_cast<float>(input[3 * K + k]);
-                    }
-                }
-
-                float total0 = sycl::reduce_over_group(sg, acc0, sycl::plus<>());
-                float total1 = sycl::reduce_over_group(sg, acc1, sycl::plus<>());
-                float total2 = rows >= 3 ? sycl::reduce_over_group(sg, acc2, sycl::plus<>()) : 0.0f;
-                float total3 = rows >= 4 ? sycl::reduce_over_group(sg, acc3, sycl::plus<>()) : 0.0f;
-                if (lane == 0 && row < M) {
-                    output[row] = bf16(total0);
-                    output[M + row] = bf16(total1);
-                    if (rows >= 3) output[2 * M + row] = bf16(total2);
-                    if (rows >= 4) output[3 * M + row] = bf16(total3);
-                }
-            });
-    });
 }
 
 } // namespace ops

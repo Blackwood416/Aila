@@ -1178,6 +1178,41 @@ void Qwen35HybridBnb4Backend::run_linear_delta_decode_gpu(Context& ctx, Layer& l
     cache.device_state_dirty = state.device_state_dirty;
 }
 
+void Qwen35HybridBnb4Backend::run_linear_delta_decode_rows_gpu(
+    Context& ctx, Layer& layer, LayerCache* const* caches, int count,
+    Tensor& linear_all_src, Tensor& out_dst) {
+    DeltaNetGeometry geom = DeltaNetGeometry::create(
+        linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
+        linear_conv_kernel_dim_, cfg_.rms_norm_eps, GateActivation::Silu);
+    DeltaNetWeights weights;
+    weights.conv_weight = static_cast<const bf16*>(layer.linear_conv1d_weight->data());
+    weights.norm_weight = static_cast<const float*>(layer.linear_norm_weight->data());
+    weights.a_log = static_cast<const float*>(layer.linear_A_log->data());
+    weights.dt_bias = static_cast<const bf16*>(layer.linear_dt_bias->data());
+
+    DeltaNetState states[4];
+    DeltaNetState* statePtrs[4] = {};
+    for (int r = 0; r < count; ++r) {
+        states[r].state = static_cast<float*>(caches[r]->linear_state.data());
+        states[r].conv_state = caches[r]->linear_conv_state.valid()
+            ? static_cast<float*>(caches[r]->linear_conv_state.data())
+            : nullptr;
+        states[r].conv_head = caches[r]->linear_conv_head;
+        states[r].device_state_dirty = caches[r]->device_state_dirty;
+        statePtrs[r] = &states[r];
+    }
+
+    ops::run_linear_delta_decode_rows_gpu(
+        ctx, geom, weights, statePtrs, count,
+        static_cast<const bf16*>(linear_all_src.data()),
+        static_cast<bf16*>(out_dst.data()));
+
+    for (int r = 0; r < count; ++r) {
+        caches[r]->linear_conv_head = states[r].conv_head;
+        caches[r]->device_state_dirty = states[r].device_state_dirty;
+    }
+}
+
 void Qwen35HybridBnb4Backend::run_linear_delta_prefill_gpu_batched(
     Context& ctx, Layer& layer, LayerCache& cache,
     Tensor& fused_all, Tensor& out_dst, int seq_len) {
@@ -1487,6 +1522,7 @@ void Qwen35HybridBnb4Backend::run_linear_delta_host(Context& ctx, Layer& layer, 
 
 struct Qwen35HybridBnb4Backend::ProjectionPolicy {
     const aila::models::Nf4ProjectionWorkspace& workspace;
+    int ffDim = 0;
 
     bf16* ResidualHidden() const { return workspace.residualHidden; }
 
@@ -1510,14 +1546,15 @@ struct Qwen35HybridBnb4Backend::ProjectionPolicy {
         return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, layer.gate_up_proj, input, output, width);
     }
 
-    // The NF4 fused helper already applies SiLU per call and takes a single row
-    // view here, so multi-row gate/up keeps the original per-row launches.
-    bool TryFusedGateUpRows(Context&, Layer&, Tensor&, Tensor&, int) const { return false; }
+    bool TryFusedGateUpRows(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int rows) const {
+        if (rows < 2 || ffDim <= 0) return false;
+        return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, layer.gate_up_proj, input, output, ffDim, rows);
+    }
 };
 
 void Qwen35HybridBnb4Backend::ExecuteLayer(
     const LayerPlan& plan, const LayerExecution& execution) {
-    aila::models::HybridLayerExecutor::Execute(*this, plan, execution, ProjectionPolicy{execution.projection});
+    aila::models::HybridLayerExecutor::Execute(*this, plan, execution, ProjectionPolicy{execution.projection, ff_dim_});
 }
 
 bool Qwen35HybridBnb4Backend::SupportsDecodeBatch() const noexcept {
@@ -1535,7 +1572,7 @@ Tensor& Qwen35HybridBnb4Backend::ForwardDecodeBatch(
     const bool useHost = grouped && (forceHost || (!defaultFastpath && !experimental));
     const aila::models::Nf4ProjectionWorkspace workspace{linear_scratch_, nullptr};
     return aila::models::HybridDecodeBatchExecutor::Execute(
-        *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{workspace}, useHost);
+        *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{workspace, ff_dim_}, useHost);
 }
 
 Tensor& Qwen35HybridBnb4Backend::forward(Context& ctx, const int* token_ids_device, int seq_len) {

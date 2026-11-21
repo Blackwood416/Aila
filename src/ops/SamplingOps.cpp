@@ -334,6 +334,54 @@ void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result) {
     }); 
 }
 
+void argmax_rows(Context& ctx, Tensor& logits, int vocab_size, int rows, int* d_results) {
+    if (rows <= 0) return;
+    if (rows == 1) {
+        argmax(ctx, logits, vocab_size, d_results);
+        return;
+    }
+    const bf16* l_base = static_cast<const bf16*>(logits.data());
+    constexpr int wg_size = 256;
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> local_max(sycl::range<1>(wg_size), cgh);
+        sycl::local_accessor<int, 1> local_idx(sycl::range<1>(wg_size), cgh);
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(rows) * wg_size, wg_size),
+            [=](sycl::nd_item<1> item) {
+                const int row = static_cast<int>(item.get_group(0));
+                const int lid = static_cast<int>(item.get_local_id(0));
+                const bf16* l_ptr = l_base + static_cast<size_t>(row) * vocab_size;
+                float max_val = -1e30f;
+                int max_idx = 0;
+
+                for (int i = lid; i < vocab_size; i += wg_size) {
+                    float v = static_cast<float>(l_ptr[i]);
+                    if (v > max_val) {
+                        max_val = v;
+                        max_idx = i;
+                    }
+                }
+                local_max[lid] = max_val;
+                local_idx[lid] = max_idx;
+                item.barrier(sycl::access::fence_space::local_space);
+
+                for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
+                    if (lid < stride) {
+                        if (local_max[lid + stride] > local_max[lid]) {
+                            local_max[lid] = local_max[lid + stride];
+                            local_idx[lid] = local_idx[lid + stride];
+                        }
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+                }
+
+                if (lid == 0) d_results[row] = local_idx[0];
+            });
+    });
+}
+
 int argmax(Context& ctx, Tensor& logits, int vocab_size) {
     bf16* l_ptr = static_cast<bf16*>(logits.data());
     

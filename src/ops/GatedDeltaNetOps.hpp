@@ -110,6 +110,18 @@ void run_linear_delta_decode_gpu(
     // after this kernel completes, before a subsequent decode/checkpoint.
     bool defer_grouped_history = false);
 
+// Batched decode for 1..4 independent sessions in one GDN launch (and one
+// conv-history commit launch when v_heads > q_heads). Each row keeps its own
+// state/conv_state/conv_head and exact single-row arithmetic.
+void run_linear_delta_decode_rows_gpu(
+    Context& ctx,
+    const DeltaNetGeometry& geom,
+    const DeltaNetWeights& weights,
+    DeltaNetState* const* states,
+    int row_count,
+    const bf16* fused_linear_all_ptr,
+    bf16* out_ptr);
+
 void run_linear_delta_prefill_gpu_batched(
     Context& ctx,
     const DeltaNetGeometry& geom,

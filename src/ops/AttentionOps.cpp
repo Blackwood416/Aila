@@ -2577,26 +2577,14 @@ void attention_decode_rows_joint_matrix_impl(
           }
           item.barrier(sycl::access::fence_space::local_space);
 
-          // Phase 2: V Accumulation
-          using vec8 = sycl::vec<bf16, 8>;
-          if (lid * 8 < head_dim) {
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          // Phase 3: V Accumulation across all 128 work-items (1 dim per lane,
+          // coalesced across subgroups with identical t-loop reduction order).
+          if (lid < head_dim) {
+            float acc = 0.0f;
             for (int t = 0; t < effective_len; ++t) {
-              const float p = scores_slm[t];
-              const vec8 v_row = *reinterpret_cast<const vec8 *>(
-                  v_head + t * head_dim + lid * 8);
-              acc[0] += p * static_cast<float>(v_row[0]);
-              acc[1] += p * static_cast<float>(v_row[1]);
-              acc[2] += p * static_cast<float>(v_row[2]);
-              acc[3] += p * static_cast<float>(v_row[3]);
-              acc[4] += p * static_cast<float>(v_row[4]);
-              acc[5] += p * static_cast<float>(v_row[5]);
-              acc[6] += p * static_cast<float>(v_row[6]);
-              acc[7] += p * static_cast<float>(v_row[7]);
+              acc += scores_slm[t] * static_cast<float>(v_head[t * head_dim + lid]);
             }
-            for (int k = 0; k < 8; ++k) {
-              o_head[lid * 8 + k] = bf16(acc[k]);
-            }
+            o_head[lid] = bf16(acc);
           }
         });
   });

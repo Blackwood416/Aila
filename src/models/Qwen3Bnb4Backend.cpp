@@ -811,19 +811,11 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
         return Tensor::view(ctx, pointer, {1, static_cast<int64_t>(width)}, tensor.dtype());
     };
     auto normalize_rows = [&](Tensor& input, Tensor& weight, Tensor& output) {
-        for (int r = 0; r < batchSize; ++r) {
-            auto source = row_view(input, r, hidden_size_);
-            auto target = row_view(output, r, hidden_size_);
-            ops::rms_norm(ctx, source, weight, cfg_.rms_norm_eps, target, 1, hidden_size_);
-        }
+        ops::rms_norm_decode_rows(ctx, input, weight, cfg_.rms_norm_eps, output, batchSize, hidden_size_);
     };
     auto add_normalize_rows = [&](Tensor& input, Tensor& residual, Tensor& weight, Tensor& output) {
-        for (int r = 0; r < batchSize; ++r) {
-            auto source = row_view(input, r, hidden_size_);
-            auto added = row_view(residual, r, hidden_size_);
-            auto target = row_view(output, r, hidden_size_);
-            ops::fused_add_rms_norm(ctx, source, added, weight, cfg_.rms_norm_eps, target, 1, hidden_size_);
-        }
+        ops::fused_add_rms_norm_decode_rows(ctx, input, residual, weight, cfg_.rms_norm_eps,
+                                            output, batchSize, hidden_size_);
     };
 
     ops::embedding_lookup(ctx, *embed_weight_, deviceTokenIds, batchSize, buf_.hidden, hidden_size_);
@@ -832,26 +824,26 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
     for (const auto& plan : decoderPlan_->layers) {
         auto& layer = *plan.layer;
         layer.qkv_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed, buf_.qkv, batchSize);
+        ops::DecodePrepareQkvRow prepareRows[4];
         ops::DecodeRowGeometry attentionRows[4];
         int maxAttentionLen = 0;
         for (int row = 0; row < batchSize; ++row) {
             auto& cache = sessions[row]->cache_;
-            auto* qkv = buf_.qkv.data_as<bf16>() + static_cast<size_t>(row) * fused_qkv_dim_;
-            auto q = Tensor::view(ctx, qkv, {1, static_cast<int64_t>(q_dim_)});
-            auto k = Tensor::view(ctx, qkv + q_dim_, {1, static_cast<int64_t>(kv_dim_)});
-            auto v = Tensor::view(ctx, qkv + q_dim_ + kv_dim_, {1, static_cast<int64_t>(kv_dim_)});
             auto& keyCache = cache.k_cache(plan.cacheIndex);
             auto& valueCache = cache.v_cache(plan.cacheIndex);
-            ops::decode_prepare_qkv(ctx, q, k, v, buf_.rope_freq,
-                                    *layer.q_norm_weight, *layer.k_norm_weight,
-                                    keyCache, valueCache, positions[row],
-                                    cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                                    cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta);
+            prepareRows[row].k_cache = &keyCache;
+            prepareRows[row].v_cache = &valueCache;
+            prepareRows[row].start_pos = positions[row];
             attentionRows[row].k_cache = &keyCache;
             attentionRows[row].v_cache = &valueCache;
             attentionRows[row].cached_len = positions[row] + 1;
             maxAttentionLen = std::max(maxAttentionLen, positions[row] + 1);
         }
+        ops::decode_prepare_qkv_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.rope_freq,
+                                     *layer.q_norm_weight, *layer.k_norm_weight,
+                                     prepareRows, batchSize,
+                                     cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                                     cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta);
         // One multi-row launch for every independent sequence. Each row keeps
         // the single-row kernel body, so a row's output stays bitwise identical
         // to the per-row attention_decode it replaces; a head_dim 128 row below
@@ -867,14 +859,13 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
         // explicit residual/norm semantics for multi-row projections.
         layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out, buf_.gate, batchSize);
         add_normalize_rows(buf_.hidden, buf_.gate, *layer.post_attn_ln_weight, buf_.normed);
-        // Preserve decode's gate/up weight and activation rounding boundaries.
-        // The fused kernel accumulates unrounded dequantized weights and applies
-        // SwiGLU before BF16 output; a multi-row projection changes both steps.
-        for (int row = 0; row < batchSize; ++row) {
-            auto normalized = row_view(buf_.normed, row, hidden_size_);
-            auto gate = row_view(buf_.gate, row, ff_dim_);
-            if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
-                    ctx, layer.gate_up_proj, normalized, gate, ff_dim_)) {
+        // Multi-row fused NF4 gate+up+SwiGLU reuses weight reads once across
+        // all batch rows while keeping each row's exact B1 FMA/SiLU arithmetic.
+        if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
+                ctx, layer.gate_up_proj, buf_.normed, buf_.gate, ff_dim_, batchSize)) {
+            for (int row = 0; row < batchSize; ++row) {
+                auto normalized = row_view(buf_.normed, row, hidden_size_);
+                auto gate = row_view(buf_.gate, row, ff_dim_);
                 auto gateUp = row_view(buf_.gate_up, row, 2 * ff_dim_);
                 layer.gate_up_proj.forward(ctx, linear_scratch_, normalized, gateUp, 1);
                 ops::fused_gate_up_swiglu(ctx, gateUp, gate, ff_dim_);
@@ -884,13 +875,9 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
         add_normalize_rows(buf_.hidden, buf_.up, *plan.postMlpNormWeight, buf_.normed);
     }
 
-    // Keep the single-row LM head's reduction and vocabulary layout. Sampling
-    // is owned by each Request and consumes its row before this slot is reused.
-    for (int row = 0; row < batchSize; ++row) {
-        auto normalized = row_view(buf_.normed, row, hidden_size_);
-        auto logits = row_view(buf_.decode_batch_logits, row, cfg_.vocab_size);
-        lm_head_.forward(ctx, normalized, logits, 1);
-    }
+    // Batched LM head reads the vocabulary matrix once across all sequences
+    // while keeping every row's single-row GEMV reduction order.
+    lm_head_.ForwardDecodeRows(ctx, buf_.normed, buf_.decode_batch_logits, batchSize);
     // Publish logical lengths only after every row's complete forward has
     // been submitted. The caller drains/handles asynchronous device failures.
     for (auto* session : sessions) session->cache_.advance(1);
