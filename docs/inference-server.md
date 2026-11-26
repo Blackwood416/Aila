@@ -1,10 +1,10 @@
-# C++ Qwen3 / Qwen3.5 Hybrid HTTP/SSE 服务
+# C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
 **当前 GPU 验证已恢复：** 用户完成 DDU 清理、8860 WHQL 全新安装及重启；驱动/loader 核验和已完成的 Qwen3 压力测试见 [8860 验证记录](gpu-stability-8860-20260909.md)。后续 GPU 用例继续使用串行守卫、独立 Windows Job 和整轮超时。
 
-`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地文本服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16 权重，最多服务 4 个独立 BF16 KV Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。每次 HTTP 请求创建新 Session，多轮聊天通过 `messages` 传入完整历史。
+`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
-服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1，并在根路径 `/` 内置 100% 离线 WebUI 工作台（可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；本轮新增可选的 [连续 decode 合批](continuous-batching.md)，其最终 CPU 集成、Fake Worker HTTP、四模型设备数值、B1 对照、Request/额度恢复及真实 HTTP 功能检查已通过。NF4 的历史验收及此前 BF16 范围见 [验证记录](refactor-validation.md) 第 11–12、18 节，本轮结果另记于第 33 节。
+服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速（见第 33 节及 `d5d7f33`）。
 
 ## 构建与运行
 
@@ -50,6 +50,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
 | `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_tts` 或 `yolo26` |
+| `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--asr-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / TTS Worker 最大序列长度 |
 | `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |
@@ -63,14 +64,19 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由、`/api/config`、`/api/logs` 与 `/api/restart`（使相关端点返回 404） |
 | `--open` | false | 绑定 HTTP 监听端口后立即调用默认浏览器打开 WebUI（仅 CLI 生效，不写入 `aila-server.json`；`0.0.0.0` / `::` 自动映射为 `127.0.0.1`） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
-| `--context` | 4096 | 32–4096 token |
+| `--context` | 4096 | 32–262144 token |
+| `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
+| `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（`qwen4exp_nf4`） |
+| `--mtp-max-context` | 32768 | MTP 追踪的最大上下文长度 |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
-| `--reuse-sessions` | 1 | `0/1`；默认开启，跨请求复用完全一致的已完成 token 前缀（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
+| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
-| `--max-new-tokens` | 1024 | 1–1024，超过 context 时缩至 context−1 |
+| `--max-new-tokens` | 1024 | 1–32768，超过 context 时缩至 context−1 |
+| `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
+| `--max-body-bytes` | 65536 | 请求体与渲染后 prompt 字节上限 |
 | `--max-output-bytes` | 262144 | 4096–4194304，原始文本和序列化输出分别受限；预留 2048 字节错误收尾 |
 | `--stream-buffer-bytes` | 65536 | 32768–1048576，Trantor 待写数据门限 |
 | `--stream-stall-ms` | 5000 | 100–60000，持续无法接纳下一帧的时间 |
@@ -80,7 +86,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 可用 `--memory-sample-ms 100` 开启独立的运行时USM采样，默认0关闭，允许100–60000ms。启用后 `/health` 增加带状态、年龄和停止标记的 `runtime_memory` 缓存；HTTP线程不作内存RPC。busy/未初始化不表示零占用，查询失败停止采样并保留错误。字段和限制见 [运行时分配快照](runtime-memory.md)。
 
-`--decode-batch-size 2` 或 `4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；`AILA_FUSE_RESIDUAL_ADD=1` 时，三个后端也均回退到完整 B=1 路径，保留原残差融合语义。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA、分页 KV 和 batched attention 不由本开关启用。
+`--decode-batch-size 2..4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力（`qwen4exp_nf4` 当前不支持连续批处理，需配合 `--sessions 1 --decode-batch-size 1`）；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。`qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 在 `B=2..4` 下使用多行权重复用（NF4/BF16 投影、`lm_head`、融合 `Gate+Up+SwiGLU`、RMSNorm、RoPE、GPU DeltaNet 及 `attention_decode_rows`）；Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；`AILA_FUSE_RESIDUAL_ADD=1` 时，三个后端也均回退到完整 B=1 路径，保留原残差融合语义。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA 与分页 KV 不由本开关启用。
 
 ## HTTP 接口
 
@@ -202,7 +208,7 @@ HTTP body 限制为 64 KiB，连接上限 128。正常输出以 `maxOutputBytes�
 
 远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
 
-本服务当前用于本机 HTTP/1.1 文本推理；鉴权、TLS、HTTP/2、代理环境、持久连接、远端媒体输入、完整内存准入和长期压力/性能分布仍需后续实现或验收。新增 decode 合批先完成独立数值与功能边界检查，再安排集中压力测试。
+本服务当前用于本机或受控局域网 HTTP/1.1 文本与多模态推理（已支持 CORS 跨域、`--api-key` Bearer 鉴权以及文本、ASR 语音识别、TTS 语音合成、YOLO 目标检测接口）；TLS、HTTP/2、代理环境、持久连接、远程 URL 媒体拉取、完整内存准入和长期压力/性能分布仍需后续实现或验收。新增 decode 合批先完成独立数值与功能边界检查，再安排集中压力测试。
 
 ## Socket 验收
 

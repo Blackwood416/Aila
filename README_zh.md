@@ -19,7 +19,7 @@
 - **🏗️ Qwen3.5 Hybrid 架构** — 完整支持双重注意力（GQA + DeltaNet 线性注意力），GPU 加速 delta 循环计算
 - **🧠 Qwen3.8-Flash-Next (MoE Hybrid)** — 支持 48 层 Gated DeltaNet + Query-Sparse Attention (QSA) + 512 路由 NF4 专家的 GPU/CPU 异构推理（`AdaptiveCache` + `HostArena`）、长上下文自动 INT8 KV + QSA KV 流式卸载（`--kv-type auto`）以及投机 MTP 解码（`--mtp`）
 - **📐 Qwen3 Dense 架构** — 标准 Transformer，支持 GQA、QK-norm 和 SwiGLU FFN
-- **🌐 OpenAI 兼容 HTTP/SSE 服务 (`AilaServer.exe`)** — 纯 MSVC C++17 Drogon 服务，通过 IPC v2 隔离启动 `AilaWorker.exe`，支持连续批处理解码（`--decode-batch-size 1..4`）、流式 SSE、思考预算与工具调用
+- **🌐 OpenAI 兼容 HTTP/SSE 服务 (`AilaServer.exe`)** — 纯 MSVC C++17 Drogon 服务，通过 IPC v2 隔离启动 `AilaWorker.exe`，内置离线 WebUI 工作台，支持 ASR/TTS/YOLO26 多模态同服、连续批处理解码（`--decode-batch-size 1..4`）、LCP 前缀会话增量复用（`--reuse-sessions 1`）、CORS 与可选 `--api-key` Bearer 鉴权、流式 SSE、思考预算与工具调用
 - **🧩 DiffusionGemma 块扩散** — 支持文本模式的 256-token 画布去噪、循环自条件和 BNB NF4 MoE 权重
 - 👁️ 视觉理解 (Qwen3.5) — 支持图像输入，CPU 预处理 + GPU 视觉 Transformer
 - 🎯 **YOLO26 目标检测** — 支持 n/s/m/l/x、固定 640×640、NMS-free one-to-one head、FP16 oneDNN/SYCL 推理，以及 UTF-8 类名
@@ -200,7 +200,7 @@ Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 
 ### 🌐 HTTP / SSE 服务 (`AilaServer.exe`)
 
-`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 支持 SSE 流式输出、`tools` 与思考预算，并可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech`、`POST /v1/vision/detections`），并在 `http://127.0.0.1:8080/` 内置零构建的纯离线 WebUI 工作台（可通过 `--host 0.0.0.0` 对外监听，通过 `--cors-origin` 配置 CORS 跨域头，通过 `--api-key` / `AILA_SERVER_API_KEY` 为 `/v1/*` 与 `/api/*` 启用 Bearer 鉴权，传入 `--open` 可在监听绑定后自动打开浏览器并展示实时模型加载进度，或 `--no-webui` 关闭 WebUI、`/api/config`、`/api/logs` 与 `/api/restart`）。服务内置结构化日志与 Worker 日志转发（`--log-level`、`--log-file` 及 WebUI **运行日志** 弹窗）、**多模态实验室**与主对话麦克风输入/朗读（ASR/TTS/YOLO）、已完成前缀会话复用（`--reuse-sessions 1`）、持久化 JSON 配置（`--config PATH`，默认读取同目录 `aila-server.json`），以及 **服务配置** 弹窗（`GET`/`POST /api/config` 与一键重启 `POST /api/restart`），清晰区分**即时生效**参数（含 `log_level` 热更新）与**需重启生效**参数（含完整 `restart_required.env` / `--env KEY=VALUE` 环境变量配置）。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
+`AilaServer.exe` 提供 OpenAI 兼容的本地 HTTP/1.1 API（`GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 支持 SSE 流式输出、`tools` 与思考预算，并可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech`、`POST /v1/vision/detections`），并在 `http://127.0.0.1:8080/` 内置零构建的纯离线 WebUI 工作台（可通过 `--host 0.0.0.0` 对外监听，通过 `--cors-origin` 配置 CORS 跨域头，通过 `--api-key` / `AILA_SERVER_API_KEY` 为 `/v1/*` 与 `/api/*` 启用 Bearer 鉴权，传入 `--open` 可在监听绑定后自动打开浏览器并展示实时模型加载进度，或 `--no-webui` 关闭 WebUI、`/api/config`、`/api/logs` 与 `/api/restart`）。服务内置结构化日志与 Worker 日志转发（`--log-level`、`--log-file` 及 WebUI **运行日志** 弹窗）、单聊与多路并发推理对比（支持会话搜索/分支/重命名/Markdown 与 JSON 导入导出）、**多模态实验室**与主对话麦克风输入/朗读（ASR/TTS/YOLO）、友好错误映射提示、基于最长公共前缀（LCP）+ `Truncate` 的会话增量复用（`--reuse-sessions 1`）、持久化 JSON 配置（`--config PATH`，默认读取同目录 `aila-server.json`），以及 **服务配置** 弹窗（`GET`/`POST /api/config` 与一键重启 `POST /api/restart`），清晰区分**即时生效**参数（含 `log_level` 热更新）与**需重启生效**参数（含完整 `restart_required.env` / `--env KEY=VALUE` 环境变量配置）。在发行包布局下会自动查找同级 `aila_runtime\AilaWorker.exe`：
 
 ```powershell
 # Qwen3 NF4（默认后端：qwen3_nf4）

@@ -1,6 +1,6 @@
 # Aila Project Guide (Post-Refactor Architecture)
 
-Aila is a high-performance SYCL-based LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It supports bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid) with shared-model multi-session execution, continuous batching, and isolated C++ HTTP/SSE serving.
+Aila is a high-performance SYCL-based LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It supports bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
 
 ---
 
@@ -42,8 +42,9 @@ Artifacts produced in `build-refactor-server/`:
                               | HTTP / SSE (Port 8080)
 +-------------------------------------------------------------+
 |               AilaServer.exe (Pure MSVC C++17)              |
-|  - Drogon HTTP / SSE Server        - ChatCodec / Jinja      |
-|  - Tokenizer / Thinking Stripper   - host::InferenceClient  |
+|  - Drogon HTTP / SSE + Embedded WebUI   - ChatCodec / Jinja |
+|  - CORS / Optional Bearer Auth          - ServerLog / Config|
+|  - MediaWorkerClient (ASR/TTS/YOLO)     - host::InferenceClient|
 +-------------------------------------------------------------+
                               | Win32 Named Pipes (IPC v2)
 +-------------------------------------------------------------+
@@ -77,11 +78,13 @@ Artifacts produced in `build-refactor-server/`:
 - NormalFloat 4-bit weights packed into `uint8` (2 × 4-bit nibbles per byte) with per-block float absmax and a 16-element float dequantization LUT.
 - 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
 
-### Continuous Decode Batching (P7)
-- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1).
-- **Multi-Row Decode Projections**:
-  - NF4: `run_decode_qkv_rows`, `run_decode_o_proj_rows`, `run_decode_ffn_rows` using subgroup-cooperative GEMV (1 output row per subgroup).
-  - BF16: `run_decode_jm_matvec_rows` and `run_decode_ffn_gate_up_swiglu_rows` reducing launch overhead 4× and eliminating duplicate weight loads (+57% throughput at B=4).
+### Continuous Decode Batching (P7 + Multi-Row Weight Reuse)
+- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
+- **Multi-Row Decode Projections & LM Head**:
+  - NF4: `Bnb4BitLinear::ForwardDecodeRows` (`packed_nf4_decode_rows_bf16<2..4>`) reuses weights across all `in_features >= 512` shapes; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
+  - BF16: `Linear::ForwardDecodeRows` (`bf16_gemv_bf16`) reuses `lm_head` and BF16 weights across 2–4 rows; `Qwen35HybridTextBackend` uses `run_decode_jm_matvec_rows` and `run_decode_ffn_gate_up_swiglu_rows`.
+- **Multi-Row Elementwise, Norm & DeltaNet**:
+  - `ops::rms_norm_decode_rows`, `ops::fused_add_rms_norm_decode_rows`, `ops::sigmoid_mul_rows`, `ops::decode_prepare_qkv*_rows`, and `run_linear_delta_decode_rows_gpu` eliminate per-row launch loops while preserving B=1 row arithmetic.
 - **Multi-Row Decode Attention (`attention_decode_rows`)**:
   - `head_dim == 256` below threshold: Multi-row baseline kernel.
   - `head_dim == 128 / 256` at or above threshold: Multi-row exact-partial-merge kernel with private `[4, head, tile, stride]` scratch blocks per sequence.
@@ -135,10 +138,12 @@ ctest --test-dir build-refactor -L 'cpu|abi' --output-on-failure
 ctest --test-dir build-refactor --output-on-failure
 ```
 
-### 3. Server Socket & Concurrency Tests (CPU Fake Worker)
+### 3. Server CTest & Socket Concurrency Tests (CPU Fake Worker)
 ```powershell
+ctest --test-dir build-refactor-server -C Release -E AilaServerPipeTests --output-on-failure
 python tests/server/socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --mode fake --output tmp/socket-fake
 python tests/server/batching_socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --output tmp/batch-fake
+python tests/server/tool_socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --mode fake --output tmp/tool-fake
 ```
 
 ### 4. GPU Real HTTP & Concurrency Acceptance
