@@ -242,17 +242,17 @@ int run_empty_quant_state_loader_test() {
     const std::string base = "test.weight";
     ModelWeights weights;
     weights.put(base, Tensor::allocate(ctx, {N * K / 2},
-                                       dnnl::memory::data_type::u8));
+                                       aila::DType::u8));
     weights.put(base + ".absmax",
                 Tensor::allocate(ctx, {absmax_count},
-                                 dnnl::memory::data_type::u8));
+                                 aila::DType::u8));
     weights.put(base + ".nested_absmax",
                 Tensor::allocate(ctx, {nested_count},
-                                 dnnl::memory::data_type::f32));
+                                 aila::DType::f32));
     weights.put(base + ".nested_quant_map",
-                Tensor::allocate(ctx, {256}, dnnl::memory::data_type::f32));
+                Tensor::allocate(ctx, {256}, aila::DType::f32));
     weights.put(base + ".quant_map",
-                Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32));
+                Tensor::allocate(ctx, {16}, aila::DType::f32));
     ctx.memcpy_h2d(weights.get(base).data(), packed.data(), packed.size());
     ctx.memcpy_h2d(weights.get(base + ".absmax").data(), absmax_codes.data(),
                    absmax_codes.size());
@@ -286,9 +286,9 @@ int run_empty_quant_state_loader_test() {
             bf16(static_cast<float>((k % 17) - 8) * 0.0625f);
     }
     Tensor input_dev = Tensor::allocate(ctx, {1, K},
-                                        dnnl::memory::data_type::bf16);
+                                        aila::DType::bf16);
     Tensor output_dev = Tensor::allocate(ctx, {1, N},
-                                         dnnl::memory::data_type::bf16);
+                                         aila::DType::bf16);
     ctx.memcpy_h2d(input_dev.data(), input.data(), input.size() * sizeof(bf16));
     linear.forward(ctx, scratch, input_dev, output_dev, 1);
     ctx.synchronize();
@@ -347,13 +347,13 @@ int run_attention_masked_test() {
         }
     }
 
-    Tensor q_dev = Tensor::allocate(ctx, {Q, H * D}, dnnl::memory::data_type::bf16);
-    Tensor k_dev = Tensor::allocate(ctx, {T, KV * D}, dnnl::memory::data_type::bf16);
-    Tensor v_dev = Tensor::allocate(ctx, {T, KV * D}, dnnl::memory::data_type::bf16);
-    Tensor mask_dev = Tensor::allocate(ctx, {Q, T}, dnnl::memory::data_type::f32);
-    Tensor out_dev = Tensor::allocate(ctx, {Q, H * D}, dnnl::memory::data_type::bf16);
+    Tensor q_dev = Tensor::allocate(ctx, {Q, H * D}, aila::DType::bf16);
+    Tensor k_dev = Tensor::allocate(ctx, {T, KV * D}, aila::DType::bf16);
+    Tensor v_dev = Tensor::allocate(ctx, {T, KV * D}, aila::DType::bf16);
+    Tensor mask_dev = Tensor::allocate(ctx, {Q, T}, aila::DType::f32);
+    Tensor out_dev = Tensor::allocate(ctx, {Q, H * D}, aila::DType::bf16);
     Tensor scores_dev =
-        Tensor::allocate(ctx, {H, Q, T}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {H, Q, T}, aila::DType::f32);
     ctx.memcpy_h2d(q_dev.data(), q.data(), q.size() * sizeof(bf16));
     ctx.memcpy_h2d(k_dev.data(), k.data(), k.size() * sizeof(bf16));
     ctx.memcpy_h2d(v_dev.data(), v.data(), v.size() * sizeof(bf16));
@@ -427,8 +427,8 @@ int run_proportional_rope_test() {
     q[64] = bf16(3.0f);
     k[0] = bf16(-2.0f);
     k[256] = bf16(0.5f);
-    Tensor q_dev = Tensor::allocate(ctx, {1, D}, dnnl::memory::data_type::bf16);
-    Tensor k_dev = Tensor::allocate(ctx, {1, D}, dnnl::memory::data_type::bf16);
+    Tensor q_dev = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor k_dev = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
     ctx.memcpy_h2d(q_dev.data(), q.data(), q.size() * sizeof(bf16));
     ctx.memcpy_h2d(k_dev.data(), k.data(), k.size() * sizeof(bf16));
     ops::apply_rope_partial(ctx, q_dev, k_dev, 1, 1, 1, 1, D, 128,

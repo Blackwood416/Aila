@@ -79,7 +79,7 @@ public:
                "Could not load Qwen3 NF4: " + error);
         Expect(backend.vocab_size() > 4096, "Fixture token IDs exceed the model vocabulary");
         // Decode batch width is independent of each Session's context limit.
-        ids = Tensor::allocate(context, {std::max(capacity, 4)}, dnnl::memory::data_type::s32);
+        ids = Tensor::allocate(context, {std::max(capacity, 4)}, aila::DType::s32);
     }
 
     std::unique_ptr<Session> Create(int sequence, int prefixLength) {
@@ -99,7 +99,7 @@ public:
         const auto vocabulary = static_cast<size_t>(backend.vocab_size());
         Expect(output.ndim() == 2 && output.shape(0) == expectedRows &&
                    output.shape(1) == static_cast<int64_t>(vocabulary) &&
-                   output.dtype() == dnnl::memory::data_type::bf16,
+                   output.dtype() == aila::DType::bf16,
                "Forward returned the wrong dense logits layout");
         std::vector<bf16> raw(vocabulary);
         context.memcpy_d2h(raw.data(), output.data_as<bf16>() + static_cast<size_t>(row) * vocabulary,

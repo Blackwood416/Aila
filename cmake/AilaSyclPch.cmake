@@ -17,8 +17,6 @@ function(aila_configure_sycl_pch)
 #define _USE_MATH_DEFINES
 #endif
 #include <sycl/sycl.hpp>
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -55,13 +53,7 @@ function(aila_configure_sycl_pch)
         file(WRITE "${AILA_SYCL_PCH_HEADER}" "${AILA_SYCL_PCH_CONTENT}")
     endif()
 
-    get_target_property(AILA_DNNL_INCLUDE_DIRS DNNL::dnnl INTERFACE_INCLUDE_DIRECTORIES)
     set(AILA_PCH_EXTERNAL_INCLUDES)
-    foreach(inc_dir IN LISTS AILA_DNNL_INCLUDE_DIRS)
-        if(inc_dir AND NOT inc_dir MATCHES "^\\$<")
-            list(APPEND AILA_PCH_EXTERNAL_INCLUDES -external:I "${inc_dir}")
-        endif()
-    endforeach()
 
     set(AILA_PCH_DEFINES
         -DAILA_STATIC_LIB

@@ -188,15 +188,15 @@ Tensor* Qwen35VisionEncoder::ensure_bf16_weight(Context& ctx,
                                                 bool required) {
     Tensor* src = get_tensor(weights, name, error_message, required);
     if (!src) return nullptr;
-    if (src->dtype() == dnnl::memory::data_type::bf16) {
+    if (src->dtype() == aila::DType::bf16) {
         return src;
     }
-    if (src->dtype() != dnnl::memory::data_type::f32) {
+    if (src->dtype() != aila::DType::f32) {
         set_error(error_message, "Unsupported tensor dtype for " + name + ": expected bf16/f32");
         return nullptr;
     }
 
-    owned_weights_.emplace_back(Tensor::allocate(ctx, src->shape(), dnnl::memory::data_type::bf16));
+    owned_weights_.emplace_back(Tensor::allocate(ctx, src->shape(), aila::DType::bf16));
     Tensor& dst = owned_weights_.back();
     const float* src_ptr = static_cast<const float*>(src->data());
     bf16* dst_ptr = static_cast<bf16*>(dst.data());
@@ -230,26 +230,26 @@ bool Qwen35VisionEncoder::prepare_patch_weight(Context& ctx,
     }
 
     if (numel == expect_spatial2d) {
-        patch_weight_ = (src->dtype() == dnnl::memory::data_type::bf16)
+        patch_weight_ = (src->dtype() == aila::DType::bf16)
                             ? src
                             : ensure_bf16_weight(ctx, weights, kName, error_message);
         return patch_weight_ != nullptr;
     }
 
-    if (src->dtype() != dnnl::memory::data_type::bf16 &&
-        src->dtype() != dnnl::memory::data_type::f32) {
+    if (src->dtype() != aila::DType::bf16 &&
+        src->dtype() != aila::DType::f32) {
         set_error(error_message, "Unsupported patch_embed.proj.weight dtype: expected bf16/f32");
         return false;
     }
 
     owned_weights_.emplace_back(Tensor::allocate(ctx,
                                                  {hidden_size_, patch_dim},
-                                                 dnnl::memory::data_type::bf16));
+                                                 aila::DType::bf16));
     Tensor& fused = owned_weights_.back();
     bf16* dst_ptr = static_cast<bf16*>(fused.data());
     const int total = hidden_size_ * patch_dim;
 
-    if (src->dtype() == dnnl::memory::data_type::f32) {
+    if (src->dtype() == aila::DType::f32) {
         const float* src_ptr = static_cast<const float*>(src->data());
         ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> idx) {
             const int flat = static_cast<int>(idx[0]);
@@ -411,8 +411,8 @@ bool Qwen35VisionEncoder::load(Context& ctx,
 
     auto require_floatish = [&](Tensor* t, const std::string& name) -> bool {
         if (!t) return false;
-        if (t->dtype() != dnnl::memory::data_type::bf16 &&
-            t->dtype() != dnnl::memory::data_type::f32) {
+        if (t->dtype() != aila::DType::bf16 &&
+            t->dtype() != aila::DType::f32) {
             set_error(error_message, "Unsupported tensor dtype for " + name + ": expected bf16/f32");
             return false;
         }
@@ -591,30 +591,30 @@ void Qwen35VisionEncoder::ensure_runtime_buffers(int image_bytes,
     if (!ctx_) return;
 
     if (image_bytes > image_bytes_capacity_) {
-        buf_.image_rgb = Tensor::allocate(*ctx_, {image_bytes}, dnnl::memory::data_type::u8);
+        buf_.image_rgb = Tensor::allocate(*ctx_, {image_bytes}, aila::DType::u8);
         image_bytes_capacity_ = image_bytes;
     }
 
     if (num_patches > patch_capacity_) {
         const int patch_dim = 3 * patch_size_ * patch_size_;
-        buf_.patch_rows = Tensor::allocate(*ctx_, {num_patches, patch_dim}, dnnl::memory::data_type::bf16);
-        buf_.hidden_a = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.hidden_b = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.normed = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.qkv = Tensor::allocate(*ctx_, {num_patches, 3 * hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.q = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.k = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.v = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.attn_out = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-        buf_.ffn = Tensor::allocate(*ctx_, {num_patches, intermediate_size_}, dnnl::memory::data_type::bf16);
-        buf_.scores = Tensor::allocate(*ctx_, {num_heads_, num_patches, num_patches}, dnnl::memory::data_type::f32);
+        buf_.patch_rows = Tensor::allocate(*ctx_, {num_patches, patch_dim}, aila::DType::bf16);
+        buf_.hidden_a = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.hidden_b = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.normed = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.qkv = Tensor::allocate(*ctx_, {num_patches, 3 * hidden_size_}, aila::DType::bf16);
+        buf_.q = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.k = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.v = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.attn_out = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
+        buf_.ffn = Tensor::allocate(*ctx_, {num_patches, intermediate_size_}, aila::DType::bf16);
+        buf_.scores = Tensor::allocate(*ctx_, {num_heads_, num_patches, num_patches}, aila::DType::f32);
         patch_capacity_ = num_patches;
     }
 
     if (out_tokens > out_token_capacity_) {
-        buf_.merger_normed = Tensor::allocate(*ctx_, {out_tokens, merger_in_dim}, dnnl::memory::data_type::bf16);
-        buf_.merger_hidden = Tensor::allocate(*ctx_, {out_tokens, merger_fc1_out_}, dnnl::memory::data_type::bf16);
-        buf_.merger_out = Tensor::allocate(*ctx_, {out_tokens, out_hidden_size_}, dnnl::memory::data_type::bf16);
+        buf_.merger_normed = Tensor::allocate(*ctx_, {out_tokens, merger_in_dim}, aila::DType::bf16);
+        buf_.merger_hidden = Tensor::allocate(*ctx_, {out_tokens, merger_fc1_out_}, aila::DType::bf16);
+        buf_.merger_out = Tensor::allocate(*ctx_, {out_tokens, out_hidden_size_}, aila::DType::bf16);
         out_token_capacity_ = out_tokens;
     }
 }
@@ -1019,21 +1019,21 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     ensure_runtime_buffers(image_bytes, num_patches, out_tokens, merger_in_dim);
     ensure_position_buffers(num_patches);
 
-    Tensor image_rgb = Tensor::view(*ctx_, buf_.image_rgb.data(), {image_bytes}, dnnl::memory::data_type::u8);
-    Tensor patch_rows = Tensor::view(*ctx_, buf_.patch_rows.data(), {num_patches, patch_dim}, dnnl::memory::data_type::bf16);
-    Tensor tokens_a = Tensor::view(*ctx_, buf_.hidden_a.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor tokens_b = Tensor::view(*ctx_, buf_.hidden_b.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor normed = Tensor::view(*ctx_, buf_.normed.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor qkv = Tensor::view(*ctx_, buf_.qkv.data(), {num_patches, 3 * hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor q = Tensor::view(*ctx_, buf_.q.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor k = Tensor::view(*ctx_, buf_.k.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor v = Tensor::view(*ctx_, buf_.v.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor attn_out = Tensor::view(*ctx_, buf_.attn_out.data(), {num_patches, hidden_size_}, dnnl::memory::data_type::bf16);
-    Tensor ffn = Tensor::view(*ctx_, buf_.ffn.data(), {num_patches, intermediate_size_}, dnnl::memory::data_type::bf16);
-    Tensor scores = Tensor::view(*ctx_, buf_.scores.data(), {num_heads_, num_patches, num_patches}, dnnl::memory::data_type::f32);
-    Tensor merger_normed = Tensor::view(*ctx_, buf_.merger_normed.data(), {out_tokens, merger_in_dim}, dnnl::memory::data_type::bf16);
-    Tensor merger_hidden = Tensor::view(*ctx_, buf_.merger_hidden.data(), {out_tokens, merger_fc1_out_}, dnnl::memory::data_type::bf16);
-    Tensor merger_out = Tensor::view(*ctx_, buf_.merger_out.data(), {out_tokens, out_hidden_size_}, dnnl::memory::data_type::bf16);
+    Tensor image_rgb = Tensor::view(*ctx_, buf_.image_rgb.data(), {image_bytes}, aila::DType::u8);
+    Tensor patch_rows = Tensor::view(*ctx_, buf_.patch_rows.data(), {num_patches, patch_dim}, aila::DType::bf16);
+    Tensor tokens_a = Tensor::view(*ctx_, buf_.hidden_a.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor tokens_b = Tensor::view(*ctx_, buf_.hidden_b.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor normed = Tensor::view(*ctx_, buf_.normed.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor qkv = Tensor::view(*ctx_, buf_.qkv.data(), {num_patches, 3 * hidden_size_}, aila::DType::bf16);
+    Tensor q = Tensor::view(*ctx_, buf_.q.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor k = Tensor::view(*ctx_, buf_.k.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor v = Tensor::view(*ctx_, buf_.v.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor attn_out = Tensor::view(*ctx_, buf_.attn_out.data(), {num_patches, hidden_size_}, aila::DType::bf16);
+    Tensor ffn = Tensor::view(*ctx_, buf_.ffn.data(), {num_patches, intermediate_size_}, aila::DType::bf16);
+    Tensor scores = Tensor::view(*ctx_, buf_.scores.data(), {num_heads_, num_patches, num_patches}, aila::DType::f32);
+    Tensor merger_normed = Tensor::view(*ctx_, buf_.merger_normed.data(), {out_tokens, merger_in_dim}, aila::DType::bf16);
+    Tensor merger_hidden = Tensor::view(*ctx_, buf_.merger_hidden.data(), {out_tokens, merger_fc1_out_}, aila::DType::bf16);
+    Tensor merger_out = Tensor::view(*ctx_, buf_.merger_out.data(), {out_tokens, out_hidden_size_}, aila::DType::bf16);
 
     stage_start = clock::now();
     ctx_->memcpy_h2d(image_rgb.data(), resized_rgb.data(), static_cast<size_t>(image_bytes));
@@ -1184,7 +1184,7 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
 
     Tensor merged_input = Tensor::view(*ctx_, merged_source_tokens->data(),
                                        {out_tokens, merger_in_dim},
-                                       dnnl::memory::data_type::bf16);
+                                       aila::DType::bf16);
     Tensor* merger_src = &merged_input;
     if (merger_norm_weight_ && merger_norm_weight_->numel() == merger_in_dim) {
         ops::layer_norm(*ctx_, merged_input, *merger_norm_weight_, *merger_norm_bias_,

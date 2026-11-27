@@ -1,4 +1,5 @@
 #include "core/Context.hpp"
+#include "core/AurexBridge.hpp"
 #include "core/Tensor.hpp"
 #include "inference/Model.hpp"
 #include "memory/AllocationBudget.hpp"
@@ -21,8 +22,7 @@
 namespace {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
-using DataType = dnnl::memory::data_type;
-using Format = dnnl::memory::format_tag;
+using DataType = aila::DType;
 using LimitExceeded = aila::memory::AllocationLimitExceeded;
 
 void Expect(bool condition, const std::string& message) {
@@ -391,51 +391,46 @@ void TestSamplingIsolationAndReuse() {
     ExpectUsage(second, 0, 0, 0, 0, "Second sampling tensors destroyed");
 }
 
-dnnl::memory::desc ScratchDescriptor(size_t bytes) {
-    return dnnl::memory::desc({static_cast<int64_t>(bytes)}, DataType::u8, Format::a);
-}
-
 void TestSharedScratchBudget() {
     Context context;
     DrainQueue drain{context};
-    context.scratchpad_memory(ScratchDescriptor(0));
+    Expect(context.scratchpad_bytes(0) == nullptr, "Zero-sized scratch did not return null");
     ExpectUsage(context, 0, 0, 0, 0, "Zero-sized scratch");
-    auto small = context.scratchpad_memory(ScratchDescriptor(257));
-    const auto oldAddress = reinterpret_cast<uintptr_t>(small.get_data_handle());
+    void* small = context.scratchpad_bytes(257);
+    const auto oldAddress = reinterpret_cast<uintptr_t>(small);
     ExpectUsage(context, 257, 0, 1, 0, "Initial shared scratch");
-    context.queue().memset(small.get_data_handle(), 0x5a, 257);
+    context.queue().memset(small, 0x5a, 257);
     context.synchronize();
-    auto same = context.scratchpad_memory(ScratchDescriptor(257));
-    auto smaller = context.scratchpad_memory(ScratchDescriptor(96));
-    Expect(same.get_data_handle() == small.get_data_handle() && smaller.get_data_handle() == small.get_data_handle(),
-           "Same/smaller scratch descriptors failed to reuse storage");
-    Expect(smaller.get_desc() == ScratchDescriptor(96), "Scratch handle retained an old descriptor");
+    void* same = context.scratchpad_bytes(257);
+    void* smaller = context.scratchpad_bytes(96);
+    Expect(same == small && smaller == small,
+           "Same/smaller scratch requests failed to reuse storage");
 
     // Replacement temporarily owns both allocations. Reject one byte below
     // that peak, preserving the old usable buffer and every ledger field.
     context.set_allocation_limits(257 + 769 - 1, 0);
     const auto beforeFailure = ReadUsage(context);
-    ExpectThrows<LimitExceeded>([&] { context.scratchpad_memory(ScratchDescriptor(769)); }, "Scratch growth budget");
+    ExpectThrows<LimitExceeded>([&] { (void)context.scratchpad_bytes(769); }, "Scratch growth budget");
     Expect(ReadUsage(context) == beforeFailure, "Failed scratch growth changed accounting");
-    auto retained = context.scratchpad_memory(ScratchDescriptor(257));
+    void* retained = context.scratchpad_bytes(257);
     std::vector<uint8_t> bytes(257);
-    context.memcpy_d2h(bytes.data(), retained.get_data_handle(), bytes.size());
+    context.memcpy_d2h(bytes.data(), retained, bytes.size());
     Expect(std::all_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value == 0x5a; }),
            "Failed scratch growth destroyed the previous scratch contents");
 
     context.set_allocation_limits(257 + 769, 0);
-    auto grown = context.scratchpad_memory(ScratchDescriptor(769));
-    Expect(reinterpret_cast<uintptr_t>(grown.get_data_handle()) != oldAddress,
+    void* grown = context.scratchpad_bytes(769);
+    Expect(reinterpret_cast<uintptr_t>(grown) != oldAddress,
            "Growing live scratch did not replace its backing allocation");
     ExpectUsage(context, 769, 0, 1, 0, "Shared scratch growth");
     Expect(context.peak_allocated_bytes() == 257 + 769, "Transient scratch replacement was omitted from the peak");
     context.set_allocation_limits(769, 0);
-    Expect(context.scratchpad_memory(ScratchDescriptor(96)).get_data_handle() == grown.get_data_handle(),
-           "Smaller scratch descriptor retained a freed address");
+    Expect(context.scratchpad_bytes(96) == grown,
+           "Smaller scratch request retained a freed address");
     context.synchronize();
     context.release_execution_resources();
     ExpectUsage(context, 0, 0, 0, 0, "Shared scratch release");
-    context.scratchpad_memory(ScratchDescriptor(257));
+    (void)context.scratchpad_bytes(257);
     ExpectUsage(context, 257, 0, 1, 0, "Shared scratch recreation");
     context.synchronize();
     context.release_execution_resources();
@@ -443,14 +438,12 @@ void TestSharedScratchBudget() {
 }
 
 void ForceScratchGrowth(Context& context) {
-    auto prior = context.scratchpad_memory(ScratchDescriptor(1));
-    const auto oldAddress = reinterpret_cast<uintptr_t>(prior.get_data_handle());
+    void* prior = context.scratchpad_bytes(1);
+    const auto oldAddress = reinterpret_cast<uintptr_t>(prior);
     const auto before = ReadUsage(context);
-    // Total current payload is an upper bound on scratch capacity, so this
-    // guarantees replacement without depending on oneDNN's chosen algorithm.
     Expect(before.deviceBytes < 64 * 1024 * 1024, "Small-shape fixture exceeded its scratch growth bound");
-    auto replacement = context.scratchpad_memory(ScratchDescriptor(before.deviceBytes + 4096));
-    Expect(reinterpret_cast<uintptr_t>(replacement.get_data_handle()) != oldAddress &&
+    void* replacement = context.scratchpad_bytes(before.deviceBytes + 4096);
+    Expect(reinterpret_cast<uintptr_t>(replacement) != oldAddress &&
            context.device_allocation_count() == before.deviceCount,
            "Forced shared scratch growth did not replace and release storage");
 }
@@ -536,7 +529,7 @@ void TestMaskedAttentionCache() {
         const auto tensorsOnly = ReadUsage(context);
         // Ensure a shared scratch allocation is present before counting cache
         // entries; algorithm-dependent scratch growth then keeps one allocation.
-        context.scratchpad_memory(ScratchDescriptor(1));
+        (void)context.scratchpad_bytes(1);
         auto run = [&](int rows, int salt) {
             std::vector<bf16> hq(static_cast<size_t>(rows) * qWidth);
             std::vector<bf16> hk(static_cast<size_t>(kvLength) * kvWidth), hv(hk.size());
@@ -650,6 +643,45 @@ void TestRuntimeMemorySnapshot() {
            "Zero runtime limits must disable both ceilings");
 }
 
+void TestAurexContextBridge() {
+    Context context;
+    Expect(!context.has_aurex(), "Aurex sub-context should initialize lazily");
+    auto& ac = context.aurex();
+    Expect(context.has_aurex(), "Context::aurex() must materialize aurex::Context");
+    const auto native_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+        context.queue().get_context());
+    const auto native_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+        context.queue().get_device());
+    Expect(ac.ze_context() == native_ctx, "Aurex bridge must share Aila ze_context");
+    Expect(ac.ze_device() == native_dev, "Aurex bridge must share Aila ze_device");
+    Expect(ac.sycl_context() == context.queue().get_context(),
+           "Aurex bridge must share Aila sycl::context");
+
+    {
+        DrainQueue drain{context};
+        Tensor a = Tensor::allocate(context, {16, 16}, DataType::bf16);
+        Tensor b = Tensor::allocate(context, {16, 16}, DataType::bf16);
+        Tensor c = Tensor::allocate(context, {16, 16}, DataType::bf16);
+        context.queue().fill<bf16>(a.data_as<bf16>(), bf16(1.0f), 256);
+        context.queue().fill<bf16>(b.data_as<bf16>(), bf16(1.0f), 256);
+        aurex::gemm_bf16(ac,
+                         aila::aurex_bridge::to_tensor_view(a),
+                         aila::aurex_bridge::to_tensor_view(b),
+                         aila::aurex_bridge::to_tensor_view(c));
+        context.synchronize();
+        std::vector<bf16> host_c(256);
+        context.memcpy_d2h(host_c.data(), c.data(), host_c.size() * sizeof(bf16));
+        ExpectNear(static_cast<float>(host_c[0]), 16.0f, 1e-2f, 1e-2f, "Aurex bridge GEMM", 0);
+        const size_t before_bytes = context.current_allocated_bytes();
+        void* scratch = ac.scratch_buffer(4096);
+        Expect(scratch != nullptr && context.current_allocated_bytes() > before_bytes,
+               "Aurex scratch_buffer must be tracked in Aila device budget");
+    }
+    context.release_execution_resources();
+    Expect(!context.has_aurex(), "release_execution_resources must reset Aurex sub-context");
+    ExpectUsage(context, 0, 0, 0, 0, "Aurex bridge teardown");
+}
+
 } // namespace
 
 int main() {
@@ -670,6 +702,7 @@ int main() {
             {"linear-scratch-rebinding", TestLinearScratchRebinding},
             {"masked-attention-cache", TestMaskedAttentionCache},
             {"runtime-memory-snapshot", TestRuntimeMemorySnapshot},
+            {"aurex-context-bridge", TestAurexContextBridge},
         };
         for (const auto& test : cases) {
             std::cout << "[RUN] " << test.name << std::endl;

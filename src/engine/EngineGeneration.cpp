@@ -967,7 +967,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         if (aila::env::read_flag("AILA_DEBUG_Q35_LOGITS", false)) {
             int vocab = config_.vocab_size;
             std::vector<float> host_logits((size_t)vocab, 0.0f);
-            if (logits.dtype() == dnnl::memory::data_type::f32) {
+            if (logits.dtype() == aila::DType::f32) {
                 ctx_->memcpy_d2h(host_logits.data(), logits.data(),
                                  host_logits.size() * sizeof(float));
             } else {

@@ -329,19 +329,19 @@ void qsa_prepare_q_and_cache_k_graph(
         throw std::invalid_argument(
             "qsa_prepare_q_and_cache_k_graph layer out of range");
     if (!indexer_qk.valid() ||
-        indexer_qk.dtype() != dnnl::memory::data_type::bf16 ||
+        indexer_qk.dtype() != aila::DType::bf16 ||
         indexer_qk.numel() < 5 * 128 ||
         !q_norm_w.valid() ||
-        q_norm_w.dtype() != dnnl::memory::data_type::bf16 ||
+        q_norm_w.dtype() != aila::DType::bf16 ||
         q_norm_w.numel() < 128 ||
         !k_cache.valid() ||
-        k_cache.dtype() != dnnl::memory::data_type::bf16 ||
+        k_cache.dtype() != aila::DType::bf16 ||
         k_cache.ndim() != 2 ||
         k_cache.shape(0) <= 0 ||
         k_cache.shape(0) > std::numeric_limits<int>::max() ||
         k_cache.shape(1) != 128 ||
         !q_out.valid() ||
-        q_out.dtype() != dnnl::memory::data_type::bf16 ||
+        q_out.dtype() != aila::DType::bf16 ||
         q_out.numel() < 4 * 128) {
         throw std::invalid_argument(
             "qsa_prepare_q_and_cache_k_graph shape mismatch");
@@ -1211,16 +1211,16 @@ void qsa_compress_one_completed_block_graph(
             "qsa_compress_one_completed_block_graph layer out of range");
     }
     if (!k_cache.valid() ||
-        k_cache.dtype() != dnnl::memory::data_type::bf16 ||
+        k_cache.dtype() != aila::DType::bf16 ||
         k_cache.ndim() != 2 ||
         k_cache.shape(0) <= 0 ||
         k_cache.shape(0) > std::numeric_limits<int>::max() ||
         k_cache.shape(1) != 128 ||
         !k_norm_w.valid() ||
-        k_norm_w.dtype() != dnnl::memory::data_type::bf16 ||
+        k_norm_w.dtype() != aila::DType::bf16 ||
         k_norm_w.numel() < 128 ||
         !compressed_k.valid() ||
-        compressed_k.dtype() != dnnl::memory::data_type::bf16 ||
+        compressed_k.dtype() != aila::DType::bf16 ||
         compressed_k.ndim() != 2 ||
         compressed_k.shape(0) <= 0 ||
         compressed_k.shape(0) > std::numeric_limits<int>::max() ||
@@ -1409,13 +1409,13 @@ void qsa_compute_block_scores_compressed_graph(
         graph_control_layer_blocks_slot(layer) < 0)
         throw std::invalid_argument(
             "qsa_compute_block_scores_compressed_graph requires valid control, max_blocks and layer");
-    if (!q.valid() || q.dtype() != dnnl::memory::data_type::bf16 ||
+    if (!q.valid() || q.dtype() != aila::DType::bf16 ||
         q.numel() < 4 * 128 ||
         !compressed_k.valid() ||
-        compressed_k.dtype() != dnnl::memory::data_type::bf16 ||
+        compressed_k.dtype() != aila::DType::bf16 ||
         compressed_k.numel() < int64_t(max_blocks) * 128 ||
         !scores_out.valid() ||
-        scores_out.dtype() != dnnl::memory::data_type::f32 ||
+        scores_out.dtype() != aila::DType::f32 ||
         scores_out.numel() < max_blocks) {
         throw std::invalid_argument(
             "qsa_compute_block_scores_compressed_graph shape mismatch");
@@ -1762,10 +1762,10 @@ void qsa_select_topk_blocks_graph_legacy_impl(
         throw std::invalid_argument(
             "qsa_select_topk_blocks_graph requires valid graph geometry and layer");
     if (!scores.valid() ||
-        scores.dtype() != dnnl::memory::data_type::f32 ||
+        scores.dtype() != aila::DType::f32 ||
         scores.numel() < max_blocks ||
         !active_blocks_out.valid() ||
-        active_blocks_out.dtype() != dnnl::memory::data_type::s32 ||
+        active_blocks_out.dtype() != aila::DType::s32 ||
         active_blocks_out.numel() < block_topk + compress_ratio) {
         throw std::invalid_argument(
             "qsa_select_topk_blocks_graph shape mismatch");
@@ -1927,10 +1927,10 @@ void qsa_select_topk_blocks_graph_radix_impl(
         throw std::invalid_argument(
             "qsa_select_topk_blocks_graph requires valid graph geometry and layer");
     if (!scores.valid() ||
-        scores.dtype() != dnnl::memory::data_type::f32 ||
+        scores.dtype() != aila::DType::f32 ||
         scores.numel() < max_blocks ||
         !active_blocks_out.valid() ||
-        active_blocks_out.dtype() != dnnl::memory::data_type::s32 ||
+        active_blocks_out.dtype() != aila::DType::s32 ||
         active_blocks_out.numel() < block_topk + compress_ratio) {
         throw std::invalid_argument(
             "qsa_select_topk_blocks_graph shape mismatch");

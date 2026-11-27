@@ -71,7 +71,7 @@ private:
 
     static void Require(bool ok, const std::string& message);
     Tensor Allocate(int rows, int cols,
-                    dnnl::memory::data_type type = dnnl::memory::data_type::bf16);
+                    aila::DType type = aila::DType::bf16);
     Tensor* Norm(const std::string& name, bool addOneBf16 = false);
     void Quant(const std::string& name, Bnb4BitLinear& projection);
     void EraseFusedSource(const std::string& name);

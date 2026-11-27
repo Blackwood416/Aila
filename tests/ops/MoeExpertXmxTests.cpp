@@ -135,7 +135,7 @@ struct ExpertFixture {
 template <typename T>
 Tensor upload(Context& ctx, const T* values, size_t count) {
     Tensor tensor = Tensor::allocate(ctx, {static_cast<int64_t>(count * sizeof(T))},
-                                     dnnl::memory::data_type::u8);
+                                     aila::DType::u8);
     ctx.memcpy_h2d(tensor.data(), values, count * sizeof(T));
     return tensor;
 }
@@ -350,15 +350,15 @@ void run_pipeline_test() {
     const size_t acc_elements = static_cast<size_t>(Tokens) * TopK * H;
     std::vector<float> acc_host(acc_elements, kSentinel);
     Tensor acc_a_dev =
-        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, aila::DType::f32);
     Tensor acc_b_dev =
-        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, aila::DType::f32);
     Tensor acc_c_dev =
-        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, aila::DType::f32);
     Tensor acc_d_dev =
-        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, aila::DType::f32);
     Tensor acc_e_dev =
-        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, dnnl::memory::data_type::f32);
+        Tensor::allocate(ctx, {static_cast<int64_t>(acc_elements)}, aila::DType::f32);
     ctx.memcpy_h2d(acc_a_dev.data(), acc_host.data(), acc_elements * sizeof(float));
     ctx.memcpy_h2d(acc_b_dev.data(), acc_host.data(), acc_elements * sizeof(float));
     ctx.memcpy_h2d(acc_c_dev.data(), acc_host.data(), acc_elements * sizeof(float));
@@ -507,12 +507,12 @@ void run_production_bench() {
     const size_t gu_blocks = size_t(2) * kI * kH / 64;
     const size_t dn_blocks = size_t(kH) * kI / 64;
 
-    Tensor gu_pack = Tensor::allocate(ctx, {int64_t(kB * gu_packed_bytes)}, dnnl::memory::data_type::u8);
-    Tensor dn_pack = Tensor::allocate(ctx, {int64_t(kB * dn_packed_bytes)}, dnnl::memory::data_type::u8);
-    Tensor gu_codes = Tensor::allocate(ctx, {int64_t(kB * gu_blocks)}, dnnl::memory::data_type::u8);
-    Tensor dn_codes = Tensor::allocate(ctx, {int64_t(kB * dn_blocks)}, dnnl::memory::data_type::u8);
-    Tensor gu_nabs = Tensor::allocate(ctx, {int64_t(kB * (gu_blocks / 256))}, dnnl::memory::data_type::f32);
-    Tensor dn_nabs = Tensor::allocate(ctx, {int64_t(kB * (dn_blocks / 256))}, dnnl::memory::data_type::f32);
+    Tensor gu_pack = Tensor::allocate(ctx, {int64_t(kB * gu_packed_bytes)}, aila::DType::u8);
+    Tensor dn_pack = Tensor::allocate(ctx, {int64_t(kB * dn_packed_bytes)}, aila::DType::u8);
+    Tensor gu_codes = Tensor::allocate(ctx, {int64_t(kB * gu_blocks)}, aila::DType::u8);
+    Tensor dn_codes = Tensor::allocate(ctx, {int64_t(kB * dn_blocks)}, aila::DType::u8);
+    Tensor gu_nabs = Tensor::allocate(ctx, {int64_t(kB * (gu_blocks / 256))}, aila::DType::f32);
+    Tensor dn_nabs = Tensor::allocate(ctx, {int64_t(kB * (dn_blocks / 256))}, aila::DType::f32);
     std::vector<float> qmap(256, 0.01f);
     Tensor qmap_dev = upload(ctx, qmap);
     ctx.queue().fill<uint8_t>(gu_pack.data_as<uint8_t>(), 0x53u, kB * gu_packed_bytes);
@@ -545,8 +545,8 @@ void run_production_bench() {
     Tensor bases_d = upload(ctx, bases);
     Tensor tok_d = upload(ctx, tok_ids);
     Tensor rank_d = upload(ctx, ranks);
-    Tensor x_d = Tensor::allocate(ctx, {int64_t(kTokens) * kH}, dnnl::memory::data_type::bf16);
-    Tensor acc_d = Tensor::allocate(ctx, {int64_t(kTokens) * kTopK * kH}, dnnl::memory::data_type::f32);
+    Tensor x_d = Tensor::allocate(ctx, {int64_t(kTokens) * kH}, aila::DType::bf16);
+    Tensor acc_d = Tensor::allocate(ctx, {int64_t(kTokens) * kTopK * kH}, aila::DType::f32);
     ctx.queue().fill<bf16>(x_d.data_as<bf16>(), bf16(0.05f), size_t(kTokens) * kH);
     ctx.queue().fill<float>(acc_d.data_as<float>(), 0.0f, size_t(kTokens) * kTopK * kH);
 

@@ -150,11 +150,11 @@ int main(int argc, char** argv) {
             }
             const int blocksize = K / static_cast<int>(absmax.shape[1]);
 
-            Tensor packed_device = Tensor::allocate(context, packed.shape, dnnl::memory::data_type::u8);
-            Tensor qmap_device = Tensor::allocate(context, qmap.shape, dnnl::memory::data_type::f32);
-            Tensor absmax_device = Tensor::allocate(context, absmax.shape, dnnl::memory::data_type::f32);
-            Tensor input_device = Tensor::allocate(context, input.shape, dnnl::memory::data_type::bf16);
-            Tensor output_device = Tensor::allocate(context, reference.shape, dnnl::memory::data_type::bf16);
+            Tensor packed_device = Tensor::allocate(context, packed.shape, aila::DType::u8);
+            Tensor qmap_device = Tensor::allocate(context, qmap.shape, aila::DType::f32);
+            Tensor absmax_device = Tensor::allocate(context, absmax.shape, aila::DType::f32);
+            Tensor input_device = Tensor::allocate(context, input.shape, aila::DType::bf16);
+            Tensor output_device = Tensor::allocate(context, reference.shape, aila::DType::bf16);
 
             context.memcpy_h2d(packed_device.data(), packed.payload.data(), packed.payload.size());
             context.memcpy_h2d(qmap_device.data(), qmap.payload.data(), qmap.payload.size());
@@ -186,15 +186,15 @@ int main(int argc, char** argv) {
             constexpr int groups = 4;
             const int group_dim = total_dim / groups;
 
-            Tensor x_dev = Tensor::allocate(context, x.shape, dnnl::memory::data_type::bf16);
-            Tensor out_dev = Tensor::allocate(context, x.shape, dnnl::memory::data_type::bf16);
+            Tensor x_dev = Tensor::allocate(context, x.shape, aila::DType::bf16);
+            Tensor out_dev = Tensor::allocate(context, x.shape, aila::DType::bf16);
             context.memcpy_h2d(x_dev.data(), x.payload.data(), x.payload.size());
 
             Tensor w_dev;
             const float* w_ptr = nullptr;
             if (fs::exists(testcase / "inputs" / "hc_norm_w.irtensor")) {
                 const IRTensor w = read_tensor(testcase / "inputs" / "hc_norm_w.irtensor");
-                w_dev = Tensor::allocate(context, w.shape, dnnl::memory::data_type::f32);
+                w_dev = Tensor::allocate(context, w.shape, aila::DType::f32);
                 context.memcpy_h2d(w_dev.data(), w.payload.data(), w.payload.size());
                 w_ptr = static_cast<const float*>(w_dev.data());
             }
@@ -222,9 +222,9 @@ int main(int argc, char** argv) {
             constexpr int groups = 4;
             const int group_dim = static_cast<int>(N.shape[1]) / groups;
 
-            Tensor N_dev = Tensor::allocate(context, N.shape, dnnl::memory::data_type::bf16);
-            Tensor mix_dev = Tensor::allocate(context, mix.shape, dnnl::memory::data_type::bf16);
-            Tensor out_dev = Tensor::allocate(context, {rows, group_dim}, dnnl::memory::data_type::bf16);
+            Tensor N_dev = Tensor::allocate(context, N.shape, aila::DType::bf16);
+            Tensor mix_dev = Tensor::allocate(context, mix.shape, aila::DType::bf16);
+            Tensor out_dev = Tensor::allocate(context, {rows, group_dim}, aila::DType::bf16);
 
             context.memcpy_h2d(N_dev.data(), N.payload.data(), N.payload.size());
             context.memcpy_h2d(mix_dev.data(), mix.payload.data(), mix.payload.size());
@@ -254,9 +254,9 @@ int main(int argc, char** argv) {
             constexpr int groups = 4;
             const int group_dim = static_cast<int>(H.shape[1]) / groups;
 
-            Tensor H_dev = Tensor::allocate(context, H.shape, dnnl::memory::data_type::bf16);
-            Tensor y_dev = Tensor::allocate(context, y.shape, dnnl::memory::data_type::bf16);
-            Tensor inj_dev = Tensor::allocate(context, inj.shape, dnnl::memory::data_type::f32);
+            Tensor H_dev = Tensor::allocate(context, H.shape, aila::DType::bf16);
+            Tensor y_dev = Tensor::allocate(context, y.shape, aila::DType::bf16);
+            Tensor inj_dev = Tensor::allocate(context, inj.shape, aila::DType::f32);
 
             context.memcpy_h2d(H_dev.data(), H.payload.data(), H.payload.size());
             context.memcpy_h2d(y_dev.data(), y.payload.data(), y.payload.size());
@@ -287,10 +287,10 @@ int main(int argc, char** argv) {
             constexpr int hc_count = 4;
             constexpr int hidden_size = 2560;
 
-            Tensor K_dev = Tensor::allocate(context, K.shape, dnnl::memory::data_type::bf16);
-            Tensor Q_dev = Tensor::allocate(context, Q.shape, dnnl::memory::data_type::bf16);
-            Tensor V_dev = Tensor::allocate(context, V.shape, dnnl::memory::data_type::bf16);
-            Tensor GV_dev = Tensor::allocate(context, K.shape, dnnl::memory::data_type::bf16);
+            Tensor K_dev = Tensor::allocate(context, K.shape, aila::DType::bf16);
+            Tensor Q_dev = Tensor::allocate(context, Q.shape, aila::DType::bf16);
+            Tensor V_dev = Tensor::allocate(context, V.shape, aila::DType::bf16);
+            Tensor GV_dev = Tensor::allocate(context, K.shape, aila::DType::bf16);
 
             context.memcpy_h2d(K_dev.data(), K.payload.data(), K.payload.size());
             context.memcpy_h2d(Q_dev.data(), Q.payload.data(), Q.payload.size());
@@ -320,9 +320,9 @@ int main(int argc, char** argv) {
             const int num_experts = static_cast<int>(scores.shape[1]);
             constexpr int top_k = 10;
 
-            Tensor scores_dev = Tensor::allocate(context, scores.shape, dnnl::memory::data_type::bf16);
-            Tensor ids_dev = Tensor::allocate(context, {tokens, top_k}, dnnl::memory::data_type::s32);
-            Tensor weights_dev = Tensor::allocate(context, {tokens, top_k}, dnnl::memory::data_type::f32);
+            Tensor scores_dev = Tensor::allocate(context, scores.shape, aila::DType::bf16);
+            Tensor ids_dev = Tensor::allocate(context, {tokens, top_k}, aila::DType::s32);
+            Tensor weights_dev = Tensor::allocate(context, {tokens, top_k}, aila::DType::f32);
             context.memcpy_h2d(scores_dev.data(), scores.payload.data(), scores.payload.size());
 
             ops::router_softmax_topk_device(

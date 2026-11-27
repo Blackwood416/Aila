@@ -464,7 +464,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                                         1, k_dim, hidden_size_);
                         }
                     } else if (cache.kv_stream_enabled && !cache.indexer_k_tail_only && count > 1) {
-                        Tensor k_dev = Tensor::view(ctx, buf_.indexer_qk.data(), {count, k_dim}, dnnl::memory::data_type::bf16);
+                        Tensor k_dev = Tensor::view(ctx, buf_.indexer_qk.data(), {count, k_dim}, aila::DType::bf16);
                         DenseLinear(ctx, layer.index_k_proj, &layer.index_k_weight, input, k_dev,
                                     count, k_dim, hidden_size_);
                         ctx.queue().memcpy(
@@ -602,7 +602,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                         (s_qsa_block_native || cache.kv_stream_enabled) && !verify_rows_alignment_;
                     Tensor stage_k, stage_v, stage_k_scale, stage_v_scale;
                     if (cache.kv_stream_enabled && !use_verify_decode_attn) {
-                        const bool int8_kv = (cache.k.dtype() == dnnl::memory::data_type::s8);
+                        const bool int8_kv = (cache.k.dtype() == aila::DType::s8);
                         PrepareKvStagingBuffers(ctx, start_pos + count, int8_kv, true,
                                                 stage_k, stage_v, stage_k_scale, stage_v_scale);
                         ops::qsa_kv_stream_stage_from_host(
@@ -735,7 +735,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                     }
                     Tensor fb_stage_k, fb_stage_v, fb_stage_k_scale, fb_stage_v_scale;
                     if (cache.kv_stream_enabled) {
-                        const bool int8_kv = (cache.k.dtype() == dnnl::memory::data_type::s8);
+                        const bool int8_kv = (cache.k.dtype() == aila::DType::s8);
                         PrepareKvStagingBuffers(ctx, start_pos + count, int8_kv, true,
                                                 fb_stage_k, fb_stage_v, fb_stage_k_scale, fb_stage_v_scale);
                         ops::qsa_kv_stream_stage_from_host(
@@ -834,7 +834,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 if (verify_decode_attention && verify_attention_pair && allowQ8 && count >= 2 && count <= 4 &&
                     start_pos + 1 >= 1 && !interior && decode_window <= 0 && decode_sink <= 0 &&
                     !cache.kv_stream_enabled &&
-                    cache.k.dtype()==dnnl::memory::data_type::bf16 &&
+                    cache.k.dtype()==aila::DType::bf16 &&
                     (start_pos + count - 1 < 1024 || buf_.incr_scores.numel()>=2*24*((session.Capacity()+127)/128)*272) &&
                     !verify_rows_alignment_) {
                     static const bool logged=[] {
@@ -913,7 +913,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 } else {
                     if (cache.kv_stream_enabled) {
                         Tensor stage_k, stage_v, stage_k_scale, stage_v_scale;
-                        const bool int8_kv = (cache.k.dtype() == dnnl::memory::data_type::s8);
+                        const bool int8_kv = (cache.k.dtype() == aila::DType::s8);
                         PrepareKvStagingBuffers(ctx, start_pos + count, int8_kv, false,
                                                 stage_k, stage_v, stage_k_scale, stage_v_scale);
                         ops::qsa_kv_stream_stage_from_host(
@@ -1015,29 +1015,29 @@ bool Qwen4ExpBnb4Backend::QsaLayerGraphEligible(
         !layer.index_qk_weight || !layer.index_q_norm_weight ||
         !layer.index_k_norm_weight ||
         !layer.index_qk_weight->valid() ||
-        layer.index_qk_weight->dtype() != dnnl::memory::data_type::bf16 ||
+        layer.index_qk_weight->dtype() != aila::DType::bf16 ||
         layer.index_qk_weight->ndim() != 2 ||
         layer.index_qk_weight->shape(0) != 640 ||
         layer.index_qk_weight->shape(1) != hidden_size_ ||
         !layer.q_norm_weight->valid() ||
-        layer.q_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
+        layer.q_norm_weight->dtype() != aila::DType::bf16 ||
         layer.q_norm_weight->ndim() != 1 ||
         layer.q_norm_weight->shape(0) != full_head_dim_ ||
         !layer.k_norm_weight->valid() ||
-        layer.k_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
+        layer.k_norm_weight->dtype() != aila::DType::bf16 ||
         layer.k_norm_weight->ndim() != 1 ||
         layer.k_norm_weight->shape(0) != full_head_dim_ ||
-        layer.index_q_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
+        layer.index_q_norm_weight->dtype() != aila::DType::bf16 ||
         layer.index_q_norm_weight->ndim() != 1 ||
         layer.index_q_norm_weight->shape(0) != kQsaGraphIndexerHeadDim ||
-        layer.index_k_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
+        layer.index_k_norm_weight->dtype() != aila::DType::bf16 ||
         layer.index_k_norm_weight->ndim() != 1 ||
         layer.index_k_norm_weight->shape(0) != kQsaGraphIndexerHeadDim) {
         return reject("layer_weights");
     }
     if (cache.kv_stream_enabled || !cache.k.valid() || !cache.v.valid() ||
-        cache.k.dtype() != dnnl::memory::data_type::bf16 ||
-        cache.v.dtype() != dnnl::memory::data_type::bf16 ||
+        cache.k.dtype() != aila::DType::bf16 ||
+        cache.v.dtype() != aila::DType::bf16 ||
         cache.k.ndim() != 3 || cache.v.ndim() != 3 ||
         cache.k.shape(0) != full_kv_heads_ ||
         cache.v.shape(0) != full_kv_heads_ ||
@@ -1047,12 +1047,12 @@ bool Qwen4ExpBnb4Backend::QsaLayerGraphEligible(
         cache.v.shape(2) != full_head_dim_ ||
         cache.k_scale.valid() || cache.v_scale.valid() ||
         !cache.indexer_k.valid() ||
-        cache.indexer_k.dtype() != dnnl::memory::data_type::bf16 ||
+        cache.indexer_k.dtype() != aila::DType::bf16 ||
         cache.indexer_k.ndim() != 2 ||
         cache.indexer_k.shape(0) != session.Capacity() ||
         cache.indexer_k.shape(1) != kQsaGraphIndexerHeadDim ||
         !cache.indexer_compressed_k.valid() ||
-        cache.indexer_compressed_k.dtype() != dnnl::memory::data_type::bf16 ||
+        cache.indexer_compressed_k.dtype() != aila::DType::bf16 ||
         cache.indexer_compressed_k.ndim() != 2 ||
         cache.indexer_compressed_k.shape(1) != kQsaGraphIndexerHeadDim) {
         return reject("cache_layout");
@@ -1069,8 +1069,8 @@ bool Qwen4ExpBnb4Backend::QsaLayerGraphEligible(
         return reject("block_state");
     }
     if (input.data() != buf_.x.data() || output.data() != buf_.y.data() ||
-        input.dtype() != dnnl::memory::data_type::bf16 ||
-        output.dtype() != dnnl::memory::data_type::bf16 ||
+        input.dtype() != aila::DType::bf16 ||
+        output.dtype() != aila::DType::bf16 ||
         input.numel() < hidden_size_ || output.numel() < hidden_size_ ||
         !buf_.full_qkv.valid() || !buf_.q.valid() || !buf_.z.valid() ||
         !buf_.attn_out.valid() || !buf_.indexer_qk.valid() ||
@@ -1079,26 +1079,26 @@ bool Qwen4ExpBnb4Backend::QsaLayerGraphEligible(
         !buf_.decode_attn_partials.valid()) {
         return reject("io_identity");
     }
-    if (buf_.full_qkv.dtype() != dnnl::memory::data_type::bf16 ||
+    if (buf_.full_qkv.dtype() != aila::DType::bf16 ||
         buf_.full_qkv.shape(1) < full_fused_qkv_dim_ ||
-        buf_.q.dtype() != dnnl::memory::data_type::bf16 ||
+        buf_.q.dtype() != aila::DType::bf16 ||
         buf_.q.shape(1) < full_q_dim_ ||
-        buf_.z.dtype() != dnnl::memory::data_type::bf16 ||
+        buf_.z.dtype() != aila::DType::bf16 ||
         buf_.z.shape(1) < full_q_dim_ ||
-        buf_.attn_out.dtype() != dnnl::memory::data_type::bf16 ||
+        buf_.attn_out.dtype() != aila::DType::bf16 ||
         buf_.attn_out.shape(1) < full_q_dim_ ||
-        buf_.indexer_qk.dtype() != dnnl::memory::data_type::bf16 ||
+        buf_.indexer_qk.dtype() != aila::DType::bf16 ||
         buf_.indexer_qk.shape(1) < 640 ||
-        buf_.indexer_q.dtype() != dnnl::memory::data_type::bf16 ||
+        buf_.indexer_q.dtype() != aila::DType::bf16 ||
         buf_.indexer_q.shape(1) < 512 ||
-        buf_.indexer_block_scores.dtype() != dnnl::memory::data_type::f32 ||
+        buf_.indexer_block_scores.dtype() != aila::DType::f32 ||
         buf_.indexer_block_scores.ndim() != 1 ||
         buf_.indexer_block_scores.shape(0) < max_blocks ||
-        buf_.indexer_active_blocks.dtype() != dnnl::memory::data_type::s32 ||
+        buf_.indexer_active_blocks.dtype() != aila::DType::s32 ||
         buf_.indexer_active_blocks.ndim() != 1 ||
         buf_.indexer_active_blocks.shape(0) <
             kQsaGraphBlockTopK + kQsaGraphCompressRatio ||
-        buf_.decode_attn_partials.dtype() != dnnl::memory::data_type::f32 ||
+        buf_.decode_attn_partials.dtype() != aila::DType::f32 ||
         buf_.decode_attn_partials.ndim() != 3 ||
         buf_.decode_attn_partials.shape(0) != full_q_heads_ ||
         buf_.decode_attn_partials.shape(1) < 17 ||
@@ -1320,7 +1320,7 @@ bool Qwen4ExpBnb4Backend::ForwardQsaLayerGraph(
             if (!qsa_layer_graph_.control.valid()) {
                 qsa_layer_graph_.control = Tensor::allocate(
                     ctx, {ops::graph_control::words},
-                    dnnl::memory::data_type::s32);
+                    aila::DType::s32);
             }
             qsa_layer_graph_.control_host.fill(0);
             qsa_layer_graph_.control_host[ops::graph_control::start_pos] =

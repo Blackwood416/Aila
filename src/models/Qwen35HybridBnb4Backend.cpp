@@ -149,7 +149,7 @@ void Qwen35HybridBnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
     buf_.scores = Tensor::allocate(
         ctx,
         {(int64_t)max_attn_heads_, (int64_t)new_cap, (int64_t)new_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     prefill_scores_capacity_ = new_cap;
     AILA_LOG_INFO("[Qwen3.5] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
 }
@@ -166,7 +166,7 @@ void Qwen35HybridBnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_l
     buf_.incr_scores = Tensor::allocate(
         ctx,
         {(int64_t)max_attn_heads_, (int64_t)new_seq_cap, (int64_t)new_total_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     incr_prefill_seq_cap_ = new_seq_cap;
     incr_prefill_total_cap_ = new_total_cap;
@@ -227,7 +227,7 @@ Qwen35HybridBnb4Backend::CreateSessionImpl(
         new Session(ctx, max_seq_len_, sessionOwner_, boundedSnapshots, maxSnapshots));
     session->layerCaches_.resize(layers_.size());
     const auto kvType = quantizedKv
-        ? dnnl::memory::data_type::f8_e4m3 : dnnl::memory::data_type::bf16;
+        ? aila::DType::f8_e4m3 : aila::DType::bf16;
     for (const auto& plan : decoderPlan_->layers) {
         auto& cache = session->layerCaches_[static_cast<size_t>(plan.cacheIndex)];
         if (plan.kind == LayerKind::DeltaNet) {
@@ -235,12 +235,12 @@ Qwen35HybridBnb4Backend::CreateSessionImpl(
                 ctx, {static_cast<int64_t>(linear_kv_heads_),
                       static_cast<int64_t>(linear_head_dim_),
                       static_cast<int64_t>(cfg_.linear_value_head_dim)},
-                dnnl::memory::data_type::f32);
+                aila::DType::f32);
             if (convElements != 0) {
                 cache.linear_conv_state = Tensor::allocate(
                     ctx, {static_cast<int64_t>(linear_conv_kernel_dim_ - 1),
                           static_cast<int64_t>(linear_conv_channels_)},
-                    dnnl::memory::data_type::f32);
+                    aila::DType::f32);
             }
             cache.host_linear_state.assign(recurrentElements, 0.0f);
             cache.host_linear_conv_state.assign(convElements, 0.0f);
@@ -334,7 +334,7 @@ bool Qwen35HybridBnb4Backend::apply_lora(
         Tensor tensor = Tensor::allocate(
             ctx,
             {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         ctx.memcpy_h2d(tensor.data(), bf16_data.data(), n * sizeof(bf16));
         return tensor;
     };
@@ -567,7 +567,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     };
     auto plus_one_norm_weight = [&](const std::string& name) -> Tensor* {
         Tensor& src = weights.get(name);
-        if (src.dtype() != dnnl::memory::data_type::bf16) {
+        if (src.dtype() != aila::DType::bf16) {
             return &src;
         }
         size_t n = (size_t)src.numel();
@@ -583,10 +583,10 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     };
     auto ensure_f32_weight = [&](const std::string& name) -> Tensor* {
         Tensor& src = weights.get(name);
-        if (src.dtype() == dnnl::memory::data_type::f32) {
+        if (src.dtype() == aila::DType::f32) {
             return &src;
         }
-        if (src.dtype() != dnnl::memory::data_type::bf16) {
+        if (src.dtype() != aila::DType::bf16) {
             if (error_message) {
                 *error_message = "Qwen35HybridBnb4Backend: expected bf16/f32 tensor for " + name;
             }
@@ -599,7 +599,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         for (size_t i = 0; i < n; ++i) {
             host_f32[i] = static_cast<float>(host_bf16[i]);
         }
-        Tensor dst = Tensor::allocate(ctx, src.shape(), dnnl::memory::data_type::f32);
+        Tensor dst = Tensor::allocate(ctx, src.shape(), aila::DType::f32);
         ctx.memcpy_h2d(dst.data(), host_f32.data(), n * sizeof(float));
         weights.replace(name, std::move(dst));
         return &weights.get(name);
@@ -901,7 +901,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     bool lm_head_loaded = false;
     if (weights.has("lm_head.weight") &&
         !weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
-        weights.get("lm_head.weight").dtype() != dnnl::memory::data_type::u8) {
+        weights.get("lm_head.weight").dtype() != aila::DType::u8) {
         Tensor* lm_w = transpose_weight("lm_head.weight");
         lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
         lm_head_loaded = true;
@@ -924,8 +924,6 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
             } catch (const sycl::exception&) {
                 throw;
             } catch (const aila::memory::AllocationLimitExceeded&) {
-                throw;
-            } catch (const dnnl::error&) {
                 throw;
             } catch (const std::exception& e) {
                 AILA_LOG_WARN("[Qwen3.5] Failed to preprocess tied lm_head, falling back to direct embed weight: %s",
@@ -954,7 +952,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         int64_t lm_out = lm_ref.logical_out_features();
         int lm_blocksize = lm_ref.quant_state.blocksize;
 
-        Tensor lm_bf16 = Tensor::allocate(ctx, {lm_in, lm_out}, dnnl::memory::data_type::bf16);
+        Tensor lm_bf16 = Tensor::allocate(ctx, {lm_in, lm_out}, aila::DType::bf16);
         const uint8_t* p_ptr = static_cast<const uint8_t*>(lm_ref.packed_weight->data());
         const float* qm_ptr = static_cast<const float*>(lm_ref.quant_map->data());
         const float* am_ptr = static_cast<const float*>(lm_ref.absmax->data());
@@ -995,7 +993,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(
         ctx, {(int64_t)max_attn_heads_, (int64_t)max_seq_len_},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     if (full_head_dim_ == 256) {
         constexpr int kDecodeExactTile = 128;
         constexpr int kDecodeExactPartialStride = 272;
@@ -1006,7 +1004,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
             ctx,
             {4, (int64_t)max_attn_heads_, (int64_t)max_tiles,
              (int64_t)kDecodeExactPartialStride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
 
     AILA_LOG_INFO("[Qwen3.5 BnB4] Hybrid backend loaded: layers=%d hidden=%d vocab=%d",
@@ -1112,9 +1110,9 @@ void Qwen35HybridBnb4Backend::set_mrope_positions(Context& ctx,
     auto& session = DefaultSession(ctx);
     const size_t bytes = aila::memory::checked_memory_product(pos_t.size(), sizeof(int));
     const auto shape = std::vector<int64_t>{static_cast<int64_t>(pos_t.size())};
-    auto newT = Tensor::allocate(ctx, shape, dnnl::memory::data_type::s32);
-    auto newH = Tensor::allocate(ctx, shape, dnnl::memory::data_type::s32);
-    auto newW = Tensor::allocate(ctx, shape, dnnl::memory::data_type::s32);
+    auto newT = Tensor::allocate(ctx, shape, aila::DType::s32);
+    auto newH = Tensor::allocate(ctx, shape, aila::DType::s32);
+    auto newW = Tensor::allocate(ctx, shape, aila::DType::s32);
     ctx.memcpy_h2d(newT.data(), pos_t.data(), bytes);
     ctx.memcpy_h2d(newH.data(), pos_h.data(), bytes);
     ctx.memcpy_h2d(newW.data(), pos_w.data(), bytes);

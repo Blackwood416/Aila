@@ -101,7 +101,7 @@ void vision_add_position_embedding(Context& ctx, Tensor& tokens, Tensor& pos_emb
     };
 
     if (pos_len == num_patches) {
-        if (pos_embed.dtype() == dnnl::memory::data_type::f32) {
+        if (pos_embed.dtype() == aila::DType::f32) {
             launch_exact_add(static_cast<float*>(pos_embed.data()));
         } else {
             launch_exact_add(static_cast<bf16*>(pos_embed.data()));
@@ -111,7 +111,7 @@ void vision_add_position_embedding(Context& ctx, Tensor& tokens, Tensor& pos_emb
 
     int base_side = static_cast<int>(std::round(std::sqrt(static_cast<float>(pos_len))));
     if (base_side * base_side != pos_len) {
-        if (pos_embed.dtype() == dnnl::memory::data_type::f32) {
+        if (pos_embed.dtype() == aila::DType::f32) {
             launch_exact_add(static_cast<float*>(pos_embed.data()));
         } else {
             launch_exact_add(static_cast<bf16*>(pos_embed.data()));
@@ -119,7 +119,7 @@ void vision_add_position_embedding(Context& ctx, Tensor& tokens, Tensor& pos_emb
         return;
     }
 
-    if (pos_embed.dtype() == dnnl::memory::data_type::f32) {
+    if (pos_embed.dtype() == aila::DType::f32) {
         float* pe_ptr = static_cast<float*>(pos_embed.data());
         ctx.queue().parallel_for(sycl::range<2>(num_patches, hidden_size),
             [=](sycl::id<2> idx) {

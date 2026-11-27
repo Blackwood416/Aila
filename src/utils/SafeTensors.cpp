@@ -142,35 +142,19 @@ size_t ModelWeights::release_unused_shards(const std::vector<std::string>& keep_
 
 
 // ============================================================
-// DataType -> oneDNN data_type 转换
+// DataType -> aila::DType 转换
 // ============================================================
 
-dnnl::memory::data_type to_dnnl_dtype(DataType dt) {
+aila::DType to_aila_dtype(DataType dt) {
     switch (dt) {
-        case DT_F16:  return dnnl::memory::data_type::f16;
-        case DT_BF16: return dnnl::memory::data_type::bf16;
-        case DT_F32:  return dnnl::memory::data_type::f32;
-        case DT_F64:  return dnnl::memory::data_type::f64;
-        case DT_U8:   return dnnl::memory::data_type::u8;
-        case DT_S8:   return dnnl::memory::data_type::s8;
+        case DT_F16:  return aila::DType::f16;
+        case DT_BF16: return aila::DType::bf16;
+        case DT_F32:  return aila::DType::f32;
+        case DT_F64:  return aila::DType::f64;
+        case DT_U8:   return aila::DType::u8;
+        case DT_S8:   return aila::DType::s8;
         default:
             throw std::runtime_error("Unsupported data type");
-    }
-}
-
-// ============================================================
-// format_tag 辅助
-// ============================================================
-
-static dnnl::memory::format_tag get_format_tag(int ndims) {
-    switch (ndims) {
-        case 1: return dnnl::memory::format_tag::a;
-        case 2: return dnnl::memory::format_tag::ab;
-        case 3: return dnnl::memory::format_tag::abc;
-        case 4: return dnnl::memory::format_tag::abcd;
-        case 5: return dnnl::memory::format_tag::abcde;
-        case 6: return dnnl::memory::format_tag::abcdef;
-        default: return dnnl::memory::format_tag::a;
     }
 }
 
@@ -250,7 +234,7 @@ static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
 
     // 构造 shape vector
     std::vector<int64_t> shape(meta.shape.dims, meta.shape.dims + meta.shape.ndims);
-    dnnl::memory::data_type dnnl_dtype = to_dnnl_dtype(meta.dtype);
+    aila::DType dnnl_dtype = to_aila_dtype(meta.dtype);
     // Use owning tensor so replacement/free lifecycle is correct.
     Tensor t = Tensor::allocate(ctx, shape, dnnl_dtype);
     ctx.memcpy_h2d(t.data(), host_src_ptr, size_in_bytes);
@@ -643,21 +627,21 @@ bool LoadBnb4BitWeightRef(Context& ctx,
         out.nested_quant_map = &weights.get(nested_quant_map_name);
     }
 
-    if (out.packed_weight->dtype() != dnnl::memory::data_type::u8) {
+    if (out.packed_weight->dtype() != aila::DType::u8) {
         set_error(error_message, "bitsandbytes packed weight must be uint8: " + name);
         return false;
     }
-    if (out.quant_map->dtype() != dnnl::memory::data_type::f32) {
+    if (out.quant_map->dtype() != aila::DType::f32) {
         set_error(error_message, "bitsandbytes quant_map must be float32: " + quant_map_name);
         return false;
     }
     if (out.packed_quant_state &&
-        out.packed_quant_state->dtype() != dnnl::memory::data_type::u8) {
+        out.packed_quant_state->dtype() != aila::DType::u8) {
         set_error(error_message, "bitsandbytes packed quant_state must be uint8: " + packed_quant_state_name);
         return false;
     }
-    if (out.absmax->dtype() != dnnl::memory::data_type::u8 &&
-        out.absmax->dtype() != dnnl::memory::data_type::f32) {
+    if (out.absmax->dtype() != aila::DType::u8 &&
+        out.absmax->dtype() != aila::DType::f32) {
         set_error(error_message, "bitsandbytes absmax must be uint8 or float32: " + absmax_name);
         return false;
     }
@@ -718,8 +702,8 @@ bool LoadBnb4BitWeightRef(Context& ctx,
             set_error(error_message, "bitsandbytes nested quantization tensors are missing: " + name);
             return false;
         }
-        if (out.nested_absmax->dtype() != dnnl::memory::data_type::f32 ||
-            out.nested_quant_map->dtype() != dnnl::memory::data_type::f32) {
+        if (out.nested_absmax->dtype() != aila::DType::f32 ||
+            out.nested_quant_map->dtype() != aila::DType::f32) {
             set_error(error_message, "bitsandbytes nested tensors must be float32: " + name);
             return false;
         }
@@ -733,7 +717,7 @@ bool LoadBnb4BitWeightRef(Context& ctx,
             set_error(error_message, "bitsandbytes nested_absmax length does not match nested block count: " + name);
             return false;
         }
-    } else if (out.absmax->dtype() != dnnl::memory::data_type::f32) {
+    } else if (out.absmax->dtype() != aila::DType::f32) {
         set_error(error_message, "Non-nested bitsandbytes absmax must be float32: " + name);
         return false;
     }

@@ -53,13 +53,13 @@ int run_prefill_probe() {
     constexpr int kStride = kBlockTopK + 4;
 
     Context ctx(nullptr, /*profiling=*/false);
-    auto q = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, dnnl::memory::data_type::bf16);
-    auto gate = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, dnnl::memory::data_type::bf16);
-    auto k = Tensor::allocate(ctx, {kKvHeads, kMaxSeq, kHeadDim}, dnnl::memory::data_type::bf16);
-    auto v = Tensor::allocate(ctx, {kKvHeads, kMaxSeq, kHeadDim}, dnnl::memory::data_type::bf16);
-    auto active_blocks = Tensor::allocate(ctx, {kCount, kStride}, dnnl::memory::data_type::s32);
-    auto valid_counts = Tensor::allocate(ctx, {kCount, 2}, dnnl::memory::data_type::s32);
-    auto out = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, dnnl::memory::data_type::bf16);
+    auto q = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, aila::DType::bf16);
+    auto gate = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, aila::DType::bf16);
+    auto k = Tensor::allocate(ctx, {kKvHeads, kMaxSeq, kHeadDim}, aila::DType::bf16);
+    auto v = Tensor::allocate(ctx, {kKvHeads, kMaxSeq, kHeadDim}, aila::DType::bf16);
+    auto active_blocks = Tensor::allocate(ctx, {kCount, kStride}, aila::DType::s32);
+    auto valid_counts = Tensor::allocate(ctx, {kCount, 2}, aila::DType::s32);
+    auto out = Tensor::allocate(ctx, {kCount, kHeads * kHeadDim}, aila::DType::bf16);
 
     std::vector<bf16> h_q(size_t(kCount) * kHeads * kHeadDim);
     std::vector<bf16> h_gate(size_t(kCount) * kHeads * kHeadDim);
@@ -168,15 +168,15 @@ int main(int argc, char **argv) {
 
     Context ctx(nullptr, /*profiling=*/true);
     auto q = Tensor::allocate(ctx, {1, kHeads * kHeadDim},
-                              dnnl::memory::data_type::bf16);
+                              aila::DType::bf16);
     auto k = Tensor::allocate(ctx, {kKvHeads, kCells, kHeadDim},
-                              dnnl::memory::data_type::bf16);
+                              aila::DType::bf16);
     auto v = Tensor::allocate(ctx, {kKvHeads, kCells, kHeadDim},
-                              dnnl::memory::data_type::bf16);
+                              aila::DType::bf16);
     auto out = Tensor::allocate(ctx, {1, kHeads * kHeadDim},
-                                dnnl::memory::data_type::bf16);
+                                aila::DType::bf16);
     auto partials = Tensor::allocate(ctx, {kHeads, kTiles, kStride},
-                                     dnnl::memory::data_type::f32);
+                                     aila::DType::f32);
 
     // Deterministic, small-magnitude inputs. Values only have to be realistic in
     // size; the probe measures time, not accuracy.
@@ -242,15 +242,15 @@ int main(int argc, char **argv) {
     {
         Context plain(nullptr, /*profiling=*/false);
         auto q2 = Tensor::allocate(plain, {1, kHeads * kHeadDim},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
         auto k2 = Tensor::allocate(plain, {kKvHeads, kCells, kHeadDim},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
         auto v2 = Tensor::allocate(plain, {kKvHeads, kCells, kHeadDim},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
         auto o2 = Tensor::allocate(plain, {1, kHeads * kHeadDim},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
         auto p2 = Tensor::allocate(plain, {kHeads, kTiles, kStride},
-                                   dnnl::memory::data_type::f32);
+                                   aila::DType::f32);
         plain.memcpy_h2d(q2.data(), host_q.data(), host_q.size() * sizeof(bf16));
         plain.memcpy_h2d(k2.data(), host_kv.data(), host_kv.size() * sizeof(bf16));
         plain.memcpy_h2d(v2.data(), host_kv.data(), host_kv.size() * sizeof(bf16));

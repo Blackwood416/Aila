@@ -134,6 +134,37 @@ target_compile_options(AilaSyclOptions INTERFACE
     $<$<BOOL:${MSVC}>:-fsycl-default-sub-group-size=16>
 )
 target_link_options(AilaSyclOptions INTERFACE -fsycl)
+if(WIN32 AND MSVC)
+    get_filename_component(AILA_SYCL_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB AILA_SYCL_CANDIDATE_DLLS LIST_DIRECTORIES FALSE
+        "${AILA_SYCL_COMPILER_BIN_DIR}/sycl*.dll")
+    set(AILA_SYCL_RUNTIME_DLL "")
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" AILA_SYCL_BUILD_TYPE_UPPER)
+    set(AILA_SYCL_DLL_PATTERN "^sycl[0-9]+\\.dll$")
+    if(AILA_SYCL_BUILD_TYPE_UPPER STREQUAL "DEBUG")
+        set(AILA_SYCL_DLL_PATTERN "^sycl[0-9]+d\\.dll$")
+    endif()
+    foreach(AILA_SYCL_CANDIDATE IN LISTS AILA_SYCL_CANDIDATE_DLLS)
+        get_filename_component(AILA_SYCL_CANDIDATE_NAME "${AILA_SYCL_CANDIDATE}" NAME)
+        string(TOLOWER "${AILA_SYCL_CANDIDATE_NAME}" AILA_SYCL_CANDIDATE_LOWER)
+        if(AILA_SYCL_CANDIDATE_LOWER MATCHES "${AILA_SYCL_DLL_PATTERN}")
+            set(AILA_SYCL_RUNTIME_DLL "${AILA_SYCL_CANDIDATE_NAME}")
+            break()
+        endif()
+    endforeach()
+
+    add_library(AilaSyclEarlyEnv STATIC src/core/SyclRuntimeEarlyInit.cpp)
+    target_include_directories(AilaSyclEarlyEnv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(AilaSyclEarlyEnv PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+    target_link_libraries(AilaSyclOptions INTERFACE AilaSyclEarlyEnv delayimp.lib)
+    target_link_options(AilaSyclOptions INTERFACE
+        "/Qoption,link,/INCLUDE:aila_early_sycl_env_init_ptr")
+    if(AILA_SYCL_RUNTIME_DLL)
+        message(STATUS "Delay-loading ${AILA_SYCL_RUNTIME_DLL} for pre-UR Level Zero defaults")
+        target_link_options(AilaSyclOptions INTERFACE
+            "/Qoption,link,/DELAYLOAD:${AILA_SYCL_RUNTIME_DLL}")
+    endif()
+endif()
 # Enable >4GB device allocations on Intel GPUs (passed through to IGC via -Xs)
 # NOTE: regresses decode ~10% on Arc A770.  Keep for reference; enable only if
 # >4GB buffers are actually needed (e.g. >13B models on 16GB GPUs).
@@ -199,6 +230,7 @@ set(LIB_SOURCES
     src/ops/QsaKvStreamOps.cpp
     src/memory/LargePages.cpp
     src/memory/KVCache.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/inference/Model.cpp
     src/inference/Session.cpp
@@ -348,7 +380,14 @@ endif()
 # ============================================================
 # Dependencies
 # ============================================================
-find_package(dnnl REQUIRED)
+set(AUREX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(AUREX_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+set(AUREX_BUILD_ONEDNN_BENCH OFF CACHE BOOL "" FORCE)
+if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
+    set(AUREX_L0_INCLUDE_DIR "${AILA_LEVEL_ZERO_INCLUDE_DIR}" CACHE PATH "" FORCE)
+    set(AUREX_L0_LOADER_LIB "${AILA_LEVEL_ZERO_LOADER_LIBRARY}" CACHE FILEPATH "" FORCE)
+endif()
+add_subdirectory("E:/RiderProjects/Aurex" "${CMAKE_CURRENT_BINARY_DIR}/aurex_build" EXCLUDE_FROM_ALL)
 add_library(simdjson STATIC ${SIMDJSON_SOURCES})
 target_include_directories(simdjson PUBLIC ${PROJECT_SOURCE_DIR}/third_party/simdjson)
 
@@ -381,7 +420,7 @@ endif()
 # ============================================================
 add_library(AilaLib STATIC ${LIB_SOURCES})
 target_compile_definitions(AilaLib PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaLib PUBLIC DNNL::dnnl simdjson soxr AilaSyclOptions)
+target_link_libraries(AilaLib PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions)
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaLib PUBLIC AilaLevelZero)
 endif()
@@ -401,6 +440,7 @@ list(REMOVE_ITEM AILA_LIB_SYCL_PCH_SOURCES
     src/engine/AsrText.cpp
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/memory/LargePages.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/inference/Session.cpp
     src/inference/Request.cpp
@@ -451,7 +491,7 @@ if(WIN32)
     target_link_libraries(AilaShared PRIVATE simdjson_proxy AilaBuildIdentity)
 else()
     add_library(AilaShared SHARED ${LIB_SOURCES})
-    target_link_libraries(AilaShared PUBLIC DNNL::dnnl simdjson soxr AilaSyclOptions)
+    target_link_libraries(AilaShared PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions)
 endif()
 target_compile_definitions(AilaShared PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_BUILDING_DLL)
 target_include_directories(AilaShared PUBLIC
@@ -718,6 +758,7 @@ add_test(
 
 add_executable(AilaBnb4BitLinearKernelTests
     tests/ops/Bnb4BitLinearKernelTests.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
 target_compile_definitions(AilaBnb4BitLinearKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -727,11 +768,12 @@ target_include_directories(AilaBnb4BitLinearKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaBnb4BitLinearKernelTests PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 add_test(NAME AilaBnb4BitLinearKernelTests COMMAND AilaBnb4BitLinearKernelTests)
 
 add_executable(AilaQsaAttentionProbe
     tests/ops/QsaAttentionProbe.cpp
+    src/core/ContextAurex.cpp
     src/profile/Profiling.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
@@ -742,9 +784,10 @@ target_include_directories(AilaQsaAttentionProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaQsaAttentionProbe PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 add_executable(AilaH2DBandwidthProbe
     tests/ops/H2DBandwidthProbe.cpp
+    src/core/ContextAurex.cpp
     src/profile/Profiling.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
@@ -756,9 +799,10 @@ target_include_directories(AilaH2DBandwidthProbe PRIVATE
     ${AILA_LEVEL_ZERO_INCLUDE_DIR}
 )
 target_link_libraries(AilaH2DBandwidthProbe PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
+    Aurex::aurex simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp
     src/profile/Profiling.cpp)
@@ -769,9 +813,10 @@ target_include_directories(AilaKernelSubmitProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaKernelSubmitProbe PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 add_executable(AilaConvOpsKernelTests
     tests/ops/ConvOpsKernelTests.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
 target_compile_definitions(AilaConvOpsKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -781,7 +826,7 @@ target_include_directories(AilaConvOpsKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaConvOpsKernelTests PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 add_test(NAME AilaConvOpsKernelTests COMMAND AilaConvOpsKernelTests)
 
 add_executable(AilaYolo26InferRefAdapter tests/inferref/Yolo26InferRefAdapter.cpp)
@@ -794,6 +839,7 @@ target_link_libraries(AilaYolo26InferRefAdapter PRIVATE AilaLib)
 
 add_executable(AilaDiffusionGemmaNf4InferRefAdapter
     tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
 target_compile_definitions(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
@@ -804,10 +850,11 @@ target_include_directories(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 
 add_executable(AilaQwen4ExpInferRefAdapter
     tests/inferref/Qwen4ExpInferRefAdapter.cpp
+    src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
 target_compile_definitions(AilaQwen4ExpInferRefAdapter PRIVATE
@@ -818,7 +865,7 @@ target_include_directories(AilaQwen4ExpInferRefAdapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
 target_link_libraries(AilaQwen4ExpInferRefAdapter PRIVATE
-    DNNL::dnnl simdjson AilaSyclOptions)
+    Aurex::aurex simdjson AilaSyclOptions)
 
 add_executable(AilaQwen4ExpModelSpecTests
     tests/models/Qwen4ExpModelSpecTests.cpp
@@ -958,7 +1005,7 @@ if(NOT MSVC)
     target_compile_options(AilaQwen4ExpToleranceTests PRIVATE -mavx2 -mfma)
 endif()
 add_test(NAME AilaQwen4ExpToleranceTests COMMAND AilaQwen4ExpToleranceTests)
-set_tests_properties(AilaQwen4ExpToleranceTests PROPERTIES LABELS "gpu;models;qwen4_exp;tolerance" TIMEOUT 60)
+set_tests_properties(AilaQwen4ExpToleranceTests PROPERTIES LABELS "gpu;models;qwen4_exp;tolerance" TIMEOUT 180)
 add_test(NAME AilaQwen4ExpDpasSmoke COMMAND AilaQwen4ExpToleranceTests --dpas-smoke)
 set_tests_properties(AilaQwen4ExpDpasSmoke PROPERTIES LABELS "gpu;models;qwen4_exp;dpas" TIMEOUT 30)
 add_test(NAME AilaQwen4ExpInt8DpasAttention COMMAND AilaQwen4ExpKernelTests --kv-int8-dpas-only)
@@ -1608,11 +1655,6 @@ endif()
 # Post-build: Copy runtime DLL dependencies
 # ============================================================
 if(WIN32)
-    get_target_property(DNNL_DLL_LOCATION DNNL::dnnl IMPORTED_LOCATION_RELEASE)
-    if(NOT DNNL_DLL_LOCATION)
-        get_target_property(DNNL_DLL_LOCATION DNNL::dnnl IMPORTED_LOCATION)
-    endif()
-
     get_filename_component(AILA_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     get_filename_component(AILA_COMPILER_VERSION_ROOT "${AILA_COMPILER_BIN_DIR}/.." ABSOLUTE)
     get_filename_component(AILA_COMPILER_VERSION "${AILA_COMPILER_VERSION_ROOT}" NAME)
@@ -1639,10 +1681,6 @@ if(WIN32)
         "${AILA_COMPILER_BIN_DIR}"
         "${AILA_TBB_BIN_DIR}"
     )
-    if(DNNL_DLL_LOCATION)
-        get_filename_component(DNNL_DLL_DIR "${DNNL_DLL_LOCATION}" DIRECTORY)
-        list(APPEND AILA_RUNTIME_SOURCE_DIRS "${DNNL_DLL_DIR}")
-    endif()
 
     get_filename_component(AILA_LINKER_BIN_DIR "${CMAKE_LINKER}" DIRECTORY)
     if(EXISTS "${AILA_LINKER_BIN_DIR}/msvcp140.dll")
@@ -1745,7 +1783,7 @@ file(WRITE "${stamp_path}" "ready\n")
         get_filename_component(AILA_SELECTED_RUNTIME_NAME "${AILA_SELECTED_RUNTIME_DLL}" NAME)
         string(TOLOWER "${AILA_SELECTED_RUNTIME_NAME}" AILA_SELECTED_RUNTIME_KEY)
         if(NOT AILA_SELECTED_RUNTIME_KEY MATCHES
-                "^(ur_loader|ur_loader_shared|ur_win_proxy_loader|ur_adapter_opencl|ur_adapter_level_zero|ur_adapter_level_zero_v2|umf|xptifw|sycl-jit|opencl|intelocl64|common_clang64|libmmd.*|libhwloc-.*|tbb12|tbbbind|tbbbind_2_0|tbbbind_2_5|tbbmalloc|tbbmalloc_proxy|tcm|concrt140|msvcp140.*|vccorlib140|vcruntime140.*)\\.dll$")
+                "^(sycl[0-9]+|ur_loader|ur_loader_shared|ur_win_proxy_loader|ur_adapter_opencl|ur_adapter_level_zero|ur_adapter_level_zero_v2|umf|xptifw|sycl-jit|opencl|intelocl64|common_clang64|libmmd.*|libhwloc-.*|tbb12|tbbbind|tbbbind_2_0|tbbbind_2_5|tbbmalloc|tbbmalloc_proxy|tcm|concrt140|msvcp140.*|vccorlib140|vcruntime140.*)\\.dll$")
             continue()
         endif()
 

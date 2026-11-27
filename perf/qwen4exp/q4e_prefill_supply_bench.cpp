@@ -35,7 +35,7 @@ void run(bool smoke, bool sliced) {
     std::vector<float> meta(E*Nested+256+16);
     std::vector<bf16> x(T*H), result(T*R*I+16), reference;
     std::vector<ops::MoeExpertSlotDev> slots(A); std::vector<int> tokens(A),ranks(A);
-    auto bytes=[&](size_t n) { return Tensor::allocate(ctx,{int64_t(n)},dnnl::memory::data_type::u8); };
+    auto bytes=[&](size_t n) { return Tensor::allocate(ctx,{int64_t(n)},aila::DType::u8); };
     auto pool=bytes(E*Slot), background=bytes(E*Slot), metadata=bytes((E*Nested+256+16)*4);
     auto sd=bytes(A*sizeof(ops::MoeExpertSlotDev)), td=bytes(A*4), rd=bytes(A*4);
     auto xd=bytes(T*H*2), hd=bytes((T*R*I+16)*2);
@@ -161,7 +161,7 @@ void run_pacing(int rows, bool smoke, bool ab = false) {
     std::vector<bf16> x(size_t(tokens)*H), actual_h(h_count), reference_h;
     std::vector<ops::MoeExpertSlotDev> slots(acts);
     std::vector<int> token_ids(acts), ranks(acts);
-    auto bytes=[&](size_t n) {return Tensor::allocate(ctx,{int64_t(n)},dnnl::memory::data_type::u8);};
+    auto bytes=[&](size_t n) {return Tensor::allocate(ctx,{int64_t(n)},aila::DType::u8);};
     auto pool=bytes(E*Slot), metadata=bytes(meta.size()*4), sd=bytes(acts*sizeof(slots[0]));
     auto td=bytes(acts*4), rd=bytes(acts*4), xd=bytes(x.size()*2), hd=bytes(h_count*2), dd=bytes(d_count*4);
     sycl::queue copy(q.get_context(),q.get_device(),sycl::property_list{sycl::property::queue::in_order(),

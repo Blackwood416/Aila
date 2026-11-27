@@ -362,11 +362,11 @@ void decode_prepare_qkv(Context& ctx,
                         int start_pos,
                         int num_heads_q, int num_kv_heads, int head_dim,
                         float eps, float theta) {
-    if (k_cache.dtype() == dnnl::memory::data_type::s8) {
+    if (k_cache.dtype() == aila::DType::s8) {
         throw std::invalid_argument(
             "decode_prepare_qkv: int8 KV cache is not supported on this path "
             "(only decode_prepare_qgkv_packed_partial implements INT8 KV)");
-    } else if (k_cache.dtype() == dnnl::memory::data_type::f8_e4m3) {
+    } else if (k_cache.dtype() == aila::DType::f8_e4m3) {
         decode_prepare_qkv_impl<true>(ctx, q, k, v, rope_freq, q_norm_weight, k_norm_weight, k_cache, v_cache, start_pos, num_heads_q, num_kv_heads, head_dim, eps, theta);
     } else {
         decode_prepare_qkv_impl<false>(ctx, q, k, v, rope_freq, q_norm_weight, k_norm_weight, k_cache, v_cache, start_pos, num_heads_q, num_kv_heads, head_dim, eps, theta);
@@ -671,16 +671,16 @@ void decode_prepare_qkv_rows(Context& ctx,
     }
     DecodePrepareRowArgs args{};
     const auto dtype0 = rows[0].k_cache->dtype();
-    if (dtype0 == dnnl::memory::data_type::s8) {
+    if (dtype0 == aila::DType::s8) {
         throw std::invalid_argument("decode_prepare_qkv_rows: int8 KV cache is not supported");
     }
-    const bool quantized = (dtype0 == dnnl::memory::data_type::f8_e4m3);
+    const bool quantized = (dtype0 == aila::DType::f8_e4m3);
     for (int r = 0; r < row_count; ++r) {
         if (!rows[r].k_cache || !rows[r].v_cache) {
             throw std::invalid_argument("decode_prepare_qkv_rows: null cache tensor");
         }
-        if (rows[r].k_cache->dtype() == dnnl::memory::data_type::s8 ||
-            (rows[r].k_cache->dtype() == dnnl::memory::data_type::f8_e4m3) != quantized) {
+        if (rows[r].k_cache->dtype() == aila::DType::s8 ||
+            (rows[r].k_cache->dtype() == aila::DType::f8_e4m3) != quantized) {
             throw std::invalid_argument("decode_prepare_qkv_rows: unsupported or mixed KV cache dtype");
         }
         args.k_cache[r] = rows[r].k_cache->data();
@@ -764,8 +764,8 @@ void snake_beta(Context& ctx, Tensor& input, Tensor& alpha, Tensor& beta,
     bf16* out_ptr = static_cast<bf16*>(output.data());
     const void* alpha_ptr = alpha.data();
     const void* beta_ptr = beta.data();
-    bool alpha_is_f32 = (alpha.dtype() == dnnl::memory::data_type::f32);
-    bool beta_is_f32 = (beta.dtype() == dnnl::memory::data_type::f32);
+    bool alpha_is_f32 = (alpha.dtype() == aila::DType::f32);
+    bool beta_is_f32 = (beta.dtype() == aila::DType::f32);
 
     ctx.queue().submit([&](sycl::handler& cgh) {
         cgh.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
@@ -796,7 +796,7 @@ void vq_lookup_add(Context& ctx, Tensor& codes, Tensor& table,
                    int cb_idx, Tensor& output, int n_frames, int codebook_dim, bool accum) {
     const int32_t* codes_ptr = static_cast<const int32_t*>(codes.data());
     const void* table_raw = table.data();
-    bool table_is_f32 = (table.dtype() == dnnl::memory::data_type::f32);
+    bool table_is_f32 = (table.dtype() == aila::DType::f32);
     bf16* out_ptr = static_cast<bf16*>(output.data());
 
     ctx.queue().submit([&](sycl::handler& cgh) {
@@ -915,7 +915,7 @@ void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int c
     bf16* in_ptr = static_cast<bf16*>(input.data());
     bf16* bias_bf16_ptr = nullptr;
     float* bias_f32_ptr = nullptr;
-    if (bias.dtype() == dnnl::memory::data_type::f32) {
+    if (bias.dtype() == aila::DType::f32) {
         bias_f32_ptr = static_cast<float*>(bias.data());
     } else {
         bias_bf16_ptr = static_cast<bf16*>(bias.data());
@@ -1032,7 +1032,7 @@ void split_qkv_bias(Context& ctx, Tensor& qkv, Tensor& bias,
     bf16* v_ptr = static_cast<bf16*>(v.data());
     bf16* bias_bf16_ptr = nullptr;
     float* bias_f32_ptr = nullptr;
-    if (bias.dtype() == dnnl::memory::data_type::f32) {
+    if (bias.dtype() == aila::DType::f32) {
         bias_f32_ptr = static_cast<float*>(bias.data());
     } else {
         bias_bf16_ptr = static_cast<bf16*>(bias.data());
@@ -1579,11 +1579,11 @@ void decode_prepare_qkv_partial(Context& ctx,
                                 int mrope_section_t,
                                 int mrope_section_h,
                                 int mrope_section_w) {
-    if (k_cache.dtype() == dnnl::memory::data_type::s8) {
+    if (k_cache.dtype() == aila::DType::s8) {
         throw std::invalid_argument(
             "decode_prepare_qkv_partial: int8 KV cache is not supported on this path "
             "(only decode_prepare_qgkv_packed_partial implements INT8 KV)");
-    } else if (k_cache.dtype() == dnnl::memory::data_type::f8_e4m3) {
+    } else if (k_cache.dtype() == aila::DType::f8_e4m3) {
         decode_prepare_qkv_partial_impl<true>(ctx, q, k, v, q_norm_weight, k_norm_weight, k_cache, v_cache, start_pos, num_heads_q, num_kv_heads, head_dim, eps, rotary_dim, theta, interleaved, pos_t, pos_h, pos_w, prompt_pos_len, text_pos_delta, mrope_section_t, mrope_section_h, mrope_section_w);
     } else {
         decode_prepare_qkv_partial_impl<false>(ctx, q, k, v, q_norm_weight, k_norm_weight, k_cache, v_cache, start_pos, num_heads_q, num_kv_heads, head_dim, eps, rotary_dim, theta, interleaved, pos_t, pos_h, pos_w, prompt_pos_len, text_pos_delta, mrope_section_t, mrope_section_h, mrope_section_w);
@@ -1978,9 +1978,9 @@ void decode_prepare_qgkv_packed_partial(Context& ctx,
             decode_prepare_qgkv_packed_partial_impl<decltype(tag)::value, false>(ctx, q_gate_packed, k, v, q_out, gate_out, q_norm_weight, k_norm_weight, k_cache, v_cache, start_pos, nullptr, 0, num_heads_q, num_kv_heads, head_dim, eps, rotary_dim, theta, interleaved, pos_t, pos_h, pos_w, prompt_pos_len, text_pos_delta, mrope_section_t, mrope_section_h, mrope_section_w, k_scale_ptr, v_scale_ptr, rows, qkv_row_stride, nullptr);
         }
     };
-    if (k_cache.dtype() == dnnl::memory::data_type::s8) {
+    if (k_cache.dtype() == aila::DType::s8) {
         dispatch(std::integral_constant<int, kKvFmtInt8>{});
-    } else if (k_cache.dtype() == dnnl::memory::data_type::f8_e4m3) {
+    } else if (k_cache.dtype() == aila::DType::f8_e4m3) {
         dispatch(std::integral_constant<int, kKvFmtFp8>{});
     } else {
         dispatch(std::integral_constant<int, kKvFmtBf16>{});
@@ -2495,16 +2495,16 @@ void decode_prepare_qkv_partial_rows(Context& ctx,
     }
     DecodePrepareRowArgs args{};
     const auto dtype0 = rows[0].k_cache->dtype();
-    if (dtype0 == dnnl::memory::data_type::s8) {
+    if (dtype0 == aila::DType::s8) {
         throw std::invalid_argument("decode_prepare_qkv_partial_rows: int8 KV cache is not supported");
     }
-    const bool quantized = (dtype0 == dnnl::memory::data_type::f8_e4m3);
+    const bool quantized = (dtype0 == aila::DType::f8_e4m3);
     for (int r = 0; r < row_count; ++r) {
         if (!rows[r].k_cache || !rows[r].v_cache) {
             throw std::invalid_argument("decode_prepare_qkv_partial_rows: null cache tensor");
         }
-        if (rows[r].k_cache->dtype() == dnnl::memory::data_type::s8 ||
-            (rows[r].k_cache->dtype() == dnnl::memory::data_type::f8_e4m3) != quantized) {
+        if (rows[r].k_cache->dtype() == aila::DType::s8 ||
+            (rows[r].k_cache->dtype() == aila::DType::f8_e4m3) != quantized) {
             throw std::invalid_argument("decode_prepare_qkv_partial_rows: unsupported or mixed KV cache dtype");
         }
         args.k_cache[r] = rows[r].k_cache->data();
@@ -2556,16 +2556,16 @@ void decode_prepare_qgkv_packed_partial_rows(Context& ctx,
     }
     DecodePrepareRowArgs args{};
     const auto dtype0 = rows[0].k_cache->dtype();
-    if (dtype0 == dnnl::memory::data_type::s8) {
+    if (dtype0 == aila::DType::s8) {
         throw std::invalid_argument("decode_prepare_qgkv_packed_partial_rows: int8 KV cache is not supported");
     }
-    const bool quantized = (dtype0 == dnnl::memory::data_type::f8_e4m3);
+    const bool quantized = (dtype0 == aila::DType::f8_e4m3);
     for (int r = 0; r < row_count; ++r) {
         if (!rows[r].k_cache || !rows[r].v_cache) {
             throw std::invalid_argument("decode_prepare_qgkv_packed_partial_rows: null cache tensor");
         }
-        if (rows[r].k_cache->dtype() == dnnl::memory::data_type::s8 ||
-            (rows[r].k_cache->dtype() == dnnl::memory::data_type::f8_e4m3) != quantized) {
+        if (rows[r].k_cache->dtype() == aila::DType::s8 ||
+            (rows[r].k_cache->dtype() == aila::DType::f8_e4m3) != quantized) {
             throw std::invalid_argument("decode_prepare_qgkv_packed_partial_rows: unsupported or mixed KV cache dtype");
         }
         args.k_cache[r] = rows[r].k_cache->data();
@@ -2622,9 +2622,9 @@ void decode_prepare_qgkv_packed_partial_graph(
             mrope_section_t, mrope_section_h, mrope_section_w,
             k_scale_ptr, v_scale_ptr);
     };
-    if (k_cache.dtype() == dnnl::memory::data_type::s8) {
+    if (k_cache.dtype() == aila::DType::s8) {
         dispatch(std::integral_constant<int, kKvFmtInt8>{});
-    } else if (k_cache.dtype() == dnnl::memory::data_type::f8_e4m3) {
+    } else if (k_cache.dtype() == aila::DType::f8_e4m3) {
         dispatch(std::integral_constant<int, kKvFmtFp8>{});
     } else {
         dispatch(std::integral_constant<int, kKvFmtBf16>{});

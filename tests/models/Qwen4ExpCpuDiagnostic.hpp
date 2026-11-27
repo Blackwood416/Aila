@@ -135,7 +135,7 @@ inline void observe(void* opaque, Context& ctx, int layer, const aila::RouteRank
     std::vector<Tensor> storage;
     storage.reserve(12);
     auto upload = [&](const void* source, size_t bytes) -> void* {
-        storage.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(bytes)}, dnnl::memory::data_type::u8));
+        storage.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(bytes)}, aila::DType::u8));
         ctx.memcpy_h2d(storage.back().data(), source, bytes);
         return storage.back().data();
     };
@@ -163,8 +163,8 @@ inline void observe(void* opaque, Context& ctx, int layer, const aila::RouteRank
     dev_unnested.gate_up_absmax = static_cast<float*>(upload(gu_scales.data(), gu_scales.size() * sizeof(float)));
     dev_unnested.down_absmax = static_cast<float*>(upload(dn_scales.data(), dn_scales.size() * sizeof(float)));
     auto* xd = static_cast<bf16*>(upload(x, H * sizeof(bf16)));
-    Tensor hd = Tensor::allocate(ctx, {I}, dnnl::memory::data_type::bf16);
-    Tensor od = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::f32);
+    Tensor hd = Tensor::allocate(ctx, {I}, aila::DType::bf16);
+    Tensor od = Tensor::allocate(ctx, {H}, aila::DType::f32);
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
     std::vector<bf16> gpu_h(I), gpu_h_expanded(I), cpu_h_expanded(I);
     std::vector<float> gpu_out(H), gpu_out_expanded(H), same_h_out(H), expanded_out(H);
@@ -200,9 +200,9 @@ inline void observe(void* opaque, Context& ctx, int layer, const aila::RouteRank
     compare("gpu_vs_lane_halves_h", gpu_h.data(), lane_h.data(), I);
     compare("gpu_vs_lane_adjacent_h", gpu_h.data(), adjacent_h.data(), I);
     // Captured lane partials separate local dot arithmetic from subgroup reduction.
-    Tensor lane_dev = Tensor::allocate(ctx, {H, 16}, dnnl::memory::data_type::f32);
-    Tensor sum_dev = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::f32);
-    Tensor map_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+    Tensor lane_dev = Tensor::allocate(ctx, {H, 16}, aila::DType::f32);
+    Tensor sum_dev = Tensor::allocate(ctx, {H}, aila::DType::f32);
+    Tensor map_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     ctx.memcpy_h2d(map_dev.data(), kQmap, sizeof(kQmap));
     ctx.memcpy_h2d(hd.data(), gpu_h.data(), I * sizeof(bf16));
     auto* lane_ptr = lane_dev.data_as<float>();

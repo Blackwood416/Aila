@@ -164,15 +164,15 @@ function Assert-AilaCMakeCacheMatchesOneApiStack {
 
     $buildMeta = Get-AilaBuildMetadata -BuildDir $BuildDir
     $checks = @(
-        [pscustomobject]@{ key = 'CMAKE_CXX_COMPILER'; value = $buildMeta.compiler; root = [string]$Stack.compilerRoot },
-        [pscustomobject]@{ key = 'dnnl_DIR'; value = Read-AilaCMakeCacheValue -CachePath $cachePath -Key 'dnnl_DIR'; root = [string]$Stack.dnnlRoot },
-        [pscustomobject]@{ key = 'TBB_DIR'; value = Read-AilaCMakeCacheValue -CachePath $cachePath -Key 'TBB_DIR'; root = [string]$Stack.tbbRoot }
+        [pscustomobject]@{ key = 'CMAKE_CXX_COMPILER'; value = $buildMeta.compiler; root = [string]$Stack.compilerRoot; required = $true },
+        [pscustomobject]@{ key = 'dnnl_DIR'; value = Read-AilaCMakeCacheValue -CachePath $cachePath -Key 'dnnl_DIR'; root = [string]$Stack.dnnlRoot; required = $false },
+        [pscustomobject]@{ key = 'TBB_DIR'; value = Read-AilaCMakeCacheValue -CachePath $cachePath -Key 'TBB_DIR'; root = [string]$Stack.tbbRoot; required = $true }
     )
 
     foreach ($check in $checks) {
         $value = [string]$check.value
         if ([string]::IsNullOrWhiteSpace($value)) {
-            if ($RequireValues) {
+            if ($RequireValues -and $check.required) {
                 throw "Configured build directory '$BuildDir' is missing $($check.key)."
             }
             continue

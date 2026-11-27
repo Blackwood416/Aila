@@ -41,7 +41,6 @@ $stackEnv = Get-AilaOneApiStackEnvironment -Stack $stack
 Set-AilaProcessEnvironment -Environment $stackEnv
 $stackMeta = Get-AilaOneApiStackMetadata -Stack $stack
 $stackCompilerPath = Join-Path $stack.compilerRoot 'bin\icx-cl.exe'
-$stackDnnlCMakeDir = Join-Path $stack.dnnlRoot 'lib\cmake\dnnl'
 $stackTbbCMakeDir = Join-Path $stack.tbbRoot 'lib\cmake\tbb'
 $stackLegacyOption = if ($stack.allowLegacyCompiler) { 'ON' } else { 'OFF' }
 
@@ -53,7 +52,6 @@ try {
         '-G', 'Ninja',
         "-DCMAKE_BUILD_TYPE=$Config",
         "-DCMAKE_CXX_COMPILER=$stackCompilerPath",
-        "-Ddnnl_DIR=$stackDnnlCMakeDir",
         "-DTBB_DIR=$stackTbbCMakeDir",
         "-DAILA_ALLOW_LEGACY_ONEAPI_BASELINE=$stackLegacyOption"
     )

@@ -62,7 +62,7 @@ bool Qwen3ASRBnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter
             bf16_data[i] = bf16(f32_data[i]);
         }
         Tensor t = Tensor::allocate(ctx, {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
-                                    dnnl::memory::data_type::bf16);
+                                    aila::DType::bf16);
         ctx.memcpy_h2d(t.data(), bf16_data.data(), n * sizeof(bf16));
         return t;
     };
@@ -168,7 +168,7 @@ void Qwen3ASRBnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
     int new_cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_cap, (int64_t)new_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     prefill_scores_capacity_ = new_cap;
     AILA_LOG_INFO("[Qwen3ASRBnb4] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
@@ -184,7 +184,7 @@ void Qwen3ASRBnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, 
 
     buf_.incr_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_seq_cap, (int64_t)new_total_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     incr_prefill_seq_cap_ = new_seq_cap;
     incr_prefill_total_cap_ = new_total_cap;
@@ -196,9 +196,9 @@ void Qwen3ASRBnb4Backend::upload_mrope_positions(Context& ctx) {
     int n = static_cast<int>(mrope_pos_t_.size());
     if (n == 0) return;
     if (n > mrope_pos_capacity_) {
-        mrope_pos_t_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
-        mrope_pos_h_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
-        mrope_pos_w_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
+        mrope_pos_t_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
+        mrope_pos_h_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
+        mrope_pos_w_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
         mrope_pos_capacity_ = n;
     }
     ctx.memcpy_h2d(mrope_pos_t_dev_.data(), mrope_pos_t_.data(), n * sizeof(int));
@@ -361,7 +361,7 @@ bool Qwen3ASRBnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelS
 
     if (weights.has("thinker.lm_head.weight") &&
         !weights.has("thinker.lm_head.weight.quant_state.bitsandbytes__nf4") &&
-        weights.get("thinker.lm_head.weight").dtype() != dnnl::memory::data_type::u8) {
+        weights.get("thinker.lm_head.weight").dtype() != aila::DType::u8) {
         Tensor* lm_w = transpose_weight("thinker.lm_head.weight");
         lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
         AILA_LOG_INFO("[Qwen3ASRBnb4] lm_head loaded (dense)");
@@ -383,10 +383,10 @@ bool Qwen3ASRBnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelS
     buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)max_seq_len},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.rope_freq = Tensor::allocate(ctx,
         {(int64_t)(cfg_.head_dim / 2)},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     {
         std::vector<float> rope_freq_host(static_cast<size_t>(cfg_.head_dim / 2));
         for (int d = 0; d < cfg_.head_dim / 2; ++d) {
@@ -404,7 +404,7 @@ bool Qwen3ASRBnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelS
         buf_.decode_attn_partials = Tensor::allocate(
             ctx,
             {(int64_t)cfg_.num_attention_heads, (int64_t)max_tiles, (int64_t)partial_stride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
     override_buf_ = Tensor();
 
@@ -481,7 +481,7 @@ Tensor& Qwen3ASRBnb4Backend::forward(Context& ctx, const int* token_ids_device, 
 
             if (!override_pos_buf_.valid() || override_pos_buf_.numel() < static_cast<int64_t>(n_override)) {
                 override_pos_buf_ = Tensor::allocate(ctx, {static_cast<int64_t>(n_override)},
-                                                      dnnl::memory::data_type::s32);
+                                                      aila::DType::s32);
             }
             ctx.memcpy_h2d(override_pos_buf_.data(), override_positions_.data(),
                            n_override * sizeof(int));

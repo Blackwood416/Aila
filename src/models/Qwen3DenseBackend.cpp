@@ -76,7 +76,7 @@ void Qwen3DenseBackend::ensure_prefill_scores(Context& ctx, int seq_len) {
     int new_cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_cap, (int64_t)new_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     prefill_scores_capacity_ = new_cap;
     AILA_LOG_INFO("[Qwen3Dense] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
@@ -92,7 +92,7 @@ void Qwen3DenseBackend::ensure_incr_prefill_scores(Context& ctx, int seq_len, in
 
     buf_.incr_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_seq_cap, (int64_t)new_total_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     incr_prefill_seq_cap_ = new_seq_cap;
     incr_prefill_total_cap_ = new_total_cap;
@@ -256,10 +256,10 @@ bool Qwen3DenseBackend::load(Context& ctx, ModelWeights& weights, const ModelSpe
     buf_.logits   = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)max_seq_len},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.rope_freq = Tensor::allocate(ctx,
         {(int64_t)(cfg_.head_dim / 2)},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     {
         std::vector<float> rope_freq_host(static_cast<size_t>(cfg_.head_dim / 2));
         for (int d = 0; d < cfg_.head_dim / 2; ++d) {
@@ -277,7 +277,7 @@ bool Qwen3DenseBackend::load(Context& ctx, ModelWeights& weights, const ModelSpe
         buf_.decode_attn_partials = Tensor::allocate(
             ctx,
             {(int64_t)cfg_.num_attention_heads, (int64_t)max_tiles, (int64_t)partial_stride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
 
     AILA_LOG_INFO("[Qwen3Dense] Model fully loaded and initialized");

@@ -83,8 +83,8 @@ void close(float actual, float expected, float absolute, float relative, const s
         name + " actual=" + std::to_string(actual) + " expected=" + std::to_string(expected));
 }
 template<class T>
-Tensor upload(Context& ctx, const std::vector<T>& values, dnnl::memory::data_type dtype) {
-    const size_t elements = dtype == dnnl::memory::data_type::u8 ? values.size() * sizeof(T) : values.size();
+Tensor upload(Context& ctx, const std::vector<T>& values, aila::DType dtype) {
+    const size_t elements = dtype == aila::DType::u8 ? values.size() * sizeof(T) : values.size();
     Tensor result = Tensor::allocate(ctx, {static_cast<int64_t>(elements)}, dtype);
     ctx.memcpy_h2d(result.data(), values.data(), values.size() * sizeof(T));
     return result;
@@ -119,11 +119,11 @@ struct Projection {
             volatile float product = nestedMap[codes[j]] * nestedMaximum[j / NestedBlock];
             expanded[j] = product + offset;
         }
-        packedDevice = upload(ctx, packed, dnnl::memory::data_type::u8);
-        codesDevice = upload(ctx, codes, dnnl::memory::data_type::u8);
-        maximumDevice = upload(ctx, nestedMaximum, dnnl::memory::data_type::f32);
-        mapDevice = upload(ctx, nestedMap, dnnl::memory::data_type::f32);
-        expandedDevice = upload(ctx, expanded, dnnl::memory::data_type::f32);
+        packedDevice = upload(ctx, packed, aila::DType::u8);
+        codesDevice = upload(ctx, codes, aila::DType::u8);
+        maximumDevice = upload(ctx, nestedMaximum, aila::DType::f32);
+        mapDevice = upload(ctx, nestedMap, aila::DType::f32);
+        expandedDevice = upload(ctx, expanded, aila::DType::f32);
     }
     ops::MoeNestedScaleDev nested() const {
         return {codesDevice.data_as<uint8_t>(), maximumDevice.data_as<float>(), mapDevice.data_as<float>(), offset, NestedBlock};
@@ -194,9 +194,9 @@ struct DenseQ8Projection {
                 codes[j] = static_cast<uint8_t>((j * 37 + j / 11) % 256);
                 maximum[j] = nestedMap[codes[j]] * nestedMaximum[j / NestedBlock] + 1.0f / 256.0f;
             }
-            maximumDevice = upload(ctx, codes, dnnl::memory::data_type::u8);
-            nestedMaximumDevice = upload(ctx, nestedMaximum, dnnl::memory::data_type::f32);
-            nestedMapDevice = upload(ctx, nestedMap, dnnl::memory::data_type::f32);
+            maximumDevice = upload(ctx, codes, aila::DType::u8);
+            nestedMaximumDevice = upload(ctx, nestedMaximum, aila::DType::f32);
+            nestedMapDevice = upload(ctx, nestedMap, aila::DType::f32);
             reference.nested_absmax = &nestedMaximumDevice;
             reference.nested_quant_map = &nestedMapDevice;
             reference.quant_state.nested = true;
@@ -205,10 +205,10 @@ struct DenseQ8Projection {
         } else {
             for (size_t j = 0; j < blocks; ++j)
                 maximum[j] = j % 31 == 0 ? 0.0f : std::ldexp(float(j % 13 + 1) / 16.0f, int(j % 5) - 4);
-            maximumDevice = upload(ctx, maximum, dnnl::memory::data_type::f32);
+            maximumDevice = upload(ctx, maximum, aila::DType::f32);
         }
-        packedDevice = upload(ctx, packed, dnnl::memory::data_type::u8);
-        mapDevice = upload(ctx, std::vector<float>(Nf4.begin(), Nf4.end()), dnnl::memory::data_type::f32);
+        packedDevice = upload(ctx, packed, aila::DType::u8);
+        mapDevice = upload(ctx, std::vector<float>(Nf4.begin(), Nf4.end()), aila::DType::f32);
         reference.name = "dense_q8_scalar_oracle";
         reference.packed_weight = &packedDevice;
         reference.absmax = &maximumDevice;
@@ -253,9 +253,9 @@ void test_dense_q8_projection(Context& ctx, int columns, bool nested) {
     constexpr int Outputs = 64, Guard = 8;
     DenseQ8Projection projection;
     projection.initialize(ctx, columns, nested);
-    Tensor xq = Tensor::allocate(ctx, {columns}, dnnl::memory::data_type::u8);
-    Tensor xs = Tensor::allocate(ctx, {columns / Block}, dnnl::memory::data_type::f32);
-    Tensor output = Tensor::allocate(ctx, {Outputs + 2 * Guard}, dnnl::memory::data_type::bf16);
+    Tensor xq = Tensor::allocate(ctx, {columns}, aila::DType::u8);
+    Tensor xs = Tensor::allocate(ctx, {columns / Block}, aila::DType::f32);
+    Tensor output = Tensor::allocate(ctx, {Outputs + 2 * Guard}, aila::DType::bf16);
     std::vector<bf16> input(columns), poison(Outputs + 2 * Guard, bf16(-33.0f));
     std::vector<int8_t> quantized(columns);
     std::vector<float> scales(columns / Block);
@@ -309,8 +309,8 @@ void test_dense_q8_projection(Context& ctx, int columns, bool nested) {
     // A valid adapter attachment must disable this approximate route. The
     // original BF16 projection remains responsible for executing adapters.
     std::vector<LoraAttachment> adapters(1);
-    adapters[0].lora_a = Tensor::allocate(ctx, {1, columns}, dnnl::memory::data_type::bf16);
-    adapters[0].lora_b = Tensor::allocate(ctx, {Outputs, 1}, dnnl::memory::data_type::bf16);
+    adapters[0].lora_a = Tensor::allocate(ctx, {1, columns}, aila::DType::bf16);
+    adapters[0].lora_b = Tensor::allocate(ctx, {Outputs, 1}, aila::DType::bf16);
     adapters[0].scaling = 1.0f;
     adapters[0].output_offset = 0;
     adapters[0].output_rows = Outputs;
@@ -324,9 +324,9 @@ void test_dense_q8_projection(Context& ctx, int columns, bool nested) {
 }
 
 void test_dense_q8_rejections(Context& ctx) {
-    Tensor xq = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::u8);
-    Tensor xs = Tensor::allocate(ctx, {H / Block}, dnnl::memory::data_type::f32);
-    Tensor output = Tensor::allocate(ctx, {64}, dnnl::memory::data_type::bf16);
+    Tensor xq = Tensor::allocate(ctx, {H}, aila::DType::u8);
+    Tensor xs = Tensor::allocate(ctx, {H / Block}, aila::DType::f32);
+    Tensor output = Tensor::allocate(ctx, {64}, aila::DType::bf16);
     std::vector<bf16> poison(64, bf16(-33.0f));
     DenseQ8Projection block32, inputTail, supported;
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
@@ -359,11 +359,11 @@ void test_history_projection_fusion(Context& ctx) {
     for (bool nested : {false, true}) {
         DenseQ8Projection projection;
         Bnb4BitLinearScratch scratch;
-        Tensor input = Tensor::allocate(ctx, {1, Columns}, dnnl::memory::data_type::bf16);
-        Tensor reference = Tensor::allocate(ctx, {1, Outputs}, dnnl::memory::data_type::bf16);
-        Tensor candidate = Tensor::allocate(ctx, {1, Outputs}, dnnl::memory::data_type::bf16);
-        Tensor qkv = Tensor::allocate(ctx, {Channels}, dnnl::memory::data_type::bf16);
-        Tensor ring = Tensor::allocate(ctx, {3 * Channels + 2 * Guard}, dnnl::memory::data_type::f32);
+        Tensor input = Tensor::allocate(ctx, {1, Columns}, aila::DType::bf16);
+        Tensor reference = Tensor::allocate(ctx, {1, Outputs}, aila::DType::bf16);
+        Tensor candidate = Tensor::allocate(ctx, {1, Outputs}, aila::DType::bf16);
+        Tensor qkv = Tensor::allocate(ctx, {Channels}, aila::DType::bf16);
+        Tensor ring = Tensor::allocate(ctx, {3 * Channels + 2 * Guard}, aila::DType::f32);
         struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
         projection.initialize(ctx, Columns, nested);
         std::mt19937 rng(20261012);
@@ -413,13 +413,13 @@ void test_cpu_host_ordered_merge(Context& ctx) {
             rankValues[size_t(rank)*H+row]=float(((row*17+rank*23)%1023)-511)/32.0f;
     }
     for(int row=0;row<H;++row)shared[row]=bf16(float((row%41)-20)/16.0f);
-    Tensor down=upload(ctx,rankValues,dnnl::memory::data_type::f32);
-    Tensor weight=upload(ctx,weights,dnnl::memory::data_type::f32);
-    Tensor sharedDevice=upload(ctx,shared,dnnl::memory::data_type::bf16);
-    Tensor gateDevice=upload(ctx,gate,dnnl::memory::data_type::bf16);
+    Tensor down=upload(ctx,rankValues,aila::DType::f32);
+    Tensor weight=upload(ctx,weights,aila::DType::f32);
+    Tensor sharedDevice=upload(ctx,shared,aila::DType::bf16);
+    Tensor gateDevice=upload(ctx,gate,aila::DType::bf16);
     std::vector<bf16> outputPoison(H+2*Guard,from_bits(0xc5e7));
-    Tensor reference=upload(ctx,outputPoison,dnnl::memory::data_type::bf16);
-    Tensor candidate=upload(ctx,outputPoison,dnnl::memory::data_type::bf16);
+    Tensor reference=upload(ctx,outputPoison,aila::DType::bf16);
+    Tensor candidate=upload(ctx,outputPoison,aila::DType::bf16);
     auto* host=static_cast<float*>(ctx.alloc_host((size_t(Ranks)*H+2*Guard)*sizeof(float)));
     // Drain before freeing even if a comparison or kernel submission throws.
     struct HostArena {
@@ -496,17 +496,17 @@ void test_moe_front_fusion(Context& ctx) {
     auto weight = [&]() { return bf16(float(int(rng() % 2049) - 1024) / 64.0f); };
     for (auto& value : routerWeight) value = weight();
     for (auto& value : sharedWeight) value = weight();
-    Tensor router = upload(ctx, routerWeight, dnnl::memory::data_type::bf16);
-    Tensor shared = upload(ctx, sharedWeight, dnnl::memory::data_type::bf16);
-    Tensor input = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::bf16);
-    Tensor referenceRouter = Tensor::allocate(ctx, {Experts}, dnnl::memory::data_type::bf16);
-    Tensor referenceGate = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::bf16);
-    Tensor referenceXq = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::u8);
-    Tensor referenceXs = Tensor::allocate(ctx, {H / Block}, dnnl::memory::data_type::f32);
-    Tensor fusedRouter = Tensor::allocate(ctx, {Experts}, dnnl::memory::data_type::bf16);
-    Tensor fusedGate = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::bf16);
-    Tensor fusedXq = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::u8);
-    Tensor fusedXs = Tensor::allocate(ctx, {H / Block}, dnnl::memory::data_type::f32);
+    Tensor router = upload(ctx, routerWeight, aila::DType::bf16);
+    Tensor shared = upload(ctx, sharedWeight, aila::DType::bf16);
+    Tensor input = Tensor::allocate(ctx, {H}, aila::DType::bf16);
+    Tensor referenceRouter = Tensor::allocate(ctx, {Experts}, aila::DType::bf16);
+    Tensor referenceGate = Tensor::allocate(ctx, {1}, aila::DType::bf16);
+    Tensor referenceXq = Tensor::allocate(ctx, {H}, aila::DType::u8);
+    Tensor referenceXs = Tensor::allocate(ctx, {H / Block}, aila::DType::f32);
+    Tensor fusedRouter = Tensor::allocate(ctx, {Experts}, aila::DType::bf16);
+    Tensor fusedGate = Tensor::allocate(ctx, {1}, aila::DType::bf16);
+    Tensor fusedXq = Tensor::allocate(ctx, {H}, aila::DType::u8);
+    Tensor fusedXs = Tensor::allocate(ctx, {H / Block}, aila::DType::f32);
     std::vector<bf16> hostInput(H), poisonRouter(Experts, bf16(-33.0f));
     const bf16 poisonGate(-33.0f);
     std::vector<int8_t> poisonQ(H, int8_t(-101));
@@ -570,9 +570,9 @@ void test_extreme_quantization(Context& ctx) {
     std::vector<int8_t> expected(H);
     std::vector<float> expectedScale(H / Block);
     quantize_reference(input.data(), H, expected.data(), expectedScale.data());
-    Tensor x = upload(ctx, input, dnnl::memory::data_type::bf16);
-    Tensor xq = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::u8);
-    Tensor xs = Tensor::allocate(ctx, {H / Block}, dnnl::memory::data_type::f32);
+    Tensor x = upload(ctx, input, aila::DType::bf16);
+    Tensor xq = Tensor::allocate(ctx, {H}, aila::DType::u8);
+    Tensor xs = Tensor::allocate(ctx, {H / Block}, aila::DType::f32);
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
     ops::quantize_moe_input_q8_64(ctx, x.data_as<bf16>(), xq.data_as<int8_t>(), xs.data_as<float>(), H).wait_and_throw();
     expect(download<int8_t>(ctx, xq, H) == expected, "large finite BF16 quantization overflow/tie mismatch");
@@ -610,15 +610,15 @@ void run_case(Context& ctx, std::array<Expert, Slots>& experts, bool nested, boo
     std::vector<bf16> poisonH(K * I, bf16(-33.0f));
     std::vector<int8_t> poisonHq(K * I, int8_t(-101));
     std::vector<float> poisonHs(K * I / Block, 777.25f), poisonDown(K * H, -9012.5f);
-    Tensor x = upload(ctx, input, dnnl::memory::data_type::bf16);
-    Tensor xq = Tensor::allocate(ctx, {H}, dnnl::memory::data_type::u8);
-    Tensor xs = Tensor::allocate(ctx, {H / Block}, dnnl::memory::data_type::f32);
-    Tensor descriptors = upload(ctx, slots, dnnl::memory::data_type::u8);
-    Tensor selection = upload(ctx, selected, dnnl::memory::data_type::s32);
-    Tensor h = upload(ctx, poisonH, dnnl::memory::data_type::bf16);
-    Tensor hq = upload(ctx, poisonHq, dnnl::memory::data_type::u8);
-    Tensor hs = upload(ctx, poisonHs, dnnl::memory::data_type::f32);
-    Tensor down = upload(ctx, poisonDown, dnnl::memory::data_type::f32);
+    Tensor x = upload(ctx, input, aila::DType::bf16);
+    Tensor xq = Tensor::allocate(ctx, {H}, aila::DType::u8);
+    Tensor xs = Tensor::allocate(ctx, {H / Block}, aila::DType::f32);
+    Tensor descriptors = upload(ctx, slots, aila::DType::u8);
+    Tensor selection = upload(ctx, selected, aila::DType::s32);
+    Tensor h = upload(ctx, poisonH, aila::DType::bf16);
+    Tensor hq = upload(ctx, poisonHq, aila::DType::u8);
+    Tensor hs = upload(ctx, poisonHs, aila::DType::f32);
+    Tensor down = upload(ctx, poisonDown, aila::DType::f32);
     // Last declared: submitted work drains before any input/output arena dies.
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
     ops::quantize_moe_input_q8_64(ctx, x.data_as<bf16>(), xq.data_as<int8_t>(), xs.data_as<float>(), H);

@@ -39,11 +39,11 @@ void transpose_impl(Context& ctx, Tensor& src, Tensor& dst) {
 }
 
 void transpose(Context& ctx, Tensor& src, Tensor& dst) {
-    if (src.dtype() == dnnl::memory::data_type::bf16) {
+    if (src.dtype() == aila::DType::bf16) {
         transpose_impl<bf16>(ctx, src, dst);
-    } else if (src.dtype() == dnnl::memory::data_type::f16) {
+    } else if (src.dtype() == aila::DType::f16) {
         transpose_impl<sycl::half>(ctx, src, dst);
-    } else if (src.dtype() == dnnl::memory::data_type::f32) {
+    } else if (src.dtype() == aila::DType::f32) {
         transpose_impl<float>(ctx, src, dst);
     } else {
         throw std::runtime_error("Unsupported data type for transpose");

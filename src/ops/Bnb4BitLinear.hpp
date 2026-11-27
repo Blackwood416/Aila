@@ -3,8 +3,6 @@
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
 #include "../utils/SafeTensors.hpp"
-#include "oneapi/dnnl/dnnl.hpp"
-#include "oneapi/dnnl/dnnl_sycl.hpp"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,7 +167,6 @@ private:
                               const std::vector<const Bnb4BitLinear*>& sources,
                               std::string* error_message);
     void finish_init(Context& ctx);
-    void ensure_primitive(Context& ctx, int seq_len);
     void dequantize_weight(Context& ctx, Tensor& weight_bf16_view);
 
     Bnb4BitWeightRef weight_{};
@@ -186,39 +183,6 @@ private:
     bool force_dense_xmx_ = false;
     bool allow_async_dequant_ = false;
     bool direct_prefill_io_ = false;
-    dnnl::matmul decode_prim_;
-    dnnl::memory::desc decode_src_md_;
-    dnnl::memory::desc decode_weight_md_;
-    dnnl::memory::desc decode_dst_md_;
-    bool decode_inited_ = false;
-
-    dnnl::memory decode_src_mem_;
-    dnnl::memory decode_weight_mem_;
-    dnnl::memory decode_dst_mem_;
-    dnnl::memory decode_scratchpad_mem_;
-    Tensor decode_scratchpad_;
-    bool decode_mem_inited_ = false;
-    void* decode_src_ptr_ = nullptr;
-    void* decode_weight_ptr_ = nullptr;
-    void* decode_dst_ptr_ = nullptr;
-    std::unordered_map<int, dnnl::memory> decode_args_;
-
-    struct CachedPrimitive {
-        dnnl::matmul prim;
-        dnnl::memory::desc src_md;
-        dnnl::memory::desc weight_md;
-        dnnl::memory::desc dst_md;
-        dnnl::memory src_mem;
-        dnnl::memory weight_mem;
-        dnnl::memory dst_mem;
-        dnnl::memory::desc scratchpad_md;
-        bool mem_inited = false;
-        void* src_ptr = nullptr;
-        void* weight_ptr = nullptr;
-        void* dst_ptr = nullptr;
-        std::unordered_map<int, dnnl::memory> args;
-    };
-    std::unordered_map<int, CachedPrimitive> prim_cache_;
 
     std::vector<LoraAttachment> lora_attachments_;
     Tensor lora_scratch_;
@@ -318,14 +282,6 @@ private:
                   std::string* error_message);
     };
 
-    struct MatmulPrim {
-        bool inited = false;
-        dnnl::matmul prim{};
-        dnnl::memory::desc src_md{};
-        dnnl::memory::desc w_md{};
-        dnnl::memory::desc dst_md{};
-    };
-
     ExpertWeightSet gate_up_;
     ExpertWeightSet down_;
     int hidden_ = 0;
@@ -336,7 +292,6 @@ private:
     int down_in_features_ = 0;
     int down_rows_per_expert_ = 0;
 
-    std::unordered_map<uint64_t, MatmulPrim> prims_;
     Tensor src_;
     Tensor gate_up_out_;
     Tensor proj_;
@@ -357,11 +312,6 @@ private:
     int batched_scratch_rows_ = 0;
     int batched_scratch_groups_ = 0;
 
-    // oneDNN memory handles from run_matmul must outlive their asynchronous
-    // executions on this A770/Level-Zero stack; destroying them while a batch
-    // of matmuls is still queued can deadlock the driver.  They are released
-    // only after the queue is drained.
-    std::vector<dnnl::memory> pending_memories_;
     int scratch_rows_ = 0;
     std::vector<int> route_counts_;
     std::vector<int> route_offsets_;

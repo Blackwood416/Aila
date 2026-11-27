@@ -332,7 +332,7 @@ LogitsTrace capture_legacy_last_rows(const std::string& modelDirectory, const Pl
         weights = LoadModelWeightsFromDir(modelDirectory, context);
         const bool loaded = backend.load(context, weights, spec, kCapacity, &error);
         expect(loaded, "Could not load legacy Hybrid reference: " + error);
-        tokenIds = Tensor::allocate(context, {kCapacity}, dnnl::memory::data_type::s32);
+        tokenIds = Tensor::allocate(context, {kCapacity}, aila::DType::s32);
         using bf16 = sycl::ext::oneapi::bfloat16;
         const size_t vocabSize = static_cast<size_t>(backend.vocab_size());
         expect(vocabSize > 0, "Legacy Hybrid reference has no vocabulary");
@@ -344,7 +344,7 @@ LogitsTrace capture_legacy_last_rows(const std::string& modelDirectory, const Pl
             Tensor& logits = backend.forward(context, tokenIds.data_as<int>(), static_cast<int>(step.size()));
             const size_t validLastRow = before > 0 && step.size() > 1 && step.size() <= 16
                 ? step.size() - 1 : 0;
-            expect(logits.dtype() == dnnl::memory::data_type::bf16 &&
+            expect(logits.dtype() == aila::DType::bf16 &&
                        logits.numel() >= static_cast<int64_t>((validLastRow + 1) * vocabSize),
                    "Legacy reference does not contain the expected valid output row");
             context.memcpy_d2h(hostLogits.data(), logits.data_as<bf16>() + validLastRow * vocabSize,

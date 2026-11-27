@@ -73,8 +73,8 @@ struct DeviceSamplingWorkspace {
             return;
         }
         ctx.synchronize();
-        auto logits = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, dnnl::memory::data_type::f32);
-        auto ids = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, dnnl::memory::data_type::s32);
+        auto logits = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::f32);
+        auto ids = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::s32);
         logits_storage = std::move(logits);
         ids_storage = std::move(ids);
         partial_logits = logits_storage.data_as<float>();

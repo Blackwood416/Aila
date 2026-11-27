@@ -150,15 +150,15 @@ int main(int argc, char** argv) {
 
         Context context;
         Tensor packed_device = Tensor::allocate(
-            context, packed.shape, dnnl::memory::data_type::u8);
+            context, packed.shape, aila::DType::u8);
         Tensor qmap_device = Tensor::allocate(
-            context, qmap.shape, dnnl::memory::data_type::f32);
+            context, qmap.shape, aila::DType::f32);
         Tensor absmax_device = Tensor::allocate(
-            context, absmax.shape, dnnl::memory::data_type::f32);
+            context, absmax.shape, aila::DType::f32);
         Tensor input_device = Tensor::allocate(
-            context, input.shape, dnnl::memory::data_type::bf16);
+            context, input.shape, aila::DType::bf16);
         Tensor output_device = Tensor::allocate(
-            context, reference.shape, dnnl::memory::data_type::bf16);
+            context, reference.shape, aila::DType::bf16);
         context.memcpy_h2d(packed_device.data(), packed.payload.data(),
                            packed.payload.size());
         context.memcpy_h2d(qmap_device.data(), qmap.payload.data(),

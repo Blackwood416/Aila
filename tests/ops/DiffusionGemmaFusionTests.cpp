@@ -15,7 +15,7 @@ static bool approx_equal(float a, float b, float tol = 0.05f) {
 }
 
 void test_prefetch_compilation(Context& ctx) {
-    Tensor t = Tensor::allocate(ctx, {1024}, dnnl::memory::data_type::f32);
+    Tensor t = Tensor::allocate(ctx, {1024}, aila::DType::f32);
     ctx.queue().submit([&](sycl::handler& cgh) {
         float* ptr = static_cast<float*>(t.data());
         cgh.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> item) {
@@ -59,16 +59,16 @@ void test_fused_qkv_norm_rope(Context& ctx) {
     for (auto& x : k_host) x = bf16(dist(rng));
     for (auto& x : v_host) x = bf16(dist(rng));
 
-    Tensor q_dev = Tensor::allocate(ctx, {seq_len, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_dev = Tensor::allocate(ctx, {seq_len, kv_dim}, dnnl::memory::data_type::bf16);
-    Tensor v_dev = Tensor::allocate(ctx, {seq_len, kv_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_ref = Tensor::allocate(ctx, {seq_len, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_ref = Tensor::allocate(ctx, {seq_len, kv_dim}, dnnl::memory::data_type::bf16);
-    Tensor v_ref = Tensor::allocate(ctx, {seq_len, kv_dim}, dnnl::memory::data_type::bf16);
+    Tensor q_dev = Tensor::allocate(ctx, {seq_len, q_dim}, aila::DType::bf16);
+    Tensor k_dev = Tensor::allocate(ctx, {seq_len, kv_dim}, aila::DType::bf16);
+    Tensor v_dev = Tensor::allocate(ctx, {seq_len, kv_dim}, aila::DType::bf16);
+    Tensor q_ref = Tensor::allocate(ctx, {seq_len, q_dim}, aila::DType::bf16);
+    Tensor k_ref = Tensor::allocate(ctx, {seq_len, kv_dim}, aila::DType::bf16);
+    Tensor v_ref = Tensor::allocate(ctx, {seq_len, kv_dim}, aila::DType::bf16);
 
-    Tensor q_norm_t = Tensor::allocate(ctx, {head_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_norm_t = Tensor::allocate(ctx, {head_dim}, dnnl::memory::data_type::bf16);
-    Tensor ones_t = Tensor::allocate(ctx, {head_dim}, dnnl::memory::data_type::bf16);
+    Tensor q_norm_t = Tensor::allocate(ctx, {head_dim}, aila::DType::bf16);
+    Tensor k_norm_t = Tensor::allocate(ctx, {head_dim}, aila::DType::bf16);
+    Tensor ones_t = Tensor::allocate(ctx, {head_dim}, aila::DType::bf16);
 
     ctx.memcpy_h2d(q_dev.data(), q_host.data(), q_host.size() * sizeof(bf16));
     ctx.memcpy_h2d(k_dev.data(), k_host.data(), k_host.size() * sizeof(bf16));
@@ -145,9 +145,9 @@ void test_logits_row_max_inv_sum(Context& ctx) {
     std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
     for (auto& x : logits) x = dist(rng);
 
-    Tensor logits_dev = Tensor::allocate(ctx, {canvas_len, vocab}, dnnl::memory::data_type::f32);
-    Tensor row_max_dev = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::f32);
-    Tensor row_inv_sum_dev = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::f32);
+    Tensor logits_dev = Tensor::allocate(ctx, {canvas_len, vocab}, aila::DType::f32);
+    Tensor row_max_dev = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
+    Tensor row_inv_sum_dev = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
 
     ctx.memcpy_h2d(logits_dev.data(), logits.data(), logits.size() * sizeof(float));
 
@@ -231,12 +231,12 @@ static void test_fused_post_logits(Context& ctx) {
         ref_entropy[r] = max_v + std::log(sum_e) - sum_le * ref_row_inv_sum[r];
     }
 
-    Tensor d_bf16 = Tensor::allocate(ctx, {rows, vocab}, dnnl::memory::data_type::bf16);
-    Tensor d_f32 = Tensor::allocate(ctx, {rows, vocab}, dnnl::memory::data_type::f32);
-    Tensor d_argmax = Tensor::allocate(ctx, {rows}, dnnl::memory::data_type::s32);
-    Tensor d_entropy = Tensor::allocate(ctx, {rows}, dnnl::memory::data_type::f32);
-    Tensor d_row_max = Tensor::allocate(ctx, {rows}, dnnl::memory::data_type::f32);
-    Tensor d_row_inv_sum = Tensor::allocate(ctx, {rows}, dnnl::memory::data_type::f32);
+    Tensor d_bf16 = Tensor::allocate(ctx, {rows, vocab}, aila::DType::bf16);
+    Tensor d_f32 = Tensor::allocate(ctx, {rows, vocab}, aila::DType::f32);
+    Tensor d_argmax = Tensor::allocate(ctx, {rows}, aila::DType::s32);
+    Tensor d_entropy = Tensor::allocate(ctx, {rows}, aila::DType::f32);
+    Tensor d_row_max = Tensor::allocate(ctx, {rows}, aila::DType::f32);
+    Tensor d_row_inv_sum = Tensor::allocate(ctx, {rows}, aila::DType::f32);
 
     ctx.memcpy_h2d(d_bf16.data(), logits_bf16.data(), logits_bf16.size() * sizeof(bf16));
 
@@ -297,9 +297,9 @@ void test_diffusion_accept_renoise(Context& ctx) {
 
     ops::diffusion_accept_mask(entropy.data(), 1, canvas_len, entropy_bound, ref_accept.data());
 
-    Tensor d_ent = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::f32);
-    Tensor d_den = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::s32);
-    Tensor d_can = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::s32);
+    Tensor d_ent = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
+    Tensor d_den = Tensor::allocate(ctx, {canvas_len}, aila::DType::s32);
+    Tensor d_can = Tensor::allocate(ctx, {canvas_len}, aila::DType::s32);
 
     ctx.memcpy_h2d(d_ent.data(), entropy.data(), canvas_len * sizeof(float));
     ctx.memcpy_h2d(d_den.data(), denoiser.data(), canvas_len * sizeof(int));
@@ -354,8 +354,8 @@ void run_prefetch_benchmark(Context& ctx) {
     std::cout << "Benchmarking 2D Matrix Streaming (" << (total_bytes / (1024 * 1024))
               << " MB, K=" << K << ", N=" << N << ")..." << std::endl;
 
-    Tensor matrix = Tensor::allocate(ctx, {static_cast<int64_t>(total_elements)}, dnnl::memory::data_type::bf16);
-    Tensor output = Tensor::allocate(ctx, {256, 2816}, dnnl::memory::data_type::bf16);
+    Tensor matrix = Tensor::allocate(ctx, {static_cast<int64_t>(total_elements)}, aila::DType::bf16);
+    Tensor output = Tensor::allocate(ctx, {256, 2816}, aila::DType::bf16);
     ctx.queue().memset(matrix.data(), 0, total_bytes).wait();
 
     const bf16* mat_ptr = matrix.data_as<bf16>();
@@ -479,11 +479,11 @@ void run_prefetch_benchmark(Context& ctx) {
     const int canvas_len = 256;
     std::cout << "Benchmarking Soft-Embedding XMX Full Operator (1.47 GB Weight, Vocab=262144, Hidden=2816, Canvas=256)..." << std::endl;
 
-    Tensor logits = Tensor::allocate(ctx, {canvas_len, vocab}, dnnl::memory::data_type::f32);
-    Tensor embed_w = Tensor::allocate(ctx, {vocab, hidden}, dnnl::memory::data_type::bf16);
-    Tensor row_max = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::f32);
-    Tensor row_inv = Tensor::allocate(ctx, {canvas_len}, dnnl::memory::data_type::f32);
-    Tensor embed_out = Tensor::allocate(ctx, {canvas_len, hidden}, dnnl::memory::data_type::bf16);
+    Tensor logits = Tensor::allocate(ctx, {canvas_len, vocab}, aila::DType::f32);
+    Tensor embed_w = Tensor::allocate(ctx, {vocab, hidden}, aila::DType::bf16);
+    Tensor row_max = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
+    Tensor row_inv = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
+    Tensor embed_out = Tensor::allocate(ctx, {canvas_len, hidden}, aila::DType::bf16);
 
     ctx.queue().memset(logits.data(), 0, static_cast<size_t>(canvas_len) * vocab * sizeof(float)).wait();
     ctx.queue().memset(embed_w.data(), 0, static_cast<size_t>(vocab) * hidden * sizeof(bf16)).wait();

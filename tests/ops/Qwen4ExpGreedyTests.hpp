@@ -1,8 +1,8 @@
 void test_mtp_greedy(Context& ctx) {
     constexpr int vocab=248320;
-    auto logits=Tensor::allocate(ctx,{4,vocab},dnnl::memory::data_type::bf16);
-    auto scratch=Tensor::allocate(ctx,{4*mtp_probe::GreedyGroups*int64_t(sizeof(mtp_probe::GreedyResult))},dnnl::memory::data_type::u8);
-    auto result=Tensor::allocate(ctx,{int64_t(5*sizeof(mtp_probe::GreedyResult))},dnnl::memory::data_type::u8);
+    auto logits=Tensor::allocate(ctx,{4,vocab},aila::DType::bf16);
+    auto scratch=Tensor::allocate(ctx,{4*mtp_probe::GreedyGroups*int64_t(sizeof(mtp_probe::GreedyResult))},aila::DType::u8);
+    auto result=Tensor::allocate(ctx,{int64_t(5*sizeof(mtp_probe::GreedyResult))},aila::DType::u8);
     std::vector<bf16> host(vocab);
     std::mt19937 rng(8724); std::uniform_real_distribution<float> dist(-4,4);
     const auto live=ctx.device_allocation_count(), pinned=ctx.pinned_host_allocation_count();

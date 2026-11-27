@@ -78,7 +78,7 @@ void Qwen3ASRAudioEncoder::ensure_buffers(int seq_len) {
     enc_ffn_ = Tensor::allocate(*ctx, {buf_capacity_, ffn});
     enc_proj1_ = Tensor::allocate(*ctx, {buf_capacity_, d});
     enc_scores_ = Tensor::allocate(*ctx, {heads, buf_capacity_, buf_capacity_},
-                                    dnnl::memory::data_type::f32);
+                                    aila::DType::f32);
 }
 
 // ---- load ----

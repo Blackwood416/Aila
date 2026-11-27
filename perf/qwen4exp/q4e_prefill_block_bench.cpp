@@ -339,7 +339,7 @@ int main(int argc, char** argv) try {
 
     Buffers b;
     auto bytes = [&](size_t n) {
-        return Tensor::allocate(ctx, {int64_t(n)}, dnnl::memory::data_type::u8);
+        return Tensor::allocate(ctx, {int64_t(n)}, aila::DType::u8);
     };
     const size_t host_bank_bytes = size_t(p.banks) * size_t(p.slots) * SlotBytes;
     b.staging = bytes(host_bank_bytes);

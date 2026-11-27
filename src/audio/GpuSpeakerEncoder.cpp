@@ -34,9 +34,9 @@ static bool loadGpuTensor(Context& ctx,
     std::vector<int64_t> shape;
     for (int i = 0; i < meta.shape.ndims; ++i) shape.push_back(meta.shape.dims[i]);
 
-    dnnl::memory::data_type dt = (meta.dtype == DT_BF16)
-        ? dnnl::memory::data_type::bf16
-        : dnnl::memory::data_type::f32;
+    aila::DType dt = (meta.dtype == DT_BF16)
+        ? aila::DType::bf16
+        : aila::DType::f32;
 
     out = Tensor::allocate(ctx, shape, dt);
     if (!out.valid()) {

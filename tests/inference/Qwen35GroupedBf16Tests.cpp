@@ -113,11 +113,11 @@ public:
 
     template <typename Generator>
     void Bf16(const std::string& name, std::vector<int64_t> shape, Generator generate) {
-        Put<bf16>(name, std::move(shape), dnnl::memory::data_type::bf16, generate);
+        Put<bf16>(name, std::move(shape), aila::DType::bf16, generate);
     }
     template <typename Generator>
     void F32(const std::string& name, std::vector<int64_t> shape, Generator generate) {
-        Put<float>(name, std::move(shape), dnnl::memory::data_type::f32, generate);
+        Put<float>(name, std::move(shape), aila::DType::f32, generate);
     }
     void ZeroBf16(const std::string& name, std::vector<int64_t> shape) {
         Bf16(name, std::move(shape), [](size_t) { return 0.0f; });
@@ -128,7 +128,7 @@ public:
 private:
     template <typename T, typename Generator>
     void Put(const std::string& name, std::vector<int64_t> shape,
-             dnnl::memory::data_type dtype, Generator generate) {
+             aila::DType dtype, Generator generate) {
         size_t elements = 1;
         for (const auto dimension : shape) {
             Expect(dimension > 0 && static_cast<size_t>(dimension) <=
@@ -305,7 +305,7 @@ struct Fixture {
         Expect(weightBytes < 8 * 1024 * 1024, "Synthetic source weights unexpectedly exceed 8 MiB");
         std::string error;
         Expect(backend.load(context, weights, MakeSpec(), Capacity, &error), "Synthetic BF16 load failed: " + error);
-        tokens = Tensor::allocate(context, {MaxChunk}, dnnl::memory::data_type::s32);
+        tokens = Tensor::allocate(context, {MaxChunk}, aila::DType::s32);
         context.synchronize();
     }
     ~Fixture() {
@@ -323,7 +323,7 @@ struct Fixture {
         const int before = session.CurrentLength();
         context.memcpy_h2d(tokens.data(), input.data(), input.size() * sizeof(int));
         Tensor& output = backend.Forward(context, session, tokens.data_as<int>(), static_cast<int>(input.size()));
-        Expect(output.dtype() == dnnl::memory::data_type::bf16 && output.shape(0) == 1 &&
+        Expect(output.dtype() == aila::DType::bf16 && output.shape(0) == 1 &&
                    output.shape(1) == Vocab && output.numel() == Vocab,
                "Explicit Session did not expose exactly the last valid logits row");
         std::vector<bf16> host(Vocab);

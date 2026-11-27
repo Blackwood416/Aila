@@ -143,10 +143,10 @@ struct GdnFixture {
         for (auto& x : al) x = -2.f + rnd() * .5f;
         dt.resize(vh);
         for (auto& x : dt) x = bf16(-1.f + rnd() * .5f);
-        const auto alloc = [&](size_t n, dnnl::memory::data_type t) {
+        const auto alloc = [&](size_t n, aila::DType t) {
             return Tensor::allocate(ctx, {static_cast<int64_t>(n)}, t);
         };
-        using type = dnnl::memory::data_type;
+        using type = aila::DType;
         in = alloc(input.size(), type::bf16);
         conv_w = alloc(cw.size(), type::bf16);
         norm_w = alloc(nw.size(), type::f32);

@@ -7,8 +7,6 @@
 #include "simdjson.h"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
-#include "oneapi/dnnl/dnnl.hpp"
-#include "oneapi/dnnl/dnnl_sycl.hpp"
 #include <sycl/sycl.hpp>
 
 // ============================================================
@@ -262,4 +260,4 @@ bool LoadBnb4BitWeightRef(Context& ctx,
 std::vector<std::string> ParseHeader(const std::string& header,
                                      std::unordered_map<std::string, TensorMeta>& metadata);
 
-dnnl::memory::data_type to_dnnl_dtype(DataType dt);
+aila::DType to_aila_dtype(DataType dt);

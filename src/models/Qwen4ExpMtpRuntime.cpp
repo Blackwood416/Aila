@@ -58,12 +58,12 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
         draft = std::make_unique<Qwen4ExpMtpDraft>(ctx, target, weights);
         const int hiddenRowsCap = std::min(cap, Qwen4ExpMtpDraft::kMtpBatchEmbedTile);
         hiddenRows = Tensor::allocate(ctx, {hiddenRowsCap, 10240});
-        checkpoint = Tensor::allocate(ctx, {117669888 + 368640}, dnnl::memory::data_type::u8);
+        checkpoint = Tensor::allocate(ctx, {117669888 + 368640}, aila::DType::u8);
         linearInputs = Tensor::allocate(ctx, {48, 4, 16480});
-        plePrefix = Tensor::allocate(ctx, {1, 10240}, dnnl::memory::data_type::f32);
-        ids = Tensor::allocate(ctx, {4}, dnnl::memory::data_type::s32);
-        greedyPartials = Tensor::allocate(ctx, {4 * ops::GreedyGroups * int64_t(sizeof(ops::GreedyResult))}, dnnl::memory::data_type::u8);
-        greedyResult = Tensor::allocate(ctx, {4 * int64_t(sizeof(ops::GreedyResult))}, dnnl::memory::data_type::u8);
+        plePrefix = Tensor::allocate(ctx, {1, 10240}, aila::DType::f32);
+        ids = Tensor::allocate(ctx, {4}, aila::DType::s32);
+        greedyPartials = Tensor::allocate(ctx, {4 * ops::GreedyGroups * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
+        greedyResult = Tensor::allocate(ctx, {4 * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
         greedyResultHost = static_cast<ops::GreedyResult*>(ctx.alloc_host(4 * sizeof(ops::GreedyResult)));
         if (target.buf_.logits.shape(0) < 4)
             target.buf_.logits = Tensor::allocate(ctx, {4, target.vocab_size()});

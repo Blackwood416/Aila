@@ -1,7 +1,8 @@
+#include "core/AurexBridge.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 
-#include <dnnl.hpp>
+#include <aurex/ops_conv_pool.hpp>
 
 #include <cstdint>
 #include <cstring>
@@ -115,10 +116,10 @@ int main(int argc, char** argv) {
         }
 
         Context context;
-        Tensor input = Tensor::allocate(context, input_host.shape, dnnl::memory::data_type::f16);
-        Tensor weights = Tensor::allocate(context, weight_host.shape, dnnl::memory::data_type::f16);
-        Tensor bias = Tensor::allocate(context, bias_host.shape, dnnl::memory::data_type::f16);
-        Tensor output = Tensor::allocate(context, output_shape.shape, dnnl::memory::data_type::f16);
+        Tensor input = Tensor::allocate(context, input_host.shape, aila::DType::f16);
+        Tensor weights = Tensor::allocate(context, weight_host.shape, aila::DType::f16);
+        Tensor bias = Tensor::allocate(context, bias_host.shape, aila::DType::f16);
+        Tensor output = Tensor::allocate(context, output_shape.shape, aila::DType::f16);
         context.memcpy_h2d(input.data(), input_host.payload.data(), input_host.payload.size());
         context.memcpy_h2d(weights.data(), weight_host.payload.data(), weight_host.payload.size());
         context.memcpy_h2d(bias.data(), bias_host.payload.data(), bias_host.payload.size());
@@ -130,32 +131,22 @@ int main(int argc, char** argv) {
         const int64_t pad = kernel / 2;
         const int64_t stride = (input_host.shape[2] + 2 * pad - kernel) /
                                (output_shape.shape[2] - 1);
-        auto src_md = dnnl::memory::desc(input_host.shape, dnnl::memory::data_type::f16,
-                                         dnnl::memory::format_tag::nchw);
-        auto dst_md = dnnl::memory::desc(output_shape.shape, dnnl::memory::data_type::f16,
-                                         dnnl::memory::format_tag::nchw);
-        dnnl::memory::desc weights_md = groups == 1
-            ? dnnl::memory::desc(weight_host.shape, dnnl::memory::data_type::f16,
-                                 dnnl::memory::format_tag::oihw)
-            : dnnl::memory::desc({groups, out_channels / groups, in_channels / groups, kernel, kernel},
-                                 dnnl::memory::data_type::f16, dnnl::memory::format_tag::goihw);
-        auto bias_md = dnnl::memory::desc(bias_host.shape, dnnl::memory::data_type::f16,
-                                          dnnl::memory::format_tag::a);
-        dnnl::post_ops post_ops;
-        post_ops.append_eltwise(dnnl::algorithm::eltwise_swish, 1.0f, 0.0f);
-        dnnl::primitive_attr attr;
-        attr.set_post_ops(post_ops);
-        auto descriptor = dnnl::convolution_forward::primitive_desc(
-            context.engine(), dnnl::prop_kind::forward_inference,
-            dnnl::algorithm::convolution_direct, src_md, weights_md, bias_md, dst_md,
-            {stride, stride}, {0, 0}, {pad, pad}, {pad, pad}, attr);
-        dnnl::convolution_forward primitive(descriptor);
-        std::unordered_map<int, dnnl::memory> arguments{
-            {DNNL_ARG_SRC, input.make_dnnl_memory(src_md)},
-            {DNNL_ARG_WEIGHTS, weights.make_dnnl_memory(weights_md)},
-            {DNNL_ARG_BIAS, bias.make_dnnl_memory(bias_md)},
-            {DNNL_ARG_DST, output.make_dnnl_memory(dst_md)}};
-        primitive.execute(context.stream(), arguments);
+        const auto in_v = aurex::TensorView::make_4d(
+            input.data(), input_host.shape[0], in_channels, input_host.shape[2], input_host.shape[3],
+            aurex::DType::F16);
+        const auto w_v = aurex::TensorView::make_4d(
+            weights.data(), out_channels, in_channels / groups, kernel, kernel,
+            aurex::DType::F16);
+        const auto b_v = aurex::TensorView::make_1d(
+            bias.data(), out_channels, aurex::DType::F16);
+        auto out_v = aurex::TensorView::make_4d(
+            output.data(), output_shape.shape[0], out_channels, output_shape.shape[2], output_shape.shape[3],
+            aurex::DType::F16);
+        const aurex::Conv2dParams params{
+            static_cast<int>(stride), static_cast<int>(stride),
+            static_cast<int>(pad), static_cast<int>(pad),
+            1, 1, static_cast<int>(groups), aurex::ActKind::SiLU};
+        aurex::conv2d_f16(context.aurex(), in_v, w_v, &b_v, out_v, params);
         context.synchronize();
         IRTensor result;
         result.dtype = 10; result.shape = output_shape.shape;

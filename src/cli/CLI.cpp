@@ -193,7 +193,7 @@ std::vector<float> load_or_extract_speaker_embedding(InferenceEngine* engine, co
 
 void print_help() {
     std::cout <<
-R"(Aila - SYCL + oneDNN LLM Inference Engine
+R"(Aila - SYCL + Aurex LLM Inference Engine
 
 Usage: aila [options]
 

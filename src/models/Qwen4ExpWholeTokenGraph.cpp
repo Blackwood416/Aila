@@ -207,26 +207,26 @@ bool Qwen4ExpBnb4Backend::WholeTokenGraphEligible(
             !layer.q_norm_weight || !layer.k_norm_weight ||
             !layer.index_qk_weight || !layer.index_q_norm_weight ||
             !layer.index_k_norm_weight ||
-            layer.q_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
-            layer.k_norm_weight->dtype() != dnnl::memory::data_type::bf16 ||
+            layer.q_norm_weight->dtype() != aila::DType::bf16 ||
+            layer.k_norm_weight->dtype() != aila::DType::bf16 ||
             layer.q_norm_weight->shape(0) != 256 ||
             layer.k_norm_weight->shape(0) != 256 ||
             layer.index_qk_weight->dtype() !=
-                dnnl::memory::data_type::bf16 ||
+                aila::DType::bf16 ||
             layer.index_qk_weight->ndim() != 2 ||
             layer.index_qk_weight->shape(0) != 640 ||
             layer.index_qk_weight->shape(1) != 2560 ||
             layer.index_q_norm_weight->dtype() !=
-                dnnl::memory::data_type::bf16 ||
+                aila::DType::bf16 ||
             layer.index_k_norm_weight->dtype() !=
-                dnnl::memory::data_type::bf16 ||
+                aila::DType::bf16 ||
             layer.index_q_norm_weight->shape(0) != 128 ||
             layer.index_k_norm_weight->shape(0) != 128 ||
-            cache.k.dtype() != dnnl::memory::data_type::bf16 ||
-            cache.v.dtype() != dnnl::memory::data_type::bf16 ||
-            cache.indexer_k.dtype() != dnnl::memory::data_type::bf16 ||
+            cache.k.dtype() != aila::DType::bf16 ||
+            cache.v.dtype() != aila::DType::bf16 ||
+            cache.indexer_k.dtype() != aila::DType::bf16 ||
             cache.indexer_compressed_k.dtype() !=
-                dnnl::memory::data_type::bf16 ||
+                aila::DType::bf16 ||
             cache.kv_stream_enabled || cache.kv_stream_enabled || cache.k_scale.valid() || cache.v_scale.valid() ||
             cache.num_compressed_blocks < target_blocks - 1 ||
             cache.num_compressed_blocks > target_blocks) {
@@ -977,34 +977,34 @@ Tensor& Qwen4ExpBnb4Backend::ForwardWholeTokenGraph(
         if (!graph.control.valid()) {
             graph.control = Tensor::allocate(
                 ctx, {ops::graph_control::words},
-                dnnl::memory::data_type::s32);
+                aila::DType::s32);
         }
         if (!graph.device_epoch.valid()) {
             graph.device_epoch = Tensor::allocate(
                 ctx, {sizeof(aila::TokenGraphDeviceEpoch)},
-                dnnl::memory::data_type::u8);
+                aila::DType::u8);
         }
         if (!graph.packet_dev.valid()) {
             graph.packet_dev = Tensor::allocate(
                 ctx, {int64_t(kTokenGraphPacketSlots) +
                           int64_t(kTokenGraphPacketSlots) *
                               kWholeTokenGraphHidden},
-                dnnl::memory::data_type::s32);
+                aila::DType::s32);
         }
         if (!graph.route_ids.valid()) {
             graph.route_ids = Tensor::allocate(
                 ctx, {cfg_.num_experts_per_tok},
-                dnnl::memory::data_type::s32);
+                aila::DType::s32);
         }
         if (!graph.route_weights.valid()) {
             graph.route_weights = Tensor::allocate(
                 ctx, {cfg_.num_experts_per_tok},
-                dnnl::memory::data_type::f32);
+                aila::DType::f32);
         }
         if (!graph.selected.valid()) {
             graph.selected = Tensor::allocate(
                 ctx, {cfg_.num_experts_per_tok},
-                dnnl::memory::data_type::s32);
+                aila::DType::s32);
         }
         if (!graph.resident_descriptors.valid()) {
             std::vector<ops::MoeExpertSlotDev> descriptors(
@@ -1022,7 +1022,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardWholeTokenGraph(
                 ctx, {static_cast<int64_t>(
                          descriptors.size() *
                          sizeof(ops::MoeExpertSlotDev))},
-                dnnl::memory::data_type::u8);
+                aila::DType::u8);
             ctx.memcpy_h2d(
                 graph.resident_descriptors.data(), descriptors.data(),
                 descriptors.size() * sizeof(ops::MoeExpertSlotDev));

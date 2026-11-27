@@ -49,8 +49,8 @@ struct Fixture {
         nw.resize(128); for (auto& x : nw) x = 1.f + rnd()*.1f;
         al.resize(vh); for (auto& x : al) x = -2.f + rnd()*.5f;
         dt.resize(vh); for (auto& x : dt) x = bf16(-1.f + rnd()*.5f);
-        const auto alloc = [&](size_t n, dnnl::memory::data_type t) { return Tensor::allocate(ctx, {int64_t(n)}, t); };
-        using type = dnnl::memory::data_type;
+        const auto alloc = [&](size_t n, aila::DType t) { return Tensor::allocate(ctx, {int64_t(n)}, t); };
+        using type = aila::DType;
         in=alloc(input.size(),type::bf16); conv_w=alloc(cw.size(),type::bf16);
         norm_w=alloc(nw.size(),type::f32); a_log=alloc(al.size(),type::f32); dt_bias=alloc(dt.size(),type::bf16);
         state=alloc(initial.size(),type::f32); conv_state=alloc(history.size(),type::f32);

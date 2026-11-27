@@ -7,7 +7,6 @@
 #include "QsaKvStreamOps.hpp"
 
 using bf16 = sycl::ext::oneapi::bfloat16;
-#include "oneapi/dnnl/dnnl.hpp"
 #include <sycl/sycl.hpp>
 #include <vector>
 #include <random>
@@ -84,7 +83,7 @@ inline float int8_kv_to_float(int8_t code, float scale) {
 enum KvCacheFormat : int { kKvFmtBf16 = 0, kKvFmtFp8 = 1, kKvFmtInt8 = 2 };
 
 // ============================================================
-// Linear 层 (oneDNN MatMul 封装)
+// Linear 层 (Aurex / SYCL GEMM & GEMV 封装)
 // ============================================================
 class Linear {
 public:
@@ -119,102 +118,6 @@ private:
 
     // Pre-transposed [M, K] weight copy for native GEMV kernel (contiguous access)
     Tensor gemv_weight_;
-
-    // 缓存 decode (seq_len=1) 模式的 primitive
-    dnnl::matmul decode_prim_;
-    dnnl::memory::desc decode_src_md_;
-    dnnl::memory::desc decode_weight_md_;
-    dnnl::memory::desc decode_dst_md_;
-    bool decode_inited_ = false;
-
-    // 缓存 decode (seq_len=1) 模式创建的 memory 句柄 (避免 USM 重复绑定的极高开销)
-    dnnl::memory decode_src_mem_;
-    dnnl::memory decode_weight_mem_;
-    dnnl::memory decode_dst_mem_;
-    dnnl::memory decode_scratchpad_mem_;
-    Tensor decode_scratchpad_;
-    bool decode_mem_inited_ = false;
-    void* decode_src_ptr_ = nullptr;
-    void* decode_weight_ptr_ = nullptr;
-    void* decode_dst_ptr_ = nullptr;
-
-    // 预缓存 decode args map，避免热循环中每次重构
-    std::unordered_map<int, dnnl::memory> decode_args_;
-
-    void ensure_primitive(Context& ctx, int seq_len);
-    void ensure_primitive_f32(Context& ctx, int seq_len);
-    void ensure_bias_primitive(Context& ctx, int seq_len,
-                               dnnl::memory::data_type bias_dtype);
-    void ensure_bias_gelu_tanh_primitive(Context& ctx, int seq_len,
-                                         dnnl::memory::data_type bias_dtype);
-
-    // 运行时 primitive 缓存 (非 decode 模式)
-    struct CachedPrimitive {
-        dnnl::matmul prim;
-        dnnl::memory::desc src_md;
-        dnnl::memory::desc weight_md;
-        dnnl::memory::desc dst_md;
-
-        // 句柄缓存
-        dnnl::memory src_mem;
-        dnnl::memory weight_mem;
-        dnnl::memory dst_mem;
-        dnnl::memory::desc scratchpad_md;
-        bool mem_inited = false;
-        void* src_ptr = nullptr;
-        void* weight_ptr = nullptr;
-        void* dst_ptr = nullptr;
-
-        // 预缓存 args map
-        std::unordered_map<int, dnnl::memory> args;
-    };
-
-    struct CachedBiasPrimitive {
-        dnnl::matmul prim;
-        dnnl::memory::desc src_md;
-        dnnl::memory::desc weight_md;
-        dnnl::memory::desc bias_md;
-        dnnl::memory::desc dst_md;
-
-        dnnl::memory src_mem;
-        dnnl::memory weight_mem;
-        dnnl::memory bias_mem;
-        dnnl::memory dst_mem;
-        dnnl::memory::desc scratchpad_md;
-        bool mem_inited = false;
-        void* src_ptr = nullptr;
-        void* weight_ptr = nullptr;
-        void* bias_ptr = nullptr;
-        void* dst_ptr = nullptr;
-
-        std::unordered_map<int, dnnl::memory> args;
-    };
-
-    struct CachedBiasGeluTanhPrimitive {
-        dnnl::matmul prim;
-        dnnl::memory::desc src_md;
-        dnnl::memory::desc weight_md;
-        dnnl::memory::desc bias_md;
-        dnnl::memory::desc dst_md;
-
-        dnnl::memory src_mem;
-        dnnl::memory weight_mem;
-        dnnl::memory bias_mem;
-        dnnl::memory dst_mem;
-        dnnl::memory::desc scratchpad_md;
-        bool mem_inited = false;
-        void* src_ptr = nullptr;
-        void* weight_ptr = nullptr;
-        void* bias_ptr = nullptr;
-        void* dst_ptr = nullptr;
-
-        std::unordered_map<int, dnnl::memory> args;
-    };
-
-    std::unordered_map<int, CachedPrimitive> prim_cache_;
-    std::unordered_map<int, CachedPrimitive> prim_cache_f32_;
-    std::unordered_map<uint64_t, CachedBiasPrimitive> bias_cache_;
-    std::unordered_map<uint64_t, CachedBiasGeluTanhPrimitive> bias_gelu_tanh_cache_;
 };
 
 // ============================================================

@@ -103,12 +103,12 @@ struct Qwen4ExpGenerationTestAccess {
         backend.cfg_.hc_lowrank = lowrank;
         backend.cfg_.rms_norm_eps = 1e-6f;
         auto& b = backend.buf_;
-        b.hidden4 = Tensor::allocate(ctx, {1, 4 * dim}, dnnl::memory::data_type::bf16);
-        b.y = Tensor::allocate(ctx, {1, dim}, dnnl::memory::data_type::bf16);
-        b.hc_N = Tensor::allocate(ctx, {1, 4 * dim}, dnnl::memory::data_type::bf16);
-        b.hc_mix_down = Tensor::allocate(ctx, {1, lowrank}, dnnl::memory::data_type::bf16);
-        b.hc_inject_f32 = Tensor::allocate(ctx, {1, 4}, dnnl::memory::data_type::f32);
-        b.x = Tensor::allocate(ctx, {1, dim}, dnnl::memory::data_type::bf16);
+        b.hidden4 = Tensor::allocate(ctx, {1, 4 * dim}, aila::DType::bf16);
+        b.y = Tensor::allocate(ctx, {1, dim}, aila::DType::bf16);
+        b.hc_N = Tensor::allocate(ctx, {1, 4 * dim}, aila::DType::bf16);
+        b.hc_mix_down = Tensor::allocate(ctx, {1, lowrank}, aila::DType::bf16);
+        b.hc_inject_f32 = Tensor::allocate(ctx, {1, 4}, aila::DType::f32);
+        b.x = Tensor::allocate(ctx, {1, dim}, aila::DType::bf16);
         return b;
     }
     static void RunHc(Qwen4ExpBnb4Backend& backend, Context& ctx,
@@ -146,13 +146,13 @@ void test_decode_pending_mlp_residual(Context& ctx) {
     };
     for (const int dim : {257, 2560}) {
         const size_t n = static_cast<size_t>(4 * dim);
-        Tensor old_h = Tensor::allocate(ctx, {4, dim}, dnnl::memory::data_type::bf16);
-        Tensor new_h = Tensor::allocate(ctx, {4, dim}, dnnl::memory::data_type::bf16);
-        Tensor y = Tensor::allocate(ctx, {dim}, dnnl::memory::data_type::bf16);
-        Tensor inj = Tensor::allocate(ctx, {4}, dnnl::memory::data_type::f32);
-        Tensor weight = Tensor::allocate(ctx, {4, dim}, dnnl::memory::data_type::f32);
-        Tensor old_n = Tensor::allocate(ctx, {4, dim}, dnnl::memory::data_type::bf16);
-        Tensor new_n = Tensor::allocate(ctx, {4, dim}, dnnl::memory::data_type::bf16);
+        Tensor old_h = Tensor::allocate(ctx, {4, dim}, aila::DType::bf16);
+        Tensor new_h = Tensor::allocate(ctx, {4, dim}, aila::DType::bf16);
+        Tensor y = Tensor::allocate(ctx, {dim}, aila::DType::bf16);
+        Tensor inj = Tensor::allocate(ctx, {4}, aila::DType::f32);
+        Tensor weight = Tensor::allocate(ctx, {4, dim}, aila::DType::f32);
+        Tensor old_n = Tensor::allocate(ctx, {4, dim}, aila::DType::bf16);
+        Tensor new_n = Tensor::allocate(ctx, {4, dim}, aila::DType::bf16);
         std::vector<bf16> h_host(n), y_host(dim), ref_h(n), got_h(n), ref_n(n), got_n(n);
         std::vector<float> w_host(n);
         const std::array<float, 4> inject = {0.00390625f, -1.0000001192092896f, 0.3333333432674408f, 1.9999998807907104f};
@@ -245,9 +245,9 @@ void test_decode_pending_mlp_residual(Context& ctx) {
     Qwen4ExpBnb4Backend baseline, candidate;
     auto& old_b = Qwen4ExpGenerationTestAccess::HcFixture(baseline, ctx, dim, lowrank);
     auto& new_b = Qwen4ExpGenerationTestAccess::HcFixture(candidate, ctx, dim, lowrank);
-    Tensor norm = Tensor::allocate(ctx, {4 * dim}, dnnl::memory::data_type::f32);
-    Tensor down = Tensor::allocate(ctx, {lowrank, 4 * dim}, dnnl::memory::data_type::bf16);
-    Tensor up = Tensor::allocate(ctx, {4 * dim, lowrank}, dnnl::memory::data_type::bf16);
+    Tensor norm = Tensor::allocate(ctx, {4 * dim}, aila::DType::f32);
+    Tensor down = Tensor::allocate(ctx, {lowrank, 4 * dim}, aila::DType::bf16);
+    Tensor up = Tensor::allocate(ctx, {4 * dim, lowrank}, aila::DType::bf16);
     std::vector<bf16> h(4 * dim), y(dim), wd(lowrank * 4 * dim), wu(4 * dim * lowrank);
     std::vector<float> wn(4 * dim);
     const std::array<float, 4> inject = {0.25f, 0.5f, 1.0f, 1.75f};
@@ -318,21 +318,21 @@ void test_hc_decode_scheduling_bitwise(Context& ctx) {
             const size_t off = (size_t(g) * dim + dim - 1) * lowrank;
             std::fill(wu.begin() + off, wu.begin() + off + lowrank, bf16(0));
         }
-        Tensor tn = Tensor::allocate(ctx, {rows, k}, dnnl::memory::data_type::bf16);
-        Tensor td = Tensor::allocate(ctx, {lowrank, k}, dnnl::memory::data_type::bf16);
-        Tensor tu = Tensor::allocate(ctx, {k, lowrank}, dnnl::memory::data_type::bf16);
-        Tensor ti = Tensor::allocate(ctx, {groups, k}, dnnl::memory::data_type::bf16);
+        Tensor tn = Tensor::allocate(ctx, {rows, k}, aila::DType::bf16);
+        Tensor td = Tensor::allocate(ctx, {lowrank, k}, aila::DType::bf16);
+        Tensor tu = Tensor::allocate(ctx, {k, lowrank}, aila::DType::bf16);
+        Tensor ti = Tensor::allocate(ctx, {groups, k}, aila::DType::bf16);
         ctx.memcpy_h2d(tn.data(), n.data(), n.size() * sizeof(bf16));
         ctx.memcpy_h2d(td.data(), wd.data(), wd.size() * sizeof(bf16));
         ctx.memcpy_h2d(tu.data(), wu.data(), wu.size() * sizeof(bf16));
         ctx.memcpy_h2d(ti.data(), wi.data(), wi.size() * sizeof(bf16));
         const size_t act_count = size_t(rows) * lowrank, inj_count = size_t(rows) * groups, x_count = size_t(rows) * dim;
-        Tensor ref_a = Tensor::allocate(ctx, {int64_t(act_count + 2 * guard)}, dnnl::memory::data_type::bf16);
-        Tensor got_a = Tensor::allocate(ctx, {int64_t(act_count + 2 * guard)}, dnnl::memory::data_type::bf16);
-        Tensor ref_i = Tensor::allocate(ctx, {int64_t(inj_count + 2 * guard)}, dnnl::memory::data_type::f32);
-        Tensor got_i = Tensor::allocate(ctx, {int64_t(inj_count + 2 * guard)}, dnnl::memory::data_type::f32);
-        Tensor ref_x = Tensor::allocate(ctx, {int64_t(x_count + 2 * guard)}, dnnl::memory::data_type::bf16);
-        Tensor got_x = Tensor::allocate(ctx, {int64_t(x_count + 2 * guard)}, dnnl::memory::data_type::bf16);
+        Tensor ref_a = Tensor::allocate(ctx, {int64_t(act_count + 2 * guard)}, aila::DType::bf16);
+        Tensor got_a = Tensor::allocate(ctx, {int64_t(act_count + 2 * guard)}, aila::DType::bf16);
+        Tensor ref_i = Tensor::allocate(ctx, {int64_t(inj_count + 2 * guard)}, aila::DType::f32);
+        Tensor got_i = Tensor::allocate(ctx, {int64_t(inj_count + 2 * guard)}, aila::DType::f32);
+        Tensor ref_x = Tensor::allocate(ctx, {int64_t(x_count + 2 * guard)}, aila::DType::bf16);
+        Tensor got_x = Tensor::allocate(ctx, {int64_t(x_count + 2 * guard)}, aila::DType::bf16);
         const bf16 sentinel = bf16(-713.0f);
         const float inject_sentinel = -919.25f;
         int case_wg = 256;
@@ -584,7 +584,7 @@ void test_ple_lookup_and_dequant(Context& ctx) {
         ids[1 * Qwen4ExpPle::NUM_HEADS + h] = 110;
     }
 
-    Tensor out_dev = Tensor::allocate(ctx, {num_tokens, Qwen4ExpPle::EMBED_DIM}, dnnl::memory::data_type::bf16);
+    Tensor out_dev = Tensor::allocate(ctx, {num_tokens, Qwen4ExpPle::EMBED_DIM}, aila::DType::bf16);
     ple.lookup_and_dequant(ctx, ids.data(), num_tokens, static_cast<bf16*>(out_dev.data()));
     ctx.synchronize();
 
@@ -1549,9 +1549,9 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
 
         std::vector<int> test_tokens(rows);
         for (int i = 0; i < rows; ++i) test_tokens[i] = (i + 1) * 101;
-        Tensor hidden_dev = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-        Tensor out_fwd = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-        Tensor out_pipe = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        Tensor hidden_dev = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
+        Tensor out_fwd = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
+        Tensor out_pipe = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
         std::vector<bf16> hidden_h(rows * Qwen4ExpPle::HC_HIDDEN_SIZE, bf16(0.02f));
         ctx.memcpy_h2d(hidden_dev.data(), hidden_h.data(), hidden_h.size() * sizeof(bf16));
 
@@ -1606,8 +1606,8 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
         tokens[63]=Qwen4ExpPle::EOS_TOKEN_ID;
         Qwen4ExpPleState serial, ahead;
         ple.init_state(ctx,serial); ple.init_state(ctx,ahead);
-        auto hidden=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},dnnl::memory::data_type::bf16);
-        auto output=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},dnnl::memory::data_type::bf16);
+        auto hidden=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},aila::DType::bf16);
+        auto output=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},aila::DType::bf16);
         ctx.queue().fill(hidden.data_as<bf16>(),bf16(.02f),hidden.numel()).wait_and_throw();
         std::array<std::vector<bf16>,3> reference;
         int pos=0;
@@ -1664,8 +1664,8 @@ void test_qsa_indexer_long_context_dispatch(Context& ctx) {
         constexpr int num_complete_blocks = cached_len / compress_ratio; // 600
         expect(num_complete_blocks > block_topk, "Expected num_complete_blocks > 512");
 
-        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, dnnl::memory::data_type::f32);
-        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
+        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, aila::DType::f32);
+        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
 
         std::vector<float> scores_h(num_complete_blocks);
         for (int i = 0; i < num_complete_blocks; ++i) {
@@ -1705,8 +1705,8 @@ void test_qsa_indexer_long_context_dispatch(Context& ctx) {
         constexpr int num_complete_blocks = cached_len / compress_ratio; // 512
         expect(num_complete_blocks <= block_topk, "Expected num_complete_blocks <= 512");
 
-        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, dnnl::memory::data_type::f32);
-        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
+        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, aila::DType::f32);
+        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
 
         int num_active = ops::qsa_select_topk_and_expand_tokens(
             ctx, scores_dev, num_complete_blocks, block_topk, cached_len, compress_ratio, active_tokens_dev);
@@ -1733,8 +1733,8 @@ void test_qsa_indexer_long_context_dispatch(Context& ctx) {
         scores_h[0] = 0.0f;
         for (int i = 1; i < num_complete_blocks; ++i) scores_h[i] = 10.0f + static_cast<float>(i);
 
-        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, dnnl::memory::data_type::f32);
-        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
+        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, aila::DType::f32);
+        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
         ctx.memcpy_h2d(scores_dev.data(), scores_h.data(), num_complete_blocks * sizeof(float));
 
         int num_active = ops::qsa_select_topk_and_expand_tokens(
@@ -1761,8 +1761,8 @@ void test_qsa_indexer_long_context_dispatch(Context& ctx) {
         std::vector<float> scores_h(num_complete_blocks);
         for (int i = 0; i < num_complete_blocks; ++i) scores_h[i] = static_cast<float>(i + 1);
 
-        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, dnnl::memory::data_type::f32);
-        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
+        Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, aila::DType::f32);
+        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
         ctx.memcpy_h2d(scores_dev.data(), scores_h.data(), num_complete_blocks * sizeof(float));
 
         int num_active = ops::qsa_select_topk_and_expand_tokens(
@@ -1814,13 +1814,13 @@ void test_qsa_causal_prefill_append_chunk(Context& ctx) {
         }
     }
 
-    Tensor qk_dev = Tensor::allocate(ctx, {append_count, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_norm_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_norm_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_cache_dev = Tensor::allocate(ctx, {capacity, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_dev = Tensor::allocate(ctx, {append_count, indexer_q_dim}, dnnl::memory::data_type::bf16);
-    Tensor scores_dev = Tensor::allocate(ctx, {capacity / compress_ratio}, dnnl::memory::data_type::f32);
-    Tensor active_dev = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
+    Tensor qk_dev = Tensor::allocate(ctx, {append_count, indexer_out_dim}, aila::DType::bf16);
+    Tensor q_norm_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
+    Tensor k_norm_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
+    Tensor k_cache_dev = Tensor::allocate(ctx, {capacity, indexer_head_dim}, aila::DType::bf16);
+    Tensor q_out_dev = Tensor::allocate(ctx, {append_count, indexer_q_dim}, aila::DType::bf16);
+    Tensor scores_dev = Tensor::allocate(ctx, {capacity / compress_ratio}, aila::DType::f32);
+    Tensor active_dev = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
     ctx.memcpy_h2d(qk_dev.data(), indexer_qk_h.data(), indexer_qk_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(q_norm_dev.data(), q_norm_h.data(), q_norm_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(k_norm_dev.data(), k_norm_h.data(), k_norm_h.size() * sizeof(bf16));
@@ -1976,13 +1976,13 @@ void test_real_model_qsa_indexer_fixture(Context& ctx) {
     for (auto& v : indexer_qk_h) v = bf16(dist(rng) * 0.3f);
 
     // GPU allocation and execution
-    Tensor qk_dev = Tensor::allocate(ctx, {1, kIndexerOutDim}, dnnl::memory::data_type::bf16);
-    Tensor qn_dev = Tensor::allocate(ctx, {kHeadDim}, dnnl::memory::data_type::bf16);
-    Tensor kn_dev = Tensor::allocate(ctx, {kHeadDim}, dnnl::memory::data_type::bf16);
-    Tensor k_cache_dev = Tensor::allocate(ctx, {kCachedLen + 4, kHeadDim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_dev = Tensor::allocate(ctx, {kNumHeads, kHeadDim}, dnnl::memory::data_type::bf16);
-    Tensor scores_dev = Tensor::allocate(ctx, {kNumBlocks}, dnnl::memory::data_type::f32);
-    Tensor active_tokens_dev = Tensor::allocate(ctx, {kCachedLen + 4}, dnnl::memory::data_type::s32);
+    Tensor qk_dev = Tensor::allocate(ctx, {1, kIndexerOutDim}, aila::DType::bf16);
+    Tensor qn_dev = Tensor::allocate(ctx, {kHeadDim}, aila::DType::bf16);
+    Tensor kn_dev = Tensor::allocate(ctx, {kHeadDim}, aila::DType::bf16);
+    Tensor k_cache_dev = Tensor::allocate(ctx, {kCachedLen + 4, kHeadDim}, aila::DType::bf16);
+    Tensor q_out_dev = Tensor::allocate(ctx, {kNumHeads, kHeadDim}, aila::DType::bf16);
+    Tensor scores_dev = Tensor::allocate(ctx, {kNumBlocks}, aila::DType::f32);
+    Tensor active_tokens_dev = Tensor::allocate(ctx, {kCachedLen + 4}, aila::DType::s32);
 
     ctx.memcpy_h2d(qk_dev.data(), indexer_qk_h.data(), indexer_qk_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(qn_dev.data(), qn_plus_one_h.data(), qn_plus_one_h.size() * sizeof(bf16));
@@ -2070,11 +2070,11 @@ void test_real_model_qsa_indexer_fixture(Context& ctx) {
     expect(agreement >= 0.98f, "Selected block set agreement with upstream reference must be >= 98%");
 
     // Compressed K verification on real model layer 11 weights
-    Tensor comp_k_dev = Tensor::allocate(ctx, {kNumBlocks, kHeadDim}, dnnl::memory::data_type::bf16);
+    Tensor comp_k_dev = Tensor::allocate(ctx, {kNumBlocks, kHeadDim}, aila::DType::bf16);
     int num_comp = 0;
-    Tensor comp_scores_dev = Tensor::allocate(ctx, {kNumBlocks}, dnnl::memory::data_type::f32);
-    Tensor comp_active_tokens_dev = Tensor::allocate(ctx, {kCachedLen + 4}, dnnl::memory::data_type::s32);
-    Tensor comp_q_out_dev = Tensor::allocate(ctx, {kNumHeads, kHeadDim}, dnnl::memory::data_type::bf16);
+    Tensor comp_scores_dev = Tensor::allocate(ctx, {kNumBlocks}, aila::DType::f32);
+    Tensor comp_active_tokens_dev = Tensor::allocate(ctx, {kCachedLen + 4}, aila::DType::s32);
+    Tensor comp_q_out_dev = Tensor::allocate(ctx, {kNumHeads, kHeadDim}, aila::DType::bf16);
 
     const int comp_active_count = ops::qsa_prepare_causal_query_and_select_tokens(
         ctx, qk_dev, qn_dev, kn_dev, k_cache_dev, comp_q_out_dev, comp_scores_dev, comp_active_tokens_dev,
@@ -2155,7 +2155,7 @@ void test_qsa_k_only_projection_alignment(Context& ctx) {
     std::vector<bf16> qk_weight_h(indexer_out_dim * hidden_size);
     for (auto& v : qk_weight_h) v = bf16(dist(rng) * 0.1f);
 
-    Tensor qk_w_dev = Tensor::allocate(ctx, {indexer_out_dim, hidden_size}, dnnl::memory::data_type::bf16);
+    Tensor qk_w_dev = Tensor::allocate(ctx, {indexer_out_dim, hidden_size}, aila::DType::bf16);
     ctx.memcpy_h2d(qk_w_dev.data(), qk_weight_h.data(), qk_weight_h.size() * sizeof(bf16));
 
     const size_t k_offset = static_cast<size_t>(indexer_q_dim) * hidden_size;
@@ -2171,11 +2171,11 @@ void test_qsa_k_only_projection_alignment(Context& ctx) {
     // Test 1: Single token decode (count = 1) using GEMV
     std::vector<bf16> x_h(hidden_size);
     for (auto& v : x_h) v = bf16(dist(rng) * 0.2f);
-    Tensor x_dev = Tensor::allocate(ctx, {1, hidden_size}, dnnl::memory::data_type::bf16);
+    Tensor x_dev = Tensor::allocate(ctx, {1, hidden_size}, aila::DType::bf16);
     ctx.memcpy_h2d(x_dev.data(), x_h.data(), x_h.size() * sizeof(bf16));
 
-    Tensor qk_out_dev = Tensor::allocate(ctx, {1, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_out_dev = Tensor::allocate(ctx, {1, indexer_k_dim}, dnnl::memory::data_type::bf16);
+    Tensor qk_out_dev = Tensor::allocate(ctx, {1, indexer_out_dim}, aila::DType::bf16);
+    Tensor k_out_dev = Tensor::allocate(ctx, {1, indexer_k_dim}, aila::DType::bf16);
 
     ops::bf16_gemv_bf16(ctx, qk_w_dev, x_dev.data_as<bf16>(), qk_out_dev.data_as<bf16>(), indexer_out_dim, hidden_size);
     ops::bf16_gemv_bf16(ctx, k_w_dev, x_dev.data_as<bf16>(), k_out_dev.data_as<bf16>(), indexer_k_dim, hidden_size);
@@ -2196,11 +2196,11 @@ void test_qsa_k_only_projection_alignment(Context& ctx) {
     constexpr int prefill_count = 8;
     std::vector<bf16> x_prefill_h(prefill_count * hidden_size);
     for (auto& v : x_prefill_h) v = bf16(dist(rng) * 0.2f);
-    Tensor x_prefill_dev = Tensor::allocate(ctx, {prefill_count, hidden_size}, dnnl::memory::data_type::bf16);
+    Tensor x_prefill_dev = Tensor::allocate(ctx, {prefill_count, hidden_size}, aila::DType::bf16);
     ctx.memcpy_h2d(x_prefill_dev.data(), x_prefill_h.data(), x_prefill_h.size() * sizeof(bf16));
 
-    Tensor qk_prefill_out = Tensor::allocate(ctx, {prefill_count, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_prefill_out = Tensor::allocate(ctx, {prefill_count, indexer_k_dim}, dnnl::memory::data_type::bf16);
+    Tensor qk_prefill_out = Tensor::allocate(ctx, {prefill_count, indexer_out_dim}, aila::DType::bf16);
+    Tensor k_prefill_out = Tensor::allocate(ctx, {prefill_count, indexer_k_dim}, aila::DType::bf16);
 
     qk_proj.forward(ctx, x_prefill_dev, qk_prefill_out, prefill_count);
     k_proj.forward(ctx, x_prefill_dev, k_prefill_out, prefill_count);
@@ -2288,9 +2288,9 @@ void test_qsa_indexer_end_to_end_pipeline(Context& ctx) {
     std::vector<bf16> q_norm_w_h(index_head_dim, bf16(1.0f));
     std::vector<bf16> k_norm_w_h(index_head_dim, bf16(1.0f));
 
-    Tensor index_qk_w_dev = Tensor::allocate(ctx, {indexer_out_dim, hidden_size}, dnnl::memory::data_type::bf16);
-    Tensor q_norm_w_dev = Tensor::allocate(ctx, {index_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_norm_w_dev = Tensor::allocate(ctx, {index_head_dim}, dnnl::memory::data_type::bf16);
+    Tensor index_qk_w_dev = Tensor::allocate(ctx, {indexer_out_dim, hidden_size}, aila::DType::bf16);
+    Tensor q_norm_w_dev = Tensor::allocate(ctx, {index_head_dim}, aila::DType::bf16);
+    Tensor k_norm_w_dev = Tensor::allocate(ctx, {index_head_dim}, aila::DType::bf16);
 
     ctx.memcpy_h2d(index_qk_w_dev.data(), index_qk_w_h.data(), index_qk_w_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(q_norm_w_dev.data(), q_norm_w_h.data(), q_norm_w_h.size() * sizeof(bf16));
@@ -2305,12 +2305,12 @@ void test_qsa_indexer_end_to_end_pipeline(Context& ctx) {
     std::vector<bf16> k_cache_h(cached_len * index_head_dim);
     for (auto& v : k_cache_h) v = bf16(dist(rng) * 0.2f);
 
-    Tensor x_dev = Tensor::allocate(ctx, {1, hidden_size}, dnnl::memory::data_type::bf16);
-    Tensor indexer_qk_dev = Tensor::allocate(ctx, {1, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_cache_dev = Tensor::allocate(ctx, {cached_len, index_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_dev = Tensor::allocate(ctx, {num_q_heads, index_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, dnnl::memory::data_type::f32);
-    Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
+    Tensor x_dev = Tensor::allocate(ctx, {1, hidden_size}, aila::DType::bf16);
+    Tensor indexer_qk_dev = Tensor::allocate(ctx, {1, indexer_out_dim}, aila::DType::bf16);
+    Tensor k_cache_dev = Tensor::allocate(ctx, {cached_len, index_head_dim}, aila::DType::bf16);
+    Tensor q_out_dev = Tensor::allocate(ctx, {num_q_heads, index_head_dim}, aila::DType::bf16);
+    Tensor scores_dev = Tensor::allocate(ctx, {num_complete_blocks}, aila::DType::f32);
+    Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
 
     ctx.memcpy_h2d(x_dev.data(), x_h.data(), x_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(k_cache_dev.data(), k_cache_h.data(), k_cache_h.size() * sizeof(bf16));
@@ -2370,14 +2370,14 @@ void test_qsa_indexer_end_to_end_pipeline(Context& ctx) {
     }
 
     // 8. Full attention decode with QSA active indices
-    Tensor q_full_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_full_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor v_full_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor attn_out_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor scores_buf = Tensor::allocate(ctx, {num_heads, cached_len}, dnnl::memory::data_type::f32);
+    Tensor q_full_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+    Tensor k_full_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, aila::DType::bf16);
+    Tensor v_full_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, aila::DType::bf16);
+    Tensor attn_out_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+    Tensor scores_buf = Tensor::allocate(ctx, {num_heads, cached_len}, aila::DType::f32);
     constexpr int kDecodeExactTile = 128;
     const int max_tiles = (cached_len + kDecodeExactTile - 1) / kDecodeExactTile;
-    Tensor partials_dev = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, dnnl::memory::data_type::f32);
+    Tensor partials_dev = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, aila::DType::f32);
 
     std::vector<bf16> q_full_h(num_heads * full_head_dim);
     for (auto& v : q_full_h) v = bf16(dist(rng));
@@ -2426,9 +2426,9 @@ void test_qsa_block_native_decode_alignment(Context& ctx) {
         std::vector<float> scores_h(std::max(1, num_complete_blocks));
         for (auto& s : scores_h) s = dist(rng) + 0.5f;
 
-        Tensor scores_dev = Tensor::allocate(ctx, {std::max(1, num_complete_blocks)}, dnnl::memory::data_type::f32);
-        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, dnnl::memory::data_type::s32);
-        Tensor active_blocks_dev = Tensor::allocate(ctx, {block_topk + 4}, dnnl::memory::data_type::s32);
+        Tensor scores_dev = Tensor::allocate(ctx, {std::max(1, num_complete_blocks)}, aila::DType::f32);
+        Tensor active_tokens_dev = Tensor::allocate(ctx, {cached_len}, aila::DType::s32);
+        Tensor active_blocks_dev = Tensor::allocate(ctx, {block_topk + 4}, aila::DType::s32);
 
         ctx.memcpy_h2d(scores_dev.data(), scores_h.data(), scores_h.size() * sizeof(float));
 
@@ -2444,17 +2444,17 @@ void test_qsa_block_native_decode_alignment(Context& ctx) {
         expect(num_blocks == expected_blocks, "Block-Native: active blocks mismatch for cached_len=" + std::to_string(cached_len));
 
         // Setup Q, K, V, Gate
-        Tensor q_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor z_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor k_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor v_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor out_expanded_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor out_native_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor scores_buf = Tensor::allocate(ctx, {num_heads, cached_len}, dnnl::memory::data_type::f32);
+        Tensor q_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+        Tensor z_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+        Tensor k_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, aila::DType::bf16);
+        Tensor v_dev = Tensor::allocate(ctx, {num_kv_heads, cached_len, full_head_dim}, aila::DType::bf16);
+        Tensor out_expanded_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+        Tensor out_native_dev = Tensor::allocate(ctx, {1, num_heads * full_head_dim}, aila::DType::bf16);
+        Tensor scores_buf = Tensor::allocate(ctx, {num_heads, cached_len}, aila::DType::f32);
         constexpr int kDecodeExactTile = 128;
         const int max_tiles = (cached_len + kDecodeExactTile - 1) / kDecodeExactTile;
-        Tensor partials_dev1 = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, dnnl::memory::data_type::f32);
-        Tensor partials_dev2 = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, dnnl::memory::data_type::f32);
+        Tensor partials_dev1 = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, aila::DType::f32);
+        Tensor partials_dev2 = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, aila::DType::f32);
 
         std::vector<bf16> q_h(num_heads * full_head_dim);
         std::vector<bf16> z_h(num_heads * full_head_dim);
@@ -2531,11 +2531,11 @@ void test_qsa_batched_prefill_oracle_alignment(Context& ctx) {
     std::vector<bf16> qn_w_h(indexer_head_dim, bf16(1.0f));
     std::vector<bf16> kn_w_h(indexer_head_dim, bf16(1.0f));
 
-    Tensor indexer_qk_dev = Tensor::allocate(ctx, {count, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor qn_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor kn_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor indexer_k_dev = Tensor::allocate(ctx, {capacity, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor compressed_k_dev = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, dnnl::memory::data_type::bf16);
+    Tensor indexer_qk_dev = Tensor::allocate(ctx, {count, indexer_out_dim}, aila::DType::bf16);
+    Tensor qn_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
+    Tensor kn_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
+    Tensor indexer_k_dev = Tensor::allocate(ctx, {capacity, indexer_head_dim}, aila::DType::bf16);
+    Tensor compressed_k_dev = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, aila::DType::bf16);
 
     ctx.memcpy_h2d(indexer_qk_dev.data(), indexer_qk_h.data(), indexer_qk_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(qn_dev.data(), qn_w_h.data(), qn_w_h.size() * sizeof(bf16));
@@ -2549,12 +2549,12 @@ void test_qsa_batched_prefill_oracle_alignment(Context& ctx) {
     ctx.synchronize();
 
     // Setup full attention tensors
-    Tensor q_full_dev = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor z_dev = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_full_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor v_full_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, full_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor attn_out_batched = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor attn_out_oracle = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
+    Tensor q_full_dev = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor z_dev = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor k_full_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, full_head_dim}, aila::DType::bf16);
+    Tensor v_full_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, full_head_dim}, aila::DType::bf16);
+    Tensor attn_out_batched = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor attn_out_oracle = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
 
     std::vector<bf16> q_full_h(count * q_dim);
     std::vector<bf16> z_h(count * q_dim);
@@ -2570,12 +2570,12 @@ void test_qsa_batched_prefill_oracle_alignment(Context& ctx) {
 
     // Path 1: Phase A4 Batched QSA Prefill with query tiling (kQsaQueryTile = 64)
     {
-        Tensor indexer_q_dev = Tensor::allocate(ctx, {count, indexer_q_dim}, dnnl::memory::data_type::bf16);
+        Tensor indexer_q_dev = Tensor::allocate(ctx, {count, indexer_q_dim}, aila::DType::bf16);
         const int max_blocks = total_complete_blocks;
         constexpr int kQsaQueryTile = 64;
-        Tensor tile_scores = Tensor::allocate(ctx, {kQsaQueryTile, max_blocks}, dnnl::memory::data_type::f32);
-        Tensor tile_blocks = Tensor::allocate(ctx, {kQsaQueryTile, block_topk + 4}, dnnl::memory::data_type::s32);
-        Tensor tile_valid_counts = Tensor::allocate(ctx, {kQsaQueryTile, 2}, dnnl::memory::data_type::s32);
+        Tensor tile_scores = Tensor::allocate(ctx, {kQsaQueryTile, max_blocks}, aila::DType::f32);
+        Tensor tile_blocks = Tensor::allocate(ctx, {kQsaQueryTile, block_topk + 4}, aila::DType::s32);
+        Tensor tile_valid_counts = Tensor::allocate(ctx, {kQsaQueryTile, 2}, aila::DType::s32);
 
         ops::qsa_prepare_q_batched(ctx, indexer_qk_dev, qn_dev, indexer_q_dev, start_pos, count, rope_theta);
 
@@ -2617,13 +2617,13 @@ void test_qsa_batched_prefill_oracle_alignment(Context& ctx) {
 
     // Path 2: Row-wise oracle
     {
-        Tensor decode_scores = Tensor::allocate(ctx, {num_heads, capacity}, dnnl::memory::data_type::f32);
+        Tensor decode_scores = Tensor::allocate(ctx, {num_heads, capacity}, aila::DType::f32);
         constexpr int kDecodeExactTile = 128;
         const int max_tiles = (capacity + kDecodeExactTile - 1) / kDecodeExactTile;
-        Tensor partials = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, dnnl::memory::data_type::f32);
-        Tensor indexer_q_row = Tensor::allocate(ctx, {indexer_heads, indexer_head_dim}, dnnl::memory::data_type::bf16);
-        Tensor row_scores = Tensor::allocate(ctx, {total_complete_blocks + 1}, dnnl::memory::data_type::f32);
-        Tensor active_tokens = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
+        Tensor partials = Tensor::allocate(ctx, {(int64_t)num_heads, (int64_t)max_tiles, 272}, aila::DType::f32);
+        Tensor indexer_q_row = Tensor::allocate(ctx, {indexer_heads, indexer_head_dim}, aila::DType::bf16);
+        Tensor row_scores = Tensor::allocate(ctx, {total_complete_blocks + 1}, aila::DType::f32);
+        Tensor active_tokens = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
 
         int comp_blocks = total_complete_blocks;
         for (int row = 0; row < count; ++row) {
@@ -2684,11 +2684,11 @@ void test_qsa_complement_selection_513(Context& ctx) {
     auto verify_case = [&](const std::string& case_name, const std::vector<float>& host_scores, int expected_dropped_idx) {
         expect(host_scores.size() == num_blocks, "Scores vector size mismatch");
 
-        Tensor scores_dev = Tensor::allocate(ctx, {num_blocks}, dnnl::memory::data_type::f32);
+        Tensor scores_dev = Tensor::allocate(ctx, {num_blocks}, aila::DType::f32);
         ctx.memcpy_h2d(scores_dev.data(), host_scores.data(), num_blocks * sizeof(float));
 
         // 1. Test qsa_select_topk_blocks
-        Tensor out_blocks_dev = Tensor::allocate(ctx, {block_topk + 4}, dnnl::memory::data_type::s32);
+        Tensor out_blocks_dev = Tensor::allocate(ctx, {block_topk + 4}, aila::DType::s32);
         std::vector<int> out_blocks_host(block_topk + 4, -1);
         int num_sel_host = ops::qsa_select_topk_blocks_host(
             host_scores.data(), num_blocks, block_topk, visible_len, compress_ratio, out_blocks_host.data());
@@ -2719,7 +2719,7 @@ void test_qsa_complement_selection_513(Context& ctx) {
 
         // 2. Test qsa_select_topk_and_expand_tokens
         const int max_tokens = (block_topk + 1) * compress_ratio + 4;
-        Tensor out_toks_dev = Tensor::allocate(ctx, {max_tokens}, dnnl::memory::data_type::s32);
+        Tensor out_toks_dev = Tensor::allocate(ctx, {max_tokens}, aila::DType::s32);
         std::vector<int> out_toks_host(max_tokens, -1);
         int num_toks_host = ops::qsa_select_topk_and_expand_tokens_host(
             host_scores.data(), num_blocks, block_topk, visible_len, compress_ratio, out_toks_host.data());
@@ -2738,14 +2738,14 @@ void test_qsa_complement_selection_513(Context& ctx) {
         }
 
         // 3. Test qsa_select_topk_blocks_batched with valid_counts_out
-        Tensor batched_scores = Tensor::allocate(ctx, {2, num_blocks}, dnnl::memory::data_type::f32);
+        Tensor batched_scores = Tensor::allocate(ctx, {2, num_blocks}, aila::DType::f32);
         std::vector<float> batched_scores_h(2 * num_blocks);
         std::copy(host_scores.begin(), host_scores.end(), batched_scores_h.begin());
         std::copy(host_scores.begin(), host_scores.end(), batched_scores_h.begin() + num_blocks);
         ctx.memcpy_h2d(batched_scores.data(), batched_scores_h.data(), batched_scores_h.size() * sizeof(float));
 
-        Tensor batched_out_blocks = Tensor::allocate(ctx, {2, block_topk + 4}, dnnl::memory::data_type::s32);
-        Tensor batched_valid_counts = Tensor::allocate(ctx, {2, 2}, dnnl::memory::data_type::s32);
+        Tensor batched_out_blocks = Tensor::allocate(ctx, {2, block_topk + 4}, aila::DType::s32);
+        Tensor batched_valid_counts = Tensor::allocate(ctx, {2, 2}, aila::DType::s32);
         std::vector<int> batched_out_blocks_h(2 * (block_topk + 4), -1);
         std::vector<int> batched_valid_counts_h(4, -1);
 
@@ -2843,13 +2843,13 @@ void test_qsa_batched_multi_q_head_attention(Context& ctx) {
     std::mt19937 rng(4321);
     std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
 
-    Tensor q_dev = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor k_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, head_dim}, dnnl::memory::data_type::bf16);
-    Tensor v_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, head_dim}, dnnl::memory::data_type::bf16);
-    Tensor z_dev = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor out_gpu = Tensor::allocate(ctx, {count, q_dim}, dnnl::memory::data_type::bf16);
-    Tensor active_blocks_dev = Tensor::allocate(ctx, {count, block_topk + 4}, dnnl::memory::data_type::s32);
-    Tensor valid_counts_dev = Tensor::allocate(ctx, {count, 2}, dnnl::memory::data_type::s32);
+    Tensor q_dev = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor k_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, head_dim}, aila::DType::bf16);
+    Tensor v_dev = Tensor::allocate(ctx, {num_kv_heads, capacity, head_dim}, aila::DType::bf16);
+    Tensor z_dev = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor out_gpu = Tensor::allocate(ctx, {count, q_dim}, aila::DType::bf16);
+    Tensor active_blocks_dev = Tensor::allocate(ctx, {count, block_topk + 4}, aila::DType::s32);
+    Tensor valid_counts_dev = Tensor::allocate(ctx, {count, 2}, aila::DType::s32);
 
     std::vector<bf16> q_h(count * q_dim);
     std::vector<bf16> k_h(num_kv_heads * capacity * head_dim);
@@ -3013,18 +3013,18 @@ void test_qsa_pre_indexer_fusion_reentrant(Context& ctx) {
     std::vector<bf16> qn_w_h(indexer_head_dim, bf16(1.0f));
     std::vector<bf16> kn_w_h(indexer_head_dim, bf16(1.0f));
 
-    Tensor indexer_qk_dev = Tensor::allocate(ctx, {total_count, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    Tensor qn_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor kn_dev = Tensor::allocate(ctx, {indexer_head_dim}, dnnl::memory::data_type::bf16);
+    Tensor indexer_qk_dev = Tensor::allocate(ctx, {total_count, indexer_out_dim}, aila::DType::bf16);
+    Tensor qn_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
+    Tensor kn_dev = Tensor::allocate(ctx, {indexer_head_dim}, aila::DType::bf16);
 
     ctx.memcpy_h2d(indexer_qk_dev.data(), indexer_qk_h.data(), indexer_qk_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(qn_dev.data(), qn_w_h.data(), qn_w_h.size() * sizeof(bf16));
     ctx.memcpy_h2d(kn_dev.data(), kn_w_h.data(), kn_w_h.size() * sizeof(bf16));
 
     // Approach 1: Monolithic single call (start_pos = 0, count = total_count)
-    Tensor k_cache_mono = Tensor::allocate(ctx, {capacity, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor comp_k_mono = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_mono = Tensor::allocate(ctx, {total_count, indexer_q_dim}, dnnl::memory::data_type::bf16);
+    Tensor k_cache_mono = Tensor::allocate(ctx, {capacity, indexer_head_dim}, aila::DType::bf16);
+    Tensor comp_k_mono = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, aila::DType::bf16);
+    Tensor q_out_mono = Tensor::allocate(ctx, {total_count, indexer_q_dim}, aila::DType::bf16);
     int num_comp_mono = 0;
 
     ops::qsa_pre_indexer_batched(
@@ -3034,9 +3034,9 @@ void test_qsa_pre_indexer_fusion_reentrant(Context& ctx) {
     ctx.synchronize();
 
     // Approach 2: Chunked reentrant calls across 3 chunks: [0..64), [64..128), [128..178)
-    Tensor k_cache_chunk = Tensor::allocate(ctx, {capacity, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor comp_k_chunk = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_chunk = Tensor::allocate(ctx, {total_count, indexer_q_dim}, dnnl::memory::data_type::bf16);
+    Tensor k_cache_chunk = Tensor::allocate(ctx, {capacity, indexer_head_dim}, aila::DType::bf16);
+    Tensor comp_k_chunk = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, aila::DType::bf16);
+    Tensor q_out_chunk = Tensor::allocate(ctx, {total_count, indexer_q_dim}, aila::DType::bf16);
     int num_comp_chunk = 0;
 
     const std::vector<std::pair<int, int>> chunks = {{0, 64}, {64, 64}, {128, 50}};
@@ -3090,9 +3090,9 @@ void test_qsa_pre_indexer_fusion_reentrant(Context& ctx) {
 
     // Approach 2b: Unaligned chunked reentrant calls crossing block boundaries
     // Chunks: [0..17), [17..52), [52..112), [112..178)
-    Tensor k_cache_unaligned = Tensor::allocate(ctx, {capacity, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor comp_k_unaligned = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, dnnl::memory::data_type::bf16);
-    Tensor q_out_unaligned = Tensor::allocate(ctx, {total_count, indexer_q_dim}, dnnl::memory::data_type::bf16);
+    Tensor k_cache_unaligned = Tensor::allocate(ctx, {capacity, indexer_head_dim}, aila::DType::bf16);
+    Tensor comp_k_unaligned = Tensor::allocate(ctx, {capacity / compress_ratio, indexer_head_dim}, aila::DType::bf16);
+    Tensor q_out_unaligned = Tensor::allocate(ctx, {total_count, indexer_q_dim}, aila::DType::bf16);
     int num_comp_unaligned = 0;
 
     const std::vector<std::pair<int, int>> unaligned_chunks = {{0, 17}, {17, 35}, {52, 60}, {112, 66}};
@@ -3161,15 +3161,15 @@ void test_qsa_pre_indexer_fusion_reentrant(Context& ctx) {
 void test_fused_resident_router_bitwise(Context& ctx) {
     std::cout << "[Test] Running fused resident routing bitwise alignment...\n";
     constexpr int experts = 512, capacity = 17;
-    Tensor scores = Tensor::allocate(ctx, {experts}, dnnl::memory::data_type::bf16);
-    Tensor scales = Tensor::allocate(ctx, {experts}, dnnl::memory::data_type::bf16);
-    Tensor table = Tensor::allocate(ctx, {experts}, dnnl::memory::data_type::s32);
-    Tensor old_ids = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
-    Tensor old_weights = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::f32);
-    Tensor old_selected = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
-    Tensor fused_ids = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
-    Tensor fused_weights = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::f32);
-    Tensor fused_selected = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
+    Tensor scores = Tensor::allocate(ctx, {experts}, aila::DType::bf16);
+    Tensor scales = Tensor::allocate(ctx, {experts}, aila::DType::bf16);
+    Tensor table = Tensor::allocate(ctx, {experts}, aila::DType::s32);
+    Tensor old_ids = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
+    Tensor old_weights = Tensor::allocate(ctx, {capacity}, aila::DType::f32);
+    Tensor old_selected = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
+    Tensor fused_ids = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
+    Tensor fused_weights = Tensor::allocate(ctx, {capacity}, aila::DType::f32);
+    Tensor fused_selected = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
     struct HostOutputs {
         Context& ctx;
         void* block;

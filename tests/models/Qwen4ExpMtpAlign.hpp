@@ -49,19 +49,19 @@ void test_mtp_align(const std::string& directory) {
     }
     const int P = promptCount;
     const int L = Access::LayerCount(target), H = Access::HiddenSize(target), V = Access::VocabSize(target);
-    Tensor ids = Tensor::allocate(ctx, {capacity}, dnnl::memory::data_type::s32);
+    Tensor ids = Tensor::allocate(ctx, {capacity}, aila::DType::s32);
     Access::ReserveVerifyLogits(engine, 4);
     Access::PrepareVerification(target, ctx);
-    Tensor attn1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, dnnl::memory::data_type::bf16);
-    Tensor router1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, dnnl::memory::data_type::bf16);
-    Tensor hidden1 = Tensor::allocate(ctx, {int64_t(L) * 1 * 10240}, dnnl::memory::data_type::bf16);
-    Tensor attnIn1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, dnnl::memory::data_type::bf16);
-    Tensor attnRaw1 = Tensor::allocate(ctx, {int64_t(L) * 1 * 6144}, dnnl::memory::data_type::bf16);
-    Tensor attnR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, dnnl::memory::data_type::bf16);
-    Tensor routerR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, dnnl::memory::data_type::bf16);
-    Tensor hiddenR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * 10240}, dnnl::memory::data_type::bf16);
-    Tensor attnInR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, dnnl::memory::data_type::bf16);
-    Tensor attnRawR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * 6144}, dnnl::memory::data_type::bf16);
+    Tensor attn1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, aila::DType::bf16);
+    Tensor router1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, aila::DType::bf16);
+    Tensor hidden1 = Tensor::allocate(ctx, {int64_t(L) * 1 * 10240}, aila::DType::bf16);
+    Tensor attnIn1 = Tensor::allocate(ctx, {int64_t(L) * 1 * H}, aila::DType::bf16);
+    Tensor attnRaw1 = Tensor::allocate(ctx, {int64_t(L) * 1 * 6144}, aila::DType::bf16);
+    Tensor attnR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, aila::DType::bf16);
+    Tensor routerR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, aila::DType::bf16);
+    Tensor hiddenR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * 10240}, aila::DType::bf16);
+    Tensor attnInR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * H}, aila::DType::bf16);
+    Tensor attnRawR = Tensor::allocate(ctx, {int64_t(L) * rowsMax * 6144}, aila::DType::bf16);
     struct ProbeGuard {
         Qwen4ExpBnb4Backend& b;
         ~ProbeGuard() { Access::StageProbe(b, nullptr, nullptr, nullptr, nullptr, nullptr, 0); }
@@ -78,7 +78,7 @@ void test_mtp_align(const std::string& directory) {
             if (t->valid()) { spans.push_back({t->data(), stateBytes, t->size_bytes()}); stateBytes += t->size_bytes(); }
     spans.push_back({pleState.conv_state.data(), stateBytes, pleState.conv_state.size_bytes()});
     stateBytes += pleState.conv_state.size_bytes();
-    Tensor checkpoint = Tensor::allocate(ctx, {int64_t(stateBytes)}, dnnl::memory::data_type::u8);
+    Tensor checkpoint = Tensor::allocate(ctx, {int64_t(stateBytes)}, aila::DType::u8);
     std::vector<int> convHeads(layerCaches.size()), blocks(convHeads.size());
     std::array<int, 2> pleTokens{};
     int pleHead = 0, length = 0, noMiss = 0;

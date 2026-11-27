@@ -232,13 +232,13 @@ void qsa_kv_stream_init_map(Context& ctx, QsaKvStreamMap& map, int capacity, int
     const int n_blocks = (capacity + 3) / 4;
     map.n_blocks = n_blocks;
     map.n_slots = n_slots;
-    map.page_table = Tensor::allocate(ctx, {n_blocks}, dnnl::memory::data_type::s32);
-    map.slot_block = Tensor::allocate(ctx, {n_slots}, dnnl::memory::data_type::s32);
-    map.slot_stamp = Tensor::allocate(ctx, {n_slots}, dnnl::memory::data_type::s32);
-    map.slot_ref = Tensor::allocate(ctx, {n_slots}, dnnl::memory::data_type::s32);
-    map.miss_block = Tensor::allocate(ctx, {n_slots}, dnnl::memory::data_type::s32);
-    map.miss_slot = Tensor::allocate(ctx, {n_slots}, dnnl::memory::data_type::s32);
-    map.ctl = Tensor::allocate(ctx, {kKvCtlInts}, dnnl::memory::data_type::s32);
+    map.page_table = Tensor::allocate(ctx, {n_blocks}, aila::DType::s32);
+    map.slot_block = Tensor::allocate(ctx, {n_slots}, aila::DType::s32);
+    map.slot_stamp = Tensor::allocate(ctx, {n_slots}, aila::DType::s32);
+    map.slot_ref = Tensor::allocate(ctx, {n_slots}, aila::DType::s32);
+    map.miss_block = Tensor::allocate(ctx, {n_slots}, aila::DType::s32);
+    map.miss_slot = Tensor::allocate(ctx, {n_slots}, aila::DType::s32);
+    map.ctl = Tensor::allocate(ctx, {kKvCtlInts}, aila::DType::s32);
     qsa_kv_stream_reset(ctx, map);
 }
 
@@ -303,7 +303,7 @@ void qsa_kv_stream_resolve(
     if (slot_tokens < map.n_slots * 4 || head_dim % 16 != 0) {
         throw std::invalid_argument("qsa_kv_stream_resolve: invalid slot_tokens or head_dim alignment");
     }
-    const bool is_int8 = (slots_k.dtype() == dnnl::memory::data_type::s8);
+    const bool is_int8 = (slots_k.dtype() == aila::DType::s8);
     if (is_int8 && (!slots_k_scale || !slots_v_scale || !slots_k_scale->valid() ||
                     !slots_v_scale->valid())) {
         throw std::invalid_argument("qsa_kv_stream_resolve: int8 KV requires scale tensors");
@@ -433,7 +433,7 @@ void qsa_kv_stream_resolve(
         host_k.shape(1) != host_v.shape(1)) {
         throw std::invalid_argument("qsa_kv_stream_resolve: KV pool shape or dtype mismatch");
     }
-    const bool is_int8 = (slots_k.dtype() == dnnl::memory::data_type::s8);
+    const bool is_int8 = (slots_k.dtype() == aila::DType::s8);
     if (is_int8 && (!host_k_scale || !host_v_scale ||
                     !host_k_scale->valid() || !host_v_scale->valid())) {
         throw std::invalid_argument("qsa_kv_stream_resolve: int8 KV requires scale tensors");
@@ -475,7 +475,7 @@ void qsa_kv_stream_stage_from_host(
     const int kv_heads = static_cast<int>(stage_k.shape(0));
     const int stage_stride = static_cast<int>(stage_k.shape(1));
     const int head_dim = static_cast<int>(stage_k.shape(2));
-    const bool is_int8 = (stage_k.dtype() == dnnl::memory::data_type::s8);
+    const bool is_int8 = (stage_k.dtype() == aila::DType::s8);
     if (is_int8 && (!stage_k_scale || !stage_v_scale || !stage_k_scale->valid() ||
                     !stage_v_scale->valid())) {
         throw std::invalid_argument("qsa_kv_stream_stage_from_host: int8 KV requires scale tensors");
@@ -565,7 +565,7 @@ void qsa_kv_stream_stage_from_host(
         stage_k.shape(1) < stage_len || host_k.shape(1) < stage_len) {
         throw std::invalid_argument("qsa_kv_stream_stage_from_host: invalid tensor shapes");
     }
-    const bool is_int8 = (stage_k.dtype() == dnnl::memory::data_type::s8);
+    const bool is_int8 = (stage_k.dtype() == aila::DType::s8);
     if (is_int8 && (!host_k_scale || !host_v_scale ||
                     !host_k_scale->valid() || !host_v_scale->valid())) {
         throw std::invalid_argument("qsa_kv_stream_stage_from_host: int8 KV requires scale tensors");

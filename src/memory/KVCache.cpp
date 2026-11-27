@@ -14,7 +14,7 @@ void KVCache::init(Context& ctx,
 
     layers_.resize(config.num_hidden_layers);
 
-    auto dtype = quantized_ ? dnnl::memory::data_type::f8_e4m3 : dnnl::memory::data_type::bf16;
+    auto dtype = quantized_ ? aila::DType::f8_e4m3 : aila::DType::bf16;
     size_t element_bytes = quantized_ ? 1 : 2;
     size_t per_tensor_bytes = (size_t)num_kv_heads_ * max_seq_len * head_dim_ * element_bytes;
     size_t total_bytes = 0;

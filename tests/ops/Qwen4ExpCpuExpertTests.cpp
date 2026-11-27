@@ -973,19 +973,19 @@ void test_cpu_gpu_equivalence(Context& ctx) {
     SyntheticExpertData synth;
 
     // Allocate GPU buffers for expert weights
-    Tensor gu_packed_dev = Tensor::allocate(ctx, {synth.gu_packed_bytes}, dnnl::memory::data_type::u8);
-    Tensor gu_codes_dev = Tensor::allocate(ctx, {synth.gu_absmax_count}, dnnl::memory::data_type::u8);
-    Tensor gu_nested_absmax_dev = Tensor::allocate(ctx, {synth.gu_nested_absmax.size()}, dnnl::memory::data_type::f32);
-    Tensor gu_nested_qmap_dev = Tensor::allocate(ctx, {synth.gu_nested_qmap.size()}, dnnl::memory::data_type::f32);
-    Tensor gu_absmax_unnested_dev = Tensor::allocate(ctx, {synth.gu_absmax_unnested.size()}, dnnl::memory::data_type::f32);
+    Tensor gu_packed_dev = Tensor::allocate(ctx, {synth.gu_packed_bytes}, aila::DType::u8);
+    Tensor gu_codes_dev = Tensor::allocate(ctx, {synth.gu_absmax_count}, aila::DType::u8);
+    Tensor gu_nested_absmax_dev = Tensor::allocate(ctx, {synth.gu_nested_absmax.size()}, aila::DType::f32);
+    Tensor gu_nested_qmap_dev = Tensor::allocate(ctx, {synth.gu_nested_qmap.size()}, aila::DType::f32);
+    Tensor gu_absmax_unnested_dev = Tensor::allocate(ctx, {synth.gu_absmax_unnested.size()}, aila::DType::f32);
 
-    Tensor dn_packed_dev = Tensor::allocate(ctx, {synth.down_packed_bytes}, dnnl::memory::data_type::u8);
-    Tensor dn_codes_dev = Tensor::allocate(ctx, {synth.dn_codes.size()}, dnnl::memory::data_type::u8);
-    Tensor dn_nested_absmax_dev = Tensor::allocate(ctx, {synth.dn_nested_absmax.size()}, dnnl::memory::data_type::f32);
-    Tensor dn_nested_qmap_dev = Tensor::allocate(ctx, {synth.dn_nested_qmap.size()}, dnnl::memory::data_type::f32);
-    Tensor dn_absmax_unnested_dev = Tensor::allocate(ctx, {synth.dn_absmax_unnested.size()}, dnnl::memory::data_type::f32);
+    Tensor dn_packed_dev = Tensor::allocate(ctx, {synth.down_packed_bytes}, aila::DType::u8);
+    Tensor dn_codes_dev = Tensor::allocate(ctx, {synth.dn_codes.size()}, aila::DType::u8);
+    Tensor dn_nested_absmax_dev = Tensor::allocate(ctx, {synth.dn_nested_absmax.size()}, aila::DType::f32);
+    Tensor dn_nested_qmap_dev = Tensor::allocate(ctx, {synth.dn_nested_qmap.size()}, aila::DType::f32);
+    Tensor dn_absmax_unnested_dev = Tensor::allocate(ctx, {synth.dn_absmax_unnested.size()}, aila::DType::f32);
 
-    Tensor qmap_dev = Tensor::allocate(ctx, {synth.qmap.size()}, dnnl::memory::data_type::f32);
+    Tensor qmap_dev = Tensor::allocate(ctx, {synth.qmap.size()}, aila::DType::f32);
 
     ctx.memcpy_h2d(gu_packed_dev.data(), synth.gu_packed.data(), synth.gu_packed_bytes);
     ctx.memcpy_h2d(gu_codes_dev.data(), synth.gu_codes.data(), synth.gu_absmax_count);
@@ -1032,9 +1032,9 @@ void test_cpu_gpu_equivalence(Context& ctx) {
         std::vector<bf16> x_host(m * synth.in_features);
         for (auto& v : x_host) v = bf16(in_dist(rng));
 
-        Tensor x_dev = Tensor::allocate(ctx, {m, synth.in_features}, dnnl::memory::data_type::bf16);
-        Tensor h_dev = Tensor::allocate(ctx, {m, synth.intermediate_size}, dnnl::memory::data_type::bf16);
-        Tensor out_dev = Tensor::allocate(ctx, {m, synth.out_features}, dnnl::memory::data_type::f32);
+        Tensor x_dev = Tensor::allocate(ctx, {m, synth.in_features}, aila::DType::bf16);
+        Tensor h_dev = Tensor::allocate(ctx, {m, synth.intermediate_size}, aila::DType::bf16);
+        Tensor out_dev = Tensor::allocate(ctx, {m, synth.out_features}, aila::DType::f32);
         ctx.memcpy_h2d(x_dev.data(), x_host.data(), x_host.size() * sizeof(bf16));
 
         // 1. GPU Computation (nested, unweighted)
@@ -1143,9 +1143,9 @@ void test_cpu_gpu_equivalence(Context& ctx) {
         std::vector<bf16> x_host(m * synth.in_features);
         for (auto& v : x_host) v = bf16(in_dist(rng));
 
-        Tensor x_dev = Tensor::allocate(ctx, {m, synth.in_features}, dnnl::memory::data_type::bf16);
-        Tensor h_dev = Tensor::allocate(ctx, {m, synth.intermediate_size}, dnnl::memory::data_type::bf16);
-        Tensor out_dev = Tensor::allocate(ctx, {m, synth.out_features}, dnnl::memory::data_type::f32);
+        Tensor x_dev = Tensor::allocate(ctx, {m, synth.in_features}, aila::DType::bf16);
+        Tensor h_dev = Tensor::allocate(ctx, {m, synth.intermediate_size}, aila::DType::bf16);
+        Tensor out_dev = Tensor::allocate(ctx, {m, synth.out_features}, aila::DType::f32);
         ctx.memcpy_h2d(x_dev.data(), x_host.data(), x_host.size() * sizeof(bf16));
 
         std::vector<float> gpu_out_host(m * synth.out_features);

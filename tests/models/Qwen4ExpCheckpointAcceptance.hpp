@@ -78,7 +78,7 @@ void test_checkpoint_acceptance(const std::string& directory) {
     auto targets = tokenizer.encode("The horizon ignites with a soft, amber glow, piercing the lingering indigo of the pre-dawn sky. Gentle waves ripple beneath the emerging light, their crests catching the first golden rays like scattered diamonds. As the sun breaches the horizon, the sea shines.");
     expect(targets.size() >= 48, "X2 continuation needs 48 target tokens");
     targets.resize(48);
-    Tensor tokens = Tensor::allocate(ctx, {512}, dnnl::memory::data_type::s32);
+    Tensor tokens = Tensor::allocate(ctx, {512}, aila::DType::s32);
     auto upload = [&](const std::vector<int>& values) {
         ctx.memcpy_h2d(tokens.data(), values.data(), values.size() * sizeof(int));
     };
@@ -274,7 +274,7 @@ void test_prefill_memory(const std::string& directory) {
     const auto all = tokenizer.encode(text);
     Tensor tailIds;
     if(tailCount) {
-        tailIds=Tensor::allocate(ctx,{tailCount},dnnl::memory::data_type::s32);
+        tailIds=Tensor::allocate(ctx,{tailCount},aila::DType::s32);
         ctx.memcpy_h2d(tailIds.data(),all.data(),tailCount*sizeof(int));
     }
     // Extra identical passes let the profiling harness retain a complete warm

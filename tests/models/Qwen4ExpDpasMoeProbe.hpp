@@ -102,7 +102,7 @@ sycl::event integer_dpas_projection(Context& ctx,const int8_t* weights,const flo
 
 void test_integer_dpas_smoke(){
     Context ctx;constexpr int M=8,N=8,K=128,B=2;
-    auto alloc=[&](int bytes){return Tensor::allocate(ctx,{bytes},dnnl::memory::data_type::u8);};
+    auto alloc=[&](int bytes){return Tensor::allocate(ctx,{bytes},aila::DType::u8);};
     auto w=alloc(N*K),x=alloc(M*K),v=alloc(M*K),ws=alloc(N*B*4),xs=alloc(M*B*4),t=alloc(M*4),r=alloc(M*4),out=alloc(M*N*4);
     struct Drain{Context& c;~Drain(){try{c.synchronize();}catch(...){}}}drain{ctx};
     std::vector<int8_t> wh(N*K),xh(M*K);std::vector<float> sw(N*B),sx(M*B),got(M*N);
@@ -120,62 +120,4 @@ void test_integer_dpas_smoke(){
         for(int b=0;b<B;++b){int sum=0;for(int k=0;k<64;++k)sum+=int(wh[n*K+b*64+k])*int(xh[m*K+b*64+k]);ref+=double(sum)*sw[n*B+b]*sx[m*B+b]/127.;}
         const double d=std::abs(got[tok[m]*N+n]-ref);maxerr=std::max(maxerr,d);expect(d<=1e-5+1e-5*std::abs(ref),"DPAS smoke signed/layout/scales");}
     std::cout<<"[R2B DPAS SMOKE] M=8 N=8 K=128 blocks=2 signed_s8_s8=1 errors=0 max_abs="<<maxerr<<"\n";
-}
-
-
-// Same block64 integer semantics through mature library matmuls. Each K block
-// is an independent batch; the mandatory partial materialization/reduction is
-// included in full-path timing (not an unscaled full-K INT8 comparison).
-struct IntegerDpasLibrary {
-    std::array<std::unique_ptr<dnnl::matmul>,2> mm;
-    std::array<std::unordered_map<int,dnnl::memory>,2> args;
-    Tensor partial,scratch;
-    IntegerDpasLibrary(Context& ctx,int E,int M,int H,int I,int8_t* w,int8_t* x,int8_t* mid){
-        const auto s8=dnnl::memory::data_type::s8,s32=dnnl::memory::data_type::s32;
-        using md=dnnl::memory::desc;using dims=dnnl::memory::dims;
-        partial=Tensor::allocate(ctx,{int64_t(E)*(H/64)*2*I*M},s32);
-        std::array<dnnl::matmul::primitive_desc,2> pd;
-        std::array<md,2> wm,xm,cm;
-        dnnl::primitive_attr attr;attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        attr.set_fpmath_mode(dnnl::fpmath_mode::strict);
-        size_t scratch_size=1;
-        for(int mode=0;mode<2;++mode){const int N=mode?H:2*I,K=mode?I:H,B=K/64;
-            wm[mode]=md({E,B,N,64},s8,dims{int64_t(N)*K,64,K,1});
-            xm[mode]=md({E,B,64,M},s8,dims{int64_t(M)*K,64,1,K});
-            cm[mode]=md({E,B,N,M},s32,dnnl::memory::format_tag::abcd);
-            pd[mode]=dnnl::matmul::primitive_desc(ctx.engine(),wm[mode],xm[mode],cm[mode],attr);
-            scratch_size=std::max(scratch_size,pd[mode].scratchpad_desc().get_size());
-        }
-        scratch=Tensor::allocate(ctx,{int64_t(scratch_size)},dnnl::memory::data_type::u8);
-        auto mem=[&](const md& desc,void* ptr){return dnnl::sycl_interop::make_memory(desc,ctx.engine(),dnnl::sycl_interop::memory_kind::usm,ptr);};
-        for(int mode=0;mode<2;++mode){
-            mm[mode]=std::make_unique<dnnl::matmul>(pd[mode]);
-            args[mode]={{DNNL_ARG_SRC,mem(wm[mode],w)},{DNNL_ARG_WEIGHTS,mem(xm[mode],mode?mid:x)},{DNNL_ARG_DST,mem(cm[mode],partial.data())}};
-            if(pd[mode].scratchpad_desc().get_size())args[mode].emplace(DNNL_ARG_SCRATCHPAD,mem(pd[mode].scratchpad_desc(),scratch.data()));
-            std::cout<<"[R2B DPAS LIBRARY] M="<<M<<" projection="<<mode<<" impl="<<pd[mode].impl_info_str()<<"\n";
-        }
-        std::cout<<"[R2B DPAS LIBRARY MEMORY] M="<<M<<" partial_bytes="<<partial.size_bytes()<<" scratch_bytes="<<scratch_size<<"\n";
-    }
-    sycl::event Run(Context& ctx,int mode){return dnnl::sycl_interop::execute(*mm[mode],ctx.stream(),args[mode]);}
-};
-
-template<bool Gate>
-sycl::event integer_dpas_library_reduce(Context& ctx,const int32_t* partial,const float* ws,
-    const float* xs,const int* tokens,const int* ranks,bf16* h,float* down,
-    int experts,int rows,int width,int outputs,int top_k,float* diagnostic=nullptr){
-    const int B=width/64,N=outputs*(Gate?2:1);
-    return ctx.queue().parallel_for(sycl::range<1>(size_t(experts)*rows*outputs),
-        [=](sycl::id<1> index) [[sycl::reqd_sub_group_size(16)]] {
-            const int act=index[0]/outputs,n=index[0]%outputs,e=act/rows,m=act%rows;
-            float g=0.f,u=0.f;
-            for(int b=0;b<B;++b){const float sx=xs[act*B+b]/127.f;
-                g=sycl::fma(float(partial[((e*B+b)*N+n)*rows+m]),ws[(e*N+n)*B+b]*sx,g);
-                if constexpr(Gate)u=sycl::fma(float(partial[((e*B+b)*N+n+outputs)*rows+m]),ws[(e*N+n+outputs)*B+b]*sx,u);
-            }
-            const size_t dest=(size_t(tokens[act])*top_k+ranks[act])*outputs+n;
-            if constexpr(Gate){
-                h[dest]=bf16(g/(1.f+sycl::native::exp(-g))*u);
-                if(diagnostic){diagnostic[act*2*outputs+n]=g;diagnostic[act*2*outputs+outputs+n]=u;}
-            }else down[dest]=g;
-        });
 }

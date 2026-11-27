@@ -9,18 +9,18 @@ void test_gdn_decode_order(Context& ctx) {
     auto input = bf(tokens * g.all_dim), conv = bf(g.qkv_dim * g.kernel), bias = bf(g.v_heads);
     auto initial = fp(g.v_heads * 128 * 128), history = fp(g.conv_rows * g.qkv_dim);
     auto norm = fp(128), alog = fp(g.v_heads);
-    auto upload = [&](const auto& v, dnnl::memory::data_type type) {
+    auto upload = [&](const auto& v, aila::DType type) {
         auto t = Tensor::allocate(ctx, {int64_t(v.size())}, type);
         ctx.memcpy_h2d(t.data(), v.data(), t.size_bytes()); return t;
     };
-    auto x = upload(input, dnnl::memory::data_type::bf16);
-    auto cw = upload(conv, dnnl::memory::data_type::bf16);
-    auto db = upload(bias, dnnl::memory::data_type::bf16);
-    auto nw = upload(norm, dnnl::memory::data_type::f32);
-    auto al = upload(alog, dnnl::memory::data_type::f32);
-    auto s = upload(initial, dnnl::memory::data_type::f32);
-    auto h = upload(history, dnnl::memory::data_type::f32);
-    auto out = Tensor::allocate(ctx, {tokens, g.kv_dim}, dnnl::memory::data_type::bf16);
+    auto x = upload(input, aila::DType::bf16);
+    auto cw = upload(conv, aila::DType::bf16);
+    auto db = upload(bias, aila::DType::bf16);
+    auto nw = upload(norm, aila::DType::f32);
+    auto al = upload(alog, aila::DType::f32);
+    auto s = upload(initial, aila::DType::f32);
+    auto h = upload(history, aila::DType::f32);
+    auto out = Tensor::allocate(ctx, {tokens, g.kv_dim}, aila::DType::bf16);
     ops::DeltaNetWeights weights{cw.data_as<bf16>(), nw.data_as<float>(), al.data_as<float>(), db.data_as<bf16>()};
     const auto live = ctx.device_allocation_count(), pinned = ctx.pinned_host_allocation_count();
     std::vector<bf16> reference(tokens * g.kv_dim), actual(reference.size());

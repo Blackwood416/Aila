@@ -2,9 +2,9 @@
 // Included inside Qwen4ExpKernelTests' anonymous namespace.
 void test_qsa_selector_adversarial(Context& ctx) {
     constexpr int capacity = 32772, sentinel = -777;
-    auto scores = Tensor::allocate(ctx, {9, capacity}, dnnl::memory::data_type::f32);
-    auto output = Tensor::allocate(ctx, {9, 516}, dnnl::memory::data_type::s32);
-    auto counts = Tensor::allocate(ctx, {9, 2}, dnnl::memory::data_type::s32);
+    auto scores = Tensor::allocate(ctx, {9, capacity}, aila::DType::f32);
+    auto output = Tensor::allocate(ctx, {9, 516}, aila::DType::s32);
+    auto counts = Tensor::allocate(ctx, {9, 2}, aila::DType::s32);
     struct Drain { Context& c; ~Drain() { try { c.synchronize(); } catch (...) {} } } drain{ctx};
     const auto live = ctx.device_allocation_count();
     std::mt19937 rng(61001);
@@ -79,8 +79,8 @@ void test_qsa_selector_batches(Context& ctx, bool profile_only) {
             if (profile_only && (start != 32767 || rows != 4)) continue;
             constexpr int topk = 512, stride = topk + 4;
             const int blocks = (start + rows) / 4;
-            auto scores = Tensor::allocate(ctx, {rows, blocks}, dnnl::memory::data_type::f32);
-            auto ids = Tensor::allocate(ctx, {rows, stride}, dnnl::memory::data_type::s32);
+            auto scores = Tensor::allocate(ctx, {rows, blocks}, aila::DType::f32);
+            auto ids = Tensor::allocate(ctx, {rows, stride}, aila::DType::s32);
             struct Drain { Context& c; ~Drain() { try { c.synchronize(); } catch (...) {} } } drain{ctx};
             std::mt19937 rng(61002);
             std::vector<float> host(rows * blocks);
@@ -128,13 +128,13 @@ void test_qsa_decode_cost_curve(Context& ctx) {
     std::vector<bf16> qh(heads*dim), kh(kvHeads*capacity*dim), vh(kh.size());
     std::vector<bf16> iqh(4*128), ckh((capacity/4)*128);
     for(auto* values:{&qh,&kh,&vh,&iqh,&ckh}) for(auto& v:*values)v=bf16(dist(rng));
-    auto alloc=[&](std::vector<int64_t> shape, dnnl::memory::data_type type=dnnl::memory::data_type::bf16){return Tensor::allocate(ctx,shape,type);};
+    auto alloc=[&](std::vector<int64_t> shape, aila::DType type=aila::DType::bf16){return Tensor::allocate(ctx,shape,type);};
     auto q=alloc({1,heads*dim}), k=alloc({kvHeads,capacity,dim}), v=alloc({kvHeads,capacity,dim});
     auto out=alloc({1,heads*dim}), iq=alloc({4,128}), ck=alloc({capacity/4,128});
-    auto scores=alloc({capacity/4},dnnl::memory::data_type::f32);
-    auto ids=alloc({topk+4},dnnl::memory::data_type::s32);
-    auto attnScores=alloc({heads,capacity},dnnl::memory::data_type::f32);
-    auto partials=alloc({heads,(capacity+127)/128,272},dnnl::memory::data_type::f32);
+    auto scores=alloc({capacity/4},aila::DType::f32);
+    auto ids=alloc({topk+4},aila::DType::s32);
+    auto attnScores=alloc({heads,capacity},aila::DType::f32);
+    auto partials=alloc({heads,(capacity+127)/128,272},aila::DType::f32);
     struct Drain {Context& c;~Drain(){try{c.synchronize();}catch(...){}}} drain{ctx};
     ctx.memcpy_h2d(q.data(),qh.data(),qh.size()*sizeof(bf16));
     ctx.memcpy_h2d(k.data(),kh.data(),kh.size()*sizeof(bf16));

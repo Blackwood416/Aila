@@ -63,8 +63,8 @@ struct IntegerQualityReplay {
     int phase=0; // 0 NF4 observation / 1 integer replacement; only count>1 callbacks.
     std::string prefix;
     explicit IntegerQualityReplay(Context& c,Qwen4ExpBnb4Backend& b,const std::string& path):ctx(c),backend(b),prefix(path){
-        auto alloc=[&](int64_t n,dnnl::memory::data_type type){return Tensor::allocate(ctx,{n},type);};
-        const auto bf=dnnl::memory::data_type::bf16,fp=dnnl::memory::data_type::f32,byte=dnnl::memory::data_type::u8,si=dnnl::memory::data_type::s32;
+        auto alloc=[&](int64_t n,aila::DType type){return Tensor::allocate(ctx,{n},type);};
+        const auto bf=aila::DType::bf16,fp=aila::DType::f32,byte=aila::DType::u8,si=aila::DType::s32;
         x=alloc(M*H,bf);reference_h=alloc(M*I,bf);reference_down=alloc(M*H,fp);verify_down=alloc(M*H,fp);h=alloc(M*I,bf);down=alloc(M*H,fp);
         qx=alloc(M*H,byte);qh=alloc(M*I,byte);xs=alloc(M*H/64,fp);hs=alloc(M*I/64,fp);
         weights=alloc(2*I*H,byte);scales=alloc(2*I*H/64,fp);vnni=alloc(M*H,byte);
@@ -272,7 +272,7 @@ void test_integer_quality(const std::string& directory,bool state_only=false){
     expect(formatter.render_text(engine.make_chat_format_input(request),true,rendered,&error),"R2b format");
     Tokenizer tokenizer;expect(tokenizer.load(directory),"R2b tokenizer");auto prompt=tokenizer.encode(rendered.text);expect(prompt.size()>64 && prompt.size()<2400,"R2b prompt length");
     const auto target=tokenizer.encode("Begin by agreeing on stable identifiers and a single request register. Mara should define the permission decisions and choose a small set of pilot requests. Meanwhile, Jon can prepare the receiving room and arrange the wall inspection. The technician can check the cable route and rehearse restoring a sample backup before connecting the capture workflow to shared storage.");
-    expect(target.size()>=48,"R2b teacher targets");auto id=Tensor::allocate(ctx,{state_only?257:1},dnnl::memory::data_type::s32);
+    expect(target.size()>=48,"R2b teacher targets");auto id=Tensor::allocate(ctx,{state_only?257:1},aila::DType::s32);
     struct Drain{Context& c;~Drain(){try{c.synchronize();}catch(...){}}}drain{ctx};
     if(state_only){
         // Isolate the longer causal check from checkpoint/replay so each job

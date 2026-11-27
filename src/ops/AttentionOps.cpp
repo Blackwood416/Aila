@@ -1,5 +1,6 @@
 #include "Ops.hpp"
 #include "AttentionOps.hpp"
+#include "core/AurexBridge.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
@@ -48,8 +49,8 @@ struct KVCacheAccessor {
 // matching template instantiation.
 inline int kv_cache_format_of(const Tensor &cache) {
   switch (cache.dtype()) {
-    case dnnl::memory::data_type::f8_e4m3: return kKvFmtFp8;
-    case dnnl::memory::data_type::s8: return kKvFmtInt8;
+    case aila::DType::f8_e4m3: return kKvFmtFp8;
+    case aila::DType::s8: return kKvFmtInt8;
     default: return kKvFmtBf16;
   }
 }
@@ -1690,19 +1691,19 @@ void attention_decode_exact_head256_block_native_graph_impl(
   }
 
   const int q_dim = num_heads * head_dim;
-  if (!q.valid() || q.dtype() != dnnl::memory::data_type::bf16 ||
+  if (!q.valid() || q.dtype() != aila::DType::bf16 ||
       q.numel() < q_dim) {
     throw std::invalid_argument(
         "attention_decode_exact_head256_block_native_graph: q must be BF16 with at least num_heads*256 elements");
   }
-  if (!output.valid() || output.dtype() != dnnl::memory::data_type::bf16 ||
+  if (!output.valid() || output.dtype() != aila::DType::bf16 ||
       output.numel() < q_dim) {
     throw std::invalid_argument(
         "attention_decode_exact_head256_block_native_graph: output must be BF16 with at least num_heads*256 elements");
   }
   if (!k_cache.valid() || !v_cache.valid() ||
-      k_cache.dtype() != dnnl::memory::data_type::bf16 ||
-      v_cache.dtype() != dnnl::memory::data_type::bf16) {
+      k_cache.dtype() != aila::DType::bf16 ||
+      v_cache.dtype() != aila::DType::bf16) {
     throw std::invalid_argument(
         "attention_decode_exact_head256_block_native_graph: BF16 KV cache required");
   }
@@ -1717,7 +1718,7 @@ void attention_decode_exact_head256_block_native_graph_impl(
         "attention_decode_exact_head256_block_native_graph: unsupported KV layout");
   }
   if (!partials_buf.valid() ||
-      partials_buf.dtype() != dnnl::memory::data_type::f32 ||
+      partials_buf.dtype() != aila::DType::f32 ||
       partials_buf.ndim() != 3 ||
       partials_buf.shape(0) != num_heads ||
       partials_buf.shape(1) < MaxTiles ||
@@ -1726,7 +1727,7 @@ void attention_decode_exact_head256_block_native_graph_impl(
         "attention_decode_exact_head256_block_native_graph: partials must be f32 [num_heads, >=MaxTiles, 272]");
   }
   if (!active_blocks.valid() ||
-      active_blocks.dtype() != dnnl::memory::data_type::s32 ||
+      active_blocks.dtype() != aila::DType::s32 ||
       active_blocks.ndim() != 1 ||
       active_blocks.shape(0) <
           kDecodeExact256QsaBlockTopk + 4) {
@@ -1735,7 +1736,7 @@ void attention_decode_exact_head256_block_native_graph_impl(
   }
   if (gate_buf != nullptr &&
       (!gate_buf->valid() ||
-       gate_buf->dtype() != dnnl::memory::data_type::bf16 ||
+       gate_buf->dtype() != aila::DType::bf16 ||
        gate_buf->numel() < q_dim)) {
     throw std::invalid_argument(
         "attention_decode_exact_head256_block_native_graph: gate must be BF16 with at least num_heads*256 elements");
@@ -2816,7 +2817,7 @@ void attention_decode_qsa_rows(
       static_cast<size_t>(rows) * num_heads * max_row_tiles * kDecodeExact256PartialStride;
   if (!q.valid() || !k_cache.valid() || !v_cache.valid() || !output.valid() ||
       !partials_buf.valid() || q.numel() < row_elems || output.numel() < row_elems ||
-      partials_buf.dtype() != dnnl::memory::data_type::f32 ||
+      partials_buf.dtype() != aila::DType::f32 ||
       partials_buf.numel() < need_partials) {
     throw std::invalid_argument("attention_decode_qsa_rows: invalid buffers");
   }
@@ -2877,8 +2878,8 @@ void attention_validate_qsa_active_blocks_graph(
         "attention_validate_qsa_active_blocks_graph: invalid KV head count");
   }
   if (!k_cache.valid() || !v_cache.valid() ||
-      k_cache.dtype() != dnnl::memory::data_type::bf16 ||
-      v_cache.dtype() != dnnl::memory::data_type::bf16 ||
+      k_cache.dtype() != aila::DType::bf16 ||
+      v_cache.dtype() != aila::DType::bf16 ||
       k_cache.ndim() != 3 || v_cache.ndim() != 3 ||
       k_cache.shape(0) != num_kv_heads ||
       v_cache.shape(0) != num_kv_heads ||
@@ -2890,7 +2891,7 @@ void attention_validate_qsa_active_blocks_graph(
         "attention_validate_qsa_active_blocks_graph: unsupported BF16 KV layout");
   }
   if (!active_blocks.valid() ||
-      active_blocks.dtype() != dnnl::memory::data_type::s32 ||
+      active_blocks.dtype() != aila::DType::s32 ||
       active_blocks.ndim() != 1 ||
       active_blocks.shape(0) <
           kDecodeExact256QsaBlockTopk + 4) {
@@ -3130,6 +3131,13 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
   // multi-row entry point already applies the same guard.
   if (allow_jm && kv_fmt == kKvFmtBf16 && contiguous_mode && head_dim == 128 &&
       cached_len > 0 && !active_indices && !active_blocks) {
+    if (cached_len < kDecodeExact128MinLen && attn_start == 0 && !gate_buf) {
+      DecodeRowGeometry single_row{&k_cache, &v_cache, cached_len};
+      attention_decode_rows_joint_matrix_impl(
+          ctx, q, num_heads * head_dim, output, &single_row, 1,
+          num_heads, num_kv_heads, head_dim);
+      return;
+    }
     attention_decode_joint_matrix(ctx, q, k_cache, v_cache, output, scores_buf,
                                   num_heads, num_kv_heads, head_dim, cached_len,
                                   attn_start, jm_tile_id, decode_wg, gate_buf);
@@ -3183,8 +3191,8 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
   // session), which the shared signature cannot express, so reject instead of
   // silently picking whichever row's scale happened to be passed.
   for (int r = 0; r < row_count; ++r) {
-    if (rows[r].k_cache->dtype() == dnnl::memory::data_type::s8 ||
-        rows[r].v_cache->dtype() == dnnl::memory::data_type::s8) {
+    if (rows[r].k_cache->dtype() == aila::DType::s8 ||
+        rows[r].v_cache->dtype() == aila::DType::s8) {
       throw std::invalid_argument(
           "attention_decode_rows: int8 KV cache is not supported on the "
           "multi-row decode path");
@@ -3270,9 +3278,9 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
   }
 
   const bool quantized =
-      rows[0].k_cache->dtype() == dnnl::memory::data_type::f8_e4m3;
+      rows[0].k_cache->dtype() == aila::DType::f8_e4m3;
   for (int r = 1; r < row_count; ++r) {
-    if ((rows[r].k_cache->dtype() == dnnl::memory::data_type::f8_e4m3) !=
+    if ((rows[r].k_cache->dtype() == aila::DType::f8_e4m3) !=
         quantized) {
       throw std::invalid_argument("attention_decode_rows: mixed cache dtypes");
     }
@@ -5743,10 +5751,6 @@ struct MaskedAttnKeyHash {
 };
 
 struct MaskedAttnPrims {
-    dnnl::matmul qk_prim{}, pv_prim{};
-    dnnl::memory::desc qk_src_md{}, qk_w_md{}, qk_dst_md{};
-    dnnl::memory::desc pv_src_md{}, pv_w_md{}, pv_dst_md{};
-    dnnl::memory::desc qk_scratch_md{}, pv_scratch_md{};
     Tensor expanded_q, expanded_k, expanded_v, probs_bf16, attn_tmp;
 };
 
@@ -5964,59 +5968,29 @@ void attention_prefill_masked(Context& ctx,
         // tensors instead of retaining an initialized entry with null buffers.
         MaskedAttnPrims prims;
         prims.expanded_q = Tensor::allocate(ctx, {num_heads, q_len, head_dim});
-        prims.expanded_k = Tensor::allocate(ctx, {num_heads, head_dim, kv_len});
+        prims.expanded_k = Tensor::allocate(ctx, {num_heads, kv_len, head_dim});
         prims.expanded_v = Tensor::allocate(ctx, {num_heads, kv_len, head_dim});
         prims.probs_bf16 = Tensor::allocate(ctx, {num_heads, q_len, kv_len});
         prims.attn_tmp = Tensor::allocate(ctx, {num_heads, q_len, head_dim});
-
-        prims.qk_src_md = dnnl::memory::desc(
-            {num_heads, q_len, head_dim}, dnnl::memory::data_type::bf16,
-            dnnl::memory::format_tag::abc);
-        prims.qk_w_md = dnnl::memory::desc(
-            {num_heads, head_dim, kv_len}, dnnl::memory::data_type::bf16,
-            dnnl::memory::format_tag::abc);
-        prims.qk_dst_md = dnnl::memory::desc(
-            {num_heads, q_len, kv_len}, dnnl::memory::data_type::f32,
-            dnnl::memory::format_tag::abc);
-        prims.pv_src_md = dnnl::memory::desc(
-            {num_heads, q_len, kv_len}, dnnl::memory::data_type::bf16,
-            dnnl::memory::format_tag::abc);
-        prims.pv_w_md = dnnl::memory::desc(
-            {num_heads, kv_len, head_dim}, dnnl::memory::data_type::bf16,
-            dnnl::memory::format_tag::abc);
-        prims.pv_dst_md = dnnl::memory::desc(
-            {num_heads, q_len, head_dim}, dnnl::memory::data_type::bf16,
-            dnnl::memory::format_tag::abc);
-
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        auto qk_pd = dnnl::matmul::primitive_desc(
-            ctx.engine(), prims.qk_src_md, prims.qk_w_md, prims.qk_dst_md, attr);
-        prims.qk_prim = dnnl::matmul(qk_pd);
-        prims.qk_scratch_md = qk_pd.scratchpad_desc();
-        auto pv_pd = dnnl::matmul::primitive_desc(
-            ctx.engine(), prims.pv_src_md, prims.pv_w_md, prims.pv_dst_md, attr);
-        prims.pv_prim = dnnl::matmul(pv_pd);
-        prims.pv_scratch_md = pv_pd.scratchpad_desc();
         entry = cache.emplace(key, std::move(prims)).first;
     }
     auto& prims = entry->second;
 
     Tensor expanded_q = Tensor::view(
         ctx, prims.expanded_q.data(), {num_heads, q_len, head_dim},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     Tensor expanded_k = Tensor::view(
-        ctx, prims.expanded_k.data(), {num_heads, head_dim, kv_len},
-        dnnl::memory::data_type::bf16);
+        ctx, prims.expanded_k.data(), {num_heads, kv_len, head_dim},
+        aila::DType::bf16);
     Tensor expanded_v = Tensor::view(
         ctx, prims.expanded_v.data(), {num_heads, kv_len, head_dim},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     Tensor probs_bf16 = Tensor::view(
         ctx, prims.probs_bf16.data(), {num_heads, q_len, kv_len},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     Tensor attn_tmp = Tensor::view(
         ctx, prims.attn_tmp.data(), {num_heads, q_len, head_dim},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     AILA_LOG_DEBUG("[Attn] buffers q=%d t=%d h=%d kv=%d d=%d", q_len, kv_len,
                    num_heads, num_kv_heads, head_dim);
 
@@ -6031,11 +6005,9 @@ void attention_prefill_masked(Context& ctx,
     ctx.queue().parallel_for(
         sycl::range<1>(static_cast<size_t>(num_heads) * q_len * head_dim),
         [=](sycl::id<1> idx) {
-            const int total = num_heads * q_len * head_dim;
             const int d = static_cast<int>(idx[0]) % head_dim;
             const int qq = (static_cast<int>(idx[0]) / head_dim) % q_len;
             const int h = static_cast<int>(idx[0]) / (head_dim * q_len);
-            (void)total;
             const int src_q = qq * (num_heads * head_dim) + h * head_dim + d;
             eq_ptr[(static_cast<size_t>(h) * q_len + qq) * head_dim + d] =
                 q_ptr[src_q];
@@ -6048,24 +6020,17 @@ void attention_prefill_masked(Context& ctx,
             const int h = static_cast<int>(idx[0]) / (head_dim * kv_len);
             const int kv_h = h / groups;
             const int src_idx = t * kv_dim + kv_h * head_dim + d;
-            ek_ptr[(static_cast<size_t>(h) * head_dim + d) * kv_len + t] =
-                k_ptr[src_idx];
+            ek_ptr[idx[0]] = k_ptr[src_idx];
             ev_ptr[idx[0]] = v_ptr[src_idx];
         });
     AILA_LOG_DEBUG("[Attn] expand submitted");
 
-    AILA_LOG_DEBUG("[Attn] prims ready");
-
-    dnnl::memory q_mem = expanded_q.make_dnnl_memory(prims.qk_src_md);
-    dnnl::memory k_mem = expanded_k.make_dnnl_memory(prims.qk_w_md);
-    dnnl::memory scores_mem = scores_buf.make_dnnl_memory(prims.qk_dst_md);
-    std::unordered_map<int, dnnl::memory> qk_args{
-        {DNNL_ARG_SRC, q_mem}, {DNNL_ARG_WEIGHTS, k_mem}, {DNNL_ARG_DST, scores_mem}};
-    if (prims.qk_scratch_md.get_size()) {
-        qk_args[DNNL_ARG_SCRATCHPAD] = ctx.scratchpad_memory(prims.qk_scratch_md);
-    }
-    prims.qk_prim.execute(ctx.stream(), qk_args);
-    AILA_LOG_DEBUG("[Attn] qk executed");
+    aurex::bmm_bf16(ctx.aurex(),
+                    aila::aurex_bridge::to_tensor_view(expanded_q),
+                    aila::aurex_bridge::to_tensor_view(expanded_k),
+                    aila::aurex_bridge::to_tensor_view(probs_bf16),
+                    /*trans_b=*/true);
+    AILA_LOG_DEBUG("[Attn] qk executed via Aurex bmm_bf16");
 
     float* scores_ptr = static_cast<float*>(scores_buf.data());
     const float* mask_ptr = static_cast<const float*>(mask.data());
@@ -6077,17 +6042,14 @@ void attention_prefill_masked(Context& ctx,
         [=](sycl::id<1> idx) {
             const int h = static_cast<int>(idx[0]) / q_len;
             const int q = static_cast<int>(idx[0]) % q_len;
-            float* row = scores_ptr +
-                         (static_cast<size_t>(h) * q_len + q) * kv_len;
+            const size_t row_off = (static_cast<size_t>(h) * q_len + q) * kv_len;
+            float* row = scores_ptr + row_off;
+            bf16* prow = probs_ptr + row_off;
             const float* mrow = mask_ptr + static_cast<size_t>(q) * kv_len;
 
             float max_score = -1.0e30f;
             for (int t = 0; t < kv_len; ++t) {
-                // torch.matmul(bf16, bf16) returns bf16 in the trusted
-                // DiffusionGemma implementation. oneDNN accumulates into our
-                // f32 destination, so explicitly apply the observable bf16
-                // output rounding before the fp32 softmax.
-                const float s = static_cast<float>(bf16(row[t])) + mrow[t];
+                const float s = static_cast<float>(prow[t]) + mrow[t];
                 row[t] = s;
                 max_score = std::max(max_score, s);
             }
@@ -6096,24 +6058,18 @@ void attention_prefill_masked(Context& ctx,
                 sum += std::exp(row[t] - max_score);
             }
             const float inv_sum = 1.0f / sum;
-            bf16* prow = probs_ptr +
-                         (static_cast<size_t>(h) * q_len + q) * kv_len;
             for (int t = 0; t < kv_len; ++t) {
                 prow[t] = bf16(std::exp(row[t] - max_score) * inv_sum);
             }
         });
     AILA_LOG_DEBUG("[Attn] softmax submitted");
 
-    dnnl::memory probs_mem = probs_bf16.make_dnnl_memory(prims.pv_src_md);
-    dnnl::memory v_mem = expanded_v.make_dnnl_memory(prims.pv_w_md);
-    dnnl::memory attn_mem = attn_tmp.make_dnnl_memory(prims.pv_dst_md);
-    std::unordered_map<int, dnnl::memory> pv_args{
-        {DNNL_ARG_SRC, probs_mem}, {DNNL_ARG_WEIGHTS, v_mem}, {DNNL_ARG_DST, attn_mem}};
-    if (prims.pv_scratch_md.get_size()) {
-        pv_args[DNNL_ARG_SCRATCHPAD] = ctx.scratchpad_memory(prims.pv_scratch_md);
-    }
-    prims.pv_prim.execute(ctx.stream(), pv_args);
-    AILA_LOG_DEBUG("[Attn] pv executed");
+    aurex::bmm_bf16(ctx.aurex(),
+                    aila::aurex_bridge::to_tensor_view(probs_bf16),
+                    aila::aurex_bridge::to_tensor_view(expanded_v),
+                    aila::aurex_bridge::to_tensor_view(attn_tmp),
+                    /*trans_b=*/false);
+    AILA_LOG_DEBUG("[Attn] pv executed via Aurex bmm_bf16");
 
     bf16* attn_ptr = static_cast<bf16*>(attn_tmp.data());
     bf16* out_ptr = static_cast<bf16*>(output.data());

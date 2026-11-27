@@ -56,7 +56,7 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         embedFc_ = Allocate(1, 2560);
         hiddenNorm_ = Allocate(4, 2560);
         draftH_ = Allocate(kMtpExpertsPerStep, kMtpIntermediate);
-        draftDown_ = Allocate(kMtpExpertsPerStep, kMtpHidden, dnnl::memory::data_type::f32);
+        draftDown_ = Allocate(kMtpExpertsPerStep, kMtpHidden, aila::DType::f32);
         hostEmbed_ = static_cast<bf16*>(ctx_.alloc_host(
             static_cast<size_t>(kMtpHostEmbedRing) * static_cast<size_t>(kMtpHidden) * sizeof(bf16)));
         embeddingTable_ = (target_.embed_host_.valid() && target_.embed_host_.dtype == DT_BF16)
@@ -110,7 +110,7 @@ void Qwen4ExpMtpDraft::Require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-Tensor Qwen4ExpMtpDraft::Allocate(int rows, int cols, dnnl::memory::data_type type) {
+Tensor Qwen4ExpMtpDraft::Allocate(int rows, int cols, aila::DType type) {
     return Tensor::allocate(ctx_, {rows, cols}, type);
 }
 
@@ -127,7 +127,7 @@ Tensor* Qwen4ExpMtpDraft::Norm(const std::string& name, bool addOneBf16) {
     } else {
         std::vector<float> f(src.size());
         std::transform(src.begin(), src.end(), f.begin(), [](bf16 x) { return float(x); });
-        auto t = Allocate(1, int(f.size()), dnnl::memory::data_type::f32);
+        auto t = Allocate(1, int(f.size()), aila::DType::f32);
         ctx_.memcpy_h2d(t.data(), f.data(), f.size() * sizeof(float));
         weights_.put(name, std::move(t));
     }
@@ -421,8 +421,8 @@ std::unique_ptr<Qwen4ExpMtpDraft::State> Qwen4ExpMtpDraft::CreateState(int capac
     Require(capacity > 0 && capacity <= target_.max_seq_len(),
             "MTP draft capacity exceeds the target sequence budget");
     auto state = std::make_unique<State>();
-    state->cache.k = Tensor::allocate(ctx_, {2, capacity, 256}, dnnl::memory::data_type::bf16);
-    state->cache.v = Tensor::allocate(ctx_, {2, capacity, 256}, dnnl::memory::data_type::bf16);
+    state->cache.k = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
+    state->cache.v = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
     state->cache.indexer_k = Allocate(capacity, 128);
     state->cache.indexer_compressed_k = Allocate(std::max(1, capacity / 4), 128);
     state->cache.num_compressed_blocks = 0;

@@ -28,7 +28,7 @@ void test_grouped_xmx_kernel() {
     for (size_t i = 0; i < nested_am.size(); ++i) nested_am[i] = .02f + .001f * float(i);
     for (size_t i = 0; i < am.size(); ++i) am[i] = nqmap[codes[i]] * nested_am[i / 32] + 0.01f;
     for (auto& v : x) v = bf16((int(rng() % 1000) - 500) / 500.f);
-    auto bytes = [&](size_t n) { return Tensor::allocate(ctx, {int64_t(n)}, dnnl::memory::data_type::u8); };
+    auto bytes = [&](size_t n) { return Tensor::allocate(ctx, {int64_t(n)}, aila::DType::u8); };
     auto pd = bytes(packed.size()), cd = bytes(codes.size()), ad = bytes(am.size() * 4);
     auto nd = bytes(nested_am.size() * 4), nqd = bytes(256 * 4), qd = bytes(16 * 4), xd = bytes(x.size() * 2);
     ctx.memcpy_h2d(cd.data(), codes.data(), codes.size());
@@ -133,7 +133,7 @@ struct X3ProbeScratch {
     Context& ctx;
     Tensor slots, tokens, ranks, tiles, h, down;
     explicit X3ProbeScratch(Context& c) : ctx(c) {
-        const auto bytes = [&](size_t n) { return Tensor::allocate(ctx, {int64_t(n)}, dnnl::memory::data_type::u8); };
+        const auto bytes = [&](size_t n) { return Tensor::allocate(ctx, {int64_t(n)}, aila::DType::u8); };
         slots = bytes(2560 * sizeof(ops::MoeExpertSlotDev));
         tokens = bytes(2560 * 4); ranks = bytes(2560 * 4);
         tiles = bytes(2560 * sizeof(ops::MoeExpertTile));
@@ -274,7 +274,7 @@ void test_grouped_xmx_model(const std::string& directory) {
     auto longIds = tokenizer.encode(longText); longIds.resize(256);
     auto targets = tokenizer.encode("The horizon ignites with a soft, amber glow, piercing the lingering indigo of the pre-dawn sky. Gentle waves ripple beneath the emerging light, their crests catching the first golden rays like scattered diamonds. As the sun breaches the horizon, the sea shines.");
     expect(targets.size() >= 48, "X3 continuation too short"); targets.resize(48);
-    Tensor tokenBuffer = Tensor::allocate(ctx, {512}, dnnl::memory::data_type::s32);
+    Tensor tokenBuffer = Tensor::allocate(ctx, {512}, aila::DType::s32);
     using Clock = std::chrono::steady_clock;
     struct Run { double prefill = 0, total = 0; uint64_t acts = 0; std::vector<std::vector<float>> logits; };
     const bool micro = aila::env::read_int("AILA_Q4E_DEMAND_MICROBATCH", 0) > 0;

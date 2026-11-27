@@ -269,7 +269,7 @@ Qwen4ExpBnb4Backend::Session::Session(
     if (graph_gdn_state_enabled_) {
         gdn_conv_heads_dev_ = Tensor::allocate(
             ctx, {48, ops::delta_net_conv_head_device_slots},
-            dnnl::memory::data_type::s32);
+            aila::DType::s32);
         gdn_conv_heads_host_.assign(48 * ops::delta_net_conv_head_device_slots, 0);
         ctx.queue().memset(gdn_conv_heads_dev_.data(), 0,
                            gdn_conv_heads_dev_.size_bytes());
@@ -279,11 +279,11 @@ Qwen4ExpBnb4Backend::Session::Session(
         bool is_linear = ((i + 1) % 4 != 0);
         auto& cache = layerCaches_[i];
         if (is_linear) {
-            cache.linear_state = Tensor::allocate(ctx, {48, 128, 128}, dnnl::memory::data_type::f32);
+            cache.linear_state = Tensor::allocate(ctx, {48, 128, 128}, aila::DType::f32);
             ctx.queue().memset(cache.linear_state.data(), 0, cache.linear_state.size_bytes());
             cache.host_linear_state.assign(48 * 128 * 128, 0.0f);
 
-            cache.linear_conv_state = Tensor::allocate(ctx, {3, 10240}, dnnl::memory::data_type::f32);
+            cache.linear_conv_state = Tensor::allocate(ctx, {3, 10240}, aila::DType::f32);
             ctx.queue().memset(cache.linear_conv_state.data(), 0, cache.linear_conv_state.size_bytes());
             cache.host_linear_conv_state.assign(3 * 10240, 0.0f);
             cache.linear_conv_head = 0;
@@ -294,8 +294,8 @@ Qwen4ExpBnb4Backend::Session::Session(
                     i * ops::delta_net_conv_head_device_slots;
             }
         } else {
-            const auto kv_dtype = int8_kv ? dnnl::memory::data_type::s8
-                                          : dnnl::memory::data_type::bf16;
+            const auto kv_dtype = int8_kv ? aila::DType::s8
+                                          : aila::DType::bf16;
             const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(
                 capacity, kvStreamResidentTokens, int8_kv ? 1 : 2);
             if (kv_stream_plan.enabled) {
@@ -317,27 +317,27 @@ Qwen4ExpBnb4Backend::Session::Session(
                 cache.kv_host_total_segments = total_segs;
                 cache.kv_host_last_segment_tokens = capacity - (total_segs - 1) * seg_tokens;
                 if (int8_kv) {
-                    cache.k_scale = Tensor::allocate(ctx, {2, slot_tokens}, dnnl::memory::data_type::f32);
-                    cache.v_scale = Tensor::allocate(ctx, {2, slot_tokens}, dnnl::memory::data_type::f32);
+                    cache.k_scale = Tensor::allocate(ctx, {2, slot_tokens}, aila::DType::f32);
+                    cache.v_scale = Tensor::allocate(ctx, {2, slot_tokens}, aila::DType::f32);
                 }
                 ops::qsa_kv_stream_init_map(ctx, cache.kv_stream_map, capacity, kv_stream_plan.slotCount);
                 if (aila::env::read_flag("AILA_QSA_COMPRESSED_K", true)) {
                     cache.indexer_k_tail_only = true;
-                    cache.indexer_k = Tensor::allocate(ctx, {8, 128}, dnnl::memory::data_type::bf16);
+                    cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
                 } else {
-                    cache.indexer_k = Tensor::allocate_host(ctx, {capacity, 128}, dnnl::memory::data_type::bf16);
+                    cache.indexer_k = Tensor::allocate_host(ctx, {capacity, 128}, aila::DType::bf16);
                 }
             } else {
                 cache.k = Tensor::allocate(ctx, {2, capacity, 256}, kv_dtype);
                 cache.v = Tensor::allocate(ctx, {2, capacity, 256}, kv_dtype);
                 if (int8_kv) {
-                    cache.k_scale = Tensor::allocate(ctx, {2, capacity}, dnnl::memory::data_type::f32);
-                    cache.v_scale = Tensor::allocate(ctx, {2, capacity}, dnnl::memory::data_type::f32);
+                    cache.k_scale = Tensor::allocate(ctx, {2, capacity}, aila::DType::f32);
+                    cache.v_scale = Tensor::allocate(ctx, {2, capacity}, aila::DType::f32);
                 }
-                cache.indexer_k = Tensor::allocate(ctx, {capacity, 128}, dnnl::memory::data_type::bf16);
+                cache.indexer_k = Tensor::allocate(ctx, {capacity, 128}, aila::DType::bf16);
             }
             const int max_blocks = std::max(1, capacity / 4);
-            cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, dnnl::memory::data_type::bf16);
+            cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, aila::DType::bf16);
             cache.num_compressed_blocks = 0;
         }
     }
@@ -350,8 +350,8 @@ void Qwen4ExpBnb4Backend::Session::EnsureKvHostCapacity(Context& ctx, int requir
     int max_covered = capacity_;
     for (auto& cache : layerCaches_) {
         if (!cache.kv_stream_enabled) continue;
-        const auto kv_dtype = kv_host_int8_ ? dnnl::memory::data_type::s8
-                                            : dnnl::memory::data_type::bf16;
+        const auto kv_dtype = kv_host_int8_ ? aila::DType::s8
+                                            : aila::DType::bf16;
         const int seg_tokens = cache.kv_host_segment_tokens;
         const int total_segs = cache.kv_host_total_segments;
         const int target_segs = std::min(total_segs, (needed + seg_tokens - 1) / seg_tokens);
@@ -361,8 +361,8 @@ void Qwen4ExpBnb4Backend::Session::EnsureKvHostCapacity(Context& ctx, int requir
             cache.host_k_segs.push_back(Tensor::allocate_host(ctx, {2, rows, 256}, kv_dtype));
             cache.host_v_segs.push_back(Tensor::allocate_host(ctx, {2, rows, 256}, kv_dtype));
             if (kv_host_int8_) {
-                Tensor ks = Tensor::allocate_host(ctx, {2, rows}, dnnl::memory::data_type::f32);
-                Tensor vs = Tensor::allocate_host(ctx, {2, rows}, dnnl::memory::data_type::f32);
+                Tensor ks = Tensor::allocate_host(ctx, {2, rows}, aila::DType::f32);
+                Tensor vs = Tensor::allocate_host(ctx, {2, rows}, aila::DType::f32);
                 std::memset(ks.data(), 0, ks.size_bytes());
                 std::memset(vs.data(), 0, vs.size_bytes());
                 cache.host_k_scale_segs.push_back(std::move(ks));
@@ -588,9 +588,9 @@ void Qwen4ExpBnb4Backend::PrepareDecodeVerification(Context& ctx) {
     // arena verifier consumes these; ordinary decode never touches them.
     const int top_k = cfg_.num_experts_per_tok;
     if (!verify_down_.valid())
-        verify_down_ = Tensor::allocate(ctx, {4LL * top_k * hidden_size_}, dnnl::memory::data_type::f32);
+        verify_down_ = Tensor::allocate(ctx, {4LL * top_k * hidden_size_}, aila::DType::f32);
     if (!verify_weights_.valid())
-        verify_weights_ = Tensor::allocate(ctx, {4LL * top_k}, dnnl::memory::data_type::f32);
+        verify_weights_ = Tensor::allocate(ctx, {4LL * top_k}, aila::DType::f32);
 }
 
 void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {
@@ -767,7 +767,7 @@ bool Qwen4ExpBnb4Backend::load(
             weights.upload(name, ctx);
         }
         Tensor& src = weights.get(name);
-        if (src.dtype() == dnnl::memory::data_type::f32) {
+        if (src.dtype() == aila::DType::f32) {
             return &src;
         }
         size_t n = static_cast<size_t>(src.numel());
@@ -777,7 +777,7 @@ bool Qwen4ExpBnb4Backend::load(
         for (size_t i = 0; i < n; ++i) {
             host_f32[i] = static_cast<float>(host_bf16[i]);
         }
-        Tensor dst = Tensor::allocate(ctx, src.shape(), dnnl::memory::data_type::f32);
+        Tensor dst = Tensor::allocate(ctx, src.shape(), aila::DType::f32);
         ctx.memcpy_h2d(dst.data(), host_f32.data(), n * sizeof(float));
         weights.replace(name, std::move(dst));
         return &weights.get(name);
@@ -795,7 +795,7 @@ bool Qwen4ExpBnb4Backend::load(
         for (size_t i = 0; i < n; ++i) {
             host[i] = bf16(static_cast<float>(host[i]) + 1.0f);
         }
-        Tensor dst = Tensor::allocate(ctx, src.shape(), dnnl::memory::data_type::bf16);
+        Tensor dst = Tensor::allocate(ctx, src.shape(), aila::DType::bf16);
         ctx.memcpy_h2d(dst.data(), host.data(), n * sizeof(bf16));
         weights.replace(name, std::move(dst));
         return &weights.get(name);
@@ -819,15 +819,15 @@ bool Qwen4ExpBnb4Backend::load(
         ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
     Tensor& raw_lm_head = weights.upload("lm_head.weight", ctx);
     if (use_q8_head) {
-        if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != dnnl::memory::data_type::bf16 ||
+        if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
             raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
             throw std::runtime_error("Qwen4Exp Q8 head requires raw BF16 [248320,2560] in model Context");
-        lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, dnnl::memory::data_type::u8);
-        lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, dnnl::memory::data_type::f32);
+        lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::u8);
+        lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
         // Four activation rows so multi-row verification (rows 2..4) quantizes
         // every row in one pass instead of reusing one row's scratch.
-        lm_head_q8_input_ = Tensor::allocate(ctx, {4 * hidden_size_}, dnnl::memory::data_type::u8);
-        lm_head_q8_input_scale_ = Tensor::allocate(ctx, {4 * (hidden_size_ / 64)}, dnnl::memory::data_type::f32);
+        lm_head_q8_input_ = Tensor::allocate(ctx, {4 * hidden_size_}, aila::DType::u8);
+        lm_head_q8_input_scale_ = Tensor::allocate(ctx, {4 * (hidden_size_ / 64)}, aila::DType::f32);
         ops::quantize_bf16_weights_q8_64(ctx, raw_lm_head, lm_head_q8_weight_, lm_head_q8_scale_);
         ctx.synchronize(); // Raw BF16 cannot be freed until conversion drains.
         weights.erase("lm_head.weight"); // Keeps host mmap; no transposed BF16 or oneDNN head.
@@ -840,7 +840,7 @@ bool Qwen4ExpBnb4Backend::load(
                 lm_head_q8_weight_.size_bytes() - lm_head_q8_scale_.size_bytes()));
     } else {
         if (s_lm_head_q8) AILA_LOG_DEBUG("[Q4E LM Head Q8 Load] requested=1 actual_enabled=0 unsupported_shape_or_context=1");
-        lm_head_weight_transposed_ = Tensor::allocate(ctx, {hidden_size_, cfg_.vocab_size}, dnnl::memory::data_type::bf16);
+        lm_head_weight_transposed_ = Tensor::allocate(ctx, {hidden_size_, cfg_.vocab_size}, aila::DType::bf16);
         ops::transpose(ctx, raw_lm_head, lm_head_weight_transposed_);
         ctx.synchronize();
         weights.erase("lm_head.weight");
@@ -1360,8 +1360,8 @@ bool Qwen4ExpBnb4Backend::load(
         if (error_message) *error_message = "Resident decode currently supports GPU-only mode 0/1/2";
         return false;
     }
-    resident_down_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, hidden_size_}, dnnl::memory::data_type::f32);
-    resident_weights_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok}, dnnl::memory::data_type::f32);
+    resident_down_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, hidden_size_}, aila::DType::f32);
+    resident_weights_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok}, aila::DType::f32);
     AILA_LOG_DEBUG("[Q4E ResidentDecode] mode=%d adaptive_pipeline=1", resident_decode_mode_);
     expert_executor_.init(ctx,1,cfg_.num_experts_per_tok,hidden_size_,cfg_.moe_intermediate_size);
     expert_executor_.set_copy_queue(copy_q_.get());
@@ -1373,8 +1373,8 @@ bool Qwen4ExpBnb4Backend::load(
         if (layer.is_linear || !layer.index_k_norm_weight) continue;
         const int k_dim = cfg_.indexer_kv_heads * cfg_.indexer_head_dim;
         const int ratio = cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4;
-        Tensor dummy_k = Tensor::allocate(ctx, {ratio, k_dim}, dnnl::memory::data_type::bf16);
-        Tensor dummy_compressed = Tensor::allocate(ctx, {1, k_dim}, dnnl::memory::data_type::bf16);
+        Tensor dummy_k = Tensor::allocate(ctx, {ratio, k_dim}, aila::DType::bf16);
+        Tensor dummy_compressed = Tensor::allocate(ctx, {1, k_dim}, aila::DType::bf16);
         ctx.queue().memset(dummy_k.data(), 0, static_cast<size_t>(ratio) * k_dim * sizeof(bf16));
         ops::qsa_compress_key_blocks(ctx, dummy_k, *layer.index_k_norm_weight, dummy_compressed,
                                      0, 1, cfg_.rope.rope_theta, false, nullptr, nullptr, nullptr,
@@ -1435,9 +1435,9 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const int down_rows = moe_compact_tile_ ? std::max(moe_compact_tile_, std::min(cap,4)*cfg_.num_experts_per_tok)
                                              : cap*cfg_.num_experts_per_tok;
     if (moe_compact_tile_) {
-        buf_.moe_window_sum = Tensor::allocate(ctx,{int64_t(cap)*hidden_size_*int64_t(sizeof(int64_t))},dnnl::memory::data_type::u8);
-        if(!buf_.moe_compact_invalid.valid())buf_.moe_compact_invalid=Tensor::allocate(ctx,{1},dnnl::memory::data_type::s32);
-        buf_.moe_inverse_map = Tensor::allocate(ctx,{cap,cfg_.num_experts_per_tok},dnnl::memory::data_type::s32);
+        buf_.moe_window_sum = Tensor::allocate(ctx,{int64_t(cap)*hidden_size_*int64_t(sizeof(int64_t))},aila::DType::u8);
+        if(!buf_.moe_compact_invalid.valid())buf_.moe_compact_invalid=Tensor::allocate(ctx,{1},aila::DType::s32);
+        buf_.moe_inverse_map = Tensor::allocate(ctx,{cap,cfg_.num_experts_per_tok},aila::DType::s32);
     } else { buf_.moe_window_sum=Tensor{};buf_.moe_inverse_map=Tensor{}; }
     const auto align256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
     const bool alias_prefill_phases = s_phase_scratch && cap > 64;
@@ -1512,29 +1512,29 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
             alias_prefill_phases ? hc_phase_bytes : 0,
             alias_prefill_phases ? (qsa_base_bytes + qsa_tail_bytes + qsa_stage_tail_bytes) : 0};
         size_t peak=0,total=0;for(size_t n:bytes){peak=std::max(peak,n);total+=n;}
-        buf_.phase_scratch=Tensor::allocate(ctx,{int64_t(peak)},dnnl::memory::data_type::u8);
+        buf_.phase_scratch=Tensor::allocate(ctx,{int64_t(peak)},aila::DType::u8);
         AILA_LOG_DEBUG("[Q4E PhaseScratch] cap=%d bytes=%zu separate_bytes=%zu saved_bytes=%zu",
             cap,peak,total,total-peak);
     }
-    auto phase = [&](const std::vector<int64_t>& shape,dnnl::memory::data_type type) {
+    auto phase = [&](const std::vector<int64_t>& shape,aila::DType type) {
         return s_phase_scratch ? Tensor::view(ctx,buf_.phase_scratch.data(),shape,type)
                                : Tensor::allocate(ctx,shape,type);
     };
-    auto phase_at = [&](size_t byte_offset, const std::vector<int64_t>& shape, dnnl::memory::data_type type) {
+    auto phase_at = [&](size_t byte_offset, const std::vector<int64_t>& shape, aila::DType type) {
         return alias_prefill_phases
             ? Tensor::view(ctx, buf_.phase_scratch.data_as<uint8_t>() + byte_offset, shape, type)
             : Tensor::allocate(ctx, shape, type);
     };
 
-    buf_.hidden4 = Tensor::allocate(ctx, {cap, 10240}, dnnl::memory::data_type::bf16);
-    buf_.hc_N = phase_at(0, {cap, 10240}, dnnl::memory::data_type::bf16);
-    buf_.hc_mix_down = phase_at(hc_n_bytes, {cap, 320}, dnnl::memory::data_type::bf16);
-    buf_.hc_mix_up = phase_at(hc_n_bytes + hc_down_bytes, {cap, 10240}, dnnl::memory::data_type::bf16);
-    buf_.hc_inject_buf = Tensor::allocate(ctx, {cap, 4}, dnnl::memory::data_type::bf16);
-    buf_.hc_inject_f32 = Tensor::allocate(ctx, {cap, 4}, dnnl::memory::data_type::f32);
-    buf_.hc_inject_prev_f32 = Tensor::allocate(ctx, {cap, 4}, dnnl::memory::data_type::f32);
-    buf_.x = Tensor::allocate(ctx, {cap, hidden_size_}, dnnl::memory::data_type::bf16);
-    buf_.y = Tensor::allocate(ctx, {cap, hidden_size_}, dnnl::memory::data_type::bf16);
+    buf_.hidden4 = Tensor::allocate(ctx, {cap, 10240}, aila::DType::bf16);
+    buf_.hc_N = phase_at(0, {cap, 10240}, aila::DType::bf16);
+    buf_.hc_mix_down = phase_at(hc_n_bytes, {cap, 320}, aila::DType::bf16);
+    buf_.hc_mix_up = phase_at(hc_n_bytes + hc_down_bytes, {cap, 10240}, aila::DType::bf16);
+    buf_.hc_inject_buf = Tensor::allocate(ctx, {cap, 4}, aila::DType::bf16);
+    buf_.hc_inject_f32 = Tensor::allocate(ctx, {cap, 4}, aila::DType::f32);
+    buf_.hc_inject_prev_f32 = Tensor::allocate(ctx, {cap, 4}, aila::DType::f32);
+    buf_.x = Tensor::allocate(ctx, {cap, hidden_size_}, aila::DType::bf16);
+    buf_.y = Tensor::allocate(ctx, {cap, hidden_size_}, aila::DType::bf16);
 
     // Full Attention buffers
     const size_t off_qsa_q = qsa_base_bytes;
@@ -1543,19 +1543,19 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const size_t off_qsa_v = off_qsa_k + qsa_k_bytes;
     const size_t off_qsa_idx_qk = off_qsa_v + qsa_v_bytes;
     const size_t off_qsa_idx_q = off_qsa_idx_qk + qsa_idx_qk_bytes;
-    buf_.full_qkv = phase({attn_cap, full_fused_qkv_dim_}, dnnl::memory::data_type::bf16);
-    buf_.q = phase_at(off_qsa_q, {attn_cap, full_q_dim_}, dnnl::memory::data_type::bf16);
-    buf_.z = phase_at(off_qsa_z, {attn_cap, full_q_dim_}, dnnl::memory::data_type::bf16);
-    buf_.k = phase_at(off_qsa_k, {attn_cap, full_kv_dim_}, dnnl::memory::data_type::bf16);
-    buf_.v = phase_at(off_qsa_v, {attn_cap, full_kv_dim_}, dnnl::memory::data_type::bf16);
-    buf_.attn_out = Tensor::allocate(ctx, {attn_cap, full_q_dim_}, dnnl::memory::data_type::bf16);
+    buf_.full_qkv = phase({attn_cap, full_fused_qkv_dim_}, aila::DType::bf16);
+    buf_.q = phase_at(off_qsa_q, {attn_cap, full_q_dim_}, aila::DType::bf16);
+    buf_.z = phase_at(off_qsa_z, {attn_cap, full_q_dim_}, aila::DType::bf16);
+    buf_.k = phase_at(off_qsa_k, {attn_cap, full_kv_dim_}, aila::DType::bf16);
+    buf_.v = phase_at(off_qsa_v, {attn_cap, full_kv_dim_}, aila::DType::bf16);
+    buf_.attn_out = Tensor::allocate(ctx, {attn_cap, full_q_dim_}, aila::DType::bf16);
     const bool has_qsa_buf = layers_.size() > 3 && layers_[3].index_qk_weight != nullptr;
     const int buf_comp_ratio = cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4;
     const int buf_block_topk = (cfg_.indexer_budget > 0 ? cfg_.indexer_budget : 2048) / buf_comp_ratio;
     const int decode_scores_cap = has_qsa_buf
         ? std::min(max_seq_len_, std::max(4096, buf_block_topk * buf_comp_ratio + 128))
         : max_seq_len_;
-    buf_.decode_scores = Tensor::allocate(ctx, {full_q_heads_, decode_scores_cap}, dnnl::memory::data_type::f32);
+    buf_.decode_scores = Tensor::allocate(ctx, {full_q_heads_, decode_scores_cap}, aila::DType::f32);
     constexpr int kDecodeExactTile = 128;
     const int partial_stride = (full_head_dim_ == 256) ? 272 : 144;
     const int max_tiles = has_qsa_buf
@@ -1564,26 +1564,26 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     buf_.decode_attn_partials = Tensor::allocate(
         ctx,
         {(int64_t)full_q_heads_, (int64_t)max_tiles, (int64_t)partial_stride},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     // D1: Limit dense attention scratchpads to the maximum dense prefill length (2052).
     // Prefill exceeding this threshold runs sparse QSA attention via decode_scores and
     // decode_attn_partials, eliminating the 6 GiB - 96 GiB incr_scores memory explosion.
-    buf_.scores = phase({full_q_heads_, dense_cap, dense_cap}, dnnl::memory::data_type::f32);
-    buf_.incr_scores = phase({full_q_heads_, dense_cap, dense_kv_cap}, dnnl::memory::data_type::f32);
+    buf_.scores = phase({full_q_heads_, dense_cap, dense_cap}, aila::DType::f32);
+    buf_.incr_scores = phase({full_q_heads_, dense_cap, dense_kv_cap}, aila::DType::f32);
 
     // QSA Indexer buffers (M2, A3, A4)
-    buf_.indexer_qk = phase_at(off_qsa_idx_qk, {attn_cap, indexer_out_dim}, dnnl::memory::data_type::bf16);
-    buf_.indexer_q = phase_at(off_qsa_idx_q, {attn_cap, indexer_q_dim}, dnnl::memory::data_type::bf16);
+    buf_.indexer_qk = phase_at(off_qsa_idx_qk, {attn_cap, indexer_out_dim}, aila::DType::bf16);
+    buf_.indexer_q = phase_at(off_qsa_idx_q, {attn_cap, indexer_q_dim}, aila::DType::bf16);
     if (kv_stream_plan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true)) {
-        buf_.indexer_k_stage = Tensor::allocate(ctx, {attn_cap + 4, cfg_.indexer_head_dim}, dnnl::memory::data_type::bf16);
+        buf_.indexer_k_stage = Tensor::allocate(ctx, {attn_cap + 4, cfg_.indexer_head_dim}, aila::DType::bf16);
     } else {
         buf_.indexer_k_stage = Tensor{};
     }
     const int max_complete_blocks = (max_seq_len_ + 3) / 4;
-    buf_.indexer_block_scores = Tensor::allocate(ctx, {max_complete_blocks}, dnnl::memory::data_type::f32);
-    buf_.indexer_active_tokens = Tensor::allocate(ctx, {std::max(max_seq_len_, cfg_.indexer_budget + cfg_.indexer_compress_ratio)}, dnnl::memory::data_type::s32);
+    buf_.indexer_block_scores = Tensor::allocate(ctx, {max_complete_blocks}, aila::DType::f32);
+    buf_.indexer_active_tokens = Tensor::allocate(ctx, {std::max(max_seq_len_, cfg_.indexer_budget + cfg_.indexer_compress_ratio)}, aila::DType::s32);
     const int block_topk = (cfg_.indexer_budget > 0 ? cfg_.indexer_budget : 2048) / (cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4);
-    buf_.indexer_active_blocks = Tensor::allocate(ctx, {block_topk + 4}, dnnl::memory::data_type::s32);
+    buf_.indexer_active_blocks = Tensor::allocate(ctx, {block_topk + 4}, aila::DType::s32);
     // Round 3 measurements on tools/prefill-bench.ps1 at 7878 tokens show the tile size is
     // worth real time because each tile is three kernel launches (block scores, top-k, sparse
     // attention) and a 64-row tile makes 123 launches per QSA layer:
@@ -1604,22 +1604,22 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         default_tile = std::clamp(static_cast<int>(s_qsa_logits_budget / row_bytes), 16, 1024);
     }
     qsa_query_tile_ = aila::env::read_int("AILA_QSA_QUERY_TILE", default_tile);
-    buf_.qsa_tile_block_scores = Tensor::allocate(ctx, {qsa_query_tile_, max_complete_blocks}, dnnl::memory::data_type::f32);
+    buf_.qsa_tile_block_scores = Tensor::allocate(ctx, {qsa_query_tile_, max_complete_blocks}, aila::DType::f32);
     // The per-tile selector buffers are sized for the largest query tile the
     // prefill loop may derive from the score budget (<= 1024 rows), not just for
     // the configured tile: at long context the score fit shrinks the tile, but
     // the buffer row count must stay independent of that choice.
     const int max_qsa_tile_rows = std::max(qsa_query_tile_, 1024);
-    buf_.qsa_tile_active_blocks = Tensor::allocate(ctx, {max_qsa_tile_rows, block_topk + 4}, dnnl::memory::data_type::s32);
-    buf_.qsa_tile_valid_counts = Tensor::allocate(ctx, {max_qsa_tile_rows, 2}, dnnl::memory::data_type::s32);
+    buf_.qsa_tile_active_blocks = Tensor::allocate(ctx, {max_qsa_tile_rows, block_topk + 4}, aila::DType::s32);
+    buf_.qsa_tile_valid_counts = Tensor::allocate(ctx, {max_qsa_tile_rows, 2}, aila::DType::s32);
     if (kv_stream_plan.enabled && !buf_.qsa_resolved_blocks.valid()) {
-        buf_.qsa_resolved_blocks = Tensor::allocate(ctx, {4, block_topk + 4}, dnnl::memory::data_type::s32);
-        buf_.qsa_resolved_tail_indices = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::s32);
+        buf_.qsa_resolved_blocks = Tensor::allocate(ctx, {4, block_topk + 4}, aila::DType::s32);
+        buf_.qsa_resolved_tail_indices = Tensor::allocate(ctx, {16}, aila::DType::s32);
     }
 
 
     // Linear Attention buffers
-    buf_.linear_all = phase({attn_cap, linear_all_dim_}, dnnl::memory::data_type::bf16);
+    buf_.linear_all = phase({attn_cap, linear_all_dim_}, aila::DType::bf16);
     static const bool s_attention_nf4_q8 = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
     attentionNf4Q8Enabled_ = s_attention_nf4_q8;
     if (attentionNf4Q8Enabled_) {
@@ -1628,8 +1628,8 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         if (!buf_.attn_xq.valid() || buf_.attn_xq.numel() < quantized_capacity) {
             // Shared by successive decode projections on the in-order queue;
             // retain these fixed-size banks through prefill growth and trimming.
-            buf_.attn_xq = Tensor::allocate(ctx, {quantized_capacity}, dnnl::memory::data_type::u8);
-            buf_.attn_xs = Tensor::allocate(ctx, {quantized_capacity / 64}, dnnl::memory::data_type::f32);
+            buf_.attn_xq = Tensor::allocate(ctx, {quantized_capacity}, aila::DType::u8);
+            buf_.attn_xs = Tensor::allocate(ctx, {quantized_capacity / 64}, aila::DType::f32);
         }
     }
     if (gdn_chunk_mode_ > 0 && grouped_xmx_supported_) {
@@ -1652,7 +1652,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const size_t off_sh_gu = off_moe_h + moe_h_bytes;
     const size_t off_sh_in = off_sh_gu + moe_sh_gu_bytes;
     const size_t off_sh_out = off_sh_in + moe_sh_in_bytes;
-    buf_.router_scores = phase_at(off_router, {cap, 512}, dnnl::memory::data_type::bf16);
+    buf_.router_scores = phase_at(off_router, {cap, 512}, aila::DType::bf16);
     free_pinned_host_buffers();
     router_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(int)));
     router_host_weights_ = static_cast<float*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(float)));
@@ -1672,7 +1672,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         batch_slots_dev_ = static_cast<ops::MoeExpertSlotDev*>(
             ctx.alloc_device(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(ops::MoeExpertSlotDev)));
     }
-    buf_.moe_h = phase_at(off_moe_h, {cap, cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, dnnl::memory::data_type::bf16);
+    buf_.moe_h = phase_at(off_moe_h, {cap, cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, aila::DType::bf16);
     static const bool s_gpu_nf4_q8 = aila::env::read_flag("AILA_Q4E_GPU_NF4_Q8", false);
     moeFrontFusedGpu_ = ctx.queue().get_device().is_gpu();
     gpuNf4Q8Supported_ = s_gpu_nf4_q8 && hidden_size_ == 2560 && cfg_.moe_intermediate_size == 640 &&
@@ -1681,25 +1681,25 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     if (gpuNf4Q8Supported_ && !buf_.moe_x_q8.valid()) {
         // Independent of the prefill capacity: these tiny buffers persist through
         // prompt growth/trim and introduce no steady-state decode allocations.
-        buf_.moe_x_q8 = Tensor::allocate(ctx, {hidden_size_}, dnnl::memory::data_type::u8);
-        buf_.moe_x_q8_scale = Tensor::allocate(ctx, {hidden_size_ / 64}, dnnl::memory::data_type::f32);
-        buf_.moe_h_q8 = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, dnnl::memory::data_type::u8);
-        buf_.moe_h_q8_scale = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size / 64}, dnnl::memory::data_type::f32);
+        buf_.moe_x_q8 = Tensor::allocate(ctx, {hidden_size_}, aila::DType::u8);
+        buf_.moe_x_q8_scale = Tensor::allocate(ctx, {hidden_size_ / 64}, aila::DType::f32);
+        buf_.moe_h_q8 = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, aila::DType::u8);
+        buf_.moe_h_q8_scale = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size / 64}, aila::DType::f32);
     }
-    buf_.shared_gate_buf = Tensor::allocate(ctx, {cap, 1}, dnnl::memory::data_type::bf16);
-    buf_.shared_gate_up_buf = phase_at(off_sh_gu, {cap, 1280}, dnnl::memory::data_type::bf16);
-    buf_.shared_inter_buf = phase_at(off_sh_in, {cap, 640}, dnnl::memory::data_type::bf16);
-    buf_.shared_out_buf = phase_at(off_sh_out, {cap, hidden_size_}, dnnl::memory::data_type::bf16);
+    buf_.shared_gate_buf = Tensor::allocate(ctx, {cap, 1}, aila::DType::bf16);
+    buf_.shared_gate_up_buf = phase_at(off_sh_gu, {cap, 1280}, aila::DType::bf16);
+    buf_.shared_inter_buf = phase_at(off_sh_in, {cap, 640}, aila::DType::bf16);
+    buf_.shared_out_buf = phase_at(off_sh_out, {cap, hidden_size_}, aila::DType::bf16);
 
     if (s_expert_major) {
-        buf_.moe_down_acc = phase({down_rows, hidden_size_}, dnnl::memory::data_type::f32);
+        buf_.moe_down_acc = phase({down_rows, hidden_size_}, aila::DType::f32);
 
         expert_offsets_host_ = static_cast<int*>(ctx.alloc_host((cfg_.num_experts + 1) * sizeof(int)));
         expert_counts_host_ = static_cast<int*>(ctx.alloc_host(cfg_.num_experts * sizeof(int)));
         // At most one descriptor per activation, including every padded expert tail.
         expert_tiles_host_ = static_cast<ops::MoeExpertTile*>(ctx.alloc_host(
             static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(ops::MoeExpertTile)));
-        expert_tiles_dev_ = Tensor::allocate(ctx, {cap, cfg_.num_experts_per_tok, 2}, dnnl::memory::data_type::s32);
+        expert_tiles_dev_ = Tensor::allocate(ctx, {cap, cfg_.num_experts_per_tok, 2}, aila::DType::s32);
         expert_curr_pos_host_ = static_cast<int*>(ctx.alloc_host(cfg_.num_experts * sizeof(int)));
         expert_eight_pos_host_ = static_cast<int*>(ctx.alloc_host(cfg_.num_experts * sizeof(int)));
         expert_quad_pos_host_ = static_cast<int*>(ctx.alloc_host(cfg_.num_experts * sizeof(int)));
@@ -1783,7 +1783,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     }
 
     if (!buf_.logits.valid()) {
-        buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, dnnl::memory::data_type::bf16);
+        buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
     }
 
     runtime_seq_capacity_ = cap;
@@ -1890,10 +1890,10 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
             ctx.queue().memset(scratch, 0, out_off + out_bytes);
             Tensor warm_input = Tensor::view(ctx, scratch,
                 {int64_t(kWarmSeq), int64_t(projection->in_features())},
-                dnnl::memory::data_type::bf16);
+                aila::DType::bf16);
             Tensor warm_output = Tensor::view(ctx, scratch + out_off,
                 {int64_t(kWarmSeq), int64_t(projection->out_features())},
-                dnnl::memory::data_type::bf16);
+                aila::DType::bf16);
             projection->forward(ctx, linear_scratch_, warm_input, warm_output, kWarmSeq);
             ++dense_warmed;
         }
@@ -3848,8 +3848,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             !decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
             (count == 1 || (options.decode_verification && count >= 2 && count <= 4)) && !is_prefill &&
             hidden_size_ == 2560 && cfg_.num_experts == 512 && layer.router_w && layer.shared_expert_gate_w &&
-            layer.router_w->dtype() == dnnl::memory::data_type::bf16 &&
-            layer.shared_expert_gate_w->dtype() == dnnl::memory::data_type::bf16 &&
+            layer.router_w->dtype() == aila::DType::bf16 &&
+            layer.shared_expert_gate_w->dtype() == aila::DType::bf16 &&
             layer.router_w->numel() == int64_t(512) * hidden_size_ && layer.shared_expert_gate_w->numel() == hidden_size_;
         const bool fused_x_stagein = moe_front_fused && expert_executor_.cpu_overlap_enabled() &&
             expert_executor_.x_host_ptr() != nullptr && count <= expert_executor_.max_cpu_tokens();
@@ -4181,7 +4181,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             lastTokenLogits_ = Tensor::view(ctx, buf_.logits.data(), {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
         } else {
             if (buf_.logits.shape(0) < count) {
-                buf_.logits = Tensor::allocate(ctx, {count, cfg_.vocab_size}, dnnl::memory::data_type::bf16);
+                buf_.logits = Tensor::allocate(ctx, {count, cfg_.vocab_size}, aila::DType::bf16);
             }
             (void)ForwardLmHead(ctx, buf_.x, buf_.logits, count);
             lastTokenLogits_ = Tensor::view(ctx, buf_.logits.data(), {count, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
@@ -4696,7 +4696,7 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
 void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
     Context& ctx, int stageLen, bool int8Kv, bool sparsePrefill,
     Tensor& stageK, Tensor& stageV, Tensor& stageKScale, Tensor& stageVScale) {
-    const auto dtype = int8Kv ? dnnl::memory::data_type::s8 : dnnl::memory::data_type::bf16;
+    const auto dtype = int8Kv ? aila::DType::s8 : aila::DType::bf16;
     const size_t elemBytes = int8Kv ? 1u : sizeof(bf16);
     const size_t kvBytes = static_cast<size_t>(full_kv_heads_) * stageLen * full_head_dim_ * elemBytes;
     const size_t scaleBytes = int8Kv ? (static_cast<size_t>(full_kv_heads_) * stageLen * sizeof(float)) : 0u;
@@ -4711,8 +4711,8 @@ void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
             stageK = Tensor::view(ctx, base, {full_kv_heads_, stageLen, full_head_dim_}, dtype);
             stageV = Tensor::view(ctx, base + buf_.kv_stream_stage_v_offset, {full_kv_heads_, stageLen, full_head_dim_}, dtype);
             if (int8Kv) {
-                stageKScale = Tensor::view(ctx, base + buf_.kv_stream_stage_k_scale_offset, {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
-                stageVScale = Tensor::view(ctx, base + buf_.kv_stream_stage_v_scale_offset, {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
+                stageKScale = Tensor::view(ctx, base + buf_.kv_stream_stage_k_scale_offset, {full_kv_heads_, stageLen}, aila::DType::f32);
+                stageVScale = Tensor::view(ctx, base + buf_.kv_stream_stage_v_scale_offset, {full_kv_heads_, stageLen}, aila::DType::f32);
             }
             return;
         }
@@ -4722,8 +4722,8 @@ void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
             stageK = Tensor::view(ctx, ptr, {full_kv_heads_, stageLen, full_head_dim_}, dtype);
             stageV = Tensor::view(ctx, ptr + kvAligned, {full_kv_heads_, stageLen, full_head_dim_}, dtype);
             if (int8Kv) {
-                stageKScale = Tensor::view(ctx, ptr + 2u * kvAligned, {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
-                stageVScale = Tensor::view(ctx, ptr + 2u * kvAligned + scaleAligned, {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
+                stageKScale = Tensor::view(ctx, ptr + 2u * kvAligned, {full_kv_heads_, stageLen}, aila::DType::f32);
+                stageVScale = Tensor::view(ctx, ptr + 2u * kvAligned + scaleAligned, {full_kv_heads_, stageLen}, aila::DType::f32);
             }
             return;
         }
@@ -4733,15 +4733,15 @@ void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
         buf_.kv_stream_stage_k = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_, full_head_dim_}, dtype);
         buf_.kv_stream_stage_v = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_, full_head_dim_}, dtype);
         if (int8Kv) {
-            buf_.kv_stream_stage_k_scale = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_}, dnnl::memory::data_type::f32);
-            buf_.kv_stream_stage_v_scale = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_}, dnnl::memory::data_type::f32);
+            buf_.kv_stream_stage_k_scale = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_}, aila::DType::f32);
+            buf_.kv_stream_stage_v_scale = Tensor::allocate(ctx, {full_kv_heads_, max_seq_len_}, aila::DType::f32);
         }
     }
     stageK = Tensor::view(ctx, buf_.kv_stream_stage_k.data(), {full_kv_heads_, stageLen, full_head_dim_}, dtype);
     stageV = Tensor::view(ctx, buf_.kv_stream_stage_v.data(), {full_kv_heads_, stageLen, full_head_dim_}, dtype);
     if (int8Kv) {
-        stageKScale = Tensor::view(ctx, buf_.kv_stream_stage_k_scale.data(), {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
-        stageVScale = Tensor::view(ctx, buf_.kv_stream_stage_v_scale.data(), {full_kv_heads_, stageLen}, dnnl::memory::data_type::f32);
+        stageKScale = Tensor::view(ctx, buf_.kv_stream_stage_k_scale.data(), {full_kv_heads_, stageLen}, aila::DType::f32);
+        stageVScale = Tensor::view(ctx, buf_.kv_stream_stage_v_scale.data(), {full_kv_heads_, stageLen}, aila::DType::f32);
     }
 }
 
@@ -5001,9 +5001,9 @@ void Qwen4ExpBnb4Backend::set_mrope_positions(
     }
     (void)AbortTokenGraph();
     session.InvalidateTokenGraphState();
-    session.mropePosT_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, dnnl::memory::data_type::s32);
-    session.mropePosH_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, dnnl::memory::data_type::s32);
-    session.mropePosW_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_w.size())}, dnnl::memory::data_type::s32);
+    session.mropePosT_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, aila::DType::s32);
+    session.mropePosH_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, aila::DType::s32);
+    session.mropePosW_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_w.size())}, aila::DType::s32);
     ctx.memcpy_h2d(session.mropePosT_.data(), pos_t.data(), pos_t.size() * sizeof(int));
     ctx.memcpy_h2d(session.mropePosH_.data(), pos_h.data(), pos_h.size() * sizeof(int));
     ctx.memcpy_h2d(session.mropePosW_.data(), pos_w.data(), pos_w.size() * sizeof(int));

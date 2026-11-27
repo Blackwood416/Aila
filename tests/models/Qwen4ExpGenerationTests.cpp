@@ -11,7 +11,7 @@ struct Qwen4ExpGenerationTestAccess {
     static void InitFixture(InferenceEngine& engine) {
         engine.ctx_ = std::make_unique<Context>();
         engine.model_spec_.family = ModelFamily::Qwen4Exp;
-        engine.token_input_staging_ = Tensor::allocate(*engine.ctx_, {64}, dnnl::memory::data_type::s32);
+        engine.token_input_staging_ = Tensor::allocate(*engine.ctx_, {64}, aila::DType::s32);
     }
     static Context& Ctx(InferenceEngine& engine) { return *engine.ctx_; }
     static void Install(InferenceEngine& engine, std::unique_ptr<IModelBackend> backend) {
@@ -48,7 +48,7 @@ public:
     bool interior_enabled = false;
     int context_len = 0;
     explicit RecordingBackend(Context& ctx)
-        : output_(Tensor::allocate(ctx, {1, 4}, dnnl::memory::data_type::f32)) {}
+        : output_(Tensor::allocate(ctx, {1, 4}, aila::DType::f32)) {}
     bool load(Context&, ModelWeights&, const ModelSpec&, int, std::string*) override { return true; }
     bool supports_interior_checkpoint(int count, int anchor) const override {
         return interior_enabled && count <= 64 && anchor >= 2 && count - anchor >= 2;
@@ -173,7 +173,7 @@ void test_prefill_slices() {
 }
 
 std::vector<uint16_t> read_logits(Context& ctx, const Tensor& tensor) {
-    expect(tensor.valid() && tensor.dtype() == dnnl::memory::data_type::bf16, "Expected BF16 logits");
+    expect(tensor.valid() && tensor.dtype() == aila::DType::bf16, "Expected BF16 logits");
     std::vector<uint16_t> data(tensor.numel());
     ctx.memcpy_d2h(data.data(), tensor.data(), tensor.size_bytes());
     return data;

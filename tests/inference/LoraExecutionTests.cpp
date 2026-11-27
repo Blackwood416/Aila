@@ -13,7 +13,7 @@
 
 namespace {
 using bf16 = sycl::ext::oneapi::bfloat16;
-using DataType = dnnl::memory::data_type;
+using DataType = aila::DType;
 constexpr int kInput = 128, kOutput = 128, kBlock = 64;
 
 void Expect(bool value, const std::string& message) {

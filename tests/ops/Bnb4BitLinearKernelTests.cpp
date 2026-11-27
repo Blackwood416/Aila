@@ -63,13 +63,13 @@ int run_packed_nf4_gemm_layout_test(int M, int Block) {
     }
 
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(
         ctx, {static_cast<int64_t>(absmax.size())},
-        dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+        aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
 
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
@@ -167,12 +167,12 @@ int run_packed_nf4_gemm_large_test() {
     }
 
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(ctx, {N * blocks_per_row},
-                                         dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                         aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
     ctx.memcpy_h2d(absmax_dev.data(), absmax.data(), absmax.size() * sizeof(float));
@@ -220,12 +220,12 @@ int run_packed_nf4_gemm_qproj_test() {
     }
 
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(ctx, {N * blocks_per_row},
-                                         dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                         aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
     ctx.memcpy_h2d(absmax_dev.data(), absmax.data(), absmax.size() * sizeof(float));
@@ -290,12 +290,12 @@ int run_packed_nf4_gemm_shape_test(int M, int N, int K, bool zero_input = false)
     }
 
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(ctx, {N * blocks_per_row},
-                                         dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                         aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
     ctx.memcpy_h2d(absmax_dev.data(), absmax.data(), absmax.size() * sizeof(float));
@@ -445,12 +445,12 @@ int run_real_scgate_kernel_test() {
 
     Context ctx;
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(ctx, {block_count},
-                                         dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                         aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
     ctx.memcpy_h2d(absmax_dev.data(), absmax_host.data(),
@@ -535,12 +535,12 @@ int run_real_qproj_kernel_test() {
 
     Context ctx;
     Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                         dnnl::memory::data_type::u8);
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                         aila::DType::u8);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     Tensor absmax_dev = Tensor::allocate(ctx, {block_count},
-                                         dnnl::memory::data_type::f32);
-    Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-    Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                         aila::DType::f32);
+    Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+    Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
     ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
     ctx.memcpy_h2d(absmax_dev.data(), absmax_host.data(),
@@ -637,13 +637,13 @@ int run_v1_v2_bitwise_test() {
         }
 
         Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                             dnnl::memory::data_type::u8);
-        Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                             aila::DType::u8);
+        Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
         Tensor absmax_dev = Tensor::allocate(ctx, {N * blocks_per_row},
-                                             dnnl::memory::data_type::f32);
-        Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-        Tensor out1_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
-        Tensor out2_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                             aila::DType::f32);
+        Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+        Tensor out1_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
+        Tensor out2_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
         ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
         ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
         ctx.memcpy_h2d(absmax_dev.data(), absmax.data(), absmax.size() * sizeof(float));
@@ -774,13 +774,13 @@ int bench_gemm_geometries() {
                             0.0078125f);
         }
         Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(packed.size())},
-                                             dnnl::memory::data_type::u8);
-        Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                             aila::DType::u8);
+        Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
         Tensor absmax_dev = Tensor::allocate(ctx, {N * blocks_per_row},
-                                             dnnl::memory::data_type::f32);
-        Tensor input_dev = Tensor::allocate(ctx, {M, K}, dnnl::memory::data_type::bf16);
-        Tensor output_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
-        Tensor ref_dev = Tensor::allocate(ctx, {M, N}, dnnl::memory::data_type::bf16);
+                                             aila::DType::f32);
+        Tensor input_dev = Tensor::allocate(ctx, {M, K}, aila::DType::bf16);
+        Tensor output_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
+        Tensor ref_dev = Tensor::allocate(ctx, {M, N}, aila::DType::bf16);
         ctx.memcpy_h2d(packed_dev.data(), packed.data(), packed.size());
         ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), qmap.size() * sizeof(float));
         ctx.memcpy_h2d(absmax_dev.data(), absmax.data(), absmax.size() * sizeof(float));
@@ -862,9 +862,9 @@ int run_device_bf16_round_probe() {
     };
     Context ctx;
     Tensor in_dev = Tensor::allocate(ctx, {static_cast<int64_t>(inputs.size())},
-                                     dnnl::memory::data_type::f32);
+                                     aila::DType::f32);
     Tensor out_dev = Tensor::allocate(ctx, {static_cast<int64_t>(inputs.size())},
-                                      dnnl::memory::data_type::f32);
+                                      aila::DType::f32);
     ctx.memcpy_h2d(in_dev.data(), inputs.data(), inputs.size() * sizeof(float));
     const float* in_ptr = static_cast<const float*>(in_dev.data());
     float* out_ptr = static_cast<float*>(out_dev.data());
@@ -881,9 +881,9 @@ int run_device_bf16_round_probe() {
     });
     // GPU multiply probe: identical float operands must produce the same
     // product as the host.
-    Tensor prod_in1 = Tensor::allocate(ctx, {2}, dnnl::memory::data_type::f32);
-    Tensor prod_in2 = Tensor::allocate(ctx, {2}, dnnl::memory::data_type::f32);
-    Tensor prod_out = Tensor::allocate(ctx, {2}, dnnl::memory::data_type::f32);
+    Tensor prod_in1 = Tensor::allocate(ctx, {2}, aila::DType::f32);
+    Tensor prod_in2 = Tensor::allocate(ctx, {2}, aila::DType::f32);
+    Tensor prod_out = Tensor::allocate(ctx, {2}, aila::DType::f32);
     const uint32_t a_bits = 0x3DBF0000u;  // 0.09328
     const uint32_t b_bits = 0x3DE88B64u;  // 0.113597
     const uint32_t c_bits = 0x3E180000u;  // 0.1484375
@@ -919,10 +919,10 @@ int run_device_bf16_round_probe() {
     // Minimal accumulate-kernel repro: acc=0, src=bf16(0x3DBF),
     // weight=0x3DE88B64.  Host RNE gives 0x3C2E contribution -> 0x3C2E.
     {
-        Tensor acc_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::bf16);
-        Tensor src_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::bf16);
-        Tensor tok_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
-        Tensor wgt_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::f32);
+        Tensor acc_dev = Tensor::allocate(ctx, {1}, aila::DType::bf16);
+        Tensor src_dev = Tensor::allocate(ctx, {1}, aila::DType::bf16);
+        Tensor tok_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
+        Tensor wgt_dev = Tensor::allocate(ctx, {1}, aila::DType::f32);
         const uint16_t src16 = 0x3DBF;
         const int32_t tok = 0;
         const float weight = 0.113547117f;
@@ -953,8 +953,8 @@ int run_device_bf16_round_probe() {
     }
     // Direct probe of bf16_round_f32 on a computed product vs a constant.
     {
-        Tensor in_dev = Tensor::allocate(ctx, {3}, dnnl::memory::data_type::f32);
-        Tensor out_dev = Tensor::allocate(ctx, {3}, dnnl::memory::data_type::f32);
+        Tensor in_dev = Tensor::allocate(ctx, {3}, aila::DType::f32);
+        Tensor out_dev = Tensor::allocate(ctx, {3}, aila::DType::f32);
         const float c0 = 0.0932769775f;  // float(bf16 0x3DBF)
         const float c1 = 0.113547117f;
         const uint32_t tie_bits = 0x3C2D8000u;
@@ -1003,9 +1003,9 @@ int run_device_bf16_round_probe() {
     // bf16-load multiply probe: float(bf16 load) * float must round like the
     // host multiply (RNE).  A fused bf16 convert+multiply would be 1 ulp low.
     {
-        Tensor s16 = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::bf16);
-        Tensor w32 = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::f32);
-        Tensor o32 = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::f32);
+        Tensor s16 = Tensor::allocate(ctx, {1}, aila::DType::bf16);
+        Tensor w32 = Tensor::allocate(ctx, {1}, aila::DType::f32);
+        Tensor o32 = Tensor::allocate(ctx, {1}, aila::DType::f32);
         const uint16_t sval = 0x3DBF;
         const float wval = 0.113547117f;
         ctx.memcpy_h2d(s16.data(), &sval, 2);
@@ -1135,13 +1135,13 @@ int run_real_v1_v2_bitwise_test() {
 
     for (const Fixture& fx : fixtures) {
         Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(fx.packed.size())},
-                                             dnnl::memory::data_type::u8);
-        Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+                                             aila::DType::u8);
+        Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
         Tensor absmax_dev = Tensor::allocate(ctx, {static_cast<int64_t>(fx.absmax.size())},
-                                             dnnl::memory::data_type::f32);
-        Tensor input_dev = Tensor::allocate(ctx, {fx.M, fx.K}, dnnl::memory::data_type::bf16);
-        Tensor out1_dev = Tensor::allocate(ctx, {fx.M, fx.N}, dnnl::memory::data_type::bf16);
-        Tensor out2_dev = Tensor::allocate(ctx, {fx.M, fx.N}, dnnl::memory::data_type::bf16);
+                                             aila::DType::f32);
+        Tensor input_dev = Tensor::allocate(ctx, {fx.M, fx.K}, aila::DType::bf16);
+        Tensor out1_dev = Tensor::allocate(ctx, {fx.M, fx.N}, aila::DType::bf16);
+        Tensor out2_dev = Tensor::allocate(ctx, {fx.M, fx.N}, aila::DType::bf16);
         ctx.memcpy_h2d(packed_dev.data(), fx.packed.data(), fx.packed.size());
         ctx.memcpy_h2d(qmap_dev.data(), fx.qmap.data(), fx.qmap.size() * sizeof(float));
         ctx.memcpy_h2d(absmax_dev.data(), fx.absmax.data(), fx.absmax.size() * sizeof(float));
@@ -1268,7 +1268,7 @@ int bench_q4e_prefill_shapes() {
     constexpr int Block = 64;
     std::vector<float> qmap(16);
     for (int i = 0; i < 16; ++i) qmap[size_t(i)] = (float(i) - 7.5f) * 0.125f;
-    Tensor qmap_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::f32);
+    Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
     ctx.memcpy_h2d(qmap_dev.data(), qmap.data(), 16 * sizeof(float));
 
     struct Shape { const char* tag; int M, N, K, count_in_pass; };
@@ -1282,11 +1282,11 @@ int bench_q4e_prefill_shapes() {
     for (const auto& s : shapes) {
         const size_t packed_bytes = size_t(s.N) * s.K / 2;
         const size_t blocks = size_t(s.N) * (s.K / Block);
-        Tensor packed_dev = Tensor::allocate(ctx, {int64_t(packed_bytes)}, dnnl::memory::data_type::u8);
-        Tensor absmax_dev = Tensor::allocate(ctx, {int64_t(blocks)}, dnnl::memory::data_type::f32);
-        Tensor input_dev = Tensor::allocate(ctx, {s.M, s.K}, dnnl::memory::data_type::bf16);
-        Tensor output_dev = Tensor::allocate(ctx, {s.M, s.N}, dnnl::memory::data_type::bf16);
-        Tensor weight_bf16 = Tensor::allocate(ctx, {s.K, s.N}, dnnl::memory::data_type::bf16);
+        Tensor packed_dev = Tensor::allocate(ctx, {int64_t(packed_bytes)}, aila::DType::u8);
+        Tensor absmax_dev = Tensor::allocate(ctx, {int64_t(blocks)}, aila::DType::f32);
+        Tensor input_dev = Tensor::allocate(ctx, {s.M, s.K}, aila::DType::bf16);
+        Tensor output_dev = Tensor::allocate(ctx, {s.M, s.N}, aila::DType::bf16);
+        Tensor weight_bf16 = Tensor::allocate(ctx, {s.K, s.N}, aila::DType::bf16);
         ctx.queue().memset(packed_dev.data(), 0x53, packed_bytes);
         ctx.queue().fill(absmax_dev.data_as<float>(), 0.125f, blocks);
         ctx.queue().fill(input_dev.data_as<bf16>(), bf16(0.0625f), size_t(s.M) * s.K);
@@ -1323,28 +1323,20 @@ int bench_q4e_prefill_shapes() {
                 ctx, packed_ptr, qmap_ptr, absmax_ptr, input_ptr, output_ptr, s.M, s.N, s.K, Block);
         });
 
-        // oneDNN ab (current dequantize_weight transpose + ab matmul)
-        auto src_md = dnnl::memory::desc({s.M, s.K}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-        auto w_ab_md = dnnl::memory::desc({s.K, s.N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-        auto dst_md = dnnl::memory::desc({s.M, s.N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        auto pd_ab = dnnl::matmul::primitive_desc(ctx.engine(), src_md, w_ab_md, dst_md, attr);
-        auto prim_ab = dnnl::matmul(pd_ab);
-        auto src_mem = dnnl::sycl_interop::make_memory(src_md, ctx.engine(), dnnl::sycl_interop::memory_kind::usm, input_dev.data());
-        auto w_ab_mem = dnnl::sycl_interop::make_memory(w_ab_md, ctx.engine(), dnnl::sycl_interop::memory_kind::usm, weight_bf16.data());
-        auto dst_mem = dnnl::sycl_interop::make_memory(dst_md, ctx.engine(), dnnl::sycl_interop::memory_kind::usm, output_dev.data());
-        std::unordered_map<int, dnnl::memory> args_ab = {
-            {DNNL_ARG_SRC, src_mem}, {DNNL_ARG_WEIGHTS, w_ab_mem}, {DNNL_ARG_DST, dst_mem}
-        };
+        // Aurex ab (dequantize_weight transpose + RowMajor gemm)
+        const auto src_v = aurex::TensorView::make_2d(input_dev.data(), s.M, s.K, aurex::DType::BF16);
+        const auto w_ab_v = aurex::TensorView::make_2d(
+            weight_bf16.data(), s.K, s.N, aurex::DType::BF16, aurex::BLayout::RowMajor);
+        const auto w_ba_v = aurex::TensorView::make_2d(
+            weight_bf16.data(), s.N, s.K, aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+        auto dst_v = aurex::TensorView::make_2d(output_dev.data(), s.M, s.N, aurex::DType::BF16);
 
-        const int64_t total_values = int64_t(s.N) * s.K;
         const int64_t in_f = s.K, out_f = s.N;
         const size_t words = packed_bytes / 4;
         const size_t wg = 256;
         const size_t global = ((words + wg - 1) / wg) * wg;
         // Verify bitwise identity of word-wise dequant vs byte-wise dequant
-        Tensor w_ref = Tensor::allocate(ctx, {s.K, s.N}, dnnl::memory::data_type::bf16);
+        Tensor w_ref = Tensor::allocate(ctx, {s.K, s.N}, aila::DType::bf16);
         auto* w_ref_ptr = w_ref.data_as<bf16>();
         ctx.queue().parallel_for(sycl::range<1>(packed_bytes), [=](sycl::id<1> idx) {
             const int64_t byte_index = static_cast<int64_t>(idx[0]);
@@ -1416,19 +1408,9 @@ int bench_q4e_prefill_shapes() {
                         }
                     });
             });
-            if (pd_ab.scratchpad_desc().get_size())
-                args_ab[DNNL_ARG_SCRATCHPAD] = ctx.scratchpad_memory(pd_ab.scratchpad_desc());
-            prim_ab.execute(ctx.stream(), args_ab);
+            aurex::gemm_bf16(ctx.aurex(), src_v, w_ab_v, dst_v);
         });
 
-        // oneDNN ba + vectorized block-64 contiguous dequant (zero transpose!)
-        auto w_ba_md = dnnl::memory::desc({s.K, s.N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ba);
-        auto pd_ba = dnnl::matmul::primitive_desc(ctx.engine(), src_md, w_ba_md, dst_md, attr);
-        auto prim_ba = dnnl::matmul(pd_ba);
-        auto w_ba_mem = dnnl::sycl_interop::make_memory(w_ba_md, ctx.engine(), dnnl::sycl_interop::memory_kind::usm, weight_bf16.data());
-        std::unordered_map<int, dnnl::memory> args_ba = {
-            {DNNL_ARG_SRC, src_mem}, {DNNL_ARG_WEIGHTS, w_ba_mem}, {DNNL_ARG_DST, dst_mem}
-        };
         const double t_onednn_ba = time_fn([&] {
             ctx.queue().parallel_for(sycl::nd_range<1>(((words + 255) / 256) * 256, 256),
                 [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -1445,9 +1427,7 @@ int bench_q4e_prefill_shapes() {
                     }
                     reinterpret_cast<sycl::vec<bf16, 8>*>(w_ptr)[w] = out;
                 });
-            if (pd_ba.scratchpad_desc().get_size())
-                args_ba[DNNL_ARG_SCRATCHPAD] = ctx.scratchpad_memory(pd_ba.scratchpad_desc());
-            prim_ba.execute(ctx.stream(), args_ba);
+            aurex::gemm_bf16(ctx.aurex(), src_v, w_ba_v, dst_v);
         });
 
         sum_jm32 += t_jm32 * s.count_in_pass;

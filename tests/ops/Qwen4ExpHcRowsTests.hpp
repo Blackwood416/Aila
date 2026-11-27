@@ -9,10 +9,10 @@ void test_hc_rows(Context& ctx, int groups, int dim, int rank, bool inject) {
     for (auto& v : wd) v = bf16(dist(rng)*0.02f);
     for (auto& v : wi) v = bf16(dist(rng)*0.02f);
     for (auto& v : wu) v = bf16(dist(rng)*0.2f);
-    auto alloc = [&](int size) { return Tensor::allocate(ctx, {size}, dnnl::memory::data_type::bf16); };
+    auto alloc = [&](int size) { return Tensor::allocate(ctx, {size}, aila::DType::bf16); };
     auto nd=alloc(cap*k+2*guard), wdd=alloc(rank*k), wid=alloc(groups*k), wud=alloc(k*rank);
     auto ad=alloc(cap*rank+2*guard), xd=alloc(cap*dim+2*guard);
-    auto id=Tensor::allocate(ctx, {cap*groups+2*guard}, dnnl::memory::data_type::f32);
+    auto id=Tensor::allocate(ctx, {cap*groups+2*guard}, aila::DType::f32);
     auto up=alloc(cap*k), rawinj=alloc(cap*groups);
     auto* np=nd.data_as<bf16>()+guard; auto* ap=ad.data_as<bf16>()+guard;
     auto* xp=xd.data_as<bf16>()+guard; auto* ip=id.data_as<float>()+guard;

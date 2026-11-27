@@ -21,10 +21,10 @@ inline void q4e_attention_decode_pair(Context& ctx, Tensor& q, Tensor& k, Tensor
     const int capacity=int(k.shape(1)), max_tiles=(capacity+Tile-1)/Tile;
     const int tiles=(first_len+1+Tile-1)/Tile;
     if(first_len<1 || first_len+1>capacity || k.shape(0)!=KvHeads || k.shape(2)!=Dim ||
-       k.dtype()!=dnnl::memory::data_type::bf16 || v.dtype()!=k.dtype() || v.numel()!=k.numel() ||
+       k.dtype()!=aila::DType::bf16 || v.dtype()!=k.dtype() || v.numel()!=k.numel() ||
        q.dtype()!=k.dtype() || gate.dtype()!=k.dtype() || output.dtype()!=k.dtype() ||
        q.numel()<2*Heads*Dim || gate.numel()<2*Heads*Dim || output.numel()<2*Heads*Dim ||
-       (first_len>=1024 && (scratch.dtype()!=dnnl::memory::data_type::f32 || scratch.numel()<2*Heads*max_tiles*Stride)))
+       (first_len>=1024 && (scratch.dtype()!=aila::DType::f32 || scratch.numel()<2*Heads*max_tiles*Stride)))
         throw std::invalid_argument("Invalid Q4E attention pair geometry");
     const auto* qp=q.data_as<value_t>(); const auto* kp=k.data_as<value_t>();
     const auto* vp=v.data_as<value_t>(); const auto* gp=gate.data_as<value_t>();

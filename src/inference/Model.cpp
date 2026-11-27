@@ -3,6 +3,7 @@
 
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
+#include <aurex/types.hpp>
 #include "memory/SessionMemory.hpp"
 #include "models/Qwen3Bnb4Backend.hpp"
 #include "models/Qwen35HybridBnb4Backend.hpp"
@@ -110,12 +111,12 @@ struct ExecutionWorkspace {
         if (count > tokenCapacity) {
             context.synchronize();
             tokenIds = Tensor::allocate(context, {static_cast<int64_t>(count)},
-                                        dnnl::memory::data_type::s32);
+                                        aila::DType::s32);
             tokenCapacity = count;
         }
         if (!sampledId.valid()) {
             sampledId = Tensor::allocate(context, {static_cast<int64_t>(MaxDecodeBatchSize)},
-                                         dnnl::memory::data_type::s32);
+                                         aila::DType::s32);
         }
     }
 };
@@ -189,7 +190,7 @@ public:
         }
         std::unique_ptr<typename Backend::Session> initializedCache;
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionCreate, TraceFields());
-        RunDeviceLifecycle<sycl::exception, dnnl::error>(model->device->fault, [&] {
+        RunDeviceLifecycle<sycl::exception, aurex::AurexException>(model->device->fault, [&] {
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
             model->device->context.check_device_allocation(model->sessionReservationBytes);
@@ -517,7 +518,7 @@ public:
                     logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>());
                     submitted.Complete();
                 }
-                if (!logits->valid() || logits->dtype() != dnnl::memory::data_type::bf16 ||
+                if (!logits->valid() || logits->dtype() != aila::DType::bf16 ||
                     logits->ndim() != 2 || logits->shape(0) != static_cast<int64_t>(rows.size()) ||
                     logits->shape(1) != VocabSize()) {
                     throw std::runtime_error("Backend returned an invalid dense decode batch logits layout");
@@ -722,7 +723,7 @@ std::shared_ptr<DeviceRuntime> DeviceRuntime::Create() {
         // There is no published domain to drain when Context construction
         // fails, but its device exception must still reach the Worker typed.
         detail::RuntimeFaultRecord creationFault;
-        detail::RunDeviceLifecycle<sycl::exception, dnnl::error>(creationFault, [&] {
+        detail::RunDeviceLifecycle<sycl::exception, aurex::AurexException>(creationFault, [&] {
             device = std::make_shared<detail::DeviceState>();
         }, [] {});
         activeDevice = device;
@@ -908,7 +909,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     loaded->device->CheckUsable();
     auto& context = loaded->device->context;
     ExecutionScope stage(loaded->device->trace.get(), ExecutionStage::ModelLoad, {loaded->traceModelId});
-    detail::RunDeviceLifecycle<sycl::exception, dnnl::error>(loaded->device->fault, [&] {
+    detail::RunDeviceLifecycle<sycl::exception, aurex::AurexException>(loaded->device->fault, [&] {
         // Q4E keeps MoE/PLE tables in the mmap; its backend uploads static
         // projections and populates the bounded expert cache on demand.
         loaded->weights = std::make_unique<ModelWeights>(qwen4exp
@@ -919,7 +920,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 const auto& tensor = loaded->weights->get(name);
                 const bool textWeight = name.rfind("model.language_model.", 0) == 0 ||
                     name.rfind("model.layers.", 0) == 0 || name == "model.embed_tokens.weight" || name == "lm_head.weight";
-                if (textWeight && tensor.ndim() >= 2 && tensor.dtype() != dnnl::memory::data_type::bf16)
+                if (textWeight && tensor.ndim() >= 2 && tensor.dtype() != aila::DType::bf16)
                     throw Error(ErrorCode::UnsupportedModel, "Shared dense text projections require BF16 weights: " + name);
             }
             loaded->backend = std::make_unique<Qwen35HybridTextBackend>();
@@ -966,9 +967,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             loaded->workspace->Ensure(context, options.maxSequenceLength);
             loaded->workspace->greedyPartials = Tensor::allocate(context,
                 {ops::GreedyGroups * static_cast<int64_t>(sizeof(ops::GreedyResult))},
-                dnnl::memory::data_type::u8);
+                aila::DType::u8);
             loaded->workspace->greedyResult = Tensor::allocate(context,
-                {static_cast<int64_t>(sizeof(ops::GreedyResult))}, dnnl::memory::data_type::u8);
+                {static_cast<int64_t>(sizeof(ops::GreedyResult))}, aila::DType::u8);
         }
     }, [&] { context.synchronize(); });
     ++loaded->device->loadedModels;

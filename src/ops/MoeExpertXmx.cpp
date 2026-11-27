@@ -1,16 +1,11 @@
 #include "MoeExpertXmx.hpp"
-
-#include <oneapi/dnnl/dnnl.hpp>
-#include <oneapi/dnnl/dnnl_sycl.hpp>
+#include "core/AurexBridge.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <mutex>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,8 +14,6 @@
 
 namespace ops {
 namespace {
-
-using dt = dnnl::memory::data_type;
 
 constexpr int kMaxExpertsPerChunk = 16;
 constexpr int kPlanBaseSlots = kMaxExpertsPerChunk + 1;
@@ -50,17 +43,14 @@ inline float slot_scale(const MoeNestedScaleDev& nested, const float* absmax, si
                                    : expert_scale<false>(absmax, nested, i);
 }
 
-// Batched oneDNN matmul cache, keyed by (B, M) like Bnb4BitLinear.cpp:2996-3025
-// / Bnb4GroupedMoE.  The USM memory handles are built once per entry and bank;
-// they must outlive every queued execution (Bnb4BitLinear.hpp:351-355), so the
-// entry owns them and is only dropped after a queue drain.
+// Grouped/batched GEMM cache, keyed by (B, M). For BF16 mode (!w_f16), each
+// entry owns the uniform prefix-sum offsets buffer [0, M, 2*M, ..., B*M] used
+// by aurex::grouped_gemm_bf16.
 struct XmxPrim {
-    dnnl::matmul mm1;
-    dnnl::matmul mm2;
+    void* offsets_dev = nullptr;
+    int num_experts = 0;
+    int rows_per_band = 0;
     size_t scratchpad_bytes = 0;
-    dnnl::memory::desc s1, w1, d1, s2, w2, d2;
-    std::unordered_map<int, dnnl::memory> args1[2];
-    std::unordered_map<int, dnnl::memory> args2[2];
 };
 
 struct XmxCache {
@@ -69,43 +59,6 @@ struct XmxCache {
 
 XmxCache& cache_of(MoeExpertXmxScratch& s) {
     return *static_cast<XmxCache*>(s.impl);
-}
-
-// Compiled primitives for one shape, shared by every scratch instance in the
-// process. Only the matmul objects live here: the USM argument bindings are per
-// scratch (they point at that scratch's banks) and stay in XmxPrim.
-using XmxShapeKey =
-    std::tuple<int, int, int, int, bool, bool, bool>; // H, I, B, M, c1_f32, w_f16, w_kn
-
-struct XmxSharedPrim {
-    dnnl::matmul mm1;
-    dnnl::matmul mm2;
-    size_t scratchpad_bytes = 0;
-};
-
-struct XmxSharedEntry {
-    // A compiled primitive belongs to one dnnl engine, i.e. one (device,
-    // SYCL context) pair; two contexts are never interchangeable.
-    sycl::context context;
-    sycl::device device;
-    std::map<XmxShapeKey, XmxSharedPrim> prims;
-};
-
-std::mutex& shared_cache_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::vector<XmxSharedEntry>& shared_cache() {
-    // Deliberately leaked: oneDNN primitive handles must never be destroyed
-    // after the SYCL runtime during static teardown.
-    static auto* entries = new std::vector<XmxSharedEntry>();
-    return *entries;
-}
-
-dnnl::memory usm_memory(Context& ctx, const dnnl::memory::desc& md, void* ptr) {
-    return dnnl::sycl_interop::make_memory(md, ctx.engine(),
-                                           dnnl::sycl_interop::memory_kind::usm, ptr);
 }
 
 // NF4 -> bf16/fp16 dequant of a whole chunk: 1 work-item = 1 uint32 (8 codes)
@@ -344,8 +297,7 @@ sycl::event submit_swiglu_f32(Context& ctx, const float* gate_up, out_t* out,
 // Row b * M + m -> down_acc[(token * top_k + rank) * hidden]; padding rows are
 // skipped, every real row is written exactly once.
 sycl::event submit_scatter(Context& ctx, const MoeExpertXmxScratch& s,
-                           const MoeExpertXmxChunk& chunk, float* down_acc, int hidden,
-                           const sycl::event& dep) {
+                           const MoeExpertXmxChunk& chunk, float* down_acc, int hidden) {
     const int* bases = chunk.member_row_base;
     const int* tokens = chunk.member_token_ids;
     const int* ranks = chunk.member_ranks;
@@ -356,7 +308,6 @@ sycl::event submit_scatter(Context& ctx, const MoeExpertXmxScratch& s,
     const size_t vecs_per_row = size_t(hidden) / 4;
     if (vecs_per_row % 64 == 0) {
         return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.depends_on(dep);
             cgh.parallel_for(
                 sycl::nd_range<3>(sycl::range<3>(size_t(experts), size_t(rows_per_band), vecs_per_row),
                                   sycl::range<3>(1, 1, 64)),
@@ -377,7 +328,6 @@ sycl::event submit_scatter(Context& ctx, const MoeExpertXmxScratch& s,
         });
     }
     return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.depends_on(dep);
         cgh.parallel_for(
             sycl::range<1>(size_t(experts) * size_t(rows_per_band) * vecs_per_row),
             [=](sycl::id<1> idx) {
@@ -397,6 +347,51 @@ sycl::event submit_scatter(Context& ctx, const MoeExpertXmxScratch& s,
     });
 }
 
+template <typename xmx_t>
+void submit_chunk_gemm(Context& ctx, const MoeExpertXmxScratch& s, const XmxPrim& prim,
+                       int bank, int num_experts, int rows_per_band,
+                       int k_dim, int n_dim, const void* a_ptr, const void* w_ptr,
+                       void* c_ptr, bool c_f32) {
+    const int64_t b = num_experts;
+    const int64_t m = rows_per_band;
+    const int64_t rows = b * m;
+    (void)bank;
+    if constexpr (std::is_same_v<xmx_t, sycl::half>) {
+        const auto* a_base = static_cast<const sycl::half*>(a_ptr);
+        const auto* w_base = static_cast<const sycl::half*>(w_ptr);
+        auto* c_base = static_cast<float*>(c_ptr);
+        const auto b_layout = s.w_kn ? aurex::BLayout::RowMajor : aurex::BLayout::ColMajorNT;
+        const int64_t w_r = s.w_kn ? k_dim : n_dim;
+        const int64_t w_c = s.w_kn ? n_dim : k_dim;
+        (void)c_f32;
+        for (int e = 0; e < num_experts; ++e) {
+            const auto a_v = aurex::TensorView::make_2d(
+                const_cast<sycl::half*>(a_base + size_t(e) * size_t(rows_per_band) * size_t(k_dim)),
+                m, k_dim, aurex::DType::F16);
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<sycl::half*>(w_base + size_t(e) * size_t(n_dim) * size_t(k_dim)),
+                w_r, w_c, aurex::DType::F16, b_layout);
+            const auto c_v = aurex::TensorView::make_2d(
+                c_base + size_t(e) * size_t(rows_per_band) * size_t(n_dim),
+                m, n_dim, aurex::DType::F32);
+            aurex::gemm_f16(ctx.aurex(), a_v, w_v, c_v);
+        }
+    } else {
+        const auto offsets_v = aurex::TensorView::make_1d(
+            prim.offsets_dev, b + 1, aurex::DType::I32);
+        const auto a_v = aurex::TensorView::make_2d(
+            const_cast<void*>(a_ptr), rows, k_dim, aurex::DType::BF16);
+        const auto w_v = aurex::TensorView::make_3d(
+            const_cast<void*>(w_ptr), b,
+            static_cast<int64_t>(s.w_kn ? k_dim : n_dim),
+            static_cast<int64_t>(s.w_kn ? n_dim : k_dim),
+            aurex::DType::BF16);
+        const auto c_v = aurex::TensorView::make_2d(
+            c_ptr, rows, n_dim, c_f32 ? aurex::DType::F32 : aurex::DType::BF16);
+        aurex::grouped_gemm_bf16(ctx.aurex(), a_v, w_v, offsets_v, c_v, !s.w_kn);
+    }
+}
+
 // The dtype-typed half of moe_expert_xmx_prefill_chunk: xmx_t is bf16 by
 // default and sycl::half under AILA_Q4E_PREFILL_EXPERT_XMX_W_F16, which latches
 // the f32 c1 alongside it.  The f16 mode therefore always takes the f32-input
@@ -405,151 +400,81 @@ template <typename xmx_t>
 sycl::event run_prefill_chunk_typed(Context& ctx, MoeExpertXmxScratch& scratch,
                                     const MoeExpertXmxChunk& chunk, int bank, const bf16* x,
                                     float* down_acc, int hidden, int intermediate, int blocksize,
-                                    const sycl::event* ready, XmxPrim& prim,
+                                    const sycl::event* ready, const XmxPrim& prim,
                                     sycl::event* dequant_done) {
-    const int rows = chunk.num_experts * chunk.rows_per_band;
+    const int B = chunk.num_experts;
+    const int M = chunk.rows_per_band;
+    const int rows = B * M;
     sycl::event last =
         submit_dequant<xmx_t>(ctx, scratch, chunk, bank, hidden, intermediate, blocksize, ready);
     if (dequant_done != nullptr) *dequant_done = last;
-    last = submit_gather<xmx_t>(ctx, scratch, chunk, x, hidden, last);
-    last = dnnl::sycl_interop::execute(prim.mm1, ctx.stream(), prim.args1[bank], {last});
+    (void)submit_gather<xmx_t>(ctx, scratch, chunk, x, hidden, last);
+
+    submit_chunk_gemm<xmx_t>(ctx, scratch, prim, bank, B, M, hidden, 2 * intermediate,
+                             scratch.a1, scratch.wgu_bf16[bank], scratch.c1, scratch.c1_f32);
     if constexpr (std::is_same_v<xmx_t, bf16>) {
         if (!scratch.c1_f32) {
-            // SwiGLU on every padded row (zero rows stay zero).  It carries no
-            // event, so the in-order queue is what orders it after mm1 and
-            // before mm2.
             moe_silu_gate_up_mul_flat(ctx, static_cast<const bf16*>(scratch.c1),
                                       static_cast<bf16*>(scratch.a2), rows, intermediate);
-            last = dnnl::sycl_interop::execute(prim.mm2, ctx.stream(), prim.args2[bank], {});
-            return submit_scatter(ctx, scratch, chunk, down_acc, hidden, last);
+        } else {
+            (void)submit_swiglu_f32<xmx_t>(ctx, static_cast<const float*>(scratch.c1),
+                                           static_cast<xmx_t*>(scratch.a2), rows, intermediate);
         }
+    } else {
+        (void)submit_swiglu_f32<xmx_t>(ctx, static_cast<const float*>(scratch.c1),
+                                       static_cast<xmx_t*>(scratch.a2), rows, intermediate);
     }
-    // SwiGLU reads the unrounded f32 gate_up tile; a2 uses the storage type.
-    last = submit_swiglu_f32<xmx_t>(ctx, static_cast<const float*>(scratch.c1),
-                                    static_cast<xmx_t*>(scratch.a2), rows, intermediate);
-    last = dnnl::sycl_interop::execute(prim.mm2, ctx.stream(), prim.args2[bank], {last});
-    return submit_scatter(ctx, scratch, chunk, down_acc, hidden, last);
-}
-
-// Reuses one compiled (B, M) pair for every scratch instance of the process.
-// Compilation is the only expensive part of ensure_xmx_prim (a JIT pass per
-// shape), and the shape set repeats across model loads and test scratches.
-// Returns by value so the caller never holds a reference into a map another
-// thread may evict.
-XmxSharedPrim shared_xmx_prim(Context& ctx, const XmxShapeKey& shape,
-                              const dnnl::memory::desc& s1,
-                              const dnnl::memory::desc& w1,
-                              const dnnl::memory::desc& d1,
-                              const dnnl::memory::desc& s2,
-                              const dnnl::memory::desc& w2,
-                              const dnnl::memory::desc& d2) {
-    const sycl::queue& queue = ctx.queue();
-    const sycl::context context = queue.get_context();
-    const sycl::device device = queue.get_device();
-    std::lock_guard<std::mutex> lock(shared_cache_mutex());
-    std::vector<XmxSharedEntry>& entries = shared_cache();
-    auto entry = std::find_if(entries.begin(), entries.end(),
-        [&context, &device](const XmxSharedEntry& candidate) {
-            return candidate.device == device && candidate.context == context;
-        });
-    if (entry == entries.end()) {
-        entries.push_back(XmxSharedEntry{context, device, {}});
-        entry = entries.end() - 1;
-    }
-    const auto found = entry->prims.find(shape);
-    if (found != entry->prims.end()) return found->second;
-    if (entry->prims.size() >= kMaxCachedShapes) {
-        // Dropping a shared entry only drops compiled descriptors; every user
-        // holds its own copy, so no queue drain is needed here.
-        entry->prims.erase(entry->prims.begin());
-    }
-    dnnl::matmul::primitive_desc pd1(ctx.engine(), s1, w1, d1);
-    dnnl::matmul::primitive_desc pd2(ctx.engine(), s2, w2, d2);
-    XmxSharedPrim prim;
-    prim.scratchpad_bytes =
-        std::max(pd1.scratchpad_desc().get_size(), pd2.scratchpad_desc().get_size());
-    prim.mm1 = dnnl::matmul(pd1);
-    prim.mm2 = dnnl::matmul(pd2);
-    return entry->prims.emplace(shape, std::move(prim)).first->second;
+    submit_chunk_gemm<xmx_t>(ctx, scratch, prim, bank, B, M, intermediate, hidden,
+                             scratch.a2, scratch.wdn_bf16[bank], scratch.c2, true);
+    return submit_scatter(ctx, scratch, chunk, down_acc, hidden);
 }
 
 XmxPrim& ensure_xmx_prim(Context& ctx, MoeExpertXmxScratch& s, int num_experts, int rows_per_band,
-                         int hidden, int intermediate) {
+                         int /*hidden*/, int /*intermediate*/) {
     XmxCache& cache = cache_of(s);
-    // Bucket tail expert counts in [1, 16] on the production 4096-row scratch
-    // to {1, 2, 4, 8, 12, 16} so every tail chunk reuses one of the pre-warmed
-    // oneDNN primitives instead of JIT-compiling a distinct matmul per B.
-    // Batch slices >= chunk.num_experts are never read by submit_scatter.
-    if (s.max_chunk_rows >= 4096 && hidden == 2560 && intermediate == 640 &&
-        rows_per_band > 0 && rows_per_band <= 256) {
-        int b_bucket = num_experts;
-        if (num_experts <= 1) b_bucket = 1;
-        else if (num_experts <= 2) b_bucket = 2;
-        else if (num_experts <= 4) b_bucket = 4;
-        else if (num_experts <= 8) b_bucket = 8;
-        else if (num_experts <= 12) b_bucket = 12;
-        else b_bucket = 16;
-        if (b_bucket * rows_per_band <= s.max_chunk_rows) {
-            num_experts = b_bucket;
-        }
-    }
-    // The storage dtypes are part of the key: an f32 gate_up dst or an fp16
-    // A/W descriptor must never be served to a scratch of the other mode.
-    const bool c1_f32 = s.c1_f32;
-    const bool w_f16 = s.w_f16;
-    const bool w_kn = s.w_kn;
-    const uint64_t key = (uint64_t(c1_f32 ? 1u : 0u) << 63) |
-                         (uint64_t(w_f16 ? 1u : 0u) << 62) |
-                         (uint64_t(w_kn ? 1u : 0u) << 61) |
-                         (uint64_t(static_cast<uint32_t>(num_experts)) << 32) |
+    const uint64_t key = (uint64_t(static_cast<uint32_t>(num_experts)) << 32) |
                          uint64_t(static_cast<uint32_t>(rows_per_band));
     const auto found = cache.prims.find(key);
-    if (found != cache.prims.end()) return found->second;
+    if (found != cache.prims.end()) {
+        if (!s.w_f16 && found->second.offsets_dev == nullptr) {
+            // Unlikely if scratch flags are latched once, but guard cleanly.
+        } else {
+            return found->second;
+        }
+    }
 
     if (cache.prims.size() >= kMaxCachedShapes) {
-        // Dropping primitives also drops their memory handles; that is only
-        // safe once the queue is drained (Bnb4BitLinear.hpp:351-355).
         ctx.synchronize();
-        cache.prims.erase(cache.prims.begin());
+        auto evict_it = cache.prims.begin();
+        if (evict_it->second.offsets_dev != nullptr) {
+            ctx.free_device(evict_it->second.offsets_dev);
+        }
+        cache.prims.erase(evict_it);
     }
 
-    const int64_t b = num_experts;
-    const int64_t m = rows_per_band;
-    const int64_t h = hidden;
-    const int64_t i = intermediate;
-    const int64_t two_i = 2 * i;
     XmxPrim prim;
-    // Same descriptors as the probe: [B, M, K] A, [B, K, N] W and [B, M, N] C,
-    // with W stored as the packed [N][K] linear buffer (K contiguous).
-    // The A/W element type is bf16 by default and fp16 under W_F16 (c1 is f32
-    // then), so both matmuls are f16 x f16 -> f32 in that mode.
-    const dt elem_dt = w_f16 ? dt::f16 : dt::bf16;
-    prim.s1 = dnnl::memory::desc({b, m, h}, elem_dt, {m * h, h, 1});
-    prim.w1 = w_kn ? dnnl::memory::desc({b, h, two_i}, elem_dt, {h * two_i, two_i, 1})
-                   : dnnl::memory::desc({b, h, two_i}, elem_dt, {two_i * h, 1, h});
-    prim.d1 = dnnl::memory::desc({b, m, two_i}, c1_f32 ? dt::f32 : dt::bf16,
-                                 {m * two_i, two_i, 1});
-    prim.s2 = dnnl::memory::desc({b, m, i}, elem_dt, {m * i, i, 1});
-    prim.w2 = w_kn ? dnnl::memory::desc({b, i, h}, elem_dt, {i * h, h, 1})
-                   : dnnl::memory::desc({b, i, h}, elem_dt, {h * i, 1, i});
-    prim.d2 = dnnl::memory::desc({b, m, h}, dt::f32, {m * h, h, 1});
-    const XmxSharedPrim shared = shared_xmx_prim(
-        ctx, XmxShapeKey{hidden, intermediate, num_experts, rows_per_band, c1_f32, w_f16, w_kn},
-        prim.s1, prim.w1, prim.d1, prim.s2, prim.w2, prim.d2);
-    prim.mm1 = shared.mm1;
-    prim.mm2 = shared.mm2;
-    prim.scratchpad_bytes = shared.scratchpad_bytes;
-    for (int bank = 0; bank < 2; ++bank) {
-        prim.args1[bank] = {
-            {DNNL_ARG_SRC, usm_memory(ctx, prim.s1, s.a1)},
-            {DNNL_ARG_WEIGHTS, usm_memory(ctx, prim.w1, s.wgu_bf16[bank])},
-            {DNNL_ARG_DST, usm_memory(ctx, prim.d1, s.c1)}};
-        prim.args2[bank] = {
-            {DNNL_ARG_SRC, usm_memory(ctx, prim.s2, s.a2)},
-            {DNNL_ARG_WEIGHTS, usm_memory(ctx, prim.w2, s.wdn_bf16[bank])},
-            {DNNL_ARG_DST, usm_memory(ctx, prim.d2, s.c2)}};
+    prim.num_experts = num_experts;
+    prim.rows_per_band = rows_per_band;
+    prim.scratchpad_bytes = 0;
+    if (!s.w_f16) {
+        std::vector<int32_t> host_offsets(static_cast<size_t>(num_experts) + 1);
+        for (int e = 0; e <= num_experts; ++e) {
+            host_offsets[static_cast<size_t>(e)] = e * rows_per_band;
+        }
+        void* dev_ptr = ctx.alloc_device(host_offsets.size() * sizeof(int32_t));
+        try {
+            ctx.memcpy_h2d(dev_ptr, host_offsets.data(), host_offsets.size() * sizeof(int32_t));
+        } catch (...) {
+            ctx.free_device(dev_ptr);
+            throw;
+        }
+        prim.offsets_dev = dev_ptr;
     }
-    return cache.prims.emplace(key, std::move(prim)).first->second;
+    if (found != cache.prims.end()) {
+        found->second = prim;
+        return found->second;
+    }
+    return cache.prims.emplace(key, prim).first->second;
 }
 
 void release_all(MoeExpertXmxScratch& s) {
@@ -670,7 +595,15 @@ void moe_expert_xmx_scratch_destroy(Context& ctx, MoeExpertXmxScratch& s) {
         ctx.synchronize();
     } catch (...) {
     }
-    delete static_cast<XmxCache*>(s.impl);
+    if (auto* cache = static_cast<XmxCache*>(s.impl)) {
+        for (auto& kv : cache->prims) {
+            if (kv.second.offsets_dev != nullptr) {
+                ctx.free_device(kv.second.offsets_dev);
+                kv.second.offsets_dev = nullptr;
+            }
+        }
+        delete cache;
+    }
     s.impl = nullptr;
     if (s.wgu_bf16[0] != nullptr) ctx.free_device(s.wgu_bf16[0]);
     if (s.wgu_bf16[1] != nullptr) ctx.free_device(s.wgu_bf16[1]);

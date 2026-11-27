@@ -24,7 +24,7 @@ void test_qwen38_window_quality(const std::string& directory) {
     const auto prompt=tokenizer.encode(rendered.text);expect(prompt.size()==1833,"R1 CLI token identity changed");
     const auto target=tokenizer.encode("Begin by agreeing on stable identifiers and a single request register. Mara should define the permission decisions and choose a small set of pilot requests. Meanwhile, Jon can prepare the receiving room and arrange the wall inspection. The technician can check the cable route and rehearse restoring a sample backup before connecting the capture workflow to shared storage.");
     expect(target.size()>=48,"R1 teacher sequence");
-    auto id=Tensor::allocate(ctx,{1},dnnl::memory::data_type::s32);
+    auto id=Tensor::allocate(ctx,{1},aila::DType::s32);
     struct Drain {Context& c;~Drain(){try{c.synchronize();}catch(...){}}} drain{ctx};
     std::vector<std::vector<float>> reference;CheckpointMetrics metrics;
     const int tile = aila::env::read_int("AILA_Q4E_PREFILL_ATTN_TILE",0);
@@ -65,7 +65,7 @@ void test_qwen38_preset_checkpoint(const std::string& directory) {
     expect(prompt.size() == 41, "R0 CLI prompt must contain 41 tokens");
     const auto target = tokenizer.encode("The morning sun had barely crested the horizon, painting the sea in shades of gold and rose. A quiet breeze carried the scent of salt across the shore. Small waves folded over the sand while distant fishing boats crossed the brightening water. The lighthouse keeper opened a window and listened to gulls calling above the harbor.");
     expect(target.size() >= 48, "R0 teacher sequence");
-    Tensor ids = Tensor::allocate(ctx, {64}, dnnl::memory::data_type::s32);
+    Tensor ids = Tensor::allocate(ctx, {64}, aila::DType::s32);
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
     auto prefill = [&](const std::vector<int>& input, bool enabled) {
         backend.reset();

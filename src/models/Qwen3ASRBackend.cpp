@@ -68,7 +68,7 @@ void Qwen3ASRBackend::ensure_prefill_scores(Context& ctx, int seq_len) {
     if (seq_len <= prefill_scores_capacity_) return;
     int cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.scores = Tensor::allocate(ctx,
-        {cfg_.num_attention_heads, cap, cap}, dnnl::memory::data_type::f32);
+        {cfg_.num_attention_heads, cap, cap}, aila::DType::f32);
     prefill_scores_capacity_ = cap;
 }
 
@@ -77,7 +77,7 @@ void Qwen3ASRBackend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int 
     int sc = round_up_seq(std::max(seq_len, incr_prefill_seq_cap_), 16);
     int tc = round_up_seq(std::max(total_len, incr_prefill_total_cap_), 64);
     buf_.incr_scores = Tensor::allocate(ctx,
-        {cfg_.num_attention_heads, sc, tc}, dnnl::memory::data_type::f32);
+        {cfg_.num_attention_heads, sc, tc}, aila::DType::f32);
     incr_prefill_seq_cap_ = sc; incr_prefill_total_cap_ = tc;
 }
 
@@ -87,9 +87,9 @@ void Qwen3ASRBackend::upload_mrope_positions(Context& ctx) {
     int n = static_cast<int>(mrope_pos_t_.size());
     if (n == 0) return;
     if (n > mrope_pos_capacity_) {
-        mrope_pos_t_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
-        mrope_pos_h_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
-        mrope_pos_w_dev_ = Tensor::allocate(ctx, {n}, dnnl::memory::data_type::s32);
+        mrope_pos_t_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
+        mrope_pos_h_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
+        mrope_pos_w_dev_ = Tensor::allocate(ctx, {n}, aila::DType::s32);
         mrope_pos_capacity_ = n;
     }
     ctx.memcpy_h2d(mrope_pos_t_dev_.data(), mrope_pos_t_.data(), n * sizeof(int));
@@ -238,7 +238,7 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
 
     buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(ctx,
-        {cfg_.num_attention_heads, max_seq_len}, dnnl::memory::data_type::f32);
+        {cfg_.num_attention_heads, max_seq_len}, aila::DType::f32);
     if (cfg_.head_dim == 256 || cfg_.head_dim == 128) {
         constexpr int kDecodeExactTile = 128;
         const int partial_stride = (cfg_.head_dim == 256) ? 272 : 144;
@@ -246,7 +246,7 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         buf_.decode_attn_partials = Tensor::allocate(
             ctx,
             {(int64_t)cfg_.num_attention_heads, (int64_t)max_tiles, (int64_t)partial_stride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
     override_buf_ = Tensor();
 
@@ -311,7 +311,7 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
             // Upload positions to persistent device buffer
             if (!override_pos_buf_.valid() || override_pos_buf_.numel() < static_cast<int64_t>(n_override)) {
                 override_pos_buf_ = Tensor::allocate(ctx, {static_cast<int64_t>(n_override)},
-                                                      dnnl::memory::data_type::s32);
+                                                      aila::DType::s32);
             }
             ctx.memcpy_h2d(override_pos_buf_.data(), override_positions_.data(),
                            n_override * sizeof(int));

@@ -19,13 +19,13 @@ int round_up_seq(int v, int g) { return ((v + g - 1) / g) * g; }
 
 void print_gpu_tensor(Context& ctx, const std::string& name, Tensor& tensor, int offset = 0) {
     std::cout << name << " = [";
-    if (tensor.dtype() == dnnl::memory::data_type::bf16) {
+    if (tensor.dtype() == aila::DType::bf16) {
         bf16 cpu_data[5];
         ctx.queue().memcpy(cpu_data, tensor.data_as<bf16>() + offset, 5 * sizeof(bf16)).wait();
         for (int i = 0; i < 5; ++i) {
             std::cout << static_cast<float>(cpu_data[i]) << (i < 4 ? ", " : "");
         }
-    } else if (tensor.dtype() == dnnl::memory::data_type::f32) {
+    } else if (tensor.dtype() == aila::DType::f32) {
         float cpu_data[5];
         ctx.queue().memcpy(cpu_data, tensor.data_as<float>() + offset, 5 * sizeof(float)).wait();
         for (int i = 0; i < 5; ++i) {
@@ -49,13 +49,13 @@ void print_gpu_tensor_tokens(Context& ctx, const std::string& name, Tensor& tens
         }
         if (t * H >= total_elements) continue;
         std::cout << name << "[0, " << t << ", :5] = [";
-        if (tensor.dtype() == dnnl::memory::data_type::bf16) {
+        if (tensor.dtype() == aila::DType::bf16) {
             bf16 cpu_data[5];
             ctx.queue().memcpy(cpu_data, tensor.data_as<bf16>() + t * H, 5 * sizeof(bf16)).wait();
             for (int i = 0; i < 5; ++i) {
                 std::cout << static_cast<float>(cpu_data[i]) << (i < 4 ? ", " : "");
             }
-        } else if (tensor.dtype() == dnnl::memory::data_type::f32) {
+        } else if (tensor.dtype() == aila::DType::f32) {
             float cpu_data[5];
             ctx.queue().memcpy(cpu_data, tensor.data_as<float>() + t * H, 5 * sizeof(float)).wait();
             for (int i = 0; i < 5; ++i) {
@@ -93,7 +93,7 @@ void Qwen3TTSBackend::ensure_talker_prefill_scores(Context& ctx, int seq_len) {
     if (seq_len <= talker_prefill_scores_capacity_) return;
     int cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     t_buf_.scores = Tensor::allocate(ctx,
-        {talker_cfg_.num_attention_heads, cap, cap}, dnnl::memory::data_type::f32);
+        {talker_cfg_.num_attention_heads, cap, cap}, aila::DType::f32);
     talker_prefill_scores_capacity_ = cap;
 }
 
@@ -102,7 +102,7 @@ void Qwen3TTSBackend::ensure_talker_incr_prefill_scores(Context& ctx, int seq_le
     int sc = round_up_seq(std::max(seq_len, talker_incr_prefill_seq_cap_), 16);
     int tc = round_up_seq(std::max(total_len, talker_incr_prefill_total_cap_), 64);
     t_buf_.incr_scores = Tensor::allocate(ctx,
-        {talker_cfg_.num_attention_heads, sc, tc}, dnnl::memory::data_type::f32);
+        {talker_cfg_.num_attention_heads, sc, tc}, aila::DType::f32);
     talker_incr_prefill_seq_cap_ = sc; talker_incr_prefill_total_cap_ = tc;
 }
 
@@ -295,7 +295,7 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
 
     t_buf_.logits = Tensor::allocate(ctx, {1, talker_cfg_.vocab_size});
     t_buf_.decode_scores = Tensor::allocate(ctx,
-        {talker_cfg_.num_attention_heads, max_seq_len_}, dnnl::memory::data_type::f32);
+        {talker_cfg_.num_attention_heads, max_seq_len_}, aila::DType::f32);
     if (talker_cfg_.head_dim == 256 || talker_cfg_.head_dim == 128) {
         constexpr int kDecodeExactTile = 128;
         const int partial_stride = (talker_cfg_.head_dim == 256) ? 272 : 144;
@@ -303,7 +303,7 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         t_buf_.decode_attn_partials = Tensor::allocate(
             ctx,
             {(int64_t)talker_cfg_.num_attention_heads, (int64_t)max_tiles, (int64_t)partial_stride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
 
     // Allocate predictor runtime buffers once
@@ -320,13 +320,13 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
     p_buf_.logits   = Tensor::allocate(ctx, {1, predictor_cfg_.vocab_size});
     p_buf_.pred_input_proj = Tensor::allocate(ctx, {2, H_pred});
     
-    p_buf_.scores = Tensor::allocate(ctx, {predictor_cfg_.num_attention_heads, 17, 17}, dnnl::memory::data_type::f32);
-    p_buf_.decode_scores = Tensor::allocate(ctx, {predictor_cfg_.num_attention_heads, 17}, dnnl::memory::data_type::f32);
+    p_buf_.scores = Tensor::allocate(ctx, {predictor_cfg_.num_attention_heads, 17, 17}, aila::DType::f32);
+    p_buf_.decode_scores = Tensor::allocate(ctx, {predictor_cfg_.num_attention_heads, 17}, aila::DType::f32);
     if (predictor_cfg_.head_dim == 128) {
         p_buf_.decode_attn_partials = Tensor::allocate(
             ctx,
             {(int64_t)predictor_cfg_.num_attention_heads, 1, 144},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
 
     // Warmup: run one dummy talker layer to trigger oneDNN JIT compilation.
@@ -387,7 +387,7 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
     // once eliminates ~250ms of redundant ResizeMLP forward passes per synthesis.
     {
         auto compute_tts_embed = [&](int token_id) -> Tensor {
-            Tensor t_id = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+            Tensor t_id = Tensor::allocate(ctx, {1}, aila::DType::s32);
             ctx.memcpy_h2d(t_id.data(), &token_id, sizeof(int));
             Tensor emb = Tensor::allocate(ctx, {1, 2048});
             ops::embedding_lookup(ctx, *talker_text_embed_weight_, t_id.data_as<int>(), 1, emb, 2048);
@@ -404,7 +404,7 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         precomputed_tts_pad_ = compute_tts_embed(talker_cfg_.tts_pad_token_id);
 
         auto compute_codec_embed = [&](int codec_id) -> Tensor {
-            Tensor c_id = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+            Tensor c_id = Tensor::allocate(ctx, {1}, aila::DType::s32);
             ctx.memcpy_h2d(c_id.data(), &codec_id, sizeof(int));
             Tensor out = Tensor::allocate(ctx, {1, H_talker});
             ops::embedding_lookup(ctx, *talker_codec_embed_weight_, c_id.data_as<int>(), 1, out, H_talker);
@@ -416,7 +416,7 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         // Precompute role prefix (<|im_start|>assistant\n -> [151644, 77091, 198])
         {
             std::vector<int> role_ids = {151644, 77091, 198};
-            Tensor r_ids = Tensor::allocate(ctx, {3}, dnnl::memory::data_type::s32);
+            Tensor r_ids = Tensor::allocate(ctx, {3}, aila::DType::s32);
             ctx.memcpy_h2d(r_ids.data(), role_ids.data(), 3 * sizeof(int));
             Tensor r_emb = Tensor::allocate(ctx, {3, 2048});
             ops::embedding_lookup(ctx, *talker_text_embed_weight_, r_ids.data_as<int>(), 3, r_emb, 2048);
@@ -539,7 +539,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     int proj_L = static_cast<int>(tokens_to_project.size());
 
     // 临时分配用于文本投影的 GPU 张量
-    Tensor text_ids_dev = Tensor::allocate(ctx, {proj_L}, dnnl::memory::data_type::s32);
+    Tensor text_ids_dev = Tensor::allocate(ctx, {proj_L}, aila::DType::s32);
     ctx.memcpy_h2d(text_ids_dev.data(), tokens_to_project.data(), proj_L * sizeof(int));
 
     Tensor text_emb = Tensor::allocate(ctx, {proj_L, 2048});
@@ -568,7 +568,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
     // Codec embedding lookup helper (still needed for dynamic spk_id in CustomVoice)
     auto get_talker_codec_embed = [&](int codec_id) {
-        Tensor c_id = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+        Tensor c_id = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(c_id.data(), &codec_id, sizeof(int));
         Tensor out = Tensor::allocate(ctx, {1, H_talker});
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, c_id.data_as<int>(), 1, out, H_talker);
@@ -587,7 +587,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     if (has_instruct) {
         int IL = static_cast<int>(instruct_tokens.size());
         // Tokenize instruct text
-        Tensor instruct_ids_dev = Tensor::allocate(ctx, {IL}, dnnl::memory::data_type::s32);
+        Tensor instruct_ids_dev = Tensor::allocate(ctx, {IL}, aila::DType::s32);
         ctx.memcpy_h2d(instruct_ids_dev.data(), instruct_tokens.data(), IL * sizeof(int));
 
         // text_embedding lookup
@@ -680,7 +680,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         ctx.queue().memcpy(dst, precomputed_role_embed_.data_as<bf16>(), 3 * H_talker * sizeof(bf16)).wait();
 
         // 2. codec_prefill tokens + tts_pad_embed (帧 3..6)
-        Tensor codec_ids_dev = Tensor::allocate(ctx, {codec_prefill_count}, dnnl::memory::data_type::s32);
+        Tensor codec_ids_dev = Tensor::allocate(ctx, {codec_prefill_count}, aila::DType::s32);
         ctx.memcpy_h2d(codec_ids_dev.data(), codec_prefill_ids.data(), codec_prefill_count * sizeof(int));
         Tensor codec_embs = Tensor::allocate(ctx, {codec_prefill_count, H_talker});
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, codec_ids_dev.data_as<int>(), codec_prefill_count, codec_embs, H_talker);
@@ -789,7 +789,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
             // t = 1..R: 逐帧提取 codebooks
             const auto& ref_codes_vec = clone_prompt->reference_codes.codes;
-            Tensor frame_tokens_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+            Tensor frame_tokens_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             Tensor single_emb = Tensor::allocate(ctx, {1, H_talker});
 
             for (int r = 0; r < R_frames; ++r) {
@@ -1021,7 +1021,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         frame_codes[0] = token;
 
         // 获取首码 embedding
-        Tensor first_code_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+        Tensor first_code_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(first_code_dev.data(), &token, sizeof(int));
         Tensor last_id_hidden = Tensor::allocate(ctx, {1, H_talker});
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, first_code_dev.data_as<int>(), 1, last_id_hidden, H_talker);
@@ -1103,7 +1103,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         // --- Predictor Decode loop (step 2 to 15, i.e., cb_idx = 1 to 14) ---
         for (int cb_idx = 1; cb_idx < 15; cb_idx++) {
-            Tensor tok_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+            Tensor tok_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             ctx.memcpy_h2d(tok_dev.data(), &tok, sizeof(int));
             Tensor emb_h = Tensor::allocate(ctx, {1, H_talker});
             ops::embedding_lookup(ctx, *predictor_embed_weights_[cb_idx - 1], tok_dev.data_as<int>(), 1, emb_h, H_talker);
@@ -1181,7 +1181,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         // ==========================================
         
         // 查找 16 个 codes 的 embeddings
-        Tensor frame_tokens_dev = Tensor::allocate(ctx, {16}, dnnl::memory::data_type::s32);
+        Tensor frame_tokens_dev = Tensor::allocate(ctx, {16}, aila::DType::s32);
         ctx.memcpy_h2d(frame_tokens_dev.data(), frame_codes.data(), 16 * sizeof(int));
 
         Tensor sum_emb = Tensor::allocate(ctx, {1, H_talker});
@@ -1191,14 +1191,14 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         // 查找 codebook 0
         int c0 = frame_codes[0];
-        Tensor c0_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+        Tensor c0_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(c0_dev.data(), &c0, sizeof(int));
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, c0_dev.data_as<int>(), 1, sum_emb, H_talker);
 
         // 查找 predictor 对应的 15 个 embeddings 并累加
         for (int i = 0; i < 15; i++) {
             int ci = frame_codes[i + 1];
-            Tensor ci_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+            Tensor ci_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             ctx.memcpy_h2d(ci_dev.data(), &ci, sizeof(int));
             ops::embedding_lookup(ctx, *predictor_embed_weights_[i], ci_dev.data_as<int>(), 1, single_emb, H_talker);
             
@@ -1385,8 +1385,8 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
     // VQ Codebooks GPU 归一化辅助函数，计算完毕后直接生成归一化后的 bf16 权重并替换原 f32 权重
     auto normalize_codebook_gpu = [&](const std::string& emb_name, Tensor& cluster_usage) {
         Tensor& embed_sum = mimi_weights_.get(emb_name);
-        bool emb_is_f32 = (embed_sum.dtype() == dnnl::memory::data_type::f32);
-        bool usage_is_f32 = (cluster_usage.dtype() == dnnl::memory::data_type::f32);
+        bool emb_is_f32 = (embed_sum.dtype() == aila::DType::f32);
+        bool usage_is_f32 = (cluster_usage.dtype() == aila::DType::f32);
         
         const void* emb_raw = embed_sum.data();
         const void* usage_raw = cluster_usage.data();
@@ -1395,7 +1395,7 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         int64_t codebook_dim = embed_sum.shape(1);
 
         // 分配一个新 bf16 Tensor
-        Tensor norm_emb_bf16 = Tensor::allocate(ctx, embed_sum.shape(), dnnl::memory::data_type::bf16);
+        Tensor norm_emb_bf16 = Tensor::allocate(ctx, embed_sum.shape(), aila::DType::bf16);
         bf16* dst_ptr = norm_emb_bf16.data_as<bf16>();
 
         ctx.queue().submit([&](sycl::handler& cgh) {
@@ -1457,9 +1457,9 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         }
 
         Tensor& t = mimi_weights_.get(name);
-        if (t.dtype() == dnnl::memory::data_type::f32) {
+        if (t.dtype() == aila::DType::f32) {
             int64_t total = t.numel();
-            Tensor t_bf16 = Tensor::allocate(ctx, t.shape(), dnnl::memory::data_type::bf16);
+            Tensor t_bf16 = Tensor::allocate(ctx, t.shape(), aila::DType::bf16);
             
             float* src_ptr = t.data_as<float>();
             bf16* dst_ptr = t_bf16.data_as<bf16>();
@@ -1939,7 +1939,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
     auto t_mimi_start = std::chrono::high_resolution_clock::now();
 
     // 0. 将 codes 复制 to GPU 设备端
-    Tensor codes_dev = Tensor::allocate(ctx, {n_frames, 16}, dnnl::memory::data_type::s32);
+    Tensor codes_dev = Tensor::allocate(ctx, {n_frames, 16}, aila::DType::s32);
     ctx.memcpy_h2d(codes_dev.data(), codes.data(), n_frames * 16 * sizeof(int32_t));
 
 
@@ -2065,7 +2065,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
 
         // Attention Prefill (num_heads=16, head_dim=64 -> output_dim=1024)
         Tensor attn_out = Tensor::allocate(ctx, {n_frames, 1024});
-        Tensor scores_buf = Tensor::allocate(ctx, {16, n_frames, n_frames}, dnnl::memory::data_type::f32);
+        Tensor scores_buf = Tensor::allocate(ctx, {16, n_frames, n_frames}, aila::DType::f32);
         ops::attention_prefill(ctx, q, k, v, attn_out, scores_buf, n_frames, 16, 16, 64);
 
 
@@ -2175,7 +2175,7 @@ bool Qwen3TTSBackend::decode_mimi_incremental(Context& ctx,
     int total_frames = start_pos + new_frames;
 
     // === 1. VQ lookup on NEW codes only ===
-    Tensor codes_dev = Tensor::allocate(ctx, {new_frames, 16}, dnnl::memory::data_type::s32);
+    Tensor codes_dev = Tensor::allocate(ctx, {new_frames, 16}, aila::DType::s32);
     ctx.memcpy_h2d(codes_dev.data(), codes.data(), new_frames * 16 * sizeof(int32_t));
 
     Tensor temp_first = Tensor::allocate(ctx, {new_frames, 256});
@@ -2288,7 +2288,7 @@ bool Qwen3TTSBackend::decode_mimi_incremental(Context& ctx,
 
         // Incremental attention: Q for all tokens against cached K/V
         Tensor attn_out = Tensor::allocate(ctx, {total_frames, 1024});
-        Tensor scores_buf = Tensor::allocate(ctx, {16, total_frames, total_frames}, dnnl::memory::data_type::f32);
+        Tensor scores_buf = Tensor::allocate(ctx, {16, total_frames, total_frames}, aila::DType::f32);
         ops::attention_prefill_cached(ctx, q, state.k_cache[l], state.v_cache[l],
                                        attn_out, scores_buf,
                                        total_frames, 0, 16, 16, 64, state.max_frames);

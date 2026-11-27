@@ -96,7 +96,7 @@
     std::vector<std::vector<float>> gu_nested_host(unique_experts), dn_nested_host(unique_experts);
     std::vector<ops::MoeExpertSlotDev> experts(unique_experts);
 
-    Tensor nested_map_dev = Tensor::allocate(ctx, {256}, dnnl::memory::data_type::f32);
+    Tensor nested_map_dev = Tensor::allocate(ctx, {256}, aila::DType::f32);
     ctx.memcpy_h2d(nested_map_dev.data(), nested_map_host.data(), 256 * sizeof(float));
 
     for (int e = 0; e < unique_experts; ++e) {
@@ -109,13 +109,13 @@
         for (auto& v : gu_abs_host[static_cast<size_t>(e)]) v = absmax_dist(rng);
         for (auto& v : dn_abs_host[static_cast<size_t>(e)]) v = absmax_dist(rng);
 
-        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_bytes)}, dnnl::memory::data_type::u8));
+        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_bytes)}, aila::DType::u8));
         ctx.memcpy_h2d(keep.back().data(), gu_host[static_cast<size_t>(e)].data(), gu_bytes);
-        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_scales)}, dnnl::memory::data_type::f32));
+        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_scales)}, aila::DType::f32));
         ctx.memcpy_h2d(keep.back().data(), gu_abs_host[static_cast<size_t>(e)].data(), gu_scales * sizeof(float));
-        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_bytes)}, dnnl::memory::data_type::u8));
+        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_bytes)}, aila::DType::u8));
         ctx.memcpy_h2d(keep.back().data(), dn_host[static_cast<size_t>(e)].data(), dn_bytes);
-        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_scales)}, dnnl::memory::data_type::f32));
+        keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_scales)}, aila::DType::f32));
         ctx.memcpy_h2d(keep.back().data(), dn_abs_host[static_cast<size_t>(e)].data(), dn_scales * sizeof(float));
 
         ops::MoeExpertSlotDev& slot = experts[static_cast<size_t>(e)];
@@ -136,13 +136,13 @@
             for (auto& v : gu_nested_host[static_cast<size_t>(e)]) v = absmax_dist(rng);
             for (auto& v : dn_nested_host[static_cast<size_t>(e)]) v = absmax_dist(rng);
 
-            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_scales)}, dnnl::memory::data_type::u8));
+            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_scales)}, aila::DType::u8));
             ctx.memcpy_h2d(keep.back().data(), gu_codes_host[static_cast<size_t>(e)].data(), gu_scales);
-            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_nested_count)}, dnnl::memory::data_type::f32));
+            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(gu_nested_count)}, aila::DType::f32));
             ctx.memcpy_h2d(keep.back().data(), gu_nested_host[static_cast<size_t>(e)].data(), gu_nested_count * sizeof(float));
-            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_scales)}, dnnl::memory::data_type::u8));
+            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_scales)}, aila::DType::u8));
             ctx.memcpy_h2d(keep.back().data(), dn_codes_host[static_cast<size_t>(e)].data(), dn_scales);
-            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_nested_count)}, dnnl::memory::data_type::f32));
+            keep.push_back(Tensor::allocate(ctx, {static_cast<int64_t>(dn_nested_count)}, aila::DType::f32));
             ctx.memcpy_h2d(keep.back().data(), dn_nested_host[static_cast<size_t>(e)].data(), dn_nested_count * sizeof(float));
 
             slot.gate_up_nested.codes = static_cast<const uint8_t*>(keep[keep.size() - 4].data());
@@ -173,13 +173,13 @@
     std::vector<bf16> x_host(static_cast<size_t>(tokens) * H);
     for (auto& v : x_host) v = bf16(input_dist(rng));
 
-    Tensor x_dev = Tensor::allocate(ctx, {tokens, H}, dnnl::memory::data_type::bf16);
+    Tensor x_dev = Tensor::allocate(ctx, {tokens, H}, aila::DType::bf16);
     ctx.memcpy_h2d(x_dev.data(), x_host.data(), x_host.size() * sizeof(bf16));
-    Tensor slots_dev_t = Tensor::allocate(ctx, {static_cast<int64_t>(tasks * sizeof(ops::MoeExpertSlotDev))}, dnnl::memory::data_type::u8);
+    Tensor slots_dev_t = Tensor::allocate(ctx, {static_cast<int64_t>(tasks * sizeof(ops::MoeExpertSlotDev))}, aila::DType::u8);
     ctx.memcpy_h2d(slots_dev_t.data(), slots_host.data(), tasks * sizeof(ops::MoeExpertSlotDev));
-    Tensor token_dev = Tensor::allocate(ctx, {tasks}, dnnl::memory::data_type::s32);
+    Tensor token_dev = Tensor::allocate(ctx, {tasks}, aila::DType::s32);
     ctx.memcpy_h2d(token_dev.data(), token_ids.data(), tasks * sizeof(int));
-    Tensor rank_dev = Tensor::allocate(ctx, {tasks}, dnnl::memory::data_type::s32);
+    Tensor rank_dev = Tensor::allocate(ctx, {tasks}, aila::DType::s32);
     ctx.memcpy_h2d(rank_dev.data(), rank_of.data(), tasks * sizeof(int));
 
     const ops::MoeExpertSlotDev* slots_ptr = device_slots
@@ -189,14 +189,14 @@
     const int* rank_ptr = device_slots ? rank_dev.data_as<int>() : rank_of.data();
 
     // Activation and intermediate arenas (identical to the executor's).
-    Tensor xq_dev = Tensor::allocate(ctx, {tokens, H}, dnnl::memory::data_type::u8);
-    Tensor xs_dev = Tensor::allocate(ctx, {tokens, H / Block}, dnnl::memory::data_type::f32);
-    Tensor h_bf16_dev = Tensor::allocate(ctx, {tasks, I}, dnnl::memory::data_type::bf16);
-    Tensor down_bf16_dev = Tensor::allocate(ctx, {tokens * TopK, H}, dnnl::memory::data_type::f32);
-    Tensor h_q8_dev = Tensor::allocate(ctx, {tasks, I}, dnnl::memory::data_type::bf16);
-    Tensor hq_dev = Tensor::allocate(ctx, {tasks, I}, dnnl::memory::data_type::u8);
-    Tensor hs_dev = Tensor::allocate(ctx, {tasks, I / Block}, dnnl::memory::data_type::f32);
-    Tensor down_q8_dev = Tensor::allocate(ctx, {tokens * TopK, H}, dnnl::memory::data_type::f32);
+    Tensor xq_dev = Tensor::allocate(ctx, {tokens, H}, aila::DType::u8);
+    Tensor xs_dev = Tensor::allocate(ctx, {tokens, H / Block}, aila::DType::f32);
+    Tensor h_bf16_dev = Tensor::allocate(ctx, {tasks, I}, aila::DType::bf16);
+    Tensor down_bf16_dev = Tensor::allocate(ctx, {tokens * TopK, H}, aila::DType::f32);
+    Tensor h_q8_dev = Tensor::allocate(ctx, {tasks, I}, aila::DType::bf16);
+    Tensor hq_dev = Tensor::allocate(ctx, {tasks, I}, aila::DType::u8);
+    Tensor hs_dev = Tensor::allocate(ctx, {tasks, I / Block}, aila::DType::f32);
+    Tensor down_q8_dev = Tensor::allocate(ctx, {tokens * TopK, H}, aila::DType::f32);
 
     // 1. BF16 reference pair (exactly what the adaptive executor runs today).
     auto bf16_gate_up = ops::moe_decode_gate_up_swiglu_grouped(

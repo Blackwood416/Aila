@@ -146,7 +146,7 @@ bool DiffusionGemmaBnb4Backend::load(Context& ctx, ModelWeights& weights,
         return false;
     }
     embed_weight_ = &weights.get(embed_name);
-    if (embed_weight_->dtype() != dnnl::memory::data_type::bf16) {
+    if (embed_weight_->dtype() != aila::DType::bf16) {
         if (error_message) {
             *error_message = "DiffusionGemmaBnb4Backend: embed_tokens must be bf16";
         }
@@ -302,7 +302,7 @@ bool DiffusionGemmaBnb4Backend::load(Context& ctx, ModelWeights& weights,
         const std::string layer_scalar_name = prefix + "layer_scalar";
         if (weights.has(layer_scalar_name)) {
             Tensor& scalar_tensor = weights.get(layer_scalar_name);
-            if (scalar_tensor.dtype() != dnnl::memory::data_type::bf16 ||
+            if (scalar_tensor.dtype() != aila::DType::bf16 ||
                 scalar_tensor.numel() != 1) {
                 if (error_message) {
                     *error_message =
@@ -327,10 +327,10 @@ bool DiffusionGemmaBnb4Backend::load(Context& ctx, ModelWeights& weights,
         LayerRuntime runtime;
         runtime.k_cache = Tensor::allocate(
             ctx, {num_kv_heads, max_seq_len_, head_dim},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         runtime.v_cache = Tensor::allocate(
             ctx, {num_kv_heads, max_seq_len_, head_dim},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
 
         layers_.push_back(std::move(layer));
         runtimes_.push_back(std::move(runtime));
@@ -991,86 +991,86 @@ void DiffusionGemmaBnb4Backend::ensure_buffers(Context& ctx, int q_len,
 
     buf_.attn_q = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * attn_q_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_k = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * attn_kv_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_v = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * attn_kv_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_out = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * attn_q_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_k_full = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_kv) * attn_kv_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_v_full = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_kv) * attn_kv_dim_cap_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.attn_mask = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * max_kv},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.attn_scores = Tensor::allocate(
         ctx, {static_cast<int64_t>(tc.num_attention_heads) * max_q * max_kv},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     buf_.hidden = Tensor::allocate(ctx, {max_q, hidden},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
     buf_.normed = Tensor::allocate(ctx, {max_q, hidden},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
     buf_.attn_o = Tensor::allocate(ctx, {max_q, hidden},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
 
     buf_.mlp_gate = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.mlp_up = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.mlp_gate_up_out = Tensor::allocate(
-        ctx, {max_q, 2 * tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, 2 * tc.intermediate_size}, aila::DType::bf16);
     buf_.mlp_proj = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.mlp_out = Tensor::allocate(ctx, {max_q, hidden},
-                                    dnnl::memory::data_type::bf16);
+                                    aila::DType::bf16);
     buf_.ff1 = Tensor::allocate(ctx, {max_q, hidden},
-                                dnnl::memory::data_type::bf16);
+                                aila::DType::bf16);
     buf_.ff2 = Tensor::allocate(ctx, {max_q, hidden},
-                                dnnl::memory::data_type::bf16);
+                                aila::DType::bf16);
     buf_.moe_device_out = Tensor::allocate(ctx, {max_q, hidden},
-                                           dnnl::memory::data_type::bf16);
+                                           aila::DType::bf16);
     buf_.moe_gpu_ref = Tensor::allocate(ctx, {max_q, hidden},
-                                        dnnl::memory::data_type::bf16);
+                                        aila::DType::bf16);
     // Shared batched MoE transfer buffer: capacity for every routed row
     // (tokens x top_k) of one decoder pass, reused across layers.
     buf_.moe_transfer = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts, hidden},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     buf_.moe_token_ids = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts},
-        dnnl::memory::data_type::s32);
+        aila::DType::s32);
     buf_.moe_weights = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.expert_ids_dev = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts},
-        dnnl::memory::data_type::s32);
+        aila::DType::s32);
     buf_.expert_weights_dev = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.router_scores = Tensor::allocate(
-        ctx, {max_q, tc.num_experts}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.num_experts}, aila::DType::bf16);
 
     buf_.sc_normed = Tensor::allocate(ctx, {max_q, hidden},
-                                      dnnl::memory::data_type::bf16);
+                                      aila::DType::bf16);
     buf_.sc_gate = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.sc_up = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.sc_proj = Tensor::allocate(
-        ctx, {max_q, tc.intermediate_size}, dnnl::memory::data_type::bf16);
+        ctx, {max_q, tc.intermediate_size}, aila::DType::bf16);
     buf_.sc_down = Tensor::allocate(ctx, {max_q, hidden},
-                                    dnnl::memory::data_type::bf16);
+                                    aila::DType::bf16);
     buf_.ones = Tensor::allocate(ctx, {tc.global_head_dim},
-                                 dnnl::memory::data_type::bf16);
+                                 aila::DType::bf16);
     std::vector<sycl::ext::oneapi::bfloat16> ones(
         static_cast<size_t>(tc.global_head_dim),
         sycl::ext::oneapi::bfloat16(1.0f));
@@ -1089,21 +1089,21 @@ void DiffusionGemmaBnb4Backend::ensure_logits_buffers(Context& ctx) {
     const auto& tc = cfg_.text;
     const int canvas_len = cfg_.canvas_length;
     buf_.logits_bf16 = Tensor::allocate(
-        ctx, {canvas_len, tc.vocab_size}, dnnl::memory::data_type::bf16);
+        ctx, {canvas_len, tc.vocab_size}, aila::DType::bf16);
     buf_.logits_f32 = Tensor::allocate(
-        ctx, {canvas_len, tc.vocab_size}, dnnl::memory::data_type::f32);
+        ctx, {canvas_len, tc.vocab_size}, aila::DType::f32);
     buf_.soft_embeds = Tensor::allocate(ctx, {canvas_len, tc.hidden_size},
-                                        dnnl::memory::data_type::bf16);
+                                        aila::DType::bf16);
     buf_.probs_bf16 = Tensor::allocate(
-        ctx, {canvas_len, tc.vocab_size}, dnnl::memory::data_type::bf16);
+        ctx, {canvas_len, tc.vocab_size}, aila::DType::bf16);
     buf_.row_max = Tensor::allocate(
-        ctx, {canvas_len}, dnnl::memory::data_type::f32);
+        ctx, {canvas_len}, aila::DType::f32);
     buf_.row_inv_sum = Tensor::allocate(
-        ctx, {canvas_len}, dnnl::memory::data_type::f32);
+        ctx, {canvas_len}, aila::DType::f32);
     buf_.d_argmax = Tensor::allocate(
-        ctx, {canvas_len}, dnnl::memory::data_type::s32);
+        ctx, {canvas_len}, aila::DType::s32);
     buf_.d_entropy = Tensor::allocate(
-        ctx, {canvas_len}, dnnl::memory::data_type::f32);
+        ctx, {canvas_len}, aila::DType::f32);
     buf_.lm_head.init(ctx, *embed_weight_, tc.hidden_size, tc.vocab_size);
     // Embedding is already [vocab, hidden], exactly the [in, out] layout for
     // probs @ embedding. Do not build the 1.5 GB decode-GEMV transpose
@@ -1234,22 +1234,22 @@ void DiffusionGemmaBnb4Backend::run_layer_forward(
     const int kv_len = start_pos + seq_len;
 
     Tensor q = Tensor::view(ctx, buf_.attn_q.data(), {seq_len, q_dim},
-                            dnnl::memory::data_type::bf16);
+                            aila::DType::bf16);
     Tensor k = Tensor::view(ctx, buf_.attn_k.data(), {seq_len, kv_dim},
-                            dnnl::memory::data_type::bf16);
+                            aila::DType::bf16);
     Tensor v = Tensor::view(ctx, buf_.attn_v.data(), {seq_len, kv_dim},
-                            dnnl::memory::data_type::bf16);
+                            aila::DType::bf16);
     Tensor attn_out = Tensor::view(ctx, buf_.attn_out.data(), {seq_len, q_dim},
-                                   dnnl::memory::data_type::bf16);
+                                   aila::DType::bf16);
     Tensor k_full = Tensor::view(ctx, buf_.attn_k_full.data(), {kv_len, kv_dim},
-                                 dnnl::memory::data_type::bf16);
+                                 aila::DType::bf16);
     Tensor v_full = Tensor::view(ctx, buf_.attn_v_full.data(), {kv_len, kv_dim},
-                                 dnnl::memory::data_type::bf16);
+                                 aila::DType::bf16);
     Tensor mask = Tensor::view(ctx, buf_.attn_mask.data(), {seq_len, kv_len},
-                               dnnl::memory::data_type::f32);
+                               aila::DType::f32);
     Tensor scores = Tensor::view(
         ctx, buf_.attn_scores.data(), {num_heads, seq_len, kv_len},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     const std::string dump_dir = aila::env::read_string("AILA_DG_DUMP_DIR", "");
     const int dump_layer_idx =
         aila::env::read_int_raw("AILA_DG_DUMP_LAYER", 0);

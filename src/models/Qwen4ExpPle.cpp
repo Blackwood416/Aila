@@ -153,7 +153,7 @@ bool upload_and_load_bnb(Context& ctx, ModelWeights& weights, const std::string&
 }
 
 void load_norm_as_f32(Context& ctx, ModelWeights& weights, const std::string& name, Tensor& out_tensor) {
-    out_tensor = Tensor::allocate(ctx, {Qwen4ExpPle::HC_HIDDEN_SIZE}, dnnl::memory::data_type::f32);
+    out_tensor = Tensor::allocate(ctx, {Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::f32);
     if (weights.has_host(name)) {
         auto view = weights.host_view(name);
         const bf16* src = reinterpret_cast<const bf16*>(view.ptr);
@@ -310,7 +310,7 @@ bool Qwen4ExpPle::init(Context& ctx,
     if (weights.has(conv_name)) {
         conv1d_w_ptr_ = static_cast<const bf16*>(weights.get(conv_name).data());
     } else {
-        owned_conv1d_w_ = Tensor::allocate(ctx, {HC_HIDDEN_SIZE, CONV_KERNEL_SIZE}, dnnl::memory::data_type::bf16);
+        owned_conv1d_w_ = Tensor::allocate(ctx, {HC_HIDDEN_SIZE, CONV_KERNEL_SIZE}, aila::DType::bf16);
         ctx.queue().memset(owned_conv1d_w_.data(), 0, owned_conv1d_w_.size_bytes()).wait_and_throw();
         conv1d_w_ptr_ = static_cast<const bf16*>(owned_conv1d_w_.data());
     }
@@ -320,7 +320,7 @@ bool Qwen4ExpPle::init(Context& ctx,
     try {
         for (int s = 0; s < kNumStagingSlots; ++s) {
             pinned_staging_embed_slots_[s] = ctx.alloc_host(staging_embed_bytes_);
-            dev_embed_slots_[s] = Tensor::allocate(ctx, {max_tokens_, EMBED_DIM}, dnnl::memory::data_type::bf16);
+            dev_embed_slots_[s] = Tensor::allocate(ctx, {max_tokens_, EMBED_DIM}, aila::DType::bf16);
             slot_ngram_ids_[s].resize(static_cast<size_t>(max_tokens_) * NUM_HEADS);
             slot_input_ids_[s].resize(static_cast<size_t>(max_tokens_));
             slot_history_[s].resize(static_cast<size_t>(max_tokens_) + Qwen4ExpPleState::NGRAM_CONTEXT_LEN);
@@ -645,12 +645,12 @@ void Qwen4ExpPle::ensure_compute_capacity(Context& ctx, int rows) {
     // These tensors are read only by the compute queue. The background
     // gather/DMA worker owns separate staging banks which never move here.
     ctx.synchronize();
-    key_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-    value_buf_ = Tensor::allocate(ctx, {rows, EMBED_DIM}, dnnl::memory::data_type::bf16);
-    key_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-    query_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-    gv_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
-    gv_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+    key_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
+    value_buf_ = Tensor::allocate(ctx, {rows, EMBED_DIM}, aila::DType::bf16);
+    key_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
+    query_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
+    gv_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
+    gv_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
     static const bool s_direct_prefill_io =
         aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
     scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : rows, EMBED_DIM, HC_HIDDEN_SIZE, false);
@@ -865,23 +865,23 @@ void Qwen4ExpPle::consume(
     }
     uint8_t* ext_base = static_cast<uint8_t*>(external_scratch);
     Tensor key_buf = use_ext
-        ? Tensor::view(ctx, ext_base, {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, key_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
+        : Tensor::view(ctx, key_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor value_buf = use_ext
-        ? Tensor::view(ctx, ext_base + h_bytes, {num_tokens, EMBED_DIM}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, value_buf_.data(), {num_tokens, EMBED_DIM}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base + h_bytes, {num_tokens, EMBED_DIM}, aila::DType::bf16)
+        : Tensor::view(ctx, value_buf_.data(), {num_tokens, EMBED_DIM}, aila::DType::bf16);
     Tensor key_normed = use_ext
-        ? Tensor::view(ctx, ext_base + h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, key_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base + h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
+        : Tensor::view(ctx, key_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor query_normed = use_ext
-        ? Tensor::view(ctx, ext_base + 2 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, query_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base + 2 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
+        : Tensor::view(ctx, query_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor gv_buf = use_ext
-        ? Tensor::view(ctx, ext_base + 3 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, gv_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base + 3 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
+        : Tensor::view(ctx, gv_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor gv_normed = use_ext
-        ? Tensor::view(ctx, ext_base + 4 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16)
-        : Tensor::view(ctx, gv_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ? Tensor::view(ctx, ext_base + 4 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
+        : Tensor::view(ctx, gv_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor& dev_embed = dev_embed_slots_[ticket.staging_slot];
 
     // 3. Projections
@@ -967,10 +967,10 @@ Qwen4ExpPleGraphView Qwen4ExpPle::create_graph_view(
     if (!state.conv_head_dev.valid()) {
         if (state.conv_head < 0 || state.conv_head >= CONV_STATE_LEN)
             throw std::invalid_argument("Qwen4ExpPle: conv_head is out of range");
-        state.conv_head_dev = Tensor::allocate(ctx, {1}, dnnl::memory::data_type::s32);
+        state.conv_head_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(state.conv_head_dev.data(), &state.conv_head, sizeof(int));
     }
-    if (state.conv_head_dev.dtype() != dnnl::memory::data_type::s32 ||
+    if (state.conv_head_dev.dtype() != aila::DType::s32 ||
         state.conv_head_dev.numel() < 1) {
         throw std::invalid_argument("Qwen4ExpPle: graph conv_head_dev must be s32");
     }
@@ -1028,11 +1028,11 @@ void Qwen4ExpPle::consume_graph(Context& ctx, const Qwen4ExpPleGraphView& view) 
     }
 
     Tensor dev_embed = Tensor::view(
-        ctx, view.dev_embed, {1, EMBED_DIM}, dnnl::memory::data_type::bf16);
+        ctx, view.dev_embed, {1, EMBED_DIM}, aila::DType::bf16);
     Tensor key_buf = Tensor::view(
-        ctx, view.key_buf, {1, HC_HIDDEN_SIZE}, dnnl::memory::data_type::bf16);
+        ctx, view.key_buf, {1, HC_HIDDEN_SIZE}, aila::DType::bf16);
     Tensor value_buf = Tensor::view(
-        ctx, view.value_buf, {1, EMBED_DIM}, dnnl::memory::data_type::bf16);
+        ctx, view.value_buf, {1, EMBED_DIM}, aila::DType::bf16);
 
     key_proj_.ForwardDecodeRows(ctx, scratch_key_, dev_embed, key_buf, 1);
     value_proj_.ForwardDecodeRows(ctx, scratch_val_, dev_embed, value_buf, 1);
@@ -1076,7 +1076,7 @@ void Qwen4ExpPle::init_state(Context& ctx, Qwen4ExpPleState& state) const {
     state.prev_tokens = {EOS_TOKEN_ID, EOS_TOKEN_ID};
     state.conv_head = 0;
     if (!state.conv_state.valid()) {
-        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, dnnl::memory::data_type::f32);
+        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, aila::DType::f32);
     }
     ctx.queue().memset(state.conv_state.data(), 0, state.conv_state.size_bytes()).wait_and_throw();
     if (state.conv_head_dev.valid()) {
@@ -1105,7 +1105,7 @@ void Qwen4ExpPle::restore_snapshot(Context& ctx, Qwen4ExpPleState& state, const 
     state.prev_tokens = snapshot.prev_tokens;
     state.conv_head = snapshot.conv_head;
     if (!state.conv_state.valid()) {
-        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, dnnl::memory::data_type::f32);
+        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, aila::DType::f32);
     }
     if (!snapshot.conv_state.empty()) {
         ctx.memcpy_h2d(state.conv_state.data(), snapshot.conv_state.data(), snapshot.conv_state.size() * sizeof(float));

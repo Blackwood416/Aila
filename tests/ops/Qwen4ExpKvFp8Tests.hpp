@@ -35,9 +35,9 @@ void test_q4e_kv_fp8(Context& ctx) {
     std::vector<float> inputs(65536),decoded(65536);
     std::vector<uint8_t> encoded(65536);
     for(uint32_t b=0;b<65536;++b) inputs[b]=sycl::bit_cast<float>(b<<16);
-    auto input=Tensor::allocate(ctx,{65536},dnnl::memory::data_type::f32);
-    auto codes=Tensor::allocate(ctx,{65536},dnnl::memory::data_type::u8);
-    auto roundtrip=Tensor::allocate(ctx,{65536},dnnl::memory::data_type::f32);
+    auto input=Tensor::allocate(ctx,{65536},aila::DType::f32);
+    auto codes=Tensor::allocate(ctx,{65536},aila::DType::u8);
+    auto roundtrip=Tensor::allocate(ctx,{65536},aila::DType::f32);
     struct Drain {Context& c;~Drain(){try{c.synchronize();}catch(...){}}} drain{ctx};
     ctx.memcpy_h2d(input.data(),inputs.data(),inputs.size()*4);
     auto* ip=input.data_as<float>();auto* cp=codes.data_as<uint8_t>();auto* rp=roundtrip.data_as<float>();
@@ -65,9 +65,9 @@ void test_q4e_kv_fp8(Context& ctx) {
     // ================================================================
     {
         constexpr int s_hq=4,s_hkv=2,s_dim=128,s_cap=16;
-        auto qn=Tensor::allocate(ctx,{s_dim},dnnl::memory::data_type::bf16);
-        auto kn=Tensor::allocate(ctx,{s_dim},dnnl::memory::data_type::bf16);
-        auto rf=Tensor::allocate(ctx,{s_dim},dnnl::memory::data_type::f32);
+        auto qn=Tensor::allocate(ctx,{s_dim},aila::DType::bf16);
+        auto kn=Tensor::allocate(ctx,{s_dim},aila::DType::bf16);
+        auto rf=Tensor::allocate(ctx,{s_dim},aila::DType::f32);
         std::vector<bf16> ones(s_dim,bf16(1.0f));std::vector<float> freq(s_dim,1.0f);
         ctx.memcpy_h2d(qn.data(),ones.data(),s_dim*2);
         ctx.memcpy_h2d(kn.data(),ones.data(),s_dim*2);
@@ -76,19 +76,19 @@ void test_q4e_kv_fp8(Context& ctx) {
         std::vector<bf16> s_q(s_hq*s_dim),s_k(s_hkv*s_dim),s_v(s_hkv*s_dim);
         for(auto& x:s_q)x=bf16(d0(rng0));for(auto& x:s_k)x=bf16(d0(rng0));for(auto& x:s_v)x=bf16(d0(rng0));
         auto check=[&](bool partial) {
-            auto q1=Tensor::allocate(ctx,{1,s_hq*s_dim},dnnl::memory::data_type::bf16);
-            auto k1=Tensor::allocate(ctx,{1,s_hkv*s_dim},dnnl::memory::data_type::bf16);
-            auto v1=Tensor::allocate(ctx,{1,s_hkv*s_dim},dnnl::memory::data_type::bf16);
-            auto q2=Tensor::allocate(ctx,{1,s_hq*s_dim},dnnl::memory::data_type::bf16);
-            auto k2=Tensor::allocate(ctx,{1,s_hkv*s_dim},dnnl::memory::data_type::bf16);
-            auto v2=Tensor::allocate(ctx,{1,s_hkv*s_dim},dnnl::memory::data_type::bf16);
+            auto q1=Tensor::allocate(ctx,{1,s_hq*s_dim},aila::DType::bf16);
+            auto k1=Tensor::allocate(ctx,{1,s_hkv*s_dim},aila::DType::bf16);
+            auto v1=Tensor::allocate(ctx,{1,s_hkv*s_dim},aila::DType::bf16);
+            auto q2=Tensor::allocate(ctx,{1,s_hq*s_dim},aila::DType::bf16);
+            auto k2=Tensor::allocate(ctx,{1,s_hkv*s_dim},aila::DType::bf16);
+            auto v2=Tensor::allocate(ctx,{1,s_hkv*s_dim},aila::DType::bf16);
             for(Tensor* t:{&q1,&q2})ctx.memcpy_h2d(t->data(),s_q.data(),s_q.size()*2);
             for(Tensor* t:{&k1,&k2})ctx.memcpy_h2d(t->data(),s_k.data(),s_k.size()*2);
             for(Tensor* t:{&v1,&v2})ctx.memcpy_h2d(t->data(),s_v.data(),s_v.size()*2);
-            auto kb=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},dnnl::memory::data_type::bf16);
-            auto vb=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},dnnl::memory::data_type::bf16);
-            auto kf=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},dnnl::memory::data_type::f8_e4m3);
-            auto vf=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},dnnl::memory::data_type::f8_e4m3);
+            auto kb=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},aila::DType::bf16);
+            auto vb=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},aila::DType::bf16);
+            auto kf=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},aila::DType::f8_e4m3);
+            auto vf=Tensor::allocate(ctx,{s_hkv,s_cap,s_dim},aila::DType::f8_e4m3);
             // Dirty the fp8 cache first: the allocator hands back recycled
             // memory, so without this an unwritten second half could still hold
             // a previous run's correct codes and hide the S0 defect.
@@ -128,36 +128,36 @@ void test_q4e_kv_fp8(Context& ctx) {
     auto run_arm=[&](int cap,int len) {
         constexpr int hq=24,hkv=2,dim=256,qdim=hq*dim;
         const int ntiles=(cap+127)/128;
-        auto src=Tensor::allocate(ctx,{2,len,hkv*dim},dnnl::memory::data_type::bf16);
-        auto q=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto g=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto scores=Tensor::allocate(ctx,{hq,cap},dnnl::memory::data_type::f32);
-        auto partials=Tensor::allocate(ctx,{hq,ntiles,272},dnnl::memory::data_type::f32);
-        auto k_bf=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto v_bf=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto k_f8=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::f8_e4m3);
-        auto v_f8=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::f8_e4m3);
-        auto k_i8=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::s8);
-        auto v_i8=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::s8);
-        auto ks=Tensor::allocate(ctx,{hkv,cap},dnnl::memory::data_type::f32);
-        auto vs=Tensor::allocate(ctx,{hkv,cap},dnnl::memory::data_type::f32);
-        auto k_f8e=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto v_f8e=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto k_i8e=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto v_i8e=Tensor::allocate(ctx,{hkv,cap,dim},dnnl::memory::data_type::bf16);
-        auto o_true=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto o_f8e=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto o_f8=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto o_i8e=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto o_i8=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto o_scratch=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto q2=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto pc_scores=Tensor::allocate(ctx,{hq,2,len},dnnl::memory::data_type::f32);
-        auto p_true=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto p_f8e=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto p_f8=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto p_i8e=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
-        auto p_i8=Tensor::allocate(ctx,{2,qdim},dnnl::memory::data_type::bf16);
+        auto src=Tensor::allocate(ctx,{2,len,hkv*dim},aila::DType::bf16);
+        auto q=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto g=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto scores=Tensor::allocate(ctx,{hq,cap},aila::DType::f32);
+        auto partials=Tensor::allocate(ctx,{hq,ntiles,272},aila::DType::f32);
+        auto k_bf=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto v_bf=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto k_f8=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::f8_e4m3);
+        auto v_f8=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::f8_e4m3);
+        auto k_i8=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::s8);
+        auto v_i8=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::s8);
+        auto ks=Tensor::allocate(ctx,{hkv,cap},aila::DType::f32);
+        auto vs=Tensor::allocate(ctx,{hkv,cap},aila::DType::f32);
+        auto k_f8e=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto v_f8e=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto k_i8e=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto v_i8e=Tensor::allocate(ctx,{hkv,cap,dim},aila::DType::bf16);
+        auto o_true=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto o_f8e=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto o_f8=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto o_i8e=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto o_i8=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto o_scratch=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto q2=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto pc_scores=Tensor::allocate(ctx,{hq,2,len},aila::DType::f32);
+        auto p_true=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto p_f8e=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto p_f8=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto p_i8e=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
+        auto p_i8=Tensor::allocate(ctx,{2,qdim},aila::DType::bf16);
 
         std::mt19937 rng(100601+(uint32_t)len);std::uniform_real_distribution<float> dist(-1.0f,1.0f);
         std::vector<bf16> host(2*len*hkv*dim),qh(2*qdim),gh(2*qdim);

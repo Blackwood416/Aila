@@ -1,14 +1,14 @@
 void test_q4e_attention_pair(Context& ctx) {
     constexpr int cap=2048,heads=24,dim=256,qd=heads*dim,needed=2*heads*(cap/128)*272;
-    auto q=Tensor::allocate(ctx,{2,qd},dnnl::memory::data_type::bf16);
-    auto g=Tensor::allocate(ctx,{2,qd},dnnl::memory::data_type::bf16);
-    auto k=Tensor::allocate(ctx,{2,cap,dim},dnnl::memory::data_type::bf16);
-    auto v=Tensor::allocate(ctx,{2,cap,dim},dnnl::memory::data_type::bf16);
-    auto out=Tensor::allocate(ctx,{2*qd+16},dnnl::memory::data_type::bf16);
-    auto ref=Tensor::allocate(ctx,{2*qd+16},dnnl::memory::data_type::bf16);
-    auto scratch=Tensor::allocate(ctx,{needed+32},dnnl::memory::data_type::f32);
-    auto partial=Tensor::allocate(ctx,{heads,cap/128,272},dnnl::memory::data_type::f32);
-    auto scores=Tensor::allocate(ctx,{heads,cap},dnnl::memory::data_type::f32);
+    auto q=Tensor::allocate(ctx,{2,qd},aila::DType::bf16);
+    auto g=Tensor::allocate(ctx,{2,qd},aila::DType::bf16);
+    auto k=Tensor::allocate(ctx,{2,cap,dim},aila::DType::bf16);
+    auto v=Tensor::allocate(ctx,{2,cap,dim},aila::DType::bf16);
+    auto out=Tensor::allocate(ctx,{2*qd+16},aila::DType::bf16);
+    auto ref=Tensor::allocate(ctx,{2*qd+16},aila::DType::bf16);
+    auto scratch=Tensor::allocate(ctx,{needed+32},aila::DType::f32);
+    auto partial=Tensor::allocate(ctx,{heads,cap/128,272},aila::DType::f32);
+    auto scores=Tensor::allocate(ctx,{heads,cap},aila::DType::f32);
     struct Drain{Context& c;~Drain(){try{c.synchronize();}catch(...){}}} drain{ctx};
     std::mt19937 rng(61006);std::uniform_real_distribution<float> dist(-2.0f,2.0f);
     for(auto* tensor:{&q,&g,&k,&v}) {

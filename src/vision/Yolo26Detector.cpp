@@ -1,10 +1,11 @@
 #include "Yolo26Detector.hpp"
 
+#include "core/AurexBridge.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
+#include <aurex/ops_conv_pool.hpp>
+#include <aurex/ops_fp16.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -35,8 +36,8 @@ void dump_irtensor(Context& ctx, const std::string& name, const Tensor& tensor) 
     static const std::string directory = aila::env::read_string("AILA_YOLO_DUMP_DIR", "");
     if (directory.empty()) return;
     uint16_t dtype = 0;
-    if (tensor.dtype() == dnnl::memory::data_type::f16) dtype = 10;
-    else if (tensor.dtype() == dnnl::memory::data_type::f32) dtype = 12;
+    if (tensor.dtype() == aila::DType::f16) dtype = 10;
+    else if (tensor.dtype() == aila::DType::f32) dtype = 12;
     else return;
     ctx.synchronize();
     std::vector<uint8_t> payload(tensor.size_bytes());
@@ -88,7 +89,7 @@ int checked_int64(int64_t value, const char* what) {
 Tensor& weight(ModelWeights& weights, const std::string& name) {
     if (!weights.has(name)) throw std::runtime_error("YOLO26 weight not found: " + name);
     Tensor& value = weights.get(name);
-    if (value.dtype() != dnnl::memory::data_type::f16) {
+    if (value.dtype() != aila::DType::f16) {
         throw std::runtime_error("YOLO26 weight must be FP16: " + name);
     }
     return value;
@@ -159,74 +160,43 @@ public:
               Tensor& input, int out_channels, int kernel, int stride,
               int groups, bool silu, bool direct = false) {
         input_ = &input;
-        const int in_channels = checked_int64(input.shape(1), "convolution input channels");
-        const int in_h = checked_int64(input.shape(2), "convolution input height");
-        const int in_w = checked_int64(input.shape(3), "convolution input width");
-        const int pad = kernel / 2;
-        const int out_h = (in_h + 2 * pad - kernel) / stride + 1;
-        const int out_w = (in_w + 2 * pad - kernel) / stride + 1;
-        output_ = Tensor::allocate(ctx, {1, out_channels, out_h, out_w}, dnnl::memory::data_type::f16);
+        in_channels_ = checked_int64(input.shape(1), "convolution input channels");
+        in_h_ = checked_int64(input.shape(2), "convolution input height");
+        in_w_ = checked_int64(input.shape(3), "convolution input width");
+        pad_ = kernel / 2;
+        out_channels_ = out_channels;
+        kernel_ = kernel;
+        stride_ = stride;
+        groups_ = groups;
+        silu_ = silu;
+        out_h_ = (in_h_ + 2 * pad_ - kernel_) / stride_ + 1;
+        out_w_ = (in_w_ + 2 * pad_ - kernel_) / stride_ + 1;
+        output_ = Tensor::allocate(ctx, {1, out_channels_, out_h_, out_w_}, aila::DType::f16);
 
         const std::string stem = direct ? prefix : prefix + ".conv";
         weight_ = &weight(weights, stem + ".weight");
         bias_ = &weight(weights, stem + ".bias");
-        if (weight_->ndim() != 4 || weight_->shape(0) != out_channels ||
-            weight_->shape(1) != in_channels / groups || weight_->shape(2) != kernel ||
-            weight_->shape(3) != kernel || bias_->numel() != out_channels) {
+        if (weight_->ndim() != 4 || weight_->shape(0) != out_channels_ ||
+            weight_->shape(1) != in_channels_ / groups_ || weight_->shape(2) != kernel_ ||
+            weight_->shape(3) != kernel_ || bias_->numel() != out_channels_) {
             throw std::runtime_error("YOLO26 convolution shape mismatch: " + prefix);
         }
-
-        src_md_ = dnnl::memory::desc({1, in_channels, in_h, in_w},
-                                     dnnl::memory::data_type::f16,
-                                     dnnl::memory::format_tag::nchw);
-        dst_md_ = dnnl::memory::desc({1, out_channels, out_h, out_w},
-                                     dnnl::memory::data_type::f16,
-                                     dnnl::memory::format_tag::nchw);
-        if (groups == 1) {
-            weights_md_ = dnnl::memory::desc({out_channels, in_channels, kernel, kernel},
-                                             dnnl::memory::data_type::f16,
-                                             dnnl::memory::format_tag::oihw);
-        } else {
-            weights_md_ = dnnl::memory::desc({groups, out_channels / groups,
-                                              in_channels / groups, kernel, kernel},
-                                             dnnl::memory::data_type::f16,
-                                             dnnl::memory::format_tag::goihw);
-        }
-        bias_md_ = dnnl::memory::desc({out_channels}, dnnl::memory::data_type::f16,
-                                      dnnl::memory::format_tag::a);
-
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        if (silu) {
-            dnnl::post_ops post_ops;
-            post_ops.append_eltwise(dnnl::algorithm::eltwise_swish, 1.0f, 0.0f);
-            attr.set_post_ops(post_ops);
-        }
-        dnnl::memory::dims strides{stride, stride};
-        dnnl::memory::dims dilates{0, 0};
-        dnnl::memory::dims padding{pad, pad};
-        auto pd = dnnl::convolution_forward::primitive_desc(
-            ctx.engine(), dnnl::prop_kind::forward_inference,
-            dnnl::algorithm::convolution_direct, src_md_, weights_md_, bias_md_, dst_md_,
-            strides, dilates, padding, padding, attr);
-        AILA_LOG_DEBUG("[YOLO26][oneDNN] %s: %s", prefix.c_str(), pd.impl_info_str());
-        primitive_ = dnnl::convolution_forward(pd);
-        const size_t scratch_bytes = pd.scratchpad_desc().get_size();
-        if (scratch_bytes) {
-            scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(scratch_bytes)},
-                                        dnnl::memory::data_type::u8);
-            scratch_mem_ = scratch_.make_dnnl_memory(pd.scratchpad_desc());
-        }
-        src_mem_ = input.make_dnnl_memory(src_md_);
-        weights_mem_ = weight_->make_dnnl_memory(weights_md_);
-        bias_mem_ = bias_->make_dnnl_memory(bias_md_);
-        dst_mem_ = output_.make_dnnl_memory(dst_md_);
-        args_ = {{DNNL_ARG_SRC, src_mem_}, {DNNL_ARG_WEIGHTS, weights_mem_},
-                 {DNNL_ARG_BIAS, bias_mem_}, {DNNL_ARG_DST, dst_mem_}};
-        if (scratch_.valid()) args_.emplace(DNNL_ARG_SCRATCHPAD, scratch_mem_);
     }
 
-    void forward(Context& ctx) { primitive_.execute(ctx.stream(), args_); }
+    void forward(Context& ctx) {
+        const auto in_v = aurex::TensorView::make_4d(
+            input_->data(), 1, in_channels_, in_h_, in_w_, aurex::DType::F16);
+        const auto w_v = aurex::TensorView::make_4d(
+            weight_->data(), out_channels_, in_channels_ / groups_, kernel_, kernel_, aurex::DType::F16);
+        const auto b_v = aurex::TensorView::make_1d(
+            bias_->data(), out_channels_, aurex::DType::F16);
+        auto out_v = aurex::TensorView::make_4d(
+            output_.data(), 1, out_channels_, out_h_, out_w_, aurex::DType::F16);
+        const aurex::Conv2dParams params{
+            stride_, stride_, pad_, pad_, 1, 1, groups_,
+            silu_ ? aurex::ActKind::SiLU : aurex::ActKind::None};
+        aurex::conv2d_f16(ctx.aurex(), in_v, w_v, &b_v, out_v, params);
+    }
     Tensor& output() { return output_; }
 
 private:
@@ -234,47 +204,36 @@ private:
     Tensor* weight_ = nullptr;
     Tensor* bias_ = nullptr;
     Tensor output_;
-    Tensor scratch_;
-    dnnl::memory::desc src_md_, weights_md_, bias_md_, dst_md_;
-    dnnl::memory src_mem_, weights_mem_, bias_mem_, dst_mem_, scratch_mem_;
-    dnnl::convolution_forward primitive_;
-    std::unordered_map<int, dnnl::memory> args_;
+    int in_channels_ = 0, in_h_ = 0, in_w_ = 0;
+    int out_channels_ = 0, out_h_ = 0, out_w_ = 0;
+    int kernel_ = 0, stride_ = 1, pad_ = 0, groups_ = 1;
+    bool silu_ = false;
 };
 
 class MaxPoolLayer {
 public:
     void init(Context& ctx, Tensor& input, int kernel) {
         input_ = &input;
-        output_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
-        auto md = dnnl::memory::desc(input.shape(), dnnl::memory::data_type::f16,
-                                    dnnl::memory::format_tag::nchw);
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        const int pad = kernel / 2;
-        auto pd = dnnl::pooling_forward::primitive_desc(
-            ctx.engine(), dnnl::prop_kind::forward_inference,
-            dnnl::algorithm::pooling_max, md, md, {1, 1}, {kernel, kernel},
-            {0, 0}, {pad, pad}, {pad, pad}, attr);
-        primitive_ = dnnl::pooling_forward(pd);
-        const size_t scratch_bytes = pd.scratchpad_desc().get_size();
-        if (scratch_bytes) {
-            scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(scratch_bytes)},
-                                        dnnl::memory::data_type::u8);
-            scratch_mem_ = scratch_.make_dnnl_memory(pd.scratchpad_desc());
-        }
-        src_mem_ = input.make_dnnl_memory(md);
-        dst_mem_ = output_.make_dnnl_memory(md);
-        args_ = {{DNNL_ARG_SRC, src_mem_}, {DNNL_ARG_DST, dst_mem_}};
-        if (scratch_.valid()) args_.emplace(DNNL_ARG_SCRATCHPAD, scratch_mem_);
+        channels_ = checked_int64(input.shape(1), "maxpool channels");
+        height_ = checked_int64(input.shape(2), "maxpool height");
+        width_ = checked_int64(input.shape(3), "maxpool width");
+        kernel_ = kernel;
+        pad_ = kernel / 2;
+        output_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
     }
-    void forward(Context& ctx) { primitive_.execute(ctx.stream(), args_); }
+    void forward(Context& ctx) {
+        const auto in_v = aurex::TensorView::make_4d(
+            input_->data(), 1, channels_, height_, width_, aurex::DType::F16);
+        auto out_v = aurex::TensorView::make_4d(
+            output_.data(), 1, channels_, height_, width_, aurex::DType::F16);
+        aurex::pool2d_f16(ctx.aurex(), in_v, out_v, aurex::PoolKind::Max,
+                          kernel_, kernel_, 1, 1, pad_, pad_);
+    }
     Tensor& output() { return output_; }
 private:
     Tensor* input_ = nullptr;
-    Tensor output_, scratch_;
-    dnnl::memory src_mem_, dst_mem_, scratch_mem_;
-    dnnl::pooling_forward primitive_;
-    std::unordered_map<int, dnnl::memory> args_;
+    int channels_ = 0, height_ = 0, width_ = 0, kernel_ = 0, pad_ = 0;
+    Tensor output_;
 };
 
 class Bottleneck {
@@ -290,7 +249,7 @@ public:
         cv1_.init(ctx, weights, prefix + ".cv1", input, first_channels, 3, 1, 1, true);
         cv2_.init(ctx, weights, prefix + ".cv2", cv1_.output(), output_channels, 3, 1, 1, true);
         add_ = shortcut && channels == output_channels;
-        if (add_) output_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        if (add_) output_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
     }
     void forward(Context& ctx) {
         cv1_.forward(ctx); cv2_.forward(ctx);
@@ -316,7 +275,7 @@ public:
         blocks_[0].init(ctx, weights, prefix + ".m.0", cv1_.output(), shortcut);
         blocks_[1].init(ctx, weights, prefix + ".m.1", blocks_[0].output(), shortcut);
         concat_ = Tensor::allocate(ctx, {1, 2 * hidden, input.shape(2), input.shape(3)},
-                                   dnnl::memory::data_type::f16);
+                                   aila::DType::f16);
         cv3_.init(ctx, weights, prefix + ".cv3", concat_, channels, 1, 1, 1, true);
     }
     void forward(Context& ctx) {
@@ -345,42 +304,15 @@ public:
         key_dim_ = head_dim_ / 2;
         const int qkv_channels = channels_ + 2 * heads_ * key_dim_;
         qkv_.init(ctx, weights, prefix + ".qkv", input, qkv_channels, 1, 1, 1, false);
-        q_packed_ = Tensor::allocate(ctx, {heads_, tokens_, key_dim_}, dnnl::memory::data_type::f16);
-        k_packed_ = Tensor::allocate(ctx, {heads_, key_dim_, tokens_}, dnnl::memory::data_type::f16);
-        scores_ = Tensor::allocate(ctx, {heads_, tokens_, tokens_}, dnnl::memory::data_type::f32);
-        context_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
-        v_packed_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        q_packed_ = Tensor::allocate(ctx, {heads_, tokens_, key_dim_}, aila::DType::f16);
+        k_packed_ = Tensor::allocate(ctx, {heads_, key_dim_, tokens_}, aila::DType::f16);
+        scores_ = Tensor::allocate(ctx, {heads_, tokens_, tokens_}, aila::DType::f32);
+        context_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
+        v_packed_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         pe_.init(ctx, weights, prefix + ".pe", v_packed_, channels_, 3, 1,
                  channels_, false);
-        sum_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        sum_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         proj_.init(ctx, weights, prefix + ".proj", sum_, channels_, 1, 1, 1, false);
-
-        const auto q_md = dnnl::memory::desc(
-            {heads_, tokens_, key_dim_}, dnnl::memory::data_type::f16,
-            dnnl::memory::format_tag::abc);
-        const auto k_md = dnnl::memory::desc(
-            {heads_, key_dim_, tokens_}, dnnl::memory::data_type::f16,
-            dnnl::memory::format_tag::abc);
-        const auto scores_md = dnnl::memory::desc(
-            {heads_, tokens_, tokens_}, dnnl::memory::data_type::f32,
-            dnnl::memory::format_tag::abc);
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        const auto pd = dnnl::matmul::primitive_desc(ctx.engine(), q_md, k_md, scores_md, attr);
-        AILA_LOG_DEBUG("[YOLO26][oneDNN] %s.qk: %s", prefix.c_str(), pd.impl_info_str());
-        qk_primitive_ = dnnl::matmul(pd);
-        q_mem_ = q_packed_.make_dnnl_memory(q_md);
-        k_mem_ = k_packed_.make_dnnl_memory(k_md);
-        scores_mem_ = scores_.make_dnnl_memory(scores_md);
-        const size_t scratch_bytes = pd.scratchpad_desc().get_size();
-        if (scratch_bytes) {
-            qk_scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(scratch_bytes)},
-                                           dnnl::memory::data_type::u8);
-            qk_scratch_mem_ = qk_scratch_.make_dnnl_memory(pd.scratchpad_desc());
-        }
-        qk_args_ = {{DNNL_ARG_SRC, q_mem_}, {DNNL_ARG_WEIGHTS, k_mem_},
-                    {DNNL_ARG_DST, scores_mem_}};
-        if (qk_scratch_.valid()) qk_args_.emplace(DNNL_ARG_SCRATCHPAD, qk_scratch_mem_);
     }
     void forward(Context& ctx) {
         qkv_.forward(ctx);
@@ -412,7 +344,15 @@ public:
                         qkv[(head * span + 2 * kd + vdim) * n + token];
                 }
             });
-        qk_primitive_.execute(ctx.stream(), qk_args_);
+        {
+            const auto q_v = aurex::TensorView::make_3d(
+                q_packed_.data(), heads_, tokens_, key_dim_, aurex::DType::F16);
+            const auto k_v = aurex::TensorView::make_3d(
+                k_packed_.data(), heads_, key_dim_, tokens_, aurex::DType::F16);
+            auto s_v = aurex::TensorView::make_3d(
+                scores_.data(), heads_, tokens_, tokens_, aurex::DType::F32);
+            aurex::bmm_f16(ctx.aurex(), q_v, k_v, s_v, false, false);
+        }
         ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(heads) * n),
             [=](sycl::id<1> index) {
                 const size_t row = index[0];
@@ -453,10 +393,7 @@ private:
     int channels_ = 0, height_ = 0, width_ = 0, tokens_ = 0;
     int heads_ = 0, head_dim_ = 0, key_dim_ = 0;
     ConvLayer qkv_, pe_, proj_;
-    Tensor q_packed_, k_packed_, scores_, context_, sum_, v_packed_, qk_scratch_;
-    dnnl::matmul qk_primitive_;
-    dnnl::memory q_mem_, k_mem_, scores_mem_, qk_scratch_mem_;
-    std::unordered_map<int, dnnl::memory> qk_args_;
+    Tensor q_packed_, k_packed_, scores_, context_, sum_, v_packed_;
 };
 
 class PSABlock {
@@ -464,11 +401,11 @@ public:
     void init(Context& ctx, ModelWeights& weights, const std::string& prefix, Tensor& input) {
         input_ = &input;
         attention_.init(ctx, weights, prefix + ".attn", input);
-        attn_sum_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        attn_sum_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         const int channels = checked_int64(input.shape(1), "PSA channels");
         ffn1_.init(ctx, weights, prefix + ".ffn.0", attn_sum_, 2 * channels, 1, 1, 1, true);
         ffn2_.init(ctx, weights, prefix + ".ffn.1", ffn1_.output(), channels, 1, 1, 1, false);
-        output_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        output_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
     }
     void forward(Context& ctx) {
         attention_.forward(ctx);
@@ -492,17 +429,17 @@ public:
         hidden_ = channels / 2;
         cv1_.init(ctx, weights, prefix + ".cv1", input, channels, 1, 1, 1, true);
         a_ = Tensor::view(ctx, cv1_.output().data(), {1, hidden_, input.shape(2), input.shape(3)},
-                          dnnl::memory::data_type::f16);
+                          aila::DType::f16);
         b_ = Tensor::view(ctx, static_cast<f16*>(cv1_.output().data()) +
                          static_cast<size_t>(hidden_) * input.shape(2) * input.shape(3),
-                         {1, hidden_, input.shape(2), input.shape(3)}, dnnl::memory::data_type::f16);
+                         {1, hidden_, input.shape(2), input.shape(3)}, aila::DType::f16);
         blocks_.resize(static_cast<size_t>(repeats));
         Tensor* current = &b_;
         for (int i = 0; i < repeats; ++i) {
             blocks_[static_cast<size_t>(i)].init(ctx, weights, prefix + ".m." + std::to_string(i), *current);
             current = &blocks_[static_cast<size_t>(i)].output();
         }
-        concat_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        concat_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         cv2_.init(ctx, weights, prefix + ".cv2", concat_, channels, 1, 1, 1, true);
     }
     void forward(Context& ctx) {
@@ -529,9 +466,9 @@ public:
         cv1_.init(ctx, weights, prefix + ".cv1", input, 2 * hidden_, 1, 1, 1, true);
         const int64_t plane = static_cast<int64_t>(hidden_) * input.shape(2) * input.shape(3);
         first_ = Tensor::view(ctx, cv1_.output().data(), {1, hidden_, input.shape(2), input.shape(3)},
-                              dnnl::memory::data_type::f16);
+                              aila::DType::f16);
         second_ = Tensor::view(ctx, static_cast<f16*>(cv1_.output().data()) + plane,
-                               {1, hidden_, input.shape(2), input.shape(3)}, dnnl::memory::data_type::f16);
+                               {1, hidden_, input.shape(2), input.shape(3)}, aila::DType::f16);
         kinds_c3k_ = c3k;
         attention_ = attention;
         Tensor* current = &second_;
@@ -558,7 +495,7 @@ public:
             }
         }
         concat_ = Tensor::allocate(ctx, {1, static_cast<int64_t>((2 + repeats) * hidden_),
-                                         input.shape(2), input.shape(3)}, dnnl::memory::data_type::f16);
+                                         input.shape(2), input.shape(3)}, aila::DType::f16);
         cv2_.init(ctx, weights, prefix + ".cv2", concat_, out_channels, 1, 1, 1, true);
     }
     void forward(Context& ctx) {
@@ -599,9 +536,9 @@ public:
         pools_[1].init(ctx, pools_[0].output(), 5);
         pools_[2].init(ctx, pools_[1].output(), 5);
         concat_ = Tensor::allocate(ctx, {1, 2 * channels, input.shape(2), input.shape(3)},
-                                   dnnl::memory::data_type::f16);
+                                   aila::DType::f16);
         cv2_.init(ctx, weights, prefix + ".cv2", concat_, channels, 1, 1, 1, true);
-        output_ = Tensor::allocate(ctx, input.shape(), dnnl::memory::data_type::f16);
+        output_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
     }
     void forward(Context& ctx) {
         cv1_.forward(ctx);
@@ -883,7 +820,7 @@ struct Yolo26Detector::Impl {
         // Ultralytics switches the two shallow C3k2 blocks from Bottleneck to
         // C3k for the m/l/x variants while retaining Bottleneck for n/s.
         const bool wide_c3k = cfg.scale == "m" || cfg.scale == "l" || cfg.scale == "x";
-        input = Tensor::allocate(*ctx, {1, 3, 640, 640}, dnnl::memory::data_type::f16);
+        input = Tensor::allocate(*ctx, {1, 3, 640, 640}, aila::DType::f16);
         layer0.init(*ctx, *weights, "aila.layers.0", input, c1, 3, 2, 1, true);
         layer1.init(*ctx, *weights, "aila.layers.1", layer0.output(), c2, 3, 2, 1, true);
         layer2.init(*ctx, *weights, "aila.layers.2", layer1.output(), c3, repeats, wide_c3k, 0.25f);
@@ -895,25 +832,25 @@ struct Yolo26Detector::Impl {
         layer8.init(*ctx, *weights, "aila.layers.8", layer7.output(), c5, repeats, true, 0.5f);
         layer9.init(*ctx, *weights, "aila.layers.9", layer8.output());
         layer10.init(*ctx, *weights, "aila.layers.10", layer9.output(), repeats);
-        up11 = Tensor::allocate(*ctx, {1, c5, 40, 40}, dnnl::memory::data_type::f16);
-        cat12 = Tensor::allocate(*ctx, {1, c5 + c4, 40, 40}, dnnl::memory::data_type::f16);
+        up11 = Tensor::allocate(*ctx, {1, c5, 40, 40}, aila::DType::f16);
+        cat12 = Tensor::allocate(*ctx, {1, c5 + c4, 40, 40}, aila::DType::f16);
         layer13.init(*ctx, *weights, "aila.layers.13", cat12, c4, repeats, true, 0.5f);
-        up14 = Tensor::allocate(*ctx, {1, c4, 80, 80}, dnnl::memory::data_type::f16);
-        cat15 = Tensor::allocate(*ctx, {1, 2 * c4, 80, 80}, dnnl::memory::data_type::f16);
+        up14 = Tensor::allocate(*ctx, {1, c4, 80, 80}, aila::DType::f16);
+        cat15 = Tensor::allocate(*ctx, {1, 2 * c4, 80, 80}, aila::DType::f16);
         layer16.init(*ctx, *weights, "aila.layers.16", cat15, c3, repeats, true, 0.5f);
         layer17.init(*ctx, *weights, "aila.layers.17", layer16.output(), c3, 3, 2, 1, true);
-        cat18 = Tensor::allocate(*ctx, {1, c3 + c4, 40, 40}, dnnl::memory::data_type::f16);
+        cat18 = Tensor::allocate(*ctx, {1, c3 + c4, 40, 40}, aila::DType::f16);
         layer19.init(*ctx, *weights, "aila.layers.19", cat18, c4, repeats, true, 0.5f);
         layer20.init(*ctx, *weights, "aila.layers.20", layer19.output(), c4, 3, 2, 1, true);
-        cat21 = Tensor::allocate(*ctx, {1, c4 + c5, 20, 20}, dnnl::memory::data_type::f16);
+        cat21 = Tensor::allocate(*ctx, {1, c4 + c5, 20, 20}, aila::DType::f16);
         layer22.init(*ctx, *weights, "aila.layers.22", cat21, c5, 1, true, 0.5f, true);
         const int box_channels = (std::max)(16, c3 / 4);
         const int cls_channels = (std::max)(c3, (std::min)(cfg.num_classes, 100));
         detect[0].init(*ctx, *weights, "aila.layers.23", 0, layer16.output(), box_channels, cls_channels, cfg.num_classes);
         detect[1].init(*ctx, *weights, "aila.layers.23", 1, layer19.output(), box_channels, cls_channels, cfg.num_classes);
         detect[2].init(*ctx, *weights, "aila.layers.23", 2, layer22.output(), box_channels, cls_channels, cfg.num_classes);
-        decoded_boxes = Tensor::allocate(*ctx, {4, 8400}, dnnl::memory::data_type::f32);
-        class_scores = Tensor::allocate(*ctx, {cfg.num_classes, 8400}, dnnl::memory::data_type::f32);
+        decoded_boxes = Tensor::allocate(*ctx, {4, 8400}, aila::DType::f32);
+        class_scores = Tensor::allocate(*ctx, {cfg.num_classes, 8400}, aila::DType::f32);
     }
 
     void forward() {

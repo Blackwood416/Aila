@@ -49,7 +49,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using bf16 = sycl::ext::oneapi::bfloat16;
-using DataType = dnnl::memory::data_type;
+using DataType = aila::DType;
 
 // Production Qwen3.8-Flash-Next shapes (config.json + backend load code).
 constexpr int kHidden = 2560;

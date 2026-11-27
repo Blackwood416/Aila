@@ -343,7 +343,7 @@ void GdnChunkScratch::Reserve(Context& ctx,int tokens,int valueHeads,void* exter
        (external_prepared_ptr==nullptr || prepared.data()==external_prepared_ptr)) return;
     if(tokens<=0 || valueHeads<=0) throw std::invalid_argument("Invalid GDN chunk capacity");
     ctx.synchronize(); // growth is outside the execution hot path
-    using f32=dnnl::memory::data_type;
+    using f32=aila::DType;
     prepared=external_prepared_ptr
         ? Tensor::view(ctx,external_prepared_ptr,{tokens,valueHeads,P},f32::f32)
         : Tensor::allocate(ctx,{tokens,valueHeads,P},f32::f32);

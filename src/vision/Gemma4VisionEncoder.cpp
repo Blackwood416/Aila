@@ -343,18 +343,18 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
     const int patch_dim = 3 * patch_size_ * patch_size_; // 768
 
     // Allocate runtime device buffers
-    buf_.patch_input = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(patch_dim)}, dnnl::memory::data_type::bf16);
-    buf_.hidden_a = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.hidden_b = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.normed = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.q = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.k = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.v = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.attn_out = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.gate = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, dnnl::memory::data_type::bf16);
-    buf_.up = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, dnnl::memory::data_type::bf16);
-    buf_.ffn_out = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.scores = Tensor::allocate(*ctx_, {static_cast<size_t>(num_heads_), static_cast<size_t>(num_patches), static_cast<size_t>(num_patches)}, dnnl::memory::data_type::f32);
+    buf_.patch_input = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(patch_dim)}, aila::DType::bf16);
+    buf_.hidden_a = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.hidden_b = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.normed = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.q = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.k = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.v = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.attn_out = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.gate = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, aila::DType::bf16);
+    buf_.up = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, aila::DType::bf16);
+    buf_.ffn_out = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.scores = Tensor::allocate(*ctx_, {static_cast<size_t>(num_heads_), static_cast<size_t>(num_patches), static_cast<size_t>(num_patches)}, aila::DType::f32);
 
     // Prepare scaled patch rows on host (Gemma4 scales 2 * (x - 0.5))
     std::vector<bf16> patch_rows(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
@@ -483,8 +483,8 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
     const int pooled_h = grid_h / pooling_kernel_size_; // e.g. 48 / 3 = 16
     const int out_tokens = pooled_w * pooled_h;         // e.g. 256 soft tokens
 
-    buf_.pooled = Tensor::allocate(*ctx_, {static_cast<size_t>(out_tokens), static_cast<size_t>(hidden_size_)}, dnnl::memory::data_type::bf16);
-    buf_.embed_out = Tensor::allocate(*ctx_, {static_cast<size_t>(out_tokens), static_cast<size_t>(out_hidden_size_)}, dnnl::memory::data_type::bf16);
+    buf_.pooled = Tensor::allocate(*ctx_, {static_cast<size_t>(out_tokens), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
+    buf_.embed_out = Tensor::allocate(*ctx_, {static_cast<size_t>(out_tokens), static_cast<size_t>(out_hidden_size_)}, aila::DType::bf16);
 
     bf16* pooled_p = static_cast<bf16*>(buf_.pooled.data());
     const bf16* src_p = static_cast<const bf16*>(cur->data());

@@ -1,5 +1,6 @@
 #include "Bnb4BitLinear.hpp"
 #include "Ops.hpp"
+#include "core/AurexBridge.hpp"
 #include "../utils/DeviceException.hpp"
 #include "../utils/EnvUtils.hpp"
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -2059,19 +2060,19 @@ void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features, in
     if (grow_seq || grow_input) {
         input_bf16 = Tensor::allocate(ctx,
                                      {(int64_t)new_seq_cap, (int64_t)new_input_dim_cap},
-                                     dnnl::memory::data_type::bf16);
+                                     aila::DType::bf16);
     }
 
     if (grow_seq || grow_output) {
         output_bf16 = Tensor::allocate(ctx,
                                       {(int64_t)new_seq_cap, (int64_t)new_output_dim_cap},
-                                      dnnl::memory::data_type::bf16);
+                                      aila::DType::bf16);
     }
 
     if (grow_weight) {
         weight_bf16 = Tensor::allocate(ctx,
                                       {(int64_t)in_features, (int64_t)out_features},
-                                      dnnl::memory::data_type::bf16);
+                                      aila::DType::bf16);
         weight_in_capacity = in_features;
         weight_out_capacity = out_features;
     }
@@ -2120,7 +2121,7 @@ bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::stri
     } else {
         ctx.memcpy_d2h(host_absmax.data(), weight.absmax->data(), host_absmax.size() * sizeof(float));
     }
-    absmax_f32_ = Tensor::allocate(ctx, {(int64_t)block_count}, dnnl::memory::data_type::f32);
+    absmax_f32_ = Tensor::allocate(ctx, {(int64_t)block_count}, aila::DType::f32);
     ctx.memcpy_h2d(absmax_f32_.data(), host_absmax.data(), host_absmax.size() * sizeof(float));
     finish_init(ctx);
     return true;
@@ -2222,8 +2223,8 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
     }
     fused_name += ")";
 
-    owned_packed_weight_ = Tensor::allocate(ctx, {total_packed_bytes}, dnnl::memory::data_type::u8);
-    absmax_f32_ = Tensor::allocate(ctx, {total_absmax_values}, dnnl::memory::data_type::f32);
+    owned_packed_weight_ = Tensor::allocate(ctx, {total_packed_bytes}, aila::DType::u8);
+    absmax_f32_ = Tensor::allocate(ctx, {total_absmax_values}, aila::DType::f32);
     force_dequant_cache_ = false;
     release_quant_after_cache_ = false;
 
@@ -2271,7 +2272,7 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
             const auto drain_failure = std::current_exception();
             // Keep an original device failure; otherwise a failed drain must
             // escape as a device error, not a recoverable host/quota rejection.
-            aila::device_failure::RecoverNonDeviceExceptions<sycl::exception, dnnl::error>(
+            aila::device_failure::RecoverNonDeviceExceptions<sycl::exception, aurex::AurexException>(
                 [&] { std::rethrow_exception(failure); },
                 [&](const std::exception&) { std::rethrow_exception(drain_failure); });
         }
@@ -2281,13 +2282,6 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
 }
 
 void Bnb4BitLinear::finish_init(Context& ctx) {
-    prim_cache_.clear();
-    decode_args_.clear();
-    decode_mem_inited_ = false;
-    decode_src_ptr_ = nullptr;
-    decode_weight_ptr_ = nullptr;
-    decode_dst_ptr_ = nullptr;
-    decode_scratchpad_ = Tensor();
     cached_weight_bf16_ = Tensor();
     cached_weight_ready_ = false;
 
@@ -2296,7 +2290,7 @@ void Bnb4BitLinear::finish_init(Context& ctx) {
     if (cache_dequantized_weight_) {
         cached_weight_bf16_ = Tensor::allocate(ctx,
                                               {(int64_t)in_features_, (int64_t)out_features_},
-                                              dnnl::memory::data_type::bf16);
+                                              aila::DType::bf16);
         dequantize_weight(ctx, cached_weight_bf16_);
         ctx.synchronize();
         cached_weight_ready_ = true;
@@ -2306,104 +2300,6 @@ void Bnb4BitLinear::finish_init(Context& ctx) {
             absmax_f32_ = Tensor();
         }
     }
-
-    // Only create the oneDNN decode primitive if the NF4 fastpath is NOT available.
-    // When fastpath is available, decode (seq_len=1) uses the custom GEMV kernel
-    // exclusively — the oneDNN primitive would be dead weight.  If the fastpath
-    // later becomes unavailable (e.g. AILA_BNB4_CACHE_DEQUANT enabled), the
-    // primitive is created lazily on first use via ensure_primitive().
-    decode_inited_ = false;
-    bool need_decode_dnnl = !can_use_packed_decode_fastpath(weight_, cache_dequantized_weight_, 1);
-    if (need_decode_dnnl) {
-        decode_src_md_ = dnnl::memory::desc({1, in_features_}, dnnl::memory::data_type::bf16,
-                                            dnnl::memory::format_tag::ab);
-        decode_weight_md_ = dnnl::memory::desc({in_features_, out_features_}, dnnl::memory::data_type::bf16,
-                                               dnnl::memory::format_tag::ab);
-        decode_dst_md_ = dnnl::memory::desc({1, out_features_}, dnnl::memory::data_type::bf16,
-                                            dnnl::memory::format_tag::ab);
-
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        auto pd = dnnl::matmul::primitive_desc(ctx.engine(), decode_src_md_, decode_weight_md_, decode_dst_md_, attr);
-        decode_prim_ = dnnl::matmul(pd);
-        size_t scratchpad_size = pd.scratchpad_desc().get_size();
-        if (scratchpad_size > 0) {
-            decode_scratchpad_ = Tensor::allocate(ctx,
-                                                  {static_cast<int64_t>(scratchpad_size)},
-                                                  dnnl::memory::data_type::u8);
-            decode_scratchpad_mem_ = decode_scratchpad_.make_dnnl_memory(pd.scratchpad_desc());
-        }
-        decode_inited_ = true;
-    }
-
-}
-
-void Bnb4BitLinear::ensure_primitive(Context& ctx, int seq_len) {
-    if (seq_len == 1 && decode_inited_) {
-        return;
-    }
-    if (prim_cache_.count(seq_len)) {
-        return;
-    }
-    ctx.make_primitive_cache_room(prim_cache_);
-
-    using SharedKey = std::tuple<uintptr_t, int, int, int>;
-    struct SharedEntry {
-        dnnl::engine engine;
-        dnnl::matmul prim;
-        dnnl::memory::desc src_md;
-        dnnl::memory::desc weight_md;
-        dnnl::memory::desc dst_md;
-        dnnl::memory::desc scratchpad_md;
-    };
-    static std::mutex s_prim_mutex;
-    static auto* s_shared_prims = new std::map<SharedKey, SharedEntry>();
-    constexpr size_t kMaxSharedPrims = 256;
-
-    const SharedKey shared_key{reinterpret_cast<uintptr_t>(ctx.engine().get(true)),
-                               seq_len, in_features_, out_features_};
-    {
-        std::lock_guard<std::mutex> lock(s_prim_mutex);
-        const auto it = s_shared_prims->find(shared_key);
-        if (it != s_shared_prims->end()) {
-            const SharedEntry& shared = it->second;
-            CachedPrimitive cp;
-            cp.prim = shared.prim;
-            cp.src_md = shared.src_md;
-            cp.weight_md = shared.weight_md;
-            cp.dst_md = shared.dst_md;
-            cp.scratchpad_md = shared.scratchpad_md;
-            prim_cache_.emplace(seq_len, std::move(cp));
-            return;
-        }
-    }
-
-    auto src_md = dnnl::memory::desc({seq_len, in_features_}, dnnl::memory::data_type::bf16,
-                                     dnnl::memory::format_tag::ab);
-    auto weight_md = dnnl::memory::desc({in_features_, out_features_}, dnnl::memory::data_type::bf16,
-                                        dnnl::memory::format_tag::ab);
-    auto dst_md = dnnl::memory::desc({seq_len, out_features_}, dnnl::memory::data_type::bf16,
-                                     dnnl::memory::format_tag::ab);
-
-    dnnl::primitive_attr attr;
-    attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-    auto pd = dnnl::matmul::primitive_desc(ctx.engine(), src_md, weight_md, dst_md, attr);
-
-    CachedPrimitive cp;
-    cp.prim = dnnl::matmul(pd);
-    cp.src_md = src_md;
-    cp.weight_md = weight_md;
-    cp.dst_md = dst_md;
-    cp.scratchpad_md = pd.scratchpad_desc();
-    {
-        std::lock_guard<std::mutex> lock(s_prim_mutex);
-        if (s_shared_prims->size() < kMaxSharedPrims) {
-            s_shared_prims->emplace(shared_key,
-                SharedEntry{ctx.engine(), cp.prim, cp.src_md, cp.weight_md,
-                            cp.dst_md, cp.scratchpad_md});
-        }
-    }
-    prim_cache_.emplace(seq_len, std::move(cp));
 }
 
 void Bnb4BitLinear::dequantize_weight(Context& ctx, Tensor& weight_bf16_view) {
@@ -2480,9 +2376,9 @@ bool Bnb4BitLinear::SupportsDecodeQ8() const {
         weight_.quant_state.blocksize != 64 || weight_.quant_state.quant_type != "nf4" ||
         !lora_attachments_.empty() || !weight_.packed_weight || !weight_.packed_weight->valid() ||
         !weight_.quant_map || !weight_.quant_map->valid() || !absmax_f32_.valid()) return false;
-    if (weight_.packed_weight->dtype() != dnnl::memory::data_type::u8 ||
-        weight_.quant_map->dtype() != dnnl::memory::data_type::f32 ||
-        absmax_f32_.dtype() != dnnl::memory::data_type::f32 || weight_.quant_map->numel() < 16) return false;
+    if (weight_.packed_weight->dtype() != aila::DType::u8 ||
+        weight_.quant_map->dtype() != aila::DType::f32 ||
+        absmax_f32_.dtype() != aila::DType::f32 || weight_.quant_map->numel() < 16) return false;
     const int64_t elements = int64_t(in_features_) * out_features_;
     return weight_.packed_weight->numel() >= elements / 2 && absmax_f32_.numel() >= elements / 64;
 }
@@ -2509,8 +2405,8 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     // every adapter before the existing SwiGLU fallback instead.
     if (rows < 1 || rows > 4) return false;
     if (fused_gate_up.has_lora()) return false;
-    if (input.dtype() != dnnl::memory::data_type::bf16 ||
-        output.dtype() != dnnl::memory::data_type::bf16) return false;
+    if (input.dtype() != aila::DType::bf16 ||
+        output.dtype() != aila::DType::bf16) return false;
     if (input.ndim() != 2) return false;
 
     const auto& w = fused_gate_up.weight_;
@@ -2549,7 +2445,7 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
 float* Bnb4BitLinear::ensure_lora_scratch(Context& ctx, size_t count) {
     if (!lora_scratch_.valid() || static_cast<size_t>(lora_scratch_.numel()) < count) {
         ctx.synchronize();
-        lora_scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, dnnl::memory::data_type::f32);
+        lora_scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::f32);
     }
     return lora_scratch_.data_as<float>();
 }
@@ -2656,7 +2552,7 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
     }
     const auto validate = [&](const Tensor& tensor, int features, const char* name) {
         if (!tensor.valid() || tensor.context() != &ctx ||
-            tensor.dtype() != dnnl::memory::data_type::bf16 || tensor.ndim() != 2 ||
+            tensor.dtype() != aila::DType::bf16 || tensor.ndim() != 2 ||
             tensor.shape(0) <= 0 || tensor.shape(1) <= 0) {
             throw std::invalid_argument(std::string("Bnb4BitLinear::ForwardDecodeRows: ") +
                                         name + " must be a valid BF16 matrix in this context");
@@ -2684,10 +2580,10 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
         for (int row = 0; row < rows; ++row) {
             auto row_input = Tensor::view(ctx,
                 input.data_as<bf16>() + static_cast<size_t>(row) * in_features_,
-                {1, in_features_}, dnnl::memory::data_type::bf16);
+                {1, in_features_}, aila::DType::bf16);
             auto row_output = Tensor::view(ctx,
                 output.data_as<bf16>() + static_cast<size_t>(row) * out_features_,
-                {1, out_features_}, dnnl::memory::data_type::bf16);
+                {1, out_features_}, aila::DType::bf16);
             forward(ctx, scratch, row_input, row_output, 1);
         }
         return;
@@ -2714,10 +2610,10 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
         for (int row = 0; row < rows; ++row) {
             auto row_input = Tensor::view(ctx,
                 input.data_as<bf16>() + static_cast<size_t>(row) * in_features_,
-                {1, in_features_}, dnnl::memory::data_type::bf16);
+                {1, in_features_}, aila::DType::bf16);
             auto row_output = Tensor::view(ctx,
                 output.data_as<bf16>() + static_cast<size_t>(row) * out_features_,
-                {1, out_features_}, dnnl::memory::data_type::bf16);
+                {1, out_features_}, aila::DType::bf16);
             apply_lora_decode(ctx, row_input, row_output);
         }
     }
@@ -2735,7 +2631,7 @@ bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, T
         has_lora() || in_features_ < 512 || !historyInput || !history || channels <= 0 || ringRow < 0 ||
         rows < 1 || rows > 4 || historyRows <= 0 ||
         !input.valid() || !output.valid() || input.context() != &ctx || output.context() != &ctx ||
-        input.dtype() != dnnl::memory::data_type::bf16 || output.dtype() != dnnl::memory::data_type::bf16 ||
+        input.dtype() != aila::DType::bf16 || output.dtype() != aila::DType::bf16 ||
         input.numel() < static_cast<int64_t>(rows) * in_features_ ||
         output.numel() < static_cast<int64_t>(rows) * out_features_) return false;
     if (rows == 1 && saveFirstRowOut == nullptr) {
@@ -2772,8 +2668,8 @@ void Bnb4BitLinear::forward(Context& ctx,
                             Tensor& output,
                             int seq_len,
                             const bf16* add_residual) {
-    if (input.dtype() != dnnl::memory::data_type::bf16 ||
-        output.dtype() != dnnl::memory::data_type::bf16) {
+    if (input.dtype() != aila::DType::bf16 ||
+        output.dtype() != aila::DType::bf16) {
         throw std::runtime_error("Bnb4BitLinear expects bf16 input/output tensors");
     }
     if (seq_len <= 0) {
@@ -2850,10 +2746,10 @@ void Bnb4BitLinear::forward(Context& ctx,
         scratch.ensure(ctx, seq_len, in_features_, out_features_, false);
         Tensor fused_input = Tensor::view(
             ctx, scratch.input_bf16.data(), {seq_len, (int64_t)in_features_},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         Tensor fused_output = Tensor::view(
             ctx, scratch.output_bf16.data(), {seq_len, (int64_t)out_features_},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         ctx.queue().memcpy(fused_input.data(), input.data(), input_bytes);
         packed_nf4_gemm_bf16(ctx,
                              static_cast<const uint8_t*>(weight_.packed_weight->data()),
@@ -2876,10 +2772,10 @@ void Bnb4BitLinear::forward(Context& ctx,
     if (direct_io) g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
     Tensor input_bf16 = Tensor::view(ctx, direct_io ? input.data() : scratch.input_bf16.data(),
                                     {seq_len, (int64_t)in_features_},
-                                    dnnl::memory::data_type::bf16);
+                                    aila::DType::bf16);
     Tensor output_bf16 = Tensor::view(ctx, direct_io ? output.data() : scratch.output_bf16.data(),
                                      {seq_len, (int64_t)out_features_},
-                                     dnnl::memory::data_type::bf16);
+                                     aila::DType::bf16);
     Tensor scratch_weight_bf16;
     Tensor* weight_bf16 = nullptr;
     if (cache_dequantized_weight_) {
@@ -2888,7 +2784,7 @@ void Bnb4BitLinear::forward(Context& ctx,
     } else {
         scratch_weight_bf16 = Tensor::view(ctx, scratch.weight_bf16.data(),
                                           {(int64_t)in_features_, (int64_t)out_features_},
-                                          dnnl::memory::data_type::bf16);
+                                          aila::DType::bf16);
         weight_bf16 = &scratch_weight_bf16;
     }
 
@@ -2904,86 +2800,14 @@ void Bnb4BitLinear::forward(Context& ctx,
             g_prefill_dispatch_stats.sync_wait.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    ensure_primitive(ctx, seq_len);
-
-    if (seq_len == 1 && decode_inited_) {
-        if (!decode_mem_inited_) {
-            decode_src_mem_ = dnnl::sycl_interop::make_memory(decode_src_md_, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, input_bf16.data());
-            decode_weight_mem_ = dnnl::sycl_interop::make_memory(decode_weight_md_, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, weight_bf16->data());
-            decode_dst_mem_ = dnnl::sycl_interop::make_memory(decode_dst_md_, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, output_bf16.data());
-            decode_src_ptr_ = input_bf16.data();
-            decode_weight_ptr_ = weight_bf16->data();
-            decode_dst_ptr_ = output_bf16.data();
-            decode_args_ = {
-                {DNNL_ARG_SRC, decode_src_mem_},
-                {DNNL_ARG_WEIGHTS, decode_weight_mem_},
-                {DNNL_ARG_DST, decode_dst_mem_}
-            };
-            if (decode_scratchpad_.valid()) {
-                decode_args_.emplace(DNNL_ARG_SCRATCHPAD, decode_scratchpad_mem_);
-            }
-            decode_mem_inited_ = true;
-        } else {
-            if (decode_src_ptr_ != input_bf16.data()) {
-                decode_src_mem_.set_data_handle(input_bf16.data());
-                decode_src_ptr_ = input_bf16.data();
-                decode_args_[DNNL_ARG_SRC] = decode_src_mem_;
-            }
-            if (decode_weight_ptr_ != weight_bf16->data()) {
-                decode_weight_mem_.set_data_handle(weight_bf16->data());
-                decode_weight_ptr_ = weight_bf16->data();
-                decode_args_[DNNL_ARG_WEIGHTS] = decode_weight_mem_;
-            }
-            if (decode_dst_ptr_ != output_bf16.data()) {
-                decode_dst_mem_.set_data_handle(output_bf16.data());
-                decode_dst_ptr_ = output_bf16.data();
-                decode_args_[DNNL_ARG_DST] = decode_dst_mem_;
-            }
-        }
-        decode_prim_.execute(ctx.stream(), decode_args_);
-    } else {
-        auto& cp = prim_cache_[seq_len];
-        if (!cp.mem_inited) {
-            cp.src_mem = dnnl::sycl_interop::make_memory(cp.src_md, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, input_bf16.data());
-            cp.weight_mem = dnnl::sycl_interop::make_memory(cp.weight_md, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, weight_bf16->data());
-            cp.dst_mem = dnnl::sycl_interop::make_memory(cp.dst_md, ctx.engine(),
-                        dnnl::sycl_interop::memory_kind::usm, output_bf16.data());
-            cp.src_ptr = input_bf16.data();
-            cp.weight_ptr = weight_bf16->data();
-            cp.dst_ptr = output_bf16.data();
-            cp.args = {
-                {DNNL_ARG_SRC, cp.src_mem},
-                {DNNL_ARG_WEIGHTS, cp.weight_mem},
-                {DNNL_ARG_DST, cp.dst_mem}
-            };
-            cp.mem_inited = true;
-        } else {
-            if (cp.src_ptr != input_bf16.data()) {
-                cp.src_mem.set_data_handle(input_bf16.data());
-                cp.src_ptr = input_bf16.data();
-                cp.args[DNNL_ARG_SRC] = cp.src_mem;
-            }
-            if (cp.weight_ptr != weight_bf16->data()) {
-                cp.weight_mem.set_data_handle(weight_bf16->data());
-                cp.weight_ptr = weight_bf16->data();
-                cp.args[DNNL_ARG_WEIGHTS] = cp.weight_mem;
-            }
-            if (cp.dst_ptr != output_bf16.data()) {
-                cp.dst_mem.set_data_handle(output_bf16.data());
-                cp.dst_ptr = output_bf16.data();
-                cp.args[DNNL_ARG_DST] = cp.dst_mem;
-            }
-        }
-        if (cp.scratchpad_md.get_size()) {
-            cp.args[DNNL_ARG_SCRATCHPAD] = ctx.scratchpad_memory(cp.scratchpad_md);
-        }
-        cp.prim.execute(ctx.stream(), cp.args);
-    }
+    const auto a_view = aurex::TensorView::make_2d(
+        input_bf16.data(), seq_len, in_features_, aurex::DType::BF16);
+    const auto b_view = aurex::TensorView::make_2d(
+        weight_bf16->data(), in_features_, out_features_,
+        aurex::DType::BF16, aurex::BLayout::RowMajor);
+    const auto c_view = aurex::TensorView::make_2d(
+        output_bf16.data(), seq_len, out_features_, aurex::DType::BF16);
+    aurex::gemm_bf16(ctx.aurex(), a_view, b_view, c_view);
 
     if (!lora_attachments_.empty()) {
         apply_lora_prefill(ctx, input_bf16, output_bf16, seq_len);
@@ -3069,8 +2893,8 @@ sycl::event quantize_bf16_head_blocks(Context& ctx, const bf16* input,
 }
 
 bool bf16_head_tensor_matches(Context& ctx, const Tensor& tensor,
-    dnnl::memory::data_type dtype, int64_t elements) {
-    const uintptr_t alignment = dtype == dnnl::memory::data_type::bf16 ? 2u : 4u;
+    aila::DType dtype, int64_t elements) {
+    const uintptr_t alignment = dtype == aila::DType::bf16 ? 2u : 4u;
     return tensor.valid() && tensor.context() == &ctx && tensor.dtype() == dtype && elements > 0 &&
         tensor.numel() >= elements && reinterpret_cast<uintptr_t>(tensor.data()) % alignment == 0;
 }
@@ -3107,9 +2931,9 @@ sycl::event quantize_bf16_weights_q8_64(Context& ctx, Tensor& raw,
     if (raw.ndim() != 2 || raw.shape(0) > std::numeric_limits<int>::max() ||
         raw.shape(1) > std::numeric_limits<int>::max() ||
         !bf16_q8_head_supported(ctx, static_cast<int>(raw.shape(1)), static_cast<int>(raw.shape(0))) ||
-        !bf16_head_tensor_matches(ctx, raw, dnnl::memory::data_type::bf16, raw.numel()) ||
-        !bf16_head_tensor_matches(ctx, q8, dnnl::memory::data_type::u8, raw.numel()) ||
-        !bf16_head_tensor_matches(ctx, scales, dnnl::memory::data_type::f32, raw.numel() / 64) ||
+        !bf16_head_tensor_matches(ctx, raw, aila::DType::bf16, raw.numel()) ||
+        !bf16_head_tensor_matches(ctx, q8, aila::DType::u8, raw.numel()) ||
+        !bf16_head_tensor_matches(ctx, scales, aila::DType::f32, raw.numel() / 64) ||
         bf16_head_tensors_overlap(raw, q8) || bf16_head_tensors_overlap(raw, scales) || bf16_head_tensors_overlap(q8, scales))
         throw std::invalid_argument("quantize_bf16_weights_q8_64: unsupported Context, shape or tensors");
     return quantize_bf16_head_blocks(ctx, raw.data_as<bf16>(), q8.data_as<int8_t>(),
@@ -3120,12 +2944,12 @@ sycl::event bf16_q8_head_forward(Context& ctx, Tensor& q8, Tensor& scales,
     Tensor& input, Tensor& output, Tensor& xq, Tensor& xs, int rows, int hidden, int vocab) {
     const int64_t weight_elements = int64_t(hidden) * vocab;
     if (rows <= 0 || !bf16_q8_head_supported(ctx, hidden, vocab) ||
-        !bf16_head_tensor_matches(ctx, q8, dnnl::memory::data_type::u8, weight_elements) ||
-        !bf16_head_tensor_matches(ctx, scales, dnnl::memory::data_type::f32, weight_elements / 64) ||
-        !bf16_head_tensor_matches(ctx, input, dnnl::memory::data_type::bf16, int64_t(rows) * hidden) ||
-        !bf16_head_tensor_matches(ctx, output, dnnl::memory::data_type::bf16, int64_t(rows) * vocab) ||
-        !bf16_head_tensor_matches(ctx, xq, dnnl::memory::data_type::u8, hidden) ||
-        !bf16_head_tensor_matches(ctx, xs, dnnl::memory::data_type::f32, hidden / 64))
+        !bf16_head_tensor_matches(ctx, q8, aila::DType::u8, weight_elements) ||
+        !bf16_head_tensor_matches(ctx, scales, aila::DType::f32, weight_elements / 64) ||
+        !bf16_head_tensor_matches(ctx, input, aila::DType::bf16, int64_t(rows) * hidden) ||
+        !bf16_head_tensor_matches(ctx, output, aila::DType::bf16, int64_t(rows) * vocab) ||
+        !bf16_head_tensor_matches(ctx, xq, aila::DType::u8, hidden) ||
+        !bf16_head_tensor_matches(ctx, xs, aila::DType::f32, hidden / 64))
         throw std::invalid_argument("bf16_q8_head_forward: unsupported Context, shape or tensors");
     const Tensor* tensors[] = {&q8, &scales, &input, &output, &xq, &xs};
     for (int a = 0; a < 6; ++a) for (int b = a + 1; b < 6; ++b) {
@@ -3586,7 +3410,6 @@ bool Bnb4GroupedMoE::init(Context& ctx, const Bnb4BitWeightRef& gate_up,
         }
         return false;
     }
-    prims_.clear();
     scratch_rows_ = 0;
     return true;
 }
@@ -3595,54 +3418,36 @@ void Bnb4GroupedMoE::ensure_scratch(Context& ctx, int rows) {
     if (rows <= scratch_rows_) return;
     scratch_rows_ = rows;
     src_ = Tensor::allocate(ctx, {scratch_rows_, hidden_},
-                            dnnl::memory::data_type::bf16);
+                            aila::DType::bf16);
     gate_up_out_ = Tensor::allocate(
         ctx, {scratch_rows_, 2 * moe_intermediate_},
-        dnnl::memory::data_type::bf16);
+        aila::DType::bf16);
     proj_ = Tensor::allocate(ctx, {scratch_rows_, moe_intermediate_},
-                             dnnl::memory::data_type::bf16);
+                             aila::DType::bf16);
     down_out_ = Tensor::allocate(ctx, {scratch_rows_, hidden_},
-                                 dnnl::memory::data_type::bf16);
+                                 aila::DType::bf16);
     gate_up_w_ = Tensor::allocate(
         ctx, {gate_up_in_features_, 2 * moe_intermediate_},
-                                  dnnl::memory::data_type::bf16);
+                                  aila::DType::bf16);
     down_w_ = Tensor::allocate(ctx, {down_in_features_, hidden_},
-                               dnnl::memory::data_type::bf16);
+                               aila::DType::bf16);
     tokens_dev_ = Tensor::allocate(ctx, {scratch_rows_},
-                                   dnnl::memory::data_type::s32);
+                                   aila::DType::s32);
     weights_dev_ = Tensor::allocate(ctx, {scratch_rows_},
-                                    dnnl::memory::data_type::f32);
+                                    aila::DType::f32);
 }
 
 void Bnb4GroupedMoE::run_matmul(Context& ctx, int rows, int in_n, int out_n,
-                                uint64_t prim_key, Tensor& src, Tensor& w,
+                                uint64_t /*prim_key*/, Tensor& src, Tensor& w,
                                 Tensor& dst) {
-    auto& mp = prims_[prim_key];
-    if (!mp.inited) {
-        mp.inited = true;
-        mp.src_md = dnnl::memory::desc({rows, in_n},
-                                       dnnl::memory::data_type::bf16,
-                                       dnnl::memory::format_tag::ab);
-        mp.w_md = dnnl::memory::desc({in_n, out_n},
-                                     dnnl::memory::data_type::bf16,
-                                     dnnl::memory::format_tag::ab);
-        mp.dst_md = dnnl::memory::desc({rows, out_n},
-                                       dnnl::memory::data_type::bf16,
-                                       dnnl::memory::format_tag::ab);
-        auto pd = dnnl::matmul::primitive_desc(ctx.engine(), mp.src_md,
-                                               mp.w_md, mp.dst_md);
-        mp.prim = dnnl::matmul(pd);
-    }
-    dnnl::memory src_mem = src.make_dnnl_memory(mp.src_md);
-    dnnl::memory w_mem = w.make_dnnl_memory(mp.w_md);
-    dnnl::memory dst_mem = dst.make_dnnl_memory(mp.dst_md);
-    pending_memories_.push_back(src_mem);
-    pending_memories_.push_back(w_mem);
-    pending_memories_.push_back(dst_mem);
-    mp.prim.execute(ctx.stream(),
-                    {{DNNL_ARG_SRC, src_mem},
-                     {DNNL_ARG_WEIGHTS, w_mem},
-                     {DNNL_ARG_DST, dst_mem}});
+    if (rows <= 0) return;
+    const auto a_view = aurex::TensorView::make_2d(
+        src.data(), rows, in_n, aurex::DType::BF16);
+    const auto b_view = aurex::TensorView::make_2d(
+        w.data(), in_n, out_n, aurex::DType::BF16, aurex::BLayout::RowMajor);
+    const auto c_view = aurex::TensorView::make_2d(
+        dst.data(), rows, out_n, aurex::DType::BF16);
+    aurex::gemm_bf16(ctx.aurex(), a_view, b_view, c_view);
 }
 
 void Bnb4GroupedMoE::dequant_subset(Context& ctx, const ExpertWeightSet& set,
@@ -3761,7 +3566,6 @@ void Bnb4GroupedMoE::forward(Context& ctx,
                              int tokens, int top_k) {
     // Previous invocation's queue work was drained by its blocking d2h;
     // release the oneDNN memory handles from that run.
-    pending_memories_.clear();
     static const bool diag = aila::env::read_flag("AILA_DG_MOE_DIAG", false);
     double diag_dequant_ms = 0.0;
     double diag_matmul_ms = 0.0;
@@ -3864,7 +3668,6 @@ void Bnb4GroupedMoE::forward_gpu(Context& ctx, Tensor& input, Tensor& output,
                                  const std::vector<int>& expert_ids,
                                  const std::vector<float>& expert_weights,
                                  int tokens, int top_k) {
-    pending_memories_.clear();
     if (tokens <= 0 || top_k <= 0 ||
         input.shape(0) < tokens || input.shape(1) != hidden_ ||
         output.shape(0) < tokens || output.shape(1) != hidden_ ||
@@ -3934,7 +3737,6 @@ void Bnb4GroupedMoE::forward_batched(Context& ctx, Tensor& input,
                                      const std::vector<float>& expert_weights,
                                      std::vector<bf16>& output,
                                      int tokens, int top_k) {
-    pending_memories_.clear();
     try {
         forward_batched_impl(ctx, input, transfer, token_ids_dev, expert_ids,
                              expert_weights, output, tokens, top_k);
@@ -4220,8 +4022,7 @@ void Bnb4GroupedMoE::forward_batched_gpu(
     static const bool grouped_xmx =
         aila::env::read_flag("AILA_DG_MOE_GROUPED_XMX", false);
     if (!grouped_xmx) {
-        pending_memories_.clear();
-        build_route_layout(expert_ids, expert_weights, tokens, top_k);
+            build_route_layout(expert_ids, expert_weights, tokens, top_k);
         ensure_scratch(ctx, route_max_rows_);
 
         ctx.memcpy_h2d(token_ids_dev.data(), route_token_ids_.data(),
@@ -4238,10 +4039,10 @@ void Bnb4GroupedMoE::forward_batched_gpu(
             const int offset = route_offsets_[static_cast<size_t>(expert)];
             Tensor src_view = Tensor::view(
                 ctx, transfer_ptr + static_cast<size_t>(offset) * hidden_,
-                {count, hidden_}, dnnl::memory::data_type::bf16);
+                {count, hidden_}, aila::DType::bf16);
             Tensor dst_view = Tensor::view(
                 ctx, transfer_ptr + static_cast<size_t>(offset) * hidden_,
-                {count, hidden_}, dnnl::memory::data_type::bf16);
+                {count, hidden_}, aila::DType::bf16);
 
             dequant_subset(ctx, gate_up_, expert, gate_up_rows_per_expert_,
                            gate_up_w_);
@@ -4276,7 +4077,7 @@ void Bnb4GroupedMoE::forward_batched_gpu(
             accumulate_scratch_rows_ = total_rows;
             transfer_weights_dev_ = Tensor::allocate(
                 ctx, {accumulate_scratch_rows_},
-                dnnl::memory::data_type::f32);
+                aila::DType::f32);
         }
         ctx.memcpy_h2d(token_ids_dev.data(), token_transfer_indices.data(),
                        static_cast<size_t>(total_rows) * sizeof(int));
@@ -4342,19 +4143,19 @@ void Bnb4GroupedMoE::forward_batched_gpu(
         batched_scratch_groups_ = static_cast<int>(group_infos.size());
         batched_gate_up_out_ = Tensor::allocate(
             ctx, {batched_scratch_rows_, 2 * moe_intermediate_},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         batched_proj_ = Tensor::allocate(
             ctx, {batched_scratch_rows_, moe_intermediate_},
-            dnnl::memory::data_type::bf16);
+            aila::DType::bf16);
         group_infos_dev_ = Tensor::allocate(
             ctx,
             {static_cast<int64_t>(batched_scratch_groups_) *
              static_cast<int64_t>(sizeof(GroupInfo))},
-            dnnl::memory::data_type::u8);
+            aila::DType::u8);
         transfer_indices_dev_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_}, dnnl::memory::data_type::s32);
+            ctx, {batched_scratch_rows_}, aila::DType::s32);
         transfer_weights_dev_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_}, dnnl::memory::data_type::f32);
+            ctx, {batched_scratch_rows_}, aila::DType::f32);
     }
 
     ctx.memcpy_h2d(token_ids_dev.data(), flat_token_ids.data(),
@@ -4453,7 +4254,7 @@ void Bnb4GroupedMoE::forward_batched_impl(
         aila::env::read_flag("AILA_DG_MOE_GPU", false);
     if (moe_gpu) {
         Tensor dev_out = Tensor::allocate(ctx, {tokens, hidden_},
-                                          dnnl::memory::data_type::bf16);
+                                          aila::DType::bf16);
         forward_batched_gpu(ctx, input, transfer, token_ids_dev, dev_out,
                             expert_ids, expert_weights, tokens, top_k);
         output.resize(static_cast<size_t>(tokens) * hidden_);
@@ -4492,10 +4293,10 @@ void Bnb4GroupedMoE::forward_batched_impl(
         const int offset = route_offsets_[static_cast<size_t>(expert)];
         Tensor src_view = Tensor::view(
             ctx, transfer_ptr + static_cast<size_t>(offset) * hidden_,
-            {count, hidden_}, dnnl::memory::data_type::bf16);
+            {count, hidden_}, aila::DType::bf16);
         Tensor dst_view = Tensor::view(
             ctx, transfer_ptr + static_cast<size_t>(offset) * hidden_,
-            {count, hidden_}, dnnl::memory::data_type::bf16);
+            {count, hidden_}, aila::DType::bf16);
 
         dequant_subset(ctx, gate_up_, expert, gate_up_rows_per_expert_,
                        gate_up_w_);

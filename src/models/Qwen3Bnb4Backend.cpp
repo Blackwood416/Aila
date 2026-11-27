@@ -157,7 +157,7 @@ bool Qwen3Bnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& a
             bf16_data[i] = bf16(f32_data[i]);
         }
         Tensor t = Tensor::allocate(ctx, {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
-                                    dnnl::memory::data_type::bf16);
+                                    aila::DType::bf16);
         ctx.memcpy_h2d(t.data(), bf16_data.data(), n * sizeof(bf16));
         return t;
     };
@@ -278,7 +278,7 @@ void Qwen3Bnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
     int new_cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_cap, (int64_t)new_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     prefill_scores_capacity_ = new_cap;
     AILA_LOG_INFO("[Qwen3Bnb4] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
@@ -296,7 +296,7 @@ void Qwen3Bnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int
 
     buf_.incr_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_seq_cap, (int64_t)new_total_cap},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
 
     incr_prefill_seq_cap_ = new_seq_cap;
     incr_prefill_total_cap_ = new_total_cap;
@@ -522,7 +522,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     // --- LM Head (always dense, even in quantized mode) ---
     if (weights.has("lm_head.weight") &&
         !weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
-        weights.get("lm_head.weight").dtype() != dnnl::memory::data_type::u8) {
+        weights.get("lm_head.weight").dtype() != aila::DType::u8) {
         Tensor* lm_w = transpose_weight("lm_head.weight");
         lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
         AILA_LOG_INFO("[Qwen3Bnb4] lm_head loaded (standalone dense)");
@@ -546,10 +546,10 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)max_seq_len},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     buf_.rope_freq = Tensor::allocate(ctx,
         {(int64_t)(cfg_.head_dim / 2)},
-        dnnl::memory::data_type::f32);
+        aila::DType::f32);
     {
         std::vector<float> rope_freq_host(static_cast<size_t>(cfg_.head_dim / 2));
         for (int d = 0; d < cfg_.head_dim / 2; ++d) {
@@ -571,7 +571,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
             ctx,
             {4, (int64_t)cfg_.num_attention_heads, (int64_t)max_tiles,
              (int64_t)partial_stride},
-            dnnl::memory::data_type::f32);
+            aila::DType::f32);
     }
 
     BuildDecoderPlan();

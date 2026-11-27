@@ -1,7 +1,5 @@
 #pragma once
 
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>
 #include <cstddef>
 #include <iostream>
@@ -17,8 +15,12 @@
 #include "utils/EnvUtils.hpp"
 
 // ============================================================
-// SYCL + oneDNN 运行时上下文
+// SYCL + Aurex 运行时上下文
 // ============================================================
+namespace aurex {
+class Context;
+}
+
 class Context {
     using Trace = aila::diagnostics::ExecutionTrace;
     using TraceScope = aila::diagnostics::ExecutionScope;
@@ -36,8 +38,6 @@ public:
                                        sycl::property::queue::enable_profiling()}
                  : sycl::property_list{sycl::property::queue::in_order()}) {
         TraceScope stage(trace_, TraceStage::ContextInitialize);
-        eng_ = dnnl::sycl_interop::make_engine(q_.get_device(), q_.get_context());
-        stream_ = dnnl::sycl_interop::make_stream(eng_, q_);
         stage.Complete();
         CheckTrace();
     }
@@ -57,8 +57,8 @@ public:
     }
 
     sycl::queue& queue() { async_errors_->Rethrow(); CheckTrace(); return q_; }
-    dnnl::engine& engine() { async_errors_->Rethrow(); CheckTrace(); return eng_; }
-    dnnl::stream& stream() { async_errors_->Rethrow(); CheckTrace(); return stream_; }
+    aurex::Context& aurex();
+    bool has_aurex() const noexcept { return static_cast<bool>(aurex_ctx_); }
 
     // USM Device memory allocation
     void* alloc_device(size_t bytes) {
@@ -235,11 +235,9 @@ public:
         return *static_cast<T*>(it->second.get());
     }
 
-    // User-mode oneDNN scratch shared by sequential submissions on the in-order
-    // queue. Rebind on every execute: a larger primitive can grow this buffer.
-    dnnl::memory scratchpad_memory(const dnnl::memory::desc& md) {
-        const size_t bytes = md.get_size();
-        if (!bytes) return {};
+    // Shared device scratch buffer owned by Context and released on teardown.
+    void* scratchpad_bytes(size_t bytes) {
+        if (!bytes) return nullptr;
         if (bytes > scratchpad_capacity_) {
             synchronize();
             void* replacement = alloc_device(bytes);
@@ -247,8 +245,7 @@ public:
             scratchpad_ = replacement;
             scratchpad_capacity_ = bytes;
         }
-        return dnnl::sycl_interop::make_memory(
-            md, eng_, dnnl::sycl_interop::memory_kind::usm, scratchpad_);
+        return scratchpad_;
     }
 
     // Requires a drained queue. This also drops primitive caches owned by a
@@ -256,6 +253,7 @@ public:
     void release_execution_resources() {
         TraceScope stage(trace_, TraceStage::WorkspaceRelease);
         workspaces_.clear();
+        aurex_ctx_.reset();
         free_device(scratchpad_);
         scratchpad_ = nullptr;
         scratchpad_capacity_ = 0;
@@ -341,8 +339,6 @@ private:
     // Declared before q_: it also remains alive in the handler's shared capture.
     std::shared_ptr<aila::AsyncErrorState> async_errors_;
     sycl::queue q_;
-    dnnl::engine eng_;
-    dnnl::stream stream_;
     enum class AllocationKind : unsigned char {
         Device,
         PinnedHost,
@@ -380,6 +376,7 @@ private:
     std::unordered_map<void*, Allocation> alloc_bytes_;
     aila::memory::AllocationBudget device_budget_, host_budget_;
     std::unordered_map<std::type_index, std::shared_ptr<void>> workspaces_;
+    std::shared_ptr<aurex::Context> aurex_ctx_;
     void* scratchpad_ = nullptr;
     size_t scratchpad_capacity_ = 0;
 

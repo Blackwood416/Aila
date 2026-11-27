@@ -180,14 +180,14 @@ void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
     bf16* b_bf16_ptr = nullptr;
     float* b_f32_ptr = nullptr;
     if (has_weight) {
-        if (weight.dtype() == dnnl::memory::data_type::f32) {
+        if (weight.dtype() == aila::DType::f32) {
             w_f32_ptr = static_cast<float*>(weight.data());
         } else {
             w_bf16_ptr = static_cast<bf16*>(weight.data());
         }
     }
     if (has_bias) {
-        if (bias.dtype() == dnnl::memory::data_type::f32) {
+        if (bias.dtype() == aila::DType::f32) {
             b_f32_ptr = static_cast<float*>(bias.data());
         } else {
             b_bf16_ptr = static_cast<bf16*>(bias.data());
@@ -564,7 +564,7 @@ void head_rms_norm(Context& ctx, Tensor& x, Tensor& weight,
     bf16* x_ptr = static_cast<bf16*>(x.data());
     bf16* w_bf16_ptr = nullptr;
     float* w_f32_ptr = nullptr;
-    if (weight.dtype() == dnnl::memory::data_type::f32) {
+    if (weight.dtype() == aila::DType::f32) {
         w_f32_ptr = static_cast<float*>(weight.data());
     } else {
         w_bf16_ptr = static_cast<bf16*>(weight.data());

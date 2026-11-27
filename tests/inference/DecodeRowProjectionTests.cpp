@@ -17,7 +17,7 @@
 
 namespace {
 using bf16 = sycl::ext::oneapi::bfloat16;
-using DataType = dnnl::memory::data_type;
+using DataType = aila::DType;
 constexpr int MaxRows = 4;
 constexpr int Block = 64;
 constexpr size_t Guard = 32;
