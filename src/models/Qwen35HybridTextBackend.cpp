@@ -2207,6 +2207,21 @@ struct Qwen35HybridTextBackend::ProjectionPolicy {
         model.run_decode_ffn_gate_up_swiglu_rows(ctx, layer, input, output, rows);
         return true;
     }
+
+    bool TryFusedGateUpPrefill(Context& ctx, Layer& layer, Buffers& buf, int seq_len) const {
+        constexpr int kFusedSwigluMinSeqLen = 128;
+        if (seq_len < kFusedSwigluMinSeqLen || !layer.gate_up_weight || !layer.gate_up_weight->valid()) {
+            return false;
+        }
+        const auto a_view = aurex::TensorView::make_2d(
+            buf.normed.data(), seq_len, model.hidden_size_, aurex::DType::BF16);
+        const auto w_view = aurex::TensorView::make_2d(
+            layer.gate_up_weight->data(), model.hidden_size_, 2 * model.ff_dim_, aurex::DType::BF16);
+        const auto out_view = aurex::TensorView::make_2d(
+            buf.gate.data(), seq_len, model.ff_dim_, aurex::DType::BF16);
+        aurex::swiglu_gemm_packed_bf16(ctx.aurex(), a_view, w_view, out_view);
+        return true;
+    }
 };
 
 void Qwen35HybridTextBackend::ExecuteLayer(

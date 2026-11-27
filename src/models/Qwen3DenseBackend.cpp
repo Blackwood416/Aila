@@ -1,4 +1,5 @@
 #include "Qwen3DenseBackend.hpp"
+#include "core/AurexBridge.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include <string>
@@ -450,14 +451,35 @@ Tensor& Qwen3DenseBackend::forward(Context& ctx, const int* token_ids_device, in
                 ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
             });
         } else {
-            // Prefill: fused gate/up projection
-            time_stage(ProfileStage::FfnProj, [&] {
-                layer.gate_up_proj.forward(ctx, buf_.normed, buf_.gate_up, seq_len);
-            });
-            time_stage(ProfileStage::FfnAct, [&] {
-                ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, seq_len, FF);
-                ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, seq_len * FF);
-            });
+            // Prefill: horizontal SwiGLU fusion (gate+up GEMM + SiLU*up) for seq_len >= 128
+            // where Aurex dispatches SwiGLUGemmFast / SwiGLUGemm256x128 instead of TailKernel.
+            constexpr int kFusedSwigluMinSeqLen = 128;
+            bool fused_swiglu_ok = false;
+            if (seq_len >= kFusedSwigluMinSeqLen &&
+                layer.gate_up_proj.weight() &&
+                layer.gate_up_proj.weight()->valid()) {
+                time_stage(ProfileStage::FfnProj, [&] {
+                    const auto a_view = aurex::TensorView::make_2d(
+                        buf_.normed.data(), seq_len, H, aurex::DType::BF16);
+                    const auto w_view = aurex::TensorView::make_2d(
+                        layer.gate_up_proj.weight()->data(), H, 2 * FF, aurex::DType::BF16);
+                    const auto out_view = aurex::TensorView::make_2d(
+                        buf_.gate.data(), seq_len, FF, aurex::DType::BF16);
+                    aurex::swiglu_gemm_packed_bf16(ctx.aurex(), a_view, w_view, out_view);
+                    fused_swiglu_ok = true;
+                });
+            }
+            if (fused_swiglu_ok) {
+                time_stage(ProfileStage::FfnAct, [&] {});
+            } else {
+                time_stage(ProfileStage::FfnProj, [&] {
+                    layer.gate_up_proj.forward(ctx, buf_.normed, buf_.gate_up, seq_len);
+                });
+                time_stage(ProfileStage::FfnAct, [&] {
+                    ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, seq_len, FF);
+                    ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, seq_len * FF);
+                });
+            }
         }
 
         // Down projection

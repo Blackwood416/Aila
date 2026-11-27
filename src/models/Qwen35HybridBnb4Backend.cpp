@@ -1547,6 +1547,10 @@ struct Qwen35HybridBnb4Backend::ProjectionPolicy {
         if (rows < 2 || ffDim <= 0) return false;
         return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, layer.gate_up_proj, input, output, ffDim, rows);
     }
+
+    bool TryFusedGateUpPrefill(Context&, Layer&, Qwen35HybridBnB4Buffers&, int) const {
+        return false;
+    }
 };
 
 void Qwen35HybridBnb4Backend::ExecuteLayer(

@@ -389,13 +389,21 @@ struct HybridLayerExecutor {
                 projection.template Forward<HybridProjectionSlot::FfnDown>(ctx, layer, buf.gate, buf.up, seq_len);
             });
         } else {
+            bool fused_prefill_ok = false;
             time_stage(ProfileStage::FfnProj, [&] {
-                projection.template Forward<HybridProjectionSlot::FfnGateUp>(ctx, layer, buf.normed, buf.gate_up, seq_len);
+                fused_prefill_ok = projection.TryFusedGateUpPrefill(ctx, layer, buf, seq_len);
+                if (!fused_prefill_ok) {
+                    projection.template Forward<HybridProjectionSlot::FfnGateUp>(ctx, layer, buf.normed, buf.gate_up, seq_len);
+                }
             });
-            time_stage(ProfileStage::FfnAct, [&] {
-                ops::split_gate_up(ctx, buf.gate_up, buf.gate, buf.up, seq_len, model.ff_dim_);
-                ops::swiglu(ctx, buf.gate, buf.up, buf.gate, seq_len * model.ff_dim_);
-            });
+            if (fused_prefill_ok) {
+                time_stage(ProfileStage::FfnAct, [&] {});
+            } else {
+                time_stage(ProfileStage::FfnAct, [&] {
+                    ops::split_gate_up(ctx, buf.gate_up, buf.gate, buf.up, seq_len, model.ff_dim_);
+                    ops::swiglu(ctx, buf.gate, buf.up, buf.gate, seq_len * model.ff_dim_);
+                });
+            }
             time_stage(ProfileStage::DownProj, [&] {
                 projection.template Forward<HybridProjectionSlot::FfnDown>(ctx, layer, buf.gate, buf.up, seq_len);
             });
