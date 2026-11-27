@@ -88,8 +88,7 @@ public:
                  Bnb4BitLinearScratch& scratch,
                  Tensor& input,
                  Tensor& output,
-                 int seq_len,
-                 const sycl::ext::oneapi::bfloat16* add_residual = nullptr);
+                 int seq_len);
     // Independent decode rows, not a prefill GEMM. Buffers may have larger
     // capacity shapes; logical row strides are in_features()/out_features().
     // Accepts 1..4 BF16 rows and preserves each row's single-decode arithmetic.

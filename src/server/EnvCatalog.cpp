@@ -88,9 +88,6 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Process-wide override for Aurex ESIMD NF4 GEMM (empty=auto).", ""},
         {"AILA_BNB4_ONEDNN_MIN_M", "BNB4 & Aurex Prefill", "int", "128",
          "Minimum sequence length M to route dense NF4 projections to dequant+Aurex GEMM.", ""},
-        {"AILA_FUSE_RESIDUAL_ADD", "BNB4 & Aurex Prefill", "bool", "0",
-         "Fuse residual+=hidden into O-proj/down GEMV outputs.",
-         "Known -1.5% decode regression; forces B=1 decode fallback."},
 
         // 4. Decode Attention
         {"AILA_ATTN_DECODE_ROWS", "Decode Attention", "int", "1",

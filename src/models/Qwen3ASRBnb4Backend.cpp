@@ -460,12 +460,6 @@ Tensor& Qwen3ASRBnb4Backend::forward(Context& ctx, const int* token_ids_device, 
         }
     }
 
-    static const bool s_fuse_residual = aila::env::read_flag("AILA_FUSE_RESIDUAL_ADD", false);
-    bf16* hidden_ptr_for_residual = nullptr;
-    if (seq_len == 1 && s_fuse_residual) {
-        hidden_ptr_for_residual = static_cast<bf16*>(buf_.hidden.data());
-    }
-
     time_stage(ProfileStage::EmbedNorm, [&] {
         // 1. Embedding lookup
         ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, seq_len, buf_.hidden, H);
@@ -606,19 +600,14 @@ Tensor& Qwen3ASRBnb4Backend::forward(Context& ctx, const int* token_ids_device, 
 
         // O projection
         time_stage(ProfileStage::OProj, [&] {
-            layer.o_proj.forward(ctx, linear_scratch_, buf_.attn_out, buf_.gate, seq_len, hidden_ptr_for_residual);
+            layer.o_proj.forward(ctx, linear_scratch_, buf_.attn_out, buf_.gate, seq_len);
         });
 
         // Residual + post-attn norm
         time_stage(ProfileStage::PostAttnNorm, [&] {
-            if (hidden_ptr_for_residual) {
-                ops::rms_norm(ctx, buf_.gate, *layer.post_attn_ln_weight,
-                              cfg_.rms_norm_eps, buf_.normed, seq_len, H);
-            } else {
-                ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.gate,
-                                        *layer.post_attn_ln_weight, cfg_.rms_norm_eps,
-                                        buf_.normed, seq_len, H);
-            }
+            ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.gate,
+                                    *layer.post_attn_ln_weight, cfg_.rms_norm_eps,
+                                    buf_.normed, seq_len, H);
         });
 
         // FFN
@@ -648,29 +637,19 @@ Tensor& Qwen3ASRBnb4Backend::forward(Context& ctx, const int* token_ids_device, 
 
         // Down projection
         time_stage(ProfileStage::DownProj, [&] {
-            layer.down_proj.forward(ctx, linear_scratch_, buf_.gate, buf_.up, seq_len, hidden_ptr_for_residual);
+            layer.down_proj.forward(ctx, linear_scratch_, buf_.gate, buf_.up, seq_len);
         });
 
         // Residual + next-norm
         time_stage(ProfileStage::PostMlpNorm, [&] {
-            if (hidden_ptr_for_residual) {
-                if (i < cfg_.num_hidden_layers - 1) {
-                    ops::rms_norm(ctx, buf_.up, *layers_[i + 1].input_ln_weight,
-                                  cfg_.rms_norm_eps, buf_.normed, seq_len, H);
-                } else {
-                    ops::rms_norm(ctx, buf_.up, *final_norm_weight_,
-                                  cfg_.rms_norm_eps, buf_.normed, seq_len, H);
-                }
+            if (i < cfg_.num_hidden_layers - 1) {
+                ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.up,
+                                        *layers_[i + 1].input_ln_weight, cfg_.rms_norm_eps,
+                                        buf_.normed, seq_len, H);
             } else {
-                if (i < cfg_.num_hidden_layers - 1) {
-                    ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.up,
-                                            *layers_[i + 1].input_ln_weight, cfg_.rms_norm_eps,
-                                            buf_.normed, seq_len, H);
-                } else {
-                    ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.up,
-                                            *final_norm_weight_, cfg_.rms_norm_eps,
-                                            buf_.normed, seq_len, H);
-                }
+                ops::fused_add_rms_norm(ctx, buf_.hidden, buf_.up,
+                                        *final_norm_weight_, cfg_.rms_norm_eps,
+                                        buf_.normed, seq_len, H);
             }
         });
     }

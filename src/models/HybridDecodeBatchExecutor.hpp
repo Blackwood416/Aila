@@ -25,8 +25,7 @@ struct HybridDecodeBatchExecutor {
         static const bool stats = aila::env::read_flag("AILA_DEBUG_Q35_LAYER_STATS", false);
         static const int detail = aila::env::read_int_raw("AILA_DEBUG_Q35_LAYER_DETAIL", -1);
         static const bool compare = aila::env::read_flag("AILA_DEBUG_Q35_LINEAR_COMPARE", false);
-        static const bool fusedResidual = aila::env::read_flag("AILA_FUSE_RESIDUAL_ADD", false);
-        return model.decoderPlan_ && !profile && !stats && detail < 0 && !compare && !fusedResidual &&
+        return model.decoderPlan_ && !profile && !stats && detail < 0 && !compare &&
             std::none_of(model.decoderPlan_->layers.begin(), model.decoderPlan_->layers.end(),
                          [](const auto& plan) { return plan.kind == HybridLayerKind::LegacyLinearAttention; });
     }

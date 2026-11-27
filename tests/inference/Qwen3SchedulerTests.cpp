@@ -770,8 +770,8 @@ void write_benchmark(const std::filesystem::path& path, const std::string& model
               "\n  \"sampling\":\"greedy\",\n  \"kv_dtype\":\"bf16\","
               "\n  \"memory_scope\":\"Context-tracked USM with N idle sessions alive; excludes oneDNN/driver allocations. Peak is process-wide.\","
               "\n  \"environment\":{";
-    const std::array<const char*, 8> environmentNames{{
-        "AILA_KV_QUANT", "AILA_ATTN_JM", "AILA_BNB4_GEMM_XMX", "AILA_FUSE_RESIDUAL_ADD",
+    const std::array<const char*, 7> environmentNames{{
+        "AILA_KV_QUANT", "AILA_ATTN_JM", "AILA_BNB4_GEMM_XMX",
         "AILA_PROFILE_Q3_DECODE", "AILA_PROFILE_Q3_PREFILL", "AILA_PROFILE_Q3_HOST_ONLY",
         "ONEAPI_DEVICE_SELECTOR"
     }};

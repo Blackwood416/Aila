@@ -1521,17 +1521,9 @@ struct Qwen35HybridBnb4Backend::ProjectionPolicy {
     const aila::models::Nf4ProjectionWorkspace& workspace;
     int ffDim = 0;
 
-    bf16* ResidualHidden() const { return workspace.residualHidden; }
-
     template <aila::models::HybridProjectionSlot Slot>
     void Forward(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int count) const {
-        using SlotKind = aila::models::HybridProjectionSlot;
-        auto& linear = aila::models::ProjectionFor<Slot>(layer);
-        if constexpr (Slot == SlotKind::LinearOutput || Slot == SlotKind::FullOutput || Slot == SlotKind::FfnDown) {
-            linear.forward(ctx, workspace.scratch, input, output, count, workspace.residualHidden);
-        } else {
-            linear.forward(ctx, workspace.scratch, input, output, count);
-        }
+        aila::models::ProjectionFor<Slot>(layer).forward(ctx, workspace.scratch, input, output, count);
     }
 
     template <aila::models::HybridProjectionSlot Slot>
@@ -1571,7 +1563,7 @@ Tensor& Qwen35HybridBnb4Backend::ForwardDecodeBatch(
     static const bool experimental = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
     static const bool forceHost = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
     const bool useHost = grouped && (forceHost || (!defaultFastpath && !experimental));
-    const aila::models::Nf4ProjectionWorkspace workspace{linear_scratch_, nullptr};
+    const aila::models::Nf4ProjectionWorkspace workspace{linear_scratch_};
     return aila::models::HybridDecodeBatchExecutor::Execute(
         *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{workspace, ff_dim_}, useHost);
 }
@@ -1670,11 +1662,6 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
     bool use_grouped_linear_gpu = grouped_linear_heads && !force_host_grouped_linear &&
                                   (default_grouped_linear_fastpath || experimental_grouped_linear_gpu);
     bool use_host_grouped_linear = grouped_linear_heads && !use_grouped_linear_gpu;
-    static const bool s_fuse_residual = aila::env::read_flag("AILA_FUSE_RESIDUAL_ADD", false);
-    bf16* hidden_ptr_for_residual = nullptr;
-    if (seq_len == 1 && s_fuse_residual) {
-        hidden_ptr_for_residual = static_cast<bf16*>(buf_.hidden.data());
-    }
 
     // A one-token prompt still uses the existing decode kernel fast path.
     const auto phase = seq_len == 1 ? ExecutionPhase::Decode : ExecutionPhase::Prefill;
@@ -1688,7 +1675,7 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
             session.mropePromptLength_, session.mropeTextPositionDelta_,
             debug_layer_stats, debug_layer_detail_idx,
             debug_linear_compare, debug_linear_compare_layer, use_host_grouped_linear, time_stage,
-            {linear_scratch_, hidden_ptr_for_residual}
+            {linear_scratch_}
         };
         ExecuteLayer(plan, execution);
     }

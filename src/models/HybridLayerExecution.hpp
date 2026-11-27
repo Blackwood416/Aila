@@ -88,7 +88,6 @@ struct StageProfiler {
 
 struct Nf4ProjectionWorkspace {
     Bnb4BitLinearScratch& scratch;
-    sycl::ext::oneapi::bfloat16* residualHidden;
 };
 
 struct Bf16ProjectionWorkspace {};

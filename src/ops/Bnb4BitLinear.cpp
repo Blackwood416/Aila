@@ -85,55 +85,6 @@ void moe_gather_rows_flat(Context& ctx, const bf16* input_ptr,
         });
 }
 
-// Round-to-nearest-even float -> bf16 as a float with the low 16 mantissa
-// bits cleared.  Keeps the intermediate bf16 rounding of the product explicit
-// so the device compiler cannot fold the round-trip under -ffast-math.
-[[gnu::noinline]] float bf16_round_f32(float value) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, 4);
-    const uint32_t rounded =
-        (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
-    float result = 0.0f;
-    std::memcpy(&result, &rounded, 4);
-    return result;
-}
-
-// Exact bf16 -> float widening through explicit bit construction.  A direct
-// static_cast<float>(bf16 load) * float on this device compiles to a fused
-// bf16-multiply instruction whose product can round one float ulp below the
-// IEEE host multiply; widening the bits first keeps the standard f32 path.
-inline float bf16_to_f32_raw(bf16 value) {
-    uint16_t raw = 0;
-    std::memcpy(&raw, &value, 2);
-    const uint32_t bits = static_cast<uint32_t>(raw) << 16;
-    float result = 0.0f;
-    std::memcpy(&result, &bits, 4);
-    return result;
-}
-
-// Mirrors the host accumulation in Bnb4GroupedMoE::forward() exactly:
-//   contribution = bf16(float(down_out[r][h]) * weight[r])
-//   acc[token][h] = bf16(float(acc[token][h]) + float(contribution))
-// Groups are processed in ascending expert order by the in-order queue, and
-// a token appears at most once per group, so no element races across kernels.
-void moe_accumulate_rows(Context& ctx, const bf16* src_ptr, bf16* acc_ptr,
-                         const int* token_ids, const float* weights,
-                         int rows, int hidden) {
-    ctx.queue().parallel_for(
-        sycl::range<1>(static_cast<size_t>(rows) * hidden),
-        [=](sycl::id<1> idx) {
-            const int r = static_cast<int>(idx[0] / hidden);
-            const int h = static_cast<int>(idx[0] % hidden);
-            bf16* dst =
-                acc_ptr + static_cast<size_t>(token_ids[r]) * hidden + h;
-            const float product =
-                bf16_to_f32_raw(src_ptr[idx[0]]) * weights[r];
-            const float contribution = bf16_round_f32(product);
-            const float sum = static_cast<float>(*dst) + contribution;
-            *dst = bf16(bf16_round_f32(sum));
-        });
-}
-
 void packed_nf4_gemm_bf16(Context& ctx,
                           const uint8_t* packed_ptr,
                           const float* quant_map_ptr,
@@ -427,18 +378,17 @@ void packed_nf4_decode_q8_64(Context& ctx, const uint8_t* packed,
     });
 }
 
-template <bool CommitHistory>
-void packed_nf4_gemv_bf16_impl(Context& ctx,
-                          const Bnb4BitWeightRef& weight,
-                          Tensor& absmax_f32,
-                          Tensor& input,
-                          Tensor& output,
-                          int in_features,
-                          int out_features,
-                          const bf16* add_residual = nullptr,
-                          const bf16* history_input = nullptr,
-                          float* history = nullptr, int history_channels = 0,
-                          int history_row = 0) {
+void packed_nf4_gemv_commit_history_bf16(Context& ctx,
+                                         const Bnb4BitWeightRef& weight,
+                                         Tensor& absmax_f32,
+                                         Tensor& input,
+                                         Tensor& output,
+                                         int in_features,
+                                         int out_features,
+                                         const bf16* history_input,
+                                         float* history,
+                                         int history_channels,
+                                         int history_row) {
     const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight.packed_weight->data());
     const float* quant_map_ptr = static_cast<const float*>(weight.quant_map->data());
     const float* absmax_ptr = static_cast<const float*>(absmax_f32.data());
@@ -449,73 +399,27 @@ void packed_nf4_gemv_bf16_impl(Context& ctx,
     const int packed_bytes_per_row = in_features / 2;
     const int packed_bytes_per_block = blocksize / 2;
     const int blocks_per_row = in_features / blocksize;
-    const bool use_sg16 = (packed_bytes_per_row >= 256);
-
-    if (!use_sg16) {
-        const size_t wg_size = packed_bytes_per_row >= 1024 ? 256 : 128;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> quant_map_cache(sycl::range<1>(16), cgh);
-            cgh.parallel_for(sycl::nd_range<1>(static_cast<size_t>(out_features) * wg_size, wg_size),
-                             [=](sycl::nd_item<1> item) {
-                const int output_index = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-
-                if (lid < 16) {
-                    quant_map_cache[lid] = quant_map_ptr[lid];
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                const int row_byte_base = output_index * packed_bytes_per_row;
-                const int row_block_base = output_index * blocks_per_row;
-                float partial = 0.0f;
-                for (int byte_offset = lid; byte_offset < packed_bytes_per_row; byte_offset += static_cast<int>(wg_size)) {
-                    const uint8_t packed = packed_ptr[row_byte_base + byte_offset];
-                    const float absmax = absmax_ptr[row_block_base + (byte_offset / packed_bytes_per_block)];
-                    const int input_index = byte_offset * 2;
-                    const float weight_hi = static_cast<float>(bf16(
-                        quant_map_cache[(packed >> 4) & 0x0F] * absmax));
-                    const float weight_lo = static_cast<float>(bf16(
-                        quant_map_cache[packed & 0x0F] * absmax));
-                    partial += static_cast<float>(input_ptr[input_index]) *
-                               weight_hi;
-                    partial += static_cast<float>(input_ptr[input_index + 1]) *
-                               weight_lo;
-                }
-
-                const float sum = sycl::reduce_over_group(item.get_group(), partial, sycl::plus<float>());
-                if (lid == 0) {
-                    float val = sum;
-                    if (add_residual != nullptr) val += static_cast<float>(add_residual[output_index]);
-                    out_ptr[output_index] = bf16(val);
-                }
-            });
-        });
-        return;
-    }
 
     constexpr size_t wg_size = 256;
     const size_t sub_group_size = 16;
     const size_t num_sub_groups = wg_size / sub_group_size;
     const size_t rows_per_group = num_sub_groups;
     const size_t num_groups = (static_cast<size_t>(out_features) + rows_per_group - 1) / rows_per_group;
-    const size_t history_groups = CommitHistory ?
-        (static_cast<size_t>(history_channels) + wg_size - 1) / wg_size : 0;
+    const size_t history_groups = (static_cast<size_t>(history_channels) + wg_size - 1) / wg_size;
 
     ctx.queue().submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> quant_map_cache(sycl::range<1>(16), cgh);
         cgh.parallel_for(sycl::nd_range<1>((num_groups + history_groups) * wg_size, wg_size),
                          [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
             const int lid = static_cast<int>(item.get_local_id(0));
-            if constexpr (CommitHistory) {
-                // Uniform across the entire workgroup, before any barrier.
-                // Projection groups preserve the original reduction order.
-                if (item.get_group(0) >= num_groups) {
-                    const size_t channel = (item.get_group(0) - num_groups) * wg_size + lid;
-                    if (channel < static_cast<size_t>(history_channels))
-                        history[static_cast<size_t>(history_row) * history_channels + channel] =
-                            static_cast<float>(history_input[channel]);
-                    return;
-                }
+            // Uniform across the entire workgroup, before any barrier.
+            // Projection groups preserve the original reduction order.
+            if (item.get_group(0) >= num_groups) {
+                const size_t channel = (item.get_group(0) - num_groups) * wg_size + lid;
+                if (channel < static_cast<size_t>(history_channels))
+                    history[static_cast<size_t>(history_row) * history_channels + channel] =
+                        static_cast<float>(history_input[channel]);
+                return;
             }
             const int sg_id = lid / sub_group_size;
             const int sg_lane = lid % sub_group_size;
@@ -591,22 +495,6 @@ void packed_nf4_gemv_bf16_impl(Context& ctx,
             }
         });
     });
-}
-
-template <bool CommitHistory = false>
-void packed_nf4_gemv_bf16(Context& ctx,
-                          const Bnb4BitWeightRef& weight,
-                          Tensor& absmax_f32,
-                          Tensor& input,
-                          Tensor& output,
-                          int in_features,
-                          int out_features,
-                          const bf16* add_residual = nullptr,
-                          const bf16* history_input = nullptr,
-                          float* history = nullptr, int history_channels = 0,
-                          int history_row = 0) {
-    packed_nf4_gemv_bf16_impl<CommitHistory>(ctx, weight, absmax_f32, input, output,
-        in_features, out_features, add_residual, history_input, history, history_channels, history_row);
 }
 
 // Each sequence owns its own padded output-row grid. Keeping one SG16 per
@@ -1324,10 +1212,10 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
     validate(input, in_features_, "input");
     validate(output, out_features_, "output");
 
-    const bool use_decode_rows = rows > 1 && in_features_ >= 512 &&
+    const bool use_decode_rows = rows > 1 &&
         can_use_packed_decode_fastpath(weight_, 1);
     if (!use_decode_rows) {
-        // Preserve single-row behavior for B1, small K, and non-packed/incompatible
+        // Preserve single-row behavior for B1 and non-packed/incompatible
         // weights. forward already applies adapters on these paths, so they must
         // not be added again below.
         for (int row = 0; row < rows; ++row) {
@@ -1385,8 +1273,8 @@ bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, T
         input.numel() < static_cast<int64_t>(rows) * in_features_ ||
         output.numel() < static_cast<int64_t>(rows) * out_features_) return false;
     if (rows == 1 && saveFirstRowOut == nullptr) {
-        packed_nf4_gemv_bf16<true>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_,
-            nullptr, historyInput, history, channels, ringRow);
+        packed_nf4_gemv_commit_history_bf16(ctx, weight_, absmax_f32_, input, output,
+            in_features_, out_features_, historyInput, history, channels, ringRow);
         return true;
     }
     const int eff_stride = inputStride > 0 ? inputStride : channels;
@@ -1416,8 +1304,7 @@ void Bnb4BitLinear::forward(Context& ctx,
                             Bnb4BitLinearScratch& scratch,
                             Tensor& input,
                             Tensor& output,
-                            int seq_len,
-                            const bf16* add_residual) {
+                            int seq_len) {
     if (input.dtype() != aila::DType::bf16 ||
         output.dtype() != aila::DType::bf16) {
         throw std::runtime_error("Bnb4BitLinear expects bf16 input/output tensors");
@@ -1429,23 +1316,18 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool use_packed_decode_fastpath =
         can_use_packed_decode_fastpath(weight_, seq_len);
     if (use_packed_decode_fastpath) {
-        if (add_residual == nullptr && in_features_ >= 512 &&
-            (in_features_ % 8) == 0 && (weight_.quant_state.blocksize % 8) == 0) {
-            const auto w_view = aurex::TensorView::make_2d(
-                weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
-            const auto s_view = aurex::TensorView::make_2d(
-                absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
-            const auto qmap_view = aurex::TensorView::make_1d(
-                weight_.quant_map->data(), 16, aurex::DType::F32);
-            const auto x_view = aurex::TensorView::make_1d(
-                input.data(), in_features_, aurex::DType::BF16);
-            const auto y_view = aurex::TensorView::make_1d(
-                output.data(), out_features_, aurex::DType::BF16);
-            aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                                 weight_.quant_state.blocksize, &qmap_view);
-        } else {
-            packed_nf4_gemv_bf16(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, add_residual);
-        }
+        const auto w_view = aurex::TensorView::make_2d(
+            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+        const auto s_view = aurex::TensorView::make_2d(
+            absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+        const auto qmap_view = aurex::TensorView::make_1d(
+            weight_.quant_map->data(), 16, aurex::DType::F32);
+        const auto x_view = aurex::TensorView::make_1d(
+            input.data(), in_features_, aurex::DType::BF16);
+        const auto y_view = aurex::TensorView::make_1d(
+            output.data(), out_features_, aurex::DType::BF16);
+        aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                             weight_.quant_state.blocksize, &qmap_view);
         if (!lora_attachments_.empty()) {
             apply_lora_decode(ctx, input, output);
         }

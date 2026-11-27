@@ -594,6 +594,55 @@ int run_real_qproj_kernel_test() {
     return 0;
 }
 
+// Round-to-nearest-even float -> bf16 as a float with the low 16 mantissa
+// bits cleared.  Keeps the intermediate bf16 rounding of the product explicit
+// so the device compiler cannot fold the round-trip under -ffast-math.
+[[gnu::noinline]] float bf16_round_f32(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    const uint32_t rounded =
+        (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+    float result = 0.0f;
+    std::memcpy(&result, &rounded, 4);
+    return result;
+}
+
+// Exact bf16 -> float widening through explicit bit construction.  A direct
+// static_cast<float>(bf16 load) * float on this device compiles to a fused
+// bf16-multiply instruction whose product can round one float ulp below the
+// IEEE host multiply; widening the bits first keeps the standard f32 path.
+inline float bf16_to_f32_raw(bf16 value) {
+    uint16_t raw = 0;
+    std::memcpy(&raw, &value, 2);
+    const uint32_t bits = static_cast<uint32_t>(raw) << 16;
+    float result = 0.0f;
+    std::memcpy(&result, &bits, 4);
+    return result;
+}
+
+// Mirrors the host accumulation in Bnb4GroupedMoE::forward() exactly:
+//   contribution = bf16(float(down_out[r][h]) * weight[r])
+//   acc[token][h] = bf16(float(acc[token][h]) + float(contribution))
+// Groups are processed in ascending expert order by the in-order queue, and
+// a token appears at most once per group, so no element races across kernels.
+void moe_accumulate_rows(Context& ctx, const bf16* src_ptr, bf16* acc_ptr,
+                         const int* token_ids, const float* weights,
+                         int rows, int hidden) {
+    ctx.queue().parallel_for(
+        sycl::range<1>(static_cast<size_t>(rows) * hidden),
+        [=](sycl::id<1> idx) {
+            const int r = static_cast<int>(idx[0] / hidden);
+            const int h = static_cast<int>(idx[0] % hidden);
+            bf16* dst =
+                acc_ptr + static_cast<size_t>(token_ids[r]) * hidden + h;
+            const float product =
+                bf16_to_f32_raw(src_ptr[idx[0]]) * weights[r];
+            const float contribution = bf16_round_f32(product);
+            const float sum = static_cast<float>(*dst) + contribution;
+            *dst = bf16(bf16_round_f32(sum));
+        });
+}
+
 // Device bf16 rounding probe: converts tie-boundary float values with both
 // the bf16 constructor and the bit-RNE helper and reports the raw bf16 bits.
 int run_device_bf16_round_probe() {

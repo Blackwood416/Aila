@@ -2114,8 +2114,6 @@ void Qwen35HybridTextBackend::run_linear_delta_host(Context& ctx, Layer& layer, 
 struct Qwen35HybridTextBackend::ProjectionPolicy {
     Qwen35HybridTextBackend& model;
 
-    bf16* ResidualHidden() const { return nullptr; }
-
     template <aila::models::HybridProjectionSlot Slot>
     void Forward(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int count) const {
         using SlotKind = aila::models::HybridProjectionSlot;

@@ -30,7 +30,6 @@ struct HybridLayerExecutor {
         const int cached_len = execution.cachedLength;
         const int full_rotary_dim = execution.fullRotaryDimension;
         const bool decode = execution.phase == HybridExecutionPhase::Decode;
-        bf16* hidden_ptr_for_residual = projection.ResidualHidden();
         const bool debug_layer_stats = execution.debugLayerStats;
         const int debug_layer_detail_idx = execution.debugLayerDetail;
         const bool debug_linear_compare = execution.debugLinearCompare;
@@ -351,13 +350,8 @@ struct HybridLayerExecutor {
         }
 
         time_stage(ProfileStage::PostAttnNorm, [&] {
-            if (hidden_ptr_for_residual) {
-                ops::rms_norm(ctx, buf.gate, *layer.post_attn_ln_weight,
-                              model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
-            } else {
-                ops::fused_add_rms_norm(ctx, buf.hidden, buf.gate, *layer.post_attn_ln_weight,
-                                        model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
-            }
+            ops::fused_add_rms_norm(ctx, buf.hidden, buf.gate, *layer.post_attn_ln_weight,
+                                    model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
         });
         if (debug_this_layer && seq_len > 0) {
             char tag1[64];
@@ -410,13 +404,8 @@ struct HybridLayerExecutor {
         }
 
         time_stage(ProfileStage::PostMlpNorm, [&] {
-            if (hidden_ptr_for_residual) {
-                ops::rms_norm(ctx, buf.up, *plan.postMlpNormWeight,
-                              model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
-            } else {
-                ops::fused_add_rms_norm(ctx, buf.hidden, buf.up, *plan.postMlpNormWeight,
-                                        model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
-            }
+            ops::fused_add_rms_norm(ctx, buf.hidden, buf.up, *plan.postMlpNormWeight,
+                                    model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
         });
         if (debug_this_layer && seq_len > 0) {
             char tag1[64];

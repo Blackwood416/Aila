@@ -76,7 +76,6 @@ struct Qwen3Bnb4Backend::LayerExecution {
     Tensor& keyCache;
     Tensor& valueCache;
     int cacheCapacity;
-    bf16* residualHidden;
     const StageProfiler& profiler;
 };
 
@@ -604,7 +603,6 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     const int seq_len = execution.tokenCount;
     const int start_pos = execution.startPosition;
     const bool decode = execution.phase == ExecutionPhase::Decode;
-    bf16* hidden_ptr_for_residual = execution.residualHidden;
     const int H = hidden_size_;
     const int QD = q_dim_;
     const int KVD = kv_dim_;
@@ -690,18 +688,13 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     });
 
     time_stage(ProfileStage::OProj, [&] {
-        layer.o_proj.forward(ctx, linearScratch, buf.attn_out, buf.gate, seq_len, hidden_ptr_for_residual);
+        layer.o_proj.forward(ctx, linearScratch, buf.attn_out, buf.gate, seq_len);
     });
 
     time_stage(ProfileStage::PostAttnNorm, [&] {
-        if (hidden_ptr_for_residual) {
-            ops::rms_norm(ctx, buf.gate, *layer.post_attn_ln_weight,
-                          cfg_.rms_norm_eps, buf.normed, seq_len, H);
-        } else {
-            ops::fused_add_rms_norm(ctx, buf.hidden, buf.gate,
-                                    *layer.post_attn_ln_weight, cfg_.rms_norm_eps,
-                                    buf.normed, seq_len, H);
-        }
+        ops::fused_add_rms_norm(ctx, buf.hidden, buf.gate,
+                                *layer.post_attn_ln_weight, cfg_.rms_norm_eps,
+                                buf.normed, seq_len, H);
     });
 
     if (decode) {
@@ -729,18 +722,13 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     }
 
     time_stage(ProfileStage::DownProj, [&] {
-        layer.down_proj.forward(ctx, linearScratch, buf.gate, buf.up, seq_len, hidden_ptr_for_residual);
+        layer.down_proj.forward(ctx, linearScratch, buf.gate, buf.up, seq_len);
     });
 
     time_stage(ProfileStage::PostMlpNorm, [&] {
-        if (hidden_ptr_for_residual) {
-            ops::rms_norm(ctx, buf.up, *plan.postMlpNormWeight,
-                          cfg_.rms_norm_eps, buf.normed, seq_len, H);
-        } else {
-            ops::fused_add_rms_norm(ctx, buf.hidden, buf.up,
-                                    *plan.postMlpNormWeight, cfg_.rms_norm_eps,
-                                    buf.normed, seq_len, H);
-        }
+        ops::fused_add_rms_norm(ctx, buf.hidden, buf.up,
+                                *plan.postMlpNormWeight, cfg_.rms_norm_eps,
+                                buf.normed, seq_len, H);
     });
 }
 
@@ -754,8 +742,7 @@ Tensor& Qwen3Bnb4Backend::forward(Context& ctx, const int* token_ids_device, int
 
 bool Qwen3Bnb4Backend::SupportsDecodeBatch() const noexcept {
     static const bool profile = aila::env::read_flag("AILA_PROFILE_Q3_DECODE", false);
-    static const bool fusedResidual = aila::env::read_flag("AILA_FUSE_RESIDUAL_ADD", false);
-    return decoderPlan_ && !profile && !fusedResidual;
+    return decoderPlan_ && !profile;
 }
 
 Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
@@ -791,7 +778,7 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
         return Forward(ctx, *sessions.front(), deviceTokenIds, 1);
     }
     if (!SupportsDecodeBatch()) {
-        throw std::invalid_argument("Qwen3 decode profiling/residual configuration requires the original single-sequence path");
+        throw std::invalid_argument("Qwen3 decode profiling configuration requires the original single-sequence path");
     }
 
     // Reserve the row workspace before touching any Session's KV. These
@@ -855,8 +842,6 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
                                    cfg_.head_dim, maxAttentionLen,
                                    &buf_.decode_attn_partials);
 
-        // Residual fusion is a single-row GEMV option. Keep the existing
-        // explicit residual/norm semantics for multi-row projections.
         layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out, buf_.gate, batchSize);
         add_normalize_rows(buf_.hidden, buf_.gate, *layer.post_attn_ln_weight, buf_.normed);
         // Multi-row fused NF4 gate+up+SwiGLU reuses weight reads once across
@@ -931,12 +916,6 @@ Tensor& Qwen3Bnb4Backend::Forward(Context& ctx, Session& session,
         }
     }
 
-    static const bool s_fuse_residual = aila::env::read_flag("AILA_FUSE_RESIDUAL_ADD", false);
-    bf16* hidden_ptr_for_residual = nullptr;
-    if (seq_len == 1 && s_fuse_residual) {
-        hidden_ptr_for_residual = static_cast<bf16*>(buf_.hidden.data());
-    }
-
     time_stage(ProfileStage::EmbedNorm, [&] {
         // 1. Embedding lookup
         ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, seq_len, buf_.hidden, H);
@@ -952,7 +931,7 @@ Tensor& Qwen3Bnb4Backend::Forward(Context& ctx, Session& session,
         const LayerExecution execution{
             ctx, buf_, linear_scratch_, phase, start_pos, seq_len, cached_len,
             kvCache.k_cache(layerPlan.cacheIndex), kvCache.v_cache(layerPlan.cacheIndex),
-            kvCache.max_length(), hidden_ptr_for_residual, time_stage
+            kvCache.max_length(), time_stage
         };
         ExecuteLayer(layerPlan, execution);
     }
