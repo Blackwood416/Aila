@@ -18,33 +18,10 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 using aila::models::ProfileStage;
 using aila::models::StageProfileTotals;
 using aila::models::StageProfiler;
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 namespace {
 int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
-}
-
-bool supports_jm_bf16_f32(const sycl::device& dev, int m, int n, int k) {
-    if (!dev.has(sycl::aspect::ext_intel_matrix)) {
-        return false;
-    }
-
-    using matrix_type = sycl::ext::oneapi::experimental::matrix::matrix_type;
-    using sycl::ext::oneapi::experimental::info::device::matrix_combinations;
-    auto combos = dev.get_info<matrix_combinations>();
-    for (const auto& c : combos) {
-        bool m_ok = (static_cast<int>(c.msize) == 0) || (static_cast<int>(c.msize) == m);
-        if (m_ok && static_cast<int>(c.nsize) == n &&
-            static_cast<int>(c.ksize) == k &&
-            c.atype == matrix_type::bf16 &&
-            c.btype == matrix_type::bf16 &&
-            c.ctype == matrix_type::fp32 &&
-            c.dtype == matrix_type::fp32) {
-            return true;
-        }
-    }
-    return false;
 }
 
 using ops::supports_linear_delta_gqa_fastpath;

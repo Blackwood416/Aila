@@ -1,12 +1,11 @@
 #include "GdnChunkOps.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
-#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/sycl.hpp>
 
 namespace ops {
 namespace {
 constexpr int D=128, T=16, P=3*D+2, M=T+D;
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 void prepare_inputs(Context& ctx, DeltaNetGeometry g, DeltaNetWeights w,
     const float* history, int head, const bf16* input, float* prepared, int count) {
@@ -153,40 +152,6 @@ void product_f32(Context& ctx,const float* a,const float* d,const float* base,
             if(m<T) {if(m<n) raw[(size_t(start+m)*heads+h)*D+v]=sum+base[(size_t(h)*T+m)*D+v];}
             else {const size_t i=(size_t(h)*D+m-T)*D+v;state[i]=decay[h]*state[i]+sum;}
         });
-}
-
-// [HYPOTHESIS] DG2 SG8, 16x32 output tile, single K16 DPAS step. FP32
-// accumulator and residual state; BF16 only for A and delta operands.
-void product_xmx(Context& ctx,const float* a,const float* d,const float* base,
-    const float* decay,float* state,float* raw,int heads,int start,int n) {
-    constexpr int BM=16,BN=32,WG=64, GN=D/BN, GM=M/BM;
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16,1> as(BM*T,cgh),bs(T*BN,cgh);
-        sycl::local_accessor<float,1> cs(BM*BN,cgh);
-        cgh.parallel_for(sycl::nd_range<1>(size_t(heads)*GM*GN*WG,WG),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-                const int id=int(item.get_group(0)),h=id/(GM*GN),m0=(id/GN%GM)*BM,v0=(id%GN)*BN;
-                const int lid=int(item.get_local_id(0)),sgid=lid/8,sr=sgid/4,sc=sgid%4;
-                auto sg=item.get_sub_group();
-                for(int i=lid;i<BM*T;i+=WG) as[i]=bf16(a[(size_t(h)*M+m0+i/T)*T+i%T]);
-                for(int i=lid;i<T*BN;i+=WG) bs[i]=bf16(d[(size_t(h)*T+i/BN)*D+v0+i%BN]);
-                item.barrier(sycl::access::fence_space::local_space);
-                joint_matrix<sycl::sub_group,bf16,use::a,8,16,layout::row_major> ja;
-                joint_matrix<sycl::sub_group,bf16,use::b,16,8,layout::row_major> jb;
-                joint_matrix<sycl::sub_group,float,use::accumulator,8,8> jc;
-                joint_matrix_fill(sg,jc,0.f);
-                joint_matrix_load(sg,ja,as.get_multi_ptr<sycl::access::decorated::no>()+sr*8*T,T);
-                joint_matrix_load(sg,jb,bs.get_multi_ptr<sycl::access::decorated::no>()+sc*8,BN);
-                joint_matrix_mad(sg,jc,ja,jb,jc);
-                joint_matrix_store(sg,jc,cs.get_multi_ptr<sycl::access::decorated::no>()+sgid*64,8,layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
-                for(int i=lid;i<BM*BN;i+=WG) {
-                    const int s=i/64,m=m0+(s/4)*8+(i%64)/8,v=v0+(s%4)*8+i%8;
-                    if(m<T) {if(m<n) raw[(size_t(start+m)*heads+h)*D+v]=cs[i]+base[(size_t(h)*T+m)*D+v];}
-                    else {const size_t j=(size_t(h)*D+m-T)*D+v;state[j]=decay[h]*state[j]+cs[i];}
-                }
-            });
-    });
 }
 
 // Fused chunk scan. One work-group per value head walks every T-token chunk in
@@ -370,16 +335,16 @@ bool try_linear_delta_prefill_chunked(Context& ctx,const DeltaNetGeometry& g,
     // launches, which is the A/B arm for this kernel. Read per call (not cached)
     // so a test can flip it inside one process. Mode 2 keeps the XMX product and
     // therefore the launched shape.
+    (void)xmx;
     const bool s_fused_scan=aila::env::read_flag("AILA_Q4E_GDN_FUSED_SCAN",true);
-    if(s_fused_scan && !xmx) {
+    if(s_fused_scan) {
         chunk_scan(ctx,s.prepared.data_as<float>(),state.state,s.raw.data_as<float>(),g.v_heads,count);
     } else {
         for(int start=0;start<count;start+=T) {
             const int n=std::min(T,count-start);
             solve_chunk(ctx,s.prepared.data_as<float>(),state.state,s.matrix.data_as<float>(),s.delta.data_as<float>(),
                 s.base.data_as<float>(),s.decay.data_as<float>(),g.v_heads,start,n);
-            auto product=xmx?product_xmx:product_f32;
-            product(ctx,s.matrix.data_as<float>(),s.delta.data_as<float>(),s.base.data_as<float>(),s.decay.data_as<float>(),
+            product_f32(ctx,s.matrix.data_as<float>(),s.delta.data_as<float>(),s.base.data_as<float>(),s.decay.data_as<float>(),
                 state.state,s.raw.data_as<float>(),g.v_heads,start,n);
         }
     }

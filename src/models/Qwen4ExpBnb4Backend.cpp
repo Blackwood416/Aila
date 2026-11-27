@@ -678,23 +678,14 @@ bool Qwen4ExpBnb4Backend::load(
         throw std::invalid_argument("AILA_Q4E_MOE_COMPACT_ACTS must be 0, 256, 512 or 1024");
     if (moe_compact_tile_ && (!aila::env::read_flag("AILA_Q4E_EXPERT_MAJOR_PREFILL", true) ||
         aila::env::read_int("AILA_Q4E_DEMAND_MICROBATCH",0) <= 0 ||
-        aila::env::read_int("AILA_Q4E_GROUPED_XMX_MIN_ROWS",0) > 0 ||
         aila::env::read_flag("AILA_Q4E_CPU_EXPERT_DISPATCH",false)))
         throw std::invalid_argument("Compact MoE requires GPU ALU expert-major demand microbatches");
     prefill_attention_tile_ = aila::env::read_int("AILA_Q4E_PREFILL_ATTN_TILE", 0);
     if (prefill_attention_tile_ != 0 && prefill_attention_tile_ != 128 &&
         prefill_attention_tile_ != 256 && prefill_attention_tile_ != 512)
         throw std::invalid_argument("AILA_Q4E_PREFILL_ATTN_TILE must be 0, 128, 256 or 512");
-    grouped_xmx_supported_ = ctx.queue().get_device().get_info<sycl::info::device::name>().find("Arc(TM) A770") != std::string::npos;
     expert_histogram_enabled_ = aila::env::read_flag("AILA_Q4E_EXPERT_HISTOGRAM", false);
-    // Round 3 measurements on tools/prefill-bench.ps1 at 7878 tokens:
-    //   mode 0 (recurrence)          25,272 ms  311.7 tok/s   <- old default
-    //   mode 1 (FP32 chunk control)  24,645 ms  319.7 tok/s
-    //   mode 2 (BF16 XMX products)   24,798 ms  317.7 tok/s
-    // The chunked path replaces the 5.24 s `run_linear_delta_prefill_gpu_batched` recurrence that
-    // the section 64 trace showed dominating GDN. Mode 1 is the fastest and is the default now;
-    // the flag still selects 0 or 2.
-    gdn_chunk_mode_ = std::clamp(aila::env::read_int("AILA_Q4E_GDN_CHUNK_MODE", 1), 0, 2);
+    gdn_chunk_mode_ = std::clamp(aila::env::read_int("AILA_Q4E_GDN_CHUNK_MODE", 1), 0, 1);
     spec_ = spec;
     cfg_ = spec.qwen4exp_text;
     hidden_size_ = cfg_.hidden_size;
@@ -1094,7 +1085,7 @@ bool Qwen4ExpBnb4Backend::load(
         const size_t ws_stage_peak = kv_stream_plan.enabled
             ? (std::max(ws_qsa_base, ws_kv_stage_half) + ws_qsa_tail + ws_kv_stage_half + ws_kv_stage_scales)
             : 0u;
-        const size_t ws_gdn_peak = (gdn_chunk_mode_ > 0 && grouped_xmx_supported_)
+        const size_t ws_gdn_peak = (gdn_chunk_mode_ > 0)
             ? (size_t(ws_attn_cap) * size_t(linear_all_dim_) * sizeof(bf16) +
                size_t(ws_attn_cap) * size_t(linear_kv_heads_) * 514u * sizeof(float))
             : size_t(ws_attn_cap) * size_t(linear_all_dim_) * sizeof(bf16);
@@ -1503,7 +1494,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         const size_t gdn_prep_bytes = size_t(attn_cap)*size_t(linear_kv_heads_)*386u*sizeof(float);
         const size_t bytes[] = {
             size_t(attn_cap)*full_fused_qkv_dim_*sizeof(bf16),
-            (gdn_chunk_mode_ > 0 && grouped_xmx_supported_)
+            (gdn_chunk_mode_ > 0)
                 ? gdn_lin_bytes + gdn_raw_bytes + gdn_prep_bytes
                 : size_t(attn_cap)*linear_all_dim_*sizeof(bf16),
             size_t(full_q_heads_)*dense_cap*dense_cap*sizeof(float),
@@ -1632,7 +1623,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
             buf_.attn_xs = Tensor::allocate(ctx, {quantized_capacity / 64}, aila::DType::f32);
         }
     }
-    if (gdn_chunk_mode_ > 0 && grouped_xmx_supported_) {
+    if (gdn_chunk_mode_ > 0) {
         void* ext_raw = nullptr;
         void* ext_prep = nullptr;
         const size_t lin_bytes = (size_t(attn_cap) * linear_all_dim_ * sizeof(bf16) + 255u) & ~size_t(255u);
@@ -2600,9 +2591,7 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
         if (!prefill_expert_uses_[e] || adaptive_cache_.GetSlot(layer,e)>=0) continue;
         prefill_unique_.push_back(e);
     }
-    static const int xmx_rows=aila::env::read_int("AILA_Q4E_GROUPED_XMX_MIN_ROWS",0);
-    const int threshold=grouped_xmx_min_rows_override_>=0 ? grouped_xmx_min_rows_override_ : xmx_rows;
-    const int min_rows=grouped_xmx_supported_ && threshold>0 ? threshold : std::numeric_limits<int>::max();
+    const int min_rows = std::numeric_limits<int>::max();
     int act_start=0,tile_start=0;
     sycl::event last{};
     if (hits) {
@@ -2802,17 +2791,9 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExperts(
             h_dev, down_dev, alu, top_k,
             cfg_.moe_intermediate_size, hidden_size_, 64, &last, nested, np, nq, ne, false, nested_fixed256);
     }
-    if (tiles) {
-        last = ops::moe_grouped_xmx_gate_up(ctx, expert_map_slot_dev_, tilesDev + tileBegin, tiles,
-            expert_map_token_dev_, expert_map_rank_dev_, nullptr, x_dev,
-            h_dev, top_k, hidden_size_, cfg_.moe_intermediate_size, nested, &last);
-        last = ops::moe_grouped_xmx_down(ctx, expert_map_slot_dev_, tilesDev + tileBegin, tiles,
-            expert_map_token_dev_, expert_map_rank_dev_, nullptr, h_dev,
-            down_dev, top_k, hidden_size_, cfg_.moe_intermediate_size, nested, &last);
-        grouped_xmx_tiles_ += tiles;
-        grouped_xmx_acts_ += nx;
-        if (grouped_expert_probe_) grouped_expert_probe_(*this, layer, count, actStart + alu, tileBegin, tiles, last);
-    }
+    (void)tiles;
+    (void)tilesDev;
+    (void)tileBegin;
     if (expert_quality_probe_)
         last = expert_quality_probe_(expert_quality_probe_data_, *this, layer,
                                      count, actStart, acts, last);

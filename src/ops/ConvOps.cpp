@@ -1,4 +1,5 @@
 #include "ConvOps.hpp"
+#include "core/AurexBridge.hpp"
 #include <sycl/sycl.hpp>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -492,27 +493,21 @@ void reflect_conv1d(Context& ctx,
 }
 
 void relu_inplace(Context& ctx, Tensor& x, int n) {
-    auto* ptr = x.data_as<bf16>();
-    ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-        float v = static_cast<float>(ptr[i]);
-        ptr[i] = bf16(sycl::fmax(v, 0.0f));
-    });
+    if (n <= 0) return;
+    const auto v = aurex::TensorView::make_1d(x.data(), n, aurex::DType::BF16);
+    aurex::relu_bf16(ctx.aurex(), v, v);
 }
 
 void sigmoid_inplace(Context& ctx, Tensor& x, int n) {
-    auto* ptr = x.data_as<bf16>();
-    ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-        float v = static_cast<float>(ptr[i]);
-        ptr[i] = bf16(1.0f / (1.0f + sycl::exp(-v)));
-    });
+    if (n <= 0) return;
+    const auto v = aurex::TensorView::make_1d(x.data(), n, aurex::DType::BF16);
+    aurex::sigmoid_bf16(ctx.aurex(), v, v);
 }
 
 void tanh_inplace(Context& ctx, Tensor& x, int n) {
-    auto* ptr = x.data_as<bf16>();
-    ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-        float v = static_cast<float>(ptr[i]);
-        ptr[i] = bf16(sycl::tanh(v));
-    });
+    if (n <= 0) return;
+    const auto v = aurex::TensorView::make_1d(x.data(), n, aurex::DType::BF16);
+    aurex::tanh_bf16(ctx.aurex(), v, v);
 }
 
 void global_avg_pool_1d(Context& ctx, Tensor& input, Tensor& output,
@@ -536,28 +531,10 @@ void global_avg_pool_1d(Context& ctx, Tensor& input, Tensor& output,
 }
 
 void softmax_1d_time(Context& ctx, Tensor& data, int batch, int channels, int seq_len) {
-    auto* ptr = data.data_as<bf16>();
-    int total = batch * channels;
-    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
-        int c = idx % channels;
-        int n = idx / channels;
-
-        float max_val = -1e30f;
-        for (int t = 0; t < seq_len; ++t) {
-            float v = static_cast<float>(ptr[(n * channels + c) * seq_len + t]);
-            if (v > max_val) max_val = v;
-        }
-        float sum_exp = 0.0f;
-        for (int t = 0; t < seq_len; ++t) {
-            float v = static_cast<float>(ptr[(n * channels + c) * seq_len + t]);
-            sum_exp += sycl::exp(v - max_val);
-        }
-        float inv_sum = 1.0f / (sum_exp + 1e-12f);
-        for (int t = 0; t < seq_len; ++t) {
-            float v = static_cast<float>(ptr[(n * channels + c) * seq_len + t]);
-            ptr[(n * channels + c) * seq_len + t] = bf16(sycl::exp(v - max_val) * inv_sum);
-        }
-    });
+    if (batch <= 0 || channels <= 0 || seq_len <= 0) return;
+    const auto v = aurex::TensorView::make_2d(
+        data.data(), static_cast<int64_t>(batch) * channels, seq_len, aurex::DType::BF16);
+    aurex::softmax_bf16(ctx.aurex(), v, v);
 }
 
 void channel_mul_add_inplace(Context& ctx, Tensor& src, Tensor& dst,

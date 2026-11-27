@@ -1,6 +1,7 @@
 #include "Qwen35HybridTextBackend.hpp"
 #include "HybridLayerExecutor.hpp"
 #include "HybridDecodeBatchExecutor.hpp"
+#include "core/AurexBridge.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include "memory/SessionMemory.hpp"
@@ -18,33 +19,10 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 using aila::models::ProfileStage;
 using aila::models::StageProfileTotals;
 using aila::models::StageProfiler;
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 namespace {
 int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
-}
-
-bool supports_jm_bf16_f32(const sycl::device& dev, int m, int n, int k) {
-    if (!dev.has(sycl::aspect::ext_intel_matrix)) {
-        return false;
-    }
-
-    using matrix_type = sycl::ext::oneapi::experimental::matrix::matrix_type;
-    using sycl::ext::oneapi::experimental::info::device::matrix_combinations;
-    auto combos = dev.get_info<matrix_combinations>();
-    for (const auto& c : combos) {
-        bool m_ok = (static_cast<int>(c.msize) == 0) || (static_cast<int>(c.msize) == m);
-        if (m_ok && static_cast<int>(c.nsize) == n &&
-            static_cast<int>(c.ksize) == k &&
-            c.atype == matrix_type::bf16 &&
-            c.btype == matrix_type::bf16 &&
-            c.ctype == matrix_type::fp32 &&
-            c.dtype == matrix_type::fp32) {
-            return true;
-        }
-    }
-    return false;
 }
 
 constexpr int kDecodeFfnHidden = 1024;
@@ -304,134 +282,17 @@ void Qwen35HybridTextBackend::run_decode_ffn_down_custom(
 void Qwen35HybridTextBackend::run_decode_jm_matvec_custom(
     Context& ctx, Tensor& input, const Tensor& weight_jm,
     int in_dim, int out_dim, Tensor& output) {
-    using vec8 = sycl::vec<bf16, 8>;
-    const bf16* input_ptr = static_cast<const bf16*>(input.data());
-    const bf16* weight_ptr = static_cast<const bf16*>(weight_jm.data());
-    bf16* output_ptr = static_cast<bf16*>(output.data());
-
-    constexpr int sg_size = kDecodeFfnSubgroup;
-    constexpr int vec_width = 8;
-    const int vec_chunks = in_dim / vec_width;
-    const int tail_start = vec_chunks * vec_width;
-    const vec8* input_vec = reinterpret_cast<const vec8*>(input_ptr);
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(out_dim * sg_size), sycl::range<1>(sg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
-                auto sg = item.get_sub_group();
-                const int row = static_cast<int>(item.get_group(0));
-                const int lane = static_cast<int>(item.get_local_id(0));
-                const vec8* weight_row = weight_vec + row * vec_chunks;
-                float acc = 0.0f;
-
-                for (int chunk = lane; chunk < vec_chunks; chunk += sg_size) {
-                    vec8 in_v = input_vec[chunk];
-                    vec8 w_v = weight_row[chunk];
-                    for (int i = 0; i < vec_width; ++i) {
-                        acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(w_v[i]), acc);
-                    }
-                }
-
-                for (int k = tail_start + lane; k < in_dim; k += sg_size) {
-                    acc = sycl::fma(static_cast<float>(input_ptr[k]),
-                                    static_cast<float>(weight_ptr[row * in_dim + k]),
-                                    acc);
-                }
-
-                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-
-                if (lane == 0) {
-                    output_ptr[row] = bf16(acc);
-                }
-            });
-    });
+    const auto w_view = aurex::TensorView::make_2d(
+        const_cast<void*>(weight_jm.data()), out_dim, in_dim,
+        aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+    const auto x_view = aurex::TensorView::make_1d(
+        input.data(), in_dim, aurex::DType::BF16);
+    const auto y_view = aurex::TensorView::make_1d(
+        output.data(), out_dim, aurex::DType::BF16);
+    aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
 }
 
-// Multi-row decode variants: one launch for 2..4 independent sequences. Each
-// subgroup loads a BF16 weight chunk once and reuses it across ReuseRows
-// sequences while keeping every sequence's exact B1 vec8/FMA chain and
-// reduce_over_group order, so results stay bitwise identical to B1 with 1/B
-// weight traffic.
 namespace {
-
-template <int ReuseRows, int SgSize>
-void run_decode_jm_matvec_rows_impl(Context& ctx,
-                                    const bf16* input_base,
-                                    const bf16* weight_ptr,
-                                    bf16* output_base,
-                                    int in_dim,
-                                    int out_dim) {
-    using vec8 = sycl::vec<bf16, 8>;
-    constexpr int wg_size = 256;
-    constexpr int rows_per_group = wg_size / SgSize;
-    constexpr int vec_width = 8;
-    const int vec_chunks = in_dim / vec_width;
-    const int tail_start = vec_chunks * vec_width;
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-    const size_t num_groups =
-        (static_cast<size_t>(out_dim) + rows_per_group - 1) / rows_per_group;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size),
-                              sycl::range<1>(wg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SgSize)]] {
-                auto sg = item.get_sub_group();
-                const int sg_id = static_cast<int>(sg.get_group_linear_id());
-                const int lane = static_cast<int>(sg.get_local_linear_id());
-                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
-                float acc[ReuseRows] = {};
-
-                if (row < out_dim) {
-                    const vec8* weight_row = weight_vec + static_cast<size_t>(row) * vec_chunks;
-                    for (int chunk = lane; chunk < vec_chunks; chunk += SgSize) {
-                        if (chunk + SgSize < vec_chunks) {
-                            sycl::ext::oneapi::experimental::prefetch(weight_row + chunk + SgSize);
-                        }
-                        const vec8 w_v = weight_row[chunk];
-                        float wf[vec_width];
-                        #pragma unroll
-                        for (int i = 0; i < vec_width; ++i) {
-                            wf[i] = static_cast<float>(w_v[i]);
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const vec8 in_v = *reinterpret_cast<const vec8*>(
-                                input_base + static_cast<size_t>(r) * in_dim + chunk * vec_width);
-                            #pragma unroll
-                            for (int i = 0; i < vec_width; ++i) {
-                                acc[r] = sycl::fma(static_cast<float>(in_v[i]), wf[i], acc[r]);
-                            }
-                        }
-                    }
-
-                    for (int k = tail_start + lane; k < in_dim; k += SgSize) {
-                        const float wf = static_cast<float>(weight_ptr[static_cast<size_t>(row) * in_dim + k]);
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            acc[r] = sycl::fma(
-                                static_cast<float>(input_base[static_cast<size_t>(r) * in_dim + k]),
-                                wf, acc[r]);
-                        }
-                    }
-                }
-
-                float sum[ReuseRows];
-                #pragma unroll
-                for (int r = 0; r < ReuseRows; ++r) {
-                    sum[r] = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
-                }
-                if (lane == 0 && row < out_dim) {
-                    #pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        output_base[static_cast<size_t>(r) * out_dim + row] = bf16(sum[r]);
-                    }
-                }
-            });
-    });
-}
 
 template <int ReuseRows, int SgSize, int FfDim, int Hidden>
 void run_decode_ffn_gate_up_swiglu_rows_impl(Context& ctx,
@@ -539,28 +400,16 @@ void Qwen35HybridTextBackend::run_decode_jm_matvec_rows(
     if (rows < 1 || rows > 4) {
         throw std::invalid_argument("run_decode_jm_matvec_rows: rows must be in [1, 4]");
     }
-    // A sequence row offset must stay vec8-aligned, so an in_dim that is not a
-    // multiple of the vector width keeps the original per-row kernels.
-    if (rows == 1 || (in_dim % 8) != 0) {
-        for (int r = 0; r < rows; ++r) {
-            auto row_input = Tensor::view(ctx, input.data_as<bf16>() + static_cast<size_t>(r) * in_dim,
-                                          {1, static_cast<int64_t>(in_dim)}, input.dtype());
-            auto row_output = Tensor::view(ctx, output.data_as<bf16>() + static_cast<size_t>(r) * out_dim,
-                                           {1, static_cast<int64_t>(out_dim)}, output.dtype());
-            run_decode_jm_matvec_custom(ctx, row_input, weight_jm, in_dim, out_dim, row_output);
-        }
-        return;
-    }
-    const bf16* input_base = static_cast<const bf16*>(input.data());
-    const bf16* weight_ptr = static_cast<const bf16*>(weight_jm.data());
-    bf16* output_base = static_cast<bf16*>(output.data());
-    if (rows == 2) {
-        run_decode_jm_matvec_rows_impl<2, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
-    } else if (rows == 3) {
-        run_decode_jm_matvec_rows_impl<3, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
-    } else {
-        run_decode_jm_matvec_rows_impl<4, kDecodeFfnSubgroup>(ctx, input_base, weight_ptr, output_base, in_dim, out_dim);
-    }
+    const auto w_view = aurex::TensorView::make_2d(
+        const_cast<void*>(weight_jm.data()), out_dim, in_dim,
+        aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+    const auto x_view = (rows == 1)
+        ? aurex::TensorView::make_1d(input.data(), in_dim, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(input.data(), rows, in_dim, aurex::DType::BF16);
+    const auto y_view = (rows == 1)
+        ? aurex::TensorView::make_1d(output.data(), out_dim, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(output.data(), rows, out_dim, aurex::DType::BF16);
+    aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
 }
 
 void Qwen35HybridTextBackend::run_decode_ffn_gate_up_swiglu_rows(
@@ -798,8 +647,7 @@ bool Qwen35HybridTextBackend::load(Context& ctx,
     bool experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
     bool force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
     decode_ffn_custom_enabled_ = (hidden_size_ == kDecodeFfnHidden &&
-                                  ff_dim_ == kDecodeFfnIntermediate &&
-                                  supports_jm_bf16_f32(ctx.queue().get_device(), 1, kDecodeFfnTile, kDecodeFfnK));
+                                  ff_dim_ == kDecodeFfnIntermediate);
     bool is_exact_q35_0p8b_spec = is_exact_qwen35_hybrid_0p8b_spec(cfg_);
     if (!use_delta_linear_ && linear_kv_heads_ > linear_q_heads_ && !allow_unsupported_legacy_linear) {
         AILA_LOG_WARN("[Qwen3.5] Legacy linear-attn fallback is unsupported when value heads exceed key heads (q_heads=%d kv_heads=%d), forcing delta path. Set AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR=1 to override.",

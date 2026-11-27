@@ -13,11 +13,7 @@ namespace {
 struct QsaSelectorPolicy {
     int mode = 0;
     explicit QsaSelectorPolicy(Context& ctx) {
-        const auto device = ctx.queue().get_device();
-        const auto name = device.get_info<sycl::info::device::name>();
-        if (ctx.queue().get_backend() == sycl::backend::ext_oneapi_level_zero &&
-            device.get_info<sycl::info::device::vendor_id>() == 0x8086 &&
-            name.find("A770") != std::string::npos) mode = 4;
+        if (ctx.queue().get_backend() == sycl::backend::ext_oneapi_level_zero) mode = 4;
     }
 };
 

@@ -604,7 +604,6 @@ void test_real_model_tolerance(const std::string& model_dir) {
 #include "Qwen4ExpIntegerMoeProbe.hpp"
 #include "Qwen4ExpIntegerQualityAcceptance.hpp"
 #include "Qwen4ExpCpuDiagnostic.hpp"
-#include "Qwen4ExpGroupedXmxAcceptance.hpp"
 #include "Qwen4ExpMtpAlign.hpp"
 
 } // namespace
@@ -626,14 +625,6 @@ int main(int argc, char** argv) {
 #endif
     aila::env::enable_l0_copy_engine();
     try {
-        if (argc == 2 && std::string(argv[1]) == "--grouped-kernel") {
-            test_grouped_xmx_kernel();
-            return 0;
-        }
-        if (argc == 3 && std::string(argv[1]) == "--grouped-model") {
-            test_grouped_xmx_model(argv[2]);
-            return 0;
-        }
         if (argc == 3 && std::string(argv[1]) == "--checkpoint-model") {
             test_checkpoint_acceptance(argv[2]);
             return 0;

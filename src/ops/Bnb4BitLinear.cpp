@@ -3,7 +3,6 @@
 #include "core/AurexBridge.hpp"
 #include "../utils/DeviceException.hpp"
 #include "../utils/EnvUtils.hpp"
-#include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/math.hpp>
 #include <algorithm>
 #include <chrono>
@@ -20,7 +19,6 @@
 #include <vector>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 namespace {
 
@@ -678,391 +676,6 @@ void packed_nf4_gemm_bf16_tiled_v3(Context& ctx,
     });
 }
 
-// [XMX Matrix Engine] Joint Matrix NF4 GEMM on Intel Arc A770 (DG2)
-// SG=8 matches DPAS systolic depth 8.
-// BM=32, BN=32, BK=16, TM=8, TN=8, TK=16, SG=8 -> 16 sub-groups, WG=128.
-// Uses hardware-natural contiguous SLM store with stride TN=8.
-template <int BM = 32, int BN = 32, int BK = 16, int TM = 8, int TN = 8, int TK = 16, int SG = 8>
-void packed_nf4_gemm_bf16_joint_matrix(Context& ctx,
-                                       const uint8_t* packed_ptr,
-                                       const float* quant_map_ptr,
-                                       const float* absmax_ptr,
-                                       const bf16* input_ptr,
-                                       bf16* output_ptr,
-                                       int M, int N, int K,
-                                       int blocksize) {
-    const int packed_bytes_per_row = K / 2;
-    const int blocks_per_row = K / blocksize;
-    const int grid_m = (M + BM - 1) / BM;
-    const int grid_n = (N + BN - 1) / BN;
-    const int total_wgs = grid_m * grid_n;
-
-    constexpr int SG_M = BM / TM;
-    constexpr int SG_N = BN / TN;
-    constexpr int NUM_SGS = SG_M * SG_N;
-    constexpr int WG_SIZE = NUM_SGS * SG;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16, 1> As(sycl::range<1>(BM * BK), cgh);
-        sycl::local_accessor<bf16, 1> Bs(sycl::range<1>(TK * BN), cgh);
-        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(NUM_SGS * TM * TN), cgh);
-        sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / SG_N;
-                const int sg_col = sg_id % SG_N;
-
-                const int bm = wg_idx / grid_n;
-                const int bn = wg_idx % grid_n;
-                const int m0 = bm * BM;
-                const int n0 = bn * BN;
-
-                if (lid < 16) {
-                    qmap_slm[lid] = quant_map_ptr[lid];
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-                joint_matrix_fill(sg, sub_c, 0.0f);
-
-                for (int kb = 0; kb < K; kb += BK) {
-                    for (int pair_idx = lid; pair_idx < (BM * BK) / 2; pair_idx += WG_SIZE) {
-                        const int r = pair_idx / (BK / 2);
-                        const int c_pair = pair_idx % (BK / 2);
-                        const int gm = m0 + r;
-                        const int c = c_pair * 2;
-                        if (gm < M && kb + c < K) {
-                            auto in_u32 = reinterpret_cast<const uint32_t*>(input_ptr + static_cast<size_t>(gm) * K + kb)[c_pair];
-                            reinterpret_cast<uint32_t*>(As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = in_u32;
-                        } else {
-                            reinterpret_cast<uint32_t*>(As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = 0;
-                        }
-                    }
-
-                    for (int i = lid; i < BN * 2; i += WG_SIZE) {
-                        const int col = i / 2;
-                        const int half = i % 2;
-                        const int src_n = n0 + col;
-                        if (src_n < N && kb + half * 8 + 7 < K) {
-                            const uint32_t packed_u32 = reinterpret_cast<const uint32_t*>(
-                                packed_ptr + static_cast<size_t>(src_n) * packed_bytes_per_row + (kb / 2) + half * 4)[0];
-                            const float am = absmax_ptr[static_cast<size_t>(src_n) * blocks_per_row + (kb + half * 8) / blocksize];
-
-                            const uint8_t b0 = static_cast<uint8_t>(packed_u32 & 0xFF);
-                            const uint8_t b1 = static_cast<uint8_t>((packed_u32 >> 8) & 0xFF);
-                            const uint8_t b2 = static_cast<uint8_t>((packed_u32 >> 16) & 0xFF);
-                            const uint8_t b3 = static_cast<uint8_t>((packed_u32 >> 24) & 0xFF);
-
-                            const int base = col * TK + half * 8;
-                            Bs[base + 0] = bf16(qmap_slm[(b0 >> 4) & 0x0F] * am);
-                            Bs[base + 1] = bf16(qmap_slm[b0 & 0x0F] * am);
-                            Bs[base + 2] = bf16(qmap_slm[(b1 >> 4) & 0x0F] * am);
-                            Bs[base + 3] = bf16(qmap_slm[b1 & 0x0F] * am);
-                            Bs[base + 4] = bf16(qmap_slm[(b2 >> 4) & 0x0F] * am);
-                            Bs[base + 5] = bf16(qmap_slm[b2 & 0x0F] * am);
-                            Bs[base + 6] = bf16(qmap_slm[(b3 >> 4) & 0x0F] * am);
-                            Bs[base + 7] = bf16(qmap_slm[b3 & 0x0F] * am);
-                        } else {
-                            const int base = col * TK + half * 8;
-                            for (int v = 0; v < 8; ++v) {
-                                Bs[base + v] = bf16(0.0f);
-                            }
-                        }
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-                    joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-
-                    auto pA = As.get_multi_ptr<sycl::access::decorated::no>() + (sg_row * TM) * BK;
-                    auto pB = Bs.get_multi_ptr<sycl::access::decorated::no>() + (sg_col * TN) * TK;
-
-                    joint_matrix_load(sg, sub_a, pA, BK);
-                    joint_matrix_load(sg, sub_b, pB, TK);
-                    joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                auto pC_slm = c_slm.get_multi_ptr<sycl::access::decorated::no>() + sg_id * (TM * TN);
-                joint_matrix_store(sg, sub_c, pC_slm, TN, layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int i = lid; i < NUM_SGS * TM * TN; i += WG_SIZE) {
-                    const int s = i / (TM * TN);
-                    const int rem = i % (TM * TN);
-                    const int r = rem / TN;
-                    const int c = rem % TN;
-                    const int sr = s / SG_N;
-                    const int sc = s % SG_N;
-                    const int gm = m0 + sr * TM + r;
-                    const int gn = n0 + sc * TN + c;
-                    if (gm < M && gn < N) {
-                        output_ptr[static_cast<size_t>(gm) * N + gn] = bf16(c_slm[i]);
-                    }
-                }
-            });
-    });
-}
-
-// Generalized-k-block XMX NF4 GEMM. Identical per-element arithmetic and
-// k-accumulation order to packed_nf4_gemm_bf16_joint_matrix (TK=16 chunks
-// are consumed sequentially), but BK can be 32/64 so the two SLM barriers
-// per K tile are amortized over 2x/4x the DPAS work. The packed B tile is
-// dequantized to bf16 SLM as [BN][BK] with the same bf16(qmap*am) rounding.
-template <int BM = 64, int BN = 64, int BK = 32, int TM = 8, int TN = 8,
-          int TK = 16, int SG = 8>
-void packed_nf4_gemm_bf16_joint_matrix_wide(Context& ctx,
-                                            const uint8_t* packed_ptr,
-                                            const float* quant_map_ptr,
-                                            const float* absmax_ptr,
-                                            const bf16* input_ptr,
-                                            bf16* output_ptr,
-                                            int M, int N, int K,
-                                            int blocksize) {
-    static_assert(BK % TK == 0, "BK must be a multiple of the JM K tile");
-
-    const int packed_bytes_per_row = K / 2;
-    const int blocks_per_row = K / blocksize;
-    const int grid_m = (M + BM - 1) / BM;
-    const int grid_n = (N + BN - 1) / BN;
-    const int total_wgs = grid_m * grid_n;
-
-    constexpr int SG_M = BM / TM;
-    constexpr int SG_N = BN / TN;
-    constexpr int NUM_SGS = SG_M * SG_N;
-    constexpr int WG_SIZE = NUM_SGS * SG;
-    constexpr int TK_CHUNKS = BK / TK;
-    constexpr int B8_CHUNKS = BK / 8;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16, 1> As(sycl::range<1>(BM * BK), cgh);
-        sycl::local_accessor<bf16, 1> Bs(sycl::range<1>(BN * BK), cgh);
-        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(NUM_SGS * TM * TN), cgh);
-        sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / SG_N;
-                const int sg_col = sg_id % SG_N;
-
-                const int bm = wg_idx / grid_n;
-                const int bn = wg_idx % grid_n;
-                const int m0 = bm * BM;
-                const int n0 = bn * BN;
-
-                if (lid < 16) {
-                    qmap_slm[lid] = quant_map_ptr[lid];
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-                joint_matrix_fill(sg, sub_c, 0.0f);
-
-                for (int kb = 0; kb < K; kb += BK) {
-                    // Stage A[BM, BK] as uint32 bf16 pairs.
-                    for (int pair_idx = lid; pair_idx < (BM * BK) / 2; pair_idx += WG_SIZE) {
-                        const int r = pair_idx / (BK / 2);
-                        const int c_pair = pair_idx % (BK / 2);
-                        const int gm = m0 + r;
-                        const int c = c_pair * 2;
-                        if (gm < M && kb + c < K) {
-                            auto in_u32 = reinterpret_cast<const uint32_t*>(
-                                input_ptr + static_cast<size_t>(gm) * K + kb)[c_pair];
-                            reinterpret_cast<uint32_t*>(
-                                As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = in_u32;
-                        } else {
-                            reinterpret_cast<uint32_t*>(
-                                As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = 0;
-                        }
-                    }
-
-                    // Dequant B[BN, BK] into SLM, 8 NF4 values per item.
-                    for (int i = lid; i < BN * B8_CHUNKS; i += WG_SIZE) {
-                        const int col = i / B8_CHUNKS;
-                        const int chunk = i % B8_CHUNKS;
-                        const int src_n = n0 + col;
-                        const int k0 = kb + chunk * 8;
-                        const int base = col * BK + chunk * 8;
-                        if (src_n < N && k0 + 7 < K) {
-                            const uint32_t packed_u32 = reinterpret_cast<const uint32_t*>(
-                                packed_ptr + static_cast<size_t>(src_n) * packed_bytes_per_row +
-                                (kb / 2) + chunk * 4)[0];
-                            const float am = absmax_ptr[
-                                static_cast<size_t>(src_n) * blocks_per_row +
-                                k0 / blocksize];
-
-                            const uint8_t b0 = static_cast<uint8_t>(packed_u32 & 0xFF);
-                            const uint8_t b1 = static_cast<uint8_t>((packed_u32 >> 8) & 0xFF);
-                            const uint8_t b2 = static_cast<uint8_t>((packed_u32 >> 16) & 0xFF);
-                            const uint8_t b3 = static_cast<uint8_t>((packed_u32 >> 24) & 0xFF);
-
-                            auto bs = Bs.get_multi_ptr<sycl::access::decorated::no>().get();
-                            bs[base + 0] = bf16(qmap_slm[(b0 >> 4) & 0x0F] * am);
-                            bs[base + 1] = bf16(qmap_slm[b0 & 0x0F] * am);
-                            bs[base + 2] = bf16(qmap_slm[(b1 >> 4) & 0x0F] * am);
-                            bs[base + 3] = bf16(qmap_slm[b1 & 0x0F] * am);
-                            bs[base + 4] = bf16(qmap_slm[(b2 >> 4) & 0x0F] * am);
-                            bs[base + 5] = bf16(qmap_slm[b2 & 0x0F] * am);
-                            bs[base + 6] = bf16(qmap_slm[(b3 >> 4) & 0x0F] * am);
-                            bs[base + 7] = bf16(qmap_slm[b3 & 0x0F] * am);
-                        } else {
-                            auto bs = Bs.get_multi_ptr<sycl::access::decorated::no>().get();
-                            for (int v = 0; v < 8; ++v) {
-                                bs[base + v] = bf16(0.0f);
-                            }
-                        }
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-                    joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-
-                    auto pA = As.get_multi_ptr<sycl::access::decorated::no>() + (sg_row * TM) * BK;
-                    auto pB = Bs.get_multi_ptr<sycl::access::decorated::no>() + (sg_col * TN) * BK;
-
-                    for (int chunk = 0; chunk < TK_CHUNKS; ++chunk) {
-                        joint_matrix_load(sg, sub_a, pA + chunk * TK, BK);
-                        joint_matrix_load(sg, sub_b, pB + chunk * TK, BK);
-                        joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                auto pC_slm = c_slm.get_multi_ptr<sycl::access::decorated::no>() + sg_id * (TM * TN);
-                joint_matrix_store(sg, sub_c, pC_slm, TN, layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int i = lid; i < NUM_SGS * TM * TN; i += WG_SIZE) {
-                    const int s = i / (TM * TN);
-                    const int rem = i % (TM * TN);
-                    const int r = rem / TN;
-                    const int c = rem % TN;
-                    const int sr = s / SG_N;
-                    const int sc = s % SG_N;
-                    const int gm = m0 + sr * TM + r;
-                    const int gn = n0 + sc * TN + c;
-                    if (gm < M && gn < N) {
-                        output_ptr[static_cast<size_t>(gm) * N + gn] = bf16(c_slm[i]);
-                    }
-                }
-            });
-    });
-}
-
-template <int BM = 32, int BN = 32, int BK = 16, int TM = 8, int TN = 8, int TK = 16, int SG = 8>
-void joint_matrix_bf16_gemm(sycl::queue& q,
-                            const bf16* A_ptr,
-                            const bf16* B_ptr,
-                            bf16* C_ptr,
-                            int M, int N, int K) {
-    const int grid_m = (M + BM - 1) / BM;
-    const int grid_n = (N + BN - 1) / BN;
-    const int total_wgs = grid_m * grid_n;
-
-    constexpr int SG_M = BM / TM;
-    constexpr int SG_N = BN / TN;
-    constexpr int NUM_SGS = SG_M * SG_N;
-    constexpr int WG_SIZE = NUM_SGS * SG;
-
-    q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16, 1> As(sycl::range<1>(BM * BK), cgh);
-        sycl::local_accessor<bf16, 1> Bs(sycl::range<1>(TK * BN), cgh);
-        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(NUM_SGS * TM * TN), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / SG_N;
-                const int sg_col = sg_id % SG_N;
-
-                const int bm = wg_idx / grid_n;
-                const int bn = wg_idx % grid_n;
-                const int m0 = bm * BM;
-                const int n0 = bn * BN;
-
-                joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-                joint_matrix_fill(sg, sub_c, 0.0f);
-
-                for (int kb = 0; kb < K; kb += BK) {
-                    #pragma unroll
-                    for (int i = lid; i < BM * BK; i += WG_SIZE) {
-                        const int r = i / BK;
-                        const int c = i % BK;
-                        const int gm = m0 + r;
-                        if (gm < M && kb + c < K) {
-                            As[i] = A_ptr[static_cast<size_t>(gm) * K + kb + c];
-                        } else {
-                            As[i] = bf16(0.0f);
-                        }
-                    }
-
-                    #pragma unroll
-                    for (int i = lid; i < BN * TK; i += WG_SIZE) {
-                        const int col = i / TK;
-                        const int kh = i % TK;
-                        const int src_n = n0 + col;
-                        if (src_n < N && kb + kh < K) {
-                            Bs[col * TK + kh] = B_ptr[static_cast<size_t>(kb + kh) * N + src_n];
-                        } else {
-                            Bs[col * TK + kh] = bf16(0.0f);
-                        }
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-                    joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-
-                    auto pA = As.get_multi_ptr<sycl::access::decorated::no>() + (sg_row * TM) * BK;
-                    auto pB = Bs.get_multi_ptr<sycl::access::decorated::no>() + (sg_col * TN) * TK;
-
-                    joint_matrix_load(sg, sub_a, pA, BK);
-                    joint_matrix_load(sg, sub_b, pB, TK);
-                    joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                auto pC_slm = c_slm.get_multi_ptr<sycl::access::decorated::no>() + sg_id * (TM * TN);
-                joint_matrix_store(sg, sub_c, pC_slm, TN, layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int i = lid; i < NUM_SGS * TM * TN; i += WG_SIZE) {
-                    const int s = i / (TM * TN);
-                    const int rem = i % (TM * TN);
-                    const int r = rem / TN;
-                    const int c = rem % TN;
-                    const int sr = s / SG_N;
-                    const int sc = s % SG_N;
-                    const int gm = m0 + sr * TM + r;
-                    const int gn = n0 + sc * TN + c;
-                    if (gm < M && gn < N) {
-                        C_ptr[static_cast<size_t>(gm) * N + gn] = bf16(c_slm[i]);
-                    }
-                }
-            });
-    });
-}
-
 void packed_nf4_gemm_bf16(Context& ctx,
                           const uint8_t* packed_ptr,
                           const float* quant_map_ptr,
@@ -1071,145 +684,48 @@ void packed_nf4_gemm_bf16(Context& ctx,
                           bf16* output_ptr,
                           int M, int N, int K,
                           int blocksize,
-                          bool allow_dense_xmx = false) {
+                          bool allow_dense_xmx = false,
+                          bool is_standard_qmap = false) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    static const bool use_a770_bm64 = [&ctx]() {
-        const std::string device_name =
-            ctx.queue().get_device().get_info<sycl::info::device::name>();
-        return device_name.find("Arc(TM) A770") != std::string::npos ||
-               device_name.find("Arc A770") != std::string::npos;
-    }();
-    if (use_a770_bm64) {
-        // [DISPATCH] A770 XMX Joint Matrix: hardware DPAS Matrix Engine acceleration (23x faster than ALU)
-        // AILA_BNB4_GEMM_XMX is a process-wide override: 1 forces the XMX
-        // route on, 0 forces it off. When unset, the caller's
-        // allow_dense_xmx default decides. Existing backends keep the
-        // historical off-by-default behavior; Qwen3.5 prefill opts in.
-        static bool xmx_override = false;
-        static const bool xmx_explicit = aila::env::read_flag_if_present(
-            "AILA_BNB4_GEMM_XMX", &xmx_override);
-        const bool use_xmx = (M > 1) && (xmx_explicit ? xmx_override : allow_dense_xmx);
-        if (use_xmx && (K % 16 == 0) && (N <= 32768) && (K <= 16384) && (blocksize <= 64 || blocksize == 128)) {
-            if (M >= 64 && N >= 64) {
-                static const int xmx_bk =
-                    aila::env::read_int_raw("AILA_BNB4_GEMM_XMX_BK", 0);
-                static const int xmx_tile =
-                    aila::env::read_int_raw("AILA_BNB4_GEMM_XMX_TILE", 0);
-                if (xmx_bk >= 64 && (K % 64) == 0) {
-                    packed_nf4_gemm_bf16_joint_matrix_wide<64, 64, 64, 8, 8, 16, 8>(
-                        ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                        output_ptr, M, N, K, blocksize);
-                } else if ((xmx_bk >= 32 || (xmx_bk == 0 && xmx_tile == 0)) && (K % 32) == 0) {
-                    packed_nf4_gemm_bf16_joint_matrix_wide<64, 64, 32, 8, 8, 16, 8>(
-                        ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                        output_ptr, M, N, K, blocksize);
-                } else {
-                    switch (xmx_tile) {
-                        case 1:
-                            packed_nf4_gemm_bf16_joint_matrix<64, 32, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        case 2:
-                            packed_nf4_gemm_bf16_joint_matrix<32, 64, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        case 3:
-                            packed_nf4_gemm_bf16_joint_matrix<32, 128, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        case 4:
-                            packed_nf4_gemm_bf16_joint_matrix<128, 32, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        case 5:
-                            packed_nf4_gemm_bf16_joint_matrix<64, 128, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        case 6:
-                            packed_nf4_gemm_bf16_joint_matrix<128, 64, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                        default:
-                            packed_nf4_gemm_bf16_joint_matrix<64, 64, 16, 8, 8, 16, 8>(
-                                ctx, packed_ptr, quant_map_ptr, absmax_ptr,
-                                input_ptr, output_ptr, M, N, K, blocksize);
-                            break;
-                    }
-                }
-            } else if (M >= 8 && N >= 64 && (K % 32 == 0)) {
-                // [DISPATCH] M in [8, 63], N >= 64, K % 32 == 0:
-                // BM=32, BN=64, BK=32 cuts barriers in half vs BK=16, matches M=26/30 with minimal padding
-                packed_nf4_gemm_bf16_joint_matrix_wide<32, 64, 32, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else if (M >= 8 && (K % 32 == 0)) {
-                packed_nf4_gemm_bf16_joint_matrix_wide<32, 32, 32, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else if (M >= 8 && N >= 64) {
-                packed_nf4_gemm_bf16_joint_matrix<32, 64, 16, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else if (M < 8 && N >= 64 && (K % 32 == 0)) {
-                // Small M tail boundary (e.g. M=4): BM=16, BN=64, BK=32 reduces padding overhead
-                packed_nf4_gemm_bf16_joint_matrix_wide<16, 64, 32, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else if (M < 8 && (K % 32 == 0)) {
-                packed_nf4_gemm_bf16_joint_matrix_wide<16, 32, 32, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else {
-                packed_nf4_gemm_bf16_joint_matrix<32, 32, 16, 8, 8, 16, 8>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            }
-            return;
+    static bool xmx_override = false;
+    static const bool xmx_explicit = aila::env::read_flag_if_present(
+        "AILA_BNB4_GEMM_XMX", &xmx_override);
+    const bool use_xmx = (M > 1) && (xmx_explicit ? xmx_override : allow_dense_xmx);
+    if (use_xmx && (K % 2 == 0) && blocksize > 0 && (K % blocksize == 0)) {
+        const auto a_view = aurex::TensorView::make_2d(
+            const_cast<bf16*>(input_ptr), M, K, aurex::DType::BF16);
+        const auto w_view = aurex::TensorView::make_2d(
+            const_cast<uint8_t*>(packed_ptr), N, K / 2, aurex::DType::U8);
+        const auto absmax_view = aurex::TensorView::make_2d(
+            const_cast<float*>(absmax_ptr), N, K / blocksize, aurex::DType::F32);
+        const auto c_view = aurex::TensorView::make_2d(
+            output_ptr, M, N, aurex::DType::BF16);
+        if (is_standard_qmap || quant_map_ptr == nullptr) {
+            aurex::gemm_nf4_bf16(ctx.aurex(), a_view, w_view, absmax_view,
+                                 c_view, blocksize, nullptr);
+        } else {
+            const auto qmap_view = aurex::TensorView::make_1d(
+                const_cast<float*>(quant_map_ptr), 16, aurex::DType::F32);
+            aurex::gemm_nf4_bf16(ctx.aurex(), a_view, w_view, absmax_view,
+                                 c_view, blocksize, &qmap_view);
         }
-        // [DISPATCH] A770/DG2, oneAPI 2026.1, driver 32.0.101.8860:
-        // BK=64 lowers per-WG SLM from ~20.5 KB to ~10.5 KB. Verified for
-        // M={3,24,37,96,256}, block={32,64,128}, and all aligned
-        // DiffusionGemma N/K shapes. For blocksize 64, 20-sample decoder-shape
-        // medians improved 24.6%-36.3% over BK=128; the 25-step pipeline
-        // median improved 21.6% and preserved all 256 token IDs exactly.
-        if (blocksize <= 64) {
-            // [DISPATCH] A770/DG2, oneAPI 2026.1, driver 32.0.101.8860:
-            // v2 stages the dequantized bf16 B tile in SLM and vectorizes the
-            // inner loop with vec8 loads while preserving the exact per-k
-            // accumulation order and bf16 rounding of v1. BM=32/BN=128 with
-            // TM=2/TN=8 measured 2.4-2.6x faster than the BN=64/TN=4 geometry
-            // on the real 256-row decode shapes and is bitwise identical on
-            // real DiffusionGemma weights. BN=16/TN=1 geometries were
-            // rejected: the device compiler reassociates their k accumulation
-            // under -ffast-math and produces last-ulp differences. AILA_BNB4_GEMM_V2=0
-            // selects the original scalar kernel for A/B comparison.
-            static const bool use_v2 =
-                aila::env::read_flag("AILA_BNB4_GEMM_V2", true);
-            if (use_v2) {
-                packed_nf4_gemm_bf16_tiled_v2<32, 128, 64, 2, 8, 16, 16>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            } else {
-                packed_nf4_gemm_bf16_tiled<64, 64, 64, 4, 4, 16, 16>(
-                    ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
-                    output_ptr, M, N, K, blocksize);
-            }
-            return;
-        }
-        packed_nf4_gemm_bf16_tiled<64, 64, 128, 4, 4, 16, 16>(
-            ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr, output_ptr,
-            M, N, K, blocksize);
         return;
     }
-    // The small-M template is incorrect for M=24 with real DiffusionGemma
-    // weights on A770. Use the validated large tile for every M > 1.
-    packed_nf4_gemm_bf16_tiled<128, 64, 128, 8, 4, 16, 16>(
+    if (blocksize <= 64) {
+        static const bool use_v2 =
+            aila::env::read_flag("AILA_BNB4_GEMM_V2", true);
+        if (use_v2) {
+            packed_nf4_gemm_bf16_tiled_v2<32, 128, 64, 2, 8, 16, 16>(
+                ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
+                output_ptr, M, N, K, blocksize);
+        } else {
+            packed_nf4_gemm_bf16_tiled<64, 64, 64, 4, 4, 16, 16>(
+                ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr,
+                output_ptr, M, N, K, blocksize);
+        }
+        return;
+    }
+    packed_nf4_gemm_bf16_tiled<64, 64, 128, 4, 4, 16, 16>(
         ctx, packed_ptr, quant_map_ptr, absmax_ptr, input_ptr, output_ptr,
         M, N, K, blocksize);
 }
@@ -2589,21 +2105,18 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
         return;
     }
 
-    static const int verify_reuse = aila::env::read_int_raw("AILA_Q4E_VERIFY_LINEAR_REUSE", 3);
-    static const bool draft_reuse = aila::env::read_flag("AILA_Q4E_MTP_HIDDEN_REUSE", true);
-    // Reuse packed NF4 weight reads across 2..4 independent decode rows for all
-    // supported shapes (verify_reuse > 0). Each sequence keeps its own B1 vec8
-    // FMA chain, so results stay bitwise identical to B1.
-    const bool reuse_enabled = verify_reuse > 0;
-    if (rows == 2 && reuse_enabled)
-        packed_nf4_decode_rows_bf16<2>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
-    else if (rows == 3 && reuse_enabled)
-        packed_nf4_decode_rows_bf16<3>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
-    else if (rows == 4 && (reuse_enabled ||
-                           (draft_reuse && in_features_ == 2560 && out_features_ == 2560)))
-        packed_nf4_decode_rows_bf16<4>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
-    else
-        packed_nf4_decode_rows_bf16<1>(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, rows);
+    const auto w_view = aurex::TensorView::make_2d(
+        weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+    const auto s_view = aurex::TensorView::make_2d(
+        absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+    const auto qmap_view = aurex::TensorView::make_1d(
+        weight_.quant_map->data(), 16, aurex::DType::F32);
+    const auto x_view = aurex::TensorView::make_2d(
+        input.data(), rows, in_features_, aurex::DType::BF16);
+    const auto y_view = aurex::TensorView::make_2d(
+        output.data(), rows, out_features_, aurex::DType::BF16);
+    aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                         weight_.quant_state.blocksize, &qmap_view);
     if (!lora_attachments_.empty()) {
         // The in-order queue safely reuses the retained single-row adapter
         // intermediate, including attachments with different ranks/overlaps.
@@ -2679,7 +2192,23 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool use_packed_decode_fastpath =
         can_use_packed_decode_fastpath(weight_, cache_dequantized_weight_, seq_len);
     if (use_packed_decode_fastpath) {
-        packed_nf4_gemv_bf16(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, add_residual);
+        if (add_residual == nullptr && in_features_ >= 512 &&
+            (in_features_ % 8) == 0 && (weight_.quant_state.blocksize % 8) == 0) {
+            const auto w_view = aurex::TensorView::make_2d(
+                weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+            const auto s_view = aurex::TensorView::make_2d(
+                absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+            const auto qmap_view = aurex::TensorView::make_1d(
+                weight_.quant_map->data(), 16, aurex::DType::F32);
+            const auto x_view = aurex::TensorView::make_1d(
+                input.data(), in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_1d(
+                output.data(), out_features_, aurex::DType::BF16);
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                                 weight_.quant_state.blocksize, &qmap_view);
+        } else {
+            packed_nf4_gemv_bf16(ctx, weight_, absmax_f32_, input, output, in_features_, out_features_, add_residual);
+        }
         if (!lora_attachments_.empty()) {
             apply_lora_decode(ctx, input, output);
         }
@@ -2703,13 +2232,6 @@ void Bnb4BitLinear::forward(Context& ctx,
     static bool s_xmx_override = false;
     static const bool s_xmx_explicit = aila::env::read_flag_if_present(
         "AILA_BNB4_GEMM_XMX", &s_xmx_override);
-    static const bool s_is_a770 = [&ctx]() {
-        const std::string device_name =
-            ctx.queue().get_device().get_info<sycl::info::device::name>();
-        return device_name.find("Arc(TM) A770") != std::string::npos ||
-               device_name.find("Arc A770") != std::string::npos;
-    }();
-
     static const int s_onednn_min_m =
         aila::env::read_int_raw("AILA_BNB4_ONEDNN_MIN_M", 128);
     const bool xmx_allowed = force_dense_xmx_ ||
@@ -2718,8 +2240,7 @@ void Bnb4BitLinear::forward(Context& ctx,
                                       ((out_features_ <= 1280) ||
                                        (s_onednn_min_m > 0 && seq_len >= s_onednn_min_m) ||
                                        (seq_len >= 64 && out_features_ > 8192));
-    const bool use_fused_prefill = s_is_a770 &&
-                                   ((fused_prefill_mode == 1) ||
+    const bool use_fused_prefill = ((fused_prefill_mode == 1) ||
                                     (force_dense_xmx_) ||
                                     (fused_prefill_mode == -1 && xmx_allowed && !shape_prefers_onednn)) &&
                                    (seq_len >= fused_min_m);
@@ -3247,121 +2768,28 @@ void bf16_moe_front_fused(Context& ctx, const bf16* router_weight,
     });
 }
 
-namespace {
-
-template <int Rows>
-void bf16_gemv_bf16_impl(Context& ctx,
-                         const bf16* weight_ptr,
-                         const bf16* input,
-                         bf16* output,
-                         int M, int K) {
-    using vec8 = sycl::vec<bf16, 8>;
-    constexpr int SG = 16;
-    constexpr int WG = 256;
-    constexpr int rows_per_group = WG / SG;
-    const int K8 = K / 8;
-    const int num_groups = (M + rows_per_group - 1) / rows_per_group;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(num_groups) * WG, WG),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int sg_id = static_cast<int>(sg.get_group_linear_id());
-                const int lane = static_cast<int>(sg.get_local_linear_id());
-                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
-
-                float acc[Rows] = {};
-
-                if (row < M) {
-                    const bf16* w_row = weight_ptr + static_cast<size_t>(row) * K;
-
-                    const bool do_prefetch = (K >= 2048);
-                    for (int k8 = lane; k8 < K8; k8 += SG) {
-                        if (do_prefetch && k8 + SG < K8) {
-                            sycl::ext::oneapi::experimental::prefetch(w_row + (k8 + SG) * 8);
-                        }
-                        const int k = k8 * 8;
-                        const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
-
-                        if constexpr (Rows == 1) {
-                            const vec8 x_vec = *reinterpret_cast<const vec8*>(input + k);
-                            #pragma unroll
-                            for (int v = 0; v < 8; ++v) {
-                                acc[0] = sycl::fma(static_cast<float>(w_vec[v]),
-                                                   static_cast<float>(x_vec[v]), acc[0]);
-                            }
-                        } else {
-                            vec8 x_vec[Rows];
-                            #pragma unroll
-                            for (int r = 0; r < Rows; ++r) {
-                                x_vec[r] = *reinterpret_cast<const vec8*>(
-                                    input + static_cast<size_t>(r) * K + k);
-                            }
-                            #pragma unroll
-                            for (int v = 0; v < 8; ++v) {
-                                const float wf = static_cast<float>(w_vec[v]);
-                                #pragma unroll
-                                for (int r = 0; r < Rows; ++r) {
-                                    acc[r] = sycl::fma(wf, static_cast<float>(x_vec[r][v]), acc[r]);
-                                }
-                            }
-                        }
-                    }
-
-                    const int tail_start = K8 * 8;
-                    for (int k = tail_start + lane; k < K; k += SG) {
-                        const float wf = static_cast<float>(w_row[k]);
-                        #pragma unroll
-                        for (int r = 0; r < Rows; ++r) {
-                            acc[r] = sycl::fma(wf, static_cast<float>(input[static_cast<size_t>(r) * K + k]), acc[r]);
-                        }
-                    }
-                }
-
-                float total[Rows];
-                #pragma unroll
-                for (int r = 0; r < Rows; ++r) {
-                    total[r] = sycl::reduce_over_group(sg, acc[r], sycl::plus<>());
-                }
-                if (lane == 0 && row < M) {
-                    #pragma unroll
-                    for (int r = 0; r < Rows; ++r) {
-                        output[static_cast<size_t>(r) * M + row] = bf16(total[r]);
-                    }
-                }
-            });
-    });
-}
-
-} // namespace
-
 void bf16_gemv_bf16(Context& ctx,
                     Tensor& weight,
                     const bf16* input,
                     bf16* output,
                     int M, int K,
                     int rows) {
-    if (rows <= 0) return;
-    const bf16* weight_ptr = weight.data_as<bf16>();
+    if (rows <= 0 || M <= 0 || K <= 0) return;
+    const auto w_view = aurex::TensorView::make_2d(
+        weight.data(), M, K, aurex::DType::BF16, aurex::BLayout::ColMajorNT);
     int done = 0;
     while (done < rows) {
-        const int rem = rows - done;
+        const int take = std::min(4, rows - done);
         const bf16* in_chunk = input + static_cast<size_t>(done) * K;
         bf16* out_chunk = output + static_cast<size_t>(done) * M;
-        if (rem >= 4) {
-            bf16_gemv_bf16_impl<4>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
-            done += 4;
-        } else if (rem == 3) {
-            bf16_gemv_bf16_impl<3>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
-            done += 3;
-        } else if (rem == 2) {
-            bf16_gemv_bf16_impl<2>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
-            done += 2;
-        } else {
-            bf16_gemv_bf16_impl<1>(ctx, weight_ptr, in_chunk, out_chunk, M, K);
-            done += 1;
-        }
+        const auto x_view = (take == 1)
+            ? aurex::TensorView::make_1d(const_cast<bf16*>(in_chunk), K, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(const_cast<bf16*>(in_chunk), take, K, aurex::DType::BF16);
+        const auto y_view = (take == 1)
+            ? aurex::TensorView::make_1d(out_chunk, M, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(out_chunk, take, M, aurex::DType::BF16);
+        aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+        done += take;
     }
 }
 
@@ -3747,179 +3175,6 @@ void Bnb4GroupedMoE::forward_batched(Context& ctx, Tensor& input,
     }
 }
 
-void run_grouped_moe_gemm_single_launch(
-    Context& ctx,
-    const uint8_t* packed_weights,
-    const float* quant_map,
-    const uint8_t* absmax_codes,
-    const float* absmax_f32,
-    const float* nested_absmax,
-    const float* nested_qmap,
-    int nested_blocksize,
-    float nested_offset,
-    const bf16* input_transfer,
-    bf16* output_transfer,
-    const Bnb4GroupedMoE::GroupInfo* group_infos_dev,
-    int num_groups,
-    int in_features,
-    int out_features,
-    int blocksize,
-    int rows_per_expert) {
-    constexpr int BM = 32, BN = 64, BK = 16, TM = 8, TN = 8, TK = 16, SG = 8;
-    constexpr int SG_M = BM / TM;
-    constexpr int SG_N = BN / TN;
-    constexpr int NUM_SGS = SG_M * SG_N;
-    constexpr int WG_SIZE = NUM_SGS * SG;
-
-    const int grid_n = (out_features + BN - 1) / BN;
-    const int total_wgs = num_groups * grid_n;
-
-    const int K = in_features;
-    const int N = out_features;
-    const int packed_bytes_per_row = K / 2;
-    const int blocks_per_row = K / blocksize;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16, 1> As(sycl::range<1>(BM * BK), cgh);
-        sycl::local_accessor<bf16, 1> Bs(sycl::range<1>(TK * BN), cgh);
-        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(NUM_SGS * TM * TN), cgh);
-        sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / SG_N;
-                const int sg_col = sg_id % SG_N;
-
-                const int group_idx = wg_idx / grid_n;
-                const int bn = wg_idx % grid_n;
-                const int n0 = bn * BN;
-
-                const auto info = group_infos_dev[group_idx];
-                const int expert = info.expert_id;
-                const int token_offset = info.token_offset;
-                const int M = info.token_count;
-
-                const size_t expert_row_offset = static_cast<size_t>(expert) * rows_per_expert;
-                const uint8_t* expert_packed = packed_weights + expert_row_offset * packed_bytes_per_row;
-                const bf16* expert_input = input_transfer + static_cast<size_t>(token_offset) * K;
-                bf16* expert_output = output_transfer + static_cast<size_t>(token_offset) * N;
-
-                if (lid < 16) {
-                    qmap_slm[lid] = quant_map[lid];
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-                joint_matrix_fill(sg, sub_c, 0.0f);
-
-                for (int kb = 0; kb < K; kb += BK) {
-                    #pragma unroll
-                    for (int i = lid; i < BM * BK; i += WG_SIZE) {
-                        const int r = i / BK;
-                        const int c = i % BK;
-                        if (r < M && kb + c < K) {
-                            As[i] = expert_input[static_cast<size_t>(r) * K + kb + c];
-                        } else {
-                            As[i] = bf16(0.0f);
-                        }
-                    }
-
-                    #pragma unroll
-                    for (int i = lid; i < BN * (TK / 2); i += WG_SIZE) {
-                        const int col = i / (TK / 2);
-                        const int kh = i % (TK / 2);
-                        const int src_n = n0 + col;
-                        if (src_n < N && kb + kh * 2 + 1 < K) {
-                            const uint8_t byte = expert_packed[static_cast<size_t>(src_n) * packed_bytes_per_row + (kb / 2) + kh];
-                            const size_t block =
-                                (expert_row_offset + src_n) * blocks_per_row +
-                                (kb + kh * 2) / blocksize;
-                            const float am = (absmax_f32 != nullptr)
-                                ? absmax_f32[block]
-                                : (nested_qmap[absmax_codes[block]] *
-                                       nested_absmax[block / nested_blocksize] +
-                                   nested_offset);
-                            const uint8_t hi = (byte >> 4) & 0x0F;
-                            const uint8_t lo = byte & 0x0F;
-                            Bs[col * TK + kh * 2 + 0] = bf16(qmap_slm[hi] * am);
-                            Bs[col * TK + kh * 2 + 1] = bf16(qmap_slm[lo] * am);
-                        } else if (src_n < N && kb + kh * 2 < K) {
-                            const uint8_t byte = expert_packed[static_cast<size_t>(src_n) * packed_bytes_per_row + (kb / 2) + kh];
-                            const size_t block =
-                                (expert_row_offset + src_n) * blocks_per_row +
-                                (kb + kh * 2) / blocksize;
-                            const float am = (absmax_f32 != nullptr)
-                                ? absmax_f32[block]
-                                : (nested_qmap[absmax_codes[block]] *
-                                       nested_absmax[block / nested_blocksize] +
-                                   nested_offset);
-                            const uint8_t hi = (byte >> 4) & 0x0F;
-                            Bs[col * TK + kh * 2 + 0] = bf16(qmap_slm[hi] * am);
-                            Bs[col * TK + kh * 2 + 1] = bf16(0.0f);
-                        } else {
-                            Bs[col * TK + kh * 2 + 0] = bf16(0.0f);
-                            Bs[col * TK + kh * 2 + 1] = bf16(0.0f);
-                        }
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-                    joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-
-                    auto pA = As.get_multi_ptr<sycl::access::decorated::no>() + (sg_row * TM) * BK;
-                    auto pB = Bs.get_multi_ptr<sycl::access::decorated::no>() + (sg_col * TN) * TK;
-
-                    joint_matrix_load(sg, sub_a, pA, BK);
-                    joint_matrix_load(sg, sub_b, pB, TK);
-                    joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                auto pC_slm = c_slm.get_multi_ptr<sycl::access::decorated::no>() + sg_id * (TM * TN);
-                joint_matrix_store(sg, sub_c, pC_slm, TN, layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int i = lid; i < NUM_SGS * TM * TN; i += WG_SIZE) {
-                    const int s = i / (TM * TN);
-                    const int rem = i % (TM * TN);
-                    const int r = rem / TN;
-                    const int c = rem % TN;
-                    const int sr = s / SG_N;
-                    const int sc = s % SG_N;
-                    const int gm = sr * TM + r;
-                    const int gn = n0 + sc * TN + c;
-                    if (gm < M && gn < N) {
-                        expert_output[static_cast<size_t>(gm) * N + gn] = bf16(c_slm[i]);
-                    }
-                }
-            });
-    });
-}
-
-void moe_gelu_tanh_gate_up_mul_flat(Context& ctx, const bf16* gate_up_out,
-                                    bf16* proj, int rows, int inter_dim) {
-    constexpr float kAlpha = 0.7978845608028654f;
-    const int total = rows * inter_dim;
-    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(total)),
-        [=](sycl::id<1> idx) {
-            const int i = static_cast<int>(idx[0]);
-            const int r = i / inter_dim;
-            const int c = i % inter_dim;
-            const size_t gu_offset = static_cast<size_t>(r) * (2 * inter_dim);
-            const float g = static_cast<float>(gate_up_out[gu_offset + c]);
-            const float u = static_cast<float>(gate_up_out[gu_offset + inter_dim + c]);
-            const float v = kAlpha * (g + 0.044715f * g * g * g);
-            proj[i] = bf16(0.5f * g * (1.0f + sycl::tanh(v)) * u);
-        });
-}
-
 void run_moe_accumulate_gpu(
     Context& ctx,
     const bf16* transfer,
@@ -4019,10 +3274,7 @@ void Bnb4GroupedMoE::forward_batched_gpu(
             "Bnb4GroupedMoE::forward_batched_gpu: buffer too small");
     }
 
-    static const bool grouped_xmx =
-        aila::env::read_flag("AILA_DG_MOE_GROUPED_XMX", false);
-    if (!grouped_xmx) {
-            build_route_layout(expert_ids, expert_weights, tokens, top_k);
+    build_route_layout(expert_ids, expert_weights, tokens, top_k);
         ensure_scratch(ctx, route_max_rows_);
 
         ctx.memcpy_h2d(token_ids_dev.data(), route_token_ids_.data(),
@@ -4090,159 +3342,6 @@ void Bnb4GroupedMoE::forward_batched_gpu(
             static_cast<const int*>(token_ids_dev.data()),
             static_cast<const float*>(transfer_weights_dev_.data()),
             output.data_as<bf16>(), tokens, hidden_, top_k);
-        return;
-    }
-
-    std::map<int, std::vector<std::pair<int, float>>> groups;
-    int max_rows = 0;
-    for (int t = 0; t < tokens; ++t) {
-        for (int k = 0; k < top_k; ++k) {
-            const int idx = t * top_k + k;
-            const int expert = expert_ids[static_cast<size_t>(idx)];
-            auto& list = groups[expert];
-            list.emplace_back(t, expert_weights[static_cast<size_t>(idx)]);
-            max_rows = std::max(max_rows, static_cast<int>(list.size()));
-        }
-    }
-    ensure_scratch(ctx, max_rows);
-
-    std::vector<int> flat_token_ids;
-    flat_token_ids.reserve(static_cast<size_t>(total_rows));
-    std::vector<int> token_transfer_indices(static_cast<size_t>(total_rows));
-    std::vector<float> token_transfer_weights(static_cast<size_t>(total_rows));
-    std::vector<int> token_counts(static_cast<size_t>(tokens), 0);
-
-    std::vector<GroupInfo> group_infos;
-    group_infos.reserve(groups.size());
-
-    int current_offset = 0;
-    for (const auto& [expert, rows] : groups) {
-        int count = static_cast<int>(rows.size());
-        int remaining = count;
-        int chunk_offset = current_offset;
-        while (remaining > 0) {
-            int take = std::min(remaining, 32);
-            group_infos.push_back({expert, chunk_offset, take});
-            chunk_offset += take;
-            remaining -= take;
-        }
-
-        for (const auto& [token, weight] : rows) {
-            int row_idx = static_cast<int>(flat_token_ids.size());
-            flat_token_ids.push_back(token);
-            int k = token_counts[token]++;
-            token_transfer_indices[token * top_k + k] = row_idx;
-            token_transfer_weights[token * top_k + k] = weight;
-        }
-        current_offset += count;
-    }
-
-    if (total_rows > batched_scratch_rows_ ||
-        static_cast<int>(group_infos.size()) > batched_scratch_groups_) {
-        batched_scratch_rows_ = total_rows;
-        batched_scratch_groups_ = static_cast<int>(group_infos.size());
-        batched_gate_up_out_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_, 2 * moe_intermediate_},
-            aila::DType::bf16);
-        batched_proj_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_, moe_intermediate_},
-            aila::DType::bf16);
-        group_infos_dev_ = Tensor::allocate(
-            ctx,
-            {static_cast<int64_t>(batched_scratch_groups_) *
-             static_cast<int64_t>(sizeof(GroupInfo))},
-            aila::DType::u8);
-        transfer_indices_dev_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_}, aila::DType::s32);
-        transfer_weights_dev_ = Tensor::allocate(
-            ctx, {batched_scratch_rows_}, aila::DType::f32);
-    }
-
-    ctx.memcpy_h2d(token_ids_dev.data(), flat_token_ids.data(),
-                   static_cast<size_t>(total_rows) * sizeof(int));
-    ctx.memcpy_h2d(group_infos_dev_.data(), group_infos.data(),
-                   group_infos.size() * sizeof(GroupInfo));
-    ctx.memcpy_h2d(transfer_indices_dev_.data(), token_transfer_indices.data(),
-                   static_cast<size_t>(total_rows) * sizeof(int));
-    ctx.memcpy_h2d(transfer_weights_dev_.data(), token_transfer_weights.data(),
-                   static_cast<size_t>(total_rows) * sizeof(float));
-
-    const bf16* input_ptr = input.data_as<bf16>();
-    bf16* transfer_ptr = transfer.data_as<bf16>();
-    moe_gather_rows_flat(ctx, input_ptr, transfer_ptr,
-                         static_cast<int*>(token_ids_dev.data()),
-                         total_rows, hidden_);
-
-    // 1. Single kernel launch: Grouped Gate+Up GEMM for ALL active experts
-    const int gu_blocksize = gate_up_.ref.quant_state.blocksize;
-    const uint8_t* gu_absmax_codes = gate_up_.ref.quant_state.nested ? gate_up_.ref.absmax->data_as<uint8_t>() : nullptr;
-    const float* gu_absmax_f32 = gate_up_.ref.quant_state.nested ? nullptr : gate_up_.ref.absmax->data_as<float>();
-    const float* gu_nested_absmax = gate_up_.ref.quant_state.nested ? gate_up_.ref.nested_absmax->data_as<float>() : nullptr;
-    const float* gu_nested_qmap = gate_up_.ref.quant_state.nested ? gate_up_.ref.nested_quant_map->data_as<float>() : nullptr;
-
-    run_grouped_moe_gemm_single_launch(
-        ctx,
-        gate_up_.ref.packed_weight->data_as<uint8_t>(),
-        gate_up_.ref.quant_map->data_as<float>(),
-        gu_absmax_codes,
-        gu_absmax_f32,
-        gu_nested_absmax,
-        gu_nested_qmap,
-        gate_up_.ref.quant_state.nested_blocksize,
-        gate_up_.ref.quant_state.nested_offset,
-        transfer_ptr,
-        batched_gate_up_out_.data_as<bf16>(),
-        reinterpret_cast<const GroupInfo*>(group_infos_dev_.data()),
-        static_cast<int>(group_infos.size()),
-        gate_up_in_features_,
-        2 * moe_intermediate_,
-        gu_blocksize,
-        gate_up_rows_per_expert_);
-
-    // 2. Single kernel launch: Flat GELU activation
-    moe_gelu_tanh_gate_up_mul_flat(
-        ctx,
-        batched_gate_up_out_.data_as<bf16>(),
-        batched_proj_.data_as<bf16>(),
-        total_rows,
-        moe_intermediate_);
-
-    // 3. Single kernel launch: Grouped Down GEMM for ALL active experts
-    const int down_blocksize = down_.ref.quant_state.blocksize;
-    const uint8_t* down_absmax_codes = down_.ref.quant_state.nested ? down_.ref.absmax->data_as<uint8_t>() : nullptr;
-    const float* down_absmax_f32 = down_.ref.quant_state.nested ? nullptr : down_.ref.absmax->data_as<float>();
-    const float* down_nested_absmax = down_.ref.quant_state.nested ? down_.ref.nested_absmax->data_as<float>() : nullptr;
-    const float* down_nested_qmap = down_.ref.quant_state.nested ? down_.ref.nested_quant_map->data_as<float>() : nullptr;
-
-    run_grouped_moe_gemm_single_launch(
-        ctx,
-        down_.ref.packed_weight->data_as<uint8_t>(),
-        down_.ref.quant_map->data_as<float>(),
-        down_absmax_codes,
-        down_absmax_f32,
-        down_nested_absmax,
-        down_nested_qmap,
-        down_.ref.quant_state.nested_blocksize,
-        down_.ref.quant_state.nested_offset,
-        batched_proj_.data_as<bf16>(),
-        transfer_ptr,
-        reinterpret_cast<const GroupInfo*>(group_infos_dev_.data()),
-        static_cast<int>(group_infos.size()),
-        down_in_features_,
-        hidden_,
-        down_blocksize,
-        down_rows_per_expert_);
-
-    // 4. Single kernel launch: GPU row accumulation directly into output
-    run_moe_accumulate_gpu(
-        ctx,
-        transfer_ptr,
-        static_cast<const int*>(transfer_indices_dev_.data()),
-        static_cast<const float*>(transfer_weights_dev_.data()),
-        output.data_as<bf16>(),
-        tokens,
-        hidden_,
-        top_k);
 }
 
 void Bnb4GroupedMoE::forward_batched_impl(
@@ -4337,170 +3436,6 @@ void Bnb4GroupedMoE::forward_batched_impl(
     }
 
     output = std::move(acc);
-}
-
-void run_fused_softmax_soft_embed_xmx(
-    Context& ctx,
-    const float* logits_ptr,
-    const float* row_max_ptr,
-    const float* row_inv_sum_ptr,
-    const bf16* embed_weight,
-    bf16* output,
-    int canvas_len, int hidden, int vocab, float embed_scale) {
-    constexpr int BM = 256, BN = 64, BK = 16, TM = 8, TN = 8, TK = 16, SG = 8;
-    constexpr int TILES_PER_SG_M = 4;
-    constexpr int SG_M = 8;
-    constexpr int SG_N = 8;
-    constexpr int NUM_SGS = SG_M * SG_N;
-    constexpr int WG_SIZE = NUM_SGS * SG;
-
-    const int grid_m = (canvas_len + BM - 1) / BM;
-    const int grid_n = (hidden + BN - 1) / BN;
-    const int total_wgs = grid_m * grid_n;
-
-    const bf16* B_ptr = embed_weight;
-    bf16* C_ptr = output;
-    const int M = canvas_len;
-    const int N = hidden;
-    const int K = vocab;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<bf16, 1> As(sycl::range<1>(BM * BK), cgh);
-        sycl::local_accessor<bf16, 1> Bs(sycl::range<1>(BK * BN), cgh);
-        sycl::local_accessor<float, 1> s_row_max(sycl::range<1>(BM), cgh);
-        sycl::local_accessor<float, 1> s_row_inv(sycl::range<1>(BM), cgh);
-        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(NUM_SGS * TM * TN), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / SG_N;
-                const int sg_col = sg_id % SG_N;
-
-                const int bm = wg_idx / grid_n;
-                const int bn = wg_idx % grid_n;
-                const int m0 = bm * BM;
-                const int n0 = bn * BN;
-
-                // Preload row stats into SLM once per WG:
-                for (int i = lid; i < BM; i += WG_SIZE) {
-                    const int gm = m0 + i;
-                    if (gm < M) {
-                        s_row_max[i] = row_max_ptr[gm];
-                        s_row_inv[i] = row_inv_sum_ptr[gm];
-                    } else {
-                        s_row_max[i] = 0.0f;
-                        s_row_inv[i] = 0.0f;
-                    }
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c[TILES_PER_SG_M];
-                #pragma unroll
-                for (int t = 0; t < TILES_PER_SG_M; ++t) {
-                    joint_matrix_fill(sg, sub_c[t], 0.0f);
-                }
-
-                for (int kb = 0; kb < K; kb += BK) {
-                    // Inline Softmax load into As SLM directly from logits_ptr using SLM preloaded stats:
-                    for (int pair_idx = lid; pair_idx < (BM * BK) / 2; pair_idx += WG_SIZE) {
-                        const int r = pair_idx / (BK / 2);
-                        const int c_pair = pair_idx % (BK / 2);
-                        const int c0 = c_pair * 2;
-                        const int c1 = c0 + 1;
-                        const int gm_load = m0 + r;
-                        if (gm_load < M) {
-                            const float r_max = s_row_max[r];
-                            const float r_inv = s_row_inv[r];
-                            bf16 val0 = bf16(0.0f);
-                            bf16 val1 = bf16(0.0f);
-                            if (kb + c0 < K) {
-                                const float l0 = static_cast<float>(bf16(logits_ptr[static_cast<size_t>(gm_load) * K + kb + c0]));
-                                val0 = bf16(sycl::native::exp(l0 - r_max) * r_inv);
-                            }
-                            if (kb + c1 < K) {
-                                const float l1 = static_cast<float>(bf16(logits_ptr[static_cast<size_t>(gm_load) * K + kb + c1]));
-                                val1 = bf16(sycl::native::exp(l1 - r_max) * r_inv);
-                            }
-                            const uint32_t packed_pair = (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&val1)) << 16) |
-                                                         (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&val0)));
-                            reinterpret_cast<uint32_t*>(As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = packed_pair;
-                        } else {
-                            reinterpret_cast<uint32_t*>(As.get_multi_ptr<sycl::access::decorated::no>().get())[pair_idx] = 0;
-                        }
-                    }
-
-                    if (lid < (BN * BK) / 8) {
-                        const int kh = lid / (BN / 8);
-                        const int col8 = lid % (BN / 8);
-                        const int src_n = n0 + col8 * 8;
-                        if (src_n < N && kb + kh < K) {
-                            auto v = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
-                                B_ptr + static_cast<size_t>(kb + kh) * N + src_n);
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                Bs[(col8 * 8 + j) * BK + kh] = v[j];
-                            }
-                        } else {
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                Bs[(col8 * 8 + j) * BK + kh] = bf16(0.0f);
-                            }
-                        }
-                    }
-
-                    // Simulated 2D Block Prefetch: prefetch next [BK, BN] 2D tile of B and [BM, BK] 2D tile of logits
-                    if (kb + BK < K) {
-                        ops::Prefetch2D<bf16, BK, BN>::prefetch(
-                            B_ptr + static_cast<size_t>(kb + BK) * N + n0, N, lid, WG_SIZE);
-                        ops::Prefetch2D<float, BM, BK>::prefetch(
-                            logits_ptr + static_cast<size_t>(m0) * K + kb + BK, K, lid, WG_SIZE);
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-                    auto pB = Bs.get_multi_ptr<sycl::access::decorated::no>() + (sg_col * TN) * BK;
-                    joint_matrix_load(sg, sub_b, pB, BK);
-
-                    #pragma unroll
-                    for (int t = 0; t < TILES_PER_SG_M; ++t) {
-                        joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-                        const int r_offset = (sg_row * TILES_PER_SG_M + t) * TM;
-                        auto pA = As.get_multi_ptr<sycl::access::decorated::no>() + r_offset * BK;
-                        joint_matrix_load(sg, sub_a, pA, BK);
-                        joint_matrix_mad(sg, sub_c[t], sub_a, sub_b, sub_c[t]);
-                    }
-
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                for (int t = 0; t < TILES_PER_SG_M; ++t) {
-                    auto pC_slm = c_slm.get_multi_ptr<sycl::access::decorated::no>() + sg_id * (TM * TN);
-                    joint_matrix_store(sg, sub_c[t], pC_slm, TN, layout::row_major);
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    for (int i = lid; i < NUM_SGS * TM * TN; i += WG_SIZE) {
-                        const int s = i / (TM * TN);
-                        const int rem = i % (TM * TN);
-                        const int r = rem / TN;
-                        const int c = rem % TN;
-                        const int sr = s / SG_N;
-                        const int sc = s % SG_N;
-                        const int gm = m0 + (sr * TILES_PER_SG_M + t) * TM + r;
-                        const int gn = n0 + sc * TN + c;
-                        if (gm < M && gn < N) {
-                            C_ptr[static_cast<size_t>(gm) * N + gn] = bf16(c_slm[i] * embed_scale);
-                        }
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-            });
-    });
 }
 
 Bnb4BitLinear::PrefillDispatchStats Bnb4BitLinear::get_prefill_dispatch_stats() {

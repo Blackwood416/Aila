@@ -13,7 +13,6 @@
 
 
 using bf16 = sycl::ext::oneapi::bfloat16;
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 namespace ops {
 
@@ -69,27 +68,6 @@ inline int round_up(int x, int align) {
 
 int read_env_int_local(const char *name, int default_value) {
   return aila::env::read_int_raw(name, default_value);
-}
-
-bool supports_jm_bf16_f32(const sycl::device &dev, int m, int n, int k) {
-  if (!dev.has(sycl::aspect::ext_intel_matrix)) {
-    return false;
-  }
-
-  using matrix_type = sycl::ext::oneapi::experimental::matrix::matrix_type;
-  using sycl::ext::oneapi::experimental::info::device::matrix_combinations;
-  auto combos = dev.get_info<matrix_combinations>();
-  for (const auto &c : combos) {
-    bool m_ok =
-        (static_cast<int>(c.msize) == 0) || (static_cast<int>(c.msize) == m);
-    if (m_ok && static_cast<int>(c.nsize) == n &&
-        static_cast<int>(c.ksize) == k && c.atype == matrix_type::bf16 &&
-        c.btype == matrix_type::bf16 && c.ctype == matrix_type::fp32 &&
-        c.dtype == matrix_type::fp32) {
-      return true;
-    }
-  }
-  return false;
 }
 
 constexpr int kDecodeExact256Tile = 128;
@@ -442,128 +420,7 @@ inline bool kv_int8_vector_reads() {
   return enabled;
 }
 
-bool kv_int8_dpas_enabled(const sycl::device &dev) {
-  static const bool requested = aila::env::read_flag("AILA_KV_QUANT_DPAS", false);
-  if (!requested) return false;
-  auto supports = [](const sycl::device &device) {
-    if (!device.has(sycl::aspect::ext_intel_matrix)) return false;
-    using sycl::ext::oneapi::experimental::info::device::matrix_combinations;
-    for (const auto &c : device.get_info<matrix_combinations>()) {
-      if ((c.msize == 0 || c.msize == 1) && c.nsize == 8 && c.ksize == 32 &&
-          c.atype == matrix_type::sint8 && c.btype == matrix_type::sint8 &&
-          c.ctype == matrix_type::sint32 && c.dtype == matrix_type::sint32)
-        return true;
-    }
-    return false;
-  };
-  static thread_local sycl::device cached_device = dev;
-  static thread_local bool supported = supports(dev);
-  if (cached_device != dev) {
-    cached_device = dev;
-    supported = supports(dev);
-  }
-  return supported;
-}
-
-void attention_decode_int8_dpas_partials(
-    Context &ctx, const bf16 *q, const int8_t *k, const int8_t *v,
-    const float *ks, const float *vs, float *partials, int num_heads,
-    int heads_per_kv, int max_seq_len, int max_tiles, int tail_start,
-    int effective_len) {
-  constexpr int dim = 256, tile = kDecodeExact256Tile, wg = kDecodeExact256TileWg;
-  constexpr int sg_size = 8, bk = 32;
-  const int num_tiles = (effective_len + tile - 1) / tile;
-  ctx.queue().submit([&](sycl::handler &cgh) {
-    sycl::local_accessor<float, 1> qc(dim, cgh);
-    sycl::local_accessor<int8_t, 1> q8(dim, cgh), qr8(dim, cgh);
-    sycl::local_accessor<int32_t, 1> dots(2 * tile, cgh);
-    sycl::local_accessor<float, 1> logits(tile, cgh), stats(2, cgh);
-    cgh.parallel_for(sycl::nd_range<1>(num_heads * num_tiles * wg, wg),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-          const int head = item.get_group(0) / num_tiles;
-          const int tile_start = (item.get_group(0) % num_tiles) * tile;
-          const int len = sycl::min(tile, effective_len - tile_start);
-          const int lid = item.get_local_id(0), kv_head = head / heads_per_kv;
-          const size_t cache_base = size_t(kv_head) * max_seq_len;
-          float *partial = partials + (head * max_tiles + item.get_group(0) % num_tiles) *
-              kDecodeExact256PartialStride;
-          float amax = 0.0f;
-          for (int d = lid; d < dim; d += wg) {
-            qc[d] = float(q[head * dim + d]);
-            amax = sycl::fmax(amax, sycl::fabs(qc[d]));
-          }
-          amax = sycl::reduce_over_group(item.get_group(), amax, sycl::maximum<float>());
-          const float qs = amax / 127.0f, qi = qs > 0.0f ? 1.0f / qs : 0.0f;
-          float rmax = 0.0f;
-          for (int d = lid; d < dim; d += wg) {
-            q8[d] = int8_t(sycl::rint(sycl::clamp(qc[d] * qi, -127.0f, 127.0f)));
-            rmax = sycl::fmax(rmax, sycl::fabs(qc[d] - float(q8[d]) * qs));
-          }
-          rmax = sycl::reduce_over_group(item.get_group(), rmax, sycl::maximum<float>());
-          const float rs = rmax / 127.0f, ri = rs > 0.0f ? 1.0f / rs : 0.0f;
-          for (int d = lid; d < dim; d += wg) {
-            qr8[d] = int8_t(sycl::rint(sycl::clamp((qc[d] - float(q8[d]) * qs) * ri,
-                                                -127.0f, 127.0f)));
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-          auto sg = item.get_sub_group();
-          const int t0 = int(sg.get_group_linear_id()) * sg_size;
-          float score = -1e30f;
-          // One SG8 owns one N8 chunk and a distinct result slice. A short
-          // chunk uses scalar QK so matrix loads never cross the live KV end.
-          if (t0 + sg_size <= len) {
-            joint_matrix<sycl::sub_group, int8_t, use::a, 1, bk, layout::row_major> a;
-            joint_matrix<sycl::sub_group, int8_t, use::b, bk, sg_size, layout::col_major> b;
-            joint_matrix<sycl::sub_group, int32_t, use::accumulator, 1, sg_size> base, resid;
-            joint_matrix_fill(sg, base, int32_t(0));
-            joint_matrix_fill(sg, resid, int32_t(0));
-            const int8_t *kt = k + (cache_base + tail_start + tile_start + t0) * dim;
-            for (int d = 0; d < dim; d += bk) {
-              joint_matrix_load(sg, b, sycl::address_space_cast<
-                  sycl::access::address_space::global_space, sycl::access::decorated::no>(kt + d), dim);
-              joint_matrix_load(sg, a, q8.get_multi_ptr<sycl::access::decorated::no>() + d, dim);
-              joint_matrix_mad(sg, base, a, b, base);
-              joint_matrix_load(sg, a, qr8.get_multi_ptr<sycl::access::decorated::no>() + d, dim);
-              joint_matrix_mad(sg, resid, a, b, resid);
-            }
-            auto dp = dots.get_multi_ptr<sycl::access::decorated::no>();
-            joint_matrix_store(sg, base, dp + t0, sg_size, layout::row_major);
-            joint_matrix_store(sg, resid, dp + tile + t0, sg_size, layout::row_major);
-            sycl::group_barrier(sg);
-            score = (float(dots[lid]) * qs + float(dots[tile + lid]) * rs) *
-                ks[cache_base + tail_start + tile_start + lid] * (1.0f / 16.0f);
-          } else if (lid < len) {
-            const size_t row = cache_base + tail_start + tile_start + lid;
-            score = 0.0f;
-            for (int d = 0; d < dim; ++d) score += qc[d] * (float(k[row * dim + d]) * ks[row]);
-            score *= 1.0f / 16.0f;
-          }
-          logits[lid] = score;
-          const float tile_max = sycl::reduce_over_group(item.get_group(), score, sycl::maximum<float>());
-          if (lid == 0) stats[0] = tile_max;
-          item.barrier(sycl::access::fence_space::local_space);
-          const float p = lid < len ? sycl::native::exp(logits[lid] - stats[0]) : 0.0f;
-          logits[lid] = p;
-          const float tile_sum = sycl::reduce_over_group(item.get_group(), p, sycl::plus<float>());
-          if (lid == 0) {
-            partial[0] = tile_max;
-            partial[1] = tile_sum;
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-          float lo = 0.0f, hi = 0.0f;
-          for (int t = 0; t < len; ++t) {
-            const size_t row = cache_base + tail_start + tile_start + t;
-            const float s = vs[row], prob = logits[t];
-            lo += prob * (float(v[row * dim + lid]) * s);
-            hi += prob * (float(v[row * dim + lid + wg]) * s);
-          }
-          partial[kDecodeExact256PartialAccOffset + lid] = lo;
-          partial[kDecodeExact256PartialAccOffset + lid + wg] = hi;
-        });
-  });
-}
-
-template <int Quantized, bool Dpas = false>
+template <int Quantized>
 void attention_decode_exact_head256_partial_merge_impl(
     Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache, Tensor &output,
     Tensor &partials_buf, int num_heads, int num_kv_heads, int tail_start,
@@ -622,11 +479,6 @@ void attention_decode_exact_head256_partial_merge_impl(
   const bool kv_grouped_order = kv_grouped_order_cached;
 
   // Phase 1: compute per-tile exact softmax stats and exp-weighted V partials.
-  if constexpr (Dpas) {
-    attention_decode_int8_dpas_partials(ctx, q_ptr, static_cast<const int8_t *>(k_ptr),
-        static_cast<const int8_t *>(v_ptr), k_scale, v_scale, partials_ptr,
-        num_heads, heads_per_kv, max_seq_len, max_tiles, tail_start, effective_len);
-  } else {
   ctx.queue().submit([&](sycl::handler &cgh) {
     sycl::local_accessor<float, 1> q_cache(sycl::range<1>(head_dim), cgh);
     sycl::local_accessor<float, 1> logits(sycl::range<1>(tile_t), cgh);
@@ -832,8 +684,6 @@ void attention_decode_exact_head256_partial_merge_impl(
           }
         });
   });
-
-  }
 
   // Phase 2: merge per-tile statistics and partial outputs exactly.
   ctx.queue().submit([&](sycl::handler &cgh) {
@@ -1312,20 +1162,9 @@ void attention_decode_exact_head256_partial_merge(
   if (fmt == kKvFmtInt8 && (!k_scale_ptr || !v_scale_ptr)) {
     throw std::invalid_argument("attention_decode(exact256): int8 KV cache requires k_scale/v_scale");
   }
-  // The int8 DPAS partials kernel is only the default classifier when the shape
-  // allows it (no routing, no window/sink) and the env asks for it; the pair2
-  // branch must not shadow it, because DPAS changes the accumulation grouping.
-  const bool int8_dpas_path =
-      fmt == kKvFmtInt8 && !active_indices && !active_blocks && sink_len == 0 &&
-      kv_int8_dpas_enabled(ctx.queue().get_device());
-  // AILA_ATTN_KVREUSE=pair2 opt-in head-pair K/V reuse: bf16, and int8 wherever
-  // the default classifier is not the DPAS kernel. A head count that cannot be
-  // paired inside one kv-head keeps the default path and reports that once.
-  // kv_reuse_len_ok carries the length gate, which the caller decides from the
-  // attended length (effective_len) it derived from cached_len.
+  // AILA_ATTN_KVREUSE=pair2 opt-in head-pair K/V reuse: bf16 and int8.
   if (attn_kv_reuse_pair2()) {
-    const bool fmt_ok =
-        fmt == kKvFmtBf16 || (fmt == kKvFmtInt8 && !int8_dpas_path);
+    const bool fmt_ok = (fmt == kKvFmtBf16 || fmt == kKvFmtInt8);
     const bool heads_ok = fmt_ok && num_kv_heads > 0 &&
         num_heads % 2 == 0 && (num_heads / num_kv_heads) % 2 == 0;
     const bool eligible = kv_reuse_len_ok && heads_ok;
@@ -1373,12 +1212,7 @@ void attention_decode_exact_head256_partial_merge(
         tail_start, sink_len, effective_len, gate_ptr, active_indices,
         active_blocks, num_active_blocks, k_scale_ptr, v_scale_ptr);
   };
-  if (int8_dpas_path) {
-    attention_decode_exact_head256_partial_merge_impl<kKvFmtInt8, true>(
-        ctx, q, k_cache, v_cache, output, partials_buf, num_heads, num_kv_heads,
-        tail_start, sink_len, effective_len, gate_ptr, active_indices,
-        active_blocks, num_active_blocks, k_scale_ptr, v_scale_ptr);
-  } else if (fmt == kKvFmtInt8) run(std::integral_constant<int, kKvFmtInt8>{});
+  if (fmt == kKvFmtInt8) run(std::integral_constant<int, kKvFmtInt8>{});
   else if (fmt == kKvFmtFp8) run(std::integral_constant<int, kKvFmtFp8>{});
   else run(std::integral_constant<int, kKvFmtBf16>{});
 }
@@ -2161,187 +1995,6 @@ void attention_decode_exact_head128_partial_merge(
   else run(std::integral_constant<int, kKvFmtBf16>{});
 }
 
-template <int TM, int TN, int TK, int SG>
-void attention_decode_joint_matrix_tiled(Context &ctx, Tensor &q,
-                                         Tensor &k_cache, Tensor &v_cache,
-                                         Tensor &output, Tensor &scores_buf,
-                                         int num_heads, int num_kv_heads,
-                                         int head_dim, int cached_len,
-                                         int attn_start, int wg_size,
-                                         const bf16 *gate_ptr = nullptr) {
-  bf16 *q_ptr = static_cast<bf16 *>(q.data());
-  bf16 *k_ptr = static_cast<bf16 *>(k_cache.data());
-  bf16 *v_ptr = static_cast<bf16 *>(v_cache.data());
-  bf16 *o_ptr = static_cast<bf16 *>(output.data());
-  float *scores_ptr = static_cast<float *>(scores_buf.data());
-
-  int heads_per_kv = num_heads / num_kv_heads;
-  float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
-  int max_seq_len = static_cast<int>(k_cache.shape(1));
-  int effective_len = cached_len - attn_start;
-  int num_tiles = (effective_len + TN - 1) / TN;
-  int padded_cached_len = round_up(effective_len, 32);
-
-  // Phase 1: QK^T via joint_matrix (writes unnormalized logits)
-  // Q (head_dim=256 bf16 = 512 bytes) fits entirely in SLM.  Pre-load
-  // it once so the inner JM loop runs without barriers — the XMX engine
-  // can pipeline K-cache global loads with the previous MAD.
-  const int q_slm_size = head_dim;
-  ctx.queue().submit([&](sycl::handler &cgh) {
-    sycl::local_accessor<bf16, 1> q_slm(sycl::range<1>(q_slm_size), cgh);
-    sycl::local_accessor<float, 1> c_local(sycl::range<1>(TM * TN), cgh);
-
-    cgh.parallel_for(
-        sycl::nd_range<1>(num_heads * num_tiles * SG, SG),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-          auto sg = item.get_sub_group();
-          int group = item.get_group(0);
-          int head = group / num_tiles;
-          int tile = group % num_tiles;
-          int t0 = tile * TN;
-          int lid = item.get_local_id(0);
-          int kv_head = head / heads_per_kv;
-
-          joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major>
-              sub_a;
-          joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major>
-              sub_b;
-          joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-          joint_matrix_fill(sg, sub_c, 0.0f);
-
-          const bf16 *q_head = q_ptr + head * head_dim;
-          const bf16 *k_head_tile =
-              k_ptr + kv_head * max_seq_len * head_dim +
-              (attn_start + t0) * head_dim;
-
-          // Load entire Q vector into SLM once (256 bf16 = 512 bytes).
-          for (int i = lid; i < head_dim; i += SG)
-            q_slm[i] = q_head[i];
-          item.barrier(sycl::access::fence_space::local_space);
-
-          for (int kb = 0; kb < head_dim; kb += TK) {
-            auto a_ptr = q_slm.get_multi_ptr<sycl::access::decorated::no>();
-            auto b_ptr = sycl::address_space_cast<
-                sycl::access::address_space::global_space,
-                sycl::access::decorated::no>(k_head_tile + kb);
-            joint_matrix_load(sg, sub_a, a_ptr + kb, TK);
-            joint_matrix_load(sg, sub_b, b_ptr, head_dim);
-            joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-          }
-
-          auto c_ptr = c_local.get_multi_ptr<sycl::access::decorated::no>();
-          joint_matrix_store(sg, sub_c, c_ptr, TN, layout::row_major);
-          item.barrier(sycl::access::fence_space::local_space);
-
-          if (lid < TN) {
-            int t = t0 + lid;
-            if (t < effective_len) {
-              int cache_t = attn_start + t;
-              scores_ptr[head * max_seq_len + cache_t] = c_local[lid] * scale;
-            }
-          }
-        });
-  });
-
-  // Phase 2: softmax + V accumulation
-  ctx.queue().submit([&](sycl::handler &cgh) {
-    sycl::local_accessor<float, 1> shared(sycl::range<1>(padded_cached_len),
-                                          cgh);
-
-    cgh.parallel_for(
-        sycl::nd_range<1>(num_heads * wg_size, wg_size),
-        [=](sycl::nd_item<1> item) {
-          int head = item.get_group(0);
-          int lid = item.get_local_id(0);
-          int kv_head = head / heads_per_kv;
-          float *row = scores_ptr + head * max_seq_len;
-
-          for (int t = lid; t < effective_len; t += wg_size) {
-            int cache_t = attn_start + t;
-            shared[t] = row[cache_t];
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-
-          float max_val = -1e30f;
-          for (int t = lid; t < effective_len; t += wg_size) {
-            max_val = sycl::fmax(max_val, shared[t]);
-          }
-          max_val = sycl::reduce_over_group(item.get_group(), max_val,
-                                            sycl::maximum<float>());
-
-          float sum_val = 0.0f;
-          for (int t = lid; t < effective_len; t += wg_size) {
-            float e = sycl::native::exp(shared[t] - max_val);
-            shared[t] = e;
-            sum_val += e;
-          }
-          sum_val = sycl::reduce_over_group(item.get_group(), sum_val,
-                                            sycl::plus<float>());
-
-          for (int t = lid; t < effective_len; t += wg_size) {
-            float p = shared[t] / sum_val;
-            shared[t] = p;
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-
-          // V accumulation: work-items 0..(head_dim/8-1) each handle 8
-          // output dims with vec8 loads — coalesces V reads and shares
-          // the probability across 8 dot products, cutting SLM reads 8×.
-          using vec8 = sycl::vec<bf16, 8>;
-          const int kv_cache_offset = kv_head * max_seq_len * head_dim;
-          if (lid * 8 < head_dim) {
-            float acc[8] = {};
-            for (int t = 0; t < effective_len; t++) {
-              int cache_t = attn_start + t;
-              float p = shared[t];
-              const vec8 v_row = *reinterpret_cast<const vec8*>(
-                  v_ptr + kv_cache_offset + cache_t * head_dim + lid * 8);
-              acc[0] += p * static_cast<float>(v_row[0]);
-              acc[1] += p * static_cast<float>(v_row[1]);
-              acc[2] += p * static_cast<float>(v_row[2]);
-              acc[3] += p * static_cast<float>(v_row[3]);
-              acc[4] += p * static_cast<float>(v_row[4]);
-              acc[5] += p * static_cast<float>(v_row[5]);
-              acc[6] += p * static_cast<float>(v_row[6]);
-              acc[7] += p * static_cast<float>(v_row[7]);
-            }
-            for (int k = 0; k < 8; k++) {
-              float val = static_cast<float>(bf16(acc[k]));
-              if (gate_ptr != nullptr) {
-                float g_v = static_cast<float>(gate_ptr[head * head_dim + lid * 8 + k]);
-                float s = 1.0f / (1.0f + sycl::native::exp(-g_v));
-                val = static_cast<float>(bf16(val * s));
-              }
-              o_ptr[head * head_dim + lid * 8 + k] = bf16(val);
-            }
-          }
-        });
-  });
-}
-
-void attention_decode_joint_matrix(Context &ctx, Tensor &q, Tensor &k_cache,
-                                   Tensor &v_cache, Tensor &output,
-                                   Tensor &scores_buf, int num_heads,
-                                   int num_kv_heads, int head_dim,
-                                   int cached_len, int attn_start, int tile_id,
-                                   int wg_size,
-                                   const Tensor *gate_buf = nullptr) {
-  const bf16 *gate_ptr = gate_buf && gate_buf->valid() ? gate_buf->data_as<bf16>() : nullptr;
-  if (tile_id == 2) {
-    attention_decode_joint_matrix_tiled<8, 8, 16, 8>(
-        ctx, q, k_cache, v_cache, output, scores_buf, num_heads, num_kv_heads,
-        head_dim, cached_len, attn_start, wg_size, gate_ptr);
-  } else if (tile_id == 1) {
-    attention_decode_joint_matrix_tiled<32, 32, 16, 16>(
-        ctx, q, k_cache, v_cache, output, scores_buf, num_heads, num_kv_heads,
-        head_dim, cached_len, attn_start, wg_size, gate_ptr);
-  } else {
-    attention_decode_joint_matrix_tiled<1, 8, 16, 8>(
-        ctx, q, k_cache, v_cache, output, scores_buf, num_heads, num_kv_heads,
-        head_dim, cached_len, attn_start, wg_size, gate_ptr);
-  }
-}
-
 // Multi-row baseline decode attention. One work-group per (sequence, head).
 // Each row keeps the single-row body verbatim, including the vec8 K dot, the
 // reduce_over_group order and the V accumulation loop, so a row output equals
@@ -2452,142 +2105,6 @@ void attention_decode_rows_baseline_impl(
               o_row[d] = bf16(acc);
             }
           });
-  });
-}
-
-// Multi-row fused Joint-Matrix decode attention for head_dim 128 below 128 tokens.
-// One work-group per (sequence, head). Since context length is < 128 tokens (max 128 floats = 512 bytes),
-// all intermediate logits fit in local accessor (SLM) without touching global scores_buf.
-template <int TM = 1, int TN = 8, int TK = 16, int SG = 8, int WG = 128>
-void attention_decode_rows_joint_matrix_impl(
-    Context &ctx, Tensor &q, int q_row_stride, Tensor &output,
-    const DecodeRowGeometry *rows, int row_count,
-    int num_heads, int num_kv_heads, int head_dim) {
-  const int o_row_stride = num_heads * head_dim;
-  const bf16 *q_ptr = static_cast<const bf16 *>(q.data());
-  bf16 *o_ptr = static_cast<bf16 *>(output.data());
-
-  const int heads_per_kv = num_heads / num_kv_heads;
-  const int max_seq_len = static_cast<int>(rows[0].k_cache->shape(1));
-  const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
-
-  const void *k_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
-  const void *v_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
-  int cached_lens[4] = {0, 0, 0, 0};
-  for (int r = 0; r < row_count; ++r) {
-    k_ptrs[r] = rows[r].k_cache->data();
-    v_ptrs[r] = rows[r].v_cache->data();
-    cached_lens[r] = rows[r].cached_len;
-  }
-
-  constexpr int num_sgs = WG / SG;
-
-  ctx.queue().submit([&](sycl::handler &cgh) {
-    sycl::local_accessor<bf16, 1> q_slm(sycl::range<1>(head_dim), cgh);
-    sycl::local_accessor<float, 1> scores_slm(sycl::range<1>(128), cgh);
-    sycl::local_accessor<float, 1> c_local(sycl::range<1>(num_sgs * TN), cgh);
-
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            static_cast<size_t>(row_count) * static_cast<size_t>(num_heads) * WG, WG),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-          auto sg = item.get_sub_group();
-          const int group = static_cast<int>(item.get_group(0));
-          const int sequence = group / num_heads;
-          const int head = group % num_heads;
-          const int lid = static_cast<int>(item.get_local_id(0));
-          const int sg_id = lid / SG;
-          const int sg_lid = static_cast<int>(sg.get_local_linear_id());
-          const int kv_head = head / heads_per_kv;
-          const int effective_len = cached_lens[sequence];
-
-          bf16 *o_head = o_ptr +
-              static_cast<size_t>(sequence) * o_row_stride + head * head_dim;
-
-          if (effective_len <= 0) {
-            if (lid * 8 < head_dim) {
-              for (int k = 0; k < 8; ++k) o_head[lid * 8 + k] = bf16(0.0f);
-            }
-            return;
-          }
-
-          const bf16 *q_head = q_ptr +
-              static_cast<size_t>(sequence) * q_row_stride + head * head_dim;
-          const bf16 *k_head = static_cast<const bf16 *>(k_ptrs[sequence]) +
-              static_cast<size_t>(kv_head) * max_seq_len * head_dim;
-          const bf16 *v_head = static_cast<const bf16 *>(v_ptrs[sequence]) +
-              static_cast<size_t>(kv_head) * max_seq_len * head_dim;
-
-          // Cooperative Q load into SLM
-          for (int d = lid; d < head_dim; d += WG) {
-            q_slm[d] = q_head[d];
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-
-          // Phase 1: Joint-Matrix QK^T
-          const int num_tiles = (effective_len + TN - 1) / TN;
-          for (int tile = sg_id; tile < num_tiles; tile += num_sgs) {
-            const int t0 = tile * TN;
-            const bf16 *k_tile = k_head + t0 * head_dim;
-
-            joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> sub_a;
-            joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::col_major> sub_b;
-            joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-            joint_matrix_fill(sg, sub_c, 0.0f);
-
-            for (int kb = 0; kb < head_dim; kb += TK) {
-              auto a_ptr = q_slm.get_multi_ptr<sycl::access::decorated::no>();
-              auto b_ptr = sycl::address_space_cast<
-                  sycl::access::address_space::global_space,
-                  sycl::access::decorated::no>(k_tile + kb);
-              joint_matrix_load(sg, sub_a, a_ptr + kb, TK);
-              joint_matrix_load(sg, sub_b, b_ptr, head_dim);
-              joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
-            }
-
-            auto c_ptr = c_local.get_multi_ptr<sycl::access::decorated::no>();
-            joint_matrix_store(sg, sub_c, c_ptr + sg_id * TN, TN, layout::row_major);
-            sycl::group_barrier(sg);
-
-            if (sg_lid < TN) {
-              const int t = t0 + sg_lid;
-              if (t < effective_len && t < 128) {
-                scores_slm[t] = c_local[sg_id * TN + sg_lid] * scale;
-              }
-            }
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-
-          // Phase 2: Softmax
-          float max_val = -1.0e38f;
-          for (int t = lid; t < effective_len; t += WG) {
-            max_val = sycl::fmax(max_val, scores_slm[t]);
-          }
-          max_val = sycl::reduce_over_group(item.get_group(), max_val, sycl::maximum<float>());
-
-          float sum_val = 0.0f;
-          for (int t = lid; t < effective_len; t += WG) {
-            const float e = sycl::native::exp(scores_slm[t] - max_val);
-            scores_slm[t] = e;
-            sum_val += e;
-          }
-          sum_val = sycl::reduce_over_group(item.get_group(), sum_val, sycl::plus<float>());
-
-          for (int t = lid; t < effective_len; t += WG) {
-            scores_slm[t] = scores_slm[t] / sum_val;
-          }
-          item.barrier(sycl::access::fence_space::local_space);
-
-          // Phase 3: V Accumulation across all 128 work-items (1 dim per lane,
-          // coalesced across subgroups with identical t-loop reduction order).
-          if (lid < head_dim) {
-            float acc = 0.0f;
-            for (int t = 0; t < effective_len; ++t) {
-              acc += scores_slm[t] * static_cast<float>(v_head[t * head_dim + lid]);
-            }
-            o_head[lid] = bf16(acc);
-          }
-        });
   });
 }
 
@@ -2991,32 +2508,17 @@ void attention_decode_exact_head256_block_native_graph_token_cache(
 // SYCL Kernel: Attention Decode (seq_len=1, GQA)
 // ============================================================
 
-constexpr int JM0_M = 1;
-constexpr int JM0_N = 8;
-constexpr int JM0_K = 16;
-constexpr int JM1_M = 32;
-constexpr int JM1_N = 32;
-constexpr int JM1_K = 16;
-constexpr int JM2_M = 8;
-constexpr int JM2_N = 8;
-constexpr int JM2_K = 16;
-
-struct JmDecodeConfig {
-  bool allow_jm = false;
-  int jm_tile_id = -1;
-  int jm_mode = -1;
-  int jm_supported = -1;
+struct DecodeAttnConfig {
   int decode_wg = 512;
   int decode_window = 0;
   int decode_window_start = 512;
   int decode_sink = 0;
 };
 
-const JmDecodeConfig& get_jm_decode_config(const sycl::device &dev) {
-  static JmDecodeConfig cfg;
+const DecodeAttnConfig& get_decode_attn_config() {
+  static DecodeAttnConfig cfg;
   static bool initialized = false;
   if (!initialized) {
-    cfg.jm_mode = read_env_int_local("AILA_ATTN_JM", 1);
     cfg.decode_wg = read_env_int_local("AILA_ATTN_DECODE_WG", 512);
     if (cfg.decode_wg <= 0) cfg.decode_wg = 512;
     cfg.decode_window = read_env_int_local("AILA_ATTN_DECODE_WINDOW", 0);
@@ -3025,23 +2527,6 @@ const JmDecodeConfig& get_jm_decode_config(const sycl::device &dev) {
     if (cfg.decode_window_start < 0) cfg.decode_window_start = std::max(512, cfg.decode_window);
     cfg.decode_sink = read_env_int_local("AILA_ATTN_DECODE_SINK", -1);
     if (cfg.decode_sink < 0) cfg.decode_sink = 0;
-
-    bool s0 = supports_jm_bf16_f32(dev, JM0_M, JM0_N, JM0_K);
-    bool s1 = supports_jm_bf16_f32(dev, JM1_M, JM1_N, JM1_K);
-    bool s2 = supports_jm_bf16_f32(dev, JM2_M, JM2_N, JM2_K);
-    cfg.jm_supported = (s0 || s1 || s2) ? 1 : 0;
-
-    int force_tile = read_env_int_local("AILA_ATTN_JM_TILE", -1);
-    if (force_tile == 2 && s2) cfg.jm_tile_id = 2;
-    else if (force_tile == 1 && s1) cfg.jm_tile_id = 1;
-    else if (force_tile == 0 && s0) cfg.jm_tile_id = 0;
-    else if (s0) cfg.jm_tile_id = 0;
-    else if (s2) cfg.jm_tile_id = 2;
-    else if (s1) cfg.jm_tile_id = 1;
-    else cfg.jm_tile_id = -1;
-
-    cfg.allow_jm = (cfg.jm_tile_id >= 0) &&
-        (cfg.jm_mode == 2 || (cfg.jm_mode == 1 && cfg.jm_supported == 1));
     initialized = true;
   }
   return cfg;
@@ -3058,30 +2543,21 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
                       int num_active_blocks,
                       const Tensor *k_scale,
                       const Tensor *v_scale) {
-  static bool jm_log_once = false;
-  const auto &jm_cfg = get_jm_decode_config(ctx.queue().get_device());
-  bool allow_jm = jm_cfg.allow_jm;
-  int jm_mode = jm_cfg.jm_mode;
-  int jm_supported = jm_cfg.jm_supported;
-  int jm_tile_id = jm_cfg.jm_tile_id;
-  int decode_wg = jm_cfg.decode_wg;
-  int decode_window = jm_cfg.decode_window;
-  int decode_window_start = jm_cfg.decode_window_start;
-  int decode_sink = jm_cfg.decode_sink;
-  const int kv_fmt = kv_cache_format_of(k_cache);
+  const auto &attn_cfg = get_decode_attn_config();
+  int decode_wg = attn_cfg.decode_wg;
+  int decode_window = attn_cfg.decode_window;
+  int decode_window_start = attn_cfg.decode_window_start;
+  int decode_sink = attn_cfg.decode_sink;
 
   int effective_len = cached_len;
   int tail_start = 0;
   int sink_len = 0;
-  bool contiguous_mode = true;
 
   if (active_blocks != nullptr && num_active_blocks > 0) {
     const int tail_len = cached_len - (cached_len / 4) * 4;
     effective_len = num_active_blocks * 4 + tail_len;
-    contiguous_mode = false;
   } else if (active_indices != nullptr && num_active_tokens > 0) {
     effective_len = num_active_tokens;
-    contiguous_mode = false;
   } else {
     bool apply_window = (decode_window > 0 && cached_len > decode_window_start);
     int effective_window = cached_len;
@@ -3100,49 +2576,9 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
       sink_len = 0;
       effective_len = cached_len;
     }
-    contiguous_mode = (sink_len == 0);
-  }
-  int attn_start = tail_start;
-
-  if (!jm_log_once && jm_mode > 0) {
-    const char* status;
-    if (allow_jm) {
-      status = "-> enabled";
-    } else if (jm_tile_id < 0 && jm_supported == 0) {
-      status = "-> disabled (no compatible joint_matrix tile on this device)";
-    } else {
-      status = "-> fallback baseline";
-    }
-    AILA_LOG_DEBUG("[JM] mode=%d, supported=%d, tile_id=%d, decode_wg=%d, decode_window=%d, decode_window_start=%d, decode_sink=%d %s",
-                  jm_mode, jm_supported, jm_tile_id, decode_wg, decode_window,
-                  decode_window_start, decode_sink, status);
-    jm_log_once = true;
-  }
-  if (head_dim == 128 && cached_len > 0 && effective_len >= kDecodeExact128MinLen &&
-      exact_partials_buf && exact_partials_buf->valid() && !active_indices && !active_blocks) {
-    attention_decode_exact_head128_partial_merge(
-        ctx, q, k_cache, v_cache, output, *exact_partials_buf, num_heads,
-        num_kv_heads, tail_start, sink_len, effective_len, gate_buf, k_scale, v_scale);
-    return;
   }
 
-  // S0: the joint-matrix decode kernel reads a bf16 cache only. Quantized
-  // caches must take the baseline path, which dequantizes per element. The
-  // multi-row entry point already applies the same guard.
-  if (allow_jm && kv_fmt == kKvFmtBf16 && contiguous_mode && head_dim == 128 &&
-      cached_len > 0 && !active_indices && !active_blocks) {
-    if (cached_len < kDecodeExact128MinLen && attn_start == 0 && !gate_buf) {
-      DecodeRowGeometry single_row{&k_cache, &v_cache, cached_len};
-      attention_decode_rows_joint_matrix_impl(
-          ctx, q, num_heads * head_dim, output, &single_row, 1,
-          num_heads, num_kv_heads, head_dim);
-      return;
-    }
-    attention_decode_joint_matrix(ctx, q, k_cache, v_cache, output, scores_buf,
-                                  num_heads, num_kv_heads, head_dim, cached_len,
-                                  attn_start, jm_tile_id, decode_wg, gate_buf);
-    return;
-  }
+  const int kv_fmt = kv_cache_format_of(k_cache);
 
   if (head_dim == 256 && cached_len > 0 && effective_len >= kDecodeExact256MinLen &&
       exact_partials_buf && exact_partials_buf->valid()) {
@@ -3159,6 +2595,43 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
         ctx, q, k_cache, v_cache, output, *exact_partials_buf, num_heads,
         num_kv_heads, tail_start, sink_len, effective_len, gate_buf, active_indices,
         active_blocks, num_active_blocks, k_scale, v_scale, kv_reuse_len_ok);
+    return;
+  }
+
+  // Standard contiguous BF16 KV decode -> Aurex SDPA_ORDER=1 kernel.
+  if (kv_fmt == kKvFmtBf16 && cached_len > 0 &&
+      tail_start == 0 && sink_len == 0 &&
+      !active_indices && !active_blocks) {
+    const int max_seq_len = static_cast<int>(k_cache.shape(1));
+    const auto q_view = aurex::TensorView::make_2d(
+        q.data(), 1, static_cast<int64_t>(num_heads) * head_dim, aurex::DType::BF16);
+    const auto k_view = aurex::TensorView::make_3d(
+        k_cache.data(), num_kv_heads, max_seq_len, head_dim, aurex::DType::BF16);
+    const auto v_view = aurex::TensorView::make_3d(
+        v_cache.data(), num_kv_heads, max_seq_len, head_dim, aurex::DType::BF16);
+    const auto o_view = aurex::TensorView::make_2d(
+        output.data(), 1, static_cast<int64_t>(num_heads) * head_dim, aurex::DType::BF16);
+    aurex::sdpa_decode_bf16(ctx.aurex(), q_view, k_view, v_view, o_view,
+                            num_heads, num_kv_heads, cached_len, max_seq_len, 0.0f);
+    if (gate_buf && gate_buf->valid()) {
+      const int n = num_heads * head_dim;
+      bf16 *o_ptr = output.data_as<bf16>();
+      const bf16 *g_ptr = gate_buf->data_as<bf16>();
+      ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const float v = static_cast<float>(o_ptr[i]);
+        const float g = static_cast<float>(g_ptr[i]);
+        o_ptr[i] = bf16(v * (1.0f / (1.0f + sycl::native::exp(-g))));
+      });
+    }
+    return;
+  }
+
+  if (head_dim == 128 && cached_len > 0 && effective_len >= kDecodeExact128MinLen &&
+      exact_partials_buf && exact_partials_buf->valid() && !active_indices && !active_blocks) {
+    attention_decode_exact_head128_partial_merge(
+        ctx, q, k_cache, v_cache, output, *exact_partials_buf, num_heads,
+        num_kv_heads, tail_start, sink_len, effective_len, gate_buf, k_scale, v_scale);
     return;
   }
 
@@ -3258,17 +2731,17 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
     }
   };
 
-  // Without a window or sink, the single-row dispatcher picks the head_dim 256
-  // exact merge exactly when the partials region is usable and the row has
-  // reached the threshold; every other head_dim 256 row is baseline.
-  bool all_baseline = rows_eligible && head_dim == 256;
+  // Without a window or sink, the single-row dispatcher picks the exact merge
+  // when the partials region is usable and the row has reached the threshold;
+  // every other row takes baseline.
+  const int merge_min_len =
+      (head_dim == 128) ? kDecodeExact128MinLen : kDecodeExact256MinLen;
+  bool all_baseline = rows_eligible && (head_dim == 128 || head_dim == 256);
   for (int r = 0; r < row_count && all_baseline; ++r) {
-    if (partialsUsable && rows[r].cached_len >= kDecodeExact256MinLen) {
+    if (partialsUsable && rows[r].cached_len >= merge_min_len) {
       all_baseline = false;
     }
   }
-  const int merge_min_len =
-      (head_dim == 128) ? kDecodeExact128MinLen : kDecodeExact256MinLen;
   bool all_merge = rows_eligible && row_partials_ok &&
                    (head_dim == 128 || head_dim == 256);
   for (int r = 0; r < row_count && all_merge; ++r) {
@@ -3286,36 +2759,28 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
     }
   }
 
-  const auto &jm_cfg = get_jm_decode_config(ctx.queue().get_device());
-  bool all_jm = rows_eligible && jm_cfg.allow_jm && head_dim == 128 && !quantized;
-  for (int r = 0; r < row_count && all_jm; ++r) {
-    if (rows[r].cached_len >= kDecodeExact128MinLen || rows[r].cached_len <= 0) {
-      all_jm = false;
-    }
+  // Standard contiguous BF16 decode (except long-context head_dim==256 exact merge)
+  // routes to Aurex sdpa_decode_bf16 per row for bitwise B=1 vs B=2..4 symmetry.
+  if (!quantized && window <= 0 && sink <= 0 &&
+      !(head_dim == 256 && all_merge)) {
+    per_row();
+    return;
   }
-  // Report each (head_dim, path) once so a run's evidence shows which kernel was
-  // selected, rather than inferring it from timings. The long-context merge,
-  // the short-context baseline, and the short-context joint matrix are distinct entries.
+
   {
-    const int pathIndex = all_merge ? 0 : (all_baseline ? 1 : (all_jm ? 2 : 3));
-    static bool reported[2][4] = {{false, false, false, false}, {false, false, false, false}};
+    const int pathIndex = all_merge ? 0 : (all_baseline ? 1 : 2);
+    static bool reported[2][3] = {{false, false, false}, {false, false, false}};
     const int dimIndex = (head_dim == 128) ? 0 : 1;
     if (!reported[dimIndex][pathIndex]) {
       reported[dimIndex][pathIndex] = true;
       AILA_LOG_INFO("[ATTN] decode rows=%d head_dim=%d path=%s", row_count,
                     head_dim,
                     all_merge ? "multi-row-exact-merge"
-                              : (all_baseline ? "multi-row-baseline"
-                                              : (all_jm ? "multi-row-joint-matrix" : "per-row")));
+                              : (all_baseline ? "multi-row-baseline" : "per-row"));
     }
   }
-  if (!all_baseline && !all_merge && !all_jm) {
+  if (!all_baseline && !all_merge) {
     per_row();
-    return;
-  }
-  if (all_jm) {
-    attention_decode_rows_joint_matrix_impl(
-        ctx, q, q_row_stride, output, rows, row_count, num_heads, num_kv_heads, head_dim);
     return;
   }
   if (all_merge) {
@@ -5509,6 +4974,32 @@ void attention_prefill_cached(Context& ctx,
   if (fmt == kKvFmtInt8 && (!k_scale_ptr || !v_scale_ptr)) {
     throw std::invalid_argument("attention_prefill_cached: int8 KV cache requires k_scale/v_scale");
   }
+  if (fmt == kKvFmtBf16 && seq_len > 0 && start_pos >= 0 &&
+      start_pos + seq_len <= max_seq_len) {
+    const auto q_view = aurex::TensorView::make_2d(
+        q.data(), seq_len, static_cast<int64_t>(num_heads) * head_dim, aurex::DType::BF16);
+    const auto k_view = aurex::TensorView::make_3d(
+        k_cache.data(), num_kv_heads, max_seq_len, head_dim, aurex::DType::BF16);
+    const auto v_view = aurex::TensorView::make_3d(
+        v_cache.data(), num_kv_heads, max_seq_len, head_dim, aurex::DType::BF16);
+    const auto o_view = aurex::TensorView::make_2d(
+        output.data(), seq_len, static_cast<int64_t>(num_heads) * head_dim, aurex::DType::BF16);
+    aurex::sdpa_prefill_bf16(ctx.aurex(), q_view, k_view, v_view, o_view,
+                             num_heads, num_kv_heads, seq_len, start_pos + seq_len,
+                             /*causal=*/true, start_pos, max_seq_len, 0.0f);
+    if (gate_buf && gate_buf->valid()) {
+      const size_t n = static_cast<size_t>(seq_len) * static_cast<size_t>(num_heads) * head_dim;
+      bf16 *o_ptr = output.data_as<bf16>();
+      const bf16 *g_ptr = gate_buf->data_as<bf16>();
+      ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const float v = static_cast<float>(o_ptr[i]);
+        const float g = static_cast<float>(g_ptr[i]);
+        o_ptr[i] = bf16(v * (1.0f / (1.0f + sycl::native::exp(-g))));
+      });
+    }
+    return;
+  }
   auto run = [&](auto tag) {
     attention_prefill_cached_impl<decltype(tag)::value>(
         ctx, q, k_cache, v_cache, output, scores_buf, seq_len, start_pos,
@@ -5759,175 +5250,6 @@ struct MaskedAttentionWorkspace {
     std::unordered_map<MaskedAttnKey, MaskedAttnPrims, MaskedAttnKeyHash> cache;
 };
 
-template <typename T>
-auto local_ptr(T* p) {
-    return sycl::address_space_cast<sycl::access::address_space::local_space,
-                                    sycl::access::decorated::no>(p);
-}
-
-void run_fused_masked_attention_xmx(
-    sycl::queue& q,
-    const bf16* Q_ptr,
-    const bf16* K_ptr,
-    const bf16* V_ptr,
-    const float* Mask_ptr,
-    bf16* Out_ptr,
-    int q_len, int kv_len, int H, int KV, int D) {
-    constexpr int BM = 32;
-    constexpr int BK = 32;
-    constexpr int BD = 32;
-    constexpr int TM = 8, TN = 8, TK = 16, SG = 8;
-    constexpr int NUM_SGS = (BM / TM) * (BK / TN); // 16 SGs
-    constexpr int WG_SIZE = NUM_SGS * SG; // 128 threads
-    constexpr int stride_s = 384;
-
-    const int grid_m = (q_len + BM - 1) / BM;
-    const int total_wgs = grid_m * H;
-
-    q.submit([&](sycl::handler& cgh) {
-        // SLM buffers (Total: 16 KB + 24 KB + 1 KB + 1 KB + 4 KB = 46 KB < 64 KB limit)
-        sycl::local_accessor<bf16, 1> Qs(sycl::range<1>(BM * D), cgh);         // 16 KB
-        sycl::local_accessor<bf16, 1> S_scores(sycl::range<1>(BM * stride_s), cgh); // 24 KB
-        sycl::local_accessor<bf16, 1> Ks(sycl::range<1>(TK * BK), cgh);        // 1 KB
-        sycl::local_accessor<bf16, 1> Vs(sycl::range<1>(TK * BD), cgh);        // 1 KB
-        sycl::local_accessor<float, 1> Slm_out(sycl::range<1>(BM * BD), cgh);  // 4 KB
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(total_wgs) * WG_SIZE, WG_SIZE),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                auto sg = item.get_sub_group();
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int sg_id = lid / SG;
-                const int sg_row = sg_id / 4; // 0..3
-                const int sg_col = sg_id % 4; // 0..3
-
-                const int q_tile_idx = wg_idx % grid_m;
-                const int h = wg_idx / grid_m;
-                const int kv_h = h / (H / KV);
-                const int q_start = q_tile_idx * BM;
-
-                for (int i = lid; i < BM * D; i += WG_SIZE) {
-                    const int r = i / D;
-                    const int c = i % D;
-                    const int q_pos = q_start + r;
-                    Qs[i] = (q_pos < q_len) ? Q_ptr[static_cast<size_t>(q_pos) * (H * D) + h * D + c] : bf16(0.0f);
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int k_tile = 0; k_tile < kv_len; k_tile += BK) {
-                    joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> s_mat;
-                    joint_matrix_fill(sg, s_mat, 0.0f);
-
-                    for (int d_step = 0; d_step < D; d_step += TK) {
-                        for (int i = lid; i < TK * BK; i += WG_SIZE) {
-                            const int r = i / BK;
-                            const int c = i % BK;
-                            const int k_pos = k_tile + c;
-                            const int d_pos = d_step + r;
-                            Ks[i] = (k_pos < kv_len && d_pos < D) ? K_ptr[static_cast<size_t>(k_pos) * (KV * D) + kv_h * D + d_pos] : bf16(0.0f);
-                        }
-                        item.barrier(sycl::access::fence_space::local_space);
-
-                        joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> a_mat;
-                        joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::row_major> b_mat;
-                        joint_matrix_load(sg, a_mat, local_ptr(Qs.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_row * TM) * D + d_step), D);
-                        joint_matrix_load(sg, b_mat, local_ptr(Ks.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_col * TN)), BK);
-                        joint_matrix_mad(sg, s_mat, a_mat, b_mat, s_mat);
-                        item.barrier(sycl::access::fence_space::local_space);
-                    }
-
-                    float* s_out = Slm_out.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_row * TM) * BK + (sg_col * TN);
-                    joint_matrix_store(sg, s_mat, local_ptr(s_out), BK, layout::row_major);
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    for (int i = lid; i < BM * BK; i += WG_SIZE) {
-                        const int r = i / BK;
-                        const int c = i % BK;
-                        if (k_tile + c < kv_len) {
-                            S_scores[r * stride_s + (k_tile + c)] = bf16(Slm_out[i]);
-                        }
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                // Phase 2: Mask + Softmax per row in S_scores -> in-place P_probs
-                for (int r = lid; r < BM; r += WG_SIZE) {
-                    const int q_pos = q_start + r;
-                    if (q_pos < q_len) {
-                        const float* mrow = Mask_ptr + static_cast<size_t>(q_pos) * kv_len;
-                        float max_val = -1.0e30f;
-                        for (int k = 0; k < kv_len; ++k) {
-                            float s = static_cast<float>(S_scores[r * stride_s + k]) + mrow[k];
-                            max_val = sycl::max(max_val, s);
-                        }
-                        float sum = 0.0f;
-                        for (int k = 0; k < kv_len; ++k) {
-                            float s = static_cast<float>(S_scores[r * stride_s + k]) + mrow[k];
-                            const float diff = s - max_val;
-                            const float e = (diff > -80.0f) ? sycl::exp(diff) : 0.0f;
-                            sum += e;
-                        }
-                        const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                        for (int k = 0; k < kv_len; ++k) {
-                            float s = static_cast<float>(S_scores[r * stride_s + k]) + mrow[k];
-                            const float diff = s - max_val;
-                            const float e = (diff > -80.0f) ? sycl::exp(diff) : 0.0f;
-                            S_scores[r * stride_s + k] = bf16(e * inv_sum);
-                        }
-                        for (int k = kv_len; k < stride_s; ++k) {
-                            S_scores[r * stride_s + k] = bf16(0.0f);
-                        }
-                    } else {
-                        for (int k = 0; k < stride_s; ++k) {
-                            S_scores[r * stride_s + k] = bf16(0.0f);
-                        }
-                    }
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                // Phase 3: Out[BM, D] = S_scores[BM, kv_len] @ V[kv_len, D]
-                for (int d_tile = 0; d_tile < D; d_tile += BD) {
-                    joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> out_mat;
-                    joint_matrix_fill(sg, out_mat, 0.0f);
-
-                    for (int m_step = 0; m_step < kv_len; m_step += TK) {
-                        for (int i = lid; i < TK * BD; i += WG_SIZE) {
-                            const int r = i / BD;
-                            const int c = i % BD;
-                            const int v_pos = m_step + r;
-                            const int d_pos = d_tile + c;
-                            Vs[i] = (v_pos < kv_len && d_pos < D) ? V_ptr[static_cast<size_t>(v_pos) * (KV * D) + kv_h * D + d_pos] : bf16(0.0f);
-                        }
-                        item.barrier(sycl::access::fence_space::local_space);
-
-                        joint_matrix<sycl::sub_group, bf16, use::a, TM, TK, layout::row_major> a_mat;
-                        joint_matrix<sycl::sub_group, bf16, use::b, TK, TN, layout::row_major> b_mat;
-                        joint_matrix_load(sg, a_mat, local_ptr(S_scores.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_row * TM) * stride_s + m_step), stride_s);
-                        joint_matrix_load(sg, b_mat, local_ptr(Vs.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_col * TN)), BD);
-                        joint_matrix_mad(sg, out_mat, a_mat, b_mat, out_mat);
-                        item.barrier(sycl::access::fence_space::local_space);
-                    }
-
-                    float* o_out = Slm_out.get_multi_ptr<sycl::access::decorated::no>().get() + (sg_row * TM) * BD + (sg_col * TN);
-                    joint_matrix_store(sg, out_mat, local_ptr(o_out), BD, layout::row_major);
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    for (int i = lid; i < BM * BD; i += WG_SIZE) {
-                        const int r = i / BD;
-                        const int c = i % BD;
-                        const int q_pos = q_start + r;
-                        const int d_pos = d_tile + c;
-                        if (q_pos < q_len && d_pos < D) {
-                            Out_ptr[static_cast<size_t>(q_pos) * (H * D) + h * D + d_pos] = bf16(Slm_out[i]);
-                        }
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-            });
-    });
-}
-
 } // namespace
 
 void attention_prefill_masked(Context& ctx,
@@ -5940,21 +5262,6 @@ void attention_prefill_masked(Context& ctx,
     if (num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads != 0) {
         throw std::runtime_error(
             "attention_prefill_masked: invalid head configuration");
-    }
-
-    static const bool fused_xmx =
-        aila::env::read_flag("AILA_DG_FUSED_ATTN", false);
-    if (fused_xmx && kv_len <= 384 && head_dim == 256 &&
-        num_heads == 16 && num_kv_heads == 8) {
-        run_fused_masked_attention_xmx(
-            ctx.queue(),
-            q.data_as<bf16>(),
-            k.data_as<bf16>(),
-            v.data_as<bf16>(),
-            mask.data_as<float>(),
-            output.data_as<bf16>(),
-            q_len, kv_len, num_heads, num_kv_heads, head_dim);
-        return;
     }
 
     const int groups = num_heads / num_kv_heads;

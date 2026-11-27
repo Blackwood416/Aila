@@ -1,4 +1,5 @@
 #include "Ops.hpp"
+#include "core/AurexBridge.hpp"
 #include <sycl/sycl.hpp>
 #include <cmath>
 
@@ -7,109 +8,26 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 namespace ops {
 
 // ============================================================
-// SYCL Kernel: RMSNorm
+// RMSNorm (delegated to Aurex)
 // output[s][h] = input[s][h] / sqrt(mean(input[s][:]^2) + eps) * weight[h]
 // ============================================================
 
 void rms_norm(Context& ctx, Tensor& input, Tensor& weight,
                float eps, Tensor& output, int seq_len, int hidden_size) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* w_ptr = static_cast<bf16*>(weight.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-
-    int wg_size = 256; // Intel A770 倾向于较大的 WG 以掩盖延迟
-
-    if (seq_len == 1) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(wg_size, wg_size),
-                [=](sycl::nd_item<1> item) {
-                    int lid = item.get_local_id(0);
-
-                    float local_sum_sq = 0.0f;
-                    for (int h = lid; h < hidden_size; h += wg_size) {
-                        float val = static_cast<float>(in_ptr[h]);
-                        local_sum_sq += val * val;
-                    }
-
-                    float group_sum = sycl::reduce_over_group(
-                        item.get_group(), local_sum_sq, sycl::plus<float>());
-                    float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                    for (int h = lid; h < hidden_size; h += wg_size) {
-                        float val = static_cast<float>(in_ptr[h]);
-                        float w = static_cast<float>(w_ptr[h]);
-                        out_ptr[h] = bf16(val * inv_rms * w);
-                    }
-                });
-        });
-        return;
-    }
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> row_cache(sycl::range<1>(hidden_size), cgh);
-        cgh.parallel_for(sycl::nd_range<1>(seq_len * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                int row = item.get_group(0);
-                int lid = item.get_local_id(0);
-                int wg = item.get_local_range(0);
-
-                float local_sum_sq = 0.0f;
-                for (int h = lid; h < hidden_size; h += wg) {
-                    float val = static_cast<float>(in_ptr[row * hidden_size + h]);
-                    row_cache[h] = val;
-                    local_sum_sq += val * val;
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                float group_sum = sycl::reduce_over_group(item.get_group(), local_sum_sq, sycl::plus<>());
-                float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                for (int h = lid; h < hidden_size; h += wg) {
-                    float val = row_cache[h];
-                    float w = static_cast<float>(w_ptr[h]);
-                    out_ptr[row * hidden_size + h] = bf16(val * inv_rms * w);
-                }
-            });
-    });
+    if (seq_len <= 0 || hidden_size <= 0) return;
+    const auto x_view = aurex::TensorView::make_2d(
+        input.data(), seq_len, hidden_size, aurex::DType::BF16);
+    const auto w_view = aurex::TensorView::make_1d(
+        weight.data(), hidden_size, aurex::DType::BF16);
+    const auto out_view = aurex::TensorView::make_2d(
+        output.data(), seq_len, hidden_size, aurex::DType::BF16);
+    aurex::rmsnorm_bf16(ctx.aurex(), x_view, w_view, out_view, eps);
 }
 
 void rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& weight,
                           float eps, Tensor& output, int rows, int hidden_size) {
-    if (rows <= 0) return;
-    if (rows == 1) {
-        rms_norm(ctx, input, weight, eps, output, 1, hidden_size);
-        return;
-    }
-    bf16* in_base = static_cast<bf16*>(input.data());
-    bf16* w_ptr = static_cast<bf16*>(weight.data());
-    bf16* out_base = static_cast<bf16*>(output.data());
-    constexpr int wg_size = 256;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                const int row = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const bf16* in_ptr = in_base + static_cast<size_t>(row) * hidden_size;
-                bf16* out_ptr = out_base + static_cast<size_t>(row) * hidden_size;
-
-                float local_sum_sq = 0.0f;
-                for (int h = lid; h < hidden_size; h += wg_size) {
-                    float val = static_cast<float>(in_ptr[h]);
-                    local_sum_sq += val * val;
-                }
-
-                float group_sum = sycl::reduce_over_group(
-                    item.get_group(), local_sum_sq, sycl::plus<float>());
-                float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                for (int h = lid; h < hidden_size; h += wg_size) {
-                    float val = static_cast<float>(in_ptr[h]);
-                    float w = static_cast<float>(w_ptr[h]);
-                    out_ptr[h] = bf16(val * inv_rms * w);
-                }
-            });
-    });
+    if (rows <= 0 || hidden_size <= 0) return;
+    rms_norm(ctx, input, weight, eps, output, rows, hidden_size);
 }
 
 void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
@@ -170,11 +88,30 @@ void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
 
 void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
                 float eps, Tensor& output, int rows, int cols) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-
+    if (rows <= 0 || cols <= 0) return;
     const bool has_weight = weight.valid();
     const bool has_bias = bias.valid();
+    const bool bf16_params =
+        (!has_weight || weight.dtype() == aila::DType::bf16) &&
+        (!has_bias || bias.dtype() == aila::DType::bf16);
+    if (input.dtype() == aila::DType::bf16 && output.dtype() == aila::DType::bf16 && bf16_params) {
+        const auto x_view = aurex::TensorView::make_2d(
+            input.data(), rows, cols, aurex::DType::BF16);
+        const auto out_view = aurex::TensorView::make_2d(
+            output.data(), rows, cols, aurex::DType::BF16);
+        aurex::TensorView w_view{};
+        aurex::TensorView b_view{};
+        if (has_weight) w_view = aurex::TensorView::make_1d(weight.data(), cols, aurex::DType::BF16);
+        if (has_bias) b_view = aurex::TensorView::make_1d(bias.data(), cols, aurex::DType::BF16);
+        aurex::layernorm_bf16(ctx.aurex(), x_view,
+                              has_weight ? &w_view : nullptr,
+                              has_bias ? &b_view : nullptr,
+                              out_view, eps);
+        return;
+    }
+
+    bf16* in_ptr = static_cast<bf16*>(input.data());
+    bf16* out_ptr = static_cast<bf16*>(output.data());
     bf16* w_bf16_ptr = nullptr;
     float* w_f32_ptr = nullptr;
     bf16* b_bf16_ptr = nullptr;
@@ -236,323 +173,24 @@ void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
 void fused_add_rms_norm(Context& ctx, Tensor& input, Tensor& residual,
                          Tensor& weight, float eps, Tensor& output,
                          int seq_len, int hidden_size) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* res_ptr = static_cast<bf16*>(residual.data());
-    bf16* w_ptr = static_cast<bf16*>(weight.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-
-    int wg_size = 256;
-
-    if (seq_len == 1) {
-        if (hidden_size == 1024) {
-            constexpr int hidden = 1024;
-            constexpr int wg_1024 = 128;
-            ctx.queue().submit([&](sycl::handler& cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(wg_1024, wg_1024),
-                    [=](sycl::nd_item<1> item) {
-                        using vec8 = sycl::vec<bf16, 8>;
-                        int lid = static_cast<int>(item.get_local_id(0));
-                        int base = lid * 8;
-                        const vec8* in_v8 = reinterpret_cast<const vec8*>(in_ptr + base);
-                        const vec8* res_v8 = reinterpret_cast<const vec8*>(res_ptr + base);
-                        const vec8* w_v8 = reinterpret_cast<const vec8*>(w_ptr + base);
-                        vec8* out_v8 = reinterpret_cast<vec8*>(out_ptr + base);
-
-                        vec8 in_vec = *in_v8;
-                        vec8 res_vec = *res_v8;
-                        float v[8];
-                        for (int k = 0; k < 8; ++k)
-                            v[k] = static_cast<float>(in_vec[k]) + static_cast<float>(res_vec[k]);
-
-                        float local_sum_sq = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3] +
-                                             v[4]*v[4] + v[5]*v[5] + v[6]*v[6] + v[7]*v[7];
-                        float group_sum = sycl::reduce_over_group(
-                            item.get_group(), local_sum_sq, sycl::plus<float>());
-                        float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden) + eps);
-
-                        vec8 w_vec = *w_v8;
-                        for (int k = 0; k < 8; ++k) in_ptr[base + k] = bf16(v[k]);
-                        vec8 out_vec;
-                        for (int k = 0; k < 8; ++k)
-                            out_vec[k] = bf16(v[k] * inv_rms * static_cast<float>(w_vec[k]));
-                        *out_v8 = out_vec;
-                    });
-            });
-            return;
-        }
-
-        if (hidden_size == 2048) {
-            constexpr int hidden = 2048;
-            constexpr int wg_2048 = 256;
-            ctx.queue().submit([&](sycl::handler& cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(wg_2048, wg_2048),
-                    [=](sycl::nd_item<1> item) {
-                        using vec8 = sycl::vec<bf16, 8>;
-                        int lid = static_cast<int>(item.get_local_id(0));
-                        int base = lid * 8;
-                        const vec8* in_v8 = reinterpret_cast<const vec8*>(in_ptr + base);
-                        const vec8* res_v8 = reinterpret_cast<const vec8*>(res_ptr + base);
-                        const vec8* w_v8 = reinterpret_cast<const vec8*>(w_ptr + base);
-                        vec8* out_v8 = reinterpret_cast<vec8*>(out_ptr + base);
-
-                        vec8 in_vec = *in_v8;
-                        vec8 res_vec = *res_v8;
-                        float v[8];
-                        for (int k = 0; k < 8; ++k)
-                            v[k] = static_cast<float>(in_vec[k]) + static_cast<float>(res_vec[k]);
-
-                        float local_sum_sq = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3] +
-                                             v[4]*v[4] + v[5]*v[5] + v[6]*v[6] + v[7]*v[7];
-                        float group_sum = sycl::reduce_over_group(
-                            item.get_group(), local_sum_sq, sycl::plus<float>());
-                        float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden) + eps);
-
-                        vec8 w_vec = *w_v8;
-                        for (int k = 0; k < 8; ++k) in_ptr[base + k] = bf16(v[k]);
-                        vec8 out_vec;
-                        for (int k = 0; k < 8; ++k)
-                            out_vec[k] = bf16(v[k] * inv_rms * static_cast<float>(w_vec[k]));
-                        *out_v8 = out_vec;
-                    });
-            });
-            return;
-        }
-
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(wg_size, wg_size),
-                [=](sycl::nd_item<1> item) {
-                    using vec8 = sycl::vec<bf16, 8>;
-                    int lid = item.get_local_id(0);
-                    const int vec_chunks = hidden_size / 8;
-                    const int vec_tail = vec_chunks * 8;
-                    const vec8* in_vec = reinterpret_cast<const vec8*>(in_ptr);
-                    const vec8* res_vec = reinterpret_cast<const vec8*>(res_ptr);
-                    const vec8* w_vec = reinterpret_cast<const vec8*>(w_ptr);
-                    vec8* out_vec = reinterpret_cast<vec8*>(out_ptr);
-
-                    float local_sum_sq = 0.0f;
-                    for (int vc = lid; vc < vec_chunks; vc += wg_size) {
-                        vec8 in_v = in_vec[vc];
-                        vec8 res_v = res_vec[vc];
-                        int base = vc * 8;
-                        for (int k = 0; k < 8; ++k) {
-                            float val = static_cast<float>(in_v[k]) +
-                                        static_cast<float>(res_v[k]);
-                            in_ptr[base + k] = bf16(val);
-                            local_sum_sq += val * val;
-                        }
-                    }
-                    for (int h = vec_tail + lid; h < hidden_size; h += wg_size) {
-                        float val = static_cast<float>(in_ptr[h]) +
-                                    static_cast<float>(res_ptr[h]);
-                        in_ptr[h] = bf16(val);
-                        local_sum_sq += val * val;
-                    }
-
-                    float group_sum = sycl::reduce_over_group(
-                        item.get_group(), local_sum_sq, sycl::plus<float>());
-                    float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                    for (int vc = lid; vc < vec_chunks; vc += wg_size) {
-                        vec8 in_v = in_vec[vc]; // already residual-added from Phase 1
-                        vec8 w_v = w_vec[vc];
-                        vec8 out_v;
-                        for (int k = 0; k < 8; ++k) {
-                            float val = static_cast<float>(in_v[k]);
-                            out_v[k] = bf16(val * inv_rms * static_cast<float>(w_v[k]));
-                        }
-                        out_vec[vc] = out_v;
-                    }
-                    for (int h = vec_tail + lid; h < hidden_size; h += wg_size) {
-                        float val = static_cast<float>(in_ptr[h]);
-                        out_ptr[h] = bf16(val * inv_rms * static_cast<float>(w_ptr[h]));
-                    }
-                });
-        });
-        return;
-    }
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> row_cache(sycl::range<1>(hidden_size), cgh);
-        cgh.parallel_for(sycl::nd_range<1>(seq_len * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                int row = item.get_group(0);
-                int lid = item.get_local_id(0);
-                int wg = item.get_local_range(0);
-
-                float local_sum_sq = 0.0f;
-                for (int h = lid; h < hidden_size; h += wg) {
-                    float val = static_cast<float>(in_ptr[row * hidden_size + h]) +
-                                static_cast<float>(res_ptr[row * hidden_size + h]);
-                    row_cache[h] = val;
-                    local_sum_sq += val * val;
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                float group_sum = sycl::reduce_over_group(item.get_group(), local_sum_sq, sycl::plus<>());
-                float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                for (int h = lid; h < hidden_size; h += wg) {
-                    float val = row_cache[h];
-                    float w = static_cast<float>(w_ptr[h]);
-                    in_ptr[row * hidden_size + h] = bf16(val);
-                    out_ptr[row * hidden_size + h] = bf16(val * inv_rms * w);
-                }
-            });
-    });
+    if (seq_len <= 0 || hidden_size <= 0) return;
+    const auto x_view = aurex::TensorView::make_2d(
+        input.data(), seq_len, hidden_size, aurex::DType::BF16);
+    const auto res_view = aurex::TensorView::make_2d(
+        residual.data(), seq_len, hidden_size, aurex::DType::BF16);
+    const auto w_view = aurex::TensorView::make_1d(
+        weight.data(), hidden_size, aurex::DType::BF16);
+    const auto out_view = aurex::TensorView::make_2d(
+        output.data(), seq_len, hidden_size, aurex::DType::BF16);
+    aurex::fused_add_rmsnorm_bf16(ctx.aurex(), x_view, res_view, w_view,
+                                  /*y_sum_out=*/x_view, out_view, eps);
 }
 
 void fused_add_rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& residual,
                                     Tensor& weight, float eps, Tensor& output,
                                     int rows, int hidden_size) {
-    if (rows <= 0) return;
-    if (rows == 1) {
-        fused_add_rms_norm(ctx, input, residual, weight, eps, output, 1, hidden_size);
-        return;
-    }
-    bf16* in_base = static_cast<bf16*>(input.data());
-    bf16* res_base = static_cast<bf16*>(residual.data());
-    bf16* w_ptr = static_cast<bf16*>(weight.data());
-    bf16* out_base = static_cast<bf16*>(output.data());
-
-    if (hidden_size == 1024) {
-        constexpr int hidden = 1024;
-        constexpr int wg_1024 = 128;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * wg_1024, wg_1024),
-                [=](sycl::nd_item<1> item) {
-                    using vec8 = sycl::vec<bf16, 8>;
-                    const int row = static_cast<int>(item.get_group(0));
-                    const int lid = static_cast<int>(item.get_local_id(0));
-                    bf16* in_ptr = in_base + static_cast<size_t>(row) * hidden;
-                    const bf16* res_ptr = res_base + static_cast<size_t>(row) * hidden;
-                    bf16* out_ptr = out_base + static_cast<size_t>(row) * hidden;
-                    const int base = lid * 8;
-                    const vec8* in_v8 = reinterpret_cast<const vec8*>(in_ptr + base);
-                    const vec8* res_v8 = reinterpret_cast<const vec8*>(res_ptr + base);
-                    const vec8* w_v8 = reinterpret_cast<const vec8*>(w_ptr + base);
-                    vec8* out_v8 = reinterpret_cast<vec8*>(out_ptr + base);
-
-                    vec8 in_vec = *in_v8;
-                    vec8 res_vec = *res_v8;
-                    float v[8];
-                    for (int k = 0; k < 8; ++k)
-                        v[k] = static_cast<float>(in_vec[k]) + static_cast<float>(res_vec[k]);
-
-                    float local_sum_sq = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3] +
-                                         v[4]*v[4] + v[5]*v[5] + v[6]*v[6] + v[7]*v[7];
-                    float group_sum = sycl::reduce_over_group(
-                        item.get_group(), local_sum_sq, sycl::plus<float>());
-                    float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden) + eps);
-
-                    vec8 w_vec = *w_v8;
-                    for (int k = 0; k < 8; ++k) in_ptr[base + k] = bf16(v[k]);
-                    vec8 out_vec;
-                    for (int k = 0; k < 8; ++k)
-                        out_vec[k] = bf16(v[k] * inv_rms * static_cast<float>(w_vec[k]));
-                    *out_v8 = out_vec;
-                });
-        });
-        return;
-    }
-
-    if (hidden_size == 2048) {
-        constexpr int hidden = 2048;
-        constexpr int wg_2048 = 256;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * wg_2048, wg_2048),
-                [=](sycl::nd_item<1> item) {
-                    using vec8 = sycl::vec<bf16, 8>;
-                    const int row = static_cast<int>(item.get_group(0));
-                    const int lid = static_cast<int>(item.get_local_id(0));
-                    bf16* in_ptr = in_base + static_cast<size_t>(row) * hidden;
-                    const bf16* res_ptr = res_base + static_cast<size_t>(row) * hidden;
-                    bf16* out_ptr = out_base + static_cast<size_t>(row) * hidden;
-                    const int base = lid * 8;
-                    const vec8* in_v8 = reinterpret_cast<const vec8*>(in_ptr + base);
-                    const vec8* res_v8 = reinterpret_cast<const vec8*>(res_ptr + base);
-                    const vec8* w_v8 = reinterpret_cast<const vec8*>(w_ptr + base);
-                    vec8* out_v8 = reinterpret_cast<vec8*>(out_ptr + base);
-
-                    vec8 in_vec = *in_v8;
-                    vec8 res_vec = *res_v8;
-                    float v[8];
-                    for (int k = 0; k < 8; ++k)
-                        v[k] = static_cast<float>(in_vec[k]) + static_cast<float>(res_vec[k]);
-
-                    float local_sum_sq = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3] +
-                                         v[4]*v[4] + v[5]*v[5] + v[6]*v[6] + v[7]*v[7];
-                    float group_sum = sycl::reduce_over_group(
-                        item.get_group(), local_sum_sq, sycl::plus<float>());
-                    float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden) + eps);
-
-                    vec8 w_vec = *w_v8;
-                    for (int k = 0; k < 8; ++k) in_ptr[base + k] = bf16(v[k]);
-                    vec8 out_vec;
-                    for (int k = 0; k < 8; ++k)
-                        out_vec[k] = bf16(v[k] * inv_rms * static_cast<float>(w_vec[k]));
-                    *out_v8 = out_vec;
-                });
-        });
-        return;
-    }
-
-    constexpr int wg_size = 256;
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                using vec8 = sycl::vec<bf16, 8>;
-                const int row = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                bf16* in_ptr = in_base + static_cast<size_t>(row) * hidden_size;
-                const bf16* res_ptr = res_base + static_cast<size_t>(row) * hidden_size;
-                bf16* out_ptr = out_base + static_cast<size_t>(row) * hidden_size;
-                const int vec_chunks = hidden_size / 8;
-                const int vec_tail = vec_chunks * 8;
-                const vec8* in_vec = reinterpret_cast<const vec8*>(in_ptr);
-                const vec8* res_vec = reinterpret_cast<const vec8*>(res_ptr);
-                const vec8* w_vec = reinterpret_cast<const vec8*>(w_ptr);
-                vec8* out_vec = reinterpret_cast<vec8*>(out_ptr);
-
-                float local_sum_sq = 0.0f;
-                for (int vc = lid; vc < vec_chunks; vc += wg_size) {
-                    vec8 in_v = in_vec[vc];
-                    vec8 res_v = res_vec[vc];
-                    int base = vc * 8;
-                    for (int k = 0; k < 8; ++k) {
-                        float val = static_cast<float>(in_v[k]) +
-                                    static_cast<float>(res_v[k]);
-                        in_ptr[base + k] = bf16(val);
-                        local_sum_sq += val * val;
-                    }
-                }
-                for (int h = vec_tail + lid; h < hidden_size; h += wg_size) {
-                    float val = static_cast<float>(in_ptr[h]) +
-                                static_cast<float>(res_ptr[h]);
-                    in_ptr[h] = bf16(val);
-                    local_sum_sq += val * val;
-                }
-
-                float group_sum = sycl::reduce_over_group(
-                    item.get_group(), local_sum_sq, sycl::plus<float>());
-                float inv_rms = sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                for (int vc = lid; vc < vec_chunks; vc += wg_size) {
-                    vec8 in_v = in_vec[vc];
-                    vec8 w_v = w_vec[vc];
-                    vec8 out_v;
-                    for (int k = 0; k < 8; ++k) {
-                        float val = static_cast<float>(in_v[k]);
-                        out_v[k] = bf16(val * inv_rms * static_cast<float>(w_v[k]));
-                    }
-                    out_vec[vc] = out_v;
-                }
-                for (int h = vec_tail + lid; h < hidden_size; h += wg_size) {
-                    float val = static_cast<float>(in_ptr[h]);
-                    out_ptr[h] = bf16(val * inv_rms * static_cast<float>(w_ptr[h]));
-                }
-            });
-    });
+    if (rows <= 0 || hidden_size <= 0) return;
+    fused_add_rms_norm(ctx, input, residual, weight, eps, output, rows, hidden_size);
 }
 
 // ============================================================

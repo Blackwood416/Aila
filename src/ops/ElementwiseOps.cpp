@@ -1,4 +1,5 @@
 #include "Ops.hpp"
+#include "core/AurexBridge.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <cmath>
@@ -46,6 +47,22 @@ void apply_rope_partial(Context& ctx, Tensor& q, Tensor& k,
     int k_dim = num_kv_heads * head_dim;
     int rot = std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
+    if (!interleaved && !proportional && !pos_t && !pos_h && !pos_w &&
+        text_pos_delta == 0 && prompt_pos_len == 0 &&
+        seq_len > 0 && num_heads_q > 0 && head_dim > 0) {
+        const auto q_view = aurex::TensorView::make_2d(
+            q.data(), seq_len, static_cast<int64_t>(num_heads_q) * head_dim, aurex::DType::BF16);
+        aurex::TensorView k_view{};
+        const aurex::TensorView* k_ptr_v = nullptr;
+        if (k.valid() && num_kv_heads > 0) {
+            k_view = aurex::TensorView::make_2d(
+                k.data(), seq_len, static_cast<int64_t>(num_kv_heads) * head_dim, aurex::DType::BF16);
+            k_ptr_v = &k_view;
+        }
+        aurex::rope_bf16(ctx.aurex(), q_view, k_ptr_v, num_heads_q, num_kv_heads,
+                         head_dim, rot, start_pos, theta);
+        return;
+    }
     const int active_half_dim = rot / 2;
     // Proportional RoPE (Gemma 4 full attention) keeps a full-head cos/sin
     // vector with zero frequencies in the non-rotary portion. rotate_half()
@@ -824,15 +841,9 @@ void vq_lookup_add(Context& ctx, Tensor& codes, Tensor& table,
 }
 
 void gelu_tanh_inplace(Context& ctx, Tensor& input, int n) {
-    bf16* ptr = static_cast<bf16*>(input.data());
-    constexpr float kAlpha = 0.7978845608028654f;
-    ctx.queue().parallel_for(sycl::range<1>(n),
-        [=](sycl::id<1> idx) {
-            int i = idx[0];
-            float x = static_cast<float>(ptr[i]);
-            float u = kAlpha * (x + 0.044715f * x * x * x);
-            ptr[i] = bf16(0.5f * x * (1.0f + sycl::tanh(u)));
-        });
+    if (n <= 0) return;
+    const auto v = aurex::TensorView::make_1d(input.data(), n, aurex::DType::BF16);
+    aurex::gelu_bf16(ctx.aurex(), v, v);
 }
 
 void gelu_tanh_gate_mul(Context& ctx, Tensor& gate, Tensor& up,
@@ -894,12 +905,9 @@ void gelu_tanh_gate_up_mul_fused(Context& ctx, Tensor& gate_up,
 }
 
 void scale_inplace(Context& ctx, Tensor& input, float scale, int n) {
-    bf16* ptr = static_cast<bf16*>(input.data());
-    ctx.queue().parallel_for(sycl::range<1>(n),
-        [=](sycl::id<1> idx) {
-            const int i = idx[0];
-            ptr[i] = bf16(static_cast<float>(ptr[i]) * scale);
-        });
+    if (n <= 0) return;
+    const auto v = aurex::TensorView::make_1d(input.data(), n, aurex::DType::BF16);
+    aurex::scale_bf16(ctx.aurex(), v, scale, 0.0f, v);
 }
 
 void logit_softcap_inplace(Context& ctx, Tensor& input, float cap, int n) {
@@ -912,72 +920,33 @@ void logit_softcap_inplace(Context& ctx, Tensor& input, float cap, int n) {
 }
 
 void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* bias_bf16_ptr = nullptr;
-    float* bias_f32_ptr = nullptr;
-    if (bias.dtype() == aila::DType::f32) {
-        bias_f32_ptr = static_cast<float*>(bias.data());
-    } else {
-        bias_bf16_ptr = static_cast<bf16*>(bias.data());
+    if (rows <= 0 || cols <= 0) return;
+    if (bias.dtype() == aila::DType::bf16) {
+        const auto in_v = aurex::TensorView::make_2d(input.data(), rows, cols, aurex::DType::BF16);
+        const auto b_v = aurex::TensorView::make_1d(bias.data(), cols, aurex::DType::BF16);
+        aurex::bias_add_bf16(ctx.aurex(), in_v, b_v, in_v);
+        return;
     }
-
+    bf16* in_ptr = static_cast<bf16*>(input.data());
+    const float* bias_f32_ptr = static_cast<const float*>(bias.data());
     ctx.queue().parallel_for(sycl::range<2>(rows, cols),
         [=](sycl::id<2> idx) {
             int row = idx[0];
             int col = idx[1];
-            float b = bias_f32_ptr ? bias_f32_ptr[col] : static_cast<float>(bias_bf16_ptr[col]);
             int offset = row * cols + col;
-            in_ptr[offset] = bf16(static_cast<float>(in_ptr[offset]) + b);
+            in_ptr[offset] = bf16(static_cast<float>(in_ptr[offset]) + bias_f32_ptr[col]);
         });
 }
 
 // ============================================================
-// SYCL Kernel: Residual Add (a += b, in-place)
+// Residual Add (a += b, in-place, delegated to Aurex)
 // ============================================================
 
 void residual_add(Context& ctx, Tensor& a, Tensor& b, int n) {
     if (n <= 0) return;
-    using vec8 = sycl::vec<bf16, 8>;
-    vec8* a_ptr = reinterpret_cast<vec8*>(a.data());
-    const vec8* b_ptr = reinterpret_cast<const vec8*>(b.data());
-    
-    int n8 = n / 8;
-    constexpr int wg = 256;
-    size_t num_wgs = (static_cast<size_t>(n8) + wg - 1) / wg;
-
-    if (num_wgs > 0) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(num_wgs * wg), sycl::range<1>(wg)),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    size_t i = item.get_global_id(0);
-                    if (i < static_cast<size_t>(n8)) {
-                        vec8 va = a_ptr[i];
-                        const vec8 vb = b_ptr[i];
-                        vec8 vo;
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            float f_a = static_cast<float>(va[k]);
-                            float f_b = static_cast<float>(vb[k]);
-                            vo[k] = bf16(f_a + f_b);
-                        }
-                        a_ptr[i] = vo;
-                    }
-                });
-        });
-    }
-
-    int tail_start = n8 * 8;
-    int tail_count = n - tail_start;
-    if (tail_count > 0) {
-        bf16* raw_a = static_cast<bf16*>(a.data()) + tail_start;
-        const bf16* raw_b = static_cast<const bf16*>(b.data()) + tail_start;
-        ctx.queue().parallel_for(sycl::range<1>(tail_count), [=](sycl::id<1> idx) {
-            float f_a = static_cast<float>(raw_a[idx[0]]);
-            float f_b = static_cast<float>(raw_b[idx[0]]);
-            raw_a[idx[0]] = bf16(f_a + f_b);
-        });
-    }
+    const auto av = aurex::TensorView::make_1d(a.data(), n, aurex::DType::BF16);
+    const auto bv = aurex::TensorView::make_1d(b.data(), n, aurex::DType::BF16);
+    aurex::residual_add_bf16(ctx.aurex(), av, bv, av);
 }
 
 // ============================================================

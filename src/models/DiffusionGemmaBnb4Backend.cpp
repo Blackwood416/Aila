@@ -5,7 +5,7 @@
 #include "core/Context.hpp"
 #include "profile/Profiling.hpp"
 
-#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/sycl.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -18,8 +18,6 @@
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
 #include <array>
-
-using namespace sycl::ext::oneapi::experimental::matrix;
 
 namespace {
 
@@ -862,35 +860,6 @@ Tensor& DiffusionGemmaBnb4Backend::diffusion_compute_soft_embeds(
     bf16* probs_ptr = static_cast<bf16*>(buf_.probs_bf16.data());
 
     const auto t_sm_start = std::chrono::steady_clock::now();
-    static const bool use_soft_xmx =
-        aila::env::read_flag("AILA_DG_SOFT_EMBED_XMX", true);
-    static const bool fused_post_logits =
-        aila::env::read_flag("AILA_DG_FUSED_POST_LOGITS", true);
-    if (use_soft_xmx) {
-        if (!fused_post_logits) {
-            ops::logits_row_max_inv_sum(ctx, logits_ptr,
-                                        static_cast<float*>(buf_.row_max.data()),
-                                        static_cast<float*>(buf_.row_inv_sum.data()),
-                                        canvas_len, vocab);
-        }
-        const auto t_gemm_start = std::chrono::steady_clock::now();
-        run_fused_softmax_soft_embed_xmx(
-            ctx, logits_ptr,
-            static_cast<const float*>(buf_.row_max.data()),
-            static_cast<const float*>(buf_.row_inv_sum.data()),
-            static_cast<const bf16*>(embed_weight_->data()),
-            static_cast<bf16*>(buf_.soft_embeds.data()),
-            canvas_len, hidden, vocab, embed_scale_);
-        const auto t_gemm_end = std::chrono::steady_clock::now();
-
-        last_soft_embed_timing_.softmax_submit_ms =
-            std::chrono::duration<double, std::milli>(t_gemm_start - t_sm_start)
-                .count();
-        last_soft_embed_timing_.gemm_submit_ms =
-            std::chrono::duration<double, std::milli>(t_gemm_end - t_gemm_start)
-                .count();
-        return buf_.soft_embeds;
-    }
 
     ctx.queue().submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> shared_max(sycl::range<1>(256), cgh);

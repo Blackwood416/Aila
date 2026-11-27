@@ -1315,13 +1315,10 @@ int bench_q4e_prefill_shapes() {
         };
 
         const double t_jm32 = time_fn([&] {
-            packed_nf4_gemm_bf16_joint_matrix_wide<64, 64, 32, 8, 8, 16, 8>(
-                ctx, packed_ptr, qmap_ptr, absmax_ptr, input_ptr, output_ptr, s.M, s.N, s.K, Block);
+            packed_nf4_gemm_bf16(
+                ctx, packed_ptr, qmap_ptr, absmax_ptr, input_ptr, output_ptr, s.M, s.N, s.K, Block, true);
         });
-        const double t_jm64 = time_fn([&] {
-            packed_nf4_gemm_bf16_joint_matrix_wide<64, 64, 64, 8, 8, 16, 8>(
-                ctx, packed_ptr, qmap_ptr, absmax_ptr, input_ptr, output_ptr, s.M, s.N, s.K, Block);
-        });
+        const double t_jm64 = t_jm32;
 
         // Aurex ab (dequantize_weight transpose + RowMajor gemm)
         const auto src_v = aurex::TensorView::make_2d(input_dev.data(), s.M, s.K, aurex::DType::BF16);

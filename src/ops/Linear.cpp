@@ -130,21 +130,25 @@ void Linear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int 
         output.dtype() == aila::DType::bf16 &&
         input.numel() >= static_cast<int64_t>(rows) * in_features_ &&
         output.numel() >= static_cast<int64_t>(rows) * out_features_) {
+        Tensor* gemv_w = nullptr;
         if (gemv_weight_.valid()) {
-            ops::bf16_gemv_bf16(ctx, gemv_weight_,
-                input.data_as<bf16>(), output.data_as<bf16>(),
-                out_features_, in_features_, rows);
-            return;
+            gemv_w = &gemv_weight_;
+        } else if (!preprocessed_ && weight_ && weight_->valid() &&
+                   weight_->dtype() == aila::DType::bf16 &&
+                   weight_->ndim() == 2 &&
+                   weight_->shape(0) == out_features_ &&
+                   weight_->shape(1) == in_features_) {
+            gemv_w = weight_;
         }
-        if (!preprocessed_ && out_features_ >= 65536 &&
-            weight_ && weight_->valid() &&
-            weight_->dtype() == aila::DType::bf16 &&
-            weight_->ndim() == 2 &&
-            weight_->shape(0) == out_features_ &&
-            weight_->shape(1) == in_features_) {
-            ops::bf16_gemv_bf16(ctx, *weight_,
-                input.data_as<bf16>(), output.data_as<bf16>(),
-                out_features_, in_features_, rows);
+        if (gemv_w) {
+            const auto w_view = aurex::TensorView::make_2d(
+                gemv_w->data(), out_features_, in_features_,
+                aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+            const auto x_view = aurex::TensorView::make_2d(
+                input.data(), rows, in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_2d(
+                output.data(), rows, out_features_, aurex::DType::BF16);
+            aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
             return;
         }
     }
@@ -153,26 +157,30 @@ void Linear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int 
 
 void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
     if (seq_len <= 0) return;
-    // Fast path: native bf16 GEMV kernel for single-token decode.
+    // Fast path: Aurex bf16 GEMV kernel for single-token decode.
     if (seq_len == 1 && (in_features_ % 8 == 0) &&
         aila::env::read_flag("AILA_BF16_GEMV", true) &&
         input.dtype() == aila::DType::bf16 &&
         output.dtype() == aila::DType::bf16) {
+        Tensor* gemv_w = nullptr;
         if (gemv_weight_.valid()) {
-            ops::bf16_gemv_bf16(ctx, gemv_weight_,
-                input.data_as<bf16>(), output.data_as<bf16>(),
-                out_features_, in_features_);
-            return;
+            gemv_w = &gemv_weight_;
+        } else if (!preprocessed_ && weight_ && weight_->valid() &&
+                   weight_->dtype() == aila::DType::bf16 &&
+                   weight_->ndim() == 2 &&
+                   weight_->shape(0) == out_features_ &&
+                   weight_->shape(1) == in_features_) {
+            gemv_w = weight_;
         }
-        if (!preprocessed_ && out_features_ >= 65536 &&
-            weight_ && weight_->valid() &&
-            weight_->dtype() == aila::DType::bf16 &&
-            weight_->ndim() == 2 &&
-            weight_->shape(0) == out_features_ &&
-            weight_->shape(1) == in_features_) {
-            ops::bf16_gemv_bf16(ctx, *weight_,
-                input.data_as<bf16>(), output.data_as<bf16>(),
-                out_features_, in_features_);
+        if (gemv_w) {
+            const auto w_view = aurex::TensorView::make_2d(
+                gemv_w->data(), out_features_, in_features_,
+                aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+            const auto x_view = aurex::TensorView::make_1d(
+                input.data(), in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_1d(
+                output.data(), out_features_, aurex::DType::BF16);
+            aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
             return;
         }
     }
@@ -194,7 +202,7 @@ void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
 void Linear::forward_bias(Context& ctx, Tensor& input, Tensor& bias,
                           Tensor& output, int seq_len) {
     if (seq_len <= 0) return;
-    // Fast path: native bf16 GEMV + bias for single-token decode
+    // Fast path: Aurex bf16 GEMV + bias for single-token decode
     if (seq_len == 1 && aila::env::read_flag("AILA_BF16_GEMV", true) &&
         bias.dtype() == aila::DType::bf16) {
         Tensor* gemv_w = gemv_weight_.valid()
@@ -204,15 +212,19 @@ void Linear::forward_bias(Context& ctx, Tensor& input, Tensor& bias,
                                     ? weight_
                                     : nullptr);
         if (gemv_w) {
-            ops::bf16_gemv_bf16(ctx, *gemv_w,
-                input.data_as<bf16>(), output.data_as<bf16>(),
-                out_features_, in_features_);
-            const bf16* bias_ptr = bias.data_as<bf16>();
-            bf16* out = output.data_as<bf16>();
-            ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(out_features_)),
-                [=](sycl::id<1> i) {
-                    out[i] = bf16(static_cast<float>(out[i]) + static_cast<float>(bias_ptr[i]));
-                });
+            const auto w_view = aurex::TensorView::make_2d(
+                gemv_w->data(), out_features_, in_features_,
+                aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+            const auto x_view = aurex::TensorView::make_1d(
+                input.data(), in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_1d(
+                output.data(), out_features_, aurex::DType::BF16);
+            aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+            const auto y2d = aurex::TensorView::make_2d(
+                output.data(), 1, out_features_, aurex::DType::BF16);
+            const auto b_view = aurex::TensorView::make_1d(
+                bias.data(), out_features_, aurex::DType::BF16);
+            aurex::bias_add_bf16(ctx.aurex(), y2d, b_view, y2d);
             return;
         }
     }
