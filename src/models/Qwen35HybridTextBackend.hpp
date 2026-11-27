@@ -2,6 +2,7 @@
 
 #include "IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
+#include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
 #include <cstddef>
 #include <memory>
@@ -203,6 +204,7 @@ private:
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_scores(Context& ctx, int seq_len);
     void ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len);
+    void ensure_gdn_chunk_scratch(Context& ctx, int seq_len);
     void run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
                                      Tensor& qkv_src, Tensor& z_src,
                                      Tensor& a_src, Tensor& b_src);
@@ -319,5 +321,6 @@ private:
         std::vector<float> d;
         std::vector<sycl::ext::oneapi::bfloat16> out_bf16;
     } linear_delta_scratch_;
+    ops::GdnChunkScratch gdn_chunk_scratch_;
 
 };

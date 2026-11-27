@@ -3,6 +3,7 @@
 #include "IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
 #include "../ops/Bnb4BitLinear.hpp"
+#include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
 #include "../core/Tensor.hpp"
 #include "engine/Types.hpp"
@@ -221,6 +222,7 @@ private:
     Qwen35HybridBnB4Buffers buf_;
     Bnb4BitLinearScratch linear_scratch_;
     Qwen35HybridDeltaScratch linear_delta_scratch_;
+    ops::GdnChunkScratch gdn_chunk_scratch_;
     Linear lm_head_;
     Tensor lastTokenLogits_;
     Tensor batchLogits_, batchLogitsView_;
@@ -235,6 +237,7 @@ private:
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_scores(Context& ctx, int seq_len);
     void ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len);
+    void ensure_gdn_chunk_scratch(Context& ctx, int seq_len);
 
     void run_linear_delta_decode_gpu(Context& ctx, Layer& layer,
                                       LayerCache& cache,

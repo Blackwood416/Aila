@@ -186,7 +186,7 @@ Documented regressions to avoid:
 
 ## 8. Development, Hygiene & Anti-Entropy Specification
 
-To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these six rules:
+To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these seven rules:
 
 1. **Mandatory Verification Tiers (`tools/verify-q4e.ps1`)**:
    - Run `-Tier fast` during inner-loop operator/kernel iteration.
@@ -209,5 +209,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1400`, `AILA_Q4E_MAX_GPU_SLOTS=3360` with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.
    - **Single-Row vs. Multi-Row Symmetry**: Single-row and batched (`_rows`) entry points for the same operator must dispatch to numerically symmetric kernel variants so verification and interior-checkpoint canaries stay aligned.
+7. **Commit on Every Completed Round**:
+   - Unless the user explicitly asks to defer committing, create a git commit for all verified changes at the end of every completed round (staging only intentional project files, keeping local untracked directories such as `.pi/` unstaged) and include the resulting commit ID in the final reply.
 
 

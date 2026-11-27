@@ -123,16 +123,16 @@ void solve_chunk(Context& ctx, const float* p, float* state, float* matrix,
                     matrix[(size_t(h)*M+T+v)*T+t]=k[t*D+v]*ratio;
                 }
                 item.barrier(sycl::access::fence_space::local_space);
-                float ks[T]={},qs[T]={},d[T]={};
+                float d[T]={},qs[T]={};
                 for(int j=0;j<D;++j) {
                     const float s=state[(size_t(h)*D+j)*D+v];
                     #pragma unroll
-                    for(int t=0;t<T;++t) {ks[t]+=k[t*D+j]*s; qs[t]+=q[t*D+j]*s;}
+                    for(int t=0;t<T;++t) {d[t]+=k[t*D+j]*s; qs[t]+=q[t*D+j]*s;}
                 }
                 #pragma unroll
                 for(int t=0;t<T;++t) {
                     const float val=t<n?p[(size_t(start+t)*heads+h)*P+2*D+v]:0.f;
-                    float dv=beta[t]*(val-prefix[t]*ks[t]);
+                    float dv=beta[t]*(val-prefix[t]*d[t]);
                     #pragma unroll
                     for(int j=0;j<t;++j) dv-=l[t*T+j]*d[j];
                     d[t]=dv;
@@ -225,16 +225,16 @@ void chunk_scan(Context& ctx, const float* p, float* state, float* raw,
                         mat[(T+v)*T+t]=kt[t*D+v]*ratio;
                     }
                     item.barrier(sycl::access::fence_space::local_space);
-                    // ks and qs are the only private arrays that must survive the
-                    // whole S0 projection; bse was a third (16 more live registers)
-                    // and measured as a 4,992-byte private spill per thread, which
-                    // is why the base term is recomputed from prefix/qs instead.
-                    float ks[T]={},qs[T]={},d[T]={};
+                    // d holds k*S0 during the projection and is overwritten in-place
+                    // with the triangular delta solution (each t reads d[t] once and
+                    // only prior d[j<t]), freeing 32 GRFs in SIMD16 without changing
+                    // FP32 arithmetic order.
+                    float d[T]={},qs[T]={};
                     // The S0 projections touch one strided element of the state
                     // column per j, so a naive j loop serialises on 128 separate
-                    // L2 round trips. Eight independent loads are issued per block
-                    // to keep that latency pipeline full.
-                    constexpr int kPrefetch=8;
+                    // L2 round trips. Four independent loads per block keep the
+                    // latency pipeline full without spilling registers in 128-GRF mode.
+                    constexpr int kPrefetch=4;
                     for(int j0=0;j0<D;j0+=kPrefetch) {
                         float sv[kPrefetch];
                         #pragma unroll
@@ -243,14 +243,15 @@ void chunk_scan(Context& ctx, const float* p, float* state, float* raw,
                         for(int u=0;u<kPrefetch;++u) {
                             #pragma unroll
                             for(int t=0;t<T;++t) {
-                                ks[t]+=kt[t*D+j0+u]*sv[u]; qs[t]+=qt[t*D+j0+u]*sv[u];
+                                d[t]+=kt[t*D+j0+u]*sv[u]; qs[t]+=qt[t*D+j0+u]*sv[u];
                             }
                         }
                     }
                     #pragma unroll
                     for(int t=0;t<T;++t) {
                         const float val=t<n?row(t)[2*D+v]:0.f;
-                        float dv=beta[t]*(val-prefix[t]*ks[t]);
+                        float dv=beta[t]*(val-prefix[t]*d[t]);
+                        #pragma unroll
                         for(int j=0;j<t;++j) dv-=l[t*T+j]*d[j];
                         d[t]=dv;
                     }
@@ -309,16 +310,22 @@ void GdnChunkScratch::Reserve(Context& ctx,int tokens,int valueHeads,void* exter
     if(tokens<=0 || valueHeads<=0) throw std::invalid_argument("Invalid GDN chunk capacity");
     ctx.synchronize(); // growth is outside the execution hot path
     using f32=aila::DType;
-    prepared=external_prepared_ptr
+    Tensor next_prepared=external_prepared_ptr
         ? Tensor::view(ctx,external_prepared_ptr,{tokens,valueHeads,P},f32::f32)
         : Tensor::allocate(ctx,{tokens,valueHeads,P},f32::f32);
-    matrix=Tensor::allocate(ctx,{valueHeads,M,T},f32::f32);
-    delta=Tensor::allocate(ctx,{valueHeads,T,D},f32::f32);
-    base=Tensor::allocate(ctx,{valueHeads,T,D},f32::f32);
-    decay=Tensor::allocate(ctx,{valueHeads},f32::f32);
-    raw=external_raw_ptr
+    Tensor next_matrix=Tensor::allocate(ctx,{valueHeads,M,T},f32::f32);
+    Tensor next_delta=Tensor::allocate(ctx,{valueHeads,T,D},f32::f32);
+    Tensor next_base=Tensor::allocate(ctx,{valueHeads,T,D},f32::f32);
+    Tensor next_decay=Tensor::allocate(ctx,{valueHeads},f32::f32);
+    Tensor next_raw=external_raw_ptr
         ? Tensor::view(ctx,external_raw_ptr,{tokens,valueHeads,D},f32::f32)
         : Tensor::allocate(ctx,{tokens,valueHeads,D},f32::f32);
+    prepared=std::move(next_prepared);
+    matrix=std::move(next_matrix);
+    delta=std::move(next_delta);
+    base=std::move(next_base);
+    decay=std::move(next_decay);
+    raw=std::move(next_raw);
     capacity=tokens;heads=valueHeads;
 }
 

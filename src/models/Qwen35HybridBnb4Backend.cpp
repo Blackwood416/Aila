@@ -151,6 +151,20 @@ void Qwen35HybridBnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_l
                   incr_prefill_seq_cap_, incr_prefill_total_cap_);
 }
 
+void Qwen35HybridBnb4Backend::ensure_gdn_chunk_scratch(Context& ctx, int seq_len) {
+    if (seq_len < 16 || !use_delta_linear_) return;
+    if (linear_head_dim_ != 128 || cfg_.linear_value_head_dim != 128 ||
+        linear_conv_kernel_dim_ != 4 || linear_q_heads_ <= 0 ||
+        linear_kv_heads_ <= 0 || (linear_kv_heads_ % linear_q_heads_) != 0) {
+        return;
+    }
+    static const bool s_force_host_grouped_linear =
+        aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
+    if (linear_kv_heads_ > linear_q_heads_ && s_force_host_grouped_linear) return;
+    const int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
+    gdn_chunk_scratch_.Reserve(ctx, new_cap, linear_kv_heads_);
+}
+
 Qwen35HybridBnb4Backend::Qwen35HybridBnb4Backend()
     : profile_(std::make_unique<ProfileState>()) {}
 
@@ -1208,11 +1222,19 @@ void Qwen35HybridBnb4Backend::run_linear_delta_prefill_gpu_batched(
     state.conv_head = cache.linear_conv_head;
     state.device_state_dirty = cache.device_state_dirty;
 
+    const bf16* fused_ptr = static_cast<const bf16*>(fused_all.data());
+    bf16* out_ptr = static_cast<bf16*>(out_dst.data());
+    if (seq_len >= 16 &&
+        ops::try_linear_delta_prefill_chunked(
+            ctx, geom, weights, state, gdn_chunk_scratch_,
+            fused_ptr, out_ptr, seq_len, false)) {
+        cache.linear_conv_head = state.conv_head;
+        cache.device_state_dirty = state.device_state_dirty;
+        return;
+    }
+
     ops::run_linear_delta_prefill_gpu_batched(
-        ctx, geom, weights, state,
-        static_cast<const bf16*>(fused_all.data()),
-        static_cast<bf16*>(out_dst.data()),
-        seq_len);
+        ctx, geom, weights, state, fused_ptr, out_ptr, seq_len);
 
     cache.linear_conv_head = state.conv_head;
     cache.device_state_dirty = state.device_state_dirty;
@@ -1600,6 +1622,7 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
         } else {
             ensure_incr_prefill_scores(ctx, seq_len, cached_len);
         }
+        ensure_gdn_chunk_scratch(ctx, seq_len);
     }
 
     time_stage(ProfileStage::EmbedNorm, [&] {
