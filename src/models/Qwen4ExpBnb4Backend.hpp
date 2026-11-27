@@ -854,8 +854,6 @@ private:
     Linear lm_head_;
     Tensor lm_head_q8_weight_;
     Tensor lm_head_q8_scale_;
-    Tensor lm_head_q8_input_;
-    Tensor lm_head_q8_input_scale_;
     bool lmHeadQ8Enabled_ = false;
     uint64_t lmHeadQ8ForwardCount_ = 0, lmHeadQ8RowCount_ = 0;
     Tensor lastTokenLogits_;

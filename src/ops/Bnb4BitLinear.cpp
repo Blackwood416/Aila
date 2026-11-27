@@ -1480,13 +1480,6 @@ inline int8_t quantize_moe_front_q8_value(float value, float maximum, bool fast_
     return static_cast<int8_t>(rounded);
 }
 
-inline int32_t bf16_head_signed_dot4(int32_t packed_a, int32_t packed_b) {
-    // Local compiler idiom avoids dot_product.hpp's external definitions.
-    const int8_t* a = reinterpret_cast<const int8_t*>(&packed_a);
-    const int8_t* b = reinterpret_cast<const int8_t*>(&packed_b);
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-}
-
 sycl::event quantize_bf16_head_blocks(Context& ctx, const bf16* input,
     int8_t* quantized, float* scales, size_t blocks) {
     constexpr int wg = 128, sg_size = 16, blocks_per_group = wg / sg_size;
@@ -1556,163 +1549,12 @@ sycl::event quantize_bf16_weights_q8_64(Context& ctx, Tensor& raw,
         raw.shape(1) > std::numeric_limits<int>::max() ||
         !bf16_q8_head_supported(ctx, static_cast<int>(raw.shape(1)), static_cast<int>(raw.shape(0))) ||
         !bf16_head_tensor_matches(ctx, raw, aila::DType::bf16, raw.numel()) ||
-        !bf16_head_tensor_matches(ctx, q8, aila::DType::u8, raw.numel()) ||
+        !bf16_head_tensor_matches(ctx, q8, aila::DType::s8, raw.numel()) ||
         !bf16_head_tensor_matches(ctx, scales, aila::DType::f32, raw.numel() / 64) ||
         bf16_head_tensors_overlap(raw, q8) || bf16_head_tensors_overlap(raw, scales) || bf16_head_tensors_overlap(q8, scales))
         throw std::invalid_argument("quantize_bf16_weights_q8_64: unsupported Context, shape or tensors");
     return quantize_bf16_head_blocks(ctx, raw.data_as<bf16>(), q8.data_as<int8_t>(),
                                     scales.data_as<float>(), static_cast<size_t>(raw.numel() / 64));
-}
-
-sycl::event bf16_q8_head_forward(Context& ctx, Tensor& q8, Tensor& scales,
-    Tensor& input, Tensor& output, Tensor& xq, Tensor& xs, int rows, int hidden, int vocab) {
-    const int64_t weight_elements = int64_t(hidden) * vocab;
-    if (rows <= 0 || !bf16_q8_head_supported(ctx, hidden, vocab) ||
-        !bf16_head_tensor_matches(ctx, q8, aila::DType::u8, weight_elements) ||
-        !bf16_head_tensor_matches(ctx, scales, aila::DType::f32, weight_elements / 64) ||
-        !bf16_head_tensor_matches(ctx, input, aila::DType::bf16, int64_t(rows) * hidden) ||
-        !bf16_head_tensor_matches(ctx, output, aila::DType::bf16, int64_t(rows) * vocab) ||
-        !bf16_head_tensor_matches(ctx, xq, aila::DType::u8, hidden) ||
-        !bf16_head_tensor_matches(ctx, xs, aila::DType::f32, hidden / 64))
-        throw std::invalid_argument("bf16_q8_head_forward: unsupported Context, shape or tensors");
-    const Tensor* tensors[] = {&q8, &scales, &input, &output, &xq, &xs};
-    for (int a = 0; a < 6; ++a) for (int b = a + 1; b < 6; ++b) {
-        if (bf16_head_tensors_overlap(*tensors[a], *tensors[b]))
-            throw std::invalid_argument("bf16_q8_head_forward: overlapping tensors");
-    }
-    constexpr int wg = 256, sg_size = 16, rows_per_group = wg / sg_size;
-    const int blocks_per_row = hidden / 64;
-    const int8_t* weights = q8.data_as<int8_t>();
-    const float* weight_scales = scales.data_as<float>();
-    int8_t* input_codes = xq.data_as<int8_t>();
-    float* input_scales = xs.data_as<float>();
-    sycl::event last;
-    // Two-token verification fastpath. Each work-group step loads one 64-value
-    // weight block and one block scale once and applies the identical
-    // bf16_head_signed_dot4 / sycl::fma expressions to both activation rows, so
-    // the head pays half the weight traffic of two independent launches.
-    if (rows == 2 && xq.numel() >= int64_t(2) * hidden &&
-        xs.numel() >= int64_t(2) * (hidden / 64)) {
-        quantize_bf16_head_blocks(ctx, input.data_as<bf16>(),
-                                 input_codes, input_scales, size_t(2 * blocks_per_row));
-        bf16* destination0 = output.data_as<bf16>();
-        bf16* destination1 = destination0 + size_t(vocab);
-        return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(size_t(vocab / rows_per_group) * wg, wg),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const int lane = static_cast<int>(item.get_local_linear_id() % sg_size);
-                    const int row = static_cast<int>(item.get_group(0)) * rows_per_group
-                        + static_cast<int>(item.get_local_linear_id() / sg_size);
-                    const int8_t* w = weights + size_t(row) * hidden;
-                    const float* ws = weight_scales + size_t(row) * blocks_per_row;
-                    float acc0 = 0.0f, acc1 = 0.0f;
-                    #pragma unroll 4
-                    for (int k = lane * 8; k < hidden; k += sg_size * 8) {
-                        if (k + sg_size * 8 < hidden) {
-                            sycl::ext::oneapi::experimental::prefetch(w + k + sg_size * 8);
-                        }
-                        const int32_t w0 = *reinterpret_cast<const int32_t*>(w + k);
-                        const int32_t w1 = *reinterpret_cast<const int32_t*>(w + k + 4);
-                        const int32_t x0 = *reinterpret_cast<const int32_t*>(input_codes + k);
-                        const int32_t x1 = *reinterpret_cast<const int32_t*>(input_codes + k + 4);
-                        const int32_t y0 = *reinterpret_cast<const int32_t*>(input_codes + hidden + k);
-                        const int32_t y1 = *reinterpret_cast<const int32_t*>(input_codes + hidden + k + 4);
-                        const int blk = k >> 6;
-                        const float scale = ws[blk];
-                        const int32_t dot0 = bf16_head_signed_dot4(w0, x0) + bf16_head_signed_dot4(w1, x1);
-                        const int32_t dot1 = bf16_head_signed_dot4(w0, y0) + bf16_head_signed_dot4(w1, y1);
-                        acc0 = sycl::fma(static_cast<float>(dot0), scale * input_scales[blk], acc0);
-                        acc1 = sycl::fma(static_cast<float>(dot1),
-                                        scale * input_scales[blocks_per_row + blk], acc1);
-                    }
-                    const float sum0 = sycl::reduce_over_group(item.get_sub_group(), acc0, sycl::plus<float>());
-                    const float sum1 = sycl::reduce_over_group(item.get_sub_group(), acc1, sycl::plus<float>());
-                    if (lane == 0) {
-                        destination0[row] = bf16(sum0);
-                        destination1[row] = bf16(sum1);
-                    }
-                });
-        });
-    }
-    if (rows >= 3 && rows <= 4 && xq.numel() >= int64_t(rows) * hidden &&
-        xs.numel() >= int64_t(rows) * (hidden / 64)) {
-        quantize_bf16_head_blocks(ctx, input.data_as<bf16>(),
-                                 input_codes, input_scales, size_t(rows * blocks_per_row));
-        bf16* destination0 = output.data_as<bf16>();
-        auto submit_multi = [&](auto rows_tag) -> sycl::event {
-            constexpr int R = decltype(rows_tag)::value;
-            return ctx.queue().submit([&](sycl::handler& cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(size_t(vocab / rows_per_group) * wg, wg),
-                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                        const int lane = static_cast<int>(item.get_local_linear_id() % sg_size);
-                        const int row = static_cast<int>(item.get_group(0)) * rows_per_group
-                            + static_cast<int>(item.get_local_linear_id() / sg_size);
-                        const int8_t* w = weights + size_t(row) * hidden;
-                        const float* ws = weight_scales + size_t(row) * blocks_per_row;
-                        float acc[R] = {};
-                        #pragma unroll 4
-                        for (int k = lane * 8; k < hidden; k += sg_size * 8) {
-                            if (k + sg_size * 8 < hidden) {
-                                sycl::ext::oneapi::experimental::prefetch(w + k + sg_size * 8);
-                            }
-                            const int32_t w0 = *reinterpret_cast<const int32_t*>(w + k);
-                            const int32_t w1 = *reinterpret_cast<const int32_t*>(w + k + 4);
-                            const int blk = k >> 6;
-                            const float scale = ws[blk];
-                            #pragma unroll
-                            for (int r = 0; r < R; ++r) {
-                                const int32_t x0 = *reinterpret_cast<const int32_t*>(input_codes + r * hidden + k);
-                                const int32_t x1 = *reinterpret_cast<const int32_t*>(input_codes + r * hidden + k + 4);
-                                const int32_t dot = bf16_head_signed_dot4(w0, x0) + bf16_head_signed_dot4(w1, x1);
-                                acc[r] = sycl::fma(static_cast<float>(dot),
-                                                   scale * input_scales[r * blocks_per_row + blk], acc[r]);
-                            }
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < R; ++r) {
-                            const float sum = sycl::reduce_over_group(item.get_sub_group(), acc[r], sycl::plus<float>());
-                            if (lane == 0) {
-                                destination0[size_t(r) * vocab + row] = bf16(sum);
-                            }
-                        }
-                    });
-            });
-        };
-        if (rows == 3) return submit_multi(std::integral_constant<int, 3>{});
-        return submit_multi(std::integral_constant<int, 4>{});
-    }
-    for (int token = 0; token < rows; ++token) {
-        quantize_bf16_head_blocks(ctx, input.data_as<bf16>() + size_t(token) * hidden,
-                                 input_codes, input_scales, size_t(blocks_per_row));
-        bf16* destination = output.data_as<bf16>() + size_t(token) * vocab;
-        last = ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(size_t(vocab / rows_per_group) * wg, wg),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const int lane = static_cast<int>(item.get_local_linear_id() % sg_size);
-                    const int row = static_cast<int>(item.get_group(0)) * rows_per_group
-                        + static_cast<int>(item.get_local_linear_id() / sg_size);
-                    const int8_t* w = weights + size_t(row) * hidden;
-                    const float* ws = weight_scales + size_t(row) * blocks_per_row;
-                    float acc = 0.0f;
-                    #pragma unroll 4
-                    for (int k = lane * 8; k < hidden; k += sg_size * 8) {
-                        if (k + sg_size * 8 < hidden) {
-                            sycl::ext::oneapi::experimental::prefetch(w + k + sg_size * 8);
-                        }
-                        const int32_t w0 = *reinterpret_cast<const int32_t*>(w + k);
-                        const int32_t w1 = *reinterpret_cast<const int32_t*>(w + k + 4);
-                        const int32_t x0 = *reinterpret_cast<const int32_t*>(input_codes + k);
-                        const int32_t x1 = *reinterpret_cast<const int32_t*>(input_codes + k + 4);
-                        const int32_t dot = bf16_head_signed_dot4(w0, x0) + bf16_head_signed_dot4(w1, x1);
-                        const int blk = k >> 6;
-                        acc = sycl::fma(static_cast<float>(dot), ws[blk] * input_scales[blk], acc);
-                    }
-                    const float sum = sycl::reduce_over_group(item.get_sub_group(), acc, sycl::plus<float>());
-                    if (lane == 0) destination[row] = bf16(sum);
-                });
-        });
-    }
-    return last;
 }
 
 void bf16_moe_front_fused(Context& ctx, const bf16* router_weight,

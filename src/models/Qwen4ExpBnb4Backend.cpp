@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "../core/AurexBridge.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
@@ -812,12 +813,8 @@ bool Qwen4ExpBnb4Backend::load(
         if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
             raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
             throw std::runtime_error("Qwen4Exp Q8 head requires raw BF16 [248320,2560] in model Context");
-        lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::u8);
+        lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::s8);
         lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
-        // Four activation rows so multi-row verification (rows 2..4) quantizes
-        // every row in one pass instead of reusing one row's scratch.
-        lm_head_q8_input_ = Tensor::allocate(ctx, {4 * hidden_size_}, aila::DType::u8);
-        lm_head_q8_input_scale_ = Tensor::allocate(ctx, {4 * (hidden_size_ / 64)}, aila::DType::f32);
         ops::quantize_bf16_weights_q8_64(ctx, raw_lm_head, lm_head_q8_weight_, lm_head_q8_scale_);
         ctx.synchronize(); // Raw BF16 cannot be freed until conversion drains.
         weights.erase("lm_head.weight"); // Keeps host mmap; no transposed BF16 or oneDNN head.
@@ -3053,14 +3050,25 @@ void Qwen4ExpBnb4Backend::RunPendingAdaptiveSwap(Context& ctx) {
 sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
     Context& ctx, Tensor& input, Tensor& output, int rows) {
     if (lmHeadQ8Enabled_) {
-        sycl::event ev = ops::bf16_q8_head_forward(ctx, lm_head_q8_weight_, lm_head_q8_scale_,
-            input, output, lm_head_q8_input_, lm_head_q8_input_scale_, rows, hidden_size_, cfg_.vocab_size);
+        const auto w_v = aurex::TensorView::make_2d(
+            lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
+        const auto s_v = aurex::TensorView::make_2d(
+            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64, aurex::DType::F32);
+        const auto x_v = aurex::TensorView::make_2d(
+            input.data(), rows, hidden_size_, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(
+            output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+        if (rows <= 4) {
+            aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+        } else {
+            aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+        }
         ++lmHeadQ8ForwardCount_;
         lmHeadQ8RowCount_ += static_cast<uint64_t>(rows);
         if (lmHeadQ8ForwardCount_ == 1)
-            AILA_LOG_DEBUG("[Q4E LM Head Q8] actual_enabled=1 rows=%d hidden=%d vocab=%d activation_block=64 input_quantization=1",
+            AILA_LOG_DEBUG("[Q4E LM Head Q8] actual_enabled=1 backend=aurex_w8a16 rows=%d hidden=%d vocab=%d weight_block=64",
                 rows, hidden_size_, cfg_.vocab_size);
-        return ev;
+        return sycl::event{};
     }
     if (verify_rows_alignment_ && rows > 1) {
         // Verify-path alignment: one head GEMV per row so the window matches

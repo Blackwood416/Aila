@@ -12,17 +12,10 @@ namespace ops {
 // H divisible by 64 and V divisible by 16; the current backend additionally
 // gates the measured model shape. Caller owns every Tensor in this Context.
 bool bf16_q8_head_supported(Context& ctx, int hidden, int vocab);
-// Converts raw row-major BF16 [V,H] once. q8 [V,H] uses u8 storage for
+// Converts raw row-major BF16 [V,H] once. q8 [V,H] uses s8 storage for
 // signed codes, scales [V,H/64] are f32. Caller must drain before freeing raw.
 sycl::event quantize_bf16_weights_q8_64(Context& ctx, Tensor& raw,
                                       Tensor& q8, Tensor& scales);
-// Queues activation quantization and GEMV for every row; one-row xq[H] and
-// xs[H/64] scratch is reused only on the in-order queue. No USM allocations,
-// oneDNN descriptors, or synchronization. Disjoint spans must stay alive until
-// work drains. This changes the original BF16 head arithmetic.
-sycl::event bf16_q8_head_forward(Context& ctx, Tensor& q8, Tensor& scales,
-    Tensor& input, Tensor& output, Tensor& xq, Tensor& xs,
-    int rows, int hidden, int vocab);
 // Independent consumers of one decode activation. The optional Q8 outputs
 // must either both be supplied or both be null. No weight concatenation or
 // change to router top-k arithmetic is involved.

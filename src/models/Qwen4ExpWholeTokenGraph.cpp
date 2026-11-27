@@ -1293,23 +1293,13 @@ Tensor& Qwen4ExpBnb4Backend::ForwardWholeTokenGraph(
 
         if (options.need_logits) {
             RunHyperConnection(ctx, mixer_, 1, false);
-            if (lmHeadQ8Enabled_) {
-                ops::bf16_q8_head_forward(
-                    ctx, lm_head_q8_weight_, lm_head_q8_scale_, buf_.x,
-                    buf_.logits, lm_head_q8_input_,
-                    lm_head_q8_input_scale_, 1, hidden_size_,
-                    cfg_.vocab_size);
-                ++lmHeadQ8ForwardCount_;
-                ++lmHeadQ8RowCount_;
-            } else {
-                const bf16* last_x =
-                    buf_.x.data_as<bf16>() +
-                    static_cast<size_t>(count - 1) * hidden_size_;
-                Tensor x_last = Tensor::view(
-                    ctx, const_cast<bf16*>(last_x),
-                    {1, hidden_size_});
-                lm_head_.forward(ctx, x_last, buf_.logits, 1);
-            }
+            const bf16* last_x =
+                buf_.x.data_as<bf16>() +
+                static_cast<size_t>(count - 1) * hidden_size_;
+            Tensor x_last = Tensor::view(
+                ctx, const_cast<bf16*>(last_x),
+                {1, hidden_size_});
+            (void)ForwardLmHead(ctx, x_last, buf_.logits, 1);
             lastTokenLogits_ = Tensor::view(
                 ctx, buf_.logits.data(),
                 {1, static_cast<int64_t>(cfg_.vocab_size)},

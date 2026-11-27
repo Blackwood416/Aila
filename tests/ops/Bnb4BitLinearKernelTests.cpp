@@ -1026,6 +1026,88 @@ int bench_q4e_prefill_shapes() {
     return 0;
 }
 
+int run_q8_lm_head_aurex_w8a16_test() {
+    Context ctx;
+    constexpr int N = 1024;
+    constexpr int K = 512;
+    constexpr int G = 64;
+    constexpr int num_groups = K / G;
+
+    // Include negative and positive weights to guard signed DType::I8 decoding.
+    std::vector<bf16> h_w(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const float v = 0.04f * static_cast<float>(((n * 7 + k * 13) % 31) - 15);
+            h_w[static_cast<size_t>(n) * K + k] = bf16(v);
+        }
+    }
+    std::vector<bf16> h_x(static_cast<size_t>(8) * K);
+    for (int r = 0; r < 8; ++r) {
+        for (int k = 0; k < K; ++k) {
+            const float v = 0.05f * static_cast<float>(((r * 11 + k * 5) % 29) - 14);
+            h_x[static_cast<size_t>(r) * K + k] = bf16(v);
+        }
+    }
+
+    Tensor raw_w = Tensor::allocate(ctx, {N, K}, aila::DType::bf16);
+    Tensor q8_w = Tensor::allocate(ctx, {N, K}, aila::DType::s8);
+    Tensor q8_s = Tensor::allocate(ctx, {N, num_groups}, aila::DType::f32);
+    Tensor x_dev = Tensor::allocate(ctx, {8, K}, aila::DType::bf16);
+    Tensor y_dev = Tensor::allocate(ctx, {8, N}, aila::DType::bf16);
+
+    ctx.memcpy_h2d(raw_w.data(), h_w.data(), h_w.size() * sizeof(bf16));
+    ctx.memcpy_h2d(x_dev.data(), h_x.data(), h_x.size() * sizeof(bf16));
+    ops::quantize_bf16_weights_q8_64(ctx, raw_w, q8_w, q8_s);
+    ctx.synchronize();
+
+    std::vector<int8_t> h_wq(static_cast<size_t>(N) * K);
+    std::vector<float> h_ws(static_cast<size_t>(N) * num_groups);
+    ctx.memcpy_d2h(h_wq.data(), q8_w.data(), h_wq.size());
+    ctx.memcpy_d2h(h_ws.data(), q8_s.data(), h_ws.size() * sizeof(float));
+
+    const auto w_v = aurex::TensorView::make_2d(q8_w.data(), N, K, aurex::DType::I8);
+    const auto s_v = aurex::TensorView::make_2d(q8_s.data(), N, num_groups, aurex::DType::F32);
+
+    for (int rows : {1, 2, 3, 4, 8}) {
+        const auto x_v = aurex::TensorView::make_2d(x_dev.data(), rows, K, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(y_dev.data(), rows, N, aurex::DType::BF16);
+        if (rows <= 4) {
+            aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, G);
+        } else {
+            aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, G);
+        }
+        ctx.synchronize();
+
+        std::vector<bf16> h_y(static_cast<size_t>(rows) * N);
+        ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
+
+        double max_diff = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double w = static_cast<double>(h_wq[static_cast<size_t>(n) * K + k]) *
+                                     static_cast<double>(h_ws[static_cast<size_t>(n) * num_groups + k / G]);
+                    ref += static_cast<double>(static_cast<float>(h_x[static_cast<size_t>(r) * K + k])) * w;
+                }
+                const double got = static_cast<float>(h_y[static_cast<size_t>(r) * N + n]);
+                const double diff = std::abs(got - ref);
+                max_diff = std::max(max_diff, diff);
+                const double tol = 0.08 + 0.02 * std::abs(ref);
+                if (diff > tol || std::isnan(got)) {
+                    std::cerr << "FAIL q8_lm_head_aurex_w8a16 rows=" << rows
+                              << " r=" << r << " n=" << n << " got=" << got
+                              << " ref=" << ref << "\n";
+                    return 1;
+                }
+            }
+        }
+        std::cout << "[PASS] q8_lm_head_aurex_w8a16 rows=" << rows
+                  << " max_diff=" << max_diff << "\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1048,7 +1130,8 @@ int main() {
                        run_packed_nf4_gemm_shape_test(256, 4224, 2816) |
                        run_packed_nf4_gemm_shape_test(256, 2112, 2816, true) |
                        run_real_scgate_kernel_test() |
-                       run_real_qproj_kernel_test();
+                       run_real_qproj_kernel_test() |
+                       run_q8_lm_head_aurex_w8a16_test();
     if (failed != 0) {
         std::cout << "AilaBnb4BitLinearKernelTests: failed\n";
         return failed;
