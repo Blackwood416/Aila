@@ -246,8 +246,55 @@ set(CORE_OPS_SOURCES
     src/ops/QsaKvStreamOps.cpp
 )
 
-# Model backends, engine, inference runtime, vision/audio towers, CLI-facing API
-set(MODEL_SOURCES
+# Family-scoped model & engine source lists (acyclic DAG)
+set(MODEL_DENSE_SOURCES
+    src/models/Qwen3DenseBackend.cpp
+    src/models/Qwen3Bnb4Backend.cpp
+)
+
+set(MODEL_QWEN35_SOURCES
+    src/models/Qwen35HybridTextBackend.cpp
+    src/models/Qwen35HybridBnb4Backend.cpp
+    src/vision/Qwen35VisionEncoder.cpp
+)
+
+set(MODEL_QWEN4EXP_ARENA_SOURCES
+    src/models/Qwen4ExpExpertExecutor.cpp
+    src/models/Qwen4ExpExpertReader.cpp
+    src/models/Qwen4ExpHostArena.cpp
+    src/models/Qwen4ExpAdaptiveCache.cpp
+)
+
+set(MODEL_QWEN4EXP_SOURCES
+    src/models/Qwen4ExpPle.cpp
+    src/models/Qwen4ExpBnb4Backend.cpp
+    src/models/Qwen4ExpDecodeFusion.cpp
+    src/models/Qwen4ExpMtpDraft.cpp
+    src/models/Qwen4ExpMtpRuntime.cpp
+    src/models/Qwen4ExpPrefill.cpp
+    src/models/Qwen4ExpWholeTokenGraph.cpp
+)
+
+set(MODEL_AUDIO_SOURCES
+    src/models/Qwen3ASRBackend.cpp
+    src/models/Qwen3ASRBnb4Backend.cpp
+    src/models/Qwen3ForceAlignerBackend.cpp
+    src/models/Qwen3ForceAlignerBnb4Backend.cpp
+    src/models/Qwen3TTSBackend.cpp
+    src/audio/Qwen3ASRAudioEncoder.cpp
+    src/audio/SpeakerEncoder.cpp
+    src/audio/GpuSpeakerEncoder.cpp
+    src/audio/MimiEncoder.cpp
+)
+
+set(MODEL_DIFFUSION_SOURCES
+    src/models/DiffusionGemmaBnb4Backend.cpp
+    src/generation/DiffusionGemmaGenerator.cpp
+    src/vision/Gemma4VisionEncoder.cpp
+    src/vision/Yolo26Detector.cpp
+)
+
+set(ENGINE_SOURCES
     src/engine/EngineLoad.cpp
     src/engine/EngineContext.cpp
     src/engine/EngineGeneration.cpp
@@ -259,38 +306,20 @@ set(MODEL_SOURCES
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/models/Qwen3DenseBackend.cpp
-    src/models/Qwen3Bnb4Backend.cpp
-    src/models/Qwen35HybridTextBackend.cpp
-    src/models/Qwen35HybridBnb4Backend.cpp
-    src/models/Qwen3ASRBackend.cpp
-    src/models/Qwen3ASRBnb4Backend.cpp
-    src/models/Qwen3ForceAlignerBackend.cpp
-    src/models/Qwen3ForceAlignerBnb4Backend.cpp
-    src/models/Qwen3TTSBackend.cpp
-    src/models/DiffusionGemmaBnb4Backend.cpp
-    src/models/Qwen4ExpPle.cpp
-    src/models/Qwen4ExpBnb4Backend.cpp
-    src/models/Qwen4ExpDecodeFusion.cpp
-    src/models/Qwen4ExpMtpDraft.cpp
-    src/models/Qwen4ExpMtpRuntime.cpp
-    src/models/Qwen4ExpPrefill.cpp
-    src/models/Qwen4ExpWholeTokenGraph.cpp
-    src/models/Qwen4ExpExpertExecutor.cpp
-    src/models/Qwen4ExpExpertReader.cpp
-    src/models/Qwen4ExpHostArena.cpp
-    src/models/Qwen4ExpAdaptiveCache.cpp
-    src/generation/DiffusionGemmaGenerator.cpp
-    src/vision/Qwen35VisionEncoder.cpp
-    src/vision/Gemma4VisionEncoder.cpp
-    src/vision/Yolo26Detector.cpp
-    src/audio/Qwen3ASRAudioEncoder.cpp
-    src/audio/SpeakerEncoder.cpp
-    src/audio/GpuSpeakerEncoder.cpp
-    src/audio/MimiEncoder.cpp
     src/profile/Device.cpp
     src/api/aila_api.cpp
     src/bench/Benchmark.cpp
+)
+
+# Model backends, engine, inference runtime, vision/audio towers, CLI-facing API
+set(MODEL_SOURCES
+    ${MODEL_DENSE_SOURCES}
+    ${MODEL_QWEN35_SOURCES}
+    ${MODEL_QWEN4EXP_ARENA_SOURCES}
+    ${MODEL_QWEN4EXP_SOURCES}
+    ${MODEL_AUDIO_SOURCES}
+    ${MODEL_DIFFUSION_SOURCES}
+    ${ENGINE_SOURCES}
 )
 
 set(LIB_SOURCES
@@ -432,15 +461,21 @@ if(WIN32)
         ${PROJECT_SOURCE_DIR}/third_party/simdjson)
 endif()
 
+find_package(Threads REQUIRED)
+if(WIN32)
+    find_package(TBB CONFIG REQUIRED)
+endif()
+
 # ============================================================
-# Split Static Libraries: AilaCore (CPU) -> AilaCoreOps (SYCL Ops) -> AilaModels
+# Split Static Libraries: AilaCore (CPU) -> AilaCoreOps (SYCL Ops) -> Family Models -> AilaEngine
 # AilaLib remains an aggregate INTERFACE library for backwards compatibility.
 # ============================================================
 add_library(AilaCore STATIC ${CORE_CPU_SOURCES})
 target_compile_definitions(AilaCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_compile_options(AilaCore PRIVATE -fno-sycl -Wno-unused-command-line-argument)
-target_link_libraries(AilaCore PUBLIC simdjson)
+target_link_libraries(AilaCore PUBLIC simdjson soxr Threads::Threads)
 if(WIN32)
+    target_link_libraries(AilaCore PUBLIC windowscodecs ole32)
     target_link_directories(AilaCore PUBLIC "${AILA_COMPILER_ROOT}/lib")
 endif()
 target_include_directories(AilaCore PUBLIC
@@ -451,6 +486,9 @@ target_include_directories(AilaCore PUBLIC
 add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
+if(WIN32)
+    target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
+endif()
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
 endif()
@@ -459,19 +497,72 @@ target_include_directories(AilaCoreOps PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
-add_library(AilaModels STATIC ${MODEL_SOURCES})
-target_compile_definitions(AilaModels PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaModels PUBLIC AilaCoreOps soxr)
-if(WIN32)
-    target_link_libraries(AilaModels PUBLIC windowscodecs ole32)
-endif()
-target_include_directories(AilaModels PUBLIC
+add_library(AilaModelDense STATIC ${MODEL_DENSE_SOURCES})
+target_compile_definitions(AilaModelDense PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelDense PUBLIC AilaCoreOps)
+target_include_directories(AilaModelDense PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaModelQwen35 STATIC ${MODEL_QWEN35_SOURCES})
+target_compile_definitions(AilaModelQwen35 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen35 PUBLIC AilaCoreOps)
+target_include_directories(AilaModelQwen35 PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModelQwen4ExpArena STATIC ${MODEL_QWEN4EXP_ARENA_SOURCES})
+target_compile_definitions(AilaModelQwen4ExpArena PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaCoreOps)
+target_include_directories(AilaModelQwen4ExpArena PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModelQwen4Exp STATIC ${MODEL_QWEN4EXP_SOURCES})
+target_compile_definitions(AilaModelQwen4Exp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen4Exp PUBLIC AilaModelQwen4ExpArena)
+target_include_directories(AilaModelQwen4Exp PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModelAudio STATIC ${MODEL_AUDIO_SOURCES})
+target_compile_definitions(AilaModelAudio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelAudio PUBLIC AilaCoreOps)
+target_include_directories(AilaModelAudio PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModelDiffusion STATIC ${MODEL_DIFFUSION_SOURCES})
+target_compile_definitions(AilaModelDiffusion PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelDiffusion PUBLIC AilaCoreOps)
+target_include_directories(AilaModelDiffusion PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaEngine STATIC ${ENGINE_SOURCES})
+target_compile_definitions(AilaEngine PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaEngine PUBLIC
+    AilaModelDense
+    AilaModelQwen35
+    AilaModelQwen4Exp
+    AilaModelAudio
+    AilaModelDiffusion
+)
+target_include_directories(AilaEngine PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModels ALIAS AilaEngine)
+
 add_library(AilaLib INTERFACE)
-target_link_libraries(AilaLib INTERFACE AilaModels)
+target_link_libraries(AilaLib INTERFACE AilaEngine)
 
 aila_configure_sycl_pch()
 set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
@@ -481,14 +572,26 @@ list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
-set(AILA_MODELS_SYCL_PCH_SOURCES ${MODEL_SOURCES})
-list(REMOVE_ITEM AILA_MODELS_SYCL_PCH_SOURCES
+aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
+aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
+
+set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
+list(REMOVE_ITEM AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES
+    src/models/Qwen4ExpExpertReader.cpp
+)
+aila_enable_sycl_pch(AilaModelQwen4ExpArena SOURCES ${AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES})
+
+aila_enable_sycl_pch(AilaModelQwen4Exp SOURCES ${MODEL_QWEN4EXP_SOURCES})
+aila_enable_sycl_pch(AilaModelAudio SOURCES ${MODEL_AUDIO_SOURCES})
+aila_enable_sycl_pch(AilaModelDiffusion SOURCES ${MODEL_DIFFUSION_SOURCES})
+
+set(AILA_ENGINE_SYCL_PCH_SOURCES ${ENGINE_SOURCES})
+list(REMOVE_ITEM AILA_ENGINE_SYCL_PCH_SOURCES
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/models/Qwen4ExpExpertReader.cpp
 )
-aila_enable_sycl_pch(AilaModels SOURCES ${AILA_MODELS_SYCL_PCH_SOURCES})
+aila_enable_sycl_pch(AilaEngine SOURCES ${AILA_ENGINE_SYCL_PCH_SOURCES})
 
 # ============================================================
 # Shared Library: AilaShared
@@ -562,8 +665,6 @@ else()
     set_property(SOURCE src/inference/Request.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)
 endif()
 
-find_package(Threads REQUIRED)
-target_link_libraries(AilaCore PUBLIC Threads::Threads)
 target_link_libraries(AilaShared PRIVATE Threads::Threads)
 add_executable(AilaRequestStateTests
     tests/inference/RequestStateTests.cpp
@@ -656,7 +757,7 @@ if(MSVC)
 else()
     target_compile_options(AilaLoraExecutionTests PRIVATE -fno-fast-math)
 endif()
-target_link_libraries(AilaLoraExecutionTests PRIVATE AilaLib)
+target_link_libraries(AilaLoraExecutionTests PRIVATE AilaCoreOps)
 add_test(NAME AilaLoraExecutionFusedTests COMMAND AilaLoraExecutionTests fused)
 add_test(NAME AilaLoraExecutionDnnlTests COMMAND AilaLoraExecutionTests dnnl)
 set_tests_properties(AilaLoraExecutionFusedTests AilaLoraExecutionDnnlTests PROPERTIES
@@ -675,6 +776,10 @@ add_test(NAME AilaLayerReferenceTests COMMAND AilaLayerReferenceTests)
 set_tests_properties(AilaLayerReferenceTests PROPERTIES
     LABELS "gpu;inference;reference" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+set(_batch_link_Qwen3Batch AilaModelDense)
+set(_batch_link_HybridBatch AilaModelQwen35)
+set(_batch_link_BatchInference AilaLib)
+set(_batch_link_DecodeRowProjection AilaCoreOps)
 foreach(batchTarget IN ITEMS Qwen3Batch HybridBatch BatchInference DecodeRowProjection)
     add_executable(Aila${batchTarget}Tests tests/inference/${batchTarget}Tests.cpp)
     target_compile_definitions(Aila${batchTarget}Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -683,7 +788,7 @@ foreach(batchTarget IN ITEMS Qwen3Batch HybridBatch BatchInference DecodeRowProj
     else()
         target_compile_options(Aila${batchTarget}Tests PRIVATE -fno-fast-math)
     endif()
-    target_link_libraries(Aila${batchTarget}Tests PRIVATE AilaLib)
+    target_link_libraries(Aila${batchTarget}Tests PRIVATE ${_batch_link_${batchTarget}})
     add_test(NAME Aila${batchTarget}Tests COMMAND Aila${batchTarget}Tests)
     set_tests_properties(Aila${batchTarget}Tests PROPERTIES
         LABELS "gpu;inference;batch" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
@@ -756,7 +861,7 @@ if(MSVC)
 else()
     target_compile_options(AilaQwen35GroupedBf16Tests PRIVATE -fno-fast-math)
 endif()
-target_link_libraries(AilaQwen35GroupedBf16Tests PRIVATE AilaLib)
+target_link_libraries(AilaQwen35GroupedBf16Tests PRIVATE AilaModelQwen35)
 
 add_executable(AilaDeferredLoggingTests
     tests/inference/DeferredLoggingTests.cpp
@@ -872,7 +977,7 @@ target_include_directories(AilaYolo26InferRefAdapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaYolo26InferRefAdapter PRIVATE AilaLib)
+target_link_libraries(AilaYolo26InferRefAdapter PRIVATE AilaCoreOps)
 
 add_executable(AilaDiffusionGemmaNf4InferRefAdapter
     tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp
@@ -950,7 +1055,7 @@ target_include_directories(AilaQwen4ExpMoeBench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpMoeBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpMoeBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpGdnBench
     perf/qwen4exp/q4e_gdn_bench.cpp
@@ -963,7 +1068,7 @@ target_include_directories(AilaQwen4ExpGdnBench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpGdnBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpGdnBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpDecodeMoeBench
     perf/qwen4exp/q4e_decode_moe_bench.cpp
@@ -976,17 +1081,17 @@ target_include_directories(AilaQwen4ExpDecodeMoeBench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpDecodeMoeBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpDecodeMoeBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpPrefillSupplyBench perf/qwen4exp/q4e_prefill_supply_bench.cpp)
 target_compile_definitions(AilaQwen4ExpPrefillSupplyBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpPrefillSupplyBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpPrefillSupplyBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpPrefillSupplyBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpPrefillBlockBench perf/qwen4exp/q4e_prefill_block_bench.cpp)
 target_compile_definitions(AilaQwen4ExpPrefillBlockBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpPrefillBlockBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpPrefillBlockBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpPrefillBlockBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpDecodeMiscBench
     perf/qwen4exp/q4e_decode_misc_bench.cpp
@@ -994,22 +1099,22 @@ add_executable(AilaQwen4ExpDecodeMiscBench
 )
 target_compile_definitions(AilaQwen4ExpDecodeMiscBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpDecodeMiscBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpDecodeMiscBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpDecodeMiscBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpCpuMoePrefillBench perf/qwen4exp/q4e_cpu_moe_prefill_bench.cpp)
 target_compile_definitions(AilaQwen4ExpCpuMoePrefillBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpCpuMoePrefillBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpCpuMoePrefillBench PRIVATE AilaLib TBB::tbb)
+target_link_libraries(AilaQwen4ExpCpuMoePrefillBench PRIVATE AilaCoreOps TBB::tbb)
 
 add_executable(AilaQwen4ExpHostReadBench perf/qwen4exp/q4e_hostread_bench.cpp)
 target_compile_definitions(AilaQwen4ExpHostReadBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpHostReadBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpHostReadBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpHostReadBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpArenaDmaBench perf/qwen4exp/q4e_arena_dma_bench.cpp)
 target_compile_definitions(AilaQwen4ExpArenaDmaBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpArenaDmaBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaQwen4ExpArenaDmaBench PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpArenaDmaBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp
@@ -1021,7 +1126,7 @@ target_include_directories(AilaQwen4ExpModuleTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpModuleTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpModuleTests PRIVATE AilaModelQwen4Exp)
 add_test(NAME AilaQwen4ExpModuleTests COMMAND AilaQwen4ExpModuleTests)
 set_tests_properties(AilaQwen4ExpModuleTests PROPERTIES
     LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
@@ -1114,7 +1219,7 @@ target_include_directories(AilaQwen4ExpExpertReaderTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpExpertReaderTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpExpertReaderTests PRIVATE AilaModelQwen4ExpArena)
 add_test(NAME AilaQwen4ExpExpertReaderTests COMMAND AilaQwen4ExpExpertReaderTests)
 set_tests_properties(AilaQwen4ExpExpertReaderTests PROPERTIES LABELS "cpu;models;qwen4_exp;h4" TIMEOUT 120)
 
@@ -1127,7 +1232,7 @@ target_include_directories(AilaQwen4ExpHostArenaTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpHostArenaTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpHostArenaTests PRIVATE AilaModelQwen4ExpArena)
 add_test(NAME AilaQwen4ExpHostArenaTests COMMAND AilaQwen4ExpHostArenaTests)
 set_tests_properties(AilaQwen4ExpHostArenaTests PROPERTIES
     LABELS "gpu;models;qwen4_exp;arena" RESOURCE_LOCK aila_gpu TIMEOUT 120)
@@ -1141,7 +1246,7 @@ target_include_directories(AilaQwen4ExpAdaptiveCacheTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpAdaptiveCacheTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpAdaptiveCacheTests PRIVATE AilaModelQwen4ExpArena)
 add_test(NAME AilaQwen4ExpAdaptiveCacheTests COMMAND AilaQwen4ExpAdaptiveCacheTests)
 set_tests_properties(AilaQwen4ExpAdaptiveCacheTests PROPERTIES
     LABELS "gpu;models;qwen4_exp;cache" RESOURCE_LOCK aila_gpu TIMEOUT 300)
@@ -1158,7 +1263,7 @@ target_include_directories(AilaQwen4ExpArenaVerifyTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpArenaVerifyTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpArenaVerifyTests PRIVATE AilaModelQwen4ExpArena)
 if(NOT MSVC)
     target_compile_options(AilaQwen4ExpArenaVerifyTests PRIVATE -mavx2 -mfma)
 endif()
@@ -1211,7 +1316,7 @@ target_include_directories(AilaDiffusionGemmaModelSpecTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaDiffusionGemmaModelSpecTests PRIVATE AilaLib)
+target_link_libraries(AilaDiffusionGemmaModelSpecTests PRIVATE AilaCoreOps)
 add_test(NAME AilaDiffusionGemmaModelSpecTests COMMAND AilaDiffusionGemmaModelSpecTests)
 set_tests_properties(AilaDiffusionGemmaModelSpecTests PROPERTIES
     LABELS "gpu;models;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
@@ -1237,7 +1342,7 @@ target_include_directories(AilaDiffusionGemmaVisionTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaLib)
+target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaModelDiffusion)
 add_test(NAME AilaDiffusionGemmaVisionTests COMMAND AilaDiffusionGemmaVisionTests)
 set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
     LABELS "gpu;vision" RESOURCE_LOCK aila_gpu TIMEOUT 180)
@@ -1295,7 +1400,7 @@ target_include_directories(AilaMimiEncoderTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaMimiEncoderTests PRIVATE AilaLib simdjson)
+target_link_libraries(AilaMimiEncoderTests PRIVATE AilaModelAudio simdjson)
 add_test(NAME AilaMimiEncoderTests COMMAND AilaMimiEncoderTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaMimiEncoderTests PROPERTIES
     LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 180)
@@ -1518,7 +1623,9 @@ if(WIN32)
         add_executable(Aila${fixture} tests/inference/${fixture}.cpp)
         target_compile_definitions(Aila${fixture} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB
             AILA_IPC_WORKER_PATH="$<TARGET_FILE:AilaWorker>")
-        target_link_libraries(Aila${fixture} PRIVATE AilaLib AilaInferenceClient AilaBuildIdentity)
+        target_compile_options(Aila${fixture} PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+        target_link_options(Aila${fixture} PRIVATE -fno-sycl)
+        target_link_libraries(Aila${fixture} PRIVATE AilaCore AilaInferenceClient AilaBuildIdentity)
         if(MSVC)
             target_compile_options(Aila${fixture} PRIVATE /fp:precise)
         else()
@@ -1741,7 +1848,6 @@ if(WIN32)
             "Resolved oneAPI shared runtime directory is invalid: ${AILA_ONEAPI_SHARED_BIN_DIR}")
     endif()
 
-    find_package(TBB CONFIG REQUIRED)
     get_filename_component(AILA_TBB_ROOT "${TBB_DIR}/../../.." ABSOLUTE)
     set(AILA_TBB_BIN_DIR "${AILA_TBB_ROOT}/bin")
 
