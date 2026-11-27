@@ -410,17 +410,31 @@ sycl::event run_prefill_chunk_typed(Context& ctx, MoeExpertXmxScratch& scratch,
     if (dequant_done != nullptr) *dequant_done = last;
     (void)submit_gather<xmx_t>(ctx, scratch, chunk, x, hidden, last);
 
-    submit_chunk_gemm<xmx_t>(ctx, scratch, prim, bank, B, M, hidden, 2 * intermediate,
-                             scratch.a1, scratch.wgu_bf16[bank], scratch.c1, scratch.c1_f32);
     if constexpr (std::is_same_v<xmx_t, bf16>) {
         if (!scratch.c1_f32) {
-            moe_silu_gate_up_mul_flat(ctx, static_cast<const bf16*>(scratch.c1),
-                                      static_cast<bf16*>(scratch.a2), rows, intermediate);
+            const auto offsets_v = aurex::TensorView::make_1d(
+                prim.offsets_dev, static_cast<int64_t>(B) + 1, aurex::DType::I32);
+            const auto a_v = aurex::TensorView::make_2d(
+                scratch.a1, static_cast<int64_t>(rows), static_cast<int64_t>(hidden),
+                aurex::DType::BF16);
+            const auto w_v = aurex::TensorView::make_3d(
+                scratch.wgu_bf16[bank], static_cast<int64_t>(B),
+                static_cast<int64_t>(scratch.w_kn ? hidden : 2 * intermediate),
+                static_cast<int64_t>(scratch.w_kn ? 2 * intermediate : hidden),
+                aurex::DType::BF16);
+            const auto a2_v = aurex::TensorView::make_2d(
+                scratch.a2, static_cast<int64_t>(rows), static_cast<int64_t>(intermediate),
+                aurex::DType::BF16);
+            aurex::grouped_swiglu_gemm_bf16(ctx.aurex(), a_v, w_v, offsets_v, a2_v, !scratch.w_kn);
         } else {
+            submit_chunk_gemm<xmx_t>(ctx, scratch, prim, bank, B, M, hidden, 2 * intermediate,
+                                     scratch.a1, scratch.wgu_bf16[bank], scratch.c1, true);
             (void)submit_swiglu_f32<xmx_t>(ctx, static_cast<const float*>(scratch.c1),
                                            static_cast<xmx_t*>(scratch.a2), rows, intermediate);
         }
     } else {
+        submit_chunk_gemm<xmx_t>(ctx, scratch, prim, bank, B, M, hidden, 2 * intermediate,
+                                 scratch.a1, scratch.wgu_bf16[bank], scratch.c1, true);
         (void)submit_swiglu_f32<xmx_t>(ctx, static_cast<const float*>(scratch.c1),
                                        static_cast<xmx_t*>(scratch.a2), rows, intermediate);
     }
@@ -520,8 +534,9 @@ bool moe_expert_xmx_scratch_create(Context& ctx, MoeExpertXmxScratch& s, int max
         size_t(kMaxExpertsPerChunk) * 2 * size_t(intermediate) * size_t(hidden) * sizeof(bf16);
     const size_t dn_bytes =
         size_t(kMaxExpertsPerChunk) * size_t(hidden) * size_t(intermediate) * sizeof(bf16);
-    const size_t c1_bytes = size_t(rows) * 2 * size_t(intermediate) *
-                            (c1_f32 ? sizeof(float) : sizeof(bf16));
+    const size_t c1_bytes = c1_f32
+        ? (size_t(rows) * 2 * size_t(intermediate) * sizeof(float))
+        : 0u;
     // Locals are owned by the rollback lambda until the scratch commits.
     void* wgu0 = nullptr;
     void* wgu1 = nullptr;
@@ -552,7 +567,7 @@ bool moe_expert_xmx_scratch_create(Context& ctx, MoeExpertXmxScratch& s, int max
         wdn0 = ctx.alloc_device(dn_bytes);
         wdn1 = ctx.alloc_device(dn_bytes);
         a1 = ctx.alloc_device(size_t(rows) * size_t(hidden) * sizeof(bf16));
-        c1 = ctx.alloc_device(c1_bytes);
+        if (c1_bytes > 0) c1 = ctx.alloc_device(c1_bytes);
         a2 = ctx.alloc_device(size_t(rows) * size_t(intermediate) * sizeof(bf16));
         c2 = ctx.alloc_device(size_t(rows) * size_t(hidden) * sizeof(float));
         d_plan = ctx.alloc_device((size_t(kPlanBaseSlots) + 2 * size_t(rows)) * sizeof(int));
@@ -561,7 +576,7 @@ bool moe_expert_xmx_scratch_create(Context& ctx, MoeExpertXmxScratch& s, int max
         ctx.queue().memset(wdn0, 0, dn_bytes);
         ctx.queue().memset(wdn1, 0, dn_bytes);
         ctx.queue().memset(a1, 0, size_t(rows) * size_t(hidden) * sizeof(bf16));
-        ctx.queue().memset(c1, 0, c1_bytes);
+        if (c1 != nullptr) ctx.queue().memset(c1, 0, c1_bytes);
         ctx.queue().memset(a2, 0, size_t(rows) * size_t(intermediate) * sizeof(bf16));
         cache = new XmxCache();
     } catch (...) {

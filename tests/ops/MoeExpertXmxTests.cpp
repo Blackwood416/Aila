@@ -369,6 +369,7 @@ void run_pipeline_test() {
     expect(ops::moe_expert_xmx_scratch_create(ctx, scratch, 32, H, I),
            "moe_expert_xmx_scratch_create failed");
     expect(scratch.max_chunk_rows == 32, "scratch row capacity is not 32");
+    expect(scratch.c1 == nullptr, "default fused bf16 mode should omit intermediate c1 buffer");
 
     ops::MoeExpertXmxChunk chunk_a;
     chunk_a.num_experts = 2;
@@ -430,17 +431,17 @@ void run_pipeline_test() {
     expect(scratch.max_chunk_rows == 0 && scratch.a1 == nullptr && scratch.impl == nullptr,
            "scratch_destroy left state behind");
 
-    // Case D: the c1_f32 tightening (AILA_Q4E_PREFILL_EXPERT_XMX_C1_F32=1).  A
-    // scratch created with the flag set must latch the mode, run the same
-    // chunk_a plan through the f32 gate_up destination + f32-input SwiGLU, and
-    // land tighter to the fp64 reference than the bf16 c1 arm (case A).  The
-    // 0.03 budget is the project's tolerance contract
-    // (qwen38-r1-prefill-expert-xmx-plan-2026-10-16.md section 4).
+    // Case D: the c1_f32 path (AILA_Q4E_PREFILL_EXPERT_XMX_C1_F32=1). With
+    // aurex::grouped_swiglu_gemm_bf16 fused in FP32 GRF accumulators on Case A,
+    // both Case A (fused) and Case D (explicit f32 c1 + submit_swiglu_f32)
+    // evaluate SiLU(Gate)*Up in FP32 and should match closely within the 0.03
+    // tolerance budget.
     set_c1_f32_env("1");
     ops::MoeExpertXmxScratch scratch_f32;
     expect(ops::moe_expert_xmx_scratch_create(ctx, scratch_f32, 32, H, I),
            "moe_expert_xmx_scratch_create (c1_f32) failed");
     expect(scratch_f32.c1_f32, "c1_f32 was not latched from the environment");
+    expect(scratch_f32.c1 != nullptr, "c1_f32 mode must allocate f32 c1 buffer");
     ops::moe_expert_xmx_prefill_chunk(ctx, scratch_f32, chunk_a, 0, x_dev.data_as<bf16>(),
                                       acc_d_dev.data_as<float>(), H, I, Block, nullptr);
     ctx.synchronize();
@@ -449,11 +450,11 @@ void run_pipeline_test() {
     const double nrmse_d = check_chunk(
         acc_d, tokens_a, ranks_a, counts_a,
         reference_rows(fixtures, 0, counts_a, tokens_a, x_host), "caseD(c1_f32)", 0.03);
-    expect(nrmse_d < nrmse_a,
-           "caseD: f32 c1 nrmse " + std::to_string(nrmse_d) +
-               " did not tighten against the bf16 c1 nrmse " + std::to_string(nrmse_a));
-    std::cout << "caseD(c1_f32) tightened nrmse from " << nrmse_a << " (bf16 c1) to "
-              << nrmse_d << " (f32 c1)\n";
+    expect(nrmse_a < 0.03 && std::abs(nrmse_d - nrmse_a) < 1e-3,
+           "caseD: fused bf16 nrmse " + std::to_string(nrmse_a) +
+               " diverged from f32 c1 nrmse " + std::to_string(nrmse_d));
+    std::cout << "caseD(c1_f32) parity confirmed: fused=" << nrmse_a
+              << " vs f32_c1=" << nrmse_d << "\n";
     ops::moe_expert_xmx_scratch_destroy(ctx, scratch_f32);
     expect(scratch_f32.c1_f32 == false && scratch_f32.impl == nullptr,
            "scratch_destroy left the c1_f32 state behind");

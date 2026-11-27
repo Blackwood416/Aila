@@ -1094,11 +1094,13 @@ bool Qwen4ExpBnb4Backend::load(
             ws_gdn_peak,
             size_t(prefill_chunk_cap) * (20480u + 320u) * sizeof(bf16),
             size_t(prefill_chunk_cap) * size_t(cfg_.num_experts_per_tok) * size_t(hidden_size_) * sizeof(float)});
+        const bool ws_prefill_expert_xmx =
+            aila::env::read_flag("AILA_Q4E_PREFILL_EXPERT_XMX", true);
         const bool ws_xmx_c1_f32 =
             aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_W_F16", 0) != 0 ||
             aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_C1_F32", 0) != 0;
-        const size_t ws_xmx_scratch_bytes = prefill_expert_xmx_
-            ? (static_cast<size_t>(ws_xmx_c1_f32 ? 385 : 375) << 20)
+        const size_t ws_xmx_scratch_bytes = ws_prefill_expert_xmx
+            ? (static_cast<size_t>(ws_xmx_c1_f32 ? 385 : 365) << 20)
             : 0u;
         const size_t ws_linear_scratch_bytes =
             size_t(linear_all_dim_) * size_t(hidden_size_) * sizeof(bf16);
@@ -1949,7 +1951,12 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
                 (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
                                                         warm_down, hidden, intermediate, 64,
                                                         nullptr, nullptr);
-                xmx_warmed = 1;
+                // Also warm the 128-row band so LargeTile (BM=128) grouped_gemm_bf16 is pre-warmed.
+                chunk.rows_per_band = 128;
+                (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
+                                                        warm_down, hidden, intermediate, 64,
+                                                        nullptr, nullptr);
+                xmx_warmed = 2;
             }
         }
 
