@@ -85,9 +85,4 @@ void global_avg_pool_1d(Context& ctx, Tensor& input, Tensor& output,
 // data: [batch, channels, seq_len] — softmax applied over last dim (seq_len)
 void softmax_1d_time(Context& ctx, Tensor& data, int batch, int channels, int seq_len);
 
-// Channel-wise scale + add (used for SE block gating)
-// dst[c, t] += alpha * src[t] (src is channel-wise scalar broadcast)
-void channel_mul_add_inplace(Context& ctx, Tensor& src, Tensor& dst,
-                             int channels, int seq_len);
-
 } // namespace ops

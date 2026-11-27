@@ -135,59 +135,6 @@ void test_fused_qkv_norm_rope(Context& ctx) {
     std::cout << "[Test] Fused Head RMSNorm + RoPE QKV PASSED!" << std::endl;
 }
 
-void test_logits_row_max_inv_sum(Context& ctx) {
-    std::cout << "[Test] Logits Row Max & InvSum Reduction..." << std::endl;
-    const int canvas_len = 256;
-    const int vocab = 262144;
-
-    std::vector<float> logits(static_cast<size_t>(canvas_len) * vocab);
-    std::mt19937 rng(123);
-    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
-    for (auto& x : logits) x = dist(rng);
-
-    Tensor logits_dev = Tensor::allocate(ctx, {canvas_len, vocab}, aila::DType::f32);
-    Tensor row_max_dev = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
-    Tensor row_inv_sum_dev = Tensor::allocate(ctx, {canvas_len}, aila::DType::f32);
-
-    ctx.memcpy_h2d(logits_dev.data(), logits.data(), logits.size() * sizeof(float));
-
-    ops::logits_row_max_inv_sum(ctx, static_cast<float*>(logits_dev.data()),
-                                static_cast<float*>(row_max_dev.data()),
-                                static_cast<float*>(row_inv_sum_dev.data()),
-                                canvas_len, vocab);
-    ctx.synchronize();
-
-    std::vector<float> row_max_h(canvas_len);
-    std::vector<float> row_inv_sum_h(canvas_len);
-    ctx.memcpy_d2h(row_max_h.data(), row_max_dev.data(), canvas_len * sizeof(float));
-    ctx.memcpy_d2h(row_inv_sum_h.data(), row_inv_sum_dev.data(), canvas_len * sizeof(float));
-
-    // Verify against CPU reference for first few rows:
-    for (int r = 0; r < 4; ++r) {
-        float max_val = -1e30f;
-        for (int c = 0; c < vocab; ++c) {
-            float val = static_cast<float>(bf16(logits[static_cast<size_t>(r) * vocab + c]));
-            max_val = std::max(max_val, val);
-        }
-        float sum = 0.0f;
-        for (int c = 0; c < vocab; ++c) {
-            float val = static_cast<float>(bf16(logits[static_cast<size_t>(r) * vocab + c]));
-            sum += std::exp(val - max_val);
-        }
-        float inv_sum = 1.0f / sum;
-
-        if (!approx_equal(row_max_h[r], max_val, 1e-4f)) {
-            std::cerr << "Row max mismatch at row " << r << ": dev=" << row_max_h[r] << " ref=" << max_val << std::endl;
-            exit(1);
-        }
-        if (!approx_equal(row_inv_sum_h[r], inv_sum, 1e-3f)) {
-            std::cerr << "Row inv sum mismatch at row " << r << ": dev=" << row_inv_sum_h[r] << " ref=" << inv_sum << std::endl;
-            exit(1);
-        }
-    }
-    std::cout << "[Test] Logits Row Max & InvSum PASSED!" << std::endl;
-}
-
 static void test_fused_post_logits(Context& ctx) {
     constexpr int rows = 8;
     constexpr int vocab = 2048;
@@ -489,7 +436,6 @@ int main(int argc, char** argv) {
 
     test_prefetch_compilation(ctx);
     test_fused_qkv_norm_rope(ctx);
-    test_logits_row_max_inv_sum(ctx);
     test_fused_post_logits(ctx);
     test_diffusion_accept_renoise(ctx);
 

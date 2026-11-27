@@ -143,15 +143,10 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_BNB4_CACHE_DEQUANT` | bool | `false` | Cache dequantized bf16 weights in GPU memory. Saves dequant cost but increases VRAM ~2 GB for 4B models. Recommended off for large prefill |
-| `AILA_BNB4_GEMV_WG` | int | `256` | Override GEMV SG16 work-group size (min 32). Controls rows-per-WG: rows = WG / 16 |
 | `AILA_FUSE_RESIDUAL_ADD` | bool | `false` | Fuse residual +=hidden into O-proj and down GEMV outputs (experimental, -1.5% decode regression on tested config) |
 | `AILA_BNB4_FUSED_PREFILL` | int | `-1` (auto) | Prefill GEMM mode: `1` forces fused NF4 GEMM, `0` forces oneDNN JIT GEMM, `-1` (auto) uses fused XMX for 9B+ with XMX enabled and oneDNN for 4B/0.8B |
 | `AILA_Q35_PREFILL_XMX` | bool | auto | Qwen3.5 prefill dense-NF4 XMX Joint Matrix GEMM on A770. Defaults to `true` for 9B (`hidden_size >= 4096`) and `false` for 4B/0.8B |
 | `AILA_BNB4_GEMM_XMX` | bool | unset | Process-wide override for the A770 dense-NF4 XMX GEMM: `1` forces it on, `0` forces it off. Unset follows the per-backend default (on for Qwen3.5 prefill, off elsewhere) |
-| `AILA_BNB4_GEMM_XMX_BK` | int | `16` | A770 XMX GEMM K-block width (`16`/`32`/`64`). Measured negative: BK=32/64 stage larger SLM tiles and lose occupancy; keep `16` for production |
-| `AILA_BNB4_GEMM_XMX_TILE` | int | `0` | A770 XMX GEMM BM/BN tile for the M>=64/N>=64 prefill path: `0`=64x64, `1`=64x32, `2`=32x64, `3`=32x128, `4`=128x32, `5`=64x128, `6`=128x64. Swept on Qwen3.5-9B: 64x64 wins at M=128 and M=512; keep `0` for production |
-| `AILA_BNB4_GEMM_V2_SWIZZLE` | bool | `false` | DiffusionGemma/A770 v2 NF4 GEMM B-tile K-chunk-major SLM layout candidate; `0` keeps the validated legacy v2 layout |
 
 ---
 
@@ -326,7 +321,6 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_MTP_MAX_CONTEXT` | int | `32768` | Maximum sequence context length tracked by `Qwen4ExpMtpRuntime` before gracefully falling back to standard T1 decode. |
 | `AILA_Q4E_CPU_COMPLETION_SINGLE_PASS` | bool | `true` | Fuse CPU cold-expert `gate_up`, inline `h` quantization, and completion-ordered `down` tiles into a single `CpuTilePool::ParallelFor` pass per layer. |
 | `AILA_Q4E_DECODE_STRIDE_SNAPSHOT` | bool | `false` | Capture periodic `AILA_Q4E_PREFILL_STEP` recurrent snapshots during unforced single-token decode steps (off by default to avoid 64-token D2H stalls and preserve prompt checkpoints). |
-| `AILA_BNB4_GEMV_INPUT_PREFETCH_OFF` | bool | `true` | Skip redundant per-subgroup LSC input prefetches in BF16 NF4 decode GEMV kernels. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |

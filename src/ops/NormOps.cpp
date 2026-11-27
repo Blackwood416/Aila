@@ -488,64 +488,6 @@ void fused_post_ff_norm_residual_scale(
     });
 }
 
-void logits_row_max_inv_sum(
-    Context& ctx, const float* logits_ptr, float* row_max_ptr,
-    float* row_inv_sum_ptr, int rows, int vocab) {
-    constexpr int wg_size = 256;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> shared_max(sycl::range<1>(wg_size), cgh);
-        sycl::local_accessor<float, 1> shared_sum(sycl::range<1>(wg_size), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(rows) * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int row = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const float* src = logits_ptr + static_cast<size_t>(row) * vocab;
-
-                // Phase 1: Local Max
-                float local_max = -1.0e30f;
-                for (int c = lid; c < vocab; c += wg_size) {
-                    float val = static_cast<float>(bf16(src[c]));
-                    local_max = sycl::max(local_max, val);
-                }
-                shared_max[lid] = local_max;
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
-                    if (lid < stride) {
-                        shared_max[lid] = sycl::max(shared_max[lid], shared_max[lid + stride]);
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-                const float row_max = shared_max[0];
-                if (lid == 0) {
-                    row_max_ptr[row] = row_max;
-                }
-
-                // Phase 2: Local Sum
-                float local_sum = 0.0f;
-                for (int c = lid; c < vocab; c += wg_size) {
-                    float val = static_cast<float>(bf16(src[c]));
-                    local_sum += sycl::exp(val - row_max);
-                }
-                shared_sum[lid] = local_sum;
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
-                    if (lid < stride) {
-                        shared_sum[lid] += shared_sum[lid + stride];
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-                if (lid == 0) {
-                    row_inv_sum_ptr[row] = 1.0f / shared_sum[0];
-                }
-            });
-    });
-}
-
 void router_topk_device(
     Context& ctx, const bf16* router_scores_ptr, const bf16* per_expert_scale_ptr,
     int* expert_ids_dev, float* expert_weights_dev,

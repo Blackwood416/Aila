@@ -535,15 +535,6 @@ namespace ops {
     void snake_beta(Context& ctx, Tensor& input, Tensor& alpha, Tensor& beta,
                     Tensor& output, int n, int channels, int seq_len);
 
-    // Fused SnakeBeta + Causal Conv1D: applies snake activation to input
-    // elements inline during the convolution inner loop, avoiding the
-    // intermediate tensor write and a separate kernel launch.
-    void snake_causal_conv1d(Context& ctx,
-                             Tensor& input, Tensor& weight, Tensor& bias, Tensor& output,
-                             Tensor& alpha, Tensor& beta,
-                             int batch, int in_ch, int out_ch, int seq_len,
-                             int kernel_size, int dilation);
-
     // Fused kernel=1 causal conv plus residual accumulation:
     // residual_output += conv1d(input, weight, bias). The convolution result is
     // rounded to bf16 before the residual add to match the unfused path.
@@ -598,17 +589,6 @@ namespace ops {
     // gate_up: [seq_len, 2 * ff_dim] -> gate/up
     void split_gate_up(Context& ctx, Tensor& gate_up, Tensor& gate, Tensor& up,
                        int seq_len, int ff_dim);
-
-    // Split fused linear-attention projection output:
-    // linear_all: [seq_len, qkv_dim + z_dim + a_dim + b_dim]
-    //   -> qkv: [seq_len, qkv_dim]
-    //   -> z:   [seq_len, z_dim]
-    //   -> a:   [seq_len, a_dim]
-    //   -> b:   [seq_len, b_dim]
-    void split_linear_all(Context& ctx, Tensor& linear_all, Tensor& qkv,
-                          Tensor& z, Tensor& a, Tensor& b,
-                          int seq_len, int qkv_dim, int z_dim,
-                          int a_dim, int b_dim);
 
     // Split gated attention Q projection output where per-head layout is
     // [q_head | gate_head] and heads are packed consecutively:
@@ -794,10 +774,6 @@ namespace ops {
     void fused_post_ff_norm_residual_scale(
         Context& ctx, Tensor& hidden, Tensor& ff1, Tensor& ff2, Tensor& post_ff_ln,
         float layer_scalar, int seq_len, int hidden_size, float eps);
-
-    void logits_row_max_inv_sum(
-        Context& ctx, const float* logits_ptr, float* row_max_ptr,
-        float* row_inv_sum_ptr, int rows, int vocab);
 
     void router_topk_device(
         Context& ctx, const bf16* router_scores_ptr, const bf16* per_expert_scale_ptr,

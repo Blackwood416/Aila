@@ -172,74 +172,6 @@ void causal_conv1d(Context& ctx,
     });
 }
 
-// Fused SnakeBeta + Causal Conv1D
-// Applies SnakeBeta activation to input during conv1d load, eliminating
-// the intermediate tensor write and one kernel launch.
-// Snake: sin(x * exp(alpha))^2 / (exp(beta) + eps) + x
-void snake_causal_conv1d(Context& ctx,
-                         Tensor& input, Tensor& weight, Tensor& bias, Tensor& output,
-                         Tensor& alpha, Tensor& beta,
-                         int batch, int in_ch, int out_ch, int seq_len,
-                         int kernel_size, int dilation) {
-    auto* in_ptr = input.data_as<bf16>();
-    auto* w_ptr = weight.data_as<bf16>();
-    auto* out_ptr = output.data_as<bf16>();
-    const void* b_ptr = bias.data();
-    bool bias_is_f32 = (bias.dtype() == aila::DType::f32);
-    const void* a_ptr = alpha.data();
-    const void* bet_ptr = beta.data();
-    bool a_is_f32 = (alpha.dtype() == aila::DType::f32);
-    bool bet_is_f32 = (beta.dtype() == aila::DType::f32);
-
-    int total_out = batch * seq_len * out_ch;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::range<1>(total_out), [=](sycl::id<1> idx) {
-            int i = static_cast<int>(idx[0]);
-            if (i >= total_out) return;
-
-            int oc = i % out_ch;
-            int tmp = i / out_ch;
-            int t = tmp % seq_len;
-            int n = tmp / seq_len;
-
-            float sum = 0.0f;
-
-            for (int ic = 0; ic < in_ch; ++ic) {
-                // Pre-compute snake parameters for this input channel
-                float sa = a_is_f32 ? static_cast<const float*>(a_ptr)[ic]
-                                    : static_cast<float>(static_cast<const bf16*>(a_ptr)[ic]);
-                float sb = bet_is_f32 ? static_cast<const float*>(bet_ptr)[ic]
-                                      : static_cast<float>(static_cast<const bf16*>(bet_ptr)[ic]);
-                float exp_a = sycl::exp(sa);
-                float exp_b = sycl::exp(sb);
-                float one_over_eb = 1.0f / (exp_b + 1e-9f);
-
-                for (int k = 0; k < kernel_size; ++k) {
-                    int ih = t - (kernel_size - 1 - k) * dilation;
-                    if (ih < 0 || ih >= seq_len) continue;
-
-                    int in_idx = (n * seq_len + ih) * in_ch + ic;
-                    float x = static_cast<float>(in_ptr[in_idx]);
-
-                    // SnakeBeta activation inline: x + sin(x*e^a)^2 / e^b
-                    float sin_val = sycl::sin(x * exp_a);
-                    float snake_x = x + one_over_eb * (sin_val * sin_val);
-
-                    int w_idx = (oc * in_ch + ic) * kernel_size + k;
-                    sum += snake_x * static_cast<float>(w_ptr[w_idx]);
-                }
-            }
-
-            float bias_val = bias_is_f32 ? static_cast<const float*>(b_ptr)[oc]
-                                         : static_cast<float>(static_cast<const bf16*>(b_ptr)[oc]);
-            sum += bias_val;
-
-            out_ptr[i] = bf16(sum);
-        });
-    });
-}
-
 void causal_conv1d_k1_residual_add(Context& ctx,
                                    Tensor& input, Tensor& weight, Tensor& bias,
                                    Tensor& residual_output,
@@ -535,20 +467,6 @@ void softmax_1d_time(Context& ctx, Tensor& data, int batch, int channels, int se
     const auto v = aurex::TensorView::make_2d(
         data.data(), static_cast<int64_t>(batch) * channels, seq_len, aurex::DType::BF16);
     aurex::softmax_bf16(ctx.aurex(), v, v);
-}
-
-void channel_mul_add_inplace(Context& ctx, Tensor& src, Tensor& dst,
-                             int channels, int seq_len) {
-    auto* s_ptr = src.data_as<bf16>();  // [1, 1, channels] — channel-wise scalars
-    auto* d_ptr = dst.data_as<bf16>();  // [1, seq_len, channels]
-
-    int total = seq_len * channels;
-    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
-        int c = idx % channels;
-        int t = idx / channels;
-        float g = static_cast<float>(s_ptr[c]);
-        d_ptr[idx] = bf16(static_cast<float>(d_ptr[idx]) * (1.0f + g));
-    });
 }
 
 } // namespace ops

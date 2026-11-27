@@ -4354,9 +4354,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                       options.need_logits ? 1 : 0);
         if (count > 1) {
             auto dstats = Bnb4BitLinear::get_prefill_dispatch_stats();
-            AILA_LOG_INFO("[Q4E Prefill Dispatch] linear calls: fused_gemm=%llu cached=%llu on_demand=%llu sync_waits=%llu direct_io=%llu",
+            AILA_LOG_INFO("[Q4E Prefill Dispatch] linear calls: fused_gemm=%llu on_demand=%llu sync_waits=%llu direct_io=%llu",
                           static_cast<unsigned long long>(dstats.fused_gemm),
-                          static_cast<unsigned long long>(dstats.cached_weight),
                           static_cast<unsigned long long>(dstats.on_demand_dequant),
                           static_cast<unsigned long long>(dstats.sync_wait),
                           static_cast<unsigned long long>(dstats.direct_io));

@@ -54,20 +54,6 @@ uint32_t Mix(uint32_t value) {
     return value ^ (value >> 16);
 }
 
-void SelectDefaultPath() {
-    // This executable is the gate for the new default SG16/WG256 kernel.
-    // Process-local settings precede both paths' read-once environment locals.
-#ifdef _WIN32
-    Expect(_putenv_s("AILA_BNB4_GEMV_WG", "256") == 0 &&
-           _putenv_s("AILA_BNB4_CACHE_DEQUANT", "0") == 0,
-           "Cannot select the default packed decode fixture");
-#else
-    Expect(setenv("AILA_BNB4_GEMV_WG", "256", 1) == 0 &&
-           setenv("AILA_BNB4_CACHE_DEQUANT", "0", 1) == 0,
-           "Cannot select the default packed decode fixture");
-#endif
-}
-
 struct Shape {
     const char* name;
     int input;
@@ -339,10 +325,9 @@ int main(int argc, char** argv) {
     }
     try {
         Expect(argc == 2 && std::string(argv[1]) == "--run", "Usage: AilaDecodeRowProjectionTests --run");
-        SelectDefaultPath();
         std::cout << std::setprecision(9)
                   << "[CONTRACT] B1..4=original_B1_bitwise cpu=double_dot_forward_error_bound"
-                     " GEMV_WG=256 CACHE_DEQUANT=0 device_budget_bytes=" << DeviceBudget
+                     " device_budget_bytes=" << DeviceBudget
                   << " pinned_budget_bytes=" << PinnedBudget << '\n';
         Context context;
         context.set_allocation_limits(DeviceBudget, PinnedBudget);

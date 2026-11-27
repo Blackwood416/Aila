@@ -82,11 +82,6 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Qwen3.5 VLM-specific KV quantization override.", ""},
 
         // 3. BNB4 & Aurex Prefill
-        {"AILA_BNB4_CACHE_DEQUANT", "BNB4 & Aurex Prefill", "bool", "0",
-         "Cache dequantized bf16 weights in GPU VRAM (~2 GB extra for 4B).",
-         "Increases VRAM usage substantially; keep off for long prefill."},
-        {"AILA_BNB4_GEMV_WG", "BNB4 & Aurex Prefill", "int", "256",
-         "Override GEMV SG16 work-group size (min 32; rows = WG/16).", ""},
         {"AILA_BNB4_FUSED_PREFILL", "BNB4 & Aurex Prefill", "int", "-1",
          "Prefill GEMM mode: 1=fused NF4, 0=dequant+Aurex GEMM, -1=auto.", ""},
         {"AILA_BNB4_GEMM_XMX", "BNB4 & Aurex Prefill", "bool", "",

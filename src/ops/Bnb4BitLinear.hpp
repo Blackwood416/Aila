@@ -140,22 +140,18 @@ public:
     void set_allow_dense_xmx(bool value) { allow_dense_xmx_ = value; }
     bool allow_dense_xmx() const { return allow_dense_xmx_; }
     void set_force_dense_xmx(bool value) { force_dense_xmx_ = value; }
-    bool force_dense_xmx() const { return force_dense_xmx_; }
 
     void set_allow_async_dequant(bool value) { allow_async_dequant_ = value; }
-    bool allow_async_dequant() const { return allow_async_dequant_; }
     // Keep the same oneDNN arithmetic, bypassing staging only for disjoint, non-LoRA prefill.
     void set_direct_prefill_io(bool value) { direct_prefill_io_ = value; }
 
     struct PrefillDispatchStats {
         uint64_t fused_gemm = 0;
-        uint64_t cached_weight = 0;
         uint64_t on_demand_dequant = 0;
         uint64_t sync_wait = 0;
         uint64_t direct_io = 0;
     };
     static PrefillDispatchStats get_prefill_dispatch_stats();
-    static void reset_prefill_dispatch_stats();
 
     void set_lora(std::vector<LoraAttachment>&& attachments) {
         lora_attachments_ = std::move(attachments);
@@ -166,19 +162,13 @@ private:
     bool init_fused_rows_impl(Context& ctx,
                               const std::vector<const Bnb4BitLinear*>& sources,
                               std::string* error_message);
-    void finish_init(Context& ctx);
     void dequantize_weight(Context& ctx, Tensor& weight_bf16_view);
 
     Bnb4BitWeightRef weight_{};
     Tensor owned_packed_weight_;
     Tensor absmax_f32_;
-    Tensor cached_weight_bf16_;
     int in_features_ = 0;
     int out_features_ = 0;
-    bool force_dequant_cache_ = false;
-    bool release_quant_after_cache_ = false;
-    bool cache_dequantized_weight_ = false;
-    bool cached_weight_ready_ = false;
     bool allow_dense_xmx_ = false;
     bool force_dense_xmx_ = false;
     bool allow_async_dequant_ = false;
@@ -237,37 +227,10 @@ public:
         std::vector<sycl::ext::oneapi::bfloat16>& output, int tokens,
         int top_k);
 
-    void forward_batched(
-        Context& ctx, Tensor& input, Tensor& transfer, Tensor& token_ids_dev,
-        Tensor& weights_dev, Tensor& output,
-        const std::vector<int>& expert_ids,
-        const std::vector<float>& expert_weights, int tokens, int top_k);
-    void forward_batched_impl(
-        Context& ctx, Tensor& input, Tensor& transfer, Tensor& token_ids_dev,
-        Tensor& weights_dev, Tensor& output,
-        const std::vector<int>& expert_ids,
-        const std::vector<float>& expert_weights, int tokens, int top_k);
-
-    // GPU-resident MoE forward.  input is [tokens * hidden] bf16 on the
-    // device; output is [tokens * hidden] bf16 on the device and is zeroed at
-    // the start.  The per-expert dequant and oneDNN matmul steps are the same
-    // as forward(); only the gather and the final bf16 accumulation move on
-    // device, preserving the sorted-expert accumulation order bitwise.
-    void forward_gpu(Context& ctx, Tensor& input, Tensor& output,
-                     const std::vector<int>& expert_ids,
-                     const std::vector<float>& expert_weights,
-                     int tokens, int top_k);
-
     void forward_batched_gpu(
         Context& ctx, Tensor& input, Tensor& transfer, Tensor& token_ids_dev,
         Tensor& output, const std::vector<int>& expert_ids,
         const std::vector<float>& expert_weights, int tokens, int top_k);
-
-    struct GroupInfo {
-        int expert_id;
-        int token_offset;
-        int token_count;
-    };
 
     int hidden_size() const { return hidden_; }
     int moe_intermediate_size() const { return moe_intermediate_; }
@@ -300,17 +263,8 @@ private:
     Tensor down_w_;
     Tensor tokens_dev_;
     Tensor weights_dev_;
-
-
-
-    Tensor batched_gate_up_out_;
-    Tensor batched_proj_;
-    Tensor group_infos_dev_;
-    Tensor transfer_indices_dev_;
     Tensor transfer_weights_dev_;
     int accumulate_scratch_rows_ = 0;
-    int batched_scratch_rows_ = 0;
-    int batched_scratch_groups_ = 0;
 
     int scratch_rows_ = 0;
     std::vector<int> route_counts_;
