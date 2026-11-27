@@ -4,6 +4,7 @@ param(
     [string[]]$Targets = @(),
     [string]$BuildDir = "build-refactor",
     [string]$Model = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2",
+    [int]$CpuJobs = 8,
     [switch]$SkipBuild
 )
 
@@ -14,6 +15,9 @@ Set-Location $RepoRoot
 # ---------------------------------------------------------------------------
 # 1. Standardized SYCL / Level Zero Runtime Environment
 # ---------------------------------------------------------------------------
+# SYCL_CACHE_PERSISTENT=1 still crashes sycl9.dll (0xC0000005) on oneAPI 2026.2
+# even after oneDNN removal; keep forced off and use -DAILA_SYCL_AOT_DG2=ON
+# (DG2 AOT compilation) to eliminate cold JIT overhead.
 if ($env:AILA_KEEP_SYCL_CACHE_PERSISTENT -ne "1") {
     $env:SYCL_CACHE_PERSISTENT = "0"
 }
@@ -45,10 +49,17 @@ function Invoke-IncrementalBuild {
     if (-not $oneApiLib) {
         throw "Cannot locate Intel oneAPI compiler lib directory."
     }
+    $oclocCandidates = @(
+        "C:\Program Files (x86)\Intel\oneAPI\ocloc\2026.2\bin",
+        "C:\Program Files (x86)\Intel\oneAPI\2026.2\bin",
+        "C:\Program Files (x86)\Intel\oneAPI\ocloc\latest\bin"
+    )
+    $oclocBin = $oclocCandidates | Where-Object { Test-Path (Join-Path $_ "ocloc.exe") } | Select-Object -First 1
+    $pathPrefix = if ($oclocBin) { "set `"PATH=$oclocBin;!PATH!`" && " } else { "" }
 
     $BuildTargets = @($BuildTargets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     $targetArg = if ($BuildTargets.Count -gt 0) { "--target " + ($BuildTargets -join " ") } else { "" }
-    $cmdLine = "call `"$vcvars`" >nul 2>&1 && set `"LIB=$oneApiLib;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
+    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$oneApiLib;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
     Write-Host "[Verify] Building targets: $(if ($BuildTargets.Count -gt 0) { $BuildTargets -join ', ' } else { '<ALL>' })" -ForegroundColor Cyan
     cmd /v:on /c $cmdLine
     if ($LASTEXITCODE -ne 0) {
@@ -122,9 +133,7 @@ if ($Tier -eq "fast") {
         & ".\$BuildDir\AilaBnb4BitLinearKernelTests.exe"
     }
     $results += Invoke-Step "GDN Chunk Unit & Scan Parity Tests" {
-        & ".\$BuildDir\AilaGdnChunkTests.exe"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & ".\$BuildDir\AilaGdnChunkTests.exe" --scan-parity
+        & ".\$BuildDir\AilaGdnChunkTests.exe" --all
     }
     $results += Invoke-Step "MoE Expert XMX Pipeline Tests" {
         & ".\$BuildDir\AilaMoeExpertXmxTests.exe"
@@ -142,20 +151,17 @@ if ($Tier -in @("ctest", "all")) {
     $results += Invoke-Step "Bnb4BitLinear Kernel Tests" {
         & ".\$BuildDir\AilaBnb4BitLinearKernelTests.exe"
     }
-    $results += Invoke-Step "GDN Chunk Scan Parity Tests" {
-        & ".\$BuildDir\AilaGdnChunkTests.exe" --scan-parity
-    }
     $results += Invoke-Step "MoE Expert XMX Pipeline Tests" {
         & ".\$BuildDir\AilaMoeExpertXmxTests.exe"
     }
     $results += Invoke-Step "Qwen4Exp Operator Kernel Suite" {
         & ".\$BuildDir\AilaQwen4ExpKernelTests.exe"
     }
-    $results += Invoke-Step "CTest qwen4_exp Suite (11 suites)" {
-        ctest --test-dir $BuildDir -L qwen4_exp --output-on-failure
+    $results += Invoke-Step "CTest qwen4_exp Suite" {
+        ctest --test-dir $BuildDir -L qwen4_exp -j $CpuJobs --output-on-failure
     }
-    $results += Invoke-Step "CTest cpu|abi Fast CI Suite (20 suites)" {
-        ctest --test-dir $BuildDir -L "cpu|abi" --output-on-failure
+    $results += Invoke-Step "CTest cpu|abi Fast CI Suite (-j $CpuJobs)" {
+        ctest --test-dir $BuildDir -L "cpu|abi" -j $CpuJobs --output-on-failure
     }
 }
 

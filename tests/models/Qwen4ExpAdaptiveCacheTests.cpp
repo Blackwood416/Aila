@@ -127,9 +127,14 @@ static int run_staging_copy_microbench() {
 
 int main(int argc,char** argv) {
     try {
+        bool stress_slots = false;
         if (argc==2 && std::strcmp(argv[1],"--staging-copy-microbench-only")==0)
             return run_staging_copy_microbench();
-        if (argc!=1) throw std::invalid_argument("Unknown AdaptiveCacheTests option");
+        if (argc==2 && std::strcmp(argv[1],"--stress")==0) {
+            stress_slots = true;
+        } else if (argc!=1) {
+            throw std::invalid_argument("Unknown AdaptiveCacheTests option");
+        }
         _putenv_s("AILA_Q4E_STAGE_COPY_PARALLEL","1");
         _putenv_s("AILA_Q4E_CPU_TILE_POOL","0");
         _putenv_s("AILA_Q4E_CPU_RESULT_HOST_READ","0");
@@ -310,7 +315,11 @@ int main(int argc,char** argv) {
                 cache.DescriptorGeneration()>before_release_descriptor,
                 "release must invalidate graph-facing generations");
         // Full key-space uniqueness without allocating or transferring 58 GiB.
+        // Default CI checks 256 slots (covering full eviction/bijection logic);
+        // pass --stress for the full 2800-slot residency map check.
         aila::AdaptiveCacheConfig full; full.hidden_size=256; full.moe_intermediate_size=64;
+        if (!stress_slots) full.num_gpu_slots=256;
+        const size_t expected_slots = static_cast<size_t>(full.num_gpu_slots);
         require(cache.Allocate(ctx,full,&error),error.c_str());
         auto full_owners=cache.InitializeResidency();
         size_t seen=0;
@@ -319,8 +328,9 @@ int main(int argc,char** argv) {
             const auto reverse=cache.GetResidentEntry(slot);
             require(reverse.layer==l && reverse.expert_id==e,"initial hotset is not bijective"); ++seen;
         }
-        require(seen==2800,"all GPU slots must contain distinct experts");
-        std::cout << "PASS: GPU/CPU numerical sources, staging fences, chained RAM/GPU exchange, 2800 unique slots\n";
+        require(seen==expected_slots,"all GPU slots must contain distinct experts");
+        std::cout << "PASS: GPU/CPU numerical sources, staging fences, chained RAM/GPU exchange, "
+                  << expected_slots << " unique slots\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
 }

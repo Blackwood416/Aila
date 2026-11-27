@@ -32,6 +32,8 @@ endif()
 
 option(AILA_ALLOW_LEGACY_ONEAPI_BASELINE
     "Allow the temporary oneAPI 2025.3 comparison build" OFF)
+option(AILA_SYCL_AOT_DG2
+    "Compile Aila + Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt" AILA_VERSION_RAW)
 string(STRIP "${AILA_VERSION_RAW}" AILA_PUBLIC_API_VERSION)
@@ -130,10 +132,14 @@ endif()
 add_library(AilaSyclOptions INTERFACE)
 target_compile_options(AilaSyclOptions INTERFACE
     -fsycl
+    $<$<BOOL:${AILA_SYCL_AOT_DG2}>:-fsycl-targets=spir64_gen>
     -fsycl-device-code-split=per_kernel
     $<$<BOOL:${MSVC}>:-fsycl-default-sub-group-size=16>
 )
-target_link_options(AilaSyclOptions INTERFACE -fsycl)
+target_link_options(AilaSyclOptions INTERFACE
+    -fsycl
+    $<$<BOOL:${AILA_SYCL_AOT_DG2}>:-fsycl-targets=spir64_gen>
+)
 if(WIN32 AND MSVC)
     get_filename_component(AILA_SYCL_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     file(GLOB AILA_SYCL_CANDIDATE_DLLS LIST_DIRECTORIES FALSE
@@ -196,17 +202,31 @@ set(JINJA_SOURCES
     src/templates/jinja/value.cpp
 )
 
-# Core library sources (everything except main.cpp and CLI)
-set(LIB_SOURCES
+# Core CPU-only library sources (no SYCL / GPU runtime dependency)
+set(CORE_CPU_SOURCES
     ${CHAT_SOURCES}
+    ${JINJA_SOURCES}
     src/engine/AsrText.cpp
-    src/engine/EngineLoad.cpp
-    src/engine/EngineContext.cpp
-    src/engine/EngineGeneration.cpp
-    src/engine/EngineAudio.cpp
-    src/engine/EngineAudioCache.cpp
-    src/engine/EngineBenchmark.cpp
-    src/engine/EngineDetection.cpp
+    src/memory/LargePages.cpp
+    src/core/ExecutionTrace.cpp
+    src/utils/Tokenizer.cpp
+    src/utils/ModelConfig.cpp
+    src/utils/ModelSpec.cpp
+    src/utils/MemoryMappedFile.cpp
+    src/utils/ForceAlignerPostProcess.cpp
+    src/utils/Base64.cpp
+    src/utils/JsonParser.cpp
+    src/vision/DetectionRenderer.cpp
+    src/audio/AudioPreprocessor.cpp
+    src/profile/Profiling.cpp
+)
+
+# Core SYCL/Aurex operator sources (no model backends)
+set(CORE_OPS_SOURCES
+    src/core/ContextAurex.cpp
+    src/memory/KVCache.cpp
+    src/utils/SafeTensors.cpp
+    src/lora/LoraLoader.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
     src/ops/NormOps.cpp
@@ -227,10 +247,17 @@ set(LIB_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/QsaIndexerOps.cpp
     src/ops/QsaKvStreamOps.cpp
-    src/memory/LargePages.cpp
-    src/memory/KVCache.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
+)
+
+# Model backends, engine, inference runtime, vision/audio towers, CLI-facing API
+set(MODEL_SOURCES
+    src/engine/EngineLoad.cpp
+    src/engine/EngineContext.cpp
+    src/engine/EngineGeneration.cpp
+    src/engine/EngineAudio.cpp
+    src/engine/EngineAudioCache.cpp
+    src/engine/EngineBenchmark.cpp
+    src/engine/EngineDetection.cpp
     src/inference/Model.cpp
     src/inference/Session.cpp
     src/inference/Request.cpp
@@ -257,29 +284,22 @@ set(LIB_SOURCES
     src/models/Qwen4ExpHostArena.cpp
     src/models/Qwen4ExpAdaptiveCache.cpp
     src/generation/DiffusionGemmaGenerator.cpp
-    src/utils/Tokenizer.cpp
-    src/utils/ModelConfig.cpp
-    src/utils/ModelSpec.cpp
-    src/utils/MemoryMappedFile.cpp
-    src/utils/ForceAlignerPostProcess.cpp
-    src/utils/SafeTensors.cpp
-    src/utils/Base64.cpp
-    src/utils/JsonParser.cpp
-    ${JINJA_SOURCES}
     src/vision/Qwen35VisionEncoder.cpp
     src/vision/Gemma4VisionEncoder.cpp
     src/vision/Yolo26Detector.cpp
-    src/vision/DetectionRenderer.cpp
     src/audio/Qwen3ASRAudioEncoder.cpp
-    src/audio/AudioPreprocessor.cpp
     src/audio/SpeakerEncoder.cpp
     src/audio/GpuSpeakerEncoder.cpp
     src/audio/MimiEncoder.cpp
     src/profile/Device.cpp
-    src/profile/Profiling.cpp
     src/api/aila_api.cpp
-    src/lora/LoraLoader.cpp
     src/bench/Benchmark.cpp
+)
+
+set(LIB_SOURCES
+    ${CORE_CPU_SOURCES}
+    ${CORE_OPS_SOURCES}
+    ${MODEL_SOURCES}
 )
 
 # CLI-only sources
@@ -382,6 +402,7 @@ endif()
 set(AUREX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(AUREX_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 set(AUREX_BUILD_ONEDNN_BENCH OFF CACHE BOOL "" FORCE)
+set(AUREX_SYCL_AOT_DG2 ${AILA_SYCL_AOT_DG2} CACHE BOOL "" FORCE)
 if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     set(AUREX_L0_INCLUDE_DIR "${AILA_LEVEL_ZERO_INCLUDE_DIR}" CACHE PATH "" FORCE)
     set(AUREX_L0_LOADER_LIB "${AILA_LEVEL_ZERO_LOADER_LIBRARY}" CACHE FILEPATH "" FORCE)
@@ -415,48 +436,62 @@ if(WIN32)
 endif()
 
 # ============================================================
-# Static Library: AilaLib
+# Split Static Libraries: AilaCore (CPU) -> AilaCoreOps (SYCL Ops) -> AilaModels
+# AilaLib remains an aggregate INTERFACE library for backwards compatibility.
 # ============================================================
-add_library(AilaLib STATIC ${LIB_SOURCES})
-target_compile_definitions(AilaLib PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaLib PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions)
-if(TARGET AilaLevelZero)
-    target_link_libraries(AilaLib PUBLIC AilaLevelZero)
-endif()
+add_library(AilaCore STATIC ${CORE_CPU_SOURCES})
+target_compile_definitions(AilaCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaCore PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_libraries(AilaCore PUBLIC simdjson)
 if(WIN32)
-    target_link_libraries(AilaLib PUBLIC windowscodecs ole32)
+    target_link_directories(AilaCore PUBLIC "${AILA_COMPILER_ROOT}/lib")
 endif()
-target_include_directories(AilaLib PUBLIC
+target_include_directories(AilaCore PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
+target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
+if(TARGET AilaLevelZero)
+    target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
+endif()
+target_include_directories(AilaCoreOps PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaModels STATIC ${MODEL_SOURCES})
+target_compile_definitions(AilaModels PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModels PUBLIC AilaCoreOps soxr)
+if(WIN32)
+    target_link_libraries(AilaModels PUBLIC windowscodecs ole32)
+endif()
+target_include_directories(AilaModels PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaLib INTERFACE)
+target_link_libraries(AilaLib INTERFACE AilaModels)
+
 aila_configure_sycl_pch()
-set(AILA_LIB_SYCL_PCH_SOURCES ${LIB_SOURCES})
-list(REMOVE_ITEM AILA_LIB_SYCL_PCH_SOURCES
-    ${CHAT_SOURCES}
-    ${JINJA_SOURCES}
-    src/engine/AsrText.cpp
+set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
+list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
-    src/memory/LargePages.cpp
     src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
+)
+aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
+
+set(AILA_MODELS_SYCL_PCH_SOURCES ${MODEL_SOURCES})
+list(REMOVE_ITEM AILA_MODELS_SYCL_PCH_SOURCES
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
     src/models/Qwen4ExpExpertReader.cpp
-    src/utils/Tokenizer.cpp
-    src/utils/ModelConfig.cpp
-    src/utils/ModelSpec.cpp
-    src/utils/MemoryMappedFile.cpp
-    src/utils/ForceAlignerPostProcess.cpp
-    src/utils/Base64.cpp
-    src/utils/JsonParser.cpp
-    src/vision/DetectionRenderer.cpp
-    src/audio/AudioPreprocessor.cpp
-    src/profile/Profiling.cpp
 )
-aila_enable_sycl_pch(AilaLib SOURCES ${AILA_LIB_SYCL_PCH_SOURCES})
+aila_enable_sycl_pch(AilaModels SOURCES ${AILA_MODELS_SYCL_PCH_SOURCES})
 
 # ============================================================
 # Shared Library: AilaShared
@@ -520,6 +555,7 @@ target_include_directories(AilaChatTests PRIVATE
 target_link_libraries(AilaChatTests PRIVATE simdjson)
 enable_testing()
 add_test(NAME AilaChatTests COMMAND AilaChatTests)
+set_tests_properties(AilaChatTests PROPERTIES LABELS "cpu;chat" TIMEOUT 60)
 
 # Request validation must retain NaN/Inf checks despite the kernel-oriented
 # global fast-math flags. Keep this override local to the host state machine.
@@ -530,7 +566,7 @@ else()
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(AilaLib PUBLIC Threads::Threads)
+target_link_libraries(AilaCore PUBLIC Threads::Threads)
 target_link_libraries(AilaShared PRIVATE Threads::Threads)
 add_executable(AilaRequestStateTests
     tests/inference/RequestStateTests.cpp
@@ -614,7 +650,7 @@ endif()
 target_link_libraries(AilaExecutionResourcesTests PRIVATE AilaLib)
 add_test(NAME AilaExecutionResourcesTests COMMAND AilaExecutionResourcesTests)
 set_tests_properties(AilaExecutionResourcesTests PROPERTIES
-    LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;inference" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaLoraExecutionTests tests/inference/LoraExecutionTests.cpp)
 target_compile_definitions(AilaLoraExecutionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -627,7 +663,7 @@ target_link_libraries(AilaLoraExecutionTests PRIVATE AilaLib)
 add_test(NAME AilaLoraExecutionFusedTests COMMAND AilaLoraExecutionTests fused)
 add_test(NAME AilaLoraExecutionDnnlTests COMMAND AilaLoraExecutionTests dnnl)
 set_tests_properties(AilaLoraExecutionFusedTests AilaLoraExecutionDnnlTests PROPERTIES
-    LABELS "gpu;inference;lora" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu TIMEOUT 120)
+    LABELS "gpu;inference;lora" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaLayerReferenceTests tests/inference/LayerReferenceTests.cpp)
 target_compile_definitions(AilaLayerReferenceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -640,7 +676,7 @@ target_link_libraries(AilaLayerReferenceTests PRIVATE AilaLib)
 # Explicit --write/--compare inputs prevent a test from generating its own oracle.
 add_test(NAME AilaLayerReferenceTests COMMAND AilaLayerReferenceTests)
 set_tests_properties(AilaLayerReferenceTests PROPERTIES
-    LABELS "gpu;inference;reference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+    LABELS "gpu;inference;reference" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 foreach(batchTarget IN ITEMS Qwen3Batch HybridBatch BatchInference DecodeRowProjection)
     add_executable(Aila${batchTarget}Tests tests/inference/${batchTarget}Tests.cpp)
@@ -653,7 +689,7 @@ foreach(batchTarget IN ITEMS Qwen3Batch HybridBatch BatchInference DecodeRowProj
     target_link_libraries(Aila${batchTarget}Tests PRIVATE AilaLib)
     add_test(NAME Aila${batchTarget}Tests COMMAND Aila${batchTarget}Tests)
     set_tests_properties(Aila${batchTarget}Tests PROPERTIES
-        LABELS "gpu;inference;batch" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+        LABELS "gpu;inference;batch" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
 endforeach()
 
 add_executable(AilaModelAllocationTests tests/inference/ModelAllocationTests.cpp)
@@ -666,7 +702,7 @@ endif()
 target_link_libraries(AilaModelAllocationTests PRIVATE AilaLib)
 add_test(NAME AilaModelAllocationTests COMMAND AilaModelAllocationTests)
 set_tests_properties(AilaModelAllocationTests PROPERTIES
-    LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 1200)
+    LABELS "gpu;inference" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
 add_executable(AilaQwen3SessionTests tests/inference/Qwen3SessionTests.cpp)
 target_compile_definitions(AilaQwen3SessionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -678,7 +714,7 @@ endif()
 target_link_libraries(AilaQwen3SessionTests PRIVATE AilaLib)
 add_test(NAME AilaQwen3SessionTests COMMAND AilaQwen3SessionTests)
 set_tests_properties(AilaQwen3SessionTests PROPERTIES
-    LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 add_executable(AilaQwen3SchedulerTests tests/inference/Qwen3SchedulerTests.cpp)
@@ -691,7 +727,7 @@ endif()
 target_link_libraries(AilaQwen3SchedulerTests PRIVATE AilaLib)
 add_test(NAME AilaQwen3SchedulerTests COMMAND AilaQwen3SchedulerTests)
 set_tests_properties(AilaQwen3SchedulerTests PROPERTIES
-    LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 add_executable(AilaQwen35SessionTests tests/inference/Qwen35SessionTests.cpp)
@@ -705,7 +741,7 @@ target_link_libraries(AilaQwen35SessionTests PRIVATE AilaLib)
 add_test(NAME AilaQwen35SessionTests COMMAND AilaQwen35SessionTests)
 add_test(NAME AilaQwen35Bf16SessionTests COMMAND AilaQwen35SessionTests --storage bf16)
 set_tests_properties(AilaQwen35SessionTests AilaQwen35Bf16SessionTests PROPERTIES
-    LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 add_executable(AilaQwen4ExpSessionTests tests/inference/Qwen4ExpSessionTests.cpp)
@@ -713,7 +749,7 @@ target_compile_definitions(AilaQwen4ExpSessionTests PRIVATE NOMINMAX WIN32_LEAN_
 target_link_libraries(AilaQwen4ExpSessionTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpSessionTests COMMAND AilaQwen4ExpSessionTests)
 set_tests_properties(AilaQwen4ExpSessionTests PROPERTIES
-    LABELS "gpu;inference;qwen4exp" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
@@ -744,7 +780,7 @@ if(AILA_PWSH_EXECUTABLE)
             -Executable "$<TARGET_FILE:AilaQwen35GroupedBf16Tests>"
             -OutputRoot "${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary")
     set_tests_properties(AilaQwen35GroupedBf16Tests PROPERTIES
-        LABELS "gpu;inference" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu TIMEOUT 600)
+        LABELS "gpu;inference" RESOURCE_LOCK aila_gpu TIMEOUT 600)
     add_test(NAME AilaTokenTraceComparisonTests
         COMMAND "${AILA_PWSH_EXECUTABLE}" -NoProfile -File
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/inference/TokenTraceComparisonTests.ps1")
@@ -754,6 +790,7 @@ add_test(
     NAME AilaRuntimeDllSelectionCMakeTests
     COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/RuntimeDllSelectionTests.cmake"
 )
+set_tests_properties(AilaRuntimeDllSelectionCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
 
 add_executable(AilaBnb4BitLinearKernelTests
     tests/ops/Bnb4BitLinearKernelTests.cpp
@@ -769,6 +806,8 @@ target_include_directories(AilaBnb4BitLinearKernelTests PRIVATE
 target_link_libraries(AilaBnb4BitLinearKernelTests PRIVATE
     Aurex::aurex simdjson AilaSyclOptions)
 add_test(NAME AilaBnb4BitLinearKernelTests COMMAND AilaBnb4BitLinearKernelTests)
+set_tests_properties(AilaBnb4BitLinearKernelTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 
 add_executable(AilaQsaAttentionProbe
     tests/ops/QsaAttentionProbe.cpp
@@ -827,6 +866,8 @@ target_include_directories(AilaConvOpsKernelTests PRIVATE
 target_link_libraries(AilaConvOpsKernelTests PRIVATE
     Aurex::aurex simdjson AilaSyclOptions)
 add_test(NAME AilaConvOpsKernelTests COMMAND AilaConvOpsKernelTests)
+set_tests_properties(AilaConvOpsKernelTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaYolo26InferRefAdapter tests/inferref/Yolo26InferRefAdapter.cpp)
 target_compile_definitions(AilaYolo26InferRefAdapter PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -874,13 +915,15 @@ target_include_directories(AilaQwen4ExpModelSpecTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaCore AilaSyclOptions)
+if(AILA_SYCL_AOT_DG2)
+    target_link_options(AilaQwen4ExpModelSpecTests PRIVATE "SHELL:-Xs \"-device dg2\"")
+endif()
 add_test(NAME AilaQwen4ExpModelSpecTests COMMAND AilaQwen4ExpModelSpecTests)
 set_tests_properties(AilaQwen4ExpModelSpecTests PROPERTIES LABELS "cpu;modelspec" TIMEOUT 60)
 
 add_executable(AilaQwen4ExpKernelTests
     tests/ops/Qwen4ExpKernelTests.cpp
-    src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpKernelTests PRIVATE
@@ -888,15 +931,17 @@ target_include_directories(AilaQwen4ExpKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpKernelTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpKernelTests PRIVATE AilaCoreOps)
 add_test(NAME AilaQwen4ExpKernelTests COMMAND AilaQwen4ExpKernelTests)
-set_tests_properties(AilaQwen4ExpKernelTests PROPERTIES LABELS "gpu;ops;qwen4exp" TIMEOUT 60)
+set_tests_properties(AilaQwen4ExpKernelTests PROPERTIES
+    LABELS "gpu;ops;qwen4exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 add_executable(AilaGdnChunkTests tests/ops/GdnChunkTests.cpp)
 target_compile_definitions(AilaGdnChunkTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaGdnChunkTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaGdnChunkTests PRIVATE AilaLib)
-add_test(NAME AilaGdnChunkTests COMMAND AilaGdnChunkTests)
-set_tests_properties(AilaGdnChunkTests PROPERTIES LABELS "gpu;ops;qwen4_exp" TIMEOUT 90)
+target_link_libraries(AilaGdnChunkTests PRIVATE AilaCoreOps)
+add_test(NAME AilaGdnChunkTests COMMAND AilaGdnChunkTests --all)
+set_tests_properties(AilaGdnChunkTests PROPERTIES
+    LABELS "gpu;ops;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 90)
 
 add_executable(AilaQwen4ExpMoeBench
     perf/qwen4exp/q4e_moe_bench.cpp
@@ -976,7 +1021,8 @@ target_include_directories(AilaQwen4ExpModuleTests PRIVATE
 )
 target_link_libraries(AilaQwen4ExpModuleTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpModuleTests COMMAND AilaQwen4ExpModuleTests)
-set_tests_properties(AilaQwen4ExpModuleTests PROPERTIES LABELS "gpu;models;qwen4_exp" TIMEOUT 300)
+set_tests_properties(AilaQwen4ExpModuleTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpGenerationTests tests/models/Qwen4ExpGenerationTests.cpp)
 target_compile_definitions(AilaQwen4ExpGenerationTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -990,7 +1036,8 @@ if(NOT MSVC)
     target_compile_options(AilaQwen4ExpGenerationTests PRIVATE -mavx2 -mfma)
 endif()
 add_test(NAME AilaQwen4ExpGenerationTests COMMAND AilaQwen4ExpGenerationTests)
-set_tests_properties(AilaQwen4ExpGenerationTests PROPERTIES LABELS "gpu;models;qwen4_exp;h6" TIMEOUT 60)
+set_tests_properties(AilaQwen4ExpGenerationTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp;h6" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpToleranceTests tests/models/Qwen4ExpToleranceTests.cpp)
 target_compile_definitions(AilaQwen4ExpToleranceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1004,7 +1051,8 @@ if(NOT MSVC)
     target_compile_options(AilaQwen4ExpToleranceTests PRIVATE -mavx2 -mfma)
 endif()
 add_test(NAME AilaQwen4ExpToleranceTests COMMAND AilaQwen4ExpToleranceTests)
-set_tests_properties(AilaQwen4ExpToleranceTests PROPERTIES LABELS "gpu;models;qwen4_exp;tolerance" TIMEOUT 180)
+set_tests_properties(AilaQwen4ExpToleranceTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp;tolerance" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 
 add_executable(AilaQwen4ExpCpuExpertTests
     tests/ops/Qwen4ExpCpuExpertTests.cpp
@@ -1015,7 +1063,7 @@ target_include_directories(AilaQwen4ExpCpuExpertTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpCpuExpertTests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpCpuExpertTests PRIVATE AilaCoreOps)
 if(MSVC)
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE /arch:AVX2)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
@@ -1024,7 +1072,8 @@ else()
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 add_test(NAME AilaQwen4ExpCpuExpertTests COMMAND AilaQwen4ExpCpuExpertTests)
-set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES LABELS "gpu;ops;qwen4exp;h2a" TIMEOUT 120)
+set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES
+    LABELS "gpu;ops;qwen4exp;h2a" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpGpuQ8Tests tests/ops/Qwen4ExpGpuQ8Tests.cpp)
 target_compile_definitions(AilaQwen4ExpGpuQ8Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1033,14 +1082,14 @@ target_include_directories(AilaQwen4ExpGpuQ8Tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpGpuQ8Tests PRIVATE AilaLib)
+target_link_libraries(AilaQwen4ExpGpuQ8Tests PRIVATE AilaCoreOps)
 add_test(NAME AilaQwen4ExpGpuQ8Tests COMMAND AilaQwen4ExpGpuQ8Tests)
 set_tests_properties(AilaQwen4ExpGpuQ8Tests PROPERTIES
-    LABELS "gpu;ops;qwen4exp;q8" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+    LABELS "gpu;ops;qwen4exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_test(NAME AilaQwen4ExpGpuQ8FastTests COMMAND AilaQwen4ExpGpuQ8Tests)
 set_tests_properties(AilaQwen4ExpGpuQ8FastTests PROPERTIES
     ENVIRONMENT "AILA_Q4E_GPU_Q8_FAST_RTE=1"
-    LABELS "gpu;ops;qwen4exp;q8" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+    LABELS "gpu;ops;qwen4exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(AilaMoeExpertXmxTests tests/ops/MoeExpertXmxTests.cpp)
 target_compile_definitions(AilaMoeExpertXmxTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1049,10 +1098,10 @@ target_include_directories(AilaMoeExpertXmxTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaMoeExpertXmxTests PRIVATE AilaLib)
+target_link_libraries(AilaMoeExpertXmxTests PRIVATE AilaCoreOps)
 add_test(NAME AilaMoeExpertXmxTests COMMAND AilaMoeExpertXmxTests)
 set_tests_properties(AilaMoeExpertXmxTests PROPERTIES
-    LABELS "gpu;ops;qwen4exp;prefill_xmx" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu TIMEOUT 120)
+    LABELS "gpu;ops;qwen4exp;prefill_xmx" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpExpertReaderTests
     tests/models/Qwen4ExpExpertReaderTests.cpp
@@ -1078,7 +1127,8 @@ target_include_directories(AilaQwen4ExpHostArenaTests PRIVATE
 )
 target_link_libraries(AilaQwen4ExpHostArenaTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpHostArenaTests COMMAND AilaQwen4ExpHostArenaTests)
-set_tests_properties(AilaQwen4ExpHostArenaTests PROPERTIES LABELS "gpu;models;qwen4_exp;arena" TIMEOUT 120)
+set_tests_properties(AilaQwen4ExpHostArenaTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp;arena" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpAdaptiveCacheTests
     tests/models/Qwen4ExpAdaptiveCacheTests.cpp
@@ -1091,7 +1141,11 @@ target_include_directories(AilaQwen4ExpAdaptiveCacheTests PRIVATE
 )
 target_link_libraries(AilaQwen4ExpAdaptiveCacheTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpAdaptiveCacheTests COMMAND AilaQwen4ExpAdaptiveCacheTests)
-set_tests_properties(AilaQwen4ExpAdaptiveCacheTests PROPERTIES LABELS "gpu;models;qwen4_exp;cache" TIMEOUT 300)
+set_tests_properties(AilaQwen4ExpAdaptiveCacheTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp;cache" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+add_test(NAME AilaQwen4ExpAdaptiveCacheStressTests COMMAND AilaQwen4ExpAdaptiveCacheTests --stress)
+set_tests_properties(AilaQwen4ExpAdaptiveCacheStressTests PROPERTIES
+    LABELS "gpu;models;qwen4exp;cache;stress" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpArenaVerifyTests
     tests/models/Qwen4ExpArenaVerifyTests.cpp
@@ -1144,7 +1198,8 @@ foreach(aila_sycl_test_target IN ITEMS
     aila_enable_sycl_pch(${aila_sycl_test_target} SOURCES ${aila_main_test_src})
 endforeach()
 add_test(NAME AilaQwen4ExpArenaVerifyTests COMMAND AilaQwen4ExpArenaVerifyTests)
-set_tests_properties(AilaQwen4ExpArenaVerifyTests PROPERTIES LABELS "gpu;models;qwen4_exp;verify" TIMEOUT 300)
+set_tests_properties(AilaQwen4ExpArenaVerifyTests PROPERTIES
+    LABELS "gpu;models;qwen4_exp;verify" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaDiffusionGemmaModelSpecTests
     tests/models/DiffusionGemmaModelSpecTests.cpp
@@ -1156,7 +1211,8 @@ target_include_directories(AilaDiffusionGemmaModelSpecTests PRIVATE
 )
 target_link_libraries(AilaDiffusionGemmaModelSpecTests PRIVATE AilaLib)
 add_test(NAME AilaDiffusionGemmaModelSpecTests COMMAND AilaDiffusionGemmaModelSpecTests)
-set_tests_properties(AilaDiffusionGemmaModelSpecTests PROPERTIES LABELS "gpu;models;ops" TIMEOUT 120)
+set_tests_properties(AilaDiffusionGemmaModelSpecTests PROPERTIES
+    LABELS "gpu;models;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaDiffusionGemmaFusionTests
     tests/ops/DiffusionGemmaFusionTests.cpp
@@ -1166,8 +1222,10 @@ target_include_directories(AilaDiffusionGemmaFusionTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaDiffusionGemmaFusionTests PRIVATE AilaLib)
+target_link_libraries(AilaDiffusionGemmaFusionTests PRIVATE AilaCoreOps)
 add_test(NAME AilaDiffusionGemmaFusionTests COMMAND AilaDiffusionGemmaFusionTests)
+set_tests_properties(AilaDiffusionGemmaFusionTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaDiffusionGemmaVisionTests
     tests/vision/DiffusionGemmaVisionTests.cpp
@@ -1179,6 +1237,8 @@ target_include_directories(AilaDiffusionGemmaVisionTests PRIVATE
 )
 target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaLib)
 add_test(NAME AilaDiffusionGemmaVisionTests COMMAND AilaDiffusionGemmaVisionTests)
+set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
+    LABELS "gpu;vision" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 
 add_executable(AilaYolo26ModelSpecTests
     tests/vision/Yolo26ModelSpecTests.cpp
@@ -1191,6 +1251,7 @@ target_include_directories(AilaYolo26ModelSpecTests PRIVATE
 )
 target_link_libraries(AilaYolo26ModelSpecTests PRIVATE simdjson)
 add_test(NAME AilaYolo26ModelSpecTests COMMAND AilaYolo26ModelSpecTests)
+set_tests_properties(AilaYolo26ModelSpecTests PROPERTIES LABELS "cpu;modelspec;vision" TIMEOUT 30)
 
 add_executable(AilaEnvUtilsTests tests/utils/EnvUtilsTests.cpp)
 target_compile_definitions(AilaEnvUtilsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1198,8 +1259,10 @@ target_include_directories(AilaEnvUtilsTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaEnvUtilsTests PRIVATE AilaLib)
+target_link_libraries(AilaEnvUtilsTests PRIVATE AilaCoreOps)
 add_test(NAME AilaEnvUtilsTests COMMAND AilaEnvUtilsTests)
+set_tests_properties(AilaEnvUtilsTests PROPERTIES
+    LABELS "gpu;utils" RESOURCE_LOCK aila_gpu TIMEOUT 60)
 
 add_executable(AilaSafeTensorsTests tests/utils/SafeTensorsTests.cpp)
 target_compile_definitions(AilaSafeTensorsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1207,16 +1270,20 @@ target_include_directories(AilaSafeTensorsTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaSafeTensorsTests PRIVATE AilaLib)
+target_link_libraries(AilaSafeTensorsTests PRIVATE AilaCoreOps)
 add_test(NAME AilaSafeTensorsTests COMMAND AilaSafeTensorsTests)
+set_tests_properties(AilaSafeTensorsTests PROPERTIES
+    LABELS "gpu;utils" RESOURCE_LOCK aila_gpu TIMEOUT 60)
 
 add_executable(AilaTokenizerRegressionTests tests/utils/TokenizerRegressionTests.cpp)
 target_compile_definitions(AilaTokenizerRegressionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaTokenizerRegressionTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaTokenizerRegressionTests PRIVATE -fno-sycl)
 target_include_directories(AilaTokenizerRegressionTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaTokenizerRegressionTests PRIVATE AilaLib)
+target_link_libraries(AilaTokenizerRegressionTests PRIVATE AilaCore)
 add_test(NAME AilaTokenizerRegressionTests COMMAND AilaTokenizerRegressionTests)
 set_tests_properties(AilaTokenizerRegressionTests PROPERTIES LABELS "cpu;tokenizer" TIMEOUT 30)
 
@@ -1228,6 +1295,8 @@ target_include_directories(AilaMimiEncoderTests PRIVATE
 )
 target_link_libraries(AilaMimiEncoderTests PRIVATE AilaLib simdjson)
 add_test(NAME AilaMimiEncoderTests COMMAND AilaMimiEncoderTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(AilaMimiEncoderTests PROPERTIES
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 
 add_executable(AilaTTSVoiceCloneAlignmentTests tests/audio/TTSVoiceCloneAlignmentTests.cpp)
 target_compile_definitions(AilaTTSVoiceCloneAlignmentTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1237,6 +1306,8 @@ target_include_directories(AilaTTSVoiceCloneAlignmentTests PRIVATE
 )
 target_link_libraries(AilaTTSVoiceCloneAlignmentTests PRIVATE AilaLib simdjson)
 add_test(NAME AilaTTSVoiceCloneAlignmentTests COMMAND AilaTTSVoiceCloneAlignmentTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(AilaTTSVoiceCloneAlignmentTests PROPERTIES
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaLoraLoaderTests tests/lora/LoraLoaderTests.cpp)
 target_compile_definitions(AilaLoraLoaderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1244,8 +1315,10 @@ target_include_directories(AilaLoraLoaderTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaLoraLoaderTests PRIVATE AilaLib)
+target_link_libraries(AilaLoraLoaderTests PRIVATE AilaCoreOps)
 add_test(NAME AilaLoraLoaderTests COMMAND AilaLoraLoaderTests)
+set_tests_properties(AilaLoraLoaderTests PROPERTIES
+    LABELS "gpu;lora" RESOURCE_LOCK aila_gpu TIMEOUT 60)
 
 add_executable(AilaQwen35VisionWeightsTests tests/vision/Qwen35VisionWeightsTests.cpp)
 target_compile_definitions(AilaQwen35VisionWeightsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1254,6 +1327,7 @@ target_include_directories(AilaQwen35VisionWeightsTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 add_test(NAME AilaQwen35VisionWeightsTests COMMAND AilaQwen35VisionWeightsTests)
+set_tests_properties(AilaQwen35VisionWeightsTests PROPERTIES LABELS "cpu;vision" TIMEOUT 30)
 
 add_executable(AilaIpcProtocolTests
     tests/runtime/IpcProtocolTests.cpp
@@ -1268,6 +1342,7 @@ target_include_directories(AilaIpcProtocolTests PRIVATE
 )
 target_link_libraries(AilaIpcProtocolTests PRIVATE simdjson)
 add_test(NAME AilaIpcProtocolTests COMMAND AilaIpcProtocolTests)
+set_tests_properties(AilaIpcProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
 
 # IPC v2 is an internal ordinary-C++ API, independent of the legacy ABI and
 # its whole-request WorkerProcess. None of these libraries loads a SYCL runtime.
@@ -1435,7 +1510,7 @@ if(WIN32)
     add_test(NAME AilaQwen35IpcSessionTests COMMAND AilaQwen3IpcSessionTests --backend qwen35_nf4)
     add_test(NAME AilaQwen35Bf16IpcSessionTests COMMAND AilaQwen3IpcSessionTests --backend qwen35_bf16)
     set_tests_properties(AilaQwen3IpcSessionTests AilaQwen35IpcSessionTests AilaQwen35Bf16IpcSessionTests PROPERTIES
-        LABELS "gpu;inference;ipc" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+        LABELS "gpu;inference;ipc" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     foreach(fixture IN ITEMS IpcBenchmark)
         add_executable(Aila${fixture} tests/inference/${fixture}.cpp)
@@ -1461,7 +1536,7 @@ if(WIN32)
     target_compile_definitions(AilaFakeInferenceWorker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaFakeInferenceWorker PRIVATE -fno-sycl -Wno-unused-command-line-argument)
     target_link_options(AilaFakeInferenceWorker PRIVATE -fno-sycl)
-    target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaInferenceWorkerCore AilaBuildIdentity bcrypt)
+    target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaInferenceWorkerCore AilaBuildIdentity bcrypt winmm)
 
     add_executable(AilaInferenceCHeaderTests
         tests/runtime/InferenceCHeaderTests.c tests/runtime/InferenceCHeaderMain.cpp)
@@ -1484,7 +1559,7 @@ if(WIN32)
     add_dependencies(AilaInferenceCApiGpuTests AilaWorker)
     add_test(NAME AilaInferenceCApiGpuTests COMMAND AilaInferenceCApiGpuTests)
     set_tests_properties(AilaInferenceCApiGpuTests PROPERTIES
-        LABELS "gpu;inference;abi;ipc" RUN_SERIAL TRUE RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+        LABELS "gpu;inference;abi;ipc" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME AilaInferenceCApiTests COMMAND ${Python3_EXECUTABLE}
@@ -1536,6 +1611,7 @@ if(WIN32)
                 "-DWORKER_FILE=$<TARGET_FILE:AilaWorker>"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/BuildIdentityCMakeTests.cmake"
         )
+        set_tests_properties(AilaBuildIdentityCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
     endif()
 
     add_executable(AilaWorkerDispatcherTests
@@ -1556,6 +1632,7 @@ if(WIN32)
         "${AILA_WORKER_COMPILER_ROOT}/lib")
     target_link_libraries(AilaWorkerDispatcherTests PRIVATE simdjson)
     add_test(NAME AilaWorkerDispatcherTests COMMAND AilaWorkerDispatcherTests)
+    set_tests_properties(AilaWorkerDispatcherTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
 
     add_executable(AilaFakeWorker
         tests/runtime/FakeWorkerMain.cpp
@@ -1598,6 +1675,7 @@ if(WIN32)
     target_link_libraries(AilaRuntimeIsolationTests PRIVATE simdjson)
     add_dependencies(AilaRuntimeIsolationTests AilaFakeWorker)
     add_test(NAME AilaRuntimeIsolationTests COMMAND AilaRuntimeIsolationTests)
+    set_tests_properties(AilaRuntimeIsolationTests PROPERTIES LABELS "cpu;ipc;runtime" TIMEOUT 60)
 
     add_executable(AilaProxyAbiTests tests/runtime/ProxyAbiTests.cpp)
     target_compile_definitions(AilaProxyAbiTests PRIVATE
@@ -1623,6 +1701,7 @@ if(WIN32)
     target_link_libraries(AilaProxyAbiTests PRIVATE AilaBuildIdentity)
     add_dependencies(AilaProxyAbiTests AilaShared AilaFakeWorker)
     add_test(NAME AilaProxyAbiTests COMMAND AilaProxyAbiTests)
+    set_tests_properties(AilaProxyAbiTests PROPERTIES LABELS "cpu;abi;runtime" TIMEOUT 60)
 
     add_executable(AilaProxyLoggingTests
         tests/runtime/ProxyLoggingTests.cpp
@@ -1640,6 +1719,7 @@ if(WIN32)
     target_link_directories(AilaProxyLoggingTests PRIVATE
         "${AILA_WORKER_COMPILER_ROOT}/lib")
     add_test(NAME AilaProxyLoggingTests COMMAND AilaProxyLoggingTests)
+    set_tests_properties(AilaProxyLoggingTests PROPERTIES LABELS "cpu;runtime" TIMEOUT 30)
 endif()
 
 # ============================================================

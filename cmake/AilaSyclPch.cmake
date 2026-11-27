@@ -74,6 +74,11 @@ function(aila_configure_sycl_pch)
         set(AILA_PCH_CRT_FLAG "-MDd")
     endif()
 
+    set(AILA_PCH_AOT_FLAGS)
+    if(AILA_SYCL_AOT_DG2)
+        list(APPEND AILA_PCH_AOT_FLAGS -fsycl-targets=spir64_gen)
+    endif()
+
     add_custom_command(
         OUTPUT "${AILA_SYCL_PCH_FILE}"
         COMMAND "${CMAKE_CXX_COMPILER}"
@@ -84,6 +89,7 @@ function(aila_configure_sycl_pch)
             ${AILA_PCH_CFG_FLAGS_LIST}
             ${AILA_PCH_CRT_FLAG}
             -fsycl
+            ${AILA_PCH_AOT_FLAGS}
             -fsycl-device-code-split=per_kernel
             -fsycl-default-sub-group-size=16
             "${AILA_SYCL_PCH_HEADER}"

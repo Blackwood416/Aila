@@ -476,7 +476,13 @@ void run_prefetch_benchmark(Context& ctx) {
     std::cout << "========================================================\n" << std::endl;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench") {
+            run_bench = true;
+        }
+    }
     Context ctx;
     std::cout << "Running DiffusionGemma Fusion Unit Tests on: "
               << ctx.queue().get_device().get_info<sycl::info::device::name>() << std::endl;
@@ -487,7 +493,9 @@ int main() {
     test_fused_post_logits(ctx);
     test_diffusion_accept_renoise(ctx);
 
-    run_prefetch_benchmark(ctx);
+    if (run_bench) {
+        run_prefetch_benchmark(ctx);
+    }
 
     std::cout << "All DiffusionGemma Fusion Unit Tests PASSED!" << std::endl;
     return 0;

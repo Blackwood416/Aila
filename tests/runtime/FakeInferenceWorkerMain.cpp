@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <timeapi.h>
 
 #include "worker/InferenceWorkerMain.hpp"
 #include "core/ExecutionTrace.hpp"
@@ -173,7 +174,9 @@ public:
             throw std::invalid_argument("Invalid fake inference step");
         // A CPU executor with no pacing can fill the core ring before Windows
         // schedules its pipe threads; retain a realistic scheduling boundary.
-        std::this_thread::sleep_for(1ms);
+        // With timeBeginPeriod(1) active, 3 ms keeps ring pressure safe under
+        // parallel CTest (-j 8) while still ~5x faster than a 15.6 ms tick.
+        std::this_thread::sleep_for(3ms);
         if (ids.size() > 1 && FixtureLogsEnabled()) {
             AILA_LOG_DEBUG("[FakeLog] debug");
             AILA_LOG_INFO(u8"[FakeLog] 信息 α");
@@ -372,7 +375,18 @@ private:
 
 } // namespace
 
+struct TimerResolutionGuard {
+    bool active = false;
+    TimerResolutionGuard() {
+        active = (timeBeginPeriod(1) == TIMERR_NOERROR);
+    }
+    ~TimerResolutionGuard() {
+        if (active) timeEndPeriod(1);
+    }
+};
+
 int wmain(int argc, wchar_t** argv) {
+    TimerResolutionGuard timer_guard;
     try {
         Handles handles;
         ParseArguments(argc, argv, handles);

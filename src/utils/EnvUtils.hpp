@@ -151,11 +151,12 @@ inline int read_int_raw(const char* name, int default_value) {
 }
 
 // SYCL_CACHE_PERSISTENT=1 (recommended by llama.cpp-SYCL / torch XPU guides and
-// set by some launchers) crashes the bundled DPC++ runtime: sycl9 dereferences
-// a null device-image pointer while hashing oneDNN interop programs at the
-// first JIT build (issue #4). Aila-owned processes force it off before the
-// first SYCL call. AILA_KEEP_SYCL_CACHE_PERSISTENT=1 keeps the inherited value
-// (for testing runtimes that fix the bug). Returns true when the value was
+// set by some launchers) crashes the bundled DPC++ runtime (sycl9.dll in oneAPI
+// 2026.2 raises 0xC0000005 ACCESS_VIOLATION even after removing oneDNN, issue #4).
+// Aila-owned processes force it off before the first SYCL call; use DG2 AOT
+// compilation (-DAILA_SYCL_AOT_DG2=ON) to eliminate cold JIT latency instead.
+// AILA_KEEP_SYCL_CACHE_PERSISTENT=1 keeps the inherited value (for testing
+// future runtimes that fix the bug). Returns true when the value was
 // overridden. On Windows _putenv_s also updates the Win32 block via the shared
 // UCRT, which is where sycl9.dll reads the variable.
 inline bool disable_persistent_sycl_cache() {

@@ -412,6 +412,7 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string(argv[1])=="--bench") chunk_bench(ctx);
         else if(argc==2 && std::string(argv[1])=="--profile-chunk") profile_chunk(ctx);
         else if(argc==2 && std::string(argv[1])=="--scan-parity") scan_parity(ctx);
+        else if(argc==2 && std::string(argv[1])=="--all") { correctness(ctx); scan_parity(ctx); }
         else correctness(ctx);
         return 0;
     } catch(const std::exception& e) {std::cerr<<"[X4 FAIL] "<<e.what()<<'\n'; return 1;}
