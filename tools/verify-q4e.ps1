@@ -49,6 +49,13 @@ function Invoke-IncrementalBuild {
     if (-not $oneApiLib) {
         throw "Cannot locate Intel oneAPI compiler lib directory."
     }
+    $tbbLibCandidates = @(
+        "C:\Program Files (x86)\Intel\oneAPI\tbb\2023.2\lib",
+        "C:\Program Files (x86)\Intel\oneAPI\tbb\2023.1\lib",
+        "C:\Program Files (x86)\Intel\oneAPI\tbb\latest\lib"
+    )
+    $tbbLib = $tbbLibCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $extraLibs = if ($tbbLib) { "$oneApiLib;$tbbLib" } else { $oneApiLib }
     $oclocCandidates = @(
         "C:\Program Files (x86)\Intel\oneAPI\ocloc\2026.2\bin",
         "C:\Program Files (x86)\Intel\oneAPI\2026.2\bin",
@@ -59,7 +66,7 @@ function Invoke-IncrementalBuild {
 
     $BuildTargets = @($BuildTargets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     $targetArg = if ($BuildTargets.Count -gt 0) { "--target " + ($BuildTargets -join " ") } else { "" }
-    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$oneApiLib;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
+    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$extraLibs;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
     Write-Host "[Verify] Building targets: $(if ($BuildTargets.Count -gt 0) { $BuildTargets -join ', ' } else { '<ALL>' })" -ForegroundColor Cyan
     cmd /v:on /c $cmdLine
     if ($LASTEXITCODE -ne 0) {
@@ -105,7 +112,10 @@ $ctestTargets = $fastTargets + @(
     "AilaQwen4ExpGenerationTests",
     "AilaQwen4ExpToleranceTests",
     "AilaQwen4ExpAdaptiveCacheTests",
-    "AilaFakeInferenceWorker"
+    "AilaFakeInferenceWorker",
+    "AilaShared",
+    "AilaInference",
+    "AilaInferencePipeTests"
 )
 
 if (-not $SkipBuild) {
