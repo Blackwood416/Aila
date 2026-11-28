@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IModelBackend.hpp"
+#include "../core/ExecutionPolicy.hpp"
 #include "../ops/Projection.hpp"
 #include "../ops/Ops.hpp"
 #include "../core/Tensor.hpp"
@@ -90,6 +91,9 @@ public:
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);
 
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
 private:
     enum class ExecutionPhase { Prefill, Decode };
 
@@ -156,4 +160,7 @@ private:
     int prefill_scores_capacity_ = 0;
     int incr_prefill_seq_cap_ = 0;
     int incr_prefill_total_cap_ = 0;
+
+    aila::ExecutionPolicy policy_{};
+    bool has_explicit_policy_ = false;
 };

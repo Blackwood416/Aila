@@ -262,9 +262,7 @@ void Qwen35HybridBackend::ensure_gdn_chunk_scratch(Context& ctx, int seq_len) {
         linear_kv_heads_ <= 0 || (linear_kv_heads_ % linear_q_heads_) != 0) {
         return;
     }
-    static const bool s_force_host_grouped_linear =
-        aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
-    if (linear_kv_heads_ > linear_q_heads_ && s_force_host_grouped_linear) return;
+    if (linear_kv_heads_ > linear_q_heads_ && policy_.q35_force_host_grouped_linear) return;
     const int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
     gdn_chunk_scratch_.Reserve(ctx, new_cap, linear_kv_heads_);
 }
@@ -496,7 +494,9 @@ Qwen35HybridBackend::CreateSession(Context& ctx, std::size_t maxSnapshots) {
         throw std::invalid_argument(
             "Qwen3.5 shared sessions require the DeltaNet path; set AILA_Q35_LINEAR_DELTA=1");
     }
-    if (aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT")) {
+    const bool kv_quant = policy_.kv_quant ||
+        (!has_explicit_policy_ && aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT"));
+    if (kv_quant) {
         throw std::invalid_argument(
             "Qwen3.5 shared sessions require BF16 KV; set AILA_VLM_KV_QUANT=0 "
             "(or AILA_KV_QUANT=0 when no scoped override is set)");
@@ -717,7 +717,10 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return false;
     }
 
-    const bool requested_delta_linear = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+    if (!has_explicit_policy_) {
+        policy_ = aila::ExecutionPolicy::Resolve({}, "AILA_VLM_KV_QUANT");
+    }
+    const bool requested_delta_linear = policy_.q35_linear_delta;
     if (nf4 && !requested_delta_linear) {
         if (error_message) *error_message = "Qwen35HybridBackend: AILA_Q35_LINEAR_DELTA=1 is required";
         return false;
@@ -737,7 +740,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     is_nf4_ = nf4;
     spec_ = spec;
     cfg_ = spec.qwen35_text;
-    legacyQuantizedKv_ = aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT");
+    legacyQuantizedKv_ = policy_.kv_quant;
 
     hidden_size_ = cfg_.hidden_size;
     ff_dim_ = cfg_.intermediate_size;
@@ -763,12 +766,11 @@ bool Qwen35HybridBackend::load(Context& ctx,
     linear_conv_channels_ = linear_qkv_dim_;
     use_delta_linear_ = requested_delta_linear;
 
-    bool force_direct_tied_lm_head = aila::env::read_flag("AILA_Q35_DIRECT_TIED_LM_HEAD", false);
-    bool allow_unsupported_legacy_linear = aila::env::read_flag("AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR", false);
-    static const bool s_gqa_fastpath_cached = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GQA_FASTPATH", false);
-    bool experimental_gqa_fastpath = s_gqa_fastpath_cached;
-    bool experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
-    bool force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
+    bool force_direct_tied_lm_head = policy_.q35_direct_tied_lm_head;
+    bool allow_unsupported_legacy_linear = policy_.q35_allow_unsupported_legacy_linear;
+    bool experimental_gqa_fastpath = policy_.q35_experimental_gqa_fastpath;
+    bool experimental_grouped_linear_gpu = policy_.q35_experimental_grouped_linear_gpu;
+    bool force_host_grouped_linear = policy_.q35_force_host_grouped_linear;
     decode_ffn_custom_enabled_ = (!is_nf4_ &&
                                   hidden_size_ == kDecodeFfnHidden &&
                                   ff_dim_ == kDecodeFfnIntermediate);
@@ -974,7 +976,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     fused_weights_.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 6 + 1);
 
     const bool q35_prefill_xmx = is_nf4_
-        ? aila::env::read_flag("AILA_Q35_PREFILL_XMX", cfg_.hidden_size >= 4096)
+        ? policy_.q35_prefill_xmx.value_or(cfg_.hidden_size >= 4096)
         : false;
     const bool bf16_prepare_gemv = !decode_ffn_custom_enabled_;
 
@@ -1364,8 +1366,36 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
     AILA_LOG_INFO("%s KV Cache config: quantized=%s", tag, legacyQuantizedKv_ ? "true" : "false");
     BuildDecoderPlan();
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.linear_qkv_proj.ApplyPolicy(policy_);
+        layer.linear_z_proj.ApplyPolicy(policy_);
+        layer.linear_o_proj.ApplyPolicy(policy_);
+        layer.linear_all_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
     sessionOwner_ = std::make_shared<const SessionOwner>();
     return true;
+}
+
+void Qwen35HybridBackend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+    policy_ = policy;
+    has_explicit_policy_ = true;
+    legacyQuantizedKv_ = policy_.kv_quant;
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.linear_qkv_proj.ApplyPolicy(policy_);
+        layer.linear_z_proj.ApplyPolicy(policy_);
+        layer.linear_o_proj.ApplyPolicy(policy_);
+        layer.linear_all_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
 }
 
 void Qwen35HybridBackend::BuildDecoderPlan() {
@@ -1963,8 +1993,8 @@ Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
     const bool defaultFastpath = supports_default_grouped_linear_delta_fastpath(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
         linear_conv_kernel_dim_, std::max(0, linear_conv_kernel_dim_ - 1));
-    static const bool experimental = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
-    static const bool forceHost = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
+    const bool experimental = policy_.q35_experimental_grouped_linear_gpu;
+    const bool forceHost = policy_.q35_force_host_grouped_linear;
     const bool useHost = grouped && (forceHost || (!defaultFastpath && !experimental));
     return aila::models::HybridDecodeBatchExecutor::Execute(
         *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{*this, linear_scratch_}, useHost);
@@ -2000,11 +2030,11 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         throw std::invalid_argument("Qwen35HybridBackend::Forward: context window exceeded");
     }
     const int cached_len = start_pos + seq_len;
-    static const bool s_profile_decode = aila::env::read_flag("AILA_PROFILE_Q35_DECODE", false);
-    static const bool s_profile_prefill = aila::env::read_flag("AILA_PROFILE_Q35_PREFILL", false);
-    static const int s_decode_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q35_DECODE_EVERY", 32));
-    static const int s_prefill_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q35_PREFILL_EVERY", 1));
-    static const bool s_profile_host_only = aila::env::read_flag("AILA_PROFILE_Q35_HOST_ONLY", false);
+    const bool s_profile_decode = policy_.q35_profile_decode;
+    const bool s_profile_prefill = policy_.q35_profile_prefill;
+    const int s_decode_every = std::max(1, policy_.q35_profile_decode_every);
+    const int s_prefill_every = std::max(1, policy_.q35_profile_prefill_every);
+    const bool s_profile_host_only = policy_.q35_profile_host_only;
     bool profile_decode = (seq_len == 1) && s_profile_decode;
     bool profile_prefill = (seq_len > 1) && s_profile_prefill;
     int profile_every = profile_decode ? s_decode_every : s_prefill_every;
@@ -2044,23 +2074,17 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     full_rotary_dim = std::min(full_head_dim_, full_rotary_dim);
     if (full_rotary_dim & 1) --full_rotary_dim;
     if (full_rotary_dim <= 0) full_rotary_dim = std::min(2, full_head_dim_);
-    static const bool s_debug_layer_stats = aila::env::read_flag("AILA_DEBUG_Q35_LAYER_STATS", false);
-    static const int s_debug_layer_detail = aila::env::read_int_raw("AILA_DEBUG_Q35_LAYER_DETAIL", -1);
-    static const bool s_debug_linear_compare = aila::env::read_flag("AILA_DEBUG_Q35_LINEAR_COMPARE", false);
-    static const int s_debug_linear_compare_layer = aila::env::read_int_raw("AILA_DEBUG_Q35_LINEAR_COMPARE_LAYER", -1);
-    static const bool s_experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
-    static const bool s_force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
-    bool debug_layer_stats = s_debug_layer_stats;
-    int debug_layer_detail_idx = s_debug_layer_detail;
-    bool debug_linear_compare = s_debug_linear_compare;
-    int debug_linear_compare_layer = s_debug_linear_compare_layer;
+    bool debug_layer_stats = policy_.q35_debug_layer_stats;
+    int debug_layer_detail_idx = policy_.q35_debug_layer_detail;
+    bool debug_linear_compare = policy_.q35_debug_linear_compare;
+    int debug_linear_compare_layer = policy_.q35_debug_linear_compare_layer;
     bool grouped_linear_heads = linear_kv_heads_ > linear_q_heads_;
     int linear_conv_rows = std::max(0, linear_conv_kernel_dim_ - 1);
     bool default_grouped_linear_fastpath = supports_default_grouped_linear_delta_fastpath(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
         linear_conv_kernel_dim_, linear_conv_rows);
-    bool experimental_grouped_linear_gpu = s_experimental_grouped_linear_gpu;
-    bool force_host_grouped_linear = s_force_host_grouped_linear;
+    bool experimental_grouped_linear_gpu = policy_.q35_experimental_grouped_linear_gpu;
+    bool force_host_grouped_linear = policy_.q35_force_host_grouped_linear;
     bool use_grouped_linear_gpu = grouped_linear_heads && !force_host_grouped_linear &&
                                   (default_grouped_linear_fastpath || experimental_grouped_linear_gpu);
     bool use_host_grouped_linear = grouped_linear_heads && !use_grouped_linear_gpu;
@@ -2198,8 +2222,9 @@ void Qwen35HybridBackend::CaptureSnapshot(
         (session.boundedSnapshots_ && session.maxSnapshots_ == 0)) {
         return;
     }
-    int step = aila::env::g_q35_prefill_step_override;
-    if (step <= 0) step = aila::env::read_int("AILA_Q35_PREFILL_STEP", 64);
+    int step = (!has_explicit_policy_ && aila::env::g_q35_prefill_step_override > 0)
+        ? aila::env::g_q35_prefill_step_override
+        : policy_.q35_prefill_step;
     if (step <= 0) step = 64;
     if (tokenCount <= 1 && nextLength % step != 0) return;
 

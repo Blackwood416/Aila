@@ -3,7 +3,6 @@
 #include "HybridLayerExecution.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Ops.hpp"
-#include "utils/EnvUtils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,10 +20,10 @@ struct HybridDecodeBatchExecutor {
     static bool Supported(const Backend& model) noexcept {
         // These old diagnostic modes assume a single sequence/row. Preserve
         // their complete original path by making such sessions ineligible.
-        static const bool profile = aila::env::read_flag("AILA_PROFILE_Q35_DECODE", false);
-        static const bool stats = aila::env::read_flag("AILA_DEBUG_Q35_LAYER_STATS", false);
-        static const int detail = aila::env::read_int_raw("AILA_DEBUG_Q35_LAYER_DETAIL", -1);
-        static const bool compare = aila::env::read_flag("AILA_DEBUG_Q35_LINEAR_COMPARE", false);
+        const bool profile = model.policy_.q35_profile_decode;
+        const bool stats = model.policy_.q35_debug_layer_stats;
+        const int detail = model.policy_.q35_debug_layer_detail;
+        const bool compare = model.policy_.q35_debug_linear_compare;
         return model.decoderPlan_ && !profile && !stats && detail < 0 && !compare &&
             std::none_of(model.decoderPlan_->layers.begin(), model.decoderPlan_->layers.end(),
                          [](const auto& plan) { return plan.kind == HybridLayerKind::LegacyLinearAttention; });

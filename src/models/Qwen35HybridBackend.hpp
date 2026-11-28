@@ -2,6 +2,7 @@
 
 #include "IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
+#include "../core/ExecutionPolicy.hpp"
 #include "../core/Tensor.hpp"
 #include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
@@ -117,6 +118,9 @@ public:
     void Reset(Session& session);
     // Restore the nearest retained checkpoint <= length, or reset to zero.
     int Truncate(Session& session, int newLength);
+
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
 
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
@@ -286,6 +290,8 @@ private:
     Tensor lastTokenLogits_;
     bool explicitSessionsCreated_ = false;
     bool legacyQuantizedKv_ = false;
+    aila::ExecutionPolicy policy_{};
+    bool has_explicit_policy_ = false;
 
     int max_seq_len_ = 0;
     int runtime_seq_capacity_ = 0;

@@ -1,6 +1,6 @@
 #include "Ops.hpp"
 #include "core/AurexBridge.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "core/ExecutionPolicy.hpp"
 #include "../profile/Profiling.hpp"
 #include <sycl/sycl.hpp>
 #include <cstdint>
@@ -95,6 +95,7 @@ void Linear::init(Context& ctx, Tensor& weight, int in_features,
     in_features_ = in_features;
     out_features_ = out_features;
     preprocessed_ = preprocessed;
+    enable_bf16_gemv_ = aila::ExecutionPolicy::Resolve().bf16_gemv;
     gemv_weight_ = Tensor{};
 
     // Pre-transpose weight to [M, K] for native GEMV kernel (contiguous access).
@@ -125,7 +126,7 @@ void Linear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int 
         return;
     }
     if (rows <= 4 && (in_features_ % 8 == 0) &&
-        aila::env::read_flag("AILA_BF16_GEMV", true) &&
+        enable_bf16_gemv_ &&
         input.dtype() == aila::DType::bf16 &&
         output.dtype() == aila::DType::bf16 &&
         input.numel() >= static_cast<int64_t>(rows) * in_features_ &&
@@ -159,7 +160,7 @@ void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
     if (seq_len <= 0) return;
     // Fast path: Aurex bf16 GEMV kernel for single-token decode.
     if (seq_len == 1 && (in_features_ % 8 == 0) &&
-        aila::env::read_flag("AILA_BF16_GEMV", true) &&
+        enable_bf16_gemv_ &&
         input.dtype() == aila::DType::bf16 &&
         output.dtype() == aila::DType::bf16) {
         Tensor* gemv_w = nullptr;
@@ -203,7 +204,7 @@ void Linear::forward_bias(Context& ctx, Tensor& input, Tensor& bias,
                           Tensor& output, int seq_len) {
     if (seq_len <= 0) return;
     // Fast path: Aurex bf16 GEMV + bias for single-token decode
-    if (seq_len == 1 && aila::env::read_flag("AILA_BF16_GEMV", true) &&
+    if (seq_len == 1 && enable_bf16_gemv_ &&
         bias.dtype() == aila::DType::bf16) {
         Tensor* gemv_w = gemv_weight_.valid()
                              ? &gemv_weight_

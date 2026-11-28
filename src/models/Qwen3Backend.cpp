@@ -107,7 +107,9 @@ std::unique_ptr<Qwen3Backend::Session>
 Qwen3Backend::CreateSession(Context& ctx) {
     // Existing FP8 decode kernels are not valid for this shared-session path:
     // the JM reader assumes BF16 and the fused writer omits half of head128.
-    if (aila::env::read_flag("AILA_KV_QUANT", false)) {
+    const bool kv_quant = policy_.kv_quant ||
+        (!has_explicit_policy_ && aila::env::read_flag("AILA_KV_QUANT", false));
+    if (kv_quant) {
         throw std::invalid_argument(
             "Qwen3 shared sessions require BF16 KV; set AILA_KV_QUANT=0");
     }
@@ -355,6 +357,9 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     final_norm_weight_ = nullptr;
     is_nf4_ = spec.is_bitsandbytes_4bit();
     context_ = &ctx;
+    if (!has_explicit_policy_) {
+        policy_ = aila::ExecutionPolicy::Resolve();
+    }
 
     cfg_ = spec.qwen3;
     max_seq_len_ = max_seq_len;
@@ -628,9 +633,28 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     }
 
     BuildDecoderPlan();
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
     sessionOwner_ = std::make_shared<const SessionOwner>();
     AILA_LOG_INFO("[Qwen3] Model fully loaded and initialized (%s)", is_nf4_ ? "nf4" : "bf16");
     return true;
+}
+
+void Qwen3Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+    policy_ = policy;
+    has_explicit_policy_ = true;
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
 }
 
 void Qwen3Backend::BuildDecoderPlan() {
@@ -805,8 +829,7 @@ Tensor& Qwen3Backend::forward(Context& ctx, const int* token_ids_device, int seq
 }
 
 bool Qwen3Backend::SupportsDecodeBatch() const noexcept {
-    static const bool profile = aila::env::read_flag("AILA_PROFILE_Q3_DECODE", false);
-    return decoderPlan_ && !profile;
+    return decoderPlan_ && !policy_.q3_profile_decode;
 }
 
 Tensor& Qwen3Backend::ForwardDecodeBatch(
@@ -957,11 +980,11 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
     }
     const int cached_len = start_pos + seq_len;
 
-    static const bool s_profile_decode = aila::env::read_flag("AILA_PROFILE_Q3_DECODE", false);
-    static const bool s_profile_prefill = aila::env::read_flag("AILA_PROFILE_Q3_PREFILL", false);
-    static const int s_decode_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q3_DECODE_EVERY", 32));
-    static const int s_prefill_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q3_PREFILL_EVERY", 1));
-    static const bool s_profile_host_only = aila::env::read_flag("AILA_PROFILE_Q3_HOST_ONLY", false);
+    const bool s_profile_decode = policy_.q3_profile_decode;
+    const bool s_profile_prefill = policy_.q3_profile_prefill;
+    const int s_decode_every = std::max(1, policy_.q3_profile_decode_every);
+    const int s_prefill_every = std::max(1, policy_.q3_profile_prefill_every);
+    const bool s_profile_host_only = policy_.q3_profile_host_only;
     const bool profile_decode = (seq_len == 1) && s_profile_decode;
     const bool profile_prefill = (seq_len > 1) && s_profile_prefill;
     const int profile_every = profile_decode ? s_decode_every : s_prefill_every;

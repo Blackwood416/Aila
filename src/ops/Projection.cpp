@@ -217,6 +217,14 @@ void Projection::SetDirectPrefillIo(bool value) {
     }
 }
 
+void Projection::ApplyPolicy(const aila::ExecutionPolicy& policy) {
+    if (auto* linear = std::get_if<Linear>(&impl_)) {
+        linear->set_enable_bf16_gemv(policy.bf16_gemv);
+    } else if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
+        bnb->apply_policy(policy);
+    }
+}
+
 int Projection::InFeatures() const {
     if (const auto* linear = std::get_if<Linear>(&impl_)) {
         return linear->in_features();

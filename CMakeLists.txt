@@ -1384,6 +1384,19 @@ add_test(NAME AilaEnvUtilsTests COMMAND AilaEnvUtilsTests)
 set_tests_properties(AilaEnvUtilsTests PROPERTIES
     LABELS "gpu;utils" RESOURCE_LOCK aila_gpu TIMEOUT 60)
 
+add_executable(AilaExecutionPolicyTests tests/utils/ExecutionPolicyTests.cpp)
+target_compile_definitions(AilaExecutionPolicyTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(NOT MSVC)
+    target_compile_options(AilaExecutionPolicyTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+    target_link_options(AilaExecutionPolicyTests PRIVATE -fno-sycl)
+endif()
+target_include_directories(AilaExecutionPolicyTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+add_test(NAME AilaExecutionPolicyTests COMMAND AilaExecutionPolicyTests)
+set_tests_properties(AilaExecutionPolicyTests PROPERTIES LABELS "cpu;utils" TIMEOUT 60)
+
 add_executable(AilaSafeTensorsTests tests/utils/SafeTensorsTests.cpp)
 target_compile_definitions(AilaSafeTensorsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaSafeTensorsTests PRIVATE

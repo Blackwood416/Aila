@@ -113,12 +113,15 @@ public:
     int out_features() const { return out_features_; }
     bool preprocessed() const { return preprocessed_; }
     const Tensor& gemv_weight() const { return gemv_weight_; }
+    void set_enable_bf16_gemv(bool enabled) { enable_bf16_gemv_ = enabled; }
+    bool enable_bf16_gemv() const { return enable_bf16_gemv_; }
 
 private:
     Tensor* weight_ = nullptr;
     int in_features_ = 0;
     int out_features_ = 0;
     bool preprocessed_ = false; // 默认 false (原始 [out, in] 布局)
+    bool enable_bf16_gemv_ = true;
 
     // Pre-transposed [M, K] weight copy for native GEMV kernel (contiguous access)
     Tensor gemv_weight_;

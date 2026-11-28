@@ -2,6 +2,8 @@
 
 Aila supports the following environment variables for runtime configuration. Boolean flags accept `0`/`false` (off) and `1`/`true` (on). Integer values are parsed from decimal strings.
 
+> **ExecutionPolicy Resolution & Precedence**: Core backend/operator knobs are resolved per model load via `aila::ExecutionPolicy::Resolve` (rather than process-global `static const` caches) and strictly obey **`Explicit Environment Variable > CLI / Server Flag > Code Default`**.
+
 ---
 
 ## Windows Runtime Isolation

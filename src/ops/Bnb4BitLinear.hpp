@@ -1,8 +1,10 @@
 #pragma once
 
 #include "../core/Context.hpp"
+#include "../core/ExecutionPolicy.hpp"
 #include "../core/Tensor.hpp"
 #include "../utils/SafeTensors.hpp"
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +68,9 @@ public:
           force_dense_xmx_(other.force_dense_xmx_),
           allow_async_dequant_(other.allow_async_dequant_),
           direct_prefill_io_(other.direct_prefill_io_),
+          fused_prefill_mode_(other.fused_prefill_mode_),
+          gemm_xmx_override_(other.gemm_xmx_override_),
+          onednn_min_m_(other.onednn_min_m_),
           lora_attachments_(std::move(other.lora_attachments_)),
           lora_scratch_(std::move(other.lora_scratch_)) {
         if (weight_.packed_weight == &other.owned_packed_weight_) {
@@ -87,6 +92,9 @@ public:
             force_dense_xmx_ = other.force_dense_xmx_;
             allow_async_dequant_ = other.allow_async_dequant_;
             direct_prefill_io_ = other.direct_prefill_io_;
+            fused_prefill_mode_ = other.fused_prefill_mode_;
+            gemm_xmx_override_ = other.gemm_xmx_override_;
+            onednn_min_m_ = other.onednn_min_m_;
             lora_attachments_ = std::move(other.lora_attachments_);
             lora_scratch_ = std::move(other.lora_scratch_);
             if (owns_packed) {
@@ -176,6 +184,11 @@ public:
     void set_allow_async_dequant(bool value) { allow_async_dequant_ = value; }
     // Keep the same oneDNN arithmetic, bypassing staging only for disjoint, non-LoRA prefill.
     void set_direct_prefill_io(bool value) { direct_prefill_io_ = value; }
+    void apply_policy(const aila::ExecutionPolicy& policy) {
+        fused_prefill_mode_ = policy.bnb4_fused_prefill_mode;
+        gemm_xmx_override_ = policy.bnb4_gemm_xmx;
+        onednn_min_m_ = policy.bnb4_onednn_min_m;
+    }
 
     struct PrefillDispatchStats {
         uint64_t fused_gemm = 0;
@@ -205,6 +218,9 @@ private:
     bool force_dense_xmx_ = false;
     bool allow_async_dequant_ = false;
     bool direct_prefill_io_ = false;
+    int fused_prefill_mode_ = -1;
+    std::optional<bool> gemm_xmx_override_;
+    int onednn_min_m_ = 128;
 
     std::vector<LoraAttachment> lora_attachments_;
     Tensor lora_scratch_;

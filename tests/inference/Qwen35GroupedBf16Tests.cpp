@@ -296,13 +296,16 @@ struct Fixture {
     std::string weightHash;
     size_t weightBytes = 0;
 
-    Fixture() {
+    Fixture(std::optional<aila::ExecutionPolicy> policy = std::nullopt) {
         Expect(context.queue().get_device().is_gpu(), "This regression must exercise a GPU device");
         WeightBuilder builder(context, weights);
         BuildWeights(builder);
         weightHash = builder.Hash();
         weightBytes = builder.Bytes();
         Expect(weightBytes < 8 * 1024 * 1024, "Synthetic source weights unexpectedly exceed 8 MiB");
+        if (policy.has_value()) {
+            backend.SetExecutionPolicy(*policy);
+        }
         std::string error;
         Expect(backend.load(context, weights, MakeSpec(), Capacity, &error), "Synthetic BF16 load failed: " + error);
         tokens = Tensor::allocate(context, {MaxChunk}, aila::DType::s32);
@@ -657,7 +660,9 @@ void CompareReference(const Trace& actual, const Trace& expected) {
 
 void PrintUsage() {
     std::cout << "Usage: AilaQwen35GroupedBf16Tests --mode host|gpu --reference <file>\n"
-                 "Run host first, then gpu, in separate processes on the same GPU/driver.\n"
+                 "       AilaQwen35GroupedBf16Tests --mode inprocess\n"
+                 "Run host first, then gpu, in separate processes on the same GPU/driver,\n"
+                 "or use --mode inprocess to switch ExecutionPolicy between two backends in one process.\n"
                  "No external model files are used. Host mode refuses an existing reference.\n";
 }
 
@@ -684,7 +689,44 @@ int main(int argc, char** argv) {
                 path = std::filesystem::u8path(value);
             }
         }
-        Expect((mode == "host" || mode == "gpu") && !path.empty(), "Both --mode host|gpu and --reference are required");
+        Expect(mode == "host" || mode == "gpu" || mode == "inprocess",
+               "Unknown --mode (expected host|gpu|inprocess)");
+        if (mode == "inprocess") {
+            Configure(false);
+            auto hostPolicy = aila::ExecutionPolicy::Resolve({}, "AILA_VLM_KV_QUANT");
+            hostPolicy.q35_force_host_grouped_linear = true;
+            auto gpuPolicy = aila::ExecutionPolicy::Resolve({}, "AILA_VLM_KV_QUANT");
+            gpuPolicy.q35_force_host_grouped_linear = false;
+
+            Trace hostTrace;
+            {
+                PathEvidence hostEvidence;
+                Fixture hostFixture(hostPolicy);
+                Expect(hostFixture.backend.GetExecutionPolicy().q35_force_host_grouped_linear == true,
+                       "Host backend did not retain explicit ExecutionPolicy");
+                hostEvidence.Check(true);
+                hostTrace = RunSuite(hostFixture);
+                hostEvidence.Check(true);
+                hostFixture.context.synchronize();
+            }
+
+            Trace gpuTrace;
+            {
+                PathEvidence gpuEvidence;
+                Fixture gpuFixture(gpuPolicy);
+                Expect(gpuFixture.backend.GetExecutionPolicy().q35_force_host_grouped_linear == false,
+                       "GPU backend did not retain explicit ExecutionPolicy");
+                gpuEvidence.Check(false);
+                gpuTrace = RunSuite(gpuFixture);
+                gpuEvidence.Check(false);
+                gpuFixture.context.synchronize();
+            }
+
+            CompareReference(gpuTrace, hostTrace);
+            std::cout << "[PASS] in-process ExecutionPolicy switching (host vs gpu grouped BF16) passed\n";
+            return 0;
+        }
+        Expect(!path.empty(), "Both --mode host|gpu and --reference are required");
         const bool host = mode == "host";
         std::optional<Reference> reference;
         if (host) Expect(!std::filesystem::exists(path), "Host reference already exists; use a fresh output path");

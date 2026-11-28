@@ -2,6 +2,7 @@
 
 #include "Bnb4BitLinear.hpp"
 #include "Ops.hpp"
+#include "../core/ExecutionPolicy.hpp"
 
 #include <string>
 #include <variant>
@@ -82,6 +83,9 @@ public:
     void SetForceDenseXmx(bool value);
     void SetAllowAsyncDequant(bool value);
     void SetDirectPrefillIo(bool value);
+
+    // Apply model-scoped execution policy to the active BF16/NF4 adapter.
+    void ApplyPolicy(const aila::ExecutionPolicy& policy);
 
     bool Valid() const { return !std::holds_alternative<std::monostate>(impl_); }
     bool IsBf16() const { return std::holds_alternative<Linear>(impl_); }

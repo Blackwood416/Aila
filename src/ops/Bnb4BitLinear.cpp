@@ -761,6 +761,7 @@ bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::stri
 
     owned_packed_weight_ = Tensor();
     weight_ = weight;
+    apply_policy(aila::ExecutionPolicy::Resolve());
     in_features_ = static_cast<int>(weight.logical_in_features());
     out_features_ = static_cast<int>(weight.logical_out_features());
     if (in_features_ <= 0 || out_features_ <= 0) {
@@ -924,6 +925,9 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
         force_dense_xmx_ = first->force_dense_xmx_;
         allow_async_dequant_ = first->allow_async_dequant_;
         direct_prefill_io_ = first->direct_prefill_io_;
+        fused_prefill_mode_ = first->fused_prefill_mode_;
+        gemm_xmx_override_ = first->gemm_xmx_override_;
+        onednn_min_m_ = first->onednn_min_m_;
 
         ctx.synchronize();
     } catch (...) {
@@ -1344,18 +1348,12 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
 
     const int blocksize = weight_.quant_state.blocksize;
-    static const int fused_prefill_mode =
-        aila::env::read_int_raw("AILA_BNB4_FUSED_PREFILL", -1);
-    static bool s_xmx_override = false;
-    static const bool s_xmx_explicit = aila::env::read_flag_if_present(
-        "AILA_BNB4_GEMM_XMX", &s_xmx_override);
-    static const int s_onednn_min_m =
-        aila::env::read_int_raw("AILA_BNB4_ONEDNN_MIN_M", 128);
+    const int fused_prefill_mode = fused_prefill_mode_;
     const bool xmx_allowed = force_dense_xmx_ ||
-                             (s_xmx_explicit ? s_xmx_override : allow_dense_xmx_);
+                             (gemm_xmx_override_.has_value() ? *gemm_xmx_override_ : allow_dense_xmx_);
     const bool shape_prefers_onednn = !force_dense_xmx_ &&
                                       ((out_features_ <= 1280) ||
-                                       (s_onednn_min_m > 0 && seq_len >= s_onednn_min_m) ||
+                                       (onednn_min_m_ > 0 && seq_len >= onednn_min_m_) ||
                                        (seq_len >= 64 && out_features_ > 8192));
     const bool use_fused_prefill = ((fused_prefill_mode == 1) ||
                                     (force_dense_xmx_) ||
