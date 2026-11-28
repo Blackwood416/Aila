@@ -276,9 +276,7 @@ set(MODEL_QWEN4EXP_SOURCES
 
 set(MODEL_AUDIO_SOURCES
     src/models/Qwen3ASRBackend.cpp
-    src/models/Qwen3ASRBnb4Backend.cpp
     src/models/Qwen3ForceAlignerBackend.cpp
-    src/models/Qwen3ForceAlignerBnb4Backend.cpp
     src/models/Qwen3TTSBackend.cpp
     src/audio/Qwen3ASRAudioEncoder.cpp
     src/audio/SpeakerEncoder.cpp

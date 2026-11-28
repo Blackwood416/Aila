@@ -338,17 +338,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (model_spec_.family == ModelFamily::Qwen3TTS) {
             backend_ = std::make_unique<Qwen3TTSBackend>();
         } else if (model_spec_.family == ModelFamily::Qwen3ASR) {
-            if (model_spec_.is_bitsandbytes_4bit()) {
-                backend_ = std::make_unique<Qwen3ASRBnb4Backend>();
-            } else {
-                backend_ = std::make_unique<Qwen3ASRBackend>();
-            }
+            backend_ = std::make_unique<Qwen3ASRBackend>();
         } else if (model_spec_.family == ModelFamily::Qwen3ForceAligner) {
-            if (model_spec_.is_bitsandbytes_4bit()) {
-                backend_ = std::make_unique<Qwen3ForceAlignerBnb4Backend>();
-            } else {
-                backend_ = std::make_unique<Qwen3ForceAlignerBackend>();
-            }
+            backend_ = std::make_unique<Qwen3ForceAlignerBackend>();
         } else if (model_spec_.family == ModelFamily::Qwen4Exp) {
             backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
         } else if (model_spec_.family == ModelFamily::DiffusionGemma) {

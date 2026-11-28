@@ -44,16 +44,119 @@ struct StageProfileTotals {
 };
 }
 
+Qwen3ASRBackend::~Qwen3ASRBackend() = default;
+
+bool Qwen3ASRBackend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                                 std::string* error_message) {
+    if (!is_nf4_) {
+        if (error_message) {
+            *error_message = "Qwen3ASRBackend: runtime apply_lora is only supported for NF4 checkpoints";
+        }
+        return false;
+    }
+
+    int H = hidden_size_;
+    int QD = q_dim_;
+    int KVD = kv_dim_;
+    int FF = ff_dim_;
+    float scaling = adapter.config.scaling;
+
+    auto upload_f32_to_bf16 = [&](const std::vector<float>& f32_data,
+                                   int rows, int cols) -> Tensor {
+        size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<bf16> bf16_data(n);
+        for (size_t i = 0; i < n; ++i) {
+            bf16_data[i] = bf16(f32_data[i]);
+        }
+        Tensor t = Tensor::allocate(ctx, {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
+                                    aila::DType::bf16);
+        ctx.memcpy_h2d(t.data(), bf16_data.data(), n * sizeof(bf16));
+        return t;
+    };
+
+    int num_layers = cfg_.num_hidden_layers;
+    std::vector<std::vector<LoraAttachment>> qkv_attachments(num_layers);
+    std::vector<std::vector<LoraAttachment>> gate_up_attachments(num_layers);
+
+    for (const auto& pair : adapter.pairs) {
+        const std::string prefix = "thinker.model.layers.";
+        size_t pos = pair.weight_name.find(prefix);
+        if (pos != 0) continue;
+
+        size_t num_start = prefix.size();
+        size_t num_end = pair.weight_name.find('.', num_start);
+        if (num_end == std::string::npos) continue;
+        int layer_idx = std::stoi(pair.weight_name.substr(num_start, num_end - num_start));
+        if (layer_idx < 0 || layer_idx >= num_layers) continue;
+
+        size_t last_dot = pair.weight_name.rfind('.');
+        size_t prev_dot = pair.weight_name.rfind('.', last_dot - 1);
+        std::string target = pair.weight_name.substr(prev_dot + 1, last_dot - prev_dot - 1);
+
+        LoraAttachment att;
+        att.lora_a = upload_f32_to_bf16(pair.lora_a, pair.r, pair.in_features);
+        att.lora_b = upload_f32_to_bf16(pair.lora_b, pair.out_features, pair.r);
+        att.scaling = scaling;
+
+        if (target == "q_proj") {
+            att.output_offset = 0;
+            att.output_rows = QD;
+            qkv_attachments[layer_idx].push_back(std::move(att));
+        } else if (target == "k_proj") {
+            att.output_offset = QD;
+            att.output_rows = KVD;
+            qkv_attachments[layer_idx].push_back(std::move(att));
+        } else if (target == "v_proj") {
+            att.output_offset = QD + KVD;
+            att.output_rows = KVD;
+            qkv_attachments[layer_idx].push_back(std::move(att));
+        } else if (target == "o_proj") {
+            att.output_offset = 0;
+            att.output_rows = H;
+            std::vector<LoraAttachment> tmp;
+            tmp.push_back(std::move(att));
+            layers_[layer_idx].o_proj.SetLora(std::move(tmp));
+        } else if (target == "gate_proj") {
+            att.output_offset = 0;
+            att.output_rows = FF;
+            gate_up_attachments[layer_idx].push_back(std::move(att));
+        } else if (target == "up_proj") {
+            att.output_offset = FF;
+            att.output_rows = FF;
+            gate_up_attachments[layer_idx].push_back(std::move(att));
+        } else if (target == "down_proj") {
+            att.output_offset = 0;
+            att.output_rows = H;
+            std::vector<LoraAttachment> tmp;
+            tmp.push_back(std::move(att));
+            layers_[layer_idx].down_proj.SetLora(std::move(tmp));
+        }
+    }
+
+    for (int i = 0; i < num_layers; ++i) {
+        if (!qkv_attachments[i].empty()) {
+            layers_[i].qkv_proj.SetLora(std::move(qkv_attachments[i]));
+        }
+        if (!gate_up_attachments[i].empty()) {
+            layers_[i].gate_up_proj.SetLora(std::move(gate_up_attachments[i]));
+        }
+    }
+
+    AILA_LOG_INFO("[Qwen3ASR] LoRA adapter applied: r=%d alpha=%d scaling=%.2f",
+                  adapter.config.r, adapter.config.lora_alpha, adapter.config.scaling);
+    if (error_message) *error_message = "";
+    return true;
+}
+
 // ---- Buffer management ----
 
 void Qwen3ASRBackend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     if (seq_len <= runtime_seq_capacity_) return;
-    int H = cfg_.hidden_size, QD = cfg_.num_attention_heads * cfg_.head_dim;
-    int KVD = cfg_.num_key_value_heads * cfg_.head_dim, FF = cfg_.intermediate_size;
+    int H = hidden_size_, QD = q_dim_, KVD = kv_dim_, FF = ff_dim_;
     int cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.hidden   = Tensor::allocate(ctx, {cap, H});
     buf_.normed   = Tensor::allocate(ctx, {cap, H});
-    buf_.qkv      = Tensor::allocate(ctx, {cap, QD + 2 * KVD});
+    buf_.qkv      = Tensor::allocate(ctx, {cap, fused_qkv_dim_});
     buf_.q        = Tensor::allocate(ctx, {cap, QD});
     buf_.k        = Tensor::allocate(ctx, {cap, KVD});
     buf_.v        = Tensor::allocate(ctx, {cap, KVD});
@@ -139,22 +242,69 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         if (error_message) *error_message = "Qwen3ASRBackend: invalid model family";
         return false;
     }
+    if (spec.is_quantized() && !spec.is_bitsandbytes_4bit()) {
+        if (error_message) *error_message = "Qwen3ASRBackend: unsupported quantization format";
+        return false;
+    }
+
+    layers_.clear();
+    fused_weights_.clear();
+    linear_scratch_ = ProjectionScratch();
+    lm_head_ = Linear();
+    buf_ = Buffers();
+    runtime_seq_capacity_ = 0;
+    prefill_scores_capacity_ = 0;
+    incr_prefill_seq_cap_ = 0;
+    incr_prefill_total_cap_ = 0;
+    embed_weight_ = nullptr;
+    final_norm_weight_ = nullptr;
+    current_len_ = 0;
+    is_nf4_ = spec.is_bitsandbytes_4bit();
+
     cfg_ = spec.qwen3;
     rope_ = cfg_.rope;
     max_seq_len_ = max_seq_len;
-    int H = cfg_.hidden_size, QD = cfg_.num_attention_heads * cfg_.head_dim;
-    int KVD = cfg_.num_key_value_heads * cfg_.head_dim, FF = cfg_.intermediate_size;
+    hidden_size_ = cfg_.hidden_size;
+    q_dim_ = cfg_.num_attention_heads * cfg_.head_dim;
+    kv_dim_ = cfg_.num_key_value_heads * cfg_.head_dim;
+    fused_qkv_dim_ = q_dim_ + 2 * kv_dim_;
+    ff_dim_ = cfg_.intermediate_size;
 
-    fused_weights_.clear();
-    fused_weights_.reserve(cfg_.num_hidden_layers * 2);
+    fused_weights_.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 2);
 
-    auto transpose_weight = [&](const std::string& name) {
+    auto transpose_weight = [&](const std::string& name) -> Tensor* {
         Tensor& src = weights.get(name);
         Tensor dst = Tensor::allocate(ctx, {src.shape(1), src.shape(0)}, src.dtype());
         ops::transpose(ctx, src, dst);
         ctx.synchronize();
         weights.replace(name, std::move(dst));
         return &weights.get(name);
+    };
+
+    auto erase_weight = [&](const std::string& name) {
+        if (weights.has(name)) {
+            weights.erase(name);
+        }
+    };
+    auto erase_bnb_weight = [&](const std::string& name) {
+        erase_weight(name);
+        erase_weight(name + ".quant_state.bitsandbytes__nf4");
+        erase_weight(name + ".absmax.bitsandbytes__nf4");
+        erase_weight(name + ".nested_absmax.bitsandbytes__nf4");
+        erase_weight(name + ".nested_quant_map.bitsandbytes__nf4");
+    };
+    auto init_quant_proj = [&](const std::string& name, Projection& proj) -> bool {
+        Bnb4BitWeightRef ref;
+        std::string local_error;
+        if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        if (!proj.InitNf4(ctx, ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        return true;
     };
 
     auto fuse_three_cols = [&](Tensor& a, Tensor& b, Tensor& c) {
@@ -194,43 +344,115 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
     for (int i = 0; i < cfg_.num_hidden_layers; i++) {
         auto& L = layers_[i];
         std::string p = "thinker.model.layers." + std::to_string(i) + ".";
+        std::vector<std::string> weights_to_erase;
 
         L.input_ln_weight = &weights.get(p + "input_layernorm.weight");
         L.post_attn_ln_weight = &weights.get(p + "post_attention_layernorm.weight");
-
-        Tensor* qw = transpose_weight(p + "self_attn.q_proj.weight");
-        Tensor* kw = transpose_weight(p + "self_attn.k_proj.weight");
-        Tensor* vw = transpose_weight(p + "self_attn.v_proj.weight");
-        L.q_proj.init(ctx, *qw, H, QD, true);
-        L.k_proj.init(ctx, *kw, H, KVD, true);
-        L.v_proj.init(ctx, *vw, H, KVD, true);
-        fused_weights_.push_back(fuse_three_cols(*qw, *kw, *vw));
-        L.qkv_proj.init(ctx, fused_weights_.back(), H, QD + 2 * KVD, true);
-
-        Tensor* ow = transpose_weight(p + "self_attn.o_proj.weight");
-        L.o_proj.init(ctx, *ow, QD, H, true);
-
         L.q_norm_weight = &weights.get(p + "self_attn.q_norm.weight");
         L.k_norm_weight = &weights.get(p + "self_attn.k_norm.weight");
 
-        Tensor* gw = transpose_weight(p + "mlp.gate_proj.weight");
-        Tensor* uw = transpose_weight(p + "mlp.up_proj.weight");
-        L.gate_proj.init(ctx, *gw, H, FF, true);
-        L.up_proj.init(ctx, *uw, H, FF, true);
-        fused_weights_.push_back(fuse_two_cols(*gw, *uw));
-        L.gate_up_proj.init(ctx, fused_weights_.back(), H, 2 * FF, true);
+        if (is_nf4_) {
+            if (!init_quant_proj(p + "self_attn.o_proj.weight", L.o_proj)) return false;
 
-        Tensor* dw = transpose_weight(p + "mlp.down_proj.weight");
-        L.down_proj.init(ctx, *dw, FF, H, true);
+            Projection q_proj, k_proj, v_proj;
+            if (!init_quant_proj(p + "self_attn.q_proj.weight", q_proj) ||
+                !init_quant_proj(p + "self_attn.k_proj.weight", k_proj) ||
+                !init_quant_proj(p + "self_attn.v_proj.weight", v_proj)) {
+                return false;
+            }
+            std::string fused_qkv_error;
+            if (!L.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_qkv_error)) {
+                if (error_message) *error_message = fused_qkv_error;
+                return false;
+            }
+            weights_to_erase.push_back(p + "self_attn.q_proj.weight");
+            weights_to_erase.push_back(p + "self_attn.k_proj.weight");
+            weights_to_erase.push_back(p + "self_attn.v_proj.weight");
+
+            Projection gate_proj, up_proj;
+            if (!init_quant_proj(p + "mlp.gate_proj.weight", gate_proj) ||
+                !init_quant_proj(p + "mlp.up_proj.weight", up_proj) ||
+                !init_quant_proj(p + "mlp.down_proj.weight", L.down_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            if (!L.gate_up_proj.InitNf4FusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            weights_to_erase.push_back(p + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(p + "mlp.up_proj.weight");
+
+            ctx.synchronize();
+            for (const auto& name : weights_to_erase) {
+                erase_bnb_weight(name);
+            }
+        } else {
+            Tensor* qw = transpose_weight(p + "self_attn.q_proj.weight");
+            Tensor* kw = transpose_weight(p + "self_attn.k_proj.weight");
+            Tensor* vw = transpose_weight(p + "self_attn.v_proj.weight");
+            fused_weights_.push_back(fuse_three_cols(*qw, *kw, *vw));
+            if (!L.qkv_proj.InitBf16(ctx, fused_weights_.back(), hidden_size_, fused_qkv_dim_,
+                                     /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3ASRBackend: failed to initialize BF16 qkv_proj";
+                return false;
+            }
+            weights_to_erase.push_back(p + "self_attn.q_proj.weight");
+            weights_to_erase.push_back(p + "self_attn.k_proj.weight");
+            weights_to_erase.push_back(p + "self_attn.v_proj.weight");
+
+            Tensor* ow = transpose_weight(p + "self_attn.o_proj.weight");
+            if (!L.o_proj.InitBf16(ctx, *ow, q_dim_, hidden_size_,
+                                   /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3ASRBackend: failed to initialize BF16 o_proj";
+                return false;
+            }
+
+            Tensor* gw = transpose_weight(p + "mlp.gate_proj.weight");
+            Tensor* uw = transpose_weight(p + "mlp.up_proj.weight");
+            fused_weights_.push_back(fuse_two_cols(*gw, *uw));
+            if (!L.gate_up_proj.InitBf16(ctx, fused_weights_.back(), hidden_size_, 2 * ff_dim_,
+                                         /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3ASRBackend: failed to initialize BF16 gate_up_proj";
+                return false;
+            }
+            weights_to_erase.push_back(p + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(p + "mlp.up_proj.weight");
+
+            Tensor* dw = transpose_weight(p + "mlp.down_proj.weight");
+            if (!L.down_proj.InitBf16(ctx, *dw, ff_dim_, hidden_size_,
+                                      /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3ASRBackend: failed to initialize BF16 down_proj";
+                return false;
+            }
+
+            ctx.synchronize();
+            for (const auto& name : weights_to_erase) {
+                erase_weight(name);
+            }
+        }
     }
 
     // Final norm + LM head
     final_norm_weight_ = &weights.get("thinker.model.norm.weight");
-    Tensor* lw = transpose_weight("thinker.lm_head.weight");
-    lm_head_.init(ctx, *lw, H, cfg_.vocab_size, true);
+    if (weights.has("thinker.lm_head.weight") &&
+        !weights.has("thinker.lm_head.weight.quant_state.bitsandbytes__nf4") &&
+        weights.get("thinker.lm_head.weight").dtype() != aila::DType::u8) {
+        Tensor* lm_w = transpose_weight("thinker.lm_head.weight");
+        const int lm_out_features = static_cast<int>(lm_w->shape(1));
+        lm_head_.init(ctx, *lm_w, hidden_size_, lm_out_features, true);
+    } else {
+        Tensor& src = *embed_weight_;
+        Tensor dst = Tensor::allocate(ctx, {src.shape(1), src.shape(0)}, src.dtype());
+        ops::transpose(ctx, src, dst);
+        ctx.synchronize();
+        weights.put("thinker.lm_head.weight_preprocessed", std::move(dst));
+        lm_head_.init(ctx, weights.get("thinker.lm_head.weight_preprocessed"),
+                      hidden_size_, cfg_.vocab_size, true);
+    }
 
     // KV Cache
-    kv_cache_.init(ctx, cfg_, max_seq_len, "AILA_ASR_KV_QUANT");
+    kv_cache_.init(ctx, cfg_, max_seq_len_, "AILA_ASR_KV_QUANT");
 
     runtime_seq_capacity_ = prefill_scores_capacity_ = 0;
     incr_prefill_seq_cap_ = incr_prefill_total_cap_ = 0;
@@ -250,6 +472,7 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
     }
     override_buf_ = Tensor();
 
+    AILA_LOG_INFO("[Qwen3ASR] Model loaded (%s)", is_nf4_ ? "nf4" : "bf16");
     return true;
 }
 
@@ -283,8 +506,8 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
             std::chrono::duration<double, std::milli>(t1 - t0).count();
     };
 
-    int H = cfg_.hidden_size, QD = cfg_.num_attention_heads * cfg_.head_dim;
-    int KVD = cfg_.num_key_value_heads * cfg_.head_dim, FF = cfg_.intermediate_size;
+    int H = hidden_size_, QD = q_dim_;
+    int KVD = kv_dim_, FF = ff_dim_;
     int start_pos = current_len_;
     int cached_len = start_pos + seq_len;
     if (cached_len > max_seq_len_)
@@ -356,7 +579,7 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
         if (seq_len == 1) {
             // Decode: fused QKV + QK-norm + MRoPE + cache write
             time_stage(ProfileStage::FullQkvProj, [&] {
-                L.qkv_proj.forward(ctx, buf_.normed, buf_.qkv, seq_len);
+                L.qkv_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.qkv, seq_len);
             });
             bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
             q_decode_view = Tensor::view(ctx, qkv_ptr, {1, QD});
@@ -381,7 +604,7 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
         } else {
             // Prefill
             time_stage(ProfileStage::FullQkvProj, [&] {
-                L.qkv_proj.forward(ctx, buf_.normed, buf_.qkv, seq_len);
+                L.qkv_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.qkv, seq_len);
             });
             time_stage(ProfileStage::FullSplit, [&] {
                 ops::split_qkv(ctx, buf_.qkv, buf_.q, buf_.k, buf_.v, seq_len, QD, KVD);
@@ -439,7 +662,7 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
         });
 
         time_stage(ProfileStage::OProj, [&] {
-            L.o_proj.forward(ctx, buf_.attn_out, buf_.gate, seq_len);
+            L.o_proj.Forward(ctx, linear_scratch_, buf_.attn_out, buf_.gate, seq_len);
         });
 
         time_stage(ProfileStage::PostAttnNorm, [&] {
@@ -448,25 +671,28 @@ Tensor& Qwen3ASRBackend::forward(Context& ctx, const int* token_ids_device, int 
                                     buf_.normed, seq_len, H);
         });
 
-        if (seq_len == 1) {
+        bool fused_swiglu = false;
+        time_stage(ProfileStage::FfnProj, [&] {
+            fused_swiglu = L.gate_up_proj.TryForwardSwiGLU(
+                ctx, buf_.normed, buf_.gate, FF, seq_len);
+        });
+        if (!fused_swiglu) {
             time_stage(ProfileStage::FfnProj, [&] {
-                L.gate_up_proj.forward(ctx, buf_.normed, buf_.gate_up, seq_len);
+                L.gate_up_proj.Forward(
+                    ctx, linear_scratch_, buf_.normed, buf_.gate_up, seq_len);
             });
             time_stage(ProfileStage::FfnAct, [&] {
-                ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
-            });
-        } else {
-            time_stage(ProfileStage::FfnProj, [&] {
-                L.gate_up_proj.forward(ctx, buf_.normed, buf_.gate_up, seq_len);
-            });
-            time_stage(ProfileStage::FfnAct, [&] {
-                ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, seq_len, FF);
-                ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, seq_len * FF);
+                if (seq_len == 1) {
+                    ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
+                } else {
+                    ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, seq_len, FF);
+                    ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, seq_len * FF);
+                }
             });
         }
 
         time_stage(ProfileStage::DownProj, [&] {
-            L.down_proj.forward(ctx, buf_.gate, buf_.up, seq_len);
+            L.down_proj.Forward(ctx, linear_scratch_, buf_.gate, buf_.up, seq_len);
         });
 
         time_stage(ProfileStage::PostMlpNorm, [&] {

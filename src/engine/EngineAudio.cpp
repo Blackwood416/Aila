@@ -706,9 +706,8 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
             return {};
         }
 
-        auto fa_bf16 = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
-        auto fa_nf4 = dynamic_cast<Qwen3ForceAlignerBnb4Backend*>(backend_.get());
-        if (!fa_bf16 && !fa_nf4) {
+        auto fa = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
+        if (!fa) {
             set_error(EngineErrorCode::RuntimeError, "Invalid ForceAligner backend class");
             return {};
         }
@@ -829,15 +828,8 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
         int prompt_len = static_cast<int>(prompt_ids.size());
 
-        int classify_num;
-        Tensor* logits_all;
-        if (fa_bf16) {
-            logits_all = &fa_bf16->forward_all(*ctx_, device_ids, prompt_len);
-            classify_num = fa_bf16->classify_num();
-        } else {
-            logits_all = &fa_nf4->forward_all(*ctx_, device_ids, prompt_len);
-            classify_num = fa_nf4->classify_num();
-        }
+        Tensor& logits_all = fa->forward_all(*ctx_, device_ids, prompt_len);
+        int classify_num = fa->classify_num();
         ctx_->free_device(device_ids);
 
         if (backend_->supports_vision_embedding_override())
@@ -846,7 +838,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         // 7. Download logits (GPU bf16 → host bf16 → float conversion)
         size_t total_elts = static_cast<size_t>(prompt_len) * classify_num;
         std::vector<bf16> host_bf16(total_elts);
-        ctx_->memcpy_d2h(host_bf16.data(), logits_all->data(), total_elts * sizeof(bf16));
+        ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
         ctx_->synchronize();
         std::vector<float> host_logits(total_elts);
         for (size_t i = 0; i < total_elts; ++i) {
@@ -993,18 +985,14 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
         ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
         int prompt_len = static_cast<int>(prompt_ids.size());
 
-        // Dispatch to bf16 or NF4 backend
-        auto* fa_bf16 = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
-        auto* fa_nf4  = dynamic_cast<Qwen3ForceAlignerBnb4Backend*>(backend_.get());
-        Tensor* logits_all;
-        int classify_num;
-        if (fa_bf16) {
-            logits_all = &fa_bf16->forward_all(*ctx_, device_ids, prompt_len);
-            classify_num = fa_bf16->classify_num();
-        } else {
-            logits_all = &fa_nf4->forward_all(*ctx_, device_ids, prompt_len);
-            classify_num = fa_nf4->classify_num();
+        auto* fa = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
+        if (!fa) {
+            ctx_->free_device(device_ids);
+            set_error(EngineErrorCode::RuntimeError, "Invalid ForceAligner backend class");
+            return {};
         }
+        Tensor& logits_all = fa->forward_all(*ctx_, device_ids, prompt_len);
+        int classify_num = fa->classify_num();
         ctx_->free_device(device_ids);
         if (backend_->supports_vision_embedding_override())
             backend_->clear_mrope_positions();
@@ -1012,7 +1000,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
         // 6. Download + post-process
         size_t total_elts = static_cast<size_t>(prompt_len) * classify_num;
         std::vector<bf16> host_bf16(total_elts);
-        ctx_->memcpy_d2h(host_bf16.data(), logits_all->data(), total_elts * sizeof(bf16));
+        ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
         ctx_->synchronize();
         std::vector<float> host_logits(total_elts);
         for (size_t i = 0; i < total_elts; ++i)

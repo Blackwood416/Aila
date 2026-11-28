@@ -3,22 +3,25 @@
 #include "IModelBackend.hpp"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
+#include "../ops/Projection.hpp"
 #include "../ops/Ops.hpp"
 #include "../memory/KVCache.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "engine/Types.hpp"
 #include <vector>
 #include <string>
-#include <deque>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 class Qwen3ASRBackend : public IModelBackend {
 public:
     Qwen3ASRBackend() = default;
+    ~Qwen3ASRBackend() override;
 
     bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
               int max_seq_len, std::string* error_message) override;
+    bool apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                    std::string* error_message = nullptr) override;
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
     void reset() override;
     bool truncate_kv_cache(int new_len) override;
@@ -50,12 +53,18 @@ protected:
     RopeSpec rope_{};
     int max_seq_len_ = 0;
     int current_len_ = 0;
+    int hidden_size_ = 0;
+    int ff_dim_ = 0;
+    int q_dim_ = 0;
+    int kv_dim_ = 0;
+    int fused_qkv_dim_ = 0;
+    bool is_nf4_ = false;
 
     struct TransformerLayer {
-        Linear q_proj, k_proj, v_proj;
-        Linear qkv_proj, o_proj;
-        Linear gate_proj, up_proj;
-        Linear gate_up_proj, down_proj;
+        Projection qkv_proj;
+        Projection o_proj;
+        Projection gate_up_proj;
+        Projection down_proj;
         Tensor* input_ln_weight = nullptr;
         Tensor* post_attn_ln_weight = nullptr;
         Tensor* q_norm_weight = nullptr;
@@ -65,6 +74,7 @@ protected:
     Tensor* embed_weight_ = nullptr;
     std::vector<TransformerLayer> layers_;
     std::vector<Tensor> fused_weights_;
+    ProjectionScratch linear_scratch_;
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
     KVCache kv_cache_;
