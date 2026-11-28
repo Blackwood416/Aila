@@ -28,6 +28,7 @@ struct ExecutionPolicyOverrides {
     std::optional<int> q3_profile_prefill_every;
     std::optional<bool> q3_profile_host_only;
 
+    std::optional<bool> q35_decode_graph;
     std::optional<bool> q35_linear_delta;
     std::optional<bool> q35_allow_unsupported_legacy_linear;
     std::optional<bool> q35_direct_tied_lm_head;
@@ -72,6 +73,7 @@ struct ExecutionPolicy {
     bool q3_profile_host_only = false;
 
     // Qwen3.5 Hybrid
+    bool q35_decode_graph = true;
     bool q35_linear_delta = true;
     bool q35_allow_unsupported_legacy_linear = false;
     bool q35_direct_tied_lm_head = false;
@@ -197,6 +199,7 @@ struct ExecutionPolicy {
         p.q3_profile_host_only = resolve_flag("AILA_PROFILE_Q3_HOST_ONLY", overrides.q3_profile_host_only, false);
 
         // Qwen3.5 Hybrid
+        p.q35_decode_graph = resolve_flag("AILA_Q35_DECODE_GRAPH", overrides.q35_decode_graph, true);
         p.q35_linear_delta = resolve_flag("AILA_Q35_LINEAR_DELTA", overrides.q35_linear_delta, true);
         p.q35_allow_unsupported_legacy_linear = resolve_flag(
             "AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR", overrides.q35_allow_unsupported_legacy_linear, false);

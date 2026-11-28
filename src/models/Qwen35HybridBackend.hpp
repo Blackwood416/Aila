@@ -8,6 +8,8 @@
 #include "../ops/Ops.hpp"
 #include "../ops/Projection.hpp"
 #include "engine/Types.hpp"
+#include <aurex/graph.hpp>
+#include <aurex/memory.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -65,6 +67,8 @@ public:
         Session(Context& ctx, int capacity, std::shared_ptr<const SessionOwner> owner,
                 bool boundedSnapshots, std::size_t maxSnapshots);
 
+        void InvalidateDecodeGraph();
+
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         int currentLength_ = 0;
@@ -81,6 +85,12 @@ public:
         std::vector<int> embeddingOverridePositions_;
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
+
+        // Zero-rebuild native Level Zero single-token decode graph (Aurex).
+        std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
+        std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
+        int32_t* graphTokenIdDev_ = nullptr;
+        const void* graphLogitsPtr_ = nullptr;
     };
 
     Qwen35HybridBackend();
@@ -211,6 +221,8 @@ private:
     struct ProfileState;
 
     void BuildDecoderPlan();
+    bool CanUseDecodeGraph(const Session& session) const;
+    bool EnsureDecodeGraph(Context& ctx, Session& session);
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
                         int count, bool lastTokenOnly);

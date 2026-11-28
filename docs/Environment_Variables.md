@@ -190,6 +190,7 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
+| `AILA_Q35_DECODE_GRAPH` | bool | `true` | Compile each Qwen3.5 Hybrid Session's single-token decode path (DeltaNet + Gated Full Attention) into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len/conv_head). Automatically falls back to eager when LoRA, quantized KV, MRoPE/vision overrides, host grouped linear, or decode profiling/debug flags are active |
 | `AILA_Q35_LINEAR_DELTA` | bool | `true` | Qwen3.5 linear attention mode: `1` = GPU DeltaNet recurrent path, `0` = legacy attention fallback (requires `AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR`) |
 | `AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR` | bool | `false` | Allow legacy linear attention path (not recommended) |
 | `AILA_Q35_EXPERIMENTAL_GQA_FASTPATH` | bool | `false` | Enable experimental GQA grouped fast path for linear attention |

@@ -409,9 +409,20 @@ Qwen35HybridBackend::Session::Session(
     : context_(&ctx), owner_(std::move(owner)), capacity_(capacity),
       boundedSnapshots_(boundedSnapshots), maxSnapshots_(maxSnapshots) {}
 
+void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
+    if (decodeGraph_ && context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
+    decodeGraph_.reset();
+    decodeGraphArena_.reset();
+    graphTokenIdDev_ = nullptr;
+    graphLogitsPtr_ = nullptr;
+}
+
 Qwen35HybridBackend::Session::~Session() {
     // Covers asynchronous forward/reset as well as partially allocated sessions.
     // Context must outlive the Session, including when construction fails.
+    InvalidateDecodeGraph();
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
@@ -678,6 +689,9 @@ bool Qwen35HybridBackend::apply_lora(
                   adapter.config.scaling, applied, skipped);
     if (error_message) {
         error_message->clear();
+    }
+    if (defaultSession_) {
+        defaultSession_->InvalidateDecodeGraph();
     }
     return true;
 }
@@ -1396,6 +1410,275 @@ void Qwen35HybridBackend::SetExecutionPolicy(const aila::ExecutionPolicy& policy
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    if (defaultSession_) {
+        defaultSession_->InvalidateDecodeGraph();
+    }
+}
+
+bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
+    if (!policy_.q35_decode_graph || policy_.q35_profile_decode ||
+        policy_.q35_debug_layer_stats || policy_.q35_debug_layer_detail >= 0 ||
+        policy_.q35_debug_linear_compare || policy_.q35_force_host_grouped_linear) {
+        return false;
+    }
+    if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_) {
+        return false;
+    }
+    if (!embed_weight_ || !embed_weight_->valid() || embed_weight_->dtype() != aila::DType::bf16 ||
+        !final_norm_weight_ || !final_norm_weight_->valid() || layers_.empty()) {
+        return false;
+    }
+    if (!session.embeddingOverridePositions_.empty() ||
+        session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid() ||
+        session.mropeTextPositionDelta_ != 0) {
+        return false;
+    }
+    if (linear_head_dim_ != 128 || cfg_.linear_value_head_dim != 128 ||
+        linear_conv_kernel_dim_ != 4 || linear_q_heads_ <= 0 || linear_kv_heads_ <= 0 ||
+        (linear_kv_heads_ % linear_q_heads_) != 0) {
+        return false;
+    }
+    if (full_head_dim_ <= 0 || (full_head_dim_ % 2) != 0 ||
+        full_q_heads_ <= 0 || full_kv_heads_ <= 0 || (full_q_heads_ % full_kv_heads_) != 0) {
+        return false;
+    }
+    // LM head must have a valid [vocab_size, hidden_size] ColMajorNT BF16 GEMV weight.
+    const bool lm_has_gemv = lm_head_.enable_bf16_gemv() && (hidden_size_ % 8 == 0) &&
+        (lm_head_.gemv_weight().valid() ||
+         (!lm_head_.preprocessed() && lm_head_.weight() && lm_head_.weight()->valid() &&
+          lm_head_.weight()->dtype() == aila::DType::bf16 &&
+          lm_head_.weight()->shape(0) == cfg_.vocab_size &&
+          lm_head_.weight()->shape(1) == hidden_size_));
+    if (!lm_has_gemv) return false;
+
+    const bool use_jm = use_decode_jm_custom_path(1);
+    auto proj_ok = [&](const Projection& proj, const Tensor* jm_weight) -> bool {
+        if (!proj.Valid() || proj.HasLora()) return false;
+        if (proj.IsBf16()) {
+            if (use_jm && jm_weight && jm_weight->valid()) return true;
+            const Linear* lin = proj.AsBf16();
+            if (!lin || !lin->enable_bf16_gemv()) return false;
+            return lin->gemv_weight().valid() ||
+                   (!lin->preprocessed() && lin->weight() && lin->weight()->valid());
+        }
+        if (proj.IsNf4()) {
+            const Bnb4BitLinear* nf4 = proj.AsNf4();
+            return nf4 && nf4->supports_decode_graph() &&
+                   nf4->packed_weight_tensor() && nf4->packed_weight_tensor()->valid() &&
+                   nf4->absmax_f32_tensor().valid() &&
+                   nf4->quant_map_tensor() && nf4->quant_map_tensor()->valid() &&
+                   nf4->blocksize() > 0;
+        }
+        return false;
+    };
+
+    for (const auto& plan : decoderPlan_->layers) {
+        if (plan.kind == LayerKind::LegacyLinearAttention) return false;
+        const auto& layer = *plan.layer;
+        const auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+        if (!layer.input_ln_weight || !layer.post_attn_ln_weight) return false;
+        if (!proj_ok(layer.gate_up_proj, layer.gate_up_weight_jm) ||
+            !proj_ok(layer.down_proj, layer.down_weight_jm)) {
+            return false;
+        }
+        if (plan.kind == LayerKind::DeltaNet) {
+            if (!cache.linear_state.valid() || !cache.linear_conv_state.valid() ||
+                !layer.linear_conv1d_weight || !layer.linear_norm_weight ||
+                !layer.linear_A_log || !layer.linear_dt_bias ||
+                !proj_ok(layer.linear_all_proj, layer.linear_all_weight_jm) ||
+                !proj_ok(layer.linear_o_proj, layer.linear_o_weight_jm)) {
+                return false;
+            }
+        } else {
+            if (!cache.k.valid() || !cache.v.valid() ||
+                cache.k.dtype() != aila::DType::bf16 || cache.v.dtype() != aila::DType::bf16 ||
+                !layer.q_norm_weight || !layer.k_norm_weight ||
+                !proj_ok(layer.qkv_proj, layer.qkv_weight_jm) ||
+                !proj_ok(layer.o_proj, layer.o_weight_jm)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
+    if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+        buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
+    }
+    if (session.decodeGraph_ && session.graphLogitsPtr_ == buf_.logits.data()) {
+        return true;
+    }
+    if (session.decodeGraph_) {
+        session.InvalidateDecodeGraph();
+    }
+
+    try {
+        const size_t max_inter = static_cast<size_t>(
+            std::max({2 * ff_dim_, full_fused_qkv_dim_, linear_all_dim_, hidden_size_, max_attn_dim_}));
+        const size_t est_bytes = std::max<size_t>(
+            512 * 1024,
+            static_cast<size_t>(10) * (max_inter * sizeof(bf16) + 256) + 4096);
+        auto arena = std::make_unique<aurex::DeviceArena>(ctx.aurex(), est_bytes);
+        auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
+
+        aurex::GraphBuilder gb(ctx.aurex(), *arena);
+        const int H = hidden_size_;
+        const int cap = session.Capacity();
+        const bool use_jm = use_decode_jm_custom_path(1);
+
+        int full_rotary_dim = std::max(2, (int)std::floor(full_head_dim_ * cfg_.rope.partial_rotary_factor));
+        full_rotary_dim = std::min(full_head_dim_, full_rotary_dim);
+        if (full_rotary_dim & 1) --full_rotary_dim;
+        if (full_rotary_dim <= 0) full_rotary_dim = std::min(2, full_head_dim_);
+
+        auto tTokenId = gb.bind_external(
+            aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
+        auto tEmbed = gb.bind_external(
+            aurex::TensorView::make_2d(embed_weight_->data(), cfg_.vocab_size, H, aurex::DType::BF16));
+        auto tInitNorm = gb.bind_external(
+            aurex::TensorView::make_1d(decoderPlan_->initialNormWeight->data(), H, aurex::DType::BF16));
+
+        auto bf16_gemv_weight_ptr = [&](const Projection& proj, const Tensor* jm_weight) -> void* {
+            if (use_jm && jm_weight && jm_weight->valid()) {
+                return const_cast<void*>(jm_weight->data());
+            }
+            const Linear* lin = proj.AsBf16();
+            if (lin->gemv_weight().valid()) {
+                return const_cast<void*>(lin->gemv_weight().data());
+            }
+            return const_cast<void*>(lin->weight()->data());
+        };
+
+        auto record_proj = [&](const Projection& proj, const Tensor* jm_weight, aurex::TensorId x) -> aurex::TensorId {
+            if (proj.IsBf16()) {
+                auto tW = gb.bind_external(aurex::TensorView::make_2d(
+                    bf16_gemv_weight_ptr(proj, jm_weight),
+                    proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16, aurex::BLayout::ColMajorNT));
+                return gb.gemv_bf16(tW, x);
+            }
+            const Bnb4BitLinear* nf4 = proj.AsNf4();
+            const int bs = nf4->blocksize();
+            auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                proj.OutFeatures(), proj.InFeatures() / 2, aurex::DType::U8));
+            auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                const_cast<void*>(nf4->absmax_f32_tensor().data()),
+                proj.OutFeatures(), proj.InFeatures() / bs, aurex::DType::F32));
+            auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+            return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
+        };
+
+        auto tHidden = gb.embedding_lookup_bf16(tEmbed, tTokenId);
+        auto tNormed = gb.rmsnorm_bf16(tHidden, tInitNorm, cfg_.rms_norm_eps);
+
+        for (const auto& plan : decoderPlan_->layers) {
+            auto& layer = *plan.layer;
+            auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+
+            auto tPostAttnNorm = gb.bind_external(aurex::TensorView::make_1d(
+                layer.post_attn_ln_weight->data(), H, aurex::DType::BF16));
+            auto tPostMlpNorm = gb.bind_external(aurex::TensorView::make_1d(
+                plan.postMlpNormWeight->data(), H, aurex::DType::BF16));
+
+            aurex::TensorId tMixerOut;
+            if (plan.kind == LayerKind::DeltaNet) {
+                auto tLinAll = record_proj(layer.linear_all_proj, layer.linear_all_weight_jm, tNormed);
+                auto tConvW = gb.bind_external(aurex::TensorView::make_2d(
+                    layer.linear_conv1d_weight->data(), linear_qkv_dim_, linear_conv_kernel_dim_, aurex::DType::BF16));
+                auto tNormW = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.linear_norm_weight->data(), linear_head_dim_, aurex::DType::F32));
+                auto tALog = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.linear_A_log->data(), linear_kv_heads_, aurex::DType::F32));
+                auto tDtBias = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.linear_dt_bias->data(), linear_kv_heads_, aurex::DType::BF16));
+                auto tState = gb.bind_external(aurex::TensorView::make_3d(
+                    cache.linear_state.data(), linear_kv_heads_, linear_head_dim_,
+                    cfg_.linear_value_head_dim, aurex::DType::F32));
+                auto tConvS = gb.bind_external(aurex::TensorView::make_2d(
+                    cache.linear_conv_state.data(), linear_conv_kernel_dim_ - 1,
+                    linear_conv_channels_, aurex::DType::F32));
+                auto tLinOut = gb.gdn_decode_bf16_ctrl(
+                    tLinAll, tConvW, tNormW, tALog, tDtBias, tState, tConvS,
+                    linear_q_heads_, linear_kv_heads_, cfg_.rms_norm_eps);
+                tMixerOut = record_proj(layer.linear_o_proj, layer.linear_o_weight_jm, tLinOut);
+            } else {
+                auto tKCache = gb.bind_external(aurex::TensorView::make_3d(
+                    cache.k.data(), full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
+                auto tVCache = gb.bind_external(aurex::TensorView::make_3d(
+                    cache.v.data(), full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
+                auto tQNorm = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.q_norm_weight->data(), full_head_dim_, aurex::DType::BF16));
+                auto tKNorm = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.k_norm_weight->data(), full_head_dim_, aurex::DType::BF16));
+
+                auto tFullQkv = record_proj(layer.qkv_proj, layer.qkv_weight_jm, tNormed);
+                auto tGate = gb.alloc_virtual_2d(1, full_q_dim_, aurex::DType::BF16);
+                auto tQ = gb.decode_prepare_qgkv_partial_bf16_ctrl(
+                    tFullQkv, tQNorm, tKNorm, tKCache, tVCache, tGate,
+                    full_q_heads_, full_kv_heads_, full_head_dim_, full_rotary_dim,
+                    cfg_.rope.rope_theta, cfg_.rms_norm_eps);
+                auto tAttn = gb.sdpa_decode_bf16_ctrl(
+                    tQ, tKCache, tVCache, full_q_heads_, full_kv_heads_, cap, 0.0f);
+                auto tGated = gb.sigmoid_mul_bf16(tAttn, tGate, tAttn);
+                tMixerOut = record_proj(layer.o_proj, layer.o_weight_jm, tGated);
+            }
+
+            tNormed = gb.fused_add_rmsnorm_bf16(
+                tHidden, tMixerOut, tPostAttnNorm, cfg_.rms_norm_eps, tHidden);
+
+            aurex::TensorId tAct;
+            if (layer.gate_up_proj.IsNf4()) {
+                const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
+                const int bs = nf4->blocksize();
+                auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
+                    aurex::DType::U8));
+                auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->absmax_f32_tensor().data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
+                    aurex::DType::F32));
+                auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                    const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+            } else {
+                auto tWgu = gb.bind_external(aurex::TensorView::make_2d(
+                    bf16_gemv_weight_ptr(layer.gate_up_proj, layer.gate_up_weight_jm),
+                    2 * ff_dim_, H, aurex::DType::BF16, aurex::BLayout::ColMajorNT));
+                tAct = gb.gemv_bf16_gate_up_swiglu(tWgu, tNormed);
+            }
+            auto tDown = record_proj(layer.down_proj, layer.down_weight_jm, tAct);
+            tNormed = gb.fused_add_rmsnorm_bf16(
+                tHidden, tDown, tPostMlpNorm, cfg_.rms_norm_eps, tHidden);
+        }
+
+        void* lm_w_ptr = lm_head_.gemv_weight().valid()
+            ? const_cast<void*>(lm_head_.gemv_weight().data())
+            : const_cast<void*>(lm_head_.weight()->data());
+        auto tLmW = gb.bind_external(aurex::TensorView::make_2d(
+            lm_w_ptr, cfg_.vocab_size, H, aurex::DType::BF16, aurex::BLayout::ColMajorNT));
+        auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
+            buf_.logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
+        gb.gemv_bf16(tLmW, tNormed, tLogits);
+
+        auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+        const auto& st = exec.stats();
+        AILA_LOG_INFO("[Qwen3.5] Compiled Aurex decode graph (%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
+                      is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
+                      st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
+
+        session.decodeGraphArena_ = std::move(arena);
+        session.graphTokenIdDev_ = token_id_dev;
+        session.graphLogitsPtr_ = buf_.logits.data();
+        session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+        return true;
+    } catch (const std::exception& e) {
+        AILA_LOG_WARN("[Qwen3.5] Aurex decode graph compilation failed; falling back to eager: %s", e.what());
+        session.InvalidateDecodeGraph();
+        return false;
+    }
 }
 
 void Qwen35HybridBackend::BuildDecoderPlan() {
@@ -2030,6 +2313,44 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         throw std::invalid_argument("Qwen35HybridBackend::Forward: context window exceeded");
     }
     const int cached_len = start_pos + seq_len;
+
+    // Zero-rebuild native Level Zero single-token decode graph fast path (Aurex).
+    if (seq_len == 1 && CanUseDecodeGraph(session) && EnsureDecodeGraph(ctx, session)) {
+        int conv_head = 0;
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind == LayerKind::DeltaNet) {
+                conv_head = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)].linear_conv_head;
+                break;
+            }
+        }
+        aurex::GraphControl ctrl{};
+        ctrl.step = start_pos;
+        ctrl.seq_len = cached_len;
+        ctrl.slots[0] = conv_head;
+        ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
+        ctx.queue().memcpy(session.decodeGraph_->device_control_ptr(), &ctrl, sizeof(aurex::GraphControl));
+        ctx.synchronize();
+        session.decodeGraph_->replay(/*sync=*/true);
+
+        const int next_conv_head = (conv_head + 1) % (linear_conv_kernel_dim_ - 1);
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind == LayerKind::DeltaNet) {
+                auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                cache.device_state_dirty = true;
+                cache.linear_conv_head = next_conv_head;
+            }
+        }
+
+        CaptureSnapshot(ctx, session, cached_len, 1);
+        session.currentLength_ = cached_len;
+        if (lastTokenOnly) {
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(), {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+            return lastTokenLogits_;
+        }
+        return buf_.logits;
+    }
+
     const bool s_profile_decode = policy_.q35_profile_decode;
     const bool s_profile_prefill = policy_.q35_profile_prefill;
     const int s_decode_every = std::max(1, policy_.q35_profile_decode_every);
