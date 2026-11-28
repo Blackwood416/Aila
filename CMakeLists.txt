@@ -240,7 +240,9 @@ set(CORE_OPS_SOURCES
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp
     src/ops/HyperConnectionOps.cpp
-    src/ops/MoeExpertOps.cpp
+    src/ops/MoeRouterOps.cpp
+    src/ops/MoeDecodeOps.cpp
+    src/ops/MoePrefillOps.cpp
     src/ops/MoeExpertXmx.cpp
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/QsaIndexerOps.cpp
@@ -266,7 +268,10 @@ set(MODEL_QWEN4EXP_ARENA_SOURCES
 
 set(MODEL_QWEN4EXP_SOURCES
     src/models/Qwen4ExpPle.cpp
-    src/models/Qwen4ExpBnb4Backend.cpp
+    src/models/Qwen4ExpLoader.cpp
+    src/models/Qwen4ExpSession.cpp
+    src/models/Qwen4ExpMoeDispatch.cpp
+    src/models/Qwen4ExpForward.cpp
     src/models/Qwen4ExpDecodeFusion.cpp
     src/models/Qwen4ExpMtpDraft.cpp
     src/models/Qwen4ExpMtpRuntime.cpp

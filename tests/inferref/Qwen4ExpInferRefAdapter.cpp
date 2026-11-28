@@ -1,6 +1,6 @@
 #include "src/ops/Bnb4BitLinear.cpp"
 #include "src/ops/HyperConnectionOps.cpp"
-#include "src/ops/MoeExpertOps.cpp"
+#include "src/ops/MoeRouterOps.cpp"
 #include "src/ops/GatedDeltaNetOps.cpp"
 
 #include <cstdint>
