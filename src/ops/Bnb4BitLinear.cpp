@@ -118,180 +118,6 @@ void packed_nf4_gemm_bf16(Context& ctx,
     }
 }
 
-template<int ReuseRows = 1>
-void packed_nf4_gemv_gate_up_swiglu_impl(Context& ctx,
-                                         const uint8_t* gate_packed,
-                                         const float* gate_absmax,
-                                         const uint8_t* up_packed,
-                                         const float* up_absmax,
-                                         const float* quant_map_ptr,
-                                         const bf16* input_ptr,
-                                         bf16* output_ptr,
-                                         int in_features,
-                                         int intermediate_size,
-                                         int blocksize) {
-    const int packed_bytes_per_row = in_features / 2;
-    const int blocks_per_row = in_features / blocksize;
-    const size_t wg_size = 256;
-    const size_t sub_group_size = 16;
-    const size_t num_sub_groups = wg_size / sub_group_size;
-    const size_t rows_per_group = num_sub_groups;
-    const size_t num_groups = (static_cast<size_t>(intermediate_size) + rows_per_group - 1) / rows_per_group;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> qmap(sycl::range<1>(16), cgh);
-        cgh.parallel_for(sycl::nd_range<1>(num_groups * wg_size, wg_size),
-                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-            using vec8 = sycl::vec<bf16, 8>;
-            const int lid = static_cast<int>(item.get_local_id(0));
-            const int sg_id = lid / sub_group_size;
-            const int sg_lane = lid % sub_group_size;
-            const int row = static_cast<int>(item.get_group(0)) * static_cast<int>(rows_per_group) + sg_id;
-            const int stride = static_cast<int>(sub_group_size) * 4;
-
-            if (lid < 16) qmap[lid] = quant_map_ptr[lid];
-            item.barrier(sycl::access::fence_space::local_space);
-
-            float gate_acc[ReuseRows] = {};
-            float up_acc[ReuseRows] = {};
-            if (row < intermediate_size) {
-                const size_t row_byte_base = static_cast<size_t>(row) * packed_bytes_per_row;
-                const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
-                const int packed_bytes_per_block = blocksize / 2;
-                const bool bs64 = (packed_bytes_per_block == 32);
-                int byte_offset = sg_lane * 4;
-                for (; byte_offset + 3 < packed_bytes_per_row;
-                     byte_offset += stride) {
-                    if (byte_offset + stride + 3 < packed_bytes_per_row) {
-                        sycl::ext::oneapi::experimental::prefetch(
-                            gate_packed + row_byte_base + byte_offset + stride);
-                        sycl::ext::oneapi::experimental::prefetch(
-                            up_packed + row_byte_base + byte_offset + stride);
-                    }
-                    const uint32_t g4 = *reinterpret_cast<const uint32_t*>(
-                        gate_packed + row_byte_base + byte_offset);
-                    const uint32_t u4 = *reinterpret_cast<const uint32_t*>(
-                        up_packed + row_byte_base + byte_offset);
-                    const int blk_off = bs64 ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
-                    const float ga = gate_absmax[row_block_base + blk_off];
-                    const float ua = up_absmax[row_block_base + blk_off];
-                    const int ib = byte_offset * 2;
-                    vec8 in_v[ReuseRows];
-                    #pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        in_v[r] = *reinterpret_cast<const vec8*>(
-                            input_ptr + static_cast<size_t>(r) * in_features + ib);
-                    }
-                    // Stream one dequantized gate+up weight pair at a time across
-                    // all ReuseRows accumulators: cuts live weight registers from
-                    // 16 floats to 2 floats, keeps g4/u4 DRAM loads in parallel,
-                    // and exposes 2*ReuseRows-way independent FMA ILP while
-                    // keeping each row's exact B1 FMA order.
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
-                        const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
-                        const float gw_hi = qmap[gb >> 4] * ga;
-                        const float uw_hi = qmap[ub >> 4] * ua;
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const float x = static_cast<float>(in_v[r][k * 2]);
-                            gate_acc[r] = sycl::fma(x, gw_hi, gate_acc[r]);
-                            up_acc[r] = sycl::fma(x, uw_hi, up_acc[r]);
-                        }
-                        const float gw_lo = qmap[gb & 0xF] * ga;
-                        const float uw_lo = qmap[ub & 0xF] * ua;
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const float x = static_cast<float>(in_v[r][k * 2 + 1]);
-                            gate_acc[r] = sycl::fma(x, gw_lo, gate_acc[r]);
-                            up_acc[r] = sycl::fma(x, uw_lo, up_acc[r]);
-                        }
-                    }
-                }
-                for (; byte_offset < packed_bytes_per_row;
-                     byte_offset += static_cast<int>(sub_group_size)) {
-                    const uint8_t gb = gate_packed[row_byte_base + byte_offset];
-                    const uint8_t ub = up_packed[row_byte_base + byte_offset];
-                    const float ga = gate_absmax[row_block_base +
-                        (byte_offset / (blocksize / 2))];
-                    const float ua = up_absmax[row_block_base +
-                        (byte_offset / (blocksize / 2))];
-                    const int ii = byte_offset * 2;
-                    #pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        gate_acc[r] = sycl::fma(static_cast<float>(input_ptr[static_cast<size_t>(r) * in_features + ii]),
-                            qmap[gb >> 4] * ga, gate_acc[r]);
-                        gate_acc[r] = sycl::fma(static_cast<float>(input_ptr[static_cast<size_t>(r) * in_features + ii + 1]),
-                            qmap[gb & 0xF] * ga, gate_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(input_ptr[static_cast<size_t>(r) * in_features + ii]),
-                            qmap[ub >> 4] * ua, up_acc[r]);
-                        up_acc[r] = sycl::fma(static_cast<float>(input_ptr[static_cast<size_t>(r) * in_features + ii + 1]),
-                            qmap[ub & 0xF] * ua, up_acc[r]);
-                    }
-                }
-            }
-
-            float gate_sum[ReuseRows];
-            float up_sum[ReuseRows];
-            #pragma unroll
-            for (int r = 0; r < ReuseRows; ++r) {
-                gate_sum[r] = sycl::reduce_over_group(item.get_sub_group(), gate_acc[r], sycl::plus<>());
-                up_sum[r] = sycl::reduce_over_group(item.get_sub_group(), up_acc[r], sycl::plus<>());
-            }
-            if (sg_lane == 0 && row < intermediate_size) {
-                #pragma unroll
-                for (int r = 0; r < ReuseRows; ++r) {
-                    const float silu_gate = gate_sum[r] / (1.0f + sycl::native::exp(-gate_sum[r]));
-                    output_ptr[static_cast<size_t>(r) * intermediate_size + row] = bf16(silu_gate * up_sum[r]);
-                }
-            }
-        });
-    });
-}
-
-void packed_nf4_gemv_gate_up_swiglu(Context& ctx,
-                                    const uint8_t* gate_packed,
-                                    const float* gate_absmax,
-                                    const uint8_t* up_packed,
-                                    const float* up_absmax,
-                                    const float* quant_map_ptr,
-                                    const bf16* input_ptr,
-                                    bf16* output_ptr,
-                                    int in_features,
-                                    int intermediate_size,
-                                    int blocksize,
-                                    int rows = 1) {
-    if (rows == 2) {
-        packed_nf4_gemv_gate_up_swiglu_impl<2>(
-            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
-            quant_map_ptr, input_ptr, output_ptr, in_features,
-            intermediate_size, blocksize);
-        return;
-    }
-    if (rows == 3) {
-        packed_nf4_gemv_gate_up_swiglu_impl<3>(
-            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
-            quant_map_ptr, input_ptr, output_ptr, in_features,
-            intermediate_size, blocksize);
-        return;
-    }
-    if (rows == 4) {
-        packed_nf4_gemv_gate_up_swiglu_impl<4>(
-            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
-            quant_map_ptr, input_ptr, output_ptr, in_features,
-            intermediate_size, blocksize);
-        return;
-    }
-    for (int r = 0; r < rows; ++r) {
-        packed_nf4_gemv_gate_up_swiglu_impl<1>(
-            ctx, gate_packed, gate_absmax, up_packed, up_absmax,
-            quant_map_ptr, input_ptr + static_cast<size_t>(r) * in_features,
-            output_ptr + static_cast<size_t>(r) * intermediate_size,
-            in_features, intermediate_size, blocksize);
-    }
-}
-
 void set_error(std::string* error_message, const std::string& message) {
     if (error_message) {
         *error_message = message;
@@ -1068,24 +894,18 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     if (input.numel() < static_cast<int64_t>(rows) * in_features ||
         output.numel() < static_cast<int64_t>(rows) * ff_dim) return false;
 
-    const int packed_bytes_per_row = in_features / 2;
-    const int blocks_per_row = in_features / blocksize;
-
-    const uint8_t* base_packed = static_cast<const uint8_t*>(w.packed_weight->data());
-    const float* base_absmax = static_cast<const float*>(fused_gate_up.absmax_f32_.data());
-    const float* quant_map_ptr = static_cast<const float*>(w.quant_map->data());
-    const bf16* input_ptr = static_cast<const bf16*>(input.data());
-    bf16* output_ptr = static_cast<bf16*>(output.data());
-
-    const uint8_t* gate_packed = base_packed;
-    const float* gate_absmax = base_absmax;
-    const uint8_t* up_packed = base_packed + static_cast<size_t>(ff_dim) * packed_bytes_per_row;
-    const float* up_absmax = base_absmax + static_cast<size_t>(ff_dim) * blocks_per_row;
-
-    packed_nf4_gemv_gate_up_swiglu(ctx, gate_packed, gate_absmax,
-                                   up_packed, up_absmax,
-                                   quant_map_ptr, input_ptr, output_ptr,
-                                   in_features, ff_dim, blocksize, rows);
+    const auto w_view = aurex::TensorView::make_2d(
+        w.packed_weight->data(), 2 * ff_dim, in_features / 2, aurex::DType::U8);
+    const auto s_view = aurex::TensorView::make_2d(
+        fused_gate_up.absmax_f32_.data(), 2 * ff_dim, in_features / blocksize, aurex::DType::F32);
+    const auto qmap_view = aurex::TensorView::make_1d(
+        w.quant_map->data(), 16, aurex::DType::F32);
+    const auto x_view = aurex::TensorView::make_2d(
+        input.data(), rows, in_features, aurex::DType::BF16);
+    const auto y_view = aurex::TensorView::make_2d(
+        output.data(), rows, ff_dim, aurex::DType::BF16);
+    aurex::gemv_nf4_gate_up_swiglu_bf16(
+        ctx.aurex(), w_view, s_view, x_view, y_view, blocksize, &qmap_view);
     return true;
 }
 

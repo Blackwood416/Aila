@@ -163,6 +163,14 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 | `AILA_ATTN_DECODE_WINDOW_START` | int | `-1` | Enable decode window only after context length exceeds this threshold. Auto = `max(512, window)` when `-1` |
 | `AILA_ATTN_DECODE_SINK` | int | `-1` | Number of prefix sink tokens kept with the recent window. Auto = `0` when `-1` |
 
+---
+
+## Qwen3 Dense (AILA_Q3_*)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_Q3_DECODE_GRAPH` | bool | `true` | Compile each Qwen3 Session's single-token decode path into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len). Automatically falls back to eager when LoRA, quantized KV, or decode stage profiling is active |
+
 ### Attention Window Tuning
 
 For multi-turn chat on Arc A770, a practical starting point:

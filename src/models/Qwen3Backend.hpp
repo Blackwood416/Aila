@@ -13,6 +13,11 @@
 #include <string>
 #include <vector>
 
+namespace aurex {
+class DeviceArena;
+class ExecutableGraph;
+}
+
 struct Qwen3Layer {
     Tensor* input_ln_weight = nullptr;
     Tensor* post_attn_ln_weight = nullptr;
@@ -35,7 +40,7 @@ public:
     // a Session. No weights or execution buffers are copied into a Session.
     class Session {
     public:
-        ~Session() = default;
+        ~Session();
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
@@ -49,11 +54,15 @@ public:
         friend class Qwen3Backend;
         Session(Context& ctx, const Qwen3Config& config, int capacity,
                 std::shared_ptr<const SessionOwner> owner);
+        void InvalidateDecodeGraph();
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         KVCache cache_;
         std::size_t cacheBytes_ = 0;
+        std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
+        std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
+        int32_t* graphTokenIdDev_ = nullptr;
     };
 
     ~Qwen3Backend() override;
@@ -114,6 +123,8 @@ private:
 
     void BuildDecoderPlan();
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
+    bool CanUseDecodeGraph(const Session& session) const;
+    bool EnsureDecodeGraph(Context& ctx, Session& session);
     std::unique_ptr<Session> CreateSessionImpl(Context& ctx);
     void ValidateSession(const Session& session) const;
     void ensure_runtime_buffers(Context& ctx, int seq_len);

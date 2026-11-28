@@ -21,6 +21,7 @@ struct ExecutionPolicyOverrides {
     std::optional<bool> bnb4_gemm_xmx;
     std::optional<int> bnb4_onednn_min_m;
 
+    std::optional<bool> q3_decode_graph;
     std::optional<bool> q3_profile_decode;
     std::optional<bool> q3_profile_prefill;
     std::optional<int> q3_profile_decode_every;
@@ -63,6 +64,7 @@ struct ExecutionPolicy {
     int bnb4_onednn_min_m = 128;
 
     // Qwen3
+    bool q3_decode_graph = true;
     bool q3_profile_decode = false;
     bool q3_profile_prefill = false;
     int q3_profile_decode_every = 32;
@@ -187,6 +189,7 @@ struct ExecutionPolicy {
         p.bnb4_onednn_min_m = resolve_int_raw("AILA_BNB4_ONEDNN_MIN_M", overrides.bnb4_onednn_min_m, 128);
 
         // Qwen3
+        p.q3_decode_graph = resolve_flag("AILA_Q3_DECODE_GRAPH", overrides.q3_decode_graph, true);
         p.q3_profile_decode = resolve_flag("AILA_PROFILE_Q3_DECODE", overrides.q3_profile_decode, false);
         p.q3_profile_prefill = resolve_flag("AILA_PROFILE_Q3_PREFILL", overrides.q3_profile_prefill, false);
         p.q3_profile_decode_every = std::max(1, resolve_int_raw("AILA_PROFILE_Q3_DECODE_EVERY", overrides.q3_profile_decode_every, 32));

@@ -173,6 +173,10 @@ public:
 
     int in_features() const { return in_features_; }
     int out_features() const { return out_features_; }
+    const Tensor* packed_weight_tensor() const { return weight_.packed_weight; }
+    const Tensor& absmax_f32_tensor() const { return absmax_f32_; }
+    const Tensor* quant_map_tensor() const { return weight_.quant_map; }
+    int blocksize() const { return weight_.quant_state.blocksize; }
 
     // Allow the dense prefill path to select the A770 XMX Joint Matrix GEMM.
     // Off by default; backends opt in after validating numerics for their

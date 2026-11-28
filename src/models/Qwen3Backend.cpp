@@ -1,6 +1,9 @@
 #include "Qwen3Backend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include <aurex/graph.hpp>
+#include <aurex/memory.hpp>
+#include <aurex/ops.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -88,6 +91,16 @@ Qwen3Backend::Session::Session(Context& ctx, const Qwen3Config& config,
         cacheBytes_ += cache_.k_cache(i).size_bytes();
         cacheBytes_ += cache_.v_cache(i).size_bytes();
     }
+}
+
+Qwen3Backend::Session::~Session() {
+    InvalidateDecodeGraph();
+}
+
+void Qwen3Backend::Session::InvalidateDecodeGraph() {
+    decodeGraph_.reset();
+    decodeGraphArena_.reset();
+    graphTokenIdDev_ = nullptr;
 }
 
 Qwen3Backend::~Qwen3Backend() = default;
@@ -238,6 +251,9 @@ bool Qwen3Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapt
         if (!gate_up_attachments[i].empty()) {
             layers_[i].gate_up_proj.SetLora(std::move(gate_up_attachments[i]));
         }
+    }
+    if (defaultSession_) {
+        defaultSession_->InvalidateDecodeGraph();
     }
 
     AILA_LOG_INFO("[Qwen3] LoRA adapter applied: r=%d alpha=%d scaling=%.2f",
@@ -655,6 +671,183 @@ void Qwen3Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    if (defaultSession_) {
+        defaultSession_->InvalidateDecodeGraph();
+    }
+}
+
+bool Qwen3Backend::CanUseDecodeGraph(const Session& session) const {
+    if (!policy_.q3_decode_graph || policy_.q3_profile_decode) {
+        return false;
+    }
+    if (!decoderPlan_ || !embed_weight_ || !embed_weight_->valid() ||
+        embed_weight_->dtype() != aila::DType::bf16) {
+        return false;
+    }
+    if (!buf_.logits.valid() || !buf_.rope_freq.valid() ||
+        !lm_head_.gemv_weight().valid() || !lm_head_.enable_bf16_gemv()) {
+        return false;
+    }
+    if (layers_.empty() || session.cache_.quantized()) {
+        return false;
+    }
+    if (cfg_.head_dim <= 0 || (cfg_.head_dim % 2) != 0 ||
+        cfg_.num_attention_heads <= 0 || cfg_.num_key_value_heads <= 0 ||
+        (cfg_.num_attention_heads % cfg_.num_key_value_heads) != 0) {
+        return false;
+    }
+    auto proj_ok = [](const Projection& proj) -> bool {
+        if (!proj.Valid() || proj.HasLora()) return false;
+        if (proj.IsBf16()) {
+            const Linear* lin = proj.AsBf16();
+            return lin && lin->gemv_weight().valid() && lin->enable_bf16_gemv();
+        }
+        if (proj.IsNf4()) {
+            const Bnb4BitLinear* nf4 = proj.AsNf4();
+            return nf4 && nf4->supports_decode_graph() &&
+                   nf4->packed_weight_tensor() && nf4->packed_weight_tensor()->valid() &&
+                   nf4->absmax_f32_tensor().valid() &&
+                   nf4->quant_map_tensor() && nf4->quant_map_tensor()->valid() &&
+                   nf4->blocksize() > 0;
+        }
+        return false;
+    };
+    for (const auto& layer : layers_) {
+        if (!layer.q_norm_weight || !layer.k_norm_weight ||
+            !layer.post_attn_ln_weight ||
+            !proj_ok(layer.qkv_proj) || !proj_ok(layer.o_proj) ||
+            !proj_ok(layer.gate_up_proj) || !proj_ok(layer.down_proj)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
+    if (session.decodeGraph_) return true;
+
+    try {
+        const size_t est_bytes = std::max<size_t>(
+            512 * 1024,
+            static_cast<size_t>(8) *
+                (static_cast<size_t>(2 * ff_dim_ + fused_qkv_dim_ + hidden_size_) * sizeof(bf16) + 256) +
+                4096);
+        auto arena = std::make_unique<aurex::DeviceArena>(ctx.aurex(), est_bytes);
+        auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
+
+        aurex::GraphBuilder gb(ctx.aurex(), *arena);
+        const int H = hidden_size_;
+        const int cap = session.cache_.max_length();
+
+        auto tTokenId = gb.bind_external(
+            aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
+        auto tEmbed = gb.bind_external(
+            aurex::TensorView::make_2d(embed_weight_->data(), cfg_.vocab_size, H, aurex::DType::BF16));
+        auto tRopeFreq = gb.bind_external(
+            aurex::TensorView::make_1d(buf_.rope_freq.data(), cfg_.head_dim / 2, aurex::DType::F32));
+        auto tInitNorm = gb.bind_external(
+            aurex::TensorView::make_1d(decoderPlan_->initialNormWeight->data(), H, aurex::DType::BF16));
+
+        auto record_proj = [&](const Projection& proj, aurex::TensorId x) -> aurex::TensorId {
+            if (proj.IsBf16()) {
+                const Linear* lin = proj.AsBf16();
+                auto tW = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(lin->gemv_weight().data()),
+                    proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16));
+                return gb.gemv_bf16(tW, x);
+            }
+            const Bnb4BitLinear* nf4 = proj.AsNf4();
+            const int bs = nf4->blocksize();
+            auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                proj.OutFeatures(), proj.InFeatures() / 2, aurex::DType::U8));
+            auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                const_cast<void*>(nf4->absmax_f32_tensor().data()),
+                proj.OutFeatures(), proj.InFeatures() / bs, aurex::DType::F32));
+            auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+            return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
+        };
+
+        auto tHidden = gb.embedding_lookup_bf16(tEmbed, tTokenId);
+        auto tNormed = gb.rmsnorm_bf16(tHidden, tInitNorm, cfg_.rms_norm_eps);
+
+        for (const auto& plan : decoderPlan_->layers) {
+            auto& layer = *plan.layer;
+            auto& kCache = session.cache_.k_cache(plan.cacheIndex);
+            auto& vCache = session.cache_.v_cache(plan.cacheIndex);
+
+            auto tKCache = gb.bind_external(aurex::TensorView::make_3d(
+                kCache.data(), cfg_.num_key_value_heads, cap, cfg_.head_dim, aurex::DType::BF16));
+            auto tVCache = gb.bind_external(aurex::TensorView::make_3d(
+                vCache.data(), cfg_.num_key_value_heads, cap, cfg_.head_dim, aurex::DType::BF16));
+            auto tQNorm = gb.bind_external(aurex::TensorView::make_1d(
+                layer.q_norm_weight->data(), cfg_.head_dim, aurex::DType::BF16));
+            auto tKNorm = gb.bind_external(aurex::TensorView::make_1d(
+                layer.k_norm_weight->data(), cfg_.head_dim, aurex::DType::BF16));
+            auto tPostAttnNorm = gb.bind_external(aurex::TensorView::make_1d(
+                layer.post_attn_ln_weight->data(), H, aurex::DType::BF16));
+            auto tPostMlpNorm = gb.bind_external(aurex::TensorView::make_1d(
+                plan.postMlpNormWeight->data(), H, aurex::DType::BF16));
+
+            auto tQkv = record_proj(layer.qkv_proj, tNormed);
+            auto tQ = gb.decode_prepare_qkv_bf16_ctrl(
+                tQkv, tQNorm, tKNorm, tRopeFreq, tKCache, tVCache,
+                cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                cfg_.head_dim, cfg_.rms_norm_eps);
+            auto tAttnOut = gb.sdpa_decode_bf16_ctrl(
+                tQ, tKCache, tVCache,
+                cfg_.num_attention_heads, cfg_.num_key_value_heads, cap, 0.0f);
+            auto tO = record_proj(layer.o_proj, tAttnOut);
+            tNormed = gb.fused_add_rmsnorm_bf16(
+                tHidden, tO, tPostAttnNorm, cfg_.rms_norm_eps, tHidden);
+
+            aurex::TensorId tAct;
+            if (layer.gate_up_proj.IsNf4()) {
+                const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
+                const int bs = nf4->blocksize();
+                auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
+                    aurex::DType::U8));
+                auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->absmax_f32_tensor().data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
+                    aurex::DType::F32));
+                auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                    const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+            } else {
+                auto tGateUp = record_proj(layer.gate_up_proj, tNormed);
+                tAct = gb.fused_gate_up_swiglu_bf16(tGateUp);
+            }
+            auto tDown = record_proj(layer.down_proj, tAct);
+            tNormed = gb.fused_add_rmsnorm_bf16(
+                tHidden, tDown, tPostMlpNorm, cfg_.rms_norm_eps, tHidden);
+        }
+
+        auto tLmW = gb.bind_external(aurex::TensorView::make_2d(
+            const_cast<void*>(lm_head_.gemv_weight().data()),
+            cfg_.vocab_size, H, aurex::DType::BF16));
+        auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
+            buf_.logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
+        gb.gemv_bf16(tLmW, tNormed, tLogits);
+
+        auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+        const auto& st = exec.stats();
+        AILA_LOG_INFO("[Qwen3] Compiled Aurex decode graph (%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
+                      is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
+                      st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
+
+        session.decodeGraphArena_ = std::move(arena);
+        session.graphTokenIdDev_ = token_id_dev;
+        session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+        return true;
+    } catch (const std::exception& e) {
+        AILA_LOG_WARN("[Qwen3] Aurex decode graph compilation failed; falling back to eager: %s", e.what());
+        session.InvalidateDecodeGraph();
+        return false;
+    }
 }
 
 void Qwen3Backend::BuildDecoderPlan() {
@@ -913,21 +1106,52 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
             attentionRows[row].cached_len = positions[row] + 1;
             maxAttentionLen = std::max(maxAttentionLen, positions[row] + 1);
         }
-        ops::decode_prepare_qkv_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.rope_freq,
-                                     *layer.q_norm_weight, *layer.k_norm_weight,
-                                     prepareRows, batchSize,
-                                     cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                                     cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta);
-        // One multi-row launch for every independent sequence. Each row keeps
-        // the single-row kernel body, so a row's output stays bitwise identical
-        // to the per-row attention_decode it replaces; a head_dim 128 row below
-        // the exact-merge threshold still needs the joint-matrix kernel and
-        // falls back per row inside attention_decode_rows.
-        ops::attention_decode_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.attn_out,
-                                   buf_.decode_scores, attentionRows, batchSize,
-                                   cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                                   cfg_.head_dim, maxAttentionLen,
-                                   &buf_.decode_attn_partials);
+        if (CanUseDecodeGraph(*sessions.front())) {
+            const auto qn_view = aurex::TensorView::make_1d(
+                layer.q_norm_weight->data(), cfg_.head_dim, aurex::DType::BF16);
+            const auto kn_view = aurex::TensorView::make_1d(
+                layer.k_norm_weight->data(), cfg_.head_dim, aurex::DType::BF16);
+            const auto rf_view = aurex::TensorView::make_1d(
+                buf_.rope_freq.data(), cfg_.head_dim / 2, aurex::DType::F32);
+            for (int row = 0; row < batchSize; ++row) {
+                auto* q_ptr = buf_.qkv.data_as<bf16>() + static_cast<size_t>(row) * fused_qkv_dim_;
+                auto* o_ptr = buf_.attn_out.data_as<bf16>() + static_cast<size_t>(row) * q_dim_;
+                auto& cache = sessions[row]->cache_;
+                auto& kCache = cache.k_cache(plan.cacheIndex);
+                auto& vCache = cache.v_cache(plan.cacheIndex);
+                const auto qkv_view = aurex::TensorView::make_2d(
+                    q_ptr, 1, fused_qkv_dim_, aurex::DType::BF16);
+                const auto q_view = aurex::TensorView::make_2d(
+                    q_ptr, 1, q_dim_, aurex::DType::BF16);
+                const auto k_view = aurex::TensorView::make_3d(
+                    kCache.data(), cfg_.num_key_value_heads, cache.max_length(),
+                    cfg_.head_dim, aurex::DType::BF16);
+                const auto v_view = aurex::TensorView::make_3d(
+                    vCache.data(), cfg_.num_key_value_heads, cache.max_length(),
+                    cfg_.head_dim, aurex::DType::BF16);
+                const auto o_view = aurex::TensorView::make_2d(
+                    o_ptr, 1, q_dim_, aurex::DType::BF16);
+                aurex::decode_prepare_qkv_bf16(
+                    ctx.aurex(), qkv_view, qn_view, kn_view, rf_view,
+                    k_view, v_view, q_view, positions[row],
+                    cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.head_dim, cfg_.rms_norm_eps);
+                aurex::sdpa_decode_bf16(ctx.aurex(), q_view, k_view, v_view, o_view,
+                                        cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                                        positions[row] + 1, cache.max_length());
+            }
+        } else {
+            ops::decode_prepare_qkv_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.rope_freq,
+                                         *layer.q_norm_weight, *layer.k_norm_weight,
+                                         prepareRows, batchSize,
+                                         cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                                         cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta);
+            ops::attention_decode_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.attn_out,
+                                       buf_.decode_scores, attentionRows, batchSize,
+                                       cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                                       cfg_.head_dim, maxAttentionLen,
+                                       &buf_.decode_attn_partials);
+        }
 
         layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out, buf_.gate, batchSize);
         add_normalize_rows(buf_.hidden, buf_.gate, *layer.post_attn_ln_weight, buf_.normed);
@@ -979,6 +1203,18 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
                                     std::to_string(session.Capacity()) + ")");
     }
     const int cached_len = start_pos + seq_len;
+
+    if (seq_len == 1 && CanUseDecodeGraph(session) && EnsureDecodeGraph(ctx, session)) {
+        aurex::GraphControl ctrl{};
+        ctrl.step = start_pos;
+        ctrl.seq_len = cached_len;
+        ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
+        ctx.queue().memcpy(session.decodeGraph_->device_control_ptr(), &ctrl, sizeof(aurex::GraphControl));
+        ctx.synchronize();
+        session.decodeGraph_->replay(true);
+        kvCache.advance(1);
+        return buf_.logits;
+    }
 
     const bool s_profile_decode = policy_.q3_profile_decode;
     const bool s_profile_prefill = policy_.q3_profile_prefill;
