@@ -2,8 +2,7 @@
 
 #include "../src/core/Context.hpp"
 #include "../src/models/IModelBackend.hpp"
-#include "../src/models/Qwen3DenseBackend.hpp"
-#include "../src/models/Qwen3Bnb4Backend.hpp"
+#include "../src/models/Qwen3Backend.hpp"
 #include "../src/models/Qwen35HybridBnb4Backend.hpp"
 #include "../src/models/DiffusionGemmaBnb4Backend.hpp"
 #include "../src/models/Qwen4ExpBnb4Backend.hpp"

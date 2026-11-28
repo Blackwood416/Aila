@@ -1,4 +1,4 @@
-#include "models/Qwen3Bnb4Backend.hpp"
+#include "models/Qwen3Backend.hpp"
 #include "utils/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
@@ -21,7 +21,7 @@
 // Every oracle is a fresh, independent single-sequence Session and uses the
 // original Forward. Batch outputs never choose subsequent fixture input IDs.
 namespace {
-using Backend = Qwen3Bnb4Backend;
+using Backend = Qwen3Backend;
 using Session = Backend::Session;
 using bf16 = sycl::ext::oneapi::bfloat16;
 using Tokens = std::vector<int>;

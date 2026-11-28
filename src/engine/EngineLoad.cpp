@@ -357,12 +357,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
                 backend_ = std::make_unique<Qwen35HybridBnb4Backend>();
             } else {
-                backend_ = std::make_unique<Qwen3Bnb4Backend>();
+                backend_ = std::make_unique<Qwen3Backend>();
             }
         } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
             backend_ = std::make_unique<Qwen35HybridTextBackend>();
         } else {
-            backend_ = std::make_unique<Qwen3DenseBackend>();
+            backend_ = std::make_unique<Qwen3Backend>();
         }
 
         std::string backend_error;

@@ -5,7 +5,7 @@
 #include "core/Tensor.hpp"
 #include <aurex/types.hpp>
 #include "memory/SessionMemory.hpp"
-#include "models/Qwen3Bnb4Backend.hpp"
+#include "models/Qwen3Backend.hpp"
 #include "models/Qwen35HybridBnb4Backend.hpp"
 #include "models/Qwen35HybridTextBackend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
@@ -194,7 +194,7 @@ public:
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
             model->device->context.check_device_allocation(model->sessionReservationBytes);
-            if constexpr (!std::is_same_v<Backend, Qwen3Bnb4Backend>) {
+            if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
                 initializedCache = ModelBackend().CreateSession(
                     model->device->context, options.maxRecurrentSnapshots);
             } else {
@@ -371,7 +371,7 @@ private:
             const auto backendStart = workSummary ? WorkClock::now() : WorkClock::time_point{};
             {
                 ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
-                if constexpr (!std::is_same_v<Backend, Qwen3Bnb4Backend>) {
+                if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
                     if (sampling && sampling->legacyPrefillLogits) {
                         // The old Hybrid ABI samples row zero from its multi-row
                         // continuation output. Keep that compatibility choice
@@ -926,7 +926,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             loaded->backend = std::make_unique<Qwen35HybridTextBackend>();
         } else if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBnb4Backend>();
         else if (qwen4exp) loaded->backend = std::make_unique<Qwen4ExpBnb4Backend>();
-        else loaded->backend = std::make_unique<Qwen3Bnb4Backend>();
+        else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
         }
@@ -1140,7 +1140,7 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));
     } else {
-        auto backend = std::make_unique<detail::ModelSessionBackend<Qwen3Bnb4Backend>>(state);
+        auto backend = std::make_unique<detail::ModelSessionBackend<Qwen3Backend>>(state);
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));
     }

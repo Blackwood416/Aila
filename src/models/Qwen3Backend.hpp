@@ -1,7 +1,7 @@
 #pragma once
 
 #include "IModelBackend.hpp"
-#include "../ops/Bnb4BitLinear.hpp"
+#include "../ops/Projection.hpp"
 #include "../ops/Ops.hpp"
 #include "../core/Tensor.hpp"
 #include "../memory/KVCache.hpp"
@@ -12,19 +12,19 @@
 #include <string>
 #include <vector>
 
-struct Qwen3Bnb4Layer {
+struct Qwen3Layer {
     Tensor* input_ln_weight = nullptr;
     Tensor* post_attn_ln_weight = nullptr;
     Tensor* q_norm_weight = nullptr;
     Tensor* k_norm_weight = nullptr;
 
-    Bnb4BitLinear qkv_proj;      // fused Q/K/V (3-column horizontal concat)
-    Bnb4BitLinear o_proj;
-    Bnb4BitLinear gate_up_proj;  // fused gate/up (2-column horizontal concat)
-    Bnb4BitLinear down_proj;
+    Projection qkv_proj;      // fused Q/K/V (3-column horizontal concat)
+    Projection o_proj;
+    Projection gate_up_proj;  // fused gate/up (2-column horizontal concat)
+    Projection down_proj;
 };
 
-class Qwen3Bnb4Backend : public IModelBackend {
+class Qwen3Backend : public IModelBackend {
     struct SessionOwner {};
 
 public:
@@ -45,7 +45,7 @@ public:
         std::size_t CacheBytes() const { return cacheBytes_; }
 
     private:
-        friend class Qwen3Bnb4Backend;
+        friend class Qwen3Backend;
         Session(Context& ctx, const Qwen3Config& config, int capacity,
                 std::shared_ptr<const SessionOwner> owner);
 
@@ -55,7 +55,7 @@ public:
         std::size_t cacheBytes_ = 0;
     };
 
-    ~Qwen3Bnb4Backend() override;
+    ~Qwen3Backend() override;
 
     bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
               int max_seq_len, std::string* error_message) override;
@@ -93,10 +93,10 @@ public:
 private:
     enum class ExecutionPhase { Prefill, Decode };
 
-    // A concrete full-GQA + dense-SwiGLU NF4 layer. Bindings are fixed at
-    // load time; mutable projection state stays in the single execution slot.
+    // A concrete full-GQA + dense-SwiGLU layer (BF16 or NF4). Bindings are
+    // fixed at load time; mutable projection state stays in the single execution slot.
     struct LayerPlan {
-        Qwen3Bnb4Layer* layer = nullptr;
+        Qwen3Layer* layer = nullptr;
         Tensor* postMlpNormWeight = nullptr;
         int cacheIndex = 0;
     };
@@ -124,16 +124,17 @@ private:
     int q_dim_ = 0;
     int kv_dim_ = 0;
     int fused_qkv_dim_ = 0;  // q_dim_ + 2 * kv_dim_
+    bool is_nf4_ = false;
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
     std::unique_ptr<Session> defaultSession_;
     bool explicitSessionsCreated_ = false;
 
-    std::vector<Qwen3Bnb4Layer> layers_;
+    std::vector<Qwen3Layer> layers_;
     std::unique_ptr<const DecoderPlan> decoderPlan_;
     std::vector<Tensor> fused_weights_;
-    Bnb4BitLinearScratch linear_scratch_;
+    ProjectionScratch linear_scratch_;
 
     Tensor* embed_weight_ = nullptr;
     Tensor* final_norm_weight_ = nullptr;
@@ -146,7 +147,7 @@ private:
         Tensor decode_batch_logits;
         Tensor decode_scores, scores, incr_scores;
         Tensor rope_freq;
-        Tensor decode_attn_partials; // cache for head_dim=256 decode exact partials
+        Tensor decode_attn_partials; // cache for head_dim=128/256 decode exact partials
     } buf_;
 
     Tensor decodeBatchLogitsView_;

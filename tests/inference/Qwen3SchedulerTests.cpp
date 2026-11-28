@@ -104,7 +104,7 @@ public:
 
 private:
     static void Callback(int, const char* message, void* userData) noexcept {
-        if (!message || !std::strstr(message, "[Qwen3Bnb4] Runtime buffers resized")) return;
+        if (!message || !std::strstr(message, "[Qwen3] Runtime buffers resized")) return;
         auto& gate = *static_cast<PrefillGate*>(userData);
         std::unique_lock<std::mutex> lock(gate.mutex);
         if (gate.entered) return;

@@ -249,8 +249,7 @@ set(CORE_OPS_SOURCES
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
-    src/models/Qwen3DenseBackend.cpp
-    src/models/Qwen3Bnb4Backend.cpp
+    src/models/Qwen3Backend.cpp
 )
 
 set(MODEL_QWEN35_SOURCES

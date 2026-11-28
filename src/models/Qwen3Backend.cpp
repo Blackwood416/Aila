@@ -1,11 +1,11 @@
-#include "Qwen3Bnb4Backend.hpp"
+#include "Qwen3Backend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
-#include <chrono>
-#include <array>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -63,12 +63,12 @@ struct StageProfiler {
             std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
 };
-}
+} // namespace
 
-struct Qwen3Bnb4Backend::LayerExecution {
+struct Qwen3Backend::LayerExecution {
     Context& context;
     Buffers& buffers;
-    Bnb4BitLinearScratch& linearScratch;
+    ProjectionScratch& linearScratch;
     ExecutionPhase phase;
     int startPosition;
     int tokenCount;
@@ -79,9 +79,9 @@ struct Qwen3Bnb4Backend::LayerExecution {
     const StageProfiler& profiler;
 };
 
-Qwen3Bnb4Backend::Session::Session(Context& ctx, const Qwen3Config& config,
-                                  int capacity,
-                                  std::shared_ptr<const SessionOwner> owner)
+Qwen3Backend::Session::Session(Context& ctx, const Qwen3Config& config,
+                               int capacity,
+                               std::shared_ptr<const SessionOwner> owner)
     : context_(&ctx), owner_(std::move(owner)) {
     cache_.init(ctx, config, capacity);
     for (int i = 0; i < config.num_hidden_layers; ++i) {
@@ -90,21 +90,21 @@ Qwen3Bnb4Backend::Session::Session(Context& ctx, const Qwen3Config& config,
     }
 }
 
-Qwen3Bnb4Backend::~Qwen3Bnb4Backend() = default;
+Qwen3Backend::~Qwen3Backend() = default;
 
-std::unique_ptr<Qwen3Bnb4Backend::Session>
-Qwen3Bnb4Backend::CreateSessionImpl(Context& ctx) {
+std::unique_ptr<Qwen3Backend::Session>
+Qwen3Backend::CreateSessionImpl(Context& ctx) {
     if (!sessionOwner_) {
-        throw std::logic_error("Qwen3Bnb4Backend::CreateSession: model is not loaded");
+        throw std::logic_error("Qwen3Backend::CreateSession: model is not loaded");
     }
     if (&ctx != context_) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::CreateSession: context does not match the loaded model");
+        throw std::invalid_argument("Qwen3Backend::CreateSession: context does not match the loaded model");
     }
     return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, sessionOwner_));
 }
 
-std::unique_ptr<Qwen3Bnb4Backend::Session>
-Qwen3Bnb4Backend::CreateSession(Context& ctx) {
+std::unique_ptr<Qwen3Backend::Session>
+Qwen3Backend::CreateSession(Context& ctx) {
     // Existing FP8 decode kernels are not valid for this shared-session path:
     // the JM reader assumes BF16 and the fused writer omits half of head128.
     if (aila::env::read_flag("AILA_KV_QUANT", false)) {
@@ -118,39 +118,45 @@ Qwen3Bnb4Backend::CreateSession(Context& ctx) {
     return session;
 }
 
-void Qwen3Bnb4Backend::ValidateSession(const Session& session) const {
+void Qwen3Backend::ValidateSession(const Session& session) const {
     if (!sessionOwner_) {
-        throw std::logic_error("Qwen3Bnb4Backend: model is not loaded");
+        throw std::logic_error("Qwen3Backend: model is not loaded");
     }
     if (session.owner_ != sessionOwner_ || session.context_ != context_) {
-        throw std::invalid_argument("Qwen3Bnb4Backend: session does not belong to this loaded model");
+        throw std::invalid_argument("Qwen3Backend: session does not belong to this loaded model");
     }
 }
 
-bool Qwen3Bnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
-                                  std::string* error_message) {
+bool Qwen3Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                              std::string* error_message) {
     if (explicitSessionsCreated_) {
         if (error_message) {
-            *error_message = "Qwen3Bnb4Backend: cannot change LoRA after explicit sessions have been created";
+            *error_message = "Qwen3Backend: cannot change LoRA after explicit sessions have been created";
         }
         return false;
     }
     if (!sessionOwner_ || &ctx != context_) {
         if (error_message) {
-            *error_message = "Qwen3Bnb4Backend: LoRA requires a loaded model and its original context";
+            *error_message = "Qwen3Backend: LoRA requires a loaded model and its original context";
+        }
+        return false;
+    }
+    if (!is_nf4_) {
+        if (error_message) {
+            *error_message = "Qwen3Backend: runtime apply_lora is only supported for NF4 checkpoints";
         }
         return false;
     }
 
-    int H = hidden_size_;
-    int QD = q_dim_;
-    int KVD = kv_dim_;
-    int FF = ff_dim_;
-    float scaling = adapter.config.scaling;
+    const int H = hidden_size_;
+    const int QD = q_dim_;
+    const int KVD = kv_dim_;
+    const int FF = ff_dim_;
+    const float scaling = adapter.config.scaling;
 
     auto upload_f32_to_bf16 = [&](const std::vector<float>& f32_data,
                                    int rows, int cols) -> Tensor {
-        size_t n = static_cast<size_t>(rows) * cols;
+        const size_t n = static_cast<size_t>(rows) * cols;
         std::vector<bf16> bf16_data(n);
         for (size_t i = 0; i < n; ++i) {
             bf16_data[i] = bf16(f32_data[i]);
@@ -162,25 +168,25 @@ bool Qwen3Bnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& a
     };
 
     // Collect attachments per layer, per fused projection
-    int num_layers = cfg_.num_hidden_layers;
+    const int num_layers = cfg_.num_hidden_layers;
     std::vector<std::vector<LoraAttachment>> qkv_attachments(num_layers);
     std::vector<std::vector<LoraAttachment>> gate_up_attachments(num_layers);
 
     for (const auto& pair : adapter.pairs) {
         // Parse "model.layers.N.self_attn.TARGET.weight" or "model.layers.N.mlp.TARGET.weight"
         const std::string prefix = "model.layers.";
-        size_t pos = pair.weight_name.find(prefix);
+        const size_t pos = pair.weight_name.find(prefix);
         if (pos != 0) continue;
 
-        size_t num_start = prefix.size();
-        size_t num_end = pair.weight_name.find('.', num_start);
+        const size_t num_start = prefix.size();
+        const size_t num_end = pair.weight_name.find('.', num_start);
         if (num_end == std::string::npos) continue;
-        int layer_idx = std::stoi(pair.weight_name.substr(num_start, num_end - num_start));
+        const int layer_idx = std::stoi(pair.weight_name.substr(num_start, num_end - num_start));
         if (layer_idx < 0 || layer_idx >= num_layers) continue;
 
-        size_t last_dot = pair.weight_name.rfind('.');
-        size_t prev_dot = pair.weight_name.rfind('.', last_dot - 1);
-        std::string target = pair.weight_name.substr(prev_dot + 1, last_dot - prev_dot - 1);
+        const size_t last_dot = pair.weight_name.rfind('.');
+        const size_t prev_dot = pair.weight_name.rfind('.', last_dot - 1);
+        const std::string target = pair.weight_name.substr(prev_dot + 1, last_dot - prev_dot - 1);
 
         LoraAttachment att;
         att.lora_a = upload_f32_to_bf16(pair.lora_a, pair.r, pair.in_features);
@@ -204,7 +210,7 @@ bool Qwen3Bnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& a
             att.output_rows = H;
             std::vector<LoraAttachment> tmp;
             tmp.push_back(std::move(att));
-            layers_[layer_idx].o_proj.set_lora(std::move(tmp));
+            layers_[layer_idx].o_proj.SetLora(std::move(tmp));
         } else if (target == "gate_proj") {
             att.output_offset = 0;
             att.output_rows = FF;
@@ -218,38 +224,38 @@ bool Qwen3Bnb4Backend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& a
             att.output_rows = H;
             std::vector<LoraAttachment> tmp;
             tmp.push_back(std::move(att));
-            layers_[layer_idx].down_proj.set_lora(std::move(tmp));
+            layers_[layer_idx].down_proj.SetLora(std::move(tmp));
         }
     }
 
     // Set fused attachments on qkv_proj and gate_up_proj
     for (int i = 0; i < num_layers; ++i) {
         if (!qkv_attachments[i].empty()) {
-            layers_[i].qkv_proj.set_lora(std::move(qkv_attachments[i]));
+            layers_[i].qkv_proj.SetLora(std::move(qkv_attachments[i]));
         }
         if (!gate_up_attachments[i].empty()) {
-            layers_[i].gate_up_proj.set_lora(std::move(gate_up_attachments[i]));
+            layers_[i].gate_up_proj.SetLora(std::move(gate_up_attachments[i]));
         }
     }
 
-    AILA_LOG_INFO("[Qwen3Bnb4] LoRA adapter applied: r=%d alpha=%d scaling=%.2f",
+    AILA_LOG_INFO("[Qwen3] LoRA adapter applied: r=%d alpha=%d scaling=%.2f",
                   adapter.config.r, adapter.config.lora_alpha, adapter.config.scaling);
     if (error_message) *error_message = "";
     return true;
 }
 
-void Qwen3Bnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
+void Qwen3Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     if (seq_len <= runtime_seq_capacity_) return;
 
     // Another Session may have just submitted work using these allocations.
     // Tensor replacement frees USM immediately, so growth must drain first.
     if (buf_.hidden.valid()) ctx.synchronize();
 
-    int H = hidden_size_;
+    const int H = hidden_size_;
     // Decode batches contain independent rows: B may exceed a very small
     // per-Session context capacity. Existing single-sequence calls have
     // already validated seq_len <= max_seq_len_, so their capacity is intact.
-    int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
+    const int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
 
     buf_.hidden   = Tensor::allocate(ctx, {(int64_t)new_cap, H});
     buf_.normed   = Tensor::allocate(ctx, {(int64_t)new_cap, H});
@@ -266,24 +272,24 @@ void Qwen3Bnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     buf_.up       = Tensor::allocate(ctx, {(int64_t)new_cap, (int64_t)projection_capacity});
 
     runtime_seq_capacity_ = new_cap;
-    AILA_LOG_INFO("[Qwen3Bnb4] Runtime buffers resized: seq_cap=%d", runtime_seq_capacity_);
+    AILA_LOG_INFO("[Qwen3] Runtime buffers resized: seq_cap=%d", runtime_seq_capacity_);
 }
 
-void Qwen3Bnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
+void Qwen3Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
     if (seq_len <= prefill_scores_capacity_) return;
 
     if (buf_.scores.valid()) ctx.synchronize();
 
-    int new_cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
+    const int new_cap = std::min(max_seq_len_, round_up_seq(seq_len, 64));
     buf_.scores = Tensor::allocate(ctx,
         {(int64_t)cfg_.num_attention_heads, (int64_t)new_cap, (int64_t)new_cap},
         aila::DType::f32);
 
     prefill_scores_capacity_ = new_cap;
-    AILA_LOG_INFO("[Qwen3Bnb4] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
+    AILA_LOG_INFO("[Qwen3] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
 }
 
-void Qwen3Bnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len) {
+void Qwen3Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len) {
     if (seq_len <= incr_prefill_seq_cap_ && total_len <= incr_prefill_total_cap_) return;
 
     if (buf_.incr_scores.valid()) ctx.synchronize();
@@ -299,32 +305,32 @@ void Qwen3Bnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int
 
     incr_prefill_seq_cap_ = new_seq_cap;
     incr_prefill_total_cap_ = new_total_cap;
-    AILA_LOG_INFO("[Qwen3Bnb4] Incremental prefill score buffer resized: seq_cap=%d, total_cap=%d",
+    AILA_LOG_INFO("[Qwen3] Incremental prefill score buffer resized: seq_cap=%d, total_cap=%d",
                   incr_prefill_seq_cap_, incr_prefill_total_cap_);
 }
 
-bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
-                             int max_seq_len, std::string* error_message) {
+bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+                        int max_seq_len, std::string* error_message) {
     if (explicitSessionsCreated_) {
         if (error_message) {
-            *error_message = "Qwen3Bnb4Backend: cannot reload a model after explicit sessions have been created";
+            *error_message = "Qwen3Backend: cannot reload a model after explicit sessions have been created";
         }
         return false;
     }
     if (spec.family != ModelFamily::Qwen3Dense) {
-        if (error_message) *error_message = "Qwen3Bnb4Backend: invalid model family";
+        if (error_message) *error_message = "Qwen3Backend: invalid model family";
         return false;
     }
-    if (!spec.is_bitsandbytes_4bit()) {
-        if (error_message) *error_message = "Qwen3Bnb4Backend: model is not a bitsandbytes 4-bit checkpoint";
+    if (spec.is_quantized() && !spec.is_bitsandbytes_4bit()) {
+        if (error_message) *error_message = "Qwen3Backend: unsupported quantization format";
         return false;
     }
     if (max_seq_len <= 0) {
-        if (error_message) *error_message = "Qwen3Bnb4Backend: max_seq_len must be positive";
+        if (error_message) *error_message = "Qwen3Backend: max_seq_len must be positive";
         return false;
     }
     if (spec.qwen3.num_hidden_layers <= 0) {
-        if (error_message) *error_message = "Qwen3Bnb4Backend: model must contain at least one decoder layer";
+        if (error_message) *error_message = "Qwen3Backend: model must contain at least one decoder layer";
         return false;
     }
 
@@ -337,7 +343,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     decoderPlan_.reset();
     layers_.clear();
     fused_weights_.clear();
-    linear_scratch_ = Bnb4BitLinearScratch();
+    linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
     decodeBatchLogitsView_ = Tensor();
     buf_ = Buffers();
@@ -347,6 +353,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     incr_prefill_total_cap_ = 0;
     embed_weight_ = nullptr;
     final_norm_weight_ = nullptr;
+    is_nf4_ = spec.is_bitsandbytes_4bit();
     context_ = &ctx;
 
     cfg_ = spec.qwen3;
@@ -360,8 +367,8 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
     auto transpose_weight = [&](const std::string& name) -> Tensor* {
         Tensor& src = weights.get(name);
-        int64_t out_f = src.shape(0);
-        int64_t in_f = src.shape(1);
+        const int64_t out_f = src.shape(0);
+        const int64_t in_f = src.shape(1);
         Tensor dst = Tensor::allocate(ctx, {in_f, out_f}, src.dtype());
         ops::transpose(ctx, src, dst);
         ctx.synchronize();
@@ -381,14 +388,14 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
         erase_weight(name + ".nested_absmax.bitsandbytes__nf4");
         erase_weight(name + ".nested_quant_map.bitsandbytes__nf4");
     };
-    auto init_quant_linear = [&](const std::string& name, Bnb4BitLinear& linear) -> bool {
+    auto init_quant_proj = [&](const std::string& name, Projection& proj) -> bool {
         Bnb4BitWeightRef ref;
         std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
         }
-        if (!linear.init(ctx, ref, &local_error)) {
+        if (!proj.InitNf4(ctx, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
         }
@@ -396,10 +403,10 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     };
 
     auto fuse_two_cols = [&](Tensor& a, Tensor& b) {
-        int64_t rows = a.shape(0);
-        int64_t a_cols = a.shape(1);
-        int64_t b_cols = b.shape(1);
-        int64_t total_cols = a_cols + b_cols;
+        const int64_t rows = a.shape(0);
+        const int64_t a_cols = a.shape(1);
+        const int64_t b_cols = b.shape(1);
+        const int64_t total_cols = a_cols + b_cols;
 
         Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
         bf16* a_ptr = static_cast<bf16*>(a.data());
@@ -408,13 +415,13 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
         ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
             [=](sycl::id<2> idx) {
-                int r = idx[0];
-                int cidx = idx[1];
-                int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
+                const int r = static_cast<int>(idx[0]);
+                const int cidx = static_cast<int>(idx[1]);
+                const int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
                 if (cidx < a_cols) {
                     o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
                 } else {
-                    int bc = cidx - static_cast<int>(a_cols);
+                    const int bc = cidx - static_cast<int>(a_cols);
                     o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
                 }
             });
@@ -422,11 +429,11 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
     };
 
     auto fuse_three_cols = [&](Tensor& a, Tensor& b, Tensor& c) {
-        int64_t rows = a.shape(0);
-        int64_t a_cols = a.shape(1);
-        int64_t b_cols = b.shape(1);
-        int64_t c_cols = c.shape(1);
-        int64_t total_cols = a_cols + b_cols + c_cols;
+        const int64_t rows = a.shape(0);
+        const int64_t a_cols = a.shape(1);
+        const int64_t b_cols = b.shape(1);
+        const int64_t c_cols = c.shape(1);
+        const int64_t total_cols = a_cols + b_cols + c_cols;
 
         Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
         bf16* a_ptr = static_cast<bf16*>(a.data());
@@ -436,16 +443,16 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
         ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
             [=](sycl::id<2> idx) {
-                int r = idx[0];
-                int cidx = idx[1];
-                int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
+                const int r = static_cast<int>(idx[0]);
+                const int cidx = static_cast<int>(idx[1]);
+                const int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
                 if (cidx < a_cols) {
                     o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
                 } else if (cidx < a_cols + b_cols) {
-                    int bc = cidx - static_cast<int>(a_cols);
+                    const int bc = cidx - static_cast<int>(a_cols);
                     o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
                 } else {
-                    int cc = cidx - static_cast<int>(a_cols + b_cols);
+                    const int cc = cidx - static_cast<int>(a_cols + b_cols);
                     o_ptr[out_idx] = c_ptr[static_cast<int64_t>(r) * c_cols + cc];
                 }
             });
@@ -454,7 +461,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
     // --- Embedding ---
     embed_weight_ = &weights.get("model.embed_tokens.weight");
-    AILA_LOG_INFO("[Qwen3Bnb4] embed_tokens loaded");
+    AILA_LOG_INFO("[Qwen3] embed_tokens loaded (%s)", is_nf4_ ? "nf4" : "bf16");
 
     // --- Layers ---
     layers_.resize(cfg_.num_hidden_layers);
@@ -462,58 +469,105 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
-        std::string prefix = "model.layers." + std::to_string(i) + ".";
+        const std::string prefix = "model.layers." + std::to_string(i) + ".";
         std::vector<std::string> weights_to_erase;
 
         // Qwen3 uses direct RMSNorm weights (not plus-one like Qwen3.5).
         layer.input_ln_weight = &weights.get(prefix + "input_layernorm.weight");
         layer.post_attn_ln_weight = &weights.get(prefix + "post_attention_layernorm.weight");
-
-        // Fuse Q/K/V into a single Bnb4BitLinear
-        if (!init_quant_linear(prefix + "self_attn.o_proj.weight", layer.o_proj)) return false;
-
-        Bnb4BitLinear q_proj, k_proj, v_proj;
-        if (!init_quant_linear(prefix + "self_attn.q_proj.weight", q_proj) ||
-            !init_quant_linear(prefix + "self_attn.k_proj.weight", k_proj) ||
-            !init_quant_linear(prefix + "self_attn.v_proj.weight", v_proj)) {
-            return false;
-        }
-        std::string fused_qkv_error;
-        if (!layer.qkv_proj.init_fused_rows(ctx, q_proj, k_proj, v_proj, &fused_qkv_error)) {
-            if (error_message) *error_message = fused_qkv_error;
-            return false;
-        }
-        weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
-        weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
-        weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
-
         layer.q_norm_weight = &weights.get(prefix + "self_attn.q_norm.weight");
         layer.k_norm_weight = &weights.get(prefix + "self_attn.k_norm.weight");
 
-        // Fuse gate/up and init down
-        Bnb4BitLinear gate_proj, up_proj;
-        if (!init_quant_linear(prefix + "mlp.gate_proj.weight", gate_proj) ||
-            !init_quant_linear(prefix + "mlp.up_proj.weight", up_proj) ||
-            !init_quant_linear(prefix + "mlp.down_proj.weight", layer.down_proj)) {
-            return false;
-        }
-        std::string fused_gate_up_error;
-        if (!layer.gate_up_proj.init_fused_rows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
-            if (error_message) *error_message = fused_gate_up_error;
-            return false;
-        }
-        weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
-        weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+        if (is_nf4_) {
+            if (!init_quant_proj(prefix + "self_attn.o_proj.weight", layer.o_proj)) return false;
 
-        // Erase individual BNB4 tensors after fusion (keep quant_map — fused linears still reference it).
-        if (!weights_to_erase.empty()) {
-            ctx.synchronize();
-            for (const auto& name : weights_to_erase) {
-                erase_bnb_weight(name);
+            Projection q_proj, k_proj, v_proj;
+            if (!init_quant_proj(prefix + "self_attn.q_proj.weight", q_proj) ||
+                !init_quant_proj(prefix + "self_attn.k_proj.weight", k_proj) ||
+                !init_quant_proj(prefix + "self_attn.v_proj.weight", v_proj)) {
+                return false;
+            }
+            std::string fused_qkv_error;
+            if (!layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_qkv_error)) {
+                if (error_message) *error_message = fused_qkv_error;
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+
+            Projection gate_proj, up_proj;
+            if (!init_quant_proj(prefix + "mlp.gate_proj.weight", gate_proj) ||
+                !init_quant_proj(prefix + "mlp.up_proj.weight", up_proj) ||
+                !init_quant_proj(prefix + "mlp.down_proj.weight", layer.down_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            if (!layer.gate_up_proj.InitNf4FusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+
+            // Erase individual BNB4 tensors after fusion (keep quant_map — fused linears still reference it).
+            if (!weights_to_erase.empty()) {
+                ctx.synchronize();
+                for (const auto& name : weights_to_erase) {
+                    erase_bnb_weight(name);
+                }
+            }
+        } else {
+            Tensor* qw = transpose_weight(prefix + "self_attn.q_proj.weight");
+            Tensor* kw = transpose_weight(prefix + "self_attn.k_proj.weight");
+            Tensor* vw = transpose_weight(prefix + "self_attn.v_proj.weight");
+            fused_weights_.push_back(fuse_three_cols(*qw, *kw, *vw));
+            if (!layer.qkv_proj.InitBf16(ctx, fused_weights_.back(),
+                                         hidden_size_, fused_qkv_dim_,
+                                         /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3Backend: failed to initialize BF16 qkv_proj";
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+
+            Tensor* ow = transpose_weight(prefix + "self_attn.o_proj.weight");
+            if (!layer.o_proj.InitBf16(ctx, *ow, q_dim_, hidden_size_,
+                                       /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3Backend: failed to initialize BF16 o_proj";
+                return false;
+            }
+
+            Tensor* gw = transpose_weight(prefix + "mlp.gate_proj.weight");
+            Tensor* uw = transpose_weight(prefix + "mlp.up_proj.weight");
+            fused_weights_.push_back(fuse_two_cols(*gw, *uw));
+            if (!layer.gate_up_proj.InitBf16(ctx, fused_weights_.back(),
+                                             hidden_size_, 2 * ff_dim_,
+                                             /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3Backend: failed to initialize BF16 gate_up_proj";
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+
+            Tensor* dw = transpose_weight(prefix + "mlp.down_proj.weight");
+            if (!layer.down_proj.InitBf16(ctx, *dw, ff_dim_, hidden_size_,
+                                          /*preprocessed=*/true, /*prepare_gemv=*/true)) {
+                if (error_message) *error_message = "Qwen3Backend: failed to initialize BF16 down_proj";
+                return false;
+            }
+
+            if (!weights_to_erase.empty()) {
+                ctx.synchronize();
+                for (const auto& name : weights_to_erase) {
+                    erase_weight(name);
+                }
             }
         }
     }
-    AILA_LOG_INFO("[Qwen3Bnb4] %d transformer layers loaded", cfg_.num_hidden_layers);
+    AILA_LOG_INFO("[Qwen3] %d transformer layers loaded (%s)",
+                  cfg_.num_hidden_layers, is_nf4_ ? "nf4" : "bf16");
 
     // --- Final norm ---
     final_norm_weight_ = &weights.get("model.norm.weight");
@@ -524,7 +578,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
         weights.get("lm_head.weight").dtype() != aila::DType::u8) {
         Tensor* lm_w = transpose_weight("lm_head.weight");
         lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
-        AILA_LOG_INFO("[Qwen3Bnb4] lm_head loaded (standalone dense)");
+        AILA_LOG_INFO("[Qwen3] lm_head loaded (standalone dense)");
     } else {
         // Tied: transpose copy of embed_weight_
         Tensor& src = *embed_weight_;
@@ -533,7 +587,7 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
         ctx.synchronize();
         weights.put("lm_head.weight_preprocessed", std::move(dst));
         lm_head_.init(ctx, weights.get("lm_head.weight_preprocessed"), hidden_size_, cfg_.vocab_size, true);
-        AILA_LOG_INFO("[Qwen3Bnb4] lm_head (tied, preprocessed copy)");
+        AILA_LOG_INFO("[Qwen3] lm_head (tied, preprocessed copy)");
     }
 
     // --- Runtime buffers (lazy grow) ---
@@ -575,11 +629,11 @@ bool Qwen3Bnb4Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec
 
     BuildDecoderPlan();
     sessionOwner_ = std::make_shared<const SessionOwner>();
-    AILA_LOG_INFO("[Qwen3Bnb4] Model fully loaded and initialized");
+    AILA_LOG_INFO("[Qwen3] Model fully loaded and initialized (%s)", is_nf4_ ? "nf4" : "bf16");
     return true;
 }
 
-void Qwen3Bnb4Backend::BuildDecoderPlan() {
+void Qwen3Backend::BuildDecoderPlan() {
     auto plan = std::make_unique<DecoderPlan>();
     plan->initialNormWeight = layers_.front().input_ln_weight;
     plan->layers.reserve(layers_.size());
@@ -593,8 +647,8 @@ void Qwen3Bnb4Backend::BuildDecoderPlan() {
     decoderPlan_ = std::move(plan);
 }
 
-void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
-                                    const LayerExecution& execution) {
+void Qwen3Backend::ExecuteLayer(const LayerPlan& plan,
+                                const LayerExecution& execution) {
     auto& ctx = execution.context;
     auto& buf = execution.buffers;
     auto& linearScratch = execution.linearScratch;
@@ -613,9 +667,8 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     // Entry: hidden carries the residual stream; normed is this layer's
     // normalized input. Exit: normed is prepared for the next layer / LM head.
     if (decode) {
-        // Decode path: fused QKV projection via Bnb4BitLinear.
         time_stage(ProfileStage::FullQkvProj, [&] {
-            layer.qkv_proj.forward(ctx, linearScratch, buf.normed, buf.qkv, 1);
+            layer.qkv_proj.Forward(ctx, linearScratch, buf.normed, buf.qkv, 1);
         });
         bf16* qkv_ptr = static_cast<bf16*>(buf.qkv.data());
         q_decode_view = Tensor::view(ctx, qkv_ptr, {1, (int64_t)QD});
@@ -633,7 +686,7 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
         });
     } else {
         time_stage(ProfileStage::FullQkvProj, [&] {
-            layer.qkv_proj.forward(ctx, linearScratch, buf.normed, buf.qkv, seq_len);
+            layer.qkv_proj.Forward(ctx, linearScratch, buf.normed, buf.qkv, seq_len);
         });
         time_stage(ProfileStage::FullSplit, [&] {
             ops::split_qkv(ctx, buf.qkv, buf.q, buf.k, buf.v, seq_len, QD, KVD);
@@ -688,7 +741,7 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     });
 
     time_stage(ProfileStage::OProj, [&] {
-        layer.o_proj.forward(ctx, linearScratch, buf.attn_out, buf.gate, seq_len);
+        layer.o_proj.Forward(ctx, linearScratch, buf.attn_out, buf.gate, seq_len);
     });
 
     time_stage(ProfileStage::PostAttnNorm, [&] {
@@ -700,29 +753,40 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     if (decode) {
         bool fused_ok = false;
         time_stage(ProfileStage::FfnProj, [&] {
-            fused_ok = Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
-                ctx, layer.gate_up_proj, buf.normed, buf.gate, FF);
+            fused_ok = layer.gate_up_proj.TryForwardSwiGLU(
+                ctx, buf.normed, buf.gate, FF, 1);
         });
-        if (!fused_ok) {
+        if (fused_ok) {
+            time_stage(ProfileStage::FfnAct, [&] {});
+        } else {
             time_stage(ProfileStage::FfnProj, [&] {
-                layer.gate_up_proj.forward(ctx, linearScratch, buf.normed, buf.gate_up, 1);
+                layer.gate_up_proj.Forward(ctx, linearScratch, buf.normed, buf.gate_up, 1);
             });
             time_stage(ProfileStage::FfnAct, [&] {
                 ops::fused_gate_up_swiglu(ctx, buf.gate_up, buf.gate, FF);
             });
         }
     } else {
+        bool fused_ok = false;
         time_stage(ProfileStage::FfnProj, [&] {
-            layer.gate_up_proj.forward(ctx, linearScratch, buf.normed, buf.gate_up, seq_len);
+            fused_ok = layer.gate_up_proj.TryForwardSwiGLU(
+                ctx, buf.normed, buf.gate, FF, seq_len);
         });
-        time_stage(ProfileStage::FfnAct, [&] {
-            ops::split_gate_up(ctx, buf.gate_up, buf.gate, buf.up, seq_len, FF);
-            ops::swiglu(ctx, buf.gate, buf.up, buf.gate, seq_len * FF);
-        });
+        if (fused_ok) {
+            time_stage(ProfileStage::FfnAct, [&] {});
+        } else {
+            time_stage(ProfileStage::FfnProj, [&] {
+                layer.gate_up_proj.Forward(ctx, linearScratch, buf.normed, buf.gate_up, seq_len);
+            });
+            time_stage(ProfileStage::FfnAct, [&] {
+                ops::split_gate_up(ctx, buf.gate_up, buf.gate, buf.up, seq_len, FF);
+                ops::swiglu(ctx, buf.gate, buf.up, buf.gate, seq_len * FF);
+            });
+        }
     }
 
     time_stage(ProfileStage::DownProj, [&] {
-        layer.down_proj.forward(ctx, linearScratch, buf.gate, buf.up, seq_len);
+        layer.down_proj.Forward(ctx, linearScratch, buf.gate, buf.up, seq_len);
     });
 
     time_stage(ProfileStage::PostMlpNorm, [&] {
@@ -732,46 +796,46 @@ void Qwen3Bnb4Backend::ExecuteLayer(const LayerPlan& plan,
     });
 }
 
-Tensor& Qwen3Bnb4Backend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
+Tensor& Qwen3Backend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
     if (seq_len <= 0 || !token_ids_device) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::forward: token IDs must be non-null and seq_len positive");
+        throw std::invalid_argument("Qwen3Backend::forward: token IDs must be non-null and seq_len positive");
     }
     if (!defaultSession_) defaultSession_ = CreateSessionImpl(ctx);
     return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
 }
 
-bool Qwen3Bnb4Backend::SupportsDecodeBatch() const noexcept {
+bool Qwen3Backend::SupportsDecodeBatch() const noexcept {
     static const bool profile = aila::env::read_flag("AILA_PROFILE_Q3_DECODE", false);
     return decoderPlan_ && !profile;
 }
 
-Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
+Tensor& Qwen3Backend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
     if (sessions.empty() || sessions.size() > 4) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: batch size must be 1..4");
+        throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: batch size must be 1..4");
     }
     if (!deviceTokenIds) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: token IDs must be non-null");
+        throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: token IDs must be non-null");
     }
     if (&ctx != context_) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
+        throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: context does not match the loaded model");
     }
 
     const int batchSize = static_cast<int>(sessions.size());
     std::array<int, 4> positions{};
     for (int row = 0; row < batchSize; ++row) {
         if (!sessions[row]) {
-            throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: Session must be non-null");
+            throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: Session must be non-null");
         }
         ValidateSession(*sessions[row]);
         for (int earlier = 0; earlier < row; ++earlier) {
             if (sessions[earlier] == sessions[row]) {
-                throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: duplicate Session");
+                throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: duplicate Session");
             }
         }
         positions[row] = sessions[row]->CurrentLength();
         if (positions[row] >= sessions[row]->Capacity()) {
-            throw std::invalid_argument("Qwen3Bnb4Backend::ForwardDecodeBatch: context window exceeded");
+            throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: context window exceeded");
         }
     }
     if (batchSize == 1) {
@@ -844,15 +908,15 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
 
         layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out, buf_.gate, batchSize);
         add_normalize_rows(buf_.hidden, buf_.gate, *layer.post_attn_ln_weight, buf_.normed);
-        // Multi-row fused NF4 gate+up+SwiGLU reuses weight reads once across
-        // all batch rows while keeping each row's exact B1 FMA/SiLU arithmetic.
-        if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
-                ctx, layer.gate_up_proj, buf_.normed, buf_.gate, ff_dim_, batchSize)) {
+        // Multi-row fused gate+up+SwiGLU reuses weight reads once across
+        // all batch rows (NF4) while falling back cleanly for BF16/LoRA.
+        if (!layer.gate_up_proj.TryForwardSwiGLU(
+                ctx, buf_.normed, buf_.gate, ff_dim_, batchSize)) {
             for (int row = 0; row < batchSize; ++row) {
                 auto normalized = row_view(buf_.normed, row, hidden_size_);
                 auto gate = row_view(buf_.gate, row, ff_dim_);
                 auto gateUp = row_view(buf_.gate_up, row, 2 * ff_dim_);
-                layer.gate_up_proj.forward(ctx, linear_scratch_, normalized, gateUp, 1);
+                layer.gate_up_proj.Forward(ctx, linear_scratch_, normalized, gateUp, 1);
                 ops::fused_gate_up_swiglu(ctx, gateUp, gate, ff_dim_);
             }
         }
@@ -869,24 +933,24 @@ Tensor& Qwen3Bnb4Backend::ForwardDecodeBatch(
     return decodeBatchLogitsView_;
 }
 
-Tensor& Qwen3Bnb4Backend::Forward(Context& ctx, Session& session,
-                                const int* token_ids_device, int seq_len) {
+Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
+                              const int* token_ids_device, int seq_len) {
     ValidateSession(session);
     if (&ctx != context_) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::Forward: context does not match the loaded model");
+        throw std::invalid_argument("Qwen3Backend::Forward: context does not match the loaded model");
     }
     if (seq_len <= 0) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::Forward: seq_len must be positive");
+        throw std::invalid_argument("Qwen3Backend::Forward: seq_len must be positive");
     }
     if (!token_ids_device) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::Forward: token IDs must be non-null");
+        throw std::invalid_argument("Qwen3Backend::Forward: token IDs must be non-null");
     }
 
     auto& kvCache = session.cache_;
     const int start_pos = kvCache.current_length();
     // Subtract before adding to reject oversized counts without signed overflow.
     if (seq_len > session.Capacity() - start_pos) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::Forward: context window exceeded (start_pos=" +
+        throw std::invalid_argument("Qwen3Backend::Forward: context window exceeded (start_pos=" +
                                     std::to_string(start_pos) + ", seq_len=" +
                                     std::to_string(seq_len) + ", capacity=" +
                                     std::to_string(session.Capacity()) + ")");
@@ -898,15 +962,15 @@ Tensor& Qwen3Bnb4Backend::Forward(Context& ctx, Session& session,
     static const int s_decode_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q3_DECODE_EVERY", 32));
     static const int s_prefill_every = std::max(1, aila::env::read_int_raw("AILA_PROFILE_Q3_PREFILL_EVERY", 1));
     static const bool s_profile_host_only = aila::env::read_flag("AILA_PROFILE_Q3_HOST_ONLY", false);
-    bool profile_decode = (seq_len == 1) && s_profile_decode;
-    bool profile_prefill = (seq_len > 1) && s_profile_prefill;
-    int profile_every = profile_decode ? s_decode_every : s_prefill_every;
-    bool profile_enabled = profile_decode || profile_prefill;
+    const bool profile_decode = (seq_len == 1) && s_profile_decode;
+    const bool profile_prefill = (seq_len > 1) && s_profile_prefill;
+    const int profile_every = profile_decode ? s_decode_every : s_prefill_every;
+    const bool profile_enabled = profile_decode || profile_prefill;
     std::array<double, static_cast<size_t>(ProfileStage::Count)> stage_ms{};
-    bool profile_host_only = profile_enabled && s_profile_host_only;
+    const bool profile_host_only = profile_enabled && s_profile_host_only;
     const StageProfiler time_stage{ctx, stage_ms, profile_enabled, profile_host_only};
 
-    int H = hidden_size_;
+    const int H = hidden_size_;
     ensure_runtime_buffers(ctx, seq_len);
     if (seq_len > 1) {
         if (start_pos == 0) {
@@ -994,11 +1058,11 @@ Tensor& Qwen3Bnb4Backend::Forward(Context& ctx, Session& session,
     return buf_.logits;
 }
 
-void Qwen3Bnb4Backend::reset() {
+void Qwen3Backend::reset() {
     if (defaultSession_) Reset(*defaultSession_);
 }
 
-bool Qwen3Bnb4Backend::truncate_kv_cache(int new_len) {
+bool Qwen3Backend::truncate_kv_cache(int new_len) {
     if (new_len < 0) return false;
     // Keep the legacy no-op behavior when asked to truncate beyond the end.
     if (defaultSession_ && new_len < defaultSession_->CurrentLength()) {
@@ -1007,15 +1071,15 @@ bool Qwen3Bnb4Backend::truncate_kv_cache(int new_len) {
     return true;
 }
 
-void Qwen3Bnb4Backend::Reset(Session& session) {
+void Qwen3Backend::Reset(Session& session) {
     ValidateSession(session);
     session.cache_.reset();
 }
 
-int Qwen3Bnb4Backend::Truncate(Session& session, int newLength) {
+int Qwen3Backend::Truncate(Session& session, int newLength) {
     ValidateSession(session);
     if (newLength < 0 || newLength > session.CurrentLength()) {
-        throw std::invalid_argument("Qwen3Bnb4Backend::Truncate: length must be between zero and the current length");
+        throw std::invalid_argument("Qwen3Backend::Truncate: length must be between zero and the current length");
     }
     session.cache_.truncate(newLength);
     return session.CurrentLength();
