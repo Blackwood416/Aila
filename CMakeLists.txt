@@ -229,6 +229,7 @@ set(CORE_OPS_SOURCES
     src/lora/LoraLoader.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
+    src/ops/Projection.cpp
     src/ops/NormOps.cpp
     src/ops/AttentionOps.cpp
     src/ops/ElementwiseOps.cpp
@@ -1359,6 +1360,17 @@ target_include_directories(AilaYolo26ModelSpecTests PRIVATE
 target_link_libraries(AilaYolo26ModelSpecTests PRIVATE simdjson)
 add_test(NAME AilaYolo26ModelSpecTests COMMAND AilaYolo26ModelSpecTests)
 set_tests_properties(AilaYolo26ModelSpecTests PROPERTIES LABELS "cpu;modelspec;vision" TIMEOUT 30)
+
+add_executable(AilaProjectionTests tests/ops/ProjectionTests.cpp)
+target_compile_definitions(AilaProjectionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaProjectionTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaProjectionTests PRIVATE AilaCoreOps)
+add_test(NAME AilaProjectionTests COMMAND AilaProjectionTests)
+set_tests_properties(AilaProjectionTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaEnvUtilsTests tests/utils/EnvUtilsTests.cpp)
 target_compile_definitions(AilaEnvUtilsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

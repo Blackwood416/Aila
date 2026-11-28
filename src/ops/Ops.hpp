@@ -109,6 +109,10 @@ public:
                                 Tensor& output, int seq_len);
 
     Tensor* weight() const { return weight_; }
+    int in_features() const { return in_features_; }
+    int out_features() const { return out_features_; }
+    bool preprocessed() const { return preprocessed_; }
+    const Tensor& gemv_weight() const { return gemv_weight_; }
 
 private:
     Tensor* weight_ = nullptr;

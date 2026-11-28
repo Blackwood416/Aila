@@ -56,8 +56,48 @@ struct Bnb4BitLinearScratch {
 class Bnb4BitLinear {
 public:
     Bnb4BitLinear() = default;
-    Bnb4BitLinear(Bnb4BitLinear&& other) noexcept = default;
-    Bnb4BitLinear& operator=(Bnb4BitLinear&& other) noexcept = default;
+    Bnb4BitLinear(Bnb4BitLinear&& other) noexcept
+        : weight_(std::move(other.weight_)),
+          owned_packed_weight_(std::move(other.owned_packed_weight_)),
+          absmax_f32_(std::move(other.absmax_f32_)),
+          in_features_(other.in_features_),
+          out_features_(other.out_features_),
+          allow_dense_xmx_(other.allow_dense_xmx_),
+          force_dense_xmx_(other.force_dense_xmx_),
+          allow_async_dequant_(other.allow_async_dequant_),
+          direct_prefill_io_(other.direct_prefill_io_),
+          lora_attachments_(std::move(other.lora_attachments_)),
+          lora_scratch_(std::move(other.lora_scratch_)) {
+        if (weight_.packed_weight == &other.owned_packed_weight_) {
+            weight_.packed_weight = &owned_packed_weight_;
+        }
+        other.weight_.packed_weight = nullptr;
+        other.in_features_ = 0;
+        other.out_features_ = 0;
+    }
+    Bnb4BitLinear& operator=(Bnb4BitLinear&& other) noexcept {
+        if (this != &other) {
+            const bool owns_packed = (other.weight_.packed_weight == &other.owned_packed_weight_);
+            weight_ = std::move(other.weight_);
+            owned_packed_weight_ = std::move(other.owned_packed_weight_);
+            absmax_f32_ = std::move(other.absmax_f32_);
+            in_features_ = other.in_features_;
+            out_features_ = other.out_features_;
+            allow_dense_xmx_ = other.allow_dense_xmx_;
+            force_dense_xmx_ = other.force_dense_xmx_;
+            allow_async_dequant_ = other.allow_async_dequant_;
+            direct_prefill_io_ = other.direct_prefill_io_;
+            lora_attachments_ = std::move(other.lora_attachments_);
+            lora_scratch_ = std::move(other.lora_scratch_);
+            if (owns_packed) {
+                weight_.packed_weight = &owned_packed_weight_;
+            }
+            other.weight_.packed_weight = nullptr;
+            other.in_features_ = 0;
+            other.out_features_ = 0;
+        }
+        return *this;
+    }
     Bnb4BitLinear(const Bnb4BitLinear&) = delete;
     Bnb4BitLinear& operator=(const Bnb4BitLinear&) = delete;
 
