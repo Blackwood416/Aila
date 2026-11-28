@@ -1,5 +1,4 @@
-#include "models/Qwen35HybridBnb4Backend.hpp"
-#include "models/Qwen35HybridTextBackend.hpp"
+#include "models/Qwen35HybridBackend.hpp"
 #include "utils/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
@@ -69,10 +68,11 @@ int InputToken(int sequence, int step) {
     return 2000 + sequence * 97 + step * 13;
 }
 
-template <typename Backend>
+template <bool ExpectNf4>
 class Fixture {
 public:
-    using Session = typename Backend::Session;
+    using Backend = Qwen35HybridBackend;
+    using Session = Backend::Session;
     Fixture(Context& context, const std::string& modelDirectory, int capacity = Capacity)
         : context(context), capacity(capacity), drain{context} {
         Expect(capacity > 0, "Fixture capacity must be positive");
@@ -81,7 +81,7 @@ public:
         Expect(aila::modelspec::load_from_dir(modelDirectory, spec, &error),
                "Could not read model specification: " + error);
         Expect(spec.family == ModelFamily::Qwen35Hybrid &&
-                   spec.is_bitsandbytes_4bit() == std::is_same_v<Backend, Qwen35HybridBnb4Backend>,
+                   spec.is_bitsandbytes_4bit() == ExpectNf4,
                "The fixture requires weights matching its selected Hybrid backend");
         weights = LoadModelWeightsFromDir(modelDirectory, context);
         Expect(backend.load(context, weights, spec, capacity, &error),
@@ -192,8 +192,8 @@ void Compare(const Logits& actual, const Logits& expected, const std::string& la
            label + ": batch logits failed the fixed numerical contract");
 }
 
-template <typename Backend>
-std::array<Trace, 4> CaptureIndependentReferences(Fixture<Backend>& fixture) {
+template <bool ExpectNf4>
+std::array<Trace, 4> CaptureIndependentReferences(Fixture<ExpectNf4>& fixture) {
     std::array<Trace, 4> references;
     for (int sequence = 0; sequence < 4; ++sequence) {
         auto session = fixture.Create(sequence, PrefixLengths[sequence]);
@@ -205,9 +205,9 @@ std::array<Trace, 4> CaptureIndependentReferences(Fixture<Backend>& fixture) {
     return references;
 }
 
-template <typename Backend>
-void CheckFixedBatchSize(Fixture<Backend>& fixture, const std::array<Trace, 4>& references, int batchSize) {
-    using Session = typename Backend::Session;
+template <bool ExpectNf4>
+void CheckFixedBatchSize(Fixture<ExpectNf4>& fixture, const std::array<Trace, 4>& references, int batchSize) {
+    using Session = typename Fixture<ExpectNf4>::Session;
     if (batchSize == 1) {
         for (int sequence = 0; sequence < 4; ++sequence) {
             auto session = fixture.Create(sequence, PrefixLengths[sequence]);
@@ -242,9 +242,9 @@ void CheckFixedBatchSize(Fixture<Backend>& fixture, const std::array<Trace, 4>& 
     }
 }
 
-template <typename Backend>
-Trace CaptureDynamicMembers(Fixture<Backend>& fixture, bool batched) {
-    using Session = typename Backend::Session;
+template <bool ExpectNf4>
+Trace CaptureDynamicMembers(Fixture<ExpectNf4>& fixture, bool batched) {
+    using Session = typename Fixture<ExpectNf4>::Session;
     const std::vector<std::vector<int>> membership{
         {0, 1, 2, 3}, {3, 1, 0}, {2, 0}, {1, 3, 2, 0},
         {2}, {3, 2}, {0, 1, 2}, {1, 0, 3, 2}
@@ -288,9 +288,9 @@ Trace CaptureDynamicMembers(Fixture<Backend>& fixture, bool batched) {
     return result;
 }
 
-template <typename Backend>
-void CheckRejectedGroups(Fixture<Backend>& fixture) {
-    using Session = typename Backend::Session;
+template <bool ExpectNf4>
+void CheckRejectedGroups(Fixture<ExpectNf4>& fixture) {
+    using Session = typename Fixture<ExpectNf4>::Session;
     auto first = fixture.Create(0, 3);
     auto second = fixture.Create(1, 7);
     auto full = fixture.Create(2, Capacity);
@@ -329,14 +329,14 @@ void CheckRejectedGroups(Fixture<Backend>& fixture) {
 // Batched decode over prefixes that reach the exact-partial-merge threshold.
 // The oracle is again an independent single-sequence Session, so a row can only
 // pass if the multi-row merge reproduces the single-row kernel exactly.
-template <typename Backend>
+template <bool ExpectNf4>
 void CheckLongContextMerged(Context& context, const std::string& modelDirectory) {
-    using Session = typename Backend::Session;
+    using Session = typename Fixture<ExpectNf4>::Session;
     constexpr int LongCapacity = 2176;
     constexpr std::array<int, 4> Prefixes{2100, 2105, 2110, 2115};
     constexpr int LongSteps = 3;
     std::cout << "[RUN] long_context capacity=" << LongCapacity << "\n";
-    Fixture<Backend> fixture(context, modelDirectory, LongCapacity);
+    Fixture<ExpectNf4> fixture(context, modelDirectory, LongCapacity);
     std::array<std::array<Logits, LongSteps>, 4> references;
     {
         for (int sequence = 0; sequence < 4; ++sequence) {
@@ -369,11 +369,11 @@ void CheckLongContextMerged(Context& context, const std::string& modelDirectory)
     std::cout << "[PASS] long_context all rows past the exact-merge threshold\n";
 }
 
-template <typename Backend>
+template <bool ExpectNf4>
 void CheckSmallCapacity(Context& context, const std::string& modelDirectory) {
-    using Session = typename Backend::Session;
+    using Session = typename Fixture<ExpectNf4>::Session;
     std::cout << "[RUN] small_capacity context=1 B=4\n";
-    Fixture<Backend> fixture(context, modelDirectory, 1);
+    Fixture<ExpectNf4> fixture(context, modelDirectory, 1);
     Trace references;
     Tokens tokens;
     for (int row = 0; row < 4; ++row) {
@@ -425,9 +425,9 @@ void CheckSmallCapacity(Context& context, const std::string& modelDirectory) {
     std::cout << "[PASS] capacity=1 B=4 complete, full-final-row rejection and reset replay\n";
 }
 
-template <typename Backend>
-void CheckSnapshotReplay(Fixture<Backend>& fixture) {
-    using Session = typename Backend::Session;
+template <bool ExpectNf4>
+void CheckSnapshotReplay(Fixture<ExpectNf4>& fixture) {
+    using Session = typename Fixture<ExpectNf4>::Session;
     ScopedSnapshotStep snapshotStep(4);
     constexpr std::array<int, 2> prefixLengths{3, 7};
     std::array<std::unique_ptr<Session>, 2> sessions;
@@ -473,10 +473,10 @@ void CheckSnapshotReplay(Fixture<Backend>& fixture) {
     std::cout << "[PASS] snapshot replay B=2 max_snapshots=1 step=4 restored=4,8 replay=bitwise eviction=reset\n";
 }
 
-template <typename Backend>
+template <bool ExpectNf4>
 void Run(Context& context, const std::string& modelDirectory) {
     {
-        Fixture<Backend> fixture(context, modelDirectory);
+        Fixture<ExpectNf4> fixture(context, modelDirectory);
         const auto references = CaptureIndependentReferences(fixture);
         for (int batchSize : {1, 2, 3, 4}) CheckFixedBatchSize(fixture, references, batchSize);
         CheckFixedBatchSize(fixture, references, 1);
@@ -489,8 +489,8 @@ void Run(Context& context, const std::string& modelDirectory) {
         CheckRejectedGroups(fixture);
         CheckSnapshotReplay(fixture);
     }
-    CheckSmallCapacity<Backend>(context, modelDirectory);
-    CheckLongContextMerged<Backend>(context, modelDirectory);
+    CheckSmallCapacity<ExpectNf4>(context, modelDirectory);
+    CheckLongContextMerged<ExpectNf4>(context, modelDirectory);
 }
 } // namespace
 
@@ -528,8 +528,8 @@ int main(int argc, char** argv) {
         Expect(device.is_gpu(), "This opt-in fixture requires a GPU device");
         std::cout << "[DEVICE] name=" << device.get_info<sycl::info::device::name>()
                   << " driver=" << device.get_info<sycl::info::device::driver_version>() << '\n';
-        if (backend == "qwen35_nf4") Run<Qwen35HybridBnb4Backend>(context, modelDirectory);
-        else Run<Qwen35HybridTextBackend>(context, modelDirectory);
+        if (backend == "qwen35_nf4") Run<true>(context, modelDirectory);
+        else Run<false>(context, modelDirectory);
         context.synchronize();
         context.release_execution_resources();
         std::cout << "[USM] device_bytes=" << context.current_allocated_bytes()

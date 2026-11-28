@@ -1,18 +1,21 @@
-#include "Qwen35HybridBnb4Backend.hpp"
-#include "HybridLayerExecutor.hpp"
+#include "Qwen35HybridBackend.hpp"
 #include "HybridDecodeBatchExecutor.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "HybridLayerExecutor.hpp"
+#include "core/AurexBridge.hpp"
+#include "memory/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
-#include <array>
+#include "profile/Profiling.hpp"
+#include "utils/EnvUtils.hpp"
 #include <algorithm>
-#include <cstdio>
-#include <cmath>
-#include <cstring>
-#include <stdexcept>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <stdexcept>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 using aila::models::ProfileStage;
@@ -20,40 +23,141 @@ using aila::models::StageProfileTotals;
 using aila::models::StageProfiler;
 
 namespace {
+
 int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
 }
 
-using ops::supports_linear_delta_gqa_fastpath;
-using ops::supports_default_grouped_linear_delta_fastpath;
-using ops::commit_linear_conv_history;
-using ops::linear_delta_gqa_group_size;
-using ops::linear_delta_key_head_for_value_head;
-using ops::linear_delta_is_group_leader;
-using ops::GateActivation;
+constexpr int kDecodeFfnHidden = 1024;
+constexpr int kDecodeFfnIntermediate = 3584;
+constexpr int kDecodeFfnSubgroup = 8;
+
 using ops::DeltaNetGeometry;
-using ops::DeltaNetWeights;
 using ops::DeltaNetState;
+using ops::DeltaNetWeights;
+using ops::GateActivation;
+using ops::linear_delta_gqa_group_size;
+using ops::supports_default_grouped_linear_delta_fastpath;
+using ops::supports_linear_delta_gqa_fastpath;
+
+template <int ReuseRows, int SgSize, int FfDim, int Hidden>
+void run_decode_ffn_gate_up_swiglu_rows_impl(Context& ctx,
+                                             const bf16* input_base,
+                                             const bf16* weight_ptr,
+                                             bf16* output_base) {
+    using vec8 = sycl::vec<bf16, 8>;
+    constexpr int wg_size = 256;
+    constexpr int rows_per_group = wg_size / SgSize;
+    constexpr int vec_width = 8;
+    constexpr int vec_chunks = Hidden / vec_width;
+    constexpr int tail_start = vec_chunks * vec_width;
+    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
+    const size_t num_groups =
+        (static_cast<size_t>(FfDim) + rows_per_group - 1) / rows_per_group;
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size),
+                              sycl::range<1>(wg_size)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SgSize)]] {
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
+                float gate_acc[ReuseRows] = {};
+                float up_acc[ReuseRows] = {};
+
+                if (row < FfDim) {
+                    const vec8* gate_row = weight_vec + static_cast<size_t>(row) * vec_chunks;
+                    const vec8* up_row = weight_vec + static_cast<size_t>(FfDim + row) * vec_chunks;
+                    for (int chunk = lane; chunk < vec_chunks; chunk += SgSize) {
+                        if (chunk + SgSize < vec_chunks) {
+                            sycl::ext::oneapi::experimental::prefetch(gate_row + chunk + SgSize);
+                            sycl::ext::oneapi::experimental::prefetch(up_row + chunk + SgSize);
+                        }
+                        const vec8 gate_v = gate_row[chunk];
+                        float gf[vec_width];
+                        #pragma unroll
+                        for (int i = 0; i < vec_width; ++i) {
+                            gf[i] = static_cast<float>(gate_v[i]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 in_v = *reinterpret_cast<const vec8*>(
+                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
+                            #pragma unroll
+                            for (int i = 0; i < vec_width; ++i) {
+                                gate_acc[r] = sycl::fma(static_cast<float>(in_v[i]), gf[i], gate_acc[r]);
+                            }
+                        }
+                        const vec8 up_v = up_row[chunk];
+                        float uf[vec_width];
+                        #pragma unroll
+                        for (int i = 0; i < vec_width; ++i) {
+                            uf[i] = static_cast<float>(up_v[i]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 in_v = *reinterpret_cast<const vec8*>(
+                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
+                            #pragma unroll
+                            for (int i = 0; i < vec_width; ++i) {
+                                up_acc[r] = sycl::fma(static_cast<float>(in_v[i]), uf[i], up_acc[r]);
+                            }
+                        }
+                    }
+
+                    for (int k = tail_start + lane; k < Hidden; k += SgSize) {
+                        const float gw = static_cast<float>(weight_ptr[static_cast<size_t>(row) * Hidden + k]);
+                        const float uw = static_cast<float>(weight_ptr[static_cast<size_t>(FfDim + row) * Hidden + k]);
+                        #pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float in_v = static_cast<float>(input_base[static_cast<size_t>(r) * Hidden + k]);
+                            gate_acc[r] = sycl::fma(in_v, gw, gate_acc[r]);
+                            up_acc[r] = sycl::fma(in_v, uw, up_acc[r]);
+                        }
+                    }
+                }
+
+                float gate_sum[ReuseRows];
+                float up_sum[ReuseRows];
+                #pragma unroll
+                for (int r = 0; r < ReuseRows; ++r) {
+                    gate_sum[r] = sycl::reduce_over_group(sg, gate_acc[r], sycl::plus<float>());
+                    up_sum[r] = sycl::reduce_over_group(sg, up_acc[r], sycl::plus<float>());
+                }
+
+                if (lane == 0 && row < FfDim) {
+                    #pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        const float silu_gate = gate_sum[r] / (1.0f + sycl::native::exp(-gate_sum[r]));
+                        output_base[static_cast<size_t>(r) * FfDim + row] = bf16(silu_gate * up_sum[r]);
+                    }
+                }
+            });
+    });
 }
 
-struct Qwen35HybridBnb4Backend::ProfileState {
+} // namespace
+
+struct Qwen35HybridBackend::ProfileState {
     StageProfileTotals decode;
     StageProfileTotals prefill;
 };
 
-float Qwen35HybridBnb4Backend::softplus(float x) {
+float Qwen35HybridBackend::softplus(float x) {
     if (x > 20.0f) return x;
     if (x < -20.0f) return std::exp(x);
     return std::log1p(std::exp(x));
 }
 
-float Qwen35HybridBnb4Backend::silu(float x) {
+float Qwen35HybridBackend::silu(float x) {
     return x / (1.0f + std::exp(-x));
 }
 
-void Qwen35HybridBnb4Backend::head_l2_norm_inplace(std::vector<float>& x,
-                                                    int seq_len, int num_heads,
-                                                    int head_dim, float eps) {
+void Qwen35HybridBackend::head_l2_norm_inplace(std::vector<float>& x,
+                                               int seq_len, int num_heads,
+                                               int head_dim, float eps) {
     for (int s = 0; s < seq_len; ++s) {
         float* row = x.data() + static_cast<size_t>(s) * num_heads * head_dim;
         for (int h = 0; h < num_heads; ++h) {
@@ -66,11 +170,11 @@ void Qwen35HybridBnb4Backend::head_l2_norm_inplace(std::vector<float>& x,
     }
 }
 
-void Qwen35HybridBnb4Backend::head_rms_norm_and_silu_gate(std::vector<float>& x,
-                                                           const std::vector<float>& norm_weight,
-                                                           const std::vector<float>& z,
-                                                           int seq_len, int num_heads,
-                                                           int head_dim, float eps) {
+void Qwen35HybridBackend::head_rms_norm_and_silu_gate(std::vector<float>& x,
+                                                      const std::vector<float>& norm_weight,
+                                                      const std::vector<float>& z,
+                                                      int seq_len, int num_heads,
+                                                      int head_dim, float eps) {
     for (int s = 0; s < seq_len; ++s) {
         float* row = x.data() + static_cast<size_t>(s) * num_heads * head_dim;
         const float* z_row = z.data() + static_cast<size_t>(s) * num_heads * head_dim;
@@ -88,7 +192,7 @@ void Qwen35HybridBnb4Backend::head_rms_norm_and_silu_gate(std::vector<float>& x,
     }
 }
 
-void Qwen35HybridBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
+void Qwen35HybridBackend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     if (seq_len <= runtime_seq_capacity_) return;
 
     // Replacing a shared execution buffer must not free USM still referenced
@@ -118,7 +222,7 @@ void Qwen35HybridBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) 
     AILA_LOG_INFO("[Qwen3.5] Runtime buffers resized: seq_cap=%d", runtime_seq_capacity_);
 }
 
-void Qwen35HybridBnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
+void Qwen35HybridBackend::ensure_prefill_scores(Context& ctx, int seq_len) {
     if (seq_len <= prefill_scores_capacity_) return;
 
     if (buf_.scores.valid()) ctx.synchronize();
@@ -131,7 +235,7 @@ void Qwen35HybridBnb4Backend::ensure_prefill_scores(Context& ctx, int seq_len) {
     AILA_LOG_INFO("[Qwen3.5] Prefill score buffer resized: seq_cap=%d", prefill_scores_capacity_);
 }
 
-void Qwen35HybridBnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len) {
+void Qwen35HybridBackend::ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len) {
     if (seq_len <= incr_prefill_seq_cap_ && total_len <= incr_prefill_total_cap_) return;
 
     if (buf_.incr_scores.valid()) ctx.synchronize();
@@ -151,7 +255,7 @@ void Qwen35HybridBnb4Backend::ensure_incr_prefill_scores(Context& ctx, int seq_l
                   incr_prefill_seq_cap_, incr_prefill_total_cap_);
 }
 
-void Qwen35HybridBnb4Backend::ensure_gdn_chunk_scratch(Context& ctx, int seq_len) {
+void Qwen35HybridBackend::ensure_gdn_chunk_scratch(Context& ctx, int seq_len) {
     if (seq_len < 16 || !use_delta_linear_) return;
     if (linear_head_dim_ != 128 || cfg_.linear_value_head_dim != 128 ||
         linear_conv_kernel_dim_ != 4 || linear_q_heads_ <= 0 ||
@@ -165,10 +269,134 @@ void Qwen35HybridBnb4Backend::ensure_gdn_chunk_scratch(Context& ctx, int seq_len
     gdn_chunk_scratch_.Reserve(ctx, new_cap, linear_kv_heads_);
 }
 
-Qwen35HybridBnb4Backend::Qwen35HybridBnb4Backend()
+bool Qwen35HybridBackend::use_decode_ffn_custom_path(int seq_len) const {
+    return use_decode_jm_custom_path(seq_len);
+}
+
+bool Qwen35HybridBackend::use_decode_jm_custom_path(int seq_len) const {
+    return !is_nf4_ && decode_ffn_custom_enabled_ && seq_len == 1;
+}
+
+void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_custom(
+    Context& ctx, const Layer& layer, Tensor& input, Tensor& output) {
+    using vec8 = sycl::vec<bf16, 8>;
+    const bf16* input_ptr = static_cast<const bf16*>(input.data());
+    const bf16* weight_ptr = static_cast<const bf16*>(layer.gate_up_weight_jm->data());
+    bf16* output_ptr = static_cast<bf16*>(output.data());
+
+    constexpr int sg_size = kDecodeFfnSubgroup;
+    constexpr int ff_dim = kDecodeFfnIntermediate;
+    constexpr int hidden = kDecodeFfnHidden;
+    constexpr int vec_width = 8;
+    const int vec_chunks = hidden / vec_width;
+    const int tail_start = vec_chunks * vec_width;
+    const vec8* input_vec = reinterpret_cast<const vec8*>(input_ptr);
+    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(ff_dim * sg_size), sycl::range<1>(sg_size)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
+                auto sg = item.get_sub_group();
+                const int row = static_cast<int>(item.get_group(0));
+                const int lane = static_cast<int>(item.get_local_id(0));
+                const vec8* gate_row = weight_vec + row * vec_chunks;
+                const vec8* up_row = weight_vec + (ff_dim + row) * vec_chunks;
+                float gate_acc = 0.0f;
+                float up_acc = 0.0f;
+
+                for (int chunk = lane; chunk < vec_chunks; chunk += sg_size) {
+                    vec8 in_v = input_vec[chunk];
+                    vec8 gate_v = gate_row[chunk];
+                    vec8 up_v = up_row[chunk];
+                    for (int i = 0; i < vec_width; ++i) {
+                        gate_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(gate_v[i]), gate_acc);
+                        up_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(up_v[i]), up_acc);
+                    }
+                }
+
+                for (int k = tail_start + lane; k < hidden; k += sg_size) {
+                    const float in_v = static_cast<float>(input_ptr[k]);
+                    gate_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[row * hidden + k]), gate_acc);
+                    up_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[(ff_dim + row) * hidden + k]), up_acc);
+                }
+
+                gate_acc = sycl::reduce_over_group(sg, gate_acc, sycl::plus<float>());
+                up_acc = sycl::reduce_over_group(sg, up_acc, sycl::plus<float>());
+
+                if (lane == 0) {
+                    const float silu_gate = gate_acc / (1.0f + sycl::native::exp(-gate_acc));
+                    output_ptr[row] = bf16(silu_gate * up_acc);
+                }
+            });
+    });
+}
+
+void Qwen35HybridBackend::run_decode_ffn_down_custom(
+    Context& ctx, const Layer& layer, Tensor& input, Tensor& output) {
+    run_decode_jm_matvec_custom(ctx, input, *layer.down_weight_jm,
+                                kDecodeFfnIntermediate, kDecodeFfnHidden, output);
+}
+
+void Qwen35HybridBackend::run_decode_jm_matvec_custom(
+    Context& ctx, Tensor& input, const Tensor& weight_jm,
+    int in_dim, int out_dim, Tensor& output) {
+    const auto w_view = aurex::TensorView::make_2d(
+        const_cast<void*>(weight_jm.data()), out_dim, in_dim,
+        aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+    const auto x_view = aurex::TensorView::make_1d(
+        input.data(), in_dim, aurex::DType::BF16);
+    const auto y_view = aurex::TensorView::make_1d(
+        output.data(), out_dim, aurex::DType::BF16);
+    aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+}
+
+void Qwen35HybridBackend::run_decode_jm_matvec_rows(
+    Context& ctx, Tensor& input, const Tensor& weight_jm,
+    int in_dim, int out_dim, Tensor& output, int rows) {
+    if (rows < 1 || rows > 4) {
+        throw std::invalid_argument("run_decode_jm_matvec_rows: rows must be in [1, 4]");
+    }
+    const auto w_view = aurex::TensorView::make_2d(
+        const_cast<void*>(weight_jm.data()), out_dim, in_dim,
+        aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+    const auto x_view = (rows == 1)
+        ? aurex::TensorView::make_1d(input.data(), in_dim, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(input.data(), rows, in_dim, aurex::DType::BF16);
+    const auto y_view = (rows == 1)
+        ? aurex::TensorView::make_1d(output.data(), out_dim, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(output.data(), rows, out_dim, aurex::DType::BF16);
+    aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+}
+
+void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_rows(
+    Context& ctx, const Layer& layer, Tensor& input, Tensor& output, int rows) {
+    if (rows < 1 || rows > 4) {
+        throw std::invalid_argument("run_decode_ffn_gate_up_swiglu_rows: rows must be in [1, 4]");
+    }
+    if (rows == 1) {
+        run_decode_ffn_gate_up_swiglu_custom(ctx, layer, input, output);
+        return;
+    }
+    const bf16* input_base = static_cast<const bf16*>(input.data());
+    const bf16* weight_ptr = static_cast<const bf16*>(layer.gate_up_weight_jm->data());
+    bf16* output_base = static_cast<bf16*>(output.data());
+    if (rows == 2) {
+        run_decode_ffn_gate_up_swiglu_rows_impl<2, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    } else if (rows == 3) {
+        run_decode_ffn_gate_up_swiglu_rows_impl<3, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    } else {
+        run_decode_ffn_gate_up_swiglu_rows_impl<4, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
+            ctx, input_base, weight_ptr, output_base);
+    }
+}
+
+Qwen35HybridBackend::Qwen35HybridBackend()
     : profile_(std::make_unique<ProfileState>()) {}
 
-Qwen35HybridBnb4Backend::~Qwen35HybridBnb4Backend() {
+Qwen35HybridBackend::~Qwen35HybridBackend() {
     // The runtime also drains its execution slot. Keep direct legacy users safe
     // before shared scratch, bindings and the default cache are released.
     if (context_) {
@@ -177,13 +405,13 @@ Qwen35HybridBnb4Backend::~Qwen35HybridBnb4Backend() {
     defaultSession_.reset();
 }
 
-Qwen35HybridBnb4Backend::Session::Session(
+Qwen35HybridBackend::Session::Session(
     Context& ctx, int capacity, std::shared_ptr<const SessionOwner> owner,
     bool boundedSnapshots, std::size_t maxSnapshots)
     : context_(&ctx), owner_(std::move(owner)), capacity_(capacity),
       boundedSnapshots_(boundedSnapshots), maxSnapshots_(maxSnapshots) {}
 
-Qwen35HybridBnb4Backend::Session::~Session() {
+Qwen35HybridBackend::Session::~Session() {
     // Covers asynchronous forward/reset as well as partially allocated sessions.
     // Context must outlive the Session, including when construction fails.
     if (context_) {
@@ -191,15 +419,15 @@ Qwen35HybridBnb4Backend::Session::~Session() {
     }
 }
 
-std::unique_ptr<Qwen35HybridBnb4Backend::Session>
-Qwen35HybridBnb4Backend::CreateSessionImpl(
+std::unique_ptr<Qwen35HybridBackend::Session>
+Qwen35HybridBackend::CreateSessionImpl(
     Context& ctx, bool quantizedKv, bool boundedSnapshots, std::size_t maxSnapshots) {
     if (!sessionOwner_ || !decoderPlan_) {
-        throw std::logic_error("Qwen35HybridBnb4Backend::CreateSession: model is not loaded");
+        throw std::logic_error("Qwen35HybridBackend::CreateSession: model is not loaded");
     }
     if (&ctx != context_) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend::CreateSession: context does not match the loaded model");
+            "Qwen35HybridBackend::CreateSession: context does not match the loaded model");
     }
 
     const auto reservation = aila::memory::qwen35_session_memory(
@@ -241,24 +469,33 @@ Qwen35HybridBnb4Backend::CreateSessionImpl(
                                    cache.linear_conv_state.size_bytes());
             }
         } else {
+            const bool legacyLinear = plan.kind == LayerKind::LegacyLinearAttention;
+            const int keyHeads = legacyLinear ? linear_q_heads_ : full_kv_heads_;
+            const int valueHeads = legacyLinear ? linear_kv_heads_ : full_kv_heads_;
+            const int keyDim = legacyLinear ? linear_head_dim_ : full_head_dim_;
+            const int valueDim = legacyLinear ? cfg_.linear_value_head_dim : full_head_dim_;
             cache.k = Tensor::allocate(
-                ctx, {static_cast<int64_t>(full_kv_heads_), static_cast<int64_t>(max_seq_len_),
-                      static_cast<int64_t>(full_head_dim_)}, kvType);
+                ctx, {static_cast<int64_t>(keyHeads), static_cast<int64_t>(max_seq_len_),
+                      static_cast<int64_t>(keyDim)}, kvType);
             cache.v = Tensor::allocate(
-                ctx, {static_cast<int64_t>(full_kv_heads_), static_cast<int64_t>(max_seq_len_),
-                      static_cast<int64_t>(full_head_dim_)}, kvType);
+                ctx, {static_cast<int64_t>(valueHeads), static_cast<int64_t>(max_seq_len_),
+                      static_cast<int64_t>(valueDim)}, kvType);
         }
         for (const auto* tensor : {&cache.k, &cache.v, &cache.linear_state, &cache.linear_conv_state}) {
             actualCacheBytes = aila::memory::checked_memory_sum(actualCacheBytes, tensor->size_bytes());
         }
     }
-    session->cacheBytes_ = quantizedKv ? actualCacheBytes : reservation.deviceBytes;
-    session->hostReservationBytes_ = reservation.hostBytes;
+    session->cacheBytes_ = actualCacheBytes;
+    session->hostReservationBytes_ = decoderPlan_->hasRecurrentLayers ? reservation.hostBytes : 0;
     return session;
 }
 
-std::unique_ptr<Qwen35HybridBnb4Backend::Session>
-Qwen35HybridBnb4Backend::CreateSession(Context& ctx, std::size_t maxSnapshots) {
+std::unique_ptr<Qwen35HybridBackend::Session>
+Qwen35HybridBackend::CreateSession(Context& ctx, std::size_t maxSnapshots) {
+    if (!use_delta_linear_) {
+        throw std::invalid_argument(
+            "Qwen3.5 shared sessions require the DeltaNet path; set AILA_Q35_LINEAR_DELTA=1");
+    }
     if (aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT")) {
         throw std::invalid_argument(
             "Qwen3.5 shared sessions require BF16 KV; set AILA_VLM_KV_QUANT=0 "
@@ -269,11 +506,11 @@ Qwen35HybridBnb4Backend::CreateSession(Context& ctx, std::size_t maxSnapshots) {
     return session;
 }
 
-Qwen35HybridBnb4Backend::Session&
-Qwen35HybridBnb4Backend::DefaultSession(Context& ctx) {
+Qwen35HybridBackend::Session&
+Qwen35HybridBackend::DefaultSession(Context& ctx) {
     if (&ctx != context_ || !sessionOwner_) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend: default session requires the loaded model's context");
+            "Qwen35HybridBackend: default session requires the loaded model's context");
     }
     if (!defaultSession_) {
         defaultSession_ = CreateSessionImpl(ctx, legacyQuantizedKv_, false, 0);
@@ -281,29 +518,35 @@ Qwen35HybridBnb4Backend::DefaultSession(Context& ctx) {
     return *defaultSession_;
 }
 
-void Qwen35HybridBnb4Backend::ValidateSession(const Session& session) const {
+void Qwen35HybridBackend::ValidateSession(const Session& session) const {
     if (!sessionOwner_ || !decoderPlan_) {
-        throw std::logic_error("Qwen35HybridBnb4Backend: model is not loaded");
+        throw std::logic_error("Qwen35HybridBackend: model is not loaded");
     }
     if (session.owner_ != sessionOwner_ || session.context_ != context_) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend: session does not belong to this loaded model");
+            "Qwen35HybridBackend: session does not belong to this loaded model");
     }
 }
 
-bool Qwen35HybridBnb4Backend::apply_lora(
+bool Qwen35HybridBackend::apply_lora(
     Context& ctx,
     const aila::lora::LoraAdapter& adapter,
     std::string* error_message) {
     if (explicitSessionsCreated_) {
         if (error_message) {
-            *error_message = "Qwen35HybridBnb4Backend: cannot change LoRA after explicit sessions have been created";
+            *error_message = "Qwen35HybridBackend: cannot change LoRA after explicit sessions have been created";
         }
         return false;
     }
     if (!sessionOwner_ || &ctx != context_) {
         if (error_message) {
-            *error_message = "Qwen35HybridBnb4Backend: LoRA requires a loaded model and its original context";
+            *error_message = "Qwen35HybridBackend: LoRA requires a loaded model and its original context";
+        }
+        return false;
+    }
+    if (!is_nf4_) {
+        if (error_message) {
+            *error_message = "Qwen35HybridBackend: runtime apply_lora is only supported for NF4 checkpoints";
         }
         return false;
     }
@@ -373,7 +616,7 @@ bool Qwen35HybridBnb4Backend::apply_lora(
         int output_offset = 0;
         int output_rows = 0;
         int input_features = hidden_size_;
-        Bnb4BitLinear* direct_linear = nullptr;
+        Projection* direct_proj = nullptr;
         if (target == "q_proj") {
             output_offset = 0;
             output_rows = full_q_proj_dim_;
@@ -386,7 +629,7 @@ bool Qwen35HybridBnb4Backend::apply_lora(
         } else if (target == "o_proj") {
             output_rows = hidden_size_;
             input_features = full_q_dim_;
-            direct_linear = &layers_[layer_idx].o_proj;
+            direct_proj = &layers_[layer_idx].o_proj;
         } else {
             ++skipped;
             continue;
@@ -406,10 +649,10 @@ bool Qwen35HybridBnb4Backend::apply_lora(
         attachment.output_offset = output_offset;
         attachment.output_rows = output_rows;
 
-        if (direct_linear) {
+        if (direct_proj) {
             std::vector<LoraAttachment> attachments;
             attachments.push_back(std::move(attachment));
-            direct_linear->set_lora(std::move(attachments));
+            direct_proj->SetLora(std::move(attachments));
         } else {
             qkv_attachments[layer_idx].push_back(std::move(attachment));
         }
@@ -418,7 +661,7 @@ bool Qwen35HybridBnb4Backend::apply_lora(
 
     for (int i = 0; i < num_layers; ++i) {
         if (!qkv_attachments[i].empty()) {
-            layers_[i].qkv_proj.set_lora(std::move(qkv_attachments[i]));
+            layers_[i].qkv_proj.SetLora(std::move(qkv_attachments[i]));
         }
     }
 
@@ -439,39 +682,44 @@ bool Qwen35HybridBnb4Backend::apply_lora(
     return true;
 }
 
-bool Qwen35HybridBnb4Backend::load(Context& ctx,
-                                   ModelWeights& weights,
-                                   const ModelSpec& spec,
-                                   int max_seq_len,
-                                   std::string* error_message) {
+bool Qwen35HybridBackend::load(Context& ctx,
+                               ModelWeights& weights,
+                               const ModelSpec& spec,
+                               int max_seq_len,
+                               std::string* error_message) {
     if (explicitSessionsCreated_) {
         if (error_message) {
-            *error_message = "Qwen35HybridBnb4Backend: cannot reload after explicit sessions have been created";
+            *error_message = "Qwen35HybridBackend: cannot reload after explicit sessions have been created";
         }
         return false;
     }
     if (spec.family != ModelFamily::Qwen35Hybrid) {
-        if (error_message) *error_message = "Qwen35HybridBnb4Backend: invalid model family";
+        if (error_message) *error_message = "Qwen35HybridBackend: invalid model family";
         return false;
     }
-    if (!spec.is_bitsandbytes_4bit()) {
-        if (error_message) *error_message = "Qwen35HybridBnb4Backend: model is not a bitsandbytes 4-bit checkpoint";
+    const bool nf4 = spec.is_bitsandbytes_4bit();
+    if (nf4 && !is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+        if (error_message) *error_message = "Qwen35HybridBackend: only the supported Qwen3.5 hybrid specs are enabled for NF4";
         return false;
     }
-    if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
-        if (error_message) *error_message = "Qwen35HybridBnb4Backend: only the supported Qwen3.5 hybrid specs are enabled";
-        return false;
-    }
-
-    if (max_seq_len <= 0 || spec.qwen35_text.num_hidden_layers <= 0) {
-        if (error_message) *error_message = "Qwen35HybridBnb4Backend: context capacity and layer count must be positive";
+    if (max_seq_len <= 0 || spec.qwen35_text.num_hidden_layers <= 0 ||
+        spec.qwen35_text.hidden_size <= 0 || spec.qwen35_text.intermediate_size <= 0) {
+        if (error_message) *error_message = "Qwen35HybridBackend: context capacity and layer count must be positive";
         return false;
     }
     try {
         // Validate dimensions and layer types before replacing a loaded model.
         (void)aila::memory::qwen35_session_memory(spec.qwen35_text, max_seq_len, 0);
+    } catch (const aila::memory::AllocationLimitExceeded&) {
+        throw;
     } catch (const std::exception& ex) {
         if (error_message) *error_message = ex.what();
+        return false;
+    }
+
+    const bool requested_delta_linear = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+    if (nf4 && !requested_delta_linear) {
+        if (error_message) *error_message = "Qwen35HybridBackend: AILA_Q35_LINEAR_DELTA=1 is required";
         return false;
     }
 
@@ -479,10 +727,14 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     defaultSession_.reset();
     decoderPlan_.reset();
     sessionOwner_.reset();
+    buf_ = Buffers();
+    linear_scratch_ = ProjectionScratch();
+    lm_head_ = Linear();
     context_ = &ctx;
     profile_->decode.reset();
     profile_->prefill.reset();
 
+    is_nf4_ = nf4;
     spec_ = spec;
     cfg_ = spec.qwen35_text;
     legacyQuantizedKv_ = aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT");
@@ -509,17 +761,23 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     linear_all_dim_ = linear_qkv_dim_ + linear_z_dim_ + 2 * linear_kv_heads_;
     linear_conv_kernel_dim_ = std::max(1, cfg_.linear_conv_kernel_dim);
     linear_conv_channels_ = linear_qkv_dim_;
-    use_delta_linear_ = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
-    if (!use_delta_linear_) {
-        if (error_message) *error_message = "Qwen35HybridBnb4Backend: AILA_Q35_LINEAR_DELTA=1 is required";
-        return false;
-    }
+    use_delta_linear_ = requested_delta_linear;
+
     bool force_direct_tied_lm_head = aila::env::read_flag("AILA_Q35_DIRECT_TIED_LM_HEAD", false);
+    bool allow_unsupported_legacy_linear = aila::env::read_flag("AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR", false);
     static const bool s_gqa_fastpath_cached = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GQA_FASTPATH", false);
     bool experimental_gqa_fastpath = s_gqa_fastpath_cached;
     bool experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
     bool force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
+    decode_ffn_custom_enabled_ = (!is_nf4_ &&
+                                  hidden_size_ == kDecodeFfnHidden &&
+                                  ff_dim_ == kDecodeFfnIntermediate);
     bool is_exact_q35_0p8b_spec = is_exact_qwen35_hybrid_0p8b_spec(cfg_);
+    if (!is_nf4_ && !use_delta_linear_ && linear_kv_heads_ > linear_q_heads_ && !allow_unsupported_legacy_linear) {
+        AILA_LOG_WARN("[Qwen3.5] Legacy linear-attn fallback is unsupported when value heads exceed key heads (q_heads=%d kv_heads=%d), forcing delta path. Set AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR=1 to override.",
+                      linear_q_heads_, linear_kv_heads_);
+        use_delta_linear_ = true;
+    }
 
     int linear_conv_rows = std::max(0, linear_conv_kernel_dim_ - 1);
     bool default_grouped_linear_fastpath = supports_default_grouped_linear_delta_fastpath(
@@ -579,7 +837,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         }
         if (src.dtype() != aila::DType::bf16) {
             if (error_message) {
-                *error_message = "Qwen35HybridBnb4Backend: expected bf16/f32 tensor for " + name;
+                *error_message = "Qwen35HybridBackend: expected bf16/f32 tensor for " + name;
             }
             return nullptr;
         }
@@ -608,16 +866,102 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         erase_language_weight(name + ".nested_quant_map.bitsandbytes__nf4");
         // NOTE: quant_map is NOT erased — fused linears still reference it.
     };
-    auto init_quant_linear = [&](const std::string& name, Bnb4BitLinear& linear) -> bool {
+    auto init_nf4_proj = [&](const std::string& name, Projection& proj) -> bool {
         Bnb4BitWeightRef ref;
         std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
         }
-        if (!linear.init(ctx, ref, &local_error)) {
+        if (!proj.InitNf4(ctx, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
+        }
+        return true;
+    };
+
+    struct ColPart {
+        const bf16* ptr = nullptr;
+        int64_t cols = 0;
+    };
+    auto fuse_cols = [&](std::initializer_list<Tensor*> parts_list) {
+        std::array<ColPart, 4> parts{};
+        int count = 0;
+        int64_t rows = 0;
+        int64_t total_cols = 0;
+        aila::DType dtype = aila::DType::bf16;
+        for (Tensor* t : parts_list) {
+            if (count == 0) {
+                rows = t->shape(0);
+                dtype = t->dtype();
+            }
+            parts[count++] = {static_cast<const bf16*>(t->data()), t->shape(1)};
+            total_cols += t->shape(1);
+        }
+
+        Tensor out = Tensor::allocate(ctx, {rows, total_cols}, dtype);
+        bf16* o_ptr = static_cast<bf16*>(out.data());
+        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
+            [=](sycl::id<2> idx) {
+                const int64_t r = static_cast<int64_t>(idx[0]);
+                int64_t cidx = static_cast<int64_t>(idx[1]);
+                const int64_t out_idx = r * total_cols + cidx;
+                for (int p = 0; p < count; ++p) {
+                    if (cidx < parts[p].cols) {
+                        o_ptr[out_idx] = parts[p].ptr[r * parts[p].cols + cidx];
+                        return;
+                    }
+                    cidx -= parts[p].cols;
+                }
+            });
+        return out;
+    };
+
+    auto populate_host_linear_params = [&](Layer& layer, const std::string& prefix) -> bool {
+        layer.linear_norm_weight = ensure_f32_weight(prefix + "linear_attn.norm.weight");
+        layer.linear_A_log = ensure_f32_weight(prefix + "linear_attn.A_log");
+        layer.linear_dt_bias = &weights.get(prefix + "linear_attn.dt_bias");
+        layer.linear_conv1d_weight = &weights.get(prefix + "linear_attn.conv1d.weight");
+        if (!layer.linear_norm_weight || !layer.linear_A_log) {
+            return false;
+        }
+
+        layer.host_linear_A_negexp.resize((size_t)linear_kv_heads_);
+        layer.host_linear_dt_bias.resize((size_t)linear_kv_heads_);
+        layer.host_linear_norm.resize((size_t)cfg_.linear_value_head_dim);
+        layer.host_linear_conv.resize((size_t)linear_conv_channels_ * linear_conv_kernel_dim_);
+
+        std::vector<float> host_a((size_t)linear_kv_heads_);
+        ctx.memcpy_d2h(host_a.data(), layer.linear_A_log->data(),
+                       host_a.size() * sizeof(float));
+        for (int h = 0; h < linear_kv_heads_; ++h) {
+            layer.host_linear_A_negexp[(size_t)h] = -std::exp(host_a[(size_t)h]);
+        }
+
+        {
+            std::vector<bf16> host_dt((size_t)linear_kv_heads_);
+            ctx.memcpy_d2h(host_dt.data(), layer.linear_dt_bias->data(),
+                           host_dt.size() * sizeof(bf16));
+            for (int h = 0; h < linear_kv_heads_; ++h) {
+                layer.host_linear_dt_bias[(size_t)h] = static_cast<float>(host_dt[(size_t)h]);
+            }
+        }
+
+        {
+            std::vector<float> host_norm((size_t)cfg_.linear_value_head_dim);
+            ctx.memcpy_d2h(host_norm.data(), layer.linear_norm_weight->data(),
+                           host_norm.size() * sizeof(float));
+            layer.host_linear_norm = std::move(host_norm);
+        }
+
+        {
+            size_t n_conv = (size_t)linear_conv_channels_ * (size_t)linear_conv_kernel_dim_;
+            std::vector<bf16> conv_raw(n_conv);
+            ctx.memcpy_d2h(conv_raw.data(), layer.linear_conv1d_weight->data(),
+                           n_conv * sizeof(bf16));
+            for (size_t idx = 0; idx < n_conv; ++idx) {
+                layer.host_linear_conv[idx] = static_cast<float>(conv_raw[idx]);
+            }
         }
         return true;
     };
@@ -629,101 +973,10 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     layers_.resize(cfg_.num_hidden_layers);
     fused_weights_.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 6 + 1);
 
-    auto fuse_three_cols = [&](Tensor& a, Tensor& b, Tensor& c) {
-        int64_t rows = a.shape(0);
-        int64_t a_cols = a.shape(1);
-        int64_t b_cols = b.shape(1);
-        int64_t c_cols = c.shape(1);
-        int64_t total_cols = a_cols + b_cols + c_cols;
-
-        Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
-        bf16* a_ptr = static_cast<bf16*>(a.data());
-        bf16* b_ptr = static_cast<bf16*>(b.data());
-        bf16* c_ptr = static_cast<bf16*>(c.data());
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                int r = idx[0];
-                int cidx = idx[1];
-                int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
-                if (cidx < a_cols) {
-                    o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
-                } else if (cidx < a_cols + b_cols) {
-                    int bc = cidx - static_cast<int>(a_cols);
-                    o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
-                } else {
-                    int cc = cidx - static_cast<int>(a_cols + b_cols);
-                    o_ptr[out_idx] = c_ptr[static_cast<int64_t>(r) * c_cols + cc];
-                }
-            });
-        return out;
-    };
-
-    auto fuse_four_cols = [&](Tensor& a, Tensor& b, Tensor& c, Tensor& d) {
-        int64_t rows = a.shape(0);
-        int64_t a_cols = a.shape(1);
-        int64_t b_cols = b.shape(1);
-        int64_t c_cols = c.shape(1);
-        int64_t d_cols = d.shape(1);
-        int64_t total_cols = a_cols + b_cols + c_cols + d_cols;
-
-        Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
-        bf16* a_ptr = static_cast<bf16*>(a.data());
-        bf16* b_ptr = static_cast<bf16*>(b.data());
-        bf16* c_ptr = static_cast<bf16*>(c.data());
-        bf16* d_ptr = static_cast<bf16*>(d.data());
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                int r = idx[0];
-                int cidx = idx[1];
-                int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
-                if (cidx < a_cols) {
-                    o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
-                } else if (cidx < a_cols + b_cols) {
-                    int bc = cidx - static_cast<int>(a_cols);
-                    o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
-                } else if (cidx < a_cols + b_cols + c_cols) {
-                    int cc = cidx - static_cast<int>(a_cols + b_cols);
-                    o_ptr[out_idx] = c_ptr[static_cast<int64_t>(r) * c_cols + cc];
-                } else {
-                    int dc = cidx - static_cast<int>(a_cols + b_cols + c_cols);
-                    o_ptr[out_idx] = d_ptr[static_cast<int64_t>(r) * d_cols + dc];
-                }
-            });
-        return out;
-    };
-
-    auto fuse_two_cols = [&](Tensor& a, Tensor& b) {
-        int64_t rows = a.shape(0);
-        int64_t a_cols = a.shape(1);
-        int64_t b_cols = b.shape(1);
-        int64_t total_cols = a_cols + b_cols;
-
-        Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
-        bf16* a_ptr = static_cast<bf16*>(a.data());
-        bf16* b_ptr = static_cast<bf16*>(b.data());
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                int r = idx[0];
-                int cidx = idx[1];
-                int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
-                if (cidx < a_cols) {
-                    o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
-                } else {
-                    int bc = cidx - static_cast<int>(a_cols);
-                    o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
-                }
-            });
-        return out;
-    };
-
-    const bool q35_prefill_xmx =
-        aila::env::read_flag("AILA_Q35_PREFILL_XMX", cfg_.hidden_size >= 4096);
+    const bool q35_prefill_xmx = is_nf4_
+        ? aila::env::read_flag("AILA_Q35_PREFILL_XMX", cfg_.hidden_size >= 4096)
+        : false;
+    const bool bf16_prepare_gemv = !decode_ffn_custom_enabled_;
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
@@ -742,35 +995,28 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         }
         layer.is_linear = is_linear;
 
-        if (is_linear) {
-            if (!init_quant_linear(prefix + "linear_attn.out_proj.weight", layer.linear_o_proj)) {
-                return false;
-            }
-
-            if (use_delta_linear_) {
-                Bnb4BitLinear linear_qkv_proj;
-                Bnb4BitLinear linear_z_proj;
-                Bnb4BitLinear linear_a_proj;
-                Bnb4BitLinear linear_b_proj;
-                if (!init_quant_linear(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj)) {
+        if (is_nf4_) {
+            if (is_linear) {
+                if (!init_nf4_proj(prefix + "linear_attn.out_proj.weight", layer.linear_o_proj)) {
                     return false;
                 }
-                if (!init_quant_linear(prefix + "linear_attn.in_proj_z.weight", linear_z_proj)) {
-                    return false;
-                }
-                if (!init_quant_linear(prefix + "linear_attn.in_proj_a.weight", linear_a_proj)) {
-                    return false;
-                }
-                if (!init_quant_linear(prefix + "linear_attn.in_proj_b.weight", linear_b_proj)) {
+                Projection linear_qkv_proj;
+                Projection linear_z_proj;
+                Projection linear_a_proj;
+                Projection linear_b_proj;
+                if (!init_nf4_proj(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj) ||
+                    !init_nf4_proj(prefix + "linear_attn.in_proj_z.weight", linear_z_proj) ||
+                    !init_nf4_proj(prefix + "linear_attn.in_proj_a.weight", linear_a_proj) ||
+                    !init_nf4_proj(prefix + "linear_attn.in_proj_b.weight", linear_b_proj)) {
                     return false;
                 }
                 std::string fused_error;
-                if (!layer.linear_all_proj.init_fused_rows(ctx,
-                                                           linear_qkv_proj,
-                                                           linear_z_proj,
-                                                           linear_a_proj,
-                                                           linear_b_proj,
-                                                           &fused_error)) {
+                if (!layer.linear_all_proj.InitNf4FusedRows(ctx,
+                                                            linear_qkv_proj,
+                                                            linear_z_proj,
+                                                            linear_a_proj,
+                                                            linear_b_proj,
+                                                            &fused_error)) {
                     if (error_message) *error_message = fused_error;
                     return false;
                 }
@@ -779,110 +1025,175 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
                 weights_to_erase.push_back(prefix + "linear_attn.in_proj_a.weight");
                 weights_to_erase.push_back(prefix + "linear_attn.in_proj_b.weight");
 
-                layer.linear_norm_weight = ensure_f32_weight(prefix + "linear_attn.norm.weight");
-                layer.linear_A_log = ensure_f32_weight(prefix + "linear_attn.A_log");
-                layer.linear_dt_bias = &weights.get(prefix + "linear_attn.dt_bias");
-                layer.linear_conv1d_weight = &weights.get(prefix + "linear_attn.conv1d.weight");
-                if (!layer.linear_norm_weight || !layer.linear_A_log) {
+                if (!populate_host_linear_params(layer, prefix)) {
                     return false;
                 }
-
-                layer.host_linear_A_negexp.resize((size_t)linear_kv_heads_);
-                layer.host_linear_dt_bias.resize((size_t)linear_kv_heads_);
-                layer.host_linear_norm.resize((size_t)cfg_.linear_value_head_dim);
-                layer.host_linear_conv.resize((size_t)linear_conv_channels_ * linear_conv_kernel_dim_);
-
-                std::vector<float> host_a((size_t)linear_kv_heads_);
-                ctx.memcpy_d2h(host_a.data(), layer.linear_A_log->data(),
-                               host_a.size() * sizeof(float));
-                for (int h = 0; h < linear_kv_heads_; ++h) {
-                    layer.host_linear_A_negexp[(size_t)h] = -std::exp(host_a[(size_t)h]);
+            } else {
+                if (!init_nf4_proj(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
+                    return false;
                 }
+                Projection q_proj;
+                Projection k_proj;
+                Projection v_proj;
+                if (!init_nf4_proj(prefix + "self_attn.q_proj.weight", q_proj) ||
+                    !init_nf4_proj(prefix + "self_attn.k_proj.weight", k_proj) ||
+                    !init_nf4_proj(prefix + "self_attn.v_proj.weight", v_proj)) {
+                    return false;
+                }
+                std::string fused_error;
+                if (!layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
+                    if (error_message) *error_message = fused_error;
+                    return false;
+                }
+                weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+                layer.q_norm_weight = plus_one_norm_weight(prefix + "self_attn.q_norm.weight");
+                layer.k_norm_weight = plus_one_norm_weight(prefix + "self_attn.k_norm.weight");
+            }
 
-                {
-                    std::vector<bf16> host_dt((size_t)linear_kv_heads_);
-                    ctx.memcpy_d2h(host_dt.data(), layer.linear_dt_bias->data(),
-                                   host_dt.size() * sizeof(bf16));
-                    for (int h = 0; h < linear_kv_heads_; ++h) {
-                        layer.host_linear_dt_bias[(size_t)h] = static_cast<float>(host_dt[(size_t)h]);
+            Projection gate_proj;
+            Projection up_proj;
+            if (!init_nf4_proj(prefix + "mlp.gate_proj.weight", gate_proj) ||
+                !init_nf4_proj(prefix + "mlp.up_proj.weight", up_proj) ||
+                !init_nf4_proj(prefix + "mlp.down_proj.weight", layer.down_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            if (!layer.gate_up_proj.InitNf4FusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            if (q35_prefill_xmx) {
+                layer.linear_o_proj.SetAllowDenseXmx(true);
+                layer.linear_all_proj.SetAllowDenseXmx(true);
+                layer.linear_qkv_proj.SetAllowDenseXmx(true);
+                layer.linear_z_proj.SetAllowDenseXmx(true);
+                layer.o_proj.SetAllowDenseXmx(true);
+                layer.qkv_proj.SetAllowDenseXmx(true);
+                layer.gate_up_proj.SetAllowDenseXmx(true);
+                layer.down_proj.SetAllowDenseXmx(true);
+            }
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+        } else {
+            if (is_linear) {
+                Tensor* o_w = transpose_weight(prefix + "linear_attn.out_proj.weight");
+                layer.linear_o_proj.InitBf16(ctx, *o_w, linear_kv_dim_, hidden_size_, true, bf16_prepare_gemv);
+
+                if (use_delta_linear_) {
+                    Tensor* qkv_w = transpose_weight(prefix + "linear_attn.in_proj_qkv.weight");
+                    Tensor* z_w = transpose_weight(prefix + "linear_attn.in_proj_z.weight");
+                    Tensor* a_w = transpose_weight(prefix + "linear_attn.in_proj_a.weight");
+                    Tensor* b_w = transpose_weight(prefix + "linear_attn.in_proj_b.weight");
+                    fused_weights_.push_back(fuse_cols({qkv_w, z_w, a_w, b_w}));
+                    layer.linear_all_proj.InitBf16(ctx, fused_weights_.back(), hidden_size_, linear_all_dim_,
+                                                   true, bf16_prepare_gemv);
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_qkv.weight");
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_z.weight");
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_a.weight");
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_b.weight");
+
+                    if (decode_ffn_custom_enabled_) {
+                        Tensor linear_all_jm = Tensor::allocate(ctx,
+                                                                {(int64_t)linear_all_dim_, (int64_t)hidden_size_},
+                                                                fused_weights_.back().dtype());
+                        ops::transpose(ctx, fused_weights_.back(), linear_all_jm);
+                        fused_weights_.push_back(std::move(linear_all_jm));
+                        layer.linear_all_weight_jm = &fused_weights_.back();
                     }
-                }
 
-                {
-                    std::vector<float> host_norm((size_t)cfg_.linear_value_head_dim);
-                    ctx.memcpy_d2h(host_norm.data(), layer.linear_norm_weight->data(),
-                                   host_norm.size() * sizeof(float));
-                    layer.host_linear_norm = std::move(host_norm);
-                }
-
-                {
-                    size_t n_conv = (size_t)linear_conv_channels_ * (size_t)linear_conv_kernel_dim_;
-                    std::vector<bf16> conv_raw(n_conv);
-                    ctx.memcpy_d2h(conv_raw.data(), layer.linear_conv1d_weight->data(),
-                                   n_conv * sizeof(bf16));
-                    for (size_t idx = 0; idx < n_conv; ++idx) {
-                        layer.host_linear_conv[idx] = static_cast<float>(conv_raw[idx]);
+                    if (!populate_host_linear_params(layer, prefix)) {
+                        return false;
                     }
+                } else {
+                    Tensor* qkv_w = transpose_weight(prefix + "linear_attn.in_proj_qkv.weight");
+                    Tensor* z_w = transpose_weight(prefix + "linear_attn.in_proj_z.weight");
+                    layer.linear_qkv_proj.InitBf16(ctx, *qkv_w, hidden_size_, linear_qkv_dim_, true, bf16_prepare_gemv);
+                    layer.linear_z_proj.InitBf16(ctx, *z_w, hidden_size_, linear_z_dim_, true, bf16_prepare_gemv);
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_a.weight");
+                    weights_to_erase.push_back(prefix + "linear_attn.in_proj_b.weight");
+                    layer.linear_norm_weight = nullptr;
+                    layer.linear_A_log = nullptr;
+                    layer.linear_dt_bias = nullptr;
+                    layer.linear_conv1d_weight = nullptr;
+                    layer.host_linear_A_negexp.clear();
+                    layer.host_linear_dt_bias.clear();
+                    layer.host_linear_norm.clear();
+                    layer.host_linear_conv.clear();
+                }
+
+                if (decode_ffn_custom_enabled_) {
+                    Tensor linear_o_jm = Tensor::allocate(ctx,
+                                                          {(int64_t)hidden_size_, (int64_t)linear_kv_dim_},
+                                                          o_w->dtype());
+                    ops::transpose(ctx, *o_w, linear_o_jm);
+                    fused_weights_.push_back(std::move(linear_o_jm));
+                    layer.linear_o_weight_jm = &fused_weights_.back();
                 }
             } else {
-                if (error_message) *error_message = "Qwen35HybridBnb4Backend: legacy linear attention path is not supported";
-                return false;
+                Tensor* q_w = transpose_weight(prefix + "self_attn.q_proj.weight");
+                Tensor* k_w = transpose_weight(prefix + "self_attn.k_proj.weight");
+                Tensor* v_w = transpose_weight(prefix + "self_attn.v_proj.weight");
+                Tensor* o_w = transpose_weight(prefix + "self_attn.o_proj.weight");
+                fused_weights_.push_back(fuse_cols({q_w, k_w, v_w}));
+                layer.qkv_proj.InitBf16(ctx, fused_weights_.back(), hidden_size_, full_fused_qkv_dim_,
+                                        true, bf16_prepare_gemv);
+                layer.o_proj.InitBf16(ctx, *o_w, full_q_dim_, hidden_size_, true, bf16_prepare_gemv);
+                weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+                if (decode_ffn_custom_enabled_) {
+                    Tensor qkv_jm = Tensor::allocate(ctx,
+                                                     {(int64_t)full_fused_qkv_dim_, (int64_t)hidden_size_},
+                                                     fused_weights_.back().dtype());
+                    ops::transpose(ctx, fused_weights_.back(), qkv_jm);
+                    fused_weights_.push_back(std::move(qkv_jm));
+                    layer.qkv_weight_jm = &fused_weights_.back();
+
+                    Tensor o_jm = Tensor::allocate(ctx,
+                                                   {(int64_t)hidden_size_, (int64_t)full_q_dim_},
+                                                   o_w->dtype());
+                    ops::transpose(ctx, *o_w, o_jm);
+                    fused_weights_.push_back(std::move(o_jm));
+                    layer.o_weight_jm = &fused_weights_.back();
+                }
+                layer.q_norm_weight = plus_one_norm_weight(prefix + "self_attn.q_norm.weight");
+                layer.k_norm_weight = plus_one_norm_weight(prefix + "self_attn.k_norm.weight");
             }
 
-        } else {
-            if (!init_quant_linear(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
-                return false;
-            }
-            Bnb4BitLinear q_proj;
-            Bnb4BitLinear k_proj;
-            Bnb4BitLinear v_proj;
-            if (!init_quant_linear(prefix + "self_attn.q_proj.weight", q_proj) ||
-                !init_quant_linear(prefix + "self_attn.k_proj.weight", k_proj) ||
-                !init_quant_linear(prefix + "self_attn.v_proj.weight", v_proj)) {
-                return false;
-            }
-            std::string fused_error;
-            if (!layer.qkv_proj.init_fused_rows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
-                if (error_message) *error_message = fused_error;
-                return false;
-            }
-            weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
-            weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
-            weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
-            layer.q_norm_weight = plus_one_norm_weight(prefix + "self_attn.q_norm.weight");
-            layer.k_norm_weight = plus_one_norm_weight(prefix + "self_attn.k_norm.weight");
+            Tensor* gate_w = transpose_weight(prefix + "mlp.gate_proj.weight");
+            Tensor* up_w = transpose_weight(prefix + "mlp.up_proj.weight");
+            Tensor* down_w = transpose_weight(prefix + "mlp.down_proj.weight");
+            fused_weights_.push_back(fuse_cols({gate_w, up_w}));
+            Tensor* gate_up_w = &fused_weights_.back();
+            layer.gate_up_proj.InitBf16(ctx, *gate_up_w, hidden_size_, 2 * ff_dim_, true, bf16_prepare_gemv);
+            layer.down_proj.InitBf16(ctx, *down_w, ff_dim_, hidden_size_, true, bf16_prepare_gemv);
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
 
-        }
+            if (decode_ffn_custom_enabled_) {
+                Tensor gate_up_jm = Tensor::allocate(ctx,
+                                                     {(int64_t)(2 * ff_dim_), (int64_t)hidden_size_},
+                                                     gate_up_w->dtype());
+                ops::transpose(ctx, *gate_up_w, gate_up_jm);
+                fused_weights_.push_back(std::move(gate_up_jm));
+                layer.gate_up_weight_jm = &fused_weights_.back();
 
-        Bnb4BitLinear gate_proj;
-        Bnb4BitLinear up_proj;
-        if (!init_quant_linear(prefix + "mlp.gate_proj.weight", gate_proj) ||
-            !init_quant_linear(prefix + "mlp.up_proj.weight", up_proj) ||
-            !init_quant_linear(prefix + "mlp.down_proj.weight", layer.down_proj)) {
-            return false;
+                Tensor down_jm = Tensor::allocate(ctx,
+                                                  {(int64_t)hidden_size_, (int64_t)ff_dim_},
+                                                  down_w->dtype());
+                ops::transpose(ctx, *down_w, down_jm);
+                fused_weights_.push_back(std::move(down_jm));
+                layer.down_weight_jm = &fused_weights_.back();
+            }
         }
-        std::string fused_gate_up_error;
-        if (!layer.gate_up_proj.init_fused_rows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
-            if (error_message) *error_message = fused_gate_up_error;
-            return false;
-        }
-        if (q35_prefill_xmx) {
-            layer.linear_o_proj.set_allow_dense_xmx(true);
-            layer.linear_all_proj.set_allow_dense_xmx(true);
-            layer.linear_qkv_proj.set_allow_dense_xmx(true);
-            layer.linear_z_proj.set_allow_dense_xmx(true);
-            layer.o_proj.set_allow_dense_xmx(true);
-            layer.qkv_proj.set_allow_dense_xmx(true);
-            layer.gate_up_proj.set_allow_dense_xmx(true);
-            layer.down_proj.set_allow_dense_xmx(true);
-        }
-        weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
-        weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
 
         if (!weights_to_erase.empty()) {
             ctx.synchronize();
             for (const auto& name : weights_to_erase) {
-                erase_bnb_weight(name);
+                if (is_nf4_) erase_bnb_weight(name);
+                else erase_language_weight(name);
             }
         }
     }
@@ -891,13 +1202,14 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
 
     bool lm_head_loaded = false;
     if (weights.has("lm_head.weight") &&
-        !weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
-        weights.get("lm_head.weight").dtype() != aila::DType::u8) {
+        (!is_nf4_ ||
+         (!weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
+          weights.get("lm_head.weight").dtype() != aila::DType::u8))) {
         Tensor* lm_w = transpose_weight("lm_head.weight");
         lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
         lm_head_loaded = true;
-        AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone dense)");
-    } else if (cfg_.tie_word_embeddings) {
+        AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone%s)", is_nf4_ ? " dense" : "");
+    } else if (!is_nf4_ || cfg_.tie_word_embeddings) {
         bool tied_lm_head_ready = false;
         bool prefer_preprocessed_tied_lm_head = is_exact_q35_0p8b_spec && !force_direct_tied_lm_head;
         if (prefer_preprocessed_tied_lm_head) {
@@ -912,9 +1224,9 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
                 tied_lm_head_ready = true;
                 lm_head_loaded = true;
                 AILA_LOG_INFO("[Qwen3.5] lm_head (tied, preprocessed copy)");
-            } catch (const sycl::exception&) {
-                throw;
             } catch (const aila::memory::AllocationLimitExceeded&) {
+                throw;
+            } catch (const sycl::exception&) {
                 throw;
             } catch (const std::exception& e) {
                 AILA_LOG_WARN("[Qwen3.5] Failed to preprocess tied lm_head, falling back to direct embed weight: %s",
@@ -969,8 +1281,9 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         });
         ctx.synchronize();
 
-        lm_head_.init(ctx, lm_bf16, hidden_size_, cfg_.vocab_size, true);
-        lm_head_loaded = true;
+        weights.put("model.language_model.lm_head.weight_dequantized", std::move(lm_bf16));
+        lm_head_.init(ctx, weights.get("model.language_model.lm_head.weight_dequantized"),
+                      hidden_size_, cfg_.vocab_size, true);
         AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone, dequantized from NF4)");
     }
 
@@ -980,6 +1293,7 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
     prefill_scores_capacity_ = 0;
     incr_prefill_seq_cap_ = 0;
     incr_prefill_total_cap_ = 0;
+    clear_embedding_overrides();
     ensure_runtime_buffers(ctx, 1);
     buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     buf_.decode_scores = Tensor::allocate(
@@ -998,14 +1312,17 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
             aila::DType::f32);
     }
 
-    AILA_LOG_INFO("[Qwen3.5 BnB4] Hybrid backend loaded: layers=%d hidden=%d vocab=%d",
+    const char* tag = is_nf4_ ? "[Qwen3.5 BnB4]" : "[Qwen3.5]";
+    AILA_LOG_INFO("%s Hybrid backend loaded: storage=%s layers=%d hidden=%d vocab=%d",
+                  tag, is_nf4_ ? "nf4" : "bf16",
                   cfg_.num_hidden_layers, hidden_size_, cfg_.vocab_size);
-    AILA_LOG_INFO("[Qwen3.5 BnB4] Full attention: q_heads=%d kv_heads=%d head_dim=%d",
-                  full_q_heads_, full_kv_heads_, full_head_dim_);
-    AILA_LOG_INFO("[Qwen3.5 BnB4] Linear attention: q_heads=%d kv_heads=%d key_dim=%d value_dim=%d conv_kernel=%d exact_0p8b=%d",
-                  linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
+    AILA_LOG_INFO("%s Full attention: q_heads=%d kv_heads=%d head_dim=%d",
+                  tag, full_q_heads_, full_kv_heads_, full_head_dim_);
+    AILA_LOG_INFO("%s Linear attention: q_heads=%d kv_heads=%d key_dim=%d value_dim=%d conv_kernel=%d exact_0p8b=%d",
+                  tag, linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
                   linear_conv_kernel_dim_, is_exact_q35_0p8b_spec ? 1 : 0);
-    AILA_LOG_INFO("[Qwen3.5 BnB4] Linear fast path: eligible=%d gqa_group=%d head_dims_match=%d key_dim=%d value_dim=%d kernel=%d conv_rows=%d experimental_gqa=%d default_grouped=%d force_host=%d",
+    AILA_LOG_INFO("%s Linear fast path: eligible=%d gqa_group=%d head_dims_match=%d key_dim=%d value_dim=%d kernel=%d conv_rows=%d experimental_gqa=%d default_grouped=%d force_host=%d",
+                  tag,
                   linear_fastpath_eligible ? 1 : 0,
                   linear_gqa_group_size,
                   (linear_head_dim_ == cfg_.linear_value_head_dim) ? 1 : 0,
@@ -1023,26 +1340,41 @@ bool Qwen35HybridBnb4Backend::load(Context& ctx,
         } else if (use_grouped_linear_gpu_experimental) {
             grouped_backend = "gpu-experimental";
         }
-        AILA_LOG_INFO("[Qwen3.5 BnB4] Grouped linear delta backend: %s", grouped_backend);
+        AILA_LOG_INFO("%s Grouped linear delta backend: %s", tag, grouped_backend);
         if (force_host_grouped_linear) {
-            AILA_LOG_INFO("[Qwen3.5 BnB4] Grouped linear host fallback forced by AILA_Q35_FORCE_HOST_GROUPED_LINEAR=1");
+            AILA_LOG_INFO("%s Grouped linear host fallback forced by AILA_Q35_FORCE_HOST_GROUPED_LINEAR=1", tag);
         } else if (!default_grouped_linear_fastpath) {
-            AILA_LOG_INFO("[Qwen3.5 BnB4] Set AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU=1 to try the generic grouped GPU path");
+            AILA_LOG_INFO("%s Set AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU=1 to try the generic grouped GPU path", tag);
         }
     }
+    if (!is_nf4_) {
+        AILA_LOG_INFO("[Qwen3.5] Decode FFN custom path: enabled=%d (hidden=%d ff=%d)",
+                      decode_ffn_custom_enabled_ ? 1 : 0,
+                      hidden_size_,
+                      ff_dim_);
+        const char* linear_mode = use_delta_linear_
+            ? "delta-prefill-gpu-iter/decode-gpu-ring"
+            : "legacy-attn";
+        AILA_LOG_INFO("[Qwen3.5] Linear mode: %s", linear_mode);
+        if (linear_kv_heads_ > linear_q_heads_) {
+            AILA_LOG_INFO("[Qwen3.5] Legacy linear-attn fallback is unsupported for grouped linear heads unless AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR=1 is set");
+        } else {
+            AILA_LOG_INFO("[Qwen3.5] Set AILA_Q35_LINEAR_DELTA=0 to force legacy-attn fallback");
+        }
+    }
+    AILA_LOG_INFO("%s KV Cache config: quantized=%s", tag, legacyQuantizedKv_ ? "true" : "false");
     BuildDecoderPlan();
     sessionOwner_ = std::make_shared<const SessionOwner>();
-    AILA_LOG_INFO("[Qwen3.5 BnB4] KV Cache config: quantized=%s", legacyQuantizedKv_ ? "true" : "false");
-    AILA_LOG_INFO("[Qwen3.5 DEBUG] Qwen35HybridBnb4Backend::load returning true");
     return true;
 }
 
-void Qwen35HybridBnb4Backend::BuildDecoderPlan() {
+void Qwen35HybridBackend::BuildDecoderPlan() {
     auto plan = std::make_unique<DecoderPlan>();
     plan->initialNormWeight = layers_.front().input_ln_weight;
     plan->layers.reserve(layers_.size());
     for (size_t i = 0; i < layers_.size(); ++i) {
-        const auto kind = layers_[i].is_linear ? LayerKind::DeltaNet : LayerKind::FullAttention;
+        const auto kind = !layers_[i].is_linear ? LayerKind::FullAttention
+            : use_delta_linear_ ? LayerKind::DeltaNet : LayerKind::LegacyLinearAttention;
         plan->hasRecurrentLayers |= kind == LayerKind::DeltaNet;
         Tensor* postMlpNorm = i + 1 < layers_.size()
             ? layers_[i + 1].input_ln_weight : final_norm_weight_;
@@ -1053,7 +1385,7 @@ void Qwen35HybridBnb4Backend::BuildDecoderPlan() {
     decoderPlan_ = std::move(plan);
 }
 
-void Qwen35HybridBnb4Backend::set_embedding_overrides(
+void Qwen35HybridBackend::set_embedding_overrides(
     const std::vector<int>& positions,
     const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
     int hidden_size) {
@@ -1064,7 +1396,7 @@ void Qwen35HybridBnb4Backend::set_embedding_overrides(
         return;
     }
     if (!context_ || !sessionOwner_) {
-        throw std::logic_error("Qwen35HybridBnb4Backend: embedding overrides require a loaded model");
+        throw std::logic_error("Qwen35HybridBackend: embedding overrides require a loaded model");
     }
     auto& session = DefaultSession(*context_);
     auto newPositions = positions;
@@ -1076,7 +1408,7 @@ void Qwen35HybridBnb4Backend::set_embedding_overrides(
     session.embeddingOverrideHiddenSize_ = hidden_size;
 }
 
-void Qwen35HybridBnb4Backend::clear_embedding_overrides() {
+void Qwen35HybridBackend::clear_embedding_overrides() {
     if (!defaultSession_) return;
     auto& session = *defaultSession_;
     if (!session.embeddingOverrideValues_.empty()) session.context_->synchronize();
@@ -1085,18 +1417,18 @@ void Qwen35HybridBnb4Backend::clear_embedding_overrides() {
     session.embeddingOverrideHiddenSize_ = 0;
 }
 
-void Qwen35HybridBnb4Backend::set_mrope_positions(Context& ctx,
-                                                  const std::vector<int>& pos_t,
-                                                  const std::vector<int>& pos_h,
-                                                  const std::vector<int>& pos_w,
-                                                  int text_pos_delta) {
+void Qwen35HybridBackend::set_mrope_positions(Context& ctx,
+                                              const std::vector<int>& pos_t,
+                                              const std::vector<int>& pos_h,
+                                              const std::vector<int>& pos_w,
+                                              int text_pos_delta) {
     if (pos_t.empty() || pos_h.empty() || pos_w.empty() ||
         pos_t.size() != pos_h.size() || pos_t.size() != pos_w.size()) {
         clear_mrope_positions();
         return;
     }
     if (pos_t.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument("Qwen35HybridBnb4Backend: too many MRoPE positions");
+        throw std::invalid_argument("Qwen35HybridBackend: too many MRoPE positions");
     }
     auto& session = DefaultSession(ctx);
     const size_t bytes = aila::memory::checked_memory_product(pos_t.size(), sizeof(int));
@@ -1115,7 +1447,7 @@ void Qwen35HybridBnb4Backend::set_mrope_positions(Context& ctx,
     session.mropeTextPositionDelta_ = text_pos_delta;
 }
 
-void Qwen35HybridBnb4Backend::clear_mrope_positions() {
+void Qwen35HybridBackend::clear_mrope_positions() {
     if (!defaultSession_) return;
     auto& session = *defaultSession_;
     if (session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
@@ -1128,16 +1460,16 @@ void Qwen35HybridBnb4Backend::clear_mrope_positions() {
     session.mropeTextPositionDelta_ = 0;
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
-                                                          Tensor& qkv_src, Tensor& z_src,
-                                                          Tensor& a_src, Tensor& b_src) {
+void Qwen35HybridBackend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
+                                                      Tensor& qkv_src, Tensor& z_src,
+                                                      Tensor& a_src, Tensor& b_src) {
     run_linear_delta_decode_gpu(ctx, layer, cache, qkv_src, z_src, a_src, b_src, buf_.attn_out);
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
-                                                          Tensor& qkv_src, Tensor& z_src,
-                                                          Tensor& a_src, Tensor& b_src,
-                                                          Tensor& out_dst) {
+void Qwen35HybridBackend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
+                                                      Tensor& qkv_src, Tensor& z_src,
+                                                      Tensor& a_src, Tensor& b_src,
+                                                      Tensor& out_dst) {
     DeltaNetGeometry geom = DeltaNetGeometry::create(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
         linear_conv_kernel_dim_, cfg_.rms_norm_eps, GateActivation::Silu);
@@ -1167,7 +1499,7 @@ void Qwen35HybridBnb4Backend::run_linear_delta_decode_gpu(Context& ctx, Layer& l
     cache.device_state_dirty = state.device_state_dirty;
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_decode_rows_gpu(
+void Qwen35HybridBackend::run_linear_delta_decode_rows_gpu(
     Context& ctx, Layer& layer, LayerCache* const* caches, int count,
     Tensor& linear_all_src, Tensor& out_dst) {
     DeltaNetGeometry geom = DeltaNetGeometry::create(
@@ -1202,7 +1534,7 @@ void Qwen35HybridBnb4Backend::run_linear_delta_decode_rows_gpu(
     }
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_prefill_gpu_batched(
+void Qwen35HybridBackend::run_linear_delta_prefill_gpu_batched(
     Context& ctx, Layer& layer, LayerCache& cache,
     Tensor& fused_all, Tensor& out_dst, int seq_len) {
     DeltaNetGeometry geom = DeltaNetGeometry::create(
@@ -1240,10 +1572,10 @@ void Qwen35HybridBnb4Backend::run_linear_delta_prefill_gpu_batched(
     cache.device_state_dirty = state.device_state_dirty;
 }
 
-void Qwen35HybridBnb4Backend::debug_compare_linear_delta_decode(Context& ctx, int layer_idx,
-                                                                Layer& layer, LayerCache& cache,
-                                                                Tensor& qkv_src, Tensor& z_src,
-                                                                Tensor& a_src, Tensor& b_src) {
+void Qwen35HybridBackend::debug_compare_linear_delta_decode(Context& ctx, int layer_idx,
+                                                            Layer& layer, LayerCache& cache,
+                                                            Tensor& qkv_src, Tensor& z_src,
+                                                            Tensor& a_src, Tensor& b_src) {
     std::vector<float> orig_state(cache.host_linear_state.size(), 0.0f);
     std::vector<float> orig_conv(cache.host_linear_conv_state.size(), 0.0f);
     if (cache.linear_state.valid() && !orig_state.empty()) {
@@ -1350,17 +1682,17 @@ void Qwen35HybridBnb4Backend::debug_compare_linear_delta_decode(Context& ctx, in
         conv_diff, conv_idx, gpu_conv_val, host_conv_val);
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_host(Context& ctx, Layer& layer, LayerCache& cache,
-                                                    Tensor& qkv_src, Tensor& z_src,
-                                                    Tensor& a_src, Tensor& b_src,
-                                                    int seq_len) {
+void Qwen35HybridBackend::run_linear_delta_host(Context& ctx, Layer& layer, LayerCache& cache,
+                                                Tensor& qkv_src, Tensor& z_src,
+                                                Tensor& a_src, Tensor& b_src,
+                                                int seq_len) {
     run_linear_delta_host(ctx, layer, cache, qkv_src, z_src, a_src, b_src, seq_len, buf_.attn_out);
 }
 
-void Qwen35HybridBnb4Backend::run_linear_delta_host(Context& ctx, Layer& layer, LayerCache& cache,
-                                                    Tensor& qkv_src, Tensor& z_src,
-                                                    Tensor& a_src, Tensor& b_src,
-                                                    int seq_len, Tensor& out_dst) {
+void Qwen35HybridBackend::run_linear_delta_host(Context& ctx, Layer& layer, LayerCache& cache,
+                                                Tensor& qkv_src, Tensor& z_src,
+                                                Tensor& a_src, Tensor& b_src,
+                                                int seq_len, Tensor& out_dst) {
     const int qkv_dim = linear_qkv_dim_;
     const int z_dim = linear_z_dim_;
     const int num_heads = linear_kv_heads_;
@@ -1456,7 +1788,7 @@ void Qwen35HybridBnb4Backend::run_linear_delta_host(Context& ctx, Layer& layer, 
 
     for (int t = 0; t < seq_len; ++t) {
         for (int hv = 0; hv < num_heads; ++hv) {
-            int hk = linear_delta_key_head_for_value_head(hv, linear_q_heads_, num_heads);
+            int hk = ops::linear_delta_key_head_for_value_head(hv, linear_q_heads_, num_heads);
             const float* q_h = scratch.q.data() + (size_t)t * linear_q_dim_ + (size_t)hk * head_k_dim;
             const float* k_h = scratch.k.data() + (size_t)t * linear_q_dim_ + (size_t)hk * head_k_dim;
             const float* v_h = scratch.v.data() + (size_t)t * linear_kv_dim_ + (size_t)hv * head_v_dim;
@@ -1517,44 +1849,115 @@ void Qwen35HybridBnb4Backend::run_linear_delta_host(Context& ctx, Layer& layer, 
     cache.device_state_dirty = false;
 }
 
-struct Qwen35HybridBnb4Backend::ProjectionPolicy {
-    const aila::models::Nf4ProjectionWorkspace& workspace;
-    int ffDim = 0;
+struct Qwen35HybridBackend::ProjectionPolicy {
+    Qwen35HybridBackend& model;
+    ProjectionScratch& scratch;
 
     template <aila::models::HybridProjectionSlot Slot>
     void Forward(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int count) const {
-        aila::models::ProjectionFor<Slot>(layer).forward(ctx, workspace.scratch, input, output, count);
+        using SlotKind = aila::models::HybridProjectionSlot;
+        if (!model.is_nf4_) {
+            if constexpr (Slot == SlotKind::FfnDown) {
+                if (model.use_decode_ffn_custom_path(count)) {
+                    model.run_decode_ffn_down_custom(ctx, layer, input, output);
+                    return;
+                }
+            }
+            Tensor* jmWeight = nullptr;
+            int inputWidth = 0, outputWidth = 0;
+            if constexpr (Slot == SlotKind::LinearAll) {
+                jmWeight = layer.linear_all_weight_jm;
+                inputWidth = model.hidden_size_;
+                outputWidth = model.linear_all_dim_;
+            } else if constexpr (Slot == SlotKind::LinearOutput) {
+                jmWeight = layer.linear_o_weight_jm;
+                inputWidth = model.linear_kv_dim_;
+                outputWidth = model.hidden_size_;
+            } else if constexpr (Slot == SlotKind::FullQkv) {
+                jmWeight = layer.qkv_weight_jm;
+                inputWidth = model.hidden_size_;
+                outputWidth = model.full_fused_qkv_dim_;
+            } else if constexpr (Slot == SlotKind::FullOutput) {
+                jmWeight = layer.o_weight_jm;
+                inputWidth = model.full_q_dim_;
+                outputWidth = model.hidden_size_;
+            }
+            if (jmWeight && model.use_decode_jm_custom_path(count)) {
+                model.run_decode_jm_matvec_custom(ctx, input, *jmWeight, inputWidth, outputWidth, output);
+                return;
+            }
+        }
+        aila::models::ProjectionFor<Slot>(layer).Forward(ctx, scratch, input, output, count);
     }
 
     template <aila::models::HybridProjectionSlot Slot>
     void ForwardDecodeRows(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int count) const {
-        aila::models::ProjectionFor<Slot>(layer).ForwardDecodeRows(ctx, workspace.scratch, input, output, count);
+        using SlotKind = aila::models::HybridProjectionSlot;
+        if (!model.is_nf4_ && model.use_decode_jm_custom_path(1)) {
+            if (count == 1) {
+                Forward<Slot>(ctx, layer, input, output, 1);
+                return;
+            }
+            int inputWidth = model.hidden_size_, outputWidth = model.hidden_size_;
+            Tensor* jmWeight = nullptr;
+            if constexpr (Slot == SlotKind::LinearAll) {
+                jmWeight = layer.linear_all_weight_jm;
+                outputWidth = model.linear_all_dim_;
+            } else if constexpr (Slot == SlotKind::LinearOutput) {
+                jmWeight = layer.linear_o_weight_jm;
+                inputWidth = model.linear_kv_dim_;
+            } else if constexpr (Slot == SlotKind::FullQkv) {
+                jmWeight = layer.qkv_weight_jm;
+                outputWidth = model.full_fused_qkv_dim_;
+            } else if constexpr (Slot == SlotKind::FullOutput) {
+                jmWeight = layer.o_weight_jm;
+                inputWidth = model.full_q_dim_;
+            } else {
+                static_assert(Slot == SlotKind::FfnDown, "Unsupported batched decode projection slot");
+                jmWeight = layer.down_weight_jm;
+                inputWidth = model.ff_dim_;
+            }
+            if (jmWeight) {
+                model.run_decode_jm_matvec_rows(ctx, input, *jmWeight, inputWidth, outputWidth, output, count);
+                return;
+            }
+        }
+        aila::models::ProjectionFor<Slot>(layer).ForwardDecodeRows(ctx, scratch, input, output, count);
     }
 
     bool TryFusedGateUp(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int width) const {
-        return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, layer.gate_up_proj, input, output, width);
+        if (model.use_decode_ffn_custom_path(1)) {
+            model.run_decode_ffn_gate_up_swiglu_custom(ctx, layer, input, output);
+            return true;
+        }
+        return layer.gate_up_proj.TryForwardSwiGLU(ctx, input, output, width, 1);
     }
 
     bool TryFusedGateUpRows(Context& ctx, Layer& layer, Tensor& input, Tensor& output, int rows) const {
-        if (rows < 2 || ffDim <= 0) return false;
-        return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, layer.gate_up_proj, input, output, ffDim, rows);
+        if (rows < 2 || model.ff_dim_ <= 0) return false;
+        if (model.use_decode_ffn_custom_path(1) && layer.gate_up_weight_jm) {
+            model.run_decode_ffn_gate_up_swiglu_rows(ctx, layer, input, output, rows);
+            return true;
+        }
+        return layer.gate_up_proj.TryForwardSwiGLU(ctx, input, output, model.ff_dim_, rows);
     }
 
-    bool TryFusedGateUpPrefill(Context&, Layer&, Qwen35HybridBnB4Buffers&, int) const {
-        return false;
+    bool TryFusedGateUpPrefill(Context& ctx, Layer& layer, Buffers& buf, int seq_len) const {
+        return layer.gate_up_proj.TryForwardSwiGLU(ctx, buf.normed, buf.gate, model.ff_dim_, seq_len);
     }
 };
 
-void Qwen35HybridBnb4Backend::ExecuteLayer(
+void Qwen35HybridBackend::ExecuteLayer(
     const LayerPlan& plan, const LayerExecution& execution) {
-    aila::models::HybridLayerExecutor::Execute(*this, plan, execution, ProjectionPolicy{execution.projection, ff_dim_});
+    aila::models::HybridLayerExecutor::Execute(
+        *this, plan, execution, ProjectionPolicy{*this, execution.projection.scratch});
 }
 
-bool Qwen35HybridBnb4Backend::SupportsDecodeBatch() const noexcept {
+bool Qwen35HybridBackend::SupportsDecodeBatch() const noexcept {
     return aila::models::HybridDecodeBatchExecutor::Supported(*this);
 }
 
-Tensor& Qwen35HybridBnb4Backend::ForwardDecodeBatch(
+Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions, const int* tokenIdsDevice) {
     const bool grouped = linear_kv_heads_ > linear_q_heads_;
     const bool defaultFastpath = supports_default_grouped_linear_delta_fastpath(
@@ -1563,39 +1966,38 @@ Tensor& Qwen35HybridBnb4Backend::ForwardDecodeBatch(
     static const bool experimental = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
     static const bool forceHost = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
     const bool useHost = grouped && (forceHost || (!defaultFastpath && !experimental));
-    const aila::models::Nf4ProjectionWorkspace workspace{linear_scratch_};
     return aila::models::HybridDecodeBatchExecutor::Execute(
-        *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{workspace, ff_dim_}, useHost);
+        *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{*this, linear_scratch_}, useHost);
 }
 
-Tensor& Qwen35HybridBnb4Backend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
+Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
     return ForwardImpl(ctx, DefaultSession(ctx), token_ids_device, seq_len, false);
 }
 
-Tensor& Qwen35HybridBnb4Backend::Forward(
+Tensor& Qwen35HybridBackend::Forward(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
     return ForwardImpl(ctx, session, token_ids_device, seq_len, true);
 }
 
-Tensor& Qwen35HybridBnb4Backend::ForwardLegacyLogits(
+Tensor& Qwen35HybridBackend::ForwardLegacyLogits(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
     return ForwardImpl(ctx, session, token_ids_device, seq_len, false);
 }
 
-Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
+Tensor& Qwen35HybridBackend::ForwardImpl(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len, bool lastTokenOnly) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend::Forward: context does not match the loaded model");
+            "Qwen35HybridBackend::Forward: context does not match the loaded model");
     }
     if (seq_len <= 0 || !token_ids_device) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend::Forward: token IDs must be non-null and count positive");
+            "Qwen35HybridBackend::Forward: token IDs must be non-null and count positive");
     }
     const int start_pos = session.currentLength_;
     if (seq_len > session.Capacity() - start_pos) {
-        throw std::invalid_argument("Qwen35HybridBnb4Backend::Forward: context window exceeded");
+        throw std::invalid_argument("Qwen35HybridBackend::Forward: context window exceeded");
     }
     const int cached_len = start_pos + seq_len;
     static const bool s_profile_decode = aila::env::read_flag("AILA_PROFILE_Q35_DECODE", false);
@@ -1646,6 +2048,8 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
     static const int s_debug_layer_detail = aila::env::read_int_raw("AILA_DEBUG_Q35_LAYER_DETAIL", -1);
     static const bool s_debug_linear_compare = aila::env::read_flag("AILA_DEBUG_Q35_LINEAR_COMPARE", false);
     static const int s_debug_linear_compare_layer = aila::env::read_int_raw("AILA_DEBUG_Q35_LINEAR_COMPARE_LAYER", -1);
+    static const bool s_experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
+    static const bool s_force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
     bool debug_layer_stats = s_debug_layer_stats;
     int debug_layer_detail_idx = s_debug_layer_detail;
     bool debug_linear_compare = s_debug_linear_compare;
@@ -1655,8 +2059,6 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
     bool default_grouped_linear_fastpath = supports_default_grouped_linear_delta_fastpath(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
         linear_conv_kernel_dim_, linear_conv_rows);
-    static const bool s_experimental_grouped_linear_gpu = aila::env::read_flag("AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU", false);
-    static const bool s_force_host_grouped_linear = aila::env::read_flag("AILA_Q35_FORCE_HOST_GROUPED_LINEAR", false);
     bool experimental_grouped_linear_gpu = s_experimental_grouped_linear_gpu;
     bool force_host_grouped_linear = s_force_host_grouped_linear;
     bool use_grouped_linear_gpu = grouped_linear_heads && !force_host_grouped_linear &&
@@ -1790,7 +2192,7 @@ Tensor& Qwen35HybridBnb4Backend::ForwardImpl(
     return buf_.logits;
 }
 
-void Qwen35HybridBnb4Backend::CaptureSnapshot(
+void Qwen35HybridBackend::CaptureSnapshot(
     Context& ctx, Session& session, int nextLength, int tokenCount) {
     if (!decoderPlan_->hasRecurrentLayers ||
         (session.boundedSnapshots_ && session.maxSnapshots_ == 0)) {
@@ -1842,11 +2244,11 @@ void Qwen35HybridBnb4Backend::CaptureSnapshot(
     }
 }
 
-void Qwen35HybridBnb4Backend::reset() {
+void Qwen35HybridBackend::reset() {
     if (defaultSession_) Reset(*defaultSession_);
 }
 
-bool Qwen35HybridBnb4Backend::truncate_kv_cache(int new_len) {
+bool Qwen35HybridBackend::truncate_kv_cache(int new_len) {
     // Preserve the legacy bool API: a larger requested length is a no-op;
     // resetting/failing to find a recurrent checkpoint reports false.
     if (new_len >= get_current_context_len()) return true;
@@ -1857,7 +2259,7 @@ bool Qwen35HybridBnb4Backend::truncate_kv_cache(int new_len) {
     return Truncate(*defaultSession_, new_len) > 0;
 }
 
-void Qwen35HybridBnb4Backend::Reset(Session& session) {
+void Qwen35HybridBackend::Reset(Session& session) {
     ValidateSession(session);
     session.context_->synchronize();
     session.snapshots_.clear();
@@ -1878,11 +2280,11 @@ void Qwen35HybridBnb4Backend::Reset(Session& session) {
     session.currentLength_ = 0;
 }
 
-int Qwen35HybridBnb4Backend::Truncate(Session& session, int newLength) {
+int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
     ValidateSession(session);
     if (newLength < 0 || newLength > session.CurrentLength()) {
         throw std::invalid_argument(
-            "Qwen35HybridBnb4Backend::Truncate: length must be between zero and the current length");
+            "Qwen35HybridBackend::Truncate: length must be between zero and the current length");
     }
     if (newLength == session.CurrentLength()) return newLength;
     if (newLength == 0) {
@@ -1900,7 +2302,7 @@ int Qwen35HybridBnb4Backend::Truncate(Session& session, int newLength) {
     }
     if (bestCheckpoint < 0) {
         AILA_LOG_WARN(
-            "[Qwen35HybridBnb4Backend] No suitable checkpoint found for truncate to %d, falling back to full reset",
+            "[Qwen35HybridBackend] No suitable checkpoint found for truncate to %d, falling back to full reset",
             newLength);
         Reset(session);
         return 0;
@@ -1940,7 +2342,7 @@ int Qwen35HybridBnb4Backend::Truncate(Session& session, int newLength) {
         else ++it;
     }
     AILA_LOG_INFO(
-        "[Qwen35HybridBnb4Backend] Restored Mamba recurrent state from checkpoint %d (requested truncate to %d)",
+        "[Qwen35HybridBackend] Restored Mamba recurrent state from checkpoint %d (requested truncate to %d)",
         bestCheckpoint, newLength);
     return bestCheckpoint;
 }

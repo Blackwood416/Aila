@@ -2,39 +2,47 @@
 
 #include "IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
+#include "../core/Tensor.hpp"
 #include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
+#include "../ops/Projection.hpp"
+#include "engine/Types.hpp"
 #include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <vector>
+#include <string>
 #include <unordered_map>
+#include <vector>
 #include <sycl/sycl.hpp>
 
-class Qwen35HybridTextBackend : public IModelBackend {
+class Qwen35HybridBackend : public IModelBackend {
     struct SessionOwner {};
 
     struct LayerCache {
         Tensor k;
         Tensor v;
-        Tensor linear_state; // f32 [value heads, key dim, value dim]
-        Tensor linear_conv_state; // f32 [kernel - 1, conv channels]
+        Tensor linear_state;       // f32 [value_heads, key_dim, value_dim]
+        Tensor linear_conv_state;  // f32 [kernel - 1, conv_channels]
         std::vector<float> host_linear_state;
         std::vector<float> host_linear_conv_state;
         bool device_state_dirty = false;
         int linear_conv_head = 0;
     };
+
     struct LayerStateSnapshot {
         std::vector<float> linear_state_host;
         std::vector<float> linear_conv_state_host;
         int linear_conv_head = 0;
     };
+
     struct StateSnapshot {
         std::vector<LayerStateSnapshot> layers;
     };
 
 public:
-    // Weights, mutable oneDNN bindings, activations and logits use one
-    // serialized execution slot. Every Session owns independent model state.
+    // Weights, projection bindings, scratch and logits remain one execution
+    // slot. Callers serialize operations and keep the Context/model alive.
+    // Every Session owns independent full-attention KV, recurrent state and history.
     class Session {
     public:
         ~Session();
@@ -46,14 +54,16 @@ public:
         int CurrentLength() const { return currentLength_; }
         int Capacity() const { return capacity_; }
         std::size_t CacheBytes() const { return cacheBytes_; }
-        // Float payload only: persistent host mirrors and bounded snapshots.
+        // Float payload reservation: persistent host mirrors plus the maximum
+        // retained snapshots. Excludes STL metadata, allocator and driver use.
         std::size_t HostReservationBytes() const { return hostReservationBytes_; }
 
     private:
-        friend class Qwen35HybridTextBackend;
+        friend class Qwen35HybridBackend;
         friend struct aila::models::HybridDecodeBatchExecutor;
         Session(Context& ctx, int capacity, std::shared_ptr<const SessionOwner> owner,
                 bool boundedSnapshots, std::size_t maxSnapshots);
+
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         int currentLength_ = 0;
@@ -72,14 +82,16 @@ public:
         int embeddingOverrideHiddenSize_ = 0;
     };
 
-    Qwen35HybridTextBackend();
-    ~Qwen35HybridTextBackend() override;
+    Qwen35HybridBackend();
+    ~Qwen35HybridBackend() override;
 
     bool load(Context& ctx,
               ModelWeights& weights,
               const ModelSpec& spec,
               int max_seq_len,
               std::string* error_message) override;
+    bool apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                    std::string* error_message = nullptr) override;
 
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
     void reset() override;
@@ -92,8 +104,8 @@ public:
     ModelFamily family() const override { return ModelFamily::Qwen35Hybrid; }
     bool supports_vision_embedding_override() const override { return true; }
 
-    // Explicit sessions require BF16 KV and the DeltaNet path. The legacy
-    // default session retains its cache/storage and multi-row logits behavior.
+    // Explicit sessions require effective BF16 KV under AILA_VLM_KV_QUANT
+    // (which falls back to AILA_KV_QUANT) and the DeltaNet path.
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
     // Borrowed last-token row, consumed before another operation on the slot.
     Tensor& Forward(Context& ctx, Session& session, const int* tokenIdsDevice, int count);
@@ -104,7 +116,7 @@ public:
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session, const int* tokenIdsDevice, int count);
     void Reset(Session& session);
     // Restore the nearest retained checkpoint <= length, or reset to zero.
-    int Truncate(Session& session, int length);
+    int Truncate(Session& session, int newLength);
 
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
@@ -125,36 +137,35 @@ private:
         Tensor* post_attn_ln_weight = nullptr;
 
         // full attention branch
-        Linear q_proj, k_proj, v_proj, o_proj;
-        Linear qkv_proj;
-        Tensor* qkv_weight_jm = nullptr; // bf16 [full_fused_qkv_dim, hidden]
-        Tensor* o_weight_jm = nullptr; // bf16 [hidden, full_q_dim]
+        Projection qkv_proj;
+        Projection o_proj;
+        Tensor* qkv_weight_jm = nullptr;  // bf16 [full_fused_qkv_dim, hidden] (0.8B JM)
+        Tensor* o_weight_jm = nullptr;    // bf16 [hidden, full_q_dim] (0.8B JM)
         Tensor* q_norm_weight = nullptr;
         Tensor* k_norm_weight = nullptr;
 
         // linear attention branch
-        Linear linear_qkv_proj, linear_z_proj, linear_o_proj;
-        Linear linear_all_proj;
-        Tensor* linear_all_weight_jm = nullptr; // bf16 [linear_all_dim, hidden]
-        Tensor* linear_o_weight_jm = nullptr; // bf16 [hidden, linear_kv_dim]
-        Linear linear_a_proj, linear_b_proj;
-        Tensor* linear_norm_weight = nullptr; // f32
-        Tensor* linear_A_log = nullptr;       // f32
-        Tensor* linear_dt_bias = nullptr;     // bf16
-        Tensor* linear_conv1d_weight = nullptr; // bf16 [channels, 1, kernel]
+        Projection linear_qkv_proj;
+        Projection linear_z_proj;
+        Projection linear_o_proj;
+        Projection linear_all_proj;
+        Tensor* linear_all_weight_jm = nullptr;  // bf16 [linear_all_dim, hidden] (0.8B JM)
+        Tensor* linear_o_weight_jm = nullptr;    // bf16 [hidden, linear_kv_dim] (0.8B JM)
+        Tensor* linear_norm_weight = nullptr;    // f32
+        Tensor* linear_A_log = nullptr;          // f32
+        Tensor* linear_dt_bias = nullptr;        // bf16
+        Tensor* linear_conv1d_weight = nullptr;  // bf16 [channels, 1, kernel]
 
         // FFN
-        Linear gate_proj, up_proj, down_proj;
-        Linear gate_up_proj;
-        Tensor* gate_up_weight = nullptr; // bf16 [hidden, 2 * ff_dim]
-        Tensor* down_weight = nullptr;    // bf16 [ff_dim, hidden]
-        Tensor* gate_up_weight_jm = nullptr; // bf16 [2 * ff_dim, hidden]
-        Tensor* down_weight_jm = nullptr;    // bf16 [hidden, ff_dim]
+        Projection gate_up_proj;
+        Projection down_proj;
+        Tensor* gate_up_weight_jm = nullptr;     // bf16 [2 * ff_dim, hidden] (0.8B JM)
+        Tensor* down_weight_jm = nullptr;        // bf16 [hidden, ff_dim] (0.8B JM)
 
         std::vector<float> host_linear_A_negexp;
         std::vector<float> host_linear_dt_bias;
-        std::vector<float> host_linear_conv;      // [channels * kernel]
-        std::vector<float> host_linear_norm;      // [head_dim]
+        std::vector<float> host_linear_conv;     // [channels * kernel]
+        std::vector<float> host_linear_norm;     // [head_dim]
     };
 
     struct Buffers {
@@ -180,6 +191,10 @@ private:
         Tensor incr_scores;
     } buf_;
 
+    struct ProjectionWorkspace {
+        ProjectionScratch& scratch;
+    };
+
     friend struct aila::models::HybridLayerExecutor;
     friend struct aila::models::HybridDecodeBatchExecutor;
     using ExecutionPhase = aila::models::HybridExecutionPhase;
@@ -187,7 +202,7 @@ private:
     using LayerPlan = aila::models::HybridLayerPlan<Layer>;
     using DecoderPlan = aila::models::HybridDecoderPlan<Layer>;
     using LayerExecution = aila::models::HybridLayerExecution<
-        Buffers, LayerCache, aila::models::Bf16ProjectionWorkspace>;
+        Buffers, LayerCache, ProjectionWorkspace>;
     struct ProjectionPolicy;
     struct ProfileState;
 
@@ -205,6 +220,7 @@ private:
     void ensure_prefill_scores(Context& ctx, int seq_len);
     void ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len);
     void ensure_gdn_chunk_scratch(Context& ctx, int seq_len);
+
     void run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
                                      Tensor& qkv_src, Tensor& z_src,
                                      Tensor& a_src, Tensor& b_src);
@@ -217,6 +233,7 @@ private:
                                           Tensor& linear_all_src, Tensor& out_dst);
     void run_linear_delta_prefill_gpu_batched(Context& ctx, Layer& layer, LayerCache& cache,
                                               Tensor& fused_all, Tensor& out_dst, int seq_len);
+
     bool use_decode_jm_custom_path(int seq_len) const;
     bool use_decode_ffn_custom_path(int seq_len) const;
     void run_decode_ffn_gate_up_swiglu_custom(Context& ctx, const Layer& layer,
@@ -226,14 +243,12 @@ private:
     void run_decode_jm_matvec_custom(Context& ctx, Tensor& input,
                                      const Tensor& weight_jm,
                                      int in_dim, int out_dim, Tensor& output);
-    // Multi-row variants for independent decode sequences. Each row keeps the
-    // original per-row vec8/FMA order and reduction; only the launch count and
-    // weight re-reads are reduced by mapping rows onto one grid.
     void run_decode_jm_matvec_rows(Context& ctx, Tensor& input,
                                    const Tensor& weight_jm,
                                    int in_dim, int out_dim, Tensor& output, int rows);
     void run_decode_ffn_gate_up_swiglu_rows(Context& ctx, const Layer& layer,
                                             Tensor& input, Tensor& output, int rows);
+
     void debug_compare_linear_delta_decode(Context& ctx, int layer_idx,
                                            Layer& layer, LayerCache& cache,
                                            Tensor& qkv_src, Tensor& z_src,
@@ -244,6 +259,7 @@ private:
     void run_linear_delta_host(Context& ctx, Layer& layer, LayerCache& cache,
                                Tensor& qkv_src, Tensor& z_src, Tensor& a_src, Tensor& b_src,
                                int seq_len, Tensor& out_dst);
+
     static float softplus(float x);
     static float silu(float x);
     static void head_l2_norm_inplace(std::vector<float>& x, int seq_len, int num_heads, int head_dim, float eps);
@@ -254,6 +270,7 @@ private:
 
     ModelSpec spec_{};
     Qwen35TextConfig cfg_{};
+    bool is_nf4_ = false;
     Tensor* embed_weight_ = nullptr;
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
@@ -303,6 +320,8 @@ private:
     bool use_delta_linear_ = false;
     bool decode_ffn_custom_enabled_ = false;
 
+    ProjectionScratch linear_scratch_;
+
     struct LinearDeltaScratch {
         std::vector<sycl::ext::oneapi::bfloat16> h_qkv;
         std::vector<sycl::ext::oneapi::bfloat16> h_z;
@@ -322,5 +341,4 @@ private:
         std::vector<sycl::ext::oneapi::bfloat16> out_bf16;
     } linear_delta_scratch_;
     ops::GdnChunkScratch gdn_chunk_scratch_;
-
 };

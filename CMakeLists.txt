@@ -253,8 +253,7 @@ set(MODEL_DENSE_SOURCES
 )
 
 set(MODEL_QWEN35_SOURCES
-    src/models/Qwen35HybridTextBackend.cpp
-    src/models/Qwen35HybridBnb4Backend.cpp
+    src/models/Qwen35HybridBackend.cpp
     src/vision/Qwen35VisionEncoder.cpp
 )
 

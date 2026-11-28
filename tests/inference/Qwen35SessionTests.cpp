@@ -2,8 +2,7 @@
 #include "inference/Request.hpp"
 #include "inference/Scheduler.hpp"
 #include "inference/Session.hpp"
-#include "models/Qwen35HybridBnb4Backend.hpp"
-#include "models/Qwen35HybridTextBackend.hpp"
+#include "models/Qwen35HybridBackend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
@@ -322,9 +321,7 @@ LogitsTrace capture_legacy_last_rows(const std::string& modelDirectory, const Pl
     Context context;
     {
         ModelWeights weights;
-        std::unique_ptr<IModelBackend> backendOwner;
-        if (denseWeights) backendOwner = std::make_unique<Qwen35HybridTextBackend>();
-        else backendOwner = std::make_unique<Qwen35HybridBnb4Backend>();
+        std::unique_ptr<IModelBackend> backendOwner = std::make_unique<Qwen35HybridBackend>();
         auto& backend = *backendOwner;
         Tensor tokenIds;
         // Destruct before tokenIds/backend/weights on every exceptional exit.

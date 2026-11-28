@@ -6,8 +6,7 @@
 #include <aurex/types.hpp>
 #include "memory/SessionMemory.hpp"
 #include "models/Qwen3Backend.hpp"
-#include "models/Qwen35HybridBnb4Backend.hpp"
-#include "models/Qwen35HybridTextBackend.hpp"
+#include "models/Qwen35HybridBackend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
 #include "models/Qwen4ExpMtpRuntime.hpp"
 #include "models/Qwen4ExpStateDigest.hpp"
@@ -923,8 +922,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 if (textWeight && tensor.ndim() >= 2 && tensor.dtype() != aila::DType::bf16)
                     throw Error(ErrorCode::UnsupportedModel, "Shared dense text projections require BF16 weights: " + name);
             }
-            loaded->backend = std::make_unique<Qwen35HybridTextBackend>();
-        } else if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBnb4Backend>();
+            loaded->backend = std::make_unique<Qwen35HybridBackend>();
+        } else if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBackend>();
         else if (qwen4exp) loaded->backend = std::make_unique<Qwen4ExpBnb4Backend>();
         else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
@@ -1127,12 +1126,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
 
 std::shared_ptr<SessionState> LoadedModel::CreateSession() {
     aila::ScopedLogDeferral deferLogs;
-    if (state->denseWeights) {
-        auto backend = std::make_unique<detail::ModelSessionBackend<Qwen35HybridTextBackend>>(state);
-        backend->Initialize();
-        return std::make_shared<SessionState>(std::move(backend));
-    } else if (state->spec.family == ModelFamily::Qwen35Hybrid) {
-        auto backend = std::make_unique<detail::ModelSessionBackend<Qwen35HybridBnb4Backend>>(state);
+    if (state->denseWeights || state->spec.family == ModelFamily::Qwen35Hybrid) {
+        auto backend = std::make_unique<detail::ModelSessionBackend<Qwen35HybridBackend>>(state);
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));
     } else if (state->spec.family == ModelFamily::Qwen4Exp) {

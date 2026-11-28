@@ -353,14 +353,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
         } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
             backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
-        } else if (model_spec_.is_bitsandbytes_4bit()) {
-            if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
-                backend_ = std::make_unique<Qwen35HybridBnb4Backend>();
-            } else {
-                backend_ = std::make_unique<Qwen3Backend>();
-            }
         } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
-            backend_ = std::make_unique<Qwen35HybridTextBackend>();
+            backend_ = std::make_unique<Qwen35HybridBackend>();
         } else {
             backend_ = std::make_unique<Qwen3Backend>();
         }

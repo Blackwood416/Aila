@@ -1,4 +1,4 @@
-#include "models/Qwen35HybridTextBackend.hpp"
+#include "models/Qwen35HybridBackend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include "utils/SafeTensors.hpp"
@@ -48,7 +48,7 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 using Tokens = std::vector<int>;
 using Logits = std::vector<float>;
 using Plan = std::vector<Tokens>;
-using Backend = Qwen35HybridTextBackend;
+using Backend = Qwen35HybridBackend;
 
 constexpr char FixtureId[] = "aila-q35-grouped-bf16-16x32-d128-k4-v1";
 constexpr int Hidden = 128;
