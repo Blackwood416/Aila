@@ -44,11 +44,15 @@ if (rc == AILA_OK) {
 }
 ```
 
-Raw pixels may be RGB8, BGR8, RGBA8, or BGRA8 and may have padded rows.
-Encoded input accepts JPEG or PNG bytes. On every detection failure, output is
-reset to `NULL` and `0`. The threshold must be finite and in `[0,1]`; the limit
-must be in `[1,300]`. Calling detection on another model, or generation/ASR/TTS
-on a YOLO26 model, reports `AILA_ERR_MODEL_CAPABILITY` (numeric value 7).
+Raw pixels (`aila_detect_pixels`) may be RGB8, BGR8, RGBA8, or BGRA8 and may have
+padded rows (`byte_size >= (height - 1) * row_stride + width * channels`).
+Encoded input (`aila_detect_encoded`) accepts JPEG or PNG bytes (`size_t` length).
+Passing `NULL` for `config` uses `aila_default_detection_config()`. On Windows,
+IPC attachments are bounded to 512 MiB. Both `out_detections` and `out_count`
+must be non-NULL; on every detection failure they are reset to `NULL` and `0`.
+The threshold must be finite and in `[0,1]`; the limit must be in `[1,300]`.
+Calling detection on another model, or generation/ASR/TTS on a YOLO26 model,
+reports `AILA_ERR_MODEL_CAPABILITY` (numeric value 7).
 
 On Windows the proxy sends encoded and raw images as bounded IPC attachments via
 `vision.detect_encoded` and `vision.detect_pixels`; file requests use
@@ -591,7 +595,22 @@ One-shot TTS synthesis: text + optional voice cloning/style → WAV file. Intern
 - `config` — Generation config (`NULL` for defaults).
 - `output_wav_path` — Destination path for the output WAV file.
 
-Returns `0` on success, non-zero on error.
+Returns `0` on success, non-zero on error. Note that on the TTS decode path, a repetition penalty equal to `1.0` is automatically raised to `1.1`.
+
+#### `aila_synthesize_ex` & `aila_synthesize_stream_ex` (`AilaTTSOptions`)
+
+For explicit In-Context Learning (ICL) voice cloning or voice-clone mode control, use the `_ex` variants with `AilaTTSOptions` initialized via `aila_tts_options_default()`:
+
+```c
+AilaTTSOptions opts = aila_tts_options_default();
+opts.reference_text = "Reference audio transcript.";
+opts.voice_clone_mode = AILA_VOICE_CLONE_ICL; /* AUTO=0, ICL=1, XVECTOR_ONLY=2 */
+int rc = aila_synthesize_ex(engine, "Hello!", ref_wav, NULL, NULL, "english",
+                            NULL, &opts, out_wav);
+```
+
+- `AILA_VOICE_CLONE_ICL` requires both `reference_audio_path` and non-empty `options->reference_text`.
+- `aila_synthesize_stream_ex` accepts the same `const AilaTTSOptions* options` parameter alongside `callback` and `user_data`.
 
 #### Low-Level APIs
 
@@ -1003,7 +1022,7 @@ Returns v2 defaults with `struct_size` initialized.
 void aila_engine_reset_context(AilaEngine* engine);
 ```
 
-Clears conversation history and KV cache. Use to start a fresh conversation without destroying/recreating the engine.
+Clears conversation history and KV cache. Use to start a fresh conversation without destroying/recreating the engine. Because the function returns `void`, check `aila_last_error_code(engine)` afterward to detect RPC or busy failures.
 
 #### `aila_engine_context_length`
 
@@ -1011,7 +1030,7 @@ Clears conversation history and KV cache. Use to start a fresh conversation with
 int aila_engine_context_length(AilaEngine* engine);
 ```
 
-Returns the current context length in tokens (prompt + generated). Returns `0` if engine is `NULL`.
+Returns the current context length in tokens (prompt + generated). A return value of `0` may indicate an empty context, an uninitialized engine, an active stream, a `NULL` handle, or an RPC failure — check `aila_last_error_code(engine)` to disambiguate.
 
 ### Error Handling
 
@@ -1090,7 +1109,7 @@ typedef void (*AilaLogCallback)(int level, const char* message, void* user_data)
 const char* aila_version(void);
 ```
 
-Returns the library version string (currently `"0.2.0"`). The pointer is static and must not be freed.
+Returns the library version string (currently `"0.3.0"`, matching `VERSION.txt`). The pointer is static and must not be freed.
 
 ## Language Bindings
 

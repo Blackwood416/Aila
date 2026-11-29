@@ -391,9 +391,9 @@ Aila supports **zero-shot voice cloning** for Qwen3-TTS models in two modes:
     --stream-tts --synthesize "Hello!" --output-wav stream_out.wav > $null
 ```
 
-The `--rep-penalty` flag controls repetition penalty (auto-set to 1.1 for TTS). Increase it (e.g. `--rep-penalty 1.3`) if the output has repetitive artifacts, or decrease it (e.g. `--rep-penalty 1.0`) for more variation.
+The `--rep-penalty` flag controls repetition penalty for TTS: values `<= 1.0` are automatically raised to `1.1` on the CLI TTS path; pass higher values (e.g. `--rep-penalty 1.3`) to further suppress repetitive artifacts.
 
-Speaker embeddings are **automatically cached**: in-memory for the session lifetime, and persisted to disk (as `<audio_path>.ref.bin`) to avoid re-extraction on subsequent runs. Use `--ref-cache-dir <dir>` or `AILA_REF_CACHE_DIR` to store cache files in a centralized directory.
+Speaker embeddings are **automatically cached**: in-memory for the session lifetime, and persisted to disk as `<audio_path>.dim<dim>.ref.bin` (or `<dir>/<basename>.dim<dim>.ref.bin` when `--ref-cache-dir` / `AILA_REF_CACHE_DIR` is set; note that shared-directory lookup uses the audio basename, while ICL caches additionally incorporate a path hash).
 
 ### 📄 Messages JSON Format
 

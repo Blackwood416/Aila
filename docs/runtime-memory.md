@@ -12,9 +12,9 @@
 
 未初始化和busy的wire `memory`为null。C ABI返回OK并设置相应state，其他数值字段不表示零占用。设备健康继续由Client/Worker状态和故障事件判断。
 
-快照包括device和pinned host的当前字节、历史峰值、存活分配数量以及当前上限。除直接通过 SYCL USM 分配的张量外，Aurex Decode Graph 持有的外部设备内存（`DeviceArena` 与 `GraphControl`）亦通过 `Context::track_external_device_bytes` / `release_external_device_bytes` 纳入同一 `device_budget_` 账本计量。所有wire数值为严格uint64；当前值不得超过峰值或非零上限，零字节与零存活分配必须一致。模型释放后峰值保留；此后降低上限时，旧峰值可以超过新上限。
+快照包括device和pinned host的当前字节、历史峰值、存活分配数量以及当前上限（`pinnedHostBytes` 为历史字段名，亦纳入本地大页等对应 host 账本）。除直接通过 SYCL USM 分配的张量外，Aurex Decode Graph 持有的外部设备内存（`DeviceArena` 与 `GraphControl`）亦通过 `Context::track_external_device_bytes` / `release_external_device_bytes` 按估算 arena+control 字节一次计入 `device_budget_`（256 B 对齐进位可能存在微小差额；额度失败时可回退 eager）。所有wire数值为严格uint64；当前值不得超过峰值或非零上限，零字节与零存活分配必须一致。模型释放后峰值保留；此后降低上限时，旧峰值可以超过新上限。
 
-这些字段不包含WDDM驻留、oneDNN/驱动私有分配、普通host mirror/快照、STL/allocator元数据或网络缓冲。查询不是额外预留，也不能据此承诺后续分配一定成功。额度范围见 [执行资源](execution-resources.md)。
+这些字段不包含WDDM驻留、oneDNN/驱动私有分配、普通host mirror/快照、可分页 `embed_tokens`、部分 Qwen4Exp 实验图的 `zeMemAllocHost`、STL/allocator元数据或网络缓冲。查询不是额外预留，也不能据此承诺后续分配一定成功。额度范围见 [执行资源](execution-resources.md)。
 
 ## C++ 和 C API
 
@@ -37,13 +37,14 @@ if (result == AILA_INFERENCE_OK && memory.state == AILA_INFERENCE_MEMORY_READY) 
 
 ## Server 后台采样
 
-`AilaServer --memory-sample-ms N` 支持0关闭或100–60000ms；默认0，不增加原有服务的查询流量，也不增加默认report字段。显式启用时才要求新Worker能力。
+`AilaServer --memory-sample-ms N` 支持0关闭或100–60000ms；默认0（关闭时 `/health` 仍回显 `memory_sample_ms: 0`），不增加原有服务的查询流量，也不增加默认 `runtime_memory` 对象。显式启用非零间隔时才要求新Worker能力，且 `runtime_memory` 仅在 LLM Client 发布后出现。
 
 开启后，独立宿主线程发起最多一个在途内存RPC，每次1秒超时。`/health`和最终report只读取缓存，原来的`memory`加载信息保持不变，新增 `runtime_memory`：
 
-- `state`、`memory`、`epoch`：最后一次查询结果；尚无结果时为pending，查询失败时为error且memory为null。
+- `interval_ms`：配置的采样间隔（ms）。
+- `state`、`memory`、`epoch`：最后一次查询结果与 LLM Worker 连接身份；尚无结果时为pending，查询失败时为error且memory为null。
 - `age_ms`：宿主收到最后一次查询结果/错误后经过的时间，不是GPU采样时刻或设备完成时间。
-- `samples`、`busy_samples`、`failures`：查询结果计数。
+- `samples`、`busy_samples`、`failures`：总采样尝试次数（含失败尝试）及其中的 busy 与失败细分计数。
 - `sampling_stopped`：采样线程已停止；关闭后的缓存不代表Worker当前仍持有这些分配。
 - `error`：timeout、query_failed或limit_mismatch。有效快照的上限必须与Server加载配置一致。
 

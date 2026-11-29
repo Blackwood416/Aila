@@ -384,9 +384,9 @@ Aila 为 Qwen3-TTS 模型提供**零样本语音克隆**支持，包含两种模
     --stream-tts --synthesize "你好！" --output-wav stream_out.wav > $null
 ```
 
-`--rep-penalty` 参数控制重复惩罚（TTS 模式下自动设为 1.1）。如果输出出现重复伪影可调高（如 `--rep-penalty 1.3`），需要更多变化时可调低（如 `--rep-penalty 1.0`）。
+`--rep-penalty` 参数控制 TTS 重复惩罚：CLI TTS 路径会将 `<= 1.0` 的值自动提升为 `1.1`；若输出出现重复伪影可传入更高的值（如 `--rep-penalty 1.3`）。
 
-说话人嵌入会**自动缓存**：会话期间缓存于内存中，并持久化到磁盘（`<audio_path>.ref.bin`），避免重复提取。使用 `--ref-cache-dir <dir>` 或 `AILA_REF_CACHE_DIR` 环境变量可将缓存文件集中存储到指定目录。
+说话人嵌入会**自动缓存**：会话期间缓存于内存中，并持久化到磁盘为 `<audio_path>.dim<维度>.ref.bin`（指定 `--ref-cache-dir <dir>` 或 `AILA_REF_CACHE_DIR` 时存入 `<dir>/<basename>.dim<维度>.ref.bin`；注意集中目录按音频文件名 basename 索引，而 ICL 缓存另包含路径哈希）。
 
 ### 📄 Messages JSON 格式
 

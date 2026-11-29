@@ -369,15 +369,15 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_BF16_GEMV` | int | `1` | Enable native/Aurex bf16 GEMV kernel for decode projections and TTS decode. Set to `0` to fall back to dense GEMM |
-| `AILA_TTS_STREAM_BATCH` | int | `4` | Number of audio frames per streaming TTS callback chunk. Higher values reduce callback overhead at the cost of increased latency |
-| `AILA_TTS_MIMI_TRANSPOSE_CONV_VEC8` | bool | `true` | Reorder Mimi transpose-conv weights for contiguous vec8 input/weight loads |
-| `AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL` | bool | `true` | Fuse Mimi decoder kernel-1 conv2 output with residual accumulation |
+| `AILA_TTS_STREAM_BATCH` | int | `4` | CLI streaming TTS (`--stream-tts`) fallback batch size (audio frames per chunk when `--stream-batch` is not passed on CLI; higher values reduce callback overhead at the cost of latency) |
+| `AILA_TTS_MIMI_TRANSPOSE_CONV_VEC8` | bool | `1` | Reorder Mimi transpose-conv weights for contiguous vec8 input/weight loads |
+| `AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL` | bool | `1` | Fuse Mimi decoder kernel-1 conv2 output with residual accumulation |
 
 ## TTS Reference Embedding Cache (AILA_REF_*)
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_REF_CACHE_DIR` | string | `""` | Directory for persistent speaker embedding cache. When set, cache files are stored as `<dir>/<basename>.ref.bin`. When empty (default), cache files are stored alongside the reference audio (`<audio_path>.ref.bin`). |
+| `AILA_REF_CACHE_DIR` | string | `""` | Directory for persistent speaker embedding cache. When set, cache files are stored as `<dir>/<basename>.dim<dim>.ref.bin` (keyed by basename, so avoid basename collisions across directories; ICL caches additionally include a path hash). When empty (default), cache files are stored alongside the reference audio (`<audio_path>.dim<dim>.ref.bin`). |
 
 The speaker embedding cache avoids re-extracting the same reference audio on every TTS run.
 Embeddings are cached in memory (session-lifetime) and persisted to disk.
