@@ -1,6 +1,6 @@
 # 执行资源与分配额度
 
-`DeviceRuntime` 现在统一计量其 `Context` 显式分配的 device USM 和 pinned host USM。权重、KV/递归状态、激活、采样缓冲和用户分配的 oneDNN scratchpad 都使用同一账本。普通 host mirror/快照有单独的 Session payload 额度。
+`DeviceRuntime` 统一计量其 `Context` 显式分配的 device USM、pinned host USM，以及外部纳管的 Aurex Decode Graph 设备分配（`DeviceArena` 与 `GraphControl`，经 `Context::track_external_device_bytes` / `release_external_device_bytes` 计入 `device_budget_`）。权重、KV/递归状态、激活、采样缓冲、Decode Graph Arena 和用户分配的 oneDNN scratchpad 都使用同一账本。普通 host mirror/快照有单独的 Session payload 额度。
 
 这些计数描述引擎拥有的分配，不是 WDDM 驻留显存或进程 RSS。oneDNN primitive/driver 内部、STL 容器及 allocator 元数据、HTTP/管道/内核缓冲不能从 USM 账本推算，服务长期测试分别记录进程工作集、private bytes 和句柄。
 
@@ -77,4 +77,4 @@ Server 要求此能力，并提供：
 ./build-refactor/AilaModelAllocationTests.exe --backend qwen35_bf16 --model ./models/Qwen3.5-0.8B
 ```
 
-真实模型 fixture 检查极小额度拒载后恢复、Session 准入/回收、pinned 采样拒绝与另一会话继续执行。大 prefill 的局部拒绝仅在实测内存可将该场景与加载峰值区分时执行；否则明确报告 `NOT_COVERED`。GPU 用例全部串行，实际通过范围以 [验证记录](refactor-validation.md) 为准。
+真实模型 fixture 检查极小额度拒载后恢复、Session 准入/回收、Decode Graph 外部显存归零、pinned 采样拒绝与另一会话继续执行。大 prefill 的局部拒绝仅在实测内存可将该场景与加载峰值区分时执行；否则明确报告 `NOT_COVERED`。GPU 用例应串行执行。

@@ -1,8 +1,6 @@
 # 连续 decode 合批
 
-2026-09-12：最新独立 decode 行投影已完成构建，四种模型/权重配置的完整 logits、B1 对照、Request 重放、前向后 ResourceLimit 恢复及真实 GPU HTTP 均已通过本轮有限功能验收。最终主 CPU 组 20 项（含旧 ABI）、Server CPU 组 4 项、trace 38 项及 policy trace 6 项检查通过，MSVC SDK 和 HTTP Fake Worker 复核通过。集中压力、性能测量和长期稳定性仍留待后续阶段。
-
-此前复用 prefill 多行投影的两轮实现未通过既定数值门禁。原始失败证据与计算语义差异见 [重构验证记录](refactor-validation.md) 第 33 节，不作为当前行为。最终独立 decode 路线的已验收结果见本页末节，原数值门限保持不变。
+连续 decode 合批允许调度器在同一模型、同一设备域下，将 1..4 个就绪的独立 decode/finalizing 会话合并为一次多行前向步骤（`--decode-batch-size 1..4`，默认 `1`），覆盖统一后的 `Qwen3Backend`（NF4）与 `Qwen35HybridBackend`（NF4 / BF16）。单行文本 decode（`B=1`）默认走 Aurex 原生 Level Zero Decode Graph；多行批次（`B=2..4`）走多行权重复用投影、`HybridDecodeBatchExecutor`、多行 Norm/Elementwise/DeltaNet 以及多行 Decode Attention，与单行结果保持数值对称。
 
 ## 开关与适用范围
 
@@ -37,7 +35,7 @@ Hybrid 以下旧模式保持完整的单请求路径，不进入合批：
 
 最早就绪的请求作为当前调度步的起点，同模型的就绪 decode/finalizing 请求可以加入；本步结束后存活请求移到队尾。未选中的 prefill 或其他模型请求随后获得调度机会，已完成请求腾出的活动槽允许排队请求进入。混合长短请求不要求相同位置或相同 context length。
 
-执行批次中的每一行代表一个独立 Session，不是单序列的相邻 token。QKV（Hybrid 包含 linear-all）、输出投影和 FFN down 通过独立的 `ForwardDecodeRows` 分发，NF4 与 BF16 的实际执行方式见下节。RMSNorm、残差加法＋RMSNorm 均逐行调用原 count=1 内核。Gate/Up 逐行调用原 fused helper；不可用时调用 count=1 的原投影和 SwiGLU fallback，保留单行 decode 的权重及激活舍入边界。Attention、LM head 和采样同样保留逐序列语义。
+执行批次中的每一行代表一个独立 Session，不是单序列的相邻 token。QKV（Hybrid 包含 linear-all）、输出投影、FFN gate+up+SwiGLU 和 FFN down 通过 `ForwardDecodeRows` 及 `HybridDecodeBatchExecutor` 分发（含混合文本+多模态批次中的逐行 Aurex/Aila 对称派发），Norm、残差加法+RMSNorm、门控、QKV 准备、DeltaNet 递归和 Attention 均使用对应的 `_rows` 多行内核，同时保留与 B=1 相同的算术边界。LM head 亦通过多行投影复用权重，采样保留逐序列独立 RNG 语义。
 
 Hybrid 的卷积历史、DeltaNet 递归矩阵和 host mirror 仍属于各自 Session；行视图与回写必须保持该对应关系，没有 padding 行更新他人状态。
 
@@ -162,9 +160,7 @@ Request 设备用例在四种配置上均通过 `4→3→2→1` 动态缩批、�
 
 同配置内的 p50 波动为 0.05%（Qwen3）、0.86%（NF4）与 1.68%（BF16），说明所测时长内无持续退化；这不等于已验证无上限的长期行为，也不是跨天运行。
 
-本轮保留两项未通过证据，不作为达标样本：一次 Qwen3.5 0.8B NF4 的 5016 请求合批 soak 虽然全部请求达到预期结局（2512 完成、2504 断连、无失败/拒绝/慢客户端取消、final report 正常关闭、Job 排空），但被 runner 的框架 ERROR/FATAL 日志门禁判为失败——3 条 trantor 断连诊断与 [HTTP 探针](refactor-http-probe.md) 中已记录的 `0`/`10053` 同类；另一次 HTTP 合批夹具的 `disconnect_peer_and_slot_reuse` 用例超时，同产物重跑即通过，判定为间歇性时序敏感而非确定缺陷。两次证据原文保留，日志门禁未放宽。
-
-以上是受限测量：小时级覆盖为每个配置约 0.76..1.09 小时、共三个配置，未覆盖跨天运行、更多配置的长时间连续运行及驱动私有资源；吞吐含服务传输与观测开销，不能当作 kernel 吞吐；显式 USM 观测也不代表驱动私有分配或全部 WDDM/RSS。
+本轮保留的边界说明：小时级覆盖为每个配置约 0.76..1.09 小时、共三个配置，未覆盖跨天运行与驱动私有资源计量；吞吐含服务传输与观测开销，不能当作 kernel 吞吐；显式 USM 观测也不代表驱动私有分配或全部 WDDM/RSS。
 
 ## BF16 多行投影
 
@@ -187,7 +183,7 @@ Request 设备用例在四种配置上均通过 `4→3→2→1` 动态缩批、�
 
 并发 1 时四配置的变化为 -0.8%/-0.7%/+0.2%/+0.7%，两臂跨进程极差 0.1%..4.0%；也就是说并发 4 的收益（+12.8%..+55.1%）远大于观测到的波动，而单请求路径在噪声内不变。原始 p50 值见 `p7-repeat-measurements.json`。
 
-数值与功能阶段的原始运行、guard、最终 CPU 日志和各组 `audit.json` 位于 `tmp/refactor/p7-continuous-batching-20260912/`，汇总见 [重构验证记录](refactor-validation.md)；23 组正式 GPU 功能验证全部通过，审计确认对应 Job 已排空且未发现该阶段新增系统故障。2026-09-18 起的吞吐、集中运行、近容量与小时级证据位于 `tmp/refactor/p7-batching-perf-20260918/`，其中 `p7-batching-performance-summary.json` 与 `p7-bf16-rows-summary.json` 汇总全部通过轮次、执行批宽、保留失败与产物哈希。P7 的功能边界、吞吐/延迟收益、近容量长 prompt、小时级长稳与 BF16 多行投影均已有独立执行证据；batched/ragged attention、分页 KV、跨天长期运行及完整驱动私有资源计量仍未完成，本页不表示 P7 全阶段或整个重构完成。
+回归测试入口：GPU 合批数值/生命周期验收见 `AilaQwen3BatchTests`、`AilaHybridBatchTests`（`--storage nf4|bf16`）与 `tests/server/batching_gpu_tests.py`；CPU 契约与调度器验收见 `tests/server/batching_socket_tests.py` 及 `ctest -L 'cpu|abi'`。
 
 ## 多行 decode attention
 
@@ -201,7 +197,7 @@ Request 设备用例在四种配置上均通过 `4→3→2→1` 动态缩批、�
 
 2026-09-22 把多行 decode attention 从 baseline 扩展到 exact-partial-merge：新增 `attention_decode_rows_exact_merge_impl<Quantized, 128|256>`，每个 `(sequence, head, tile)` 复用单行 merge 算术体，partials 区域改为每序列私有的 `[4, head, tile, stride]`。派发对齐单行调度：`head_dim 256` 低于阈值走多行 baseline，两个 head_dim 的达标行走多行 merge，其余（decode window/sink、head_dim 128 低于阈值时的 joint-matrix、no partials、跨阈值混合行）保持逐行。`AILA_ATTN_DECODE_ROWS=0` 仍可整体恢复逐行。
 
-四配置新增近阈值长上下文批次（capacity 2176、prefix 2100..2115、B=4），每配置 12 行逐位相同、`greedy_changed=0`、无 `failed_values`；路径日志直接记录所选内核。期间修复一个真实缺陷：长行曾被按 baseline body 计算（partials 的 head 维误判），NF4 长上下文随即不再逐位相同；修正后四配置全部通过，`ctest` 54 项 100% 通过。原失败证据保留。见 [重构验证记录](refactor-validation.md) 第 35 节。
+四配置覆盖近阈值长上下文批次（capacity 2176、prefix 2100..2115、B=4），每配置 12 行逐位相同、`greedy_changed=0`、无 `failed_values`；路径日志直接记录所选内核。
 
 ## 多行 Joint-Matrix Decode Attention
 

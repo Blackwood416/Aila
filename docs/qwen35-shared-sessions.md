@@ -10,6 +10,7 @@
 
 - Full Attention 的 K/V 与实际上下文长度。
 - 每个 DeltaNet 层的 float32 递归矩阵、卷积历史、环形位置、host mirror 和 device dirty 标记。
+- Per-session `DecodeGraphCache`（Aurex 原生 Level Zero Regular Command List 与 `DeviceArena`，持有 `shared_ptr<aurex::Context>` 并纳入 `device_budget_` 计量；使用独立的固定地址 `decode_logits`，避免长 prefill 扩容 `logits` 导致休眠会话的解码图失效）。
 - 回滚快照及其 checkpoint 长度。
 - MRoPE 位置、文本位置偏移和 embedding override 存储。现有媒体 setter 只操作旧默认 Session；这些状态不会流入显式文本 Session。
 
@@ -100,6 +101,6 @@ ctest --test-dir build-refactor -C Release -R '^AilaQwen35SessionTests$' --outpu
 ./build-refactor/AilaQwen35SessionTests.exe --storage bf16 --model ./models/Qwen3.5-0.8B
 ```
 
-没有提供真实模型时 GPU fixture 返回 77，CTest 标记跳过。所有 GPU 检查、CLI 对照与 benchmark 串行运行。fixture 覆盖独立 legacy 有效末行参考、同形状逐步 logits、四会话生成/续写、快照恢复/淘汰/禁用、取消与资源回收、所有权、host/device 预算和 scoped/global KV 配置矩阵。执行结果及范围见 [refactor-validation.md](refactor-validation.md)。
+没有提供真实模型时 GPU fixture 返回 77，CTest 标记跳过。所有 GPU 检查、CLI 对照与 benchmark 应串行运行。fixture 覆盖独立 legacy 有效末行参考、同形状逐步 logits、四会话生成/续写、快照恢复/淘汰/禁用、取消与资源回收、所有权、host/device 预算和 scoped/global KV 配置矩阵。
 
 `--case four-sessions`、`interleaved-logits` 和 `legacy-last-rows` 可独立运行对应场景；默认 `all` 保留完整门禁。筛选运行使用新的进程和工作区，比较仍要求每个 token / logit 精确一致，不放宽浮点容差。

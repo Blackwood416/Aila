@@ -12,7 +12,7 @@
 
 未初始化和busy的wire `memory`为null。C ABI返回OK并设置相应state，其他数值字段不表示零占用。设备健康继续由Client/Worker状态和故障事件判断。
 
-快照包括device和pinned host的当前字节、历史峰值、存活分配数量以及当前上限。所有wire数值为严格uint64；当前值不得超过峰值或非零上限，零字节与零存活分配必须一致。模型释放后峰值保留；此后降低上限时，旧峰值可以超过新上限。
+快照包括device和pinned host的当前字节、历史峰值、存活分配数量以及当前上限。除直接通过 SYCL USM 分配的张量外，Aurex Decode Graph 持有的外部设备内存（`DeviceArena` 与 `GraphControl`）亦通过 `Context::track_external_device_bytes` / `release_external_device_bytes` 纳入同一 `device_budget_` 账本计量。所有wire数值为严格uint64；当前值不得超过峰值或非零上限，零字节与零存活分配必须一致。模型释放后峰值保留；此后降低上限时，旧峰值可以超过新上限。
 
 这些字段不包含WDDM驻留、oneDNN/驱动私有分配、普通host mirror/快照、STL/allocator元数据或网络缓冲。查询不是额外预留，也不能据此承诺后续分配一定成功。额度范围见 [执行资源](execution-resources.md)。
 
@@ -59,4 +59,4 @@ if (result == AILA_INFERENCE_OK && memory.state == AILA_INFERENCE_MEMORY_READY) 
 python tests/server/memory_socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --output tmp/refactor/memory-http
 ```
 
-该命令仅接受CPU fake Worker。真实GPU验证使用机器守卫、Windows Job和watchdog，检查与冻结旧版本的完整token序列、并发查询、取消恢复、Session重复创建释放和最后模型释放后的账本归零；实际覆盖范围记录在 [重构验证](refactor-validation.md)。
+该命令仅接受CPU fake Worker。真实GPU验证由 `AilaModelAllocationTests` 与 `AilaExecutionResourcesTests` 覆盖：检查双预算、并发查询、取消恢复、Session 重复创建释放、Decode Graph 外部显存释放以及最后模型释放后的账本归零。

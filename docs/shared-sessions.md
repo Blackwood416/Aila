@@ -1,14 +1,14 @@
 # 共享模型文本会话
 
-当前实现位于 `src/inference`，支持进程内的 Qwen3 NF4、Qwen3.5 Hybrid NF4 与 BF16 文本权重，共享会话使用 BF16 KV。旧 `InferenceEngine`、CLI 和 C ABI 保留原有入口；已迁移后端的旧入口使用默认会话外观，缓存按需创建。Token API 支持手动步进和自动 [Scheduler](scheduler.md)。本文描述进程内的资源与故障语义；Hybrid 的详细约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)，跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，服务层进度见 [重构路线图](refactor-roadmap.md)。
+当前实现位于 `src/inference`，支持进程内的 Qwen3 NF4、Qwen3.5 Hybrid NF4 与 BF16 文本权重（底层分别由统一后的 `Qwen3Backend` 与 `Qwen35HybridBackend` 承接），共享会话使用 BF16 KV。旧 `InferenceEngine`、CLI 和 C ABI 保留原有入口；已迁移后端的旧入口使用默认会话外观，缓存按需创建。Token API 支持手动步进和自动 [Scheduler](scheduler.md)。本文描述进程内的资源与故障语义；Hybrid 的详细约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)，跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)。
 
 ## 资源与执行约定
 
 | 对象 | 当前实现 |
 | --- | --- |
-| `DeviceRuntime` | 活动句柄共享默认 SYCL 设备的 Context 和执行锁；覆盖所有设备资源的生命周期 |
-| `LoadedModel` | 一次加载的原始/融合权重、模型配置和一个执行槽；创建会话不重新加载权重 |
-| `SessionState` | 独立 KV、Hybrid 递归/卷积状态及快照、实际缓存长度和操作租约；持有模型及运行时资源 |
+| `DeviceRuntime` | 活动句柄共享默认 SYCL 设备的 Context（含共享 `aurex::Context`）和执行锁；覆盖所有设备资源的生命周期 |
+| `LoadedModel` | 一次加载的原始/融合权重、模型配置、`ExecutionPolicy` 快照和一个执行槽；创建会话不重新加载权重 |
+| `SessionState` | 独立 KV、Hybrid 递归/卷积状态及快照、per-session `DecodeGraphCache`（持有 `shared_ptr<aurex::Context>`）、实际缓存长度和操作租约；持有模型及运行时资源 |
 | `RequestState` | 输入进度、生成 token、采样配置、独立 RNG、取消和终态 |
 | `Scheduler` | 专用提交线程、轮转队列、准入限制、有界 token 输出和故障传播 |
 | 执行槽 | 共享输入/采样缓冲，以及暂时仍位于各模型 backend 内的激活、scratch 和可变 oneDNN 绑定 |
@@ -29,7 +29,7 @@
 
 host 快照按需分配，额度按最大保留数量预留；禁用快照仍保留 mirror。Session 额度之外，`DeviceRuntime::SetAllocationLimits(deviceBytes, pinnedHostBytes)` 可在加载前限制整个 Context 的显式 USM，包含权重和执行 scratch；`Memory()` 提供两类 USM 的当前量、峰值、分配数量及上限。缓存所有权、增长时新旧缓冲共存、局部额度失败恢复及计量范围详见 [执行资源](execution-resources.md)。这些额度不包含全部 oneDNN/driver 分配、STL/allocator 元数据及网络缓冲，不能当作总 RSS 或 WDDM 驻留显存上限。
 
-共享会话的 KV 要求 BF16。Qwen3 检查 `AILA_KV_QUANT=0`；Qwen3.5 检查有效 `AILA_VLM_KV_QUANT`，未设置时回退到 `AILA_KV_QUANT`，显式 scoped 值 0 优先于全局值 1。新接口在加载及显式创建会话时拒绝量化 KV，返回 `InvalidArgument`；旧入口保留原有配置语义。既有 FP8 路径的验证证据见 [refactor-validation.md](refactor-validation.md)。
+共享会话的 KV 要求 BF16。Qwen3 检查 `AILA_KV_QUANT=0`；Qwen3.5 检查有效 `AILA_VLM_KV_QUANT`，未设置时回退到 `AILA_KV_QUANT`，显式 scoped 值 0 优先于全局值 1。新接口在加载及显式创建会话时拒绝量化 KV，返回 `InvalidArgument`；旧入口保留原有配置语义。
 
 ## 使用步骤
 
@@ -69,7 +69,7 @@ while (!IsTerminal(requestA->Snapshot().status) ||
 }
 ```
 
-Qwen3.5 NF4 使用 `LoadedModel::LoadQwen35Nf4`，未量化 BF16 text checkpoint 使用 `LoadedModel::LoadQwen35Bf16`；后者检查模型配置及 text matrix dtype。其余 Request/Scheduler 接口相同，可通过 `maxRecurrentSnapshots` 和 `maxSessionHostBytes` 设置回滚及 host 预算。BF16 text 入口目前仅在进程内提供，IPC/HTTP 仍明确选择 NF4 后端。
+Qwen3.5 NF4 使用 `LoadedModel::LoadQwen35Nf4`，未量化 BF16 text checkpoint 使用 `LoadedModel::LoadQwen35Bf16`；后者检查模型配置及 text matrix dtype。其余 Request/Scheduler 接口相同，可通过 `maxRecurrentSnapshots` 和 `maxSessionHostBytes` 设置回滚及 host 预算。三种权重路径（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`）均已接入 IPC v2 与 HTTP/SSE 服务。
 
 `RequestState::Create()` 将输入追加到已有缓存，要求非空输入，并预留 `已有缓存 + 输入 + max_new_tokens` 的容量。它不推断聊天前缀、不复用其他会话历史。每个 Session 同时只能有一个请求；重复提交及活动期间的 `Reset/Truncate/ForwardLogits` 返回 `ErrorCode::Busy`。`Step()` 也拒绝并发或递归调用。
 
@@ -108,7 +108,7 @@ Qwen3 的 `Truncate(length)` 恢复到指定长度；Hybrid 向前截断时返�
 
 当前 Token API 支持 greedy、固定 seed 采样、已有 repetition/presence/frequency penalties，以及显式停止 token。它继承现有采样算子的行为；不改变旧生成接口的采样规则。`thinking_budget_tokens` 必须为 -1；聊天模板、thinking budget、工具调用和文本流解析尚未迁入这个低层驱动，旧接口继续支持原有能力。
 
-`LoadQwen3Nf4` 与 `LoadQwen35Nf4` 分别接受对应模型的 NF4 文本权重，`LoadQwen35Bf16` 复用同一共享会话执行、采样、预算和故障框架。视觉、ASR/TTS、Diffusion 等共享会话能力尚未迁移，继续使用旧入口；Hybrid 媒体 setter 只作用于旧默认 Session。发布显式 Session 后，backend 拒绝 reload 或 LoRA 替换。后续批执行及 IPC/HTTP 服务层的进度以 [重构路线图](refactor-roadmap.md) 为准；接口约定见 [IPC v2 文档](inference-ipc-v2.md)，独立 HTTP 依赖探针的结果见 [refactor-http-probe.md](refactor-http-probe.md)。
+`LoadQwen3Nf4` 与 `LoadQwen35Nf4` 分别接受对应模型的 NF4 文本权重，`LoadQwen35Bf16` 复用同一共享会话执行、采样、预算和故障框架。视觉、ASR/TTS、Diffusion 等共享会话能力通过独立媒体 Worker 或旧入口提供；Hybrid 媒体 setter 只作用于旧默认 Session。发布显式 Session 后，backend 拒绝 reload 或 LoRA 替换，且 `ExecutionPolicy` 中与会话状态布局相关的开关（如 `q35_force_host_grouped_linear`）在存在活动会话时保持冻结。接口约定见 [IPC v2 文档](inference-ipc-v2.md) 与 [HTTP/SSE 服务](inference-server.md)。
 
 本轮主任务已统一验证 `AilaRuntimeFaultTests` 的 7 组 CPU 用例通过，覆盖同步 SYCL/oneDNN 类型注入、首因不被后续 drain 覆盖、成功工作仍需通过最终 drain、普通 host/file/参数/准入失败保持局部、清理设备故障覆盖普通失败、析构与有界诊断、权重恢复边界。`AilaSchedulerTests` 新增的 3 组生命周期故障用例也已通过，整个测试目标为 22/22；覆盖已完成未读流保留、Submit 准入竞争回滚及日志回调重入报告。CPU 测试使用可注入的异常类型和 drain/gate，不创建 SYCL Context，不代表真实 GPU/driver 故障注入。
 
@@ -125,4 +125,4 @@ $env:AILA_VLM_KV_QUANT = '0'
 ctest --test-dir build-refactor -C Release -R '^AilaQwen35SessionTests$' --output-on-failure
 ```
 
-未提供模型时 GPU 用例以返回码 77 标记跳过。GPU 检查与 benchmark 必须串行运行；结果以 [refactor-validation.md](refactor-validation.md) 为准。会话用例使用相同的各自分块形状，对照独立执行与交错执行的每步 logits 和生成 token，并覆盖取消、回滚、资源回收、Busy 和所有者生命周期。Hybrid 额外覆盖旧入口有效末行、快照淘汰/禁用、host/device 额度和 scoped KV 配置。跨源码版本的 CLI 回归应另用 `perf/compare-token-traces.ps1` 比较完整 trace；测试不能用不完整日志宣称 token 一致。
+未提供模型时 GPU 用例以返回码 77 标记跳过。GPU 检查与 benchmark 必须串行运行。会话用例使用相同的各自分块形状，对照独立执行与交错执行的每步 logits 和生成 token，并覆盖取消、回滚、资源回收、Busy 和所有者生命周期。Hybrid 额外覆盖旧入口有效末行、快照淘汰/禁用、host/device 额度和 scoped KV 配置。跨源码版本的 CLI 回归应另用 `perf/compare-token-traces.ps1` 比较完整 trace；测试不能用不完整日志宣称 token 一致。

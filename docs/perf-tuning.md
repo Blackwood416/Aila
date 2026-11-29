@@ -2,9 +2,15 @@
 
 ## Benchmark Quick Start
 
-```bash
-pwsh build.ps1
-pwsh bench.ps1 -ModelDir '<model>' -PromptTokens 2048 -GenTokens 512 -BenchIters 3 -WarmupIters 1
+```powershell
+# Fast GPU iteration build (DG2 AOT + -fno-sycl-rdc + per_source)
+pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
+
+# Release / Benchmark build (DG2 AOT + -fno-sycl-rdc + per_kernel)
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
+
+# Standalone CLI benchmark
+.\build-refactor\Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 512 --bench-iters 3 --bench-warmup 1
 ```
 
 ## Key Metrics
@@ -18,7 +24,7 @@ pwsh bench.ps1 -ModelDir '<model>' -PromptTokens 2048 -GenTokens 512 -BenchIters
 
 ## Profiling vs Real Decode
 
-The built-in profiler (`AILA_PROFILE_Q35_DECODE=1`) adds `ctx.synchronize()` after each pipeline stage, serializing the async GPU pipeline.
+The built-in profiler (`AILA_PROFILE_Q35_DECODE=1`) adds `ctx.synchronize()` after each pipeline stage, serializing the async GPU pipeline (and disabling Aurex Decode Graph capture).
 
 - **Profiled decode time is ~2.5× slower** than real decode
 - **Profiled prefill time is ~1.3× slower**
@@ -26,45 +32,51 @@ The built-in profiler (`AILA_PROFILE_Q35_DECODE=1`) adds `ctx.synchronize()` aft
 
 ### Decode Profile
 
-```
-AILA_PROFILE_Q35_DECODE=1 AILA_PROFILE_Q35_DECODE_EVERY=4 \
-./build/Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 32 \
-  --bench-iters 1 --bench-warmup 0
+```powershell
+$env:AILA_PROFILE_Q35_DECODE = '1'
+$env:AILA_PROFILE_Q35_DECODE_EVERY = '4'
+.\build-refactor\Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 32 --bench-iters 1 --bench-warmup 0
 ```
 
 ### Prefill Profile
 
-```
-AILA_PROFILE_Q35_PREFILL=1 AILA_PROFILE_Q35_PREFILL_EVERY=1 \
-./build/Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 1 \
-  --bench-iters 1 --bench-warmup 0
+```powershell
+$env:AILA_PROFILE_Q35_PREFILL = '1'
+$env:AILA_PROFILE_Q35_PREFILL_EVERY = '1'
+.\build-refactor\Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 1 --bench-iters 1 --bench-warmup 0
 ```
 
 ## Key Environment Variables
 
-### Performance
+See [Environment_Variables.md](Environment_Variables.md) for the complete authoritative registry (strictly following `Explicit Env > CLI/Server Flag > Code Default`, snapshotted once per backend via `ExecutionPolicy`).
+
+### Performance & Aurex Decode Graphs
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AILA_BNB4_FUSED_PREFILL` | 1 | Enable fused NF4 dequant+GEMM for prefill (faster than oneDNN) |
-| `AILA_BNB4_GEMV_WG` | 256 | Override SG16 GEMV work-group size (min 32) |
-| `AILA_FUSE_RESIDUAL_ADD` | 0 | Fuse residual +=hidden into O-proj/down GEMV (experimental, -1.5%) |
+| `AILA_Q3_DECODE_GRAPH` | `1` | Native Aurex Level Zero Regular Command List decode graph for `Qwen3Backend` (auto-guarded against quantized KV, window/sink, LoRA, profiling). |
+| `AILA_Q35_DECODE_GRAPH` | `1` | Native Aurex Level Zero Regular Command List decode graph for `Qwen35HybridBackend` (auto-guarded against quantized KV, window/sink, LoRA, multimodal/MRoPE, host-grouped linear). |
+| `AILA_BNB4_FUSED_PREFILL` | `1` | Enable fused NF4 dequant+GEMM (`Aurex` ESIMD XMX / Aila tiled) for prefill. |
+| `AILA_BF16_GEMV` | `1` | Enable native/Aurex BF16 GEMV for single-row & multi-row BF16 decode. |
+| `AILA_BNB4_GEMV_WG` | `256` | Override SG16 GEMV work-group size (min 32). |
+| `AILA_FUSE_RESIDUAL_ADD` | `0` | Fuse residual += hidden into O-proj/down GEMV (experimental, -1.5%). |
 
 ### Attention
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AILA_ATTN_JM` | 1 | Joint Matrix attention (0=off, 1=auto, 2=force) |
-| `AILA_ATTN_JM_TILE` | auto | JM tile selection (0=1×8×16, 1=32×32×16, 2=8×8×16) |
-| `AILA_ATTN_DECODE_WG` | 512 | Phase 2 softmax/V work-group size |
-| `AILA_ATTN_DECODE_WINDOW` | 0 | Sliding window attention length (0=full context) |
+| `AILA_ATTN_JM` | `1` | Joint Matrix attention (`0`=off, `1`=auto, `2`=force) |
+| `AILA_ATTN_JM_TILE` | auto | JM tile selection (`0`=1×8×16, `1`=32×32×16, `2`=8×8×16) |
+| `AILA_ATTN_DECODE_WG` | `512` | Phase 2 softmax/V work-group size |
+| `AILA_ATTN_DECODE_WINDOW` | `0` | Sliding window attention length (`0`=full context; `>0` disables Decode Graph) |
 
-### Pipelining
+### Pipelining & Build
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AILA_STREAM_OUTPUT` | auto | Stream tokens as they are generated |
-| `AILA_LOG_LEVEL` | info | Log verbosity (verbose/debug/info/warning/error) |
+| `AILA_LOG_LEVEL` | `info` | Log verbosity (`verbose`/`debug`/`info`/`warning`/`error`) |
+| `SYCL_CACHE_PERSISTENT` | `0` | Disabled by default in code (`sycl9.dll` crashes with `0xC0000005` on Windows oneAPI 2026.2 when set to `1`). Use `-Profile Dev-AOT` instead of JIT persistent cache. |
 
 ## Known-Good Configurations
 
