@@ -49,4 +49,4 @@ ctest --test-dir build-refactor -R '^AilaLegacyText(Session|Api)Tests$' --output
 
 CPU seam 故意让后端在第一个回调前执行全部输出，验证精确截断、回退到 0、粗粒度 checkpoint 的恢复，以及异常、reasoning、工具/流事件、模板环境、短 V2 结构和历史溢出。公开 ctypes 测试在隔离的 host/runtime 目录中使用经过哈希校验的 CPU Worker，验证真实管道、四 Engine 共享一个进程、槽位复用、回调线程/重入/销毁、DLL 卸载和有限生命周期句柄计量。
 
-真实 GPU 比较使用修改前完整独立 Worker/Proxy 产物，逐项比较文本、JSON、流事件、上下文和旧串行/新并发结果；取消另作 accepted-prefix 对照。运行必须使用机器守卫、Windows Job 和 watchdog。证据及实际通过范围见 [验证记录](refactor-validation.md)。
+真实 GPU 比较逐项核对文本、JSON、流事件、上下文和旧串行/新并发结果；取消另作 accepted-prefix 对照。GPU 用例应串行运行。

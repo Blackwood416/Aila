@@ -1,10 +1,10 @@
 # 共享推理 IPC v2 实施协议
 
-日期：2026-09-09。**状态：Qwen3 NF4 与 Qwen3.5 Hybrid NF4/BF16 token 入口均已接入 IPC v2。** codec、Worker controller/管道外壳、普通 C++ `InferenceClient`/Win32 transport 及设备故障处理共用一套实现，旧 Worker/Proxy 和公共 C ABI 保持 v1。普通 C++ [HTTP/SSE 服务](inference-server.md) 已接入三种权重后端。实现入口见 [IPC v2 实现记录](inference-ipc-v2-implementation.md)，各批实际证据见 [refactor-validation.md](refactor-validation.md)，BF16 远端接入见第 18 节，阶段安排见 [refactor-roadmap.md](refactor-roadmap.md)。
+**状态：Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 与 Qwen4Exp NF4 token 入口均已接入 IPC v2。** codec、Worker controller/管道外壳、普通 C++ `InferenceClient`/Win32 transport 及设备故障处理共用一套实现，旧 Worker/Proxy 和公共 C ABI 保持 v1。普通 C++ [HTTP/SSE 服务](inference-server.md) 已接入各后端。实现入口见 [IPC v2 实现记录](inference-ipc-v2-implementation.md)。
 
 本文保留 v2 的协议契约。实现位于 `src/ipc/InferenceProtocol.*`、`src/runtime/InferenceClient.*`、`src/runtime/InferencePipeTransport.cpp` 和 `src/worker/{InferenceWorker,InferenceWorkerMain}.*`，通过 `SharedInferenceEngine.cpp` 接入已有 Model/Session/Scheduler。进程内资源与调度语义见 [shared-sessions.md](shared-sessions.md) 和 [scheduler.md](scheduler.md)。协议枚举使用稳定字符串，不直接发送 C++ 枚举的整数值或结构体内存。
 
-2026-09-12 新增可选的 [连续 decode 合批](continuous-batching.md) 配置；本轮实现的 CPU 集成与设备/HTTP 实测待主代理完成。下方已有验证快照保留其原始范围，不作为新增功能的通过记录。
+可选 [连续 decode 合批](continuous-batching.md) 配置通过 `continuous_batching_v1` 协商启用。
 
 ## 1. 首片边界及兼容模式
 
@@ -301,9 +301,9 @@ SafeTensors 的逐 tensor 恢复会原样传播 SYCL 上传异常，Qwen3.5 tied
 
 关闭模式丢弃 token 是 v2 传输层已实现的 Shutdown 输出放弃语义，不适用于普通 Cancel；正常运行的读者不能用这种方式越过未消费输出。`Scheduler::Shutdown()` 本身保留可读输出，句柄在 Scheduler 销毁后仍可读取；ACK、私有排空和 deliveryAbandoned 由 v2 宿主与 Worker bridge 负责，不属于 core 的输出丢弃行为。关闭期间终态的 wire 校验仍完整进行，然后在本地保留小型最终状态及交付计数供用户查询。需要全部输出的调用方应先消费请求终态，再执行 v2 Shutdown。grace 只是请求的收尾期限，不承诺 SYCL kernel 可以在该期限内被安全抢占。
 
-## 10. 首个可交付纵向切片
+## 10. 验收契约与实现边界
 
-原最小命令集为 11 项，第 5 节现在还包含可选的 reset/truncate 两项。输入输出均为 token，普通 C++ 宿主不加载 oneAPI DLL。以下保留首片验收要求，后续扩展的运行证据见 [验证记录](refactor-validation.md)，不能将已编译等同于 GPU 验收通过。
+第 5 节定义了完整命令集（含可选的 reset/truncate、memory_query、set_log_level 与 continuous_batching）。输入输出均为 token，普通 C++ 宿主不加载 oneAPI DLL。实现说明与测试入口见 [inference-ipc-v2-implementation.md](inference-ipc-v2-implementation.md)。
 
 1. v2 codec/schema、private host connection 和 CPU fake Worker 已实现；验证两个 submit 可同时处于 accepted，在 A 仍生成时 B 能 accepted，cancel/query/release 有独立结果路由。客户端受控 transport 单测已通过；用 gate 控制步骤，不依赖 sleep 猜测交错。
 2. 接入现有 Model/Session/Scheduler，运行同模型 A/B 和 1/2/4 Session token 测试；对照直接进程内请求，保持各请求分块形状、seed 和 penalties 一致。
@@ -319,27 +319,9 @@ SafeTensors 的逐 tensor 恢复会原样传播 SYCL 上传异常，Qwen3.5 tied
 - 当前全局 1024 帧事件队列、`EventWriter` 同步写 pipe 和“慢 callback 阻塞事件消费”不能承担多客户端的背压语义。
 - `ProxyEngine::stream_active_` 仍是旧引擎外观的兼容门；新路径用每 Session Busy 和每 Request 生命周期，不能将它推广成整个共享模型的全局 Busy。
 
-### 当前验证快照
-
-以下为本轮主任务已确认的状态；完整日志、构建身份及后续状态转换由 [refactor-validation.md](refactor-validation.md) 统一记录。实现说明与使用入口见 [inference-ipc-v2-implementation.md](inference-ipc-v2-implementation.md)。
-
-| 门禁 | 当前状态 |
-| --- | --- |
-| `AilaInferenceProtocolTests` | 已通过，CPU 11 组 |
-| `AilaInferenceWorkerTests` | 已通过，CPU 6 个测试函数 |
-| `AilaRuntimeFaultTests` / `AilaSchedulerTests` | 已通过，CPU 7 组 / 22 组 |
-| `AilaInferencePipeTests` | 已通过，真实 Windows 子进程 CPU pipe 7 组，6.96 秒 |
-| v1 的 IpcProtocol、WorkerDispatcher、RuntimeIsolation、ProxyAbi、ProxyLogging、BuildIdentity | 6 个门禁已通过，14.00 秒 |
-| `AilaInferenceClientTests` | 已通过，受控 transport 16 组，0.30 秒 |
-| `AilaQwen3IpcSessionTests` | 真实 Qwen3 GPU IPC 首跑通过，61.41 秒；1/2/4 会话及续写逐 token 精确相同，seed/penalties、取消/背压、父释放、优雅关闭及新 epoch reload 通过 |
-| 全 Release 构建 | 已通过，`build-refactor/ipc-v2-full-build.log` |
-| 既有 Qwen3/Qwen3.5 模型/调度 GPU 回归 | Q3 Session 23.21 秒、Q3 Scheduler 26.33 秒、Q35 0.8B 36.93 秒，全部通过，总计 86.48 秒；`build-refactor/ipc-v2-model-gpu-regressions.log` |
-| 最终基础/兼容/IPC 回归 | 23 项全部通过，60.67 秒；`build-refactor/ipc-v2-final-regressions.log` |
-| 普通宿主运行时导入 | 无 SYCL 导入，`build-refactor/ipc-v2-host-dependents.log` |
-
-CPU pipe 测试使用同一 Worker 控制器和管道外壳，以 CPU 工厂替换真实模型。GPU IPC 首跑详情记录于 `build-refactor/ipc-v2-qwen3-gpu-details.log`；这些测试耗时不作为推理吞吐或 HTTP 服务性能结果。Hybrid 远端、HTTP/SSE 及新增公共 C ABI 未在此切片发布。
-
 ### 验收矩阵
+
+实现说明与使用入口见 [inference-ipc-v2-implementation.md](inference-ipc-v2-implementation.md)。以下列出 IPC v2 的核心 CPU/GPU 验收入口：
 
 | 测试入口 | 具体通过条件；运行结论以上述快照为准 |
 | --- | --- |

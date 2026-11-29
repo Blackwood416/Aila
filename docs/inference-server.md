@@ -1,10 +1,8 @@
 # C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
-**当前 GPU 验证已恢复：** 用户完成 DDU 清理、8860 WHQL 全新安装及重启；驱动/loader 核验和已完成的 Qwen3 压力测试见 [8860 验证记录](gpu-stability-8860-20260909.md)。后续 GPU 用例继续使用串行守卫、独立 Windows Job 和整轮超时。
-
 `AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
-服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速（见第 33 节及 `d5d7f33`）。
+服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
 
 ## 构建与运行
 
@@ -230,7 +228,7 @@ python tools/server/service_benchmark.py --server ./build-refactor-server/AilaSe
 
 runner 默认限制显式 device USM 为 probe 4 GiB / stress 8 GiB、pinned host 16 MiB、Session host payload 256 MiB，可用相应 `--max-*-bytes` 正整数覆盖。这些不是总显存/RSS 限制。机器固定目录的进程锁、启动/结束状态和系统证据阻止未收尾或故障后的自动重跑，不能控制其他不使用该守卫的 GPU 程序，也不能保证防止系统 bugcheck。JSONL fsync、原子 JSON 和 active-batch 记录纳入观测成本；不得把新日志路径测量与旧 runner 数据直接当作等价基准。
 
-WER旧报告的重复投递现在按完整ReportId/payload和关联转储扫描信息识别，原始事件仍保存。新事故、扫描变化、已有待审失败和boot变化继续阻断；规则及CPU验证见 [GPU运行守卫](gpu-run-guard.md)。
+WER 旧报告的重复投递按完整 ReportId/payload 和关联转储扫描信息识别，原始事件仍保存；新事故、扫描变化、已有待审失败和 boot 变化继续由 `tools/server/gpu_run_guard.py` 阻断。
 
 收尾先关闭请求/采样并清理 owned Job，再关闭日志、校验报告并持久写入 `result.json`，最后提交 guard 的 `finished`。单个清理或诊断异常不会跳过 Job 与守卫锁释放；结果和 guard 同时写盘失败会保留未完成状态。验收必须同时满足 runner 退出码 0、结果 `passed=true`，以及 guard journal 中同一 `gpu_guard_run_id` 的 `finished` 记录与 `details.result_sha256` 匹配；仅一个提前落盘的 `passed=true` 不是验收凭据。成功提交后不再进行必需写盘；此后的锁释放异常通过终端 `post_commit_errors` 报告，不改写已完成的 GPU 验证和结果哈希。
 

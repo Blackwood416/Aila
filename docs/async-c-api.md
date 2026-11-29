@@ -126,4 +126,4 @@ ctest --test-dir build-refactor -R '^AilaInference(CHeader|CApi|Client|Pipe)Test
 
 GPU fixture 的 `--session-context` 选项进一步验证四个会话的 reset、truncate-to-zero、thinking/seed 重放、续写、Busy 和父释放；任意目标的实际 checkpoint/replay 由 `AilaQwen3IpcSessionTests --case session-context` 对照独立的直接调用结果。
 
-旧文本 C ABI 的可选接线见 [适配层说明](legacy-text-adapter.md)；媒体驱动、完整兼容边界和后续资源工作继续按 [完成审计](refactor-completion-audit.md) 推进。
+旧文本 C ABI 的可选接线见 [适配层说明](legacy-text-adapter.md)。

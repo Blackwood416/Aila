@@ -33,4 +33,4 @@ IPC 的可选 `thinking_budget_v1` 能力不改变 protocol/ABI 版本和默认�
 
 以上 ID 仅是格式示例，必须由相应模型 tokenizer 获取。两个标记必须不同、在实际词表内且不是 stop token；关闭列表长度为 1–16，首项是关闭标记，后续不能包含打开标记、重复关闭标记或 stop token。wire 校验 int32 范围，Client 与 Request 再按真实词表验证。`GenerationConfig::thinking_budget_tokens >= 0` 的直接调用必须同时提供 `RequestOptions::thinkingBudget`，两处显式预算冲突会拒绝。
 
-验收分为 CPU 状态与协议测试、真实 IPC 的四预算并发/续写、HTTP JSON/SSE 的语义与 usage 对比，以及独立旧产物的默认路径回归。具体运行结果记录在 [重构验证](refactor-validation.md)。
+验收覆盖 CPU 状态与协议测试（`ctest -L 'cpu|abi'`）、真实 IPC 的多预算并发/续写，以及 HTTP JSON/SSE 的语义与 usage 对比。

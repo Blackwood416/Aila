@@ -1,6 +1,6 @@
 # Token 请求调度器
 
-`src/inference/Scheduler.hpp` 提供进程内的自动多会话调度。每个 Scheduler 有一个提交线程，使用已有 `SessionState / RequestState` 执行 Qwen3 或 Qwen3.5 Hybrid NF4，共享会话使用 BF16 KV。该接口链接 `AilaLib`；跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，服务层进度见 [重构路线图](refactor-roadmap.md)。资源接口见 [shared-sessions.md](shared-sessions.md)，Hybrid 状态约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)。
+`src/inference/Scheduler.hpp` 提供进程内的自动多会话调度。每个 Scheduler 有一个提交线程，使用已有 `SessionState / RequestState` 执行 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16（支持 `maxDecodeBatchSize` 1..4 连续合批），共享会话使用 BF16 KV。该接口链接 `AilaLib`；跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)，资源接口见 [shared-sessions.md](shared-sessions.md)，Hybrid 状态约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)。
 
 ## 执行与公平性
 
@@ -142,7 +142,7 @@ CPU 的 `AilaSchedulerTests` 使用可控执行 gate，验证轮转、固定 see
 ctest --test-dir build-refactor -R '^Aila(Scheduler|RuntimeFault)Tests$' --output-on-failure
 ```
 
-真实模型集成和性能结果统一记录在 [refactor-validation.md](refactor-validation.md)。GPU 测试与 benchmark 必须串行运行。
+GPU 测试与 benchmark 必须串行运行：
 
 ```powershell
 $env:AILA_QWEN3_TEST_MODEL = 'E:\RiderProjects\Aila\models\qwen3-0.6B-bnb-nf4-offline'

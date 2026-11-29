@@ -1,6 +1,6 @@
 # IPC v2：共享推理的独立 Worker
 
-日期：2026-09-09。当前实现覆盖 Qwen3 NF4 与 Qwen3.5 Hybrid NF4/BF16 token 推理；实际验证结果与构建身份见 [refactor-validation.md](refactor-validation.md)，BF16 远端接入见第 18 节。协议字段和完成判据见 [inference-ipc-v2.md](inference-ipc-v2.md)。
+当前实现覆盖 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 与 Qwen4Exp NF4 的隔离 Worker token 推理。协议字段与生命周期契约见 [inference-ipc-v2.md](inference-ipc-v2.md)，HTTP/SSE 服务端说明见 [inference-server.md](inference-server.md)。
 
 ## 接入范围
 

@@ -1,6 +1,6 @@
 # 执行阶段持久记录
 
-2026-09-09：为 9 月 8 日系统崩溃调查增加诊断记录。用户授权恢复后，Qwen3 0.6B 的短串行和单次取消/复用 GPU 探针已通过；结果见文末。该功能用于收窄故障阶段，不代表已修复 `0x116` / `0x139`，开关本身不解除机器守卫。
+`AILA_EXECUTION_TRACE_DIR` 提供共享推理执行域的持久化阶段诊断记录（JSONL），用于收窄设备故障或超时发生的阶段边界。开关默认关闭，不影响正常推理路径。
 
 ## 覆盖范围
 
@@ -52,36 +52,6 @@ runner 先清理 owned Job，再读取 trace，最后才可提交 guard 成功�
 
 `tools/diagnostics/execution_trace.py` 可离线读取已有文件。它限制每文件 64 MiB、每条物理记录 1536 字节（含换行），按 C++ 整数范围验证字段，并检查每线程嵌套、父子关系与连续序号，保留有效前缀摘要和未关闭 scope。截断、NUL、重复 JSON 键、错误 end、缺少 close 均不能视为完整通过。文件逻辑关闭不等于进程已成功退出，进程退出及服务最终报告由 runner 单独核实。
 
-## 验证边界
+## 验证入口
 
-本批已完成编译和 CPU writer/解析器/runner 故障注入。Release 全部已配置目标 88 步重建成功；普通 MSVC Server 41 步编译成功，32 个 C++ object 的 header 依赖有效。根目录指定 CPU CTest 9/9（12.23 秒），普通宿主 CPU CTest 4/4（10.64 秒）。其中 writer 10 组、RuntimeFault 9 组、fake Worker pipe 9 组均通过；后者在两种宿主编译器下都确认最终 flush 失败会在关闭响应之后经 Worker 非零退出传回客户端，重复 Shutdown 保留失败且宿主额度清零。Python 解析器 37 项、guard/runner 81 项通过，共 118 项。
-
-使用真实 C++ encoder 输出与 Python CLI/函数进行交叉检查，结果为：
-
-| CPU 模拟 | 原始记录 | helper 退出码 | 文件逻辑完整 | 结合进程退出的验收 |
-| --- | --- | --- | --- | --- |
-| 正常退出 | 18 行 | 0 | 是 | 通过 |
-| `std::_Exit(0)` 中断 | 3 行；保留 `forward`、`queue_wait` 两个未结束 scope | 0 | 否 | 拒绝 |
-| 最终 close 整行写入后注入 flush 失败 | 4 行；含 `trace_close` | 5 | 是 | 拒绝 |
-
-三份原始文件、分析结果及退出码保存在 `tmp/refactor/stability-20260909/cross-language/validation.json` 所列路径；分析前后原始文件 SHA-256 一致。`dumpbin /dependents` 确认 writer 测试、fake Worker 和 pipe 宿主没有 SYCL/oneDNN/Level Zero 导入，pipe 测试还检查宿主加载模块。这些模拟不提交 GPU 工作。
-
-实际构建、测试日志及新源码/产物身份记录在 `tmp/refactor/stability-20260909/implementation-validation.json`。首次构建因独立 kernel fixture 缺少日志实现的链接依赖失败，已补齐该依赖并完整重建；失败日志也保留。原 9 月 8 日的 11 份验证日志在 Server 重建前按旧快照核对 SHA-256，复制到本目录 `previous-validation-logs`，原转储、分析和验证快照未修改。上述记录属于初始 CPU 阶段，后续 GPU 恢复另存证据。
-
-## 2026-09-09 受控 GPU 恢复
-
-在用户启动的管理员 CLI 中重新核对了 89 项源码/产物/模型身份，并读取完整的系统快照。沿用 A770、驱动 `32.0.101.8974` 和第 14 节验证过的 C++ 二进制。所有运行独立持有机器守卫和 Job/watchdog；原始失败和审阅记录保存在 `tmp/refactor/gpu-resume-20260909T063259Z`。
-
-首轮使用 15 秒应用请求期限，首个 27-token prefill 加采样耗时 15.754 秒，服务记录 `request_timeout`。这轮仍失败，8,744 条 trace 无错误并完整关闭，进程和设备清理完成，系统快照未增加故障。长间隔位于尚未细分的后端主机段，不能据此把耗时确定归因于 JIT、具体 kernel 或写盘。
-
-明确审阅失败后，仅将应用请求期限改为 45 秒，保留 60 秒整轮限制、8-token 上限和原负载，复测两次请求均完成且输出一致，trace 为 9,250 条。新增取消入口的 GPU 用例随后通过：两次完整请求一致、一次被服务确认为断连取消，9,644 条 trace 完整；按串行创建顺序，取消 Session 的等待/释放全部结束后才创建后续 Session。两轮均零退出、guard `finished`/结果哈希匹配，HTTP/IPC/Job 排空，事后快照可读且无新故障。
-
-新增 7 项 CPU 行为/参数测试后，guard/runner 88 项与解析器 37 项全部通过。默认无 trace 路径的 1/2/4 并发短回归另通过 28 条请求；它们不提供逐阶段 trace，也没有足够样本建立性能分布。逐层记录、显式 reset、长上下文和长期压力仍未完成此次恢复验证。
-
-## 2026-09-09 复发后的验收边界
-
-最后一次 runner 零退出、owned Job 清空约 33 分钟后，系统仍发生 `0x141 → 0x116`；崩溃前 WER 进程清单没有 Aila 或 Python。GPU 已再次暂停，机器守卫已重新阻断。完整 trace、正常退出和即时系统快照支持对应运行的收尾检查，无法证明驱动随后在桌面使用中持续稳定。根因及具体触发进程仍未知，系统稳定性未通过，P6 长稳未验收，P7 设备验证暂停；新证据与旧快照的保存方式见 [复发调查](stability-recurrence-20260909.md)。
-
-## 2026-09-09 DDU 重装后的再次验证
-
-晚间用户完成 DDU 清理、全新安装 8860 WHQL 并重启后，驱动 / 实际 Level Zero 加载版本核验为 8860 / 1.28.2，GPU 已按授权恢复。相同二进制的串行与取消/复用探针通过，分别留下 9,250 / 9,634 条完整 trace；默认非 trace 路径继续通过 1/2/4 并发、512 次正式生命周期请求及 1848-token 输入测试。六轮合计 788 请求，各轮及最终系统快照无新增故障，守卫最终为 `finished`。这些有限结果及未覆盖的长期系统行为见 [8860 验证记录](gpu-stability-8860-20260909.md)。
+`tools/diagnostics/execution_trace.py` 与 C++ writer/parser 单测（`ctest -L 'cpu|abi'`）覆盖正常退出、中断未关闭 scope、`trace_close` flush 失败及进程非零退出检测。启用 `AILA_EXECUTION_TRACE_DIR` 会引入逐条写盘开销，诊断运行结果不作为性能基准数据。
