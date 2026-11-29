@@ -2,16 +2,18 @@
 
 ## Scope and current state
 
-DiffusionGemma text generation is working on Aila `main` with the corrected NF4
-checkpoint:
+DiffusionGemma generation is supported on Aila `main` with a validated NF4
+checkpoint (replace `$ModelDir` below with your local `true14g` export directory;
+note that `validate_checkpoint.py` checks quant state and layer scalar ranges):
 
-```text
-E:\RiderProjects\Aila\models\diffusiongemma-26B-A4B-it-bnb-nf4-true14g
+```powershell
+$ModelDir = 'E:\RiderProjects\Aila\models\diffusiongemma-26B-A4B-it-bnb-nf4-true14g'
 ```
 
-Use this checkpoint. Do not return to the older
-`DiffusionGemma-26B-A4B-it-BNB-NF4` export: its quantization state and inference
-path were not trustworthy.
+Do not use older broken NF4 exports whose quantization state was invalid.
+
+> [!NOTE]
+> **Active vs. Historical Flags**: The chronological optimization log below (2026-08-26 – 2026-08-28, oneAPI 2026.1 / driver `32.0.101.8860`) is retained as historical context. On current `main`, `AILA_DG_GPU_SAMPLING` and `AILA_DG_FUSED_GATE_UP` default to `0` (`false`); `AILA_DG_PARALLEL_CANVASES` takes a positive integer (defaulting to model config); `AILA_DIFFUSION_STEPS` is an upper bound (early stopping via confidence/stability thresholds applies on both CPU and GPU sampling unless disabled with `AILA_DG_CONFIDENCE_THRESHOLD=0`); and retired experiment flags (`AILA_DG_FUSED_ATTN`, `AILA_DG_SOFT_EMBED_XMX`, `AILA_DG_MOE_GROUPED_XMX`, `AILA_DG_MOE_PACE`, `AILA_DG_MOE_ROUTE_HIST`, `AILA_DG_REUSE_LAYER_SCRATCH`, `AILA_DG_SOFTMAX_INPLACE`, `AILA_DG_SOFTMAX_DUMP_DIR`, `AILA_BNB4_GEMM_V2*`, `AILA_BNB4_GEOM_BENCH`) have no runtime readers. See [Environment_Variables.md](Environment_Variables.md#diffusiongemma) for the active `AILA_DG_*` switches.
 
 The trusted MI300X export/reference notebook is:
 
@@ -71,10 +73,11 @@ cold-start measurement used for the benchmark records in this document.
 ```powershell
 $env:AILA_INIT_WARMUP = "0"
 $env:AILA_DIFFUSION_STEPS = "25"
+# Optional: set AILA_DG_CONFIDENCE_THRESHOLD="0" to disable early stopping for fixed 25-step benchmarks
 
 $request = '{"messages":[{"role":"user","content":"你好！请用条理清晰的中文，列出 3 个离散扩散语言模型在文本生成上的潜在技术优势。"}]}'
 $request | .\build-diffusiongemma\Aila.exe `
-  -m 'E:\RiderProjects\Aila\models\diffusiongemma-26B-A4B-it-bnb-nf4-true14g' `
+  -m $ModelDir `
   --max-tokens 256 --messages-json - --seed 42 --no-stream `
   --log-level info
 ```
@@ -104,7 +107,7 @@ fresh process with tensor dumping and synchronizing profiling disabled.
 |---|---|---|---|
 | BK128 baseline | 328312.37, 329871.85, 330980.95 | 329871.85 | 1.00x |
 | BK64 production | 260323.84, 257500.51, 258545.84 | 258545.84 | 1.28x |
-| XMX Joint Matrix Dense | 59554.05, 58238.11, 59120.40 | 58879.25 | 5.60x |
+| XMX Joint Matrix Dense | 59554.05, 58238.11, 59120.40 | 59120.40 | 5.58x |
 | Single-Launch Grouped MoE | 42944.68, 43105.12, 42890.35 | 42944.68 | 7.69x |
 | GPU-Resident MoE + Cached Router | 37589.45, 37620.18, 37512.90 | 37589.45 | 8.78x |
 | Pure GPU Gumbel + Soft-Embed Opt | 33831.76, 33745.10, 34588.42 | 33745.10 | 9.78x |
@@ -466,9 +469,11 @@ resolved all prior numerical abnormalities (NaN, corrupt tokens, and unaligned l
      and explicitly zeroed padding memory.
    - Validated independently to achieve **100% Bitwise Exact Match (`A4F674A0...`)** against historical baseline.
 
-#### Performance & Bitwise Modes
+#### Historical Performance & Bitwise Modes (2026-08-28 Snapshot)
 
-| Mode | Env Flags | 25-Step Time | Quality | Token SHA256 |
+> Note: `AILA_DG_FUSED_ATTN` and `AILA_DG_SOFT_EMBED_XMX` in the historical table below have since been retired on `main`; see [Environment_Variables.md](Environment_Variables.md#diffusiongemma) for active flags. Also note that `AILA_DG_MOE_HARNESS=1` logs `abs(float(a) - float(b)) > 0` differences only (does not fail process exit code), and when both `AILA_DG_MOE_GPU=1` and `AILA_DG_MOE_BATCHED=1` are set, the GPU path takes precedence.
+
+| Mode | Historical Env Flags | 25-Step Time | Quality | Token SHA256 |
 |---|---|---|---|---|
 | **Trusted Baseline (Exact)** | Default (`AILA_DG_FUSED_ATTN=1`) | 98.9 s | Fluent Chinese | `A4F674A0...` (100% Bitwise Exact Match) |
 | **Dense XMX Accelerated** | `AILA_BNB4_GEMM_XMX=1` | 66.6 s | Fluent Chinese | High Quality (DPAS 1-ULP variation) |

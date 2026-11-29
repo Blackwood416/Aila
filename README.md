@@ -14,13 +14,13 @@ A high-performance LLM inference engine for **Intel Arc GPUs**, built with **SYC
 
 ## ✨ Features
 
-- **⚡ Bitsandbytes 4-bit (NF4) inference** — run quantized models directly on Intel Arc with fused dequant+matmul kernels, hand-written GEMV decode, and fused gate+up+SiLU projection
-- **🔢 Bfloat16 inference** — dense (unquantized) models via oneDNN matmul primitives
+- **⚡ Bitsandbytes 4-bit (NF4) inference** — run quantized models directly on Intel Arc with Aurex ESIMD XMX GEMM/GEMV, fused NF4 dequant+matmul kernels, and fused gate+up+SiLU projection
+- **🔢 Bfloat16 inference** — dense (unquantized) models via Aurex ESIMD XMX GEMM/GEMV (with oneDNN retained for auxiliary paths)
 - **🏗️ Qwen3.5 Hybrid architecture** — full GPU acceleration for the dual attention (GQA + DeltaNet linear attention) architecture
-- **🧠 Qwen3.8-Flash-Next (MoE Hybrid)** — 48-layer Gated DeltaNet + Query-Sparse Attention (QSA) + 512 routed NF4 experts with GPU/CPU heterogeneous execution (`AdaptiveCache` + `HostArena`), automatic long-context INT8 KV + QSA KV streaming (`--kv-type auto`), and speculative Multi-Token Prediction (`--mtp`)
+- **🧠 Qwen3.8-Flash-Next (MoE Hybrid)** — 48-layer Gated DeltaNet + Query-Sparse Attention (QSA) + 512 routed NF4 experts with GPU/CPU heterogeneous execution (`AdaptiveCache` + `HostArena`), automatic INT8 KV selection past 64K (`--kv-type auto`) + QSA KV streaming (`>=64K` BF16 / `>=128K` INT8 when resident pool < logical blocks), and speculative Multi-Token Prediction (`--mtp`)
 - **📐 Qwen3 Dense architecture** — standard Transformer with GQA, QK-norm, and SwiGLU FFN
 - **🌐 OpenAI-compatible HTTP/SSE Server (`AilaServer.exe`)** — pure MSVC C++17 Drogon server with isolated `AilaWorker.exe` IPC, embedded offline WebUI workbench, multimodal co-hosting (ASR/TTS/YOLO26), continuous decode batching (`--decode-batch-size 1..4`), LCP prefix session reuse (`--reuse-sessions 1`), CORS / optional `--api-key` Bearer auth, streaming SSE, reasoning budget, and tool calling
-- **🧩 DiffusionGemma block diffusion** — text-only 256-token canvas denoising with recurrent self-conditioning and BNB NF4 MoE weights
+- **🧩 DiffusionGemma block diffusion** — 256-token canvas denoising with recurrent self-conditioning, BNB NF4 MoE weights, and CLI multimodal vision input (`Gemma4VisionEncoder`, when checkpoint includes vision weights; HTTP server does not host DiffusionGemma)
 - 👁️ Vision (Qwen3.5) — image understanding with CPU preprocessing and GPU vision transformer
 - 🎯 **YOLO26 detection** — NMS-free n/s/m/l/x inference at 640×640 with FP16 oneDNN/SYCL execution, file/encoded/raw-pixel APIs, and UTF-8 class names
 - 🎙️ Audio (Qwen3-ASR) — speech-to-text transcription with audio preprocessing and GPU-accelerated audio encoder. Supports both offline wav transcription and real-time streaming input ASR
@@ -44,8 +44,8 @@ A high-performance LLM inference engine for **Intel Arc GPUs**, built with **SYC
 | [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (GDN + QSA, 512E) | BNB NF4 | ❌ | ❌ |
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) | Dense (GQA) | BNB NF4, dense | ❌ | ❌ |
 | [Qwen3-4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, dense | ❌ | ❌ |
-| DiffusionGemma-26B-A4B-it | Block diffusion (Gemma 4 + MoE) | BNB NF4 | ❌ (text-only v1) | ❌ |
-| [Qwen3-ASR-1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
+| DiffusionGemma-26B-A4B-it | Block diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ (CLI, with vision weights) | ❌ |
+| [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
 | [Qwen3-ASR-1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (Alignment) |
 | [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) | Talker + Mimi Vocoder | BF16 | ❌ | ✅ TTS (Voice Cloning) |
@@ -487,7 +487,7 @@ Outputs:
 | `build-refactor/AilaShared.dll` | Legacy C ABI proxy library |
 | `build-refactor/AilaInference.dll` | Async C ABI host proxy library |
 | `build-refactor/AilaWorker.exe` | Windows isolated inference worker |
-| `build-refactor/AilaLib.lib` | Static library |
+| `build-refactor/AilaEngine.lib` | Core static library (linked via CMake `INTERFACE` target `AilaLib`) |
 | `build-refactor/build_info.json` | Local build and oneAPI toolchain provenance |
 | `build-refactor-server/AilaServer.exe` | Pure MSVC C++17 HTTP/SSE OpenAI-compatible server |
 

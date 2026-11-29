@@ -87,7 +87,7 @@ Artifacts produced in `build-refactor-server/`:
 | Component | Responsibility & Lifetime |
 |---|---|
 | `DeviceRuntime` | Manages SYCL queue/device, shared `aurex::Context`, oneDNN engine (auxiliary), and explicit USM allocation ledger (`device_budget_`, `host_budget_`, including external Aurex decode-graph arenas via `track_external_device_bytes`). |
-| `ExecutionPolicy` | Immutable snapshot of runtime execution knobs captured once per backend (`src/core/ExecutionPolicy.hpp`), replacing scattered hot-path env reads and enforcing `Explicit Env > CLI/Server Flag > Code Default`. |
+| `ExecutionPolicy` | Immutable snapshot of runtime execution knobs captured once per backend (`src/core/ExecutionPolicy.hpp`). Fields registered in `ExecutionPolicy::Resolve` follow `Explicit Env > CLI/Server Flag > Code Default` (note: CLI `main.cpp` and `ServerMain.cpp` have documented per-flag precedence exceptions for `--kv-type`/`--prefill-chunk*`/`--mtp`, and child-worker env maps apply CLI `--env > OS env > config env`). |
 | `LoadedModel` | Read-only model configuration, fused NF4/BF16 weights, and static layer plans. Loaded once; shared across all sessions. |
 | `Session` | Per-conversation state: independent KV caches (Full Attention), DeltaNet recurrent matrix & conv history (Linear Attention), per-session `DecodeGraphCache` (holding `shared_ptr<aurex::Context>`), and checkpoint snapshots. |
 | `Request` | Single generation lifecycle: input prompt token IDs, generation limits, sampling parameters (RNG seed, temp, top-k/p, penalties), thinking budget controller, and stream cancellation flags. |
@@ -105,15 +105,13 @@ Artifacts produced in `build-refactor-server/`:
 - **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
 - **Aurex Level Zero Decode Graphs**: Single-row text decode on `Qwen3Backend` (`AILA_Q3_DECODE_GRAPH=1`) and `Qwen35HybridBackend` (`AILA_Q35_DECODE_GRAPH=1`) captures the full layer stack into a closed native Level Zero Regular Command List (`aurex::ExecutableGraph`) with fixed-address `GraphControl` indirect replay and dedicated fixed-address `decode_logits`, automatically guarded against unsupported modes (quantized KV, decode window/sink, LoRA, multimodal/MRoPE).
 - **Multi-Row Decode Projections & LM Head**:
-  - NF4: `Bnb4BitLinear::ForwardDecodeRows` (`packed_nf4_decode_rows_bf16<2..4>`) reuses weights across all `in_features >= 512` shapes; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
+  - NF4: `Bnb4BitLinear::ForwardDecodeRows` routes standard packed NF4 projections through Aurex NF4 GEMV (`Aurex::aurex`) when packed weight / blocksize / K alignment checks pass, and uses Aila's `packed_nf4_decode_rows_bf16<2..4>` weight-reuse path for Qwen4Exp verification windows; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
   - BF16: `Linear::ForwardDecodeRows` (`bf16_gemv_bf16` / Aurex BF16 GEMV) reuses `lm_head` and BF16 weights across 2–4 rows; `HybridDecodeBatchExecutor` dispatches per-row Aurex/Aila symmetry for mixed text+multimodal batches.
 - **Multi-Row Elementwise, Norm & DeltaNet**:
   - `ops::rms_norm_decode_rows`, `ops::fused_add_rms_norm_decode_rows`, `ops::sigmoid_mul_rows`, `ops::decode_prepare_qkv*_rows`, and `run_linear_delta_decode_rows_gpu` eliminate per-row launch loops while preserving B=1 row arithmetic.
 - **Multi-Row Decode Attention (`attention_decode_rows`)**:
-  - `head_dim == 256` below threshold: Multi-row baseline kernel.
-  - `head_dim == 128 / 256` at or above threshold: Multi-row exact-partial-merge kernel with private `[4, head, tile, stride]` scratch blocks per sequence.
-  - `head_dim == 128` below 128 tokens: Fused multi-row Joint-Matrix kernel (`attention_decode_rows_joint_matrix_impl`) executing QKᵀ, Softmax, and V-accumulation in SLM without global DRAM scores traffic.
-  - Window/sink or mixed-threshold rows gracefully fall back to per-row dispatch.
+  - Graph-symmetric decode paths invoke Aurex SDPA per session (`Aurex/src/kernels/sdpa_bf16.cpp`).
+  - Inside Aila's `attention_decode_rows`: eligible `head_dim == 256` rows at or above threshold use multi-row exact-partial-merge with private `[4, head, tile, stride]` scratch blocks; contiguous BF16 KV rows, `head_dim == 128`, window/sink, or mixed-threshold rows dispatch per-row.
 
 ### Model Backends
 - `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
@@ -229,7 +227,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - Effective precedence is strictly: `Explicit Environment Variable > CLI / Server Flag > Code Default`.
    - Before modifying a code default, verify all call sites and update `docs/Environment_Variables.md` in the same commit.
 6. **Hardware & Numeric Safety Invariants**:
-   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1400`, `AILA_Q4E_MAX_GPU_SLOTS=3360` with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
+   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1400`, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.
    - **Single-Row vs. Multi-Row Symmetry**: Single-row and batched (`_rows`) entry points for the same operator must dispatch to numerically symmetric kernel variants so verification and interior-checkpoint canaries stay aligned.
 7. **Commit on Every Completed Round**:

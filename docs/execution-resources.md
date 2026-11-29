@@ -36,8 +36,7 @@ auto usage = runtime->Memory();
 
 - `Context::workspace<T>()` 拥有采样和 masked attention 工作区；不同 Context、线程迁移和模型重新加载不会借用其他设备的缓存。共享入口在设备执行锁内访问它们。
 - 采样的 device/pinned 缓冲与 CPU 排序、概率、penalty 向量都归工作区。每个 Request 仍持有自己的 RNG；旧无显式 RNG 的接口保留线程本地 RNG 语义。
-- Linear 的四种非 decode primitive 及 NF4 oneDNN prefill 使用同一份按需扩大的用户 scratchpad，每次 execute 重新绑定。它们的形状缓存各最多 16 项；masked attention 也最多 16 项。
-- 专用 decode scratchpad 仍由各 projection 持有并记账。现有 NF4 内核、投影存储与跨层融合没有被这次资源改造替换。
+- `Linear` 的非 decode 路径现主要通过 Aurex GEMM/GEMV 执行，不持有独立的 oneDNN 专用 decode scratchpad；NF4 普通非融合 prefill 使用调用方反量化 scratchpad 后调用 Aurex GEMM；masked attention 工作区的形状缓存最多 16 项，用于缓存中间张量（而非 oneDNN primitive）。
 - LoRA 的中间结果由 projection 持续持有，在扩大前 drain；异步 kernel 提交后不会因局部 Tensor 析构而提前释放。
 - 共享 scratch 只适用于现有单执行槽和 in-order queue。扩大、淘汰 primitive 或释放资源前先排空队列。`Context::release_execution_resources()` 的调用者必须保证已 drain。
 
@@ -69,7 +68,7 @@ Server 要求此能力，并提供：
 
 ## 验证入口
 
-`AilaSessionMemoryTests` 和 `AilaRuntimeFaultTests` 验证 CPU 账本边界及错误传播。`AilaExecutionResourcesTests` 在 GPU 上检查双预算、Context/线程隔离、增长失败、scratch 重新绑定、masked attention 的独立 CPU 数值参考与缓存淘汰。`AilaLoraExecutionFusedTests` / `AilaLoraExecutionDnnlTests` 检查 LoRA 数值、异步持有期、增长、复用及释放。
+`AilaSessionMemoryTests` 和 `AilaRuntimeFaultTests` 验证 CPU 账本边界及错误传播。`AilaExecutionResourcesTests` 在 GPU 上检查双预算、Context/线程隔离、增长失败、scratch 重新绑定、masked attention 的独立 CPU 数值参考与缓存淘汰。`AilaLoraExecutionFusedTests` 与 `AilaLoraExecutionDnnlTests`（历史 CTest 名，实际通过环境变量选择非融合投影路径）检查 LoRA 数值、异步持有期、增长、复用及释放。
 
 ```powershell
 ./build-refactor/AilaModelAllocationTests.exe --backend qwen3_nf4 --model ./models/qwen3-0.6B-bnb-nf4-offline

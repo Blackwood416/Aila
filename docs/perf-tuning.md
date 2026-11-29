@@ -48,7 +48,7 @@ $env:AILA_PROFILE_Q35_PREFILL_EVERY = '1'
 
 ## Key Environment Variables
 
-See [Environment_Variables.md](Environment_Variables.md) for the complete authoritative registry (strictly following `Explicit Env > CLI/Server Flag > Code Default`, snapshotted once per backend via `ExecutionPolicy`).
+See [Environment_Variables.md](Environment_Variables.md) for the complete authoritative registry (core backend knobs registered in `ExecutionPolicy` follow `Explicit Env > CLI/Server Flag > Code Default`; see that document for CLI/Server per-flag and child-env precedence notes).
 
 ### Performance & Aurex Decode Graphs
 
@@ -56,17 +56,15 @@ See [Environment_Variables.md](Environment_Variables.md) for the complete author
 |----------|---------|-------------|
 | `AILA_Q3_DECODE_GRAPH` | `1` | Native Aurex Level Zero Regular Command List decode graph for `Qwen3Backend` (auto-guarded against quantized KV, window/sink, LoRA, profiling). |
 | `AILA_Q35_DECODE_GRAPH` | `1` | Native Aurex Level Zero Regular Command List decode graph for `Qwen35HybridBackend` (auto-guarded against quantized KV, window/sink, LoRA, multimodal/MRoPE, host-grouped linear). |
-| `AILA_BNB4_FUSED_PREFILL` | `1` | Enable fused NF4 dequant+GEMM (`Aurex` ESIMD XMX / Aila tiled) for prefill. |
+| `AILA_BNB4_FUSED_PREFILL` | `-1` (auto) | NF4 prefill GEMM mode (`-1` = auto, `1` = prefer fused NF4 GEMM, `0` = prefer dequant + Aurex GEMM; `force_dense_xmx_` and shape/`M`/blocksize rules also participate in final dispatch). |
+| `AILA_Q35_PREFILL_XMX` | auto | Qwen3.5 dense-NF4 prefill XMX flag (defaults to `1` for NF4 with `hidden_size >= 4096`, `0` otherwise). |
 | `AILA_BF16_GEMV` | `1` | Enable native/Aurex BF16 GEMV for single-row & multi-row BF16 decode. |
-| `AILA_BNB4_GEMV_WG` | `256` | Override SG16 GEMV work-group size (min 32). |
-| `AILA_FUSE_RESIDUAL_ADD` | `0` | Fuse residual += hidden into O-proj/down GEMV (experimental, -1.5%). |
 
 ### Attention
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AILA_ATTN_JM` | `1` | Joint Matrix attention (`0`=off, `1`=auto, `2`=force) |
-| `AILA_ATTN_JM_TILE` | auto | JM tile selection (`0`=1×8×16, `1`=32×32×16, `2`=8×8×16) |
+| `AILA_ATTN_DECODE_ROWS` | `1` | Batched decode (`attention_decode_rows`): `1` enables multi-row exact-partial-merge for eligible `head_dim=256` rows; `0` forces per-row dispatch. |
 | `AILA_ATTN_DECODE_WG` | `512` | Phase 2 softmax/V work-group size |
 | `AILA_ATTN_DECODE_WINDOW` | `0` | Sliding window attention length (`0`=full context; `>0` disables Decode Graph) |
 
@@ -78,28 +76,21 @@ See [Environment_Variables.md](Environment_Variables.md) for the complete author
 | `AILA_LOG_LEVEL` | `info` | Log verbosity (`verbose`/`debug`/`info`/`warning`/`error`) |
 | `SYCL_CACHE_PERSISTENT` | `0` | Disabled by default in code (`sycl9.dll` crashes with `0xC0000005` on Windows oneAPI 2026.2 when set to `1`). Use `-Profile Dev-AOT` instead of JIT persistent cache. |
 
-## Known-Good Configurations
+## Historical Benchmark Records (Pre-Aurex / oneAPI 2026.1)
 
-### Intel Arc A770 + Qwen3.5-4B BNB NF4
+> [!NOTE]
+> The model tables and DiffusionGemma progression sections below are **historical records** from pre-Aurex commits (oneAPI 2026.1, driver `32.0.101.8860` / `8974`). Several legacy experiment switches mentioned in those historical sections (`AILA_ATTN_JM`, `AILA_BNB4_GEMM_V2*`, `AILA_BNB4_GEMM_XMX_BK/TILE`, `AILA_BNB4_GEOM_BENCH`, `AILA_DG_MOE_GROUPED_XMX`, `AILA_DG_MOE_PACE`, `AILA_DG_REUSE_LAYER_SCRATCH`, `AILA_DG_SOFTMAX_INPLACE`, `AILA_DG_SOFTMAX_DUMP_DIR`, `AILA_DG_MOE_ROUTE_HIST`) have since been retired, and dense/NF4 matmul paths have migrated to Aurex ESIMD XMX. See [Environment_Variables.md](Environment_Variables.md) for the active runtime knobs.
 
-```
-AILA_ATTN_JM=1          # JM XMX attention enabled
-AILA_BNB4_FUSED_PREFILL=1  # NF4 fused GEMM prefill
-```
+### Intel Arc A770 + Qwen3.5-4B BNB NF4 (Historical)
+
 - Prefill: ~1637 tok/s
 - Decode: ~57.9 tok/s
 
-### Intel Arc A770 + Qwen3.5-9B BNB NF4 with-vision
+### Intel Arc A770 + Qwen3.5-9B BNB NF4 with-vision (Historical)
 
 Text side (hidden=4096, 32 layers, ff_intermediate=12288, full attention
 head_dim=256 + DeltaNet linear attention). Measured with oneAPI 2026.1,
-driver 32.0.101.8974, `pp=2048 tg=256`, 3 bench iterations, seed 42.
-
-```
-AILA_Q35_PREFILL_XMX=1   # default: dense NF4 prefill uses A770 XMX DPAS
-AILA_ATTN_JM=1
-AILA_BNB4_FUSED_PREFILL=1
-```
+driver 32.0.101.8974, `pp=2048 tg=256`, 3 bench iterations, seed 42, `AILA_Q35_PREFILL_XMX=1`.
 - Prefill: 341.5 tok/s (2048 tokens in ~6.0 s), up from 47.0 tok/s (43.5 s)
   with the ALU v2 tiled GEMM (`AILA_Q35_PREFILL_XMX=0`). The win is the
   XMX Joint Matrix GEMM dispatch for the dense NF4 prefill projections; the
@@ -127,13 +118,9 @@ Measured negative results (kept as env-gated candidates):
   (288.9), and 64x128 (279.6). 128x64 is uniformly slower across every
   prefill projection in the stage profile, so there is no mixed per-N
   dispatch opportunity. The 64x64 tile stays the production dispatch.
-### Intel Arc A770 + Qwen3.5-0.8B BNB NF4
+### Intel Arc A770 + Qwen3.5-0.8B BNB NF4 (Historical)
 
-```
-AILA_ATTN_JM=1
-AILA_BNB4_FUSED_PREFILL=1
-```
-- Higher throughput due to smaller model size.
+- Higher throughput due to smaller model size (default `AILA_BNB4_FUSED_PREFILL=-1` auto dispatch).
 
 ### Intel Arc A770 + DiffusionGemma-26B-A4B-it BNB NF4
 

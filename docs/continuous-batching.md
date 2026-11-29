@@ -12,9 +12,7 @@
 
 当前公共 `ModelOptions`、C ABI 模型选项和 Server 都没有 adapter 加载或选择参数。“固定 adapter 身份”描述的是后端权重/LoRA 在建立显式 Session 后不得改变的架构约束，不代表公共接口已经提供 LoRA 服务，也不代表任意 LoRA 在全部模型上的合批均已验收。运行中替换 LoRA、多 LoRA 共批、跨模型和多设备合批不在本接口内。
 
-Qwen3 在 `AILA_PROFILE_Q3_DECODE=1` 时回退到完整的单请求路径，保留旧 profiling 行为。
-
-`AILA_FUSE_RESIDUAL_ADD=1` 时，Qwen3 和两种 Hybrid 后端均回退到完整 B=1 路径，保留原残差融合语义。配置上限仍可为 2..4，但这些 Session 不进入多请求执行批次。
+Qwen3 在 `AILA_PROFILE_Q3_DECODE=1` 时回退到完整的单请求路径，保留旧 profiling 行为。强制单行请使用 `--decode-batch-size 1`（或 `maxDecodeBatchSize = 1`）。
 
 Hybrid 以下旧模式保持完整的单请求路径，不进入合批：
 
@@ -35,7 +33,7 @@ Hybrid 以下旧模式保持完整的单请求路径，不进入合批：
 
 最早就绪的请求作为当前调度步的起点，同模型的就绪 decode/finalizing 请求可以加入；本步结束后存活请求移到队尾。未选中的 prefill 或其他模型请求随后获得调度机会，已完成请求腾出的活动槽允许排队请求进入。混合长短请求不要求相同位置或相同 context length。
 
-执行批次中的每一行代表一个独立 Session，不是单序列的相邻 token。QKV（Hybrid 包含 linear-all）、输出投影、FFN gate+up+SwiGLU 和 FFN down 通过 `ForwardDecodeRows` 及 `HybridDecodeBatchExecutor` 分发（含混合文本+多模态批次中的逐行 Aurex/Aila 对称派发），Norm、残差加法+RMSNorm、门控、QKV 准备、DeltaNet 递归和 Attention 均使用对应的 `_rows` 多行内核，同时保留与 B=1 相同的算术边界。LM head 亦通过多行投影复用权重，采样保留逐序列独立 RNG 语义。
+执行批次中的每一行代表一个独立 Session，不是单序列的相邻 token。QKV（Hybrid 包含 linear-all）、输出投影、FFN gate+up+SwiGLU 和 FFN down 通过 `ForwardDecodeRows` 及 `HybridDecodeBatchExecutor` 分发（含混合文本+多模态批次中的逐行 Aurex/Aila 对称派发），Norm、残差加法+RMSNorm、门控、QKV 准备与 DeltaNet 递归均使用对应的 `_rows` 多行内核，同时保留与 B=1 相同的算术边界。Decode Attention 在图对称路径按 Session 调用 Aurex SDPA，在 Aila `attention_decode_rows` 中对符合条件的 `head_dim=256` 达标行使用多行 exact-partial-merge，其余行（连续 BF16 KV、`head_dim=128`、window/sink、跨阈值混合行）逐行派发。LM head 亦通过多行投影复用权重，采样保留逐序列独立 RNG 语义。
 
 Hybrid 的卷积历史、DeltaNet 递归矩阵和 host mirror 仍属于各自 Session；行视图与回写必须保持该对应关系，没有 padding 行更新他人状态。
 
@@ -43,9 +41,9 @@ Hybrid 的卷积历史、DeltaNet 递归矩阵和 host mirror 仍属于各自 Se
 
 ## 当前投影路由与工作区
 
-NF4 的 `Bnb4BitLinear::ForwardDecodeRows` 专门处理独立 decode 行。符合原 packed decode 条件、输入宽度 K≥512、B=2..4，且 `AILA_BNB4_GEMV_WG` 为默认 0 或 256 时，在一个 kernel launch 中按序列划分 work-group。每个序列保留原 SG16、WG256 的 vec8/FMA dot 与归约顺序，直接读取 packed NF4 权重并在线去量化。Qwen3 的 QKV/O/down，以及 Hybrid 的 linear-all/linear-output/full-QKV/full-output/down 使用该入口；B 不作为 prefill token 数传入。
+NF4 的 `Bnb4BitLinear::ForwardDecodeRows` 专门处理独立 decode 行。常规路径在验证 packed 权重、blocksize 与 K 整除条件后直接调用 Aurex NF4 GEMV；Qwen4Exp 校验窗口使用 Aila 的 `packed_nf4_decode_rows_bf16<2..4>` 多行权重复用核。Qwen3 的 QKV/O/down，以及 Hybrid 的 linear-all/linear-output/full-QKV/full-output/down 使用该入口；B 不作为 prefill token 数传入。
 
-B=1、小 K、其他 work-group 覆盖或 packed 路径不可用时，入口逐行调用原 `forward(..., 1)`。是否使用原 cached/dequant 路径仍取决于原单行条件；不能仅凭打开 cache 配置就推断 packed 权重已不可用。后端已有的 LoRA 附加计算沿用逐行逻辑，不改变前述公共 API 的 adapter 范围。
+当 B=1、packed 路径不可用或校验未通过时，入口逐行调用原 `forward(..., 1)`。后端已有的 LoRA 附加计算沿用逐行逻辑，不改变前述公共 API 的 adapter 范围。
 
 Hybrid BF16 的 `ForwardDecodeRows` 在 packed JM 权重与自定义 decode 条件可用时使用多行 kernel（`run_decode_jm_matvec_rows`、`run_decode_ffn_gate_up_swiglu_rows`），否则逐行调用原 count=1 投影，保留 JM、自定义 decode 和 Linear fallback 的选择。多行 kernel 与逐行 kernel 逐位一致，细节与实测见下文“BF16 多行投影”。NF4 的单次 launch 组织方式也不等同于已经测得吞吐提升。
 
@@ -185,7 +183,11 @@ Request 设备用例在四种配置上均通过 `4→3→2→1` 动态缩批、�
 
 回归测试入口：GPU 合批数值/生命周期验收见 `AilaQwen3BatchTests`、`AilaHybridBatchTests`（如 `.\build-refactor\AilaHybridBatchTests.exe --backend qwen35_nf4 --model <NF4_DIR>` 与 `--backend qwen35_bf16 --model <BF16_DIR>`；未传 `--backend`/`--model` 时按退出码 `77` 跳过）、`AilaBatchInferenceTests --policy-rejection`（策略拒绝验证）与 `tests/server/batching_gpu_tests.py`；CPU 契约与调度器验收见 `tests/server/batching_socket_tests.py` 及 `ctest -L 'cpu|abi'`。
 
-## 多行 decode attention
+## 历史演进记录：多行 Decode Attention（2026-09）
+
+> 以下三节记录 2026-09 阶段性 Aila SYCL 多行 attention 演进与实测。现行 `HEAD` 派发已重构：图对称路径按 Session 调用 Aurex SDPA（`Aurex/src/kernels/sdpa_bf16.cpp`）；进入 Aila `attention_decode_rows` 后，仅符合条件的 `head_dim == 256` 达标行使用多行 exact-partial-merge，连续 BF16 KV 与 `head_dim == 128` 均按行派发（原 `head_dim == 128` 短上下文多行 JM 不再处于现行热路径）。
+
+### 多行 decode attention（2026-09-21 历史记录）
 
 2026-09-21 为 Hybrid decode 批次增加多行 attention：`attention_decode_rows`（实现在 `attention_decode_rows_baseline_impl`）把同一步的多个独立序列合并到一次 launch，取代每步每层每序列一次 `attention_decode`。每个 `(sequence, head)` 仍沿用原 baseline kernel body（原 vec8 K 点积、原 `reduce_over_group` 顺序、原 V 累加循环），因此单行输出与逐行 kernel 逐位相同。
 

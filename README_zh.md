@@ -14,13 +14,13 @@
 
 ## ✨ 功能特性
 
-- **⚡ Bitsandbytes 4-bit (NF4) 推理** — 融合反量化+矩阵乘 kernel、手写 GEMV 解码、融合 gate+up+SiLU 投影，直接在 Intel Arc 上运行量化模型
-- **🔢 Bfloat16 推理** — 通过 oneDNN 矩阵乘法原语支持密集（非量化）模型
+- **⚡ Bitsandbytes 4-bit (NF4) 推理** — 通过 Aurex ESIMD XMX GEMM/GEMV、融合反量化+矩阵乘 kernel 与融合 gate+up+SiLU 投影，直接在 Intel Arc 上运行量化模型
+- **🔢 Bfloat16 推理** — 通过 Aurex ESIMD XMX GEMM/GEMV 支持密集（非量化）模型（辅助路径保留 oneDNN）
 - **🏗️ Qwen3.5 Hybrid 架构** — 完整支持双重注意力（GQA + DeltaNet 线性注意力），GPU 加速 delta 循环计算
-- **🧠 Qwen3.8-Flash-Next (MoE Hybrid)** — 支持 48 层 Gated DeltaNet + Query-Sparse Attention (QSA) + 512 路由 NF4 专家的 GPU/CPU 异构推理（`AdaptiveCache` + `HostArena`）、长上下文自动 INT8 KV + QSA KV 流式卸载（`--kv-type auto`）以及投机 MTP 解码（`--mtp`）
+- **🧠 Qwen3.8-Flash-Next (MoE Hybrid)** — 支持 48 层 Gated DeltaNet + Query-Sparse Attention (QSA) + 512 路由 NF4 专家的 GPU/CPU 异构推理（`AdaptiveCache` + `HostArena`）、超过 64K 上下文自动选择 INT8 KV（`--kv-type auto`）与 QSA KV 流式卸载（BF16 `>=64K` / INT8 `>=128K` 且驻留槽小于逻辑块数时生效），以及投机 MTP 解码（`--mtp`）
 - **📐 Qwen3 Dense 架构** — 标准 Transformer，支持 GQA、QK-norm 和 SwiGLU FFN
 - **🌐 OpenAI 兼容 HTTP/SSE 服务 (`AilaServer.exe`)** — 纯 MSVC C++17 Drogon 服务，通过 IPC v2 隔离启动 `AilaWorker.exe`，内置离线 WebUI 工作台，支持 ASR/TTS/YOLO26 多模态同服、连续批处理解码（`--decode-batch-size 1..4`）、LCP 前缀会话增量复用（`--reuse-sessions 1`）、CORS 与可选 `--api-key` Bearer 鉴权、流式 SSE、思考预算与工具调用
-- **🧩 DiffusionGemma 块扩散** — 支持文本模式的 256-token 画布去噪、循环自条件和 BNB NF4 MoE 权重
+- **🧩 DiffusionGemma 块扩散** — 256-token 画布去噪、循环自条件与 BNB NF4 MoE 权重，支持 CLI 图文多模态输入（`Gemma4VisionEncoder`，需权重包含视觉塔；HTTP 服务暂未接入 DiffusionGemma）
 - 👁️ 视觉理解 (Qwen3.5) — 支持图像输入，CPU 预处理 + GPU 视觉 Transformer
 - 🎯 **YOLO26 目标检测** — 支持 n/s/m/l/x、固定 640×640、NMS-free one-to-one head、FP16 oneDNN/SYCL 推理，以及 UTF-8 类名
 - 🎙️ 语音转录 (Qwen3-ASR) — 基于音频预处理与 GPU 加速音频编码器的语音转文本（ASR）。支持离线 wav 转录和实时流式输入转录
@@ -44,8 +44,8 @@
 | [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (GDN + QSA, 512E) | BNB NF4 | ❌ | ❌ |
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) | Dense (GQA) | BNB NF4, dense | ❌ | ❌ |
 | [Qwen3-4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, dense | ❌ | ❌ |
-| DiffusionGemma-26B-A4B-it | Block diffusion (Gemma 4 + MoE) | BNB NF4 | ❌（v1 仅文本） | ❌ |
-| [Qwen3-ASR-1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
+| DiffusionGemma-26B-A4B-it | Block diffusion (Gemma 4 + MoE) | BNB NF4 | ✅（CLI，需含视觉权重） | ❌ |
+| [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
 | [Qwen3-ASR-1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅ (ASR) |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, dense | ❌ | ✅（对齐） |
 | [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) | Talker + Mimi Vocoder | BF16 | ❌ | ✅ TTS（语音克隆） |
@@ -480,7 +480,7 @@ pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release -Clean
 | `build-refactor/AilaShared.dll` | 兼容层 C ABI 转接库 |
 | `build-refactor/AilaInference.dll` | 异步 C ABI 宿主转接库 |
 | `build-refactor/AilaWorker.exe` | Windows 隔离推理工作进程 |
-| `build-refactor/AilaLib.lib` | 静态库 |
+| `build-refactor/AilaEngine.lib` | 核心静态库（CMake 中通过 `INTERFACE` 目标 `AilaLib` 聚合引用） |
 | `build-refactor/build_info.json` | 本地构建与 oneAPI 工具链来源信息 |
 | `build-refactor-server/AilaServer.exe` | 纯 MSVC C++17 HTTP/SSE OpenAI 兼容服务 |
 
