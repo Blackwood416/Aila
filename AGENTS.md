@@ -12,7 +12,7 @@ Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for 
   - Intel oneAPI Base Toolkit 2026.2 (`icx-cl 2026.2.0`, oneDNN 3.13.2, oneTBB, SYCL / Level Zero SDK 1.33.1)
   - Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex)
   - CMake >= 3.24, Ninja >= 1.12, Python >= 3.10, PowerShell 7 (`pwsh`)
-  - Sibling **Aurex** repo (`../Aurex` or `-DAILA_AUREX_DIR=<path>`)
+  - Sibling **Aurex** repo (`../Aurex` by default, override via `build.ps1 -AurexDir <path>` or `-DAILA_AUREX_DIR=<path>`)
 
 ### Building the Primary Runtime (Worker, Lib, Tests)
 `build.ps1` supports `-Profile Dev|Dev-AOT|Release|Benchmark|Custom`:
@@ -40,7 +40,13 @@ Artifacts produced in the build directory:
 - CTest test executables (CPU, ABI, GPU kernel/batch/session/policy suites).
 
 ### Building the HTTP/SSE Inference Server
+Prerequisites: build the primary Worker directory first (`build-refactor/` by default, or pass `-WorkerBuildDir`), which must contain `AilaWorker.exe`, `AilaFakeInferenceWorker.exe`, and `build_info.json` (`schemaVersion: 2`).
+
 ```powershell
+# First-time build (also builds and locks pinned Drogon/Trantor/JsonCpp/zlib dependencies into build-refactor-server-deps/)
+pwsh -NoProfile -File tools/server/build.ps1
+
+# Subsequent incremental server rebuilds (verifies dependency-lock.json and skips dependency rebuild)
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 ```
 Artifacts produced in `build-refactor-server/`:

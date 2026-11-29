@@ -135,8 +135,7 @@ server/proxy/worker build ID mismatch, startup timeout, and worker exit are
 returned by the server or C API error functions. Failed operations are not
 automatically retried. Keep `AilaServer.exe`, `AilaShared.dll`,
 `AilaInference.dll`, and `AilaWorker.exe` from the same release; cross-version
-worker compatibility is not guaranteed. CLI examples below assume `Aila.exe` is
-run from `aila_runtime/` or is otherwise addressed by its full path.
+worker compatibility is not guaranteed. CLI examples below run from the release bundle root using `.\aila_runtime\Aila.exe` (or replace with `.\build-refactor\Aila.exe` in a local source build) so relative `./models/...` paths work consistently.
 
 ASR and TTS stream handles retain shared ownership of their engine. Destroy ASR
 streams, and wait for or cancel then destroy TTS streams, before destroying
@@ -170,37 +169,37 @@ Real-time factor (RTF) < 1 means the engine synthesizes speech faster than real-
 
 ```powershell
 # Interactive conversation
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision
 
 # Offline audio transcription (ASR)
-Aila.exe -m ./models/Qwen3-ASR-1.7B --transcribe input.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-ASR-1.7B --transcribe input.wav
 
 # YOLO26 detection (stable one-line JSON; optional annotated PNG)
-Aila.exe -m ./models/yolo26/aila/n --detect image.jpg --conf 0.25 --max-det 300 --save-detect result.png
+.\aila_runtime\Aila.exe -m ./models/yolo26/aila/n --detect image.jpg --conf 0.25 --max-det 300 --save-detect result.png
 
 # Forced alignment (word-level timestamps)
-Aila.exe -m ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
+.\aila_runtime\Aila.exe -m ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
 
 # Text-to-speech synthesis (TTS)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "Hello world!" --output-wav output.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "Hello world!" --output-wav output.wav
 
 # TTS with voice cloning (zero-shot)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "今天天气真好。" --ref ./reference_speaker.wav --output-wav cloned.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "今天天气真好。" --ref ./reference_speaker.wav --output-wav cloned.wav
 
 # Single prompt from JSON file
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --messages-json prompt.json
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --messages-json prompt.json
 
 # Single prompt from stdin
-echo '{"messages":[{"role":"user","content":"hello"}]}' | Aila.exe -m ./models/qwen3.5-0.8B-bnb-nf4-offline --messages-json -
+'{"messages":[{"role":"user","content":"hello"}]}' | .\aila_runtime\Aila.exe -m ./models/qwen3.5-0.8B-bnb-nf4-offline --messages-json -
 
 # Benchmark (greedy)
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --bench-pp 512 --bench-tg 128
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --bench-pp 512 --bench-tg 128
 
 # Benchmark (sampling)
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --sample
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --sample
 
 # Qwen3.8-Flash-Next with auto INT8 KV / streaming past 64K + speculative MTP
-Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
+.\aila_runtime\Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 ```
 
 ### 🌐 HTTP / SSE Server (`AilaServer.exe`)
@@ -348,48 +347,48 @@ Aila supports **zero-shot voice cloning** for Qwen3-TTS models in two modes:
 
 ```powershell
 # 1. Native ICL Voice Cloning (recommended for highest quality)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "你好，世界。" `
     --ref ./reference_speaker.wav `
     --ref-text "这是一个参考音频的文本。" `
     --output-wav cloned_icl.wav
 
 # 2. x-vector Voice Cloning (audio-only)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "今天天气真好。" `
     --ref ./reference_speaker.wav `
     --output-wav cloned_xvector.wav
 
-# 3. Streaming ICL Voice Cloning (real-time generation)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+# 3. Streaming ICL Voice Cloning (streams 24 kHz mono f32le PCM to stdout; --output-wav also saves WAV)
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "你好，世界。" `
     --ref ./reference_speaker.wav `
     --ref-text "这是一个参考音频的文本。" `
-    --stream --output-wav cloned_stream.wav
+    --stream-tts --output-wav cloned_stream.wav > $null
 
 # 4. CustomVoice — use a named speaker preset
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
     --speaker vivian `
     --synthesize "Hello world!" `
     --output-wav vivian_output.wav
 
 # 5. VoiceDesign — describe the voice style in natural language
-Aila.exe -m ./models/Qwen3-TTS-12Hz-1.7B-VoiceDesign `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-1.7B-VoiceDesign `
     --instruct "A deep, warm voice with a slow pace" `
     --synthesize "Hello world!" `
     --output-wav styled_output.wav
 
 # 6. CustomVoice + language + instruct override
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
     --speaker ryan `
     --language english `
     --instruct "whispering softly" `
     --synthesize "Hello" `
     --output-wav ryan_english.wav
 
-# 7. Streaming TTS — real-time raw PCM output to stdout
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
-    --stream-tts --synthesize "Hello!" 2>/dev/null | pcm_play
+# 7. Streaming TTS — save WAV while streaming (or pipe stdout 24 kHz mono f32le PCM to an external player such as ffplay -f f32le -ar 24000 -ac 1 -)
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+    --stream-tts --synthesize "Hello!" --output-wav stream_out.wav > $null
 ```
 
 The `--rep-penalty` flag controls repetition penalty (auto-set to 1.1 for TTS). Increase it (e.g. `--rep-penalty 1.3`) if the output has repetitive artifacts, or decrease it (e.g. `--rep-penalty 1.0`) for more variation.
@@ -429,30 +428,30 @@ Use `export_bnb_nf4.py` to quantize a Hugging Face model to BNB NF4 format:
 
 ```powershell
 # Text-only model
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3.5-0.8B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3.5-0.8B `
     --output ./models/Qwen3.5-0.8B-BNB-NF4
 
 # Model with vision
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3.5-4B \
-    --output ./models/Qwen3.5-4B-BNB-NF4-with-vision \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3.5-4B `
+    --output ./models/Qwen3.5-4B-BNB-NF4-with-vision `
     --vision
 
 # ASR model
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3-ASR-1.7B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3-ASR-1.7B `
     --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 
 # ForceAligner model (auto-detected, classify_head kept dense)
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3-ForcedAligner-0.6B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3-ForcedAligner-0.6B `
     --output ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4
 
 # From local directory, overwriting existing export
-python export_bnb_nf4.py \
-    --source ./Qwen3-0.6B \
-    --output ./models/Qwen3-0.6B-BNB-NF4 \
+python export_bnb_nf4.py `
+    --source ./Qwen3-0.6B `
+    --output ./models/Qwen3-0.6B-BNB-NF4 `
     --overwrite
 ```
 
@@ -461,7 +460,7 @@ Requirements: `torch`, `transformers`, `bitsandbytes` with Intel XPU backend.
 ## 🛠️ Build from Source
 
 ```powershell
-# Requires: Intel oneAPI Base Toolkit 2026.2+, Level Zero SDK 1.33+, MSVC (VS 2022+), CMake 3.24+, Ninja
+# Requires: Intel oneAPI Base Toolkit 2026.2 (pinned stack in perf/oneapi-stacks.json), Level Zero SDK 1.33+, MSVC (VS 2022+), CMake 3.24+, Ninja, sibling Aurex repo (../Aurex or -AurexDir <path>)
 # Fast GPU development build (DG2 AOT + -fno-sycl-rdc + per_source)
 pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
 

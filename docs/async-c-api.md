@@ -116,7 +116,7 @@ done:
 
 ## 构建与验证入口
 
-常规 `pwsh build.ps1` 生成 DLL、import library 和 C/FFI fixture。release target 将 DLL 放入 `Release/bin`、头文件放入 `Release/include`、import library 放入 `Release/lib`，GPU Worker 和设备运行库仍放入 `bin/aila_runtime`。新 DLL 的依赖收集使用 host-only 模式，拒绝 GPU runtime 依赖。
+常规 `pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release` 生成 DLL、import library 和 C/FFI fixture（不传 `-BuildDir` 时默认输出到 `build/`）。release target 将 DLL 放入 `Release/bin`、头文件放入 `Release/include`、import library 放入 `Release/lib`，GPU Worker 和设备运行库仍放入 `bin/aila_runtime`。新 DLL 的依赖收集使用 host-only 模式，拒绝 GPU runtime 依赖。
 
 ```powershell
 ctest --test-dir build-refactor -R '^AilaInference(CHeader|CApi|Client|Pipe)Tests$' --output-on-failure

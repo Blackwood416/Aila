@@ -85,7 +85,7 @@ decode/top-k, and full forward. Use `rtol=1e-4, atol=1e-6` for FP32 softmax,
 Final detections require semantic comparison of class, ordering, score, box IoU,
 and pixel error; an elementwise tensor pass alone is insufficient.
 
-For a fast semantic check across all five scales:
+For a quick one-way spot check across all five scales (matches each Aila detection against Ultralytics boxes by class, IoU, and score error; note that it does not reject missed reference boxes or enforce a pixel-error bound, so use `tools/validate_yolo26_coco.py` below for the full semantic/accuracy gate):
 
 ```powershell
 models/yolo26/.venv/Scripts/python tools/compare_yolo26_image.py `

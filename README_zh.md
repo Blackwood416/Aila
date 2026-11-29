@@ -131,8 +131,7 @@ Level Zero 运行时默认参数）。缺少 `AilaWorker.exe`、服务端/转接
 worker build ID 不匹配、启动超时或工作进程退出时，服务或现有 C API 错误接口
 会返回诊断信息；失败操作不会自动重试。请始终部署同一发行包中的
 `AilaServer.exe`、`AilaShared.dll`、`AilaInference.dll` 与 `AilaWorker.exe`，
-不保证跨版本 worker 兼容。下方 CLI 示例假定从 `aila_runtime/` 中运行
-`Aila.exe`，或使用其完整路径。
+不保证跨版本 worker 兼容。下方 CLI 示例默认在发行包根目录通过 `.\aila_runtime\Aila.exe` 运行（源码构建环境可替换为 `.\build-refactor\Aila.exe`），以便统一使用 `./models/...` 相对路径。
 
 ASR 和 TTS stream handle 会共享其引擎的所有权。销毁 `AilaEngine` 前，应先
 销毁 ASR stream，并等待或取消后销毁 TTS stream；否则 worker 的关闭可能
@@ -165,37 +164,37 @@ Aila 提供最高的 prefill 吞吐量，同时在保留视觉能力的 NF4 量�
 
 ```powershell
 # 交互式对话
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision
 
 # 离线语音转录 (ASR)
-Aila.exe -m ./models/Qwen3-ASR-1.7B --transcribe input.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-ASR-1.7B --transcribe input.wav
 
 # YOLO26 检测（稳定单行 JSON，可选原尺寸标注 PNG）
-Aila.exe -m ./models/yolo26/aila/n --detect image.jpg --conf 0.25 --max-det 300 --save-detect result.png
+.\aila_runtime\Aila.exe -m ./models/yolo26/aila/n --detect image.jpg --conf 0.25 --max-det 300 --save-detect result.png
 
 # 强制对齐（词级时间戳）
-Aila.exe -m ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
+.\aila_runtime\Aila.exe -m ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
 
 # 文本转语音合成 (TTS)
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好世界" --output-wav output.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好世界" --output-wav output.wav
 
 # TTS 语音克隆（零样本）
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "今天天气真好。" --ref ./reference_speaker.wav --output-wav cloned.wav
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base --synthesize "今天天气真好。" --ref ./reference_speaker.wav --output-wav cloned.wav
 
 # 从 JSON 文件读取单条 prompt
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --messages-json prompt.json
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --messages-json prompt.json
 
 # 从 stdin 读取 prompt
-echo '{"messages":[{"role":"user","content":"你好"}]}' | Aila.exe -m ./models/qwen3.5-0.8B-bnb-nf4-offline --messages-json -
+'{"messages":[{"role":"user","content":"你好"}]}' | .\aila_runtime\Aila.exe -m ./models/qwen3.5-0.8B-bnb-nf4-offline --messages-json -
 
 # 性能基准测试（贪心解码）
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --bench-pp 2048 --bench-tg 1024 --bench-iters 3
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --bench-pp 2048 --bench-tg 1024 --bench-iters 3
 
 # 性能基准测试（采样解码）
-Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --sample
+.\aila_runtime\Aila.exe -m ./models/Qwen3.5-4B-BNB-NF4-with-vision --bench --sample
 
 # Qwen3.8-Flash-Next（262K 上下文自动 INT8 KV + KV 流式卸载 + 投机 MTP）
-Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
+.\aila_runtime\Aila.exe -m ./models/Qwen3.8-Flash-Next-BNB-NF4 -s 262144 --kv-type auto --mtp
 ```
 
 ### 🌐 HTTP / SSE 服务 (`AilaServer.exe`)
@@ -341,48 +340,48 @@ Aila 为 Qwen3-TTS 模型提供**零样本语音克隆**支持，包含两种模
 
 ```powershell
 # 1. 原生 ICL 语音克隆（推荐，音色与韵律品质最佳）
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "你好，世界。" `
     --ref ./reference_speaker.wav `
     --ref-text "这是一个参考音频的文本。" `
     --output-wav cloned_icl.wav
 
 # 2. x-vector 语音克隆（仅需音频）
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "今天天气真好。" `
     --ref ./reference_speaker.wav `
     --output-wav cloned_xvector.wav
 
-# 3. 流式 ICL 语音克隆（实时生成）
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+# 3. 流式 ICL 语音克隆（stdout 输出 24 kHz 单声道 f32le PCM；--output-wav 可同步落盘 WAV）
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
     --synthesize "你好，世界。" `
     --ref ./reference_speaker.wav `
     --ref-text "这是一个参考音频的文本。" `
-    --stream --output-wav cloned_stream.wav
+    --stream-tts --output-wav cloned_stream.wav > $null
 
 # 4. CustomVoice — 使用命名说话人预设
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
     --speaker vivian `
     --synthesize "你好世界" `
     --output-wav vivian_output.wav
 
 # 5. VoiceDesign — 用自然语言描述音色风格
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-1.7B-VoiceDesign `
     --instruct "深沉温暖的声音，语速较慢" `
     --synthesize "你好世界" `
     --output-wav styled_output.wav
 
 # 6. CustomVoice 配合语言指定
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-CustomVoice `
     --speaker ryan `
     --language english `
     --instruct "whispering softly" `
     --synthesize "Hello" `
     --output-wav ryan_english.wav
 
-# 7. 流式 TTS — 实时 raw PCM 音频输出到 stdout
-Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
-    --stream-tts --synthesize "你好！" 2>/dev/null | pcm_play
+# 7. 流式 TTS — 流式生成并保存 WAV（或将 stdout 的 24 kHz 单声道 f32le PCM 接入外部播放器，如 ffplay -f f32le -ar 24000 -ac 1 -）
+.\aila_runtime\Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
+    --stream-tts --synthesize "你好！" --output-wav stream_out.wav > $null
 ```
 
 `--rep-penalty` 参数控制重复惩罚（TTS 模式下自动设为 1.1）。如果输出出现重复伪影可调高（如 `--rep-penalty 1.3`），需要更多变化时可调低（如 `--rep-penalty 1.0`）。
@@ -422,30 +421,30 @@ Aila.exe -m ./models/Qwen3-TTS-12Hz-0.6B-Base `
 
 ```powershell
 # 纯文本模型
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3.5-0.8B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3.5-0.8B `
     --output ./models/Qwen3.5-0.8B-BNB-NF4
 
 # 视觉模型
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3.5-4B \
-    --output ./models/Qwen3.5-4B-BNB-NF4-with-vision \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3.5-4B `
+    --output ./models/Qwen3.5-4B-BNB-NF4-with-vision `
     --vision
 
 # ASR模型
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3-ASR-1.7B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3-ASR-1.7B `
     --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 
 # ForceAligner 模型（自动检测，classify_head 保持密集）
-python export_bnb_nf4.py \
-    --source Qwen/Qwen3-ForcedAligner-0.6B \
+python export_bnb_nf4.py `
+    --source Qwen/Qwen3-ForcedAligner-0.6B `
     --output ./models/Qwen3-ForcedAligner-0.6B-BNB-NF4
 
 # 从本地目录导出，覆盖已有导出
-python export_bnb_nf4.py \
-    --source ./Qwen3-0.6B \
-    --output ./models/Qwen3-0.6B-BNB-NF4 \
+python export_bnb_nf4.py `
+    --source ./Qwen3-0.6B `
+    --output ./models/Qwen3-0.6B-BNB-NF4 `
     --overwrite
 ```
 
@@ -454,7 +453,7 @@ python export_bnb_nf4.py \
 ## 🛠️ 从源码构建
 
 ```powershell
-# 需要：Intel oneAPI Base Toolkit 2026.2+、Level Zero SDK 1.33+、MSVC (VS 2022+)、CMake 3.24+、Ninja
+# 需要：Intel oneAPI Base Toolkit 2026.2（perf/oneapi-stacks.json 中锁定的工具链栈）、Level Zero SDK 1.33+、MSVC (VS 2022+)、CMake 3.24+、Ninja、同级 Aurex 仓库（../Aurex 或 -AurexDir <path>）
 # 快速 GPU 开发迭代构建（DG2 AOT + -fno-sycl-rdc + per_source）
 pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
 

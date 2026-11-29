@@ -481,7 +481,7 @@ resolved all prior numerical abnormalities (NaN, corrupt tokens, and unaligned l
 - `src/vision/Gemma4VisionEncoder.cpp`: Gemma 4 Vision Tower (27-layer ViT, 2D RoPE, 3x3 pooling, unweighted RMSNorm, XMX embedding projection)
 - `src/generation/DiffusionGemmaGenerator.cpp`: 25-step loop, token dump, wall
   and memory summary
-- `tests/vision/DiffusionGemmaVisionTests.cpp`: Gemma 4 Vision Tower unit and embedding tests
+- `tests/vision/DiffusionGemmaVisionTests.cpp`: local Gemma 4 Vision Tower load/encode smoke test (uses hardcoded local paths and only prints embedding statistics; not an automated accuracy gate)
 - `tests/ops/Bnb4BitLinearKernelTests.cpp`: real and synthetic NF4 shapes plus
   the opt-in 20-sample microbenchmark
 - `tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp`: InferRef engine adapter
@@ -503,5 +503,5 @@ DiffusionGemma multimodal reasoning is fully integrated via `Gemma4VisionEncoder
    - Standardized using `std_bias` / `std_scale`, unweighted pre-projection RMSNorm, and XMX-accelerated NF4 projection ($1152 \to 2816$).
 4. **End-to-End Image-Text Reasoning**:
    - Injected into prompt token positions with prompt-wide attention mask.
-   - Tested and verified on complex real-world scene understanding and geometric reasoning tasks with 100% precision.
+   - Manually smoke-tested on local image-text prompts; `tests/vision/DiffusionGemmaVisionTests.cpp` currently covers vision weight loading and image-encoding stats only (it does not assert QA accuracy or task labels).
 

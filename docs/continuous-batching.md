@@ -183,7 +183,7 @@ Request 设备用例在四种配置上均通过 `4→3→2→1` 动态缩批、�
 
 并发 1 时四配置的变化为 -0.8%/-0.7%/+0.2%/+0.7%，两臂跨进程极差 0.1%..4.0%；也就是说并发 4 的收益（+12.8%..+55.1%）远大于观测到的波动，而单请求路径在噪声内不变。原始 p50 值见 `p7-repeat-measurements.json`。
 
-回归测试入口：GPU 合批数值/生命周期验收见 `AilaQwen3BatchTests`、`AilaHybridBatchTests`（`--storage nf4|bf16`）与 `tests/server/batching_gpu_tests.py`；CPU 契约与调度器验收见 `tests/server/batching_socket_tests.py` 及 `ctest -L 'cpu|abi'`。
+回归测试入口：GPU 合批数值/生命周期验收见 `AilaQwen3BatchTests`、`AilaHybridBatchTests`（如 `.\build-refactor\AilaHybridBatchTests.exe --backend qwen35_nf4 --model <NF4_DIR>` 与 `--backend qwen35_bf16 --model <BF16_DIR>`；未传 `--backend`/`--model` 时按退出码 `77` 跳过）、`AilaBatchInferenceTests --policy-rejection`（策略拒绝验证）与 `tests/server/batching_gpu_tests.py`；CPU 契约与调度器验收见 `tests/server/batching_socket_tests.py` 及 `ctest -L 'cpu|abi'`。
 
 ## 多行 decode attention
 

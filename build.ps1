@@ -13,7 +13,8 @@ param(
     [ValidateSet('per_kernel', 'per_source', 'auto', 'off')]
     [string]$DeviceCodeSplit = 'per_kernel',
     [int]$ParallelLinkJobs = 16,
-    [int]$Jobs = 36
+    [int]$Jobs = 36,
+    [string]$AurexDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -118,6 +119,9 @@ try {
         "-DAILA_SYCL_DEVICE_CODE_SPLIT=$DeviceCodeSplit",
         "-DAILA_SYCL_MAX_PARALLEL_LINK_JOBS=$ParallelLinkJobs"
     )
+    if (-not [string]::IsNullOrWhiteSpace($AurexDir)) {
+        $cmakeArgs += "-DAILA_AUREX_DIR=$AurexDir"
+    }
     & cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed with exit code $LASTEXITCODE."

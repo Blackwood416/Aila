@@ -476,7 +476,14 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     set(AUREX_L0_INCLUDE_DIR "${AILA_LEVEL_ZERO_INCLUDE_DIR}" CACHE PATH "" FORCE)
     set(AUREX_L0_LOADER_LIB "${AILA_LEVEL_ZERO_LOADER_LIBRARY}" CACHE FILEPATH "" FORCE)
 endif()
-add_subdirectory("E:/RiderProjects/Aurex" "${CMAKE_CURRENT_BINARY_DIR}/aurex_build" EXCLUDE_FROM_ALL)
+set(AILA_AUREX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Aurex" CACHE PATH
+    "Path to sibling Aurex source directory")
+if(NOT EXISTS "${AILA_AUREX_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "Aurex source directory not found at '${AILA_AUREX_DIR}'. "
+        "Clone Aurex as a sibling directory (../Aurex) or pass -DAILA_AUREX_DIR=<path>.")
+endif()
+add_subdirectory("${AILA_AUREX_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/aurex_build" EXCLUDE_FROM_ALL)
 add_library(simdjson STATIC ${SIMDJSON_SOURCES})
 target_include_directories(simdjson PUBLIC ${PROJECT_SOURCE_DIR}/third_party/simdjson)
 

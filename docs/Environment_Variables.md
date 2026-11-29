@@ -1,6 +1,12 @@
 # Environment Variables
 
-Aila supports the following environment variables for runtime configuration. Boolean flags accept `0`/`false` (off) and `1`/`true` (on). Integer values are parsed from decimal strings.
+Aila supports the following environment variables for runtime configuration. Unless a variable explicitly documents another parser, boolean/flag variables are parsed with `std::atoi(value) != 0`, so use **`0`** (off) and **`1`** (on) — do **not** pass `"true"` (which parses as `0` and silently disables the feature). Integer values are parsed from decimal strings.
+
+```powershell
+# PowerShell example
+$env:AILA_Q3_DECODE_GRAPH = "1"
+$env:AILA_KV_QUANT = "0"
+```
 
 > **ExecutionPolicy Resolution & Precedence**: Core backend/operator knobs are resolved per model load via `aila::ExecutionPolicy::Resolve` (rather than process-global `static const` caches) and strictly obey **`Explicit Environment Variable > CLI / Server Flag > Code Default`**.
 
