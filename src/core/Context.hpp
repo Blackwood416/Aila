@@ -58,6 +58,7 @@ public:
 
     sycl::queue& queue() { async_errors_->Rethrow(); CheckTrace(); return q_; }
     aurex::Context& aurex();
+    std::shared_ptr<aurex::Context> aurex_shared();
     bool has_aurex() const noexcept { return static_cast<bool>(aurex_ctx_); }
 
     // USM Device memory allocation

@@ -19,6 +19,12 @@ public:
               int max_seq_len,
               const char* kv_quant_env = nullptr);
 
+    // 显式指定是否量化 KV Cache（用于遵循已解析的 ExecutionPolicy）
+    void init_with_quantized(Context& ctx,
+                             const Qwen3Config& config,
+                             int max_seq_len,
+                             bool quantized);
+
     // 获取指定层的 K/V cache
     Tensor& k_cache(int layer_idx) { return layers_[layer_idx].k; }
     Tensor& v_cache(int layer_idx) { return layers_[layer_idx].v; }

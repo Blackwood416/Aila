@@ -14,12 +14,16 @@ void aila_aurex_scratch_free(void* ptr, void* user_data) {
 
 } // namespace
 
-aurex::Context& Context::aurex() {
+std::shared_ptr<aurex::Context> Context::aurex_shared() {
     async_errors_->Rethrow();
     CheckTrace();
     if (!aurex_ctx_) {
         aurex_ctx_ = std::make_shared<aurex::Context>(
             q_, &aila_aurex_scratch_alloc, &aila_aurex_scratch_free, this);
     }
-    return *aurex_ctx_;
+    return aurex_ctx_;
+}
+
+aurex::Context& Context::aurex() {
+    return *aurex_shared();
 }

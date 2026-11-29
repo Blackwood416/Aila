@@ -83,10 +83,10 @@ struct Qwen3Backend::LayerExecution {
 };
 
 Qwen3Backend::Session::Session(Context& ctx, const Qwen3Config& config,
-                               int capacity,
+                               int capacity, bool quantizedKv,
                                std::shared_ptr<const SessionOwner> owner)
     : context_(&ctx), owner_(std::move(owner)) {
-    cache_.init(ctx, config, capacity);
+    cache_.init_with_quantized(ctx, config, capacity, quantizedKv);
     for (int i = 0; i < config.num_hidden_layers; ++i) {
         cacheBytes_ += cache_.k_cache(i).size_bytes();
         cacheBytes_ += cache_.v_cache(i).size_bytes();
@@ -100,6 +100,7 @@ Qwen3Backend::Session::~Session() {
 void Qwen3Backend::Session::InvalidateDecodeGraph() {
     decodeGraph_.reset();
     decodeGraphArena_.reset();
+    graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
 }
 
@@ -113,7 +114,9 @@ Qwen3Backend::CreateSessionImpl(Context& ctx) {
     if (&ctx != context_) {
         throw std::invalid_argument("Qwen3Backend::CreateSession: context does not match the loaded model");
     }
-    return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, sessionOwner_));
+    const bool kv_quant = policy_.kv_quant ||
+        (!has_explicit_policy_ && aila::env::read_flag("AILA_KV_QUANT", false));
+    return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, kv_quant, sessionOwner_));
 }
 
 std::unique_ptr<Qwen3Backend::Session>
@@ -724,7 +727,13 @@ bool Qwen3Backend::CanUseDecodeGraph(const Session& session) const {
 }
 
 bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
-    if (session.decodeGraph_) return true;
+    auto aurex_ctx = ctx.aurex_shared();
+    if (session.decodeGraph_ && session.graphAurexCtx_.get() == aurex_ctx.get()) {
+        return true;
+    }
+    if (session.decodeGraph_) {
+        session.InvalidateDecodeGraph();
+    }
 
     try {
         const size_t est_bytes = std::max<size_t>(
@@ -732,10 +741,10 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
             static_cast<size_t>(8) *
                 (static_cast<size_t>(2 * ff_dim_ + fused_qkv_dim_ + hidden_size_) * sizeof(bf16) + 256) +
                 4096);
-        auto arena = std::make_unique<aurex::DeviceArena>(ctx.aurex(), est_bytes);
+        auto arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, est_bytes);
         auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
 
-        aurex::GraphBuilder gb(ctx.aurex(), *arena);
+        aurex::GraphBuilder gb(*aurex_ctx, *arena);
         const int H = hidden_size_;
         const int cap = session.cache_.max_length();
 
@@ -839,6 +848,7 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
                       is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
+        session.graphAurexCtx_ = std::move(aurex_ctx);
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
@@ -1106,7 +1116,14 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
             attentionRows[row].cached_len = positions[row] + 1;
             maxAttentionLen = std::max(maxAttentionLen, positions[row] + 1);
         }
-        if (CanUseDecodeGraph(*sessions.front())) {
+        bool allRowsUseAurex = true;
+        for (int row = 0; row < batchSize; ++row) {
+            if (!CanUseDecodeGraph(*sessions[row])) {
+                allRowsUseAurex = false;
+                break;
+            }
+        }
+        if (allRowsUseAurex) {
             const auto qn_view = aurex::TensorView::make_1d(
                 layer.q_norm_weight->data(), cfg_.head_dim, aurex::DType::BF16);
             const auto kn_view = aurex::TensorView::make_1d(

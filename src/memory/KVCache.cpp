@@ -6,11 +6,19 @@ void KVCache::init(Context& ctx,
                    const Qwen3Config& config,
                    int max_seq_len,
                    const char* kv_quant_env) {
+    init_with_quantized(ctx, config, max_seq_len,
+                        aila::env::read_scoped_kv_quant(kv_quant_env));
+}
+
+void KVCache::init_with_quantized(Context& ctx,
+                                  const Qwen3Config& config,
+                                  int max_seq_len,
+                                  bool quantized) {
     max_len_ = max_seq_len;
     num_kv_heads_ = config.num_key_value_heads;
     head_dim_ = config.head_dim;
     current_len_ = 0;
-    quantized_ = aila::env::read_scoped_kv_quant(kv_quant_env);
+    quantized_ = quantized;
 
     layers_.resize(config.num_hidden_layers);
 

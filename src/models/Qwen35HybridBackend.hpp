@@ -87,6 +87,9 @@ public:
         int embeddingOverrideHiddenSize_ = 0;
 
         // Zero-rebuild native Level Zero single-token decode graph (Aurex).
+        // graphAurexCtx_ is declared before decodeGraphArena_ and decodeGraph_
+        // so aurex::Context outlives both even if Context::release_execution_resources() runs first.
+        std::shared_ptr<aurex::Context> graphAurexCtx_;
         std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;

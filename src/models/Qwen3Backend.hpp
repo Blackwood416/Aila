@@ -53,13 +53,16 @@ public:
     private:
         friend class Qwen3Backend;
         Session(Context& ctx, const Qwen3Config& config, int capacity,
-                std::shared_ptr<const SessionOwner> owner);
+                bool quantizedKv, std::shared_ptr<const SessionOwner> owner);
         void InvalidateDecodeGraph();
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         KVCache cache_;
         std::size_t cacheBytes_ = 0;
+        // Declared before decodeGraphArena_ and decodeGraph_ so aurex::Context
+        // outlives both even if Context::release_execution_resources() runs first.
+        std::shared_ptr<aurex::Context> graphAurexCtx_;
         std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;

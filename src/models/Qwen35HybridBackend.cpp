@@ -415,6 +415,7 @@ void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
     }
     decodeGraph_.reset();
     decodeGraphArena_.reset();
+    graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
     graphLogitsPtr_ = nullptr;
 }
@@ -1506,7 +1507,10 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
     if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
         buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     }
-    if (session.decodeGraph_ && session.graphLogitsPtr_ == buf_.logits.data()) {
+    auto aurex_ctx = ctx.aurex_shared();
+    if (session.decodeGraph_ &&
+        session.graphAurexCtx_.get() == aurex_ctx.get() &&
+        session.graphLogitsPtr_ == buf_.logits.data()) {
         return true;
     }
     if (session.decodeGraph_) {
@@ -1519,10 +1523,10 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         const size_t est_bytes = std::max<size_t>(
             512 * 1024,
             static_cast<size_t>(10) * (max_inter * sizeof(bf16) + 256) + 4096);
-        auto arena = std::make_unique<aurex::DeviceArena>(ctx.aurex(), est_bytes);
+        auto arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, est_bytes);
         auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
 
-        aurex::GraphBuilder gb(ctx.aurex(), *arena);
+        aurex::GraphBuilder gb(*aurex_ctx, *arena);
         const int H = hidden_size_;
         const int cap = session.Capacity();
         const bool use_jm = use_decode_jm_custom_path(1);
@@ -1669,6 +1673,7 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                       is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
+        session.graphAurexCtx_ = std::move(aurex_ctx);
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
         session.graphLogitsPtr_ = buf_.logits.data();
