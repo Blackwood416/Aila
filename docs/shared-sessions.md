@@ -1,6 +1,6 @@
 # 共享模型文本会话
 
-当前实现位于 `src/inference`，支持进程内的 Qwen3 NF4、Qwen3.5 Hybrid NF4 与 BF16 文本权重（底层分别由统一后的 `Qwen3Backend` 与 `Qwen35HybridBackend` 承接），共享会话使用 BF16 KV。旧 `InferenceEngine`、CLI 和 C ABI 保留原有入口；已迁移后端的旧入口使用默认会话外观，缓存按需创建。Token API 支持手动步进和自动 [Scheduler](scheduler.md)。本文描述进程内的资源与故障语义；Hybrid 的详细约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)，跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)。
+当前实现位于 `src/inference`，支持进程内的 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 与 Qwen4Exp NF4（`LoadQwen4ExpNf4`）文本权重（底层分别由 `Qwen3Backend`、`Qwen35HybridBackend` 与 `Qwen4ExpBnb4Backend` 承接）。Qwen3/Qwen3.5 共享会话要求 BF16 KV，Qwen4Exp 额外支持 INT8 KV 与 MTP 预留（不支持连续合批）。旧 `InferenceEngine`、CLI 和 C ABI 保留原有入口；已迁移后端的旧入口使用默认会话外观，缓存按需创建。Token API 支持手动步进和自动 [Scheduler](scheduler.md)。本文描述进程内的资源与故障语义；Hybrid 的详细约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)，跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)。
 
 ## 资源与执行约定
 
@@ -29,7 +29,15 @@
 
 host 快照按需分配，额度按最大保留数量预留；禁用快照仍保留 mirror。Session 额度之外，`DeviceRuntime::SetAllocationLimits(deviceBytes, pinnedHostBytes)` 可在加载前限制整个 Context 的显式 USM，包含权重和执行 scratch；`Memory()` 提供两类 USM 的当前量、峰值、分配数量及上限。缓存所有权、增长时新旧缓冲共存、局部额度失败恢复及计量范围详见 [执行资源](execution-resources.md)。这些额度不包含全部 oneDNN/driver 分配、STL/allocator 元数据及网络缓冲，不能当作总 RSS 或 WDDM 驻留显存上限。
 
-共享会话的 KV 要求 BF16。Qwen3 检查 `AILA_KV_QUANT=0`；Qwen3.5 检查有效 `AILA_VLM_KV_QUANT`，未设置时回退到 `AILA_KV_QUANT`，显式 scoped 值 0 优先于全局值 1。新接口在加载及显式创建会话时拒绝量化 KV，返回 `InvalidArgument`；旧入口保留原有配置语义。
+各共享后端能力对照：
+
+| 加载入口 | 权重 / KV | 连续合批 (`maxDecodeBatchSize`) | MTP 预留 |
+| --- | --- | --- | --- |
+| `LoadQwen3Nf4` | NF4 / 仅 BF16 KV | 支持 (`1..4`) | 不适用 |
+| `LoadQwen35Nf4` / `LoadQwen35Bf16` | NF4 或 BF16 / 仅 BF16 KV | 支持 (`1..4`) | 不适用 |
+| `LoadQwen4ExpNf4` | NF4 / BF16 或 INT8 KV | 不支持（调度器逐行推进） | 支持 |
+
+Qwen3 检查 `AILA_KV_QUANT=0`；Qwen3.5 检查有效 `AILA_VLM_KV_QUANT`，未设置时回退到 `AILA_KV_QUANT`，显式 scoped 值 0 优先于全局值 1；这两个后端在加载及显式创建会话时拒绝量化 KV，返回 `InvalidArgument`。Qwen4Exp 允许 BF16 与 INT8 KV（`AILA_KV_QUANT=1` + `AILA_KV_QUANT_FORMAT=int8`）。旧入口保留原有配置语义。
 
 ## 使用步骤
 
@@ -79,7 +87,11 @@ Qwen3 的 `Truncate(length)` 恢复到指定长度；Hybrid 向前截断时返�
 
 `stopTokenIds` 中的停止 token 不发布、不写入缓存。到达输出数量上限后，状态先进入 `Finalizing`；再调用一次 `Step()` 写入最后已发布 token，随后进入 `Completed`。因此正常完成的缓存覆盖全部已发布输出。
 
-`Cancel()` 可以从其他线程调用，取消在提交边界或当前同步步骤结束时生效。取消/失败后保留实际已消费的缓存前缀，可能不包含最后一个已发布 token；上层应查询 `ContextLength()`，按自己的历史协议补算或 Reset。销毁 Request 释放会话租约，销毁 Session 在执行锁内排空设备工作后释放 KV。Session 和 Request 可在外部模型/运行时句柄释放后继续存活。
+`Cancel()` 可以从其他线程调用，取消在提交边界或当前同步步骤结束时生效。取消与失败后的 Session 复用边界分为三种情况：
+- **普通取消/普通失败**：保留实际已消费的缓存前缀（可能不包含最后一个已发布 token）；上层应查询 `ContextLength()`，按历史协议补算或 Reset。
+- **额度拒绝（`AllocationLimitExceeded` / `ResourceLimit`）**：单行执行遇到额度拒绝时先 drain 再 Reset 该 Session；合批执行遇到额度拒绝时 drain 并 Reset 本步全部参与成员。
+- **MTP 取消检查点**：特定 MTP 窗口取消会调用 `ResetCancelledWindow` 并校验上下文长度归零。
+销毁 Request 释放会话租约，销毁 Session 在执行锁内排空设备工作后释放 KV。Session 和 Request 可在外部模型/运行时句柄释放后继续存活。
 
 进程级日志通过有界 `ScopedLogDeferral` 在设备、会话和请求锁释放后投递，允许日志回调读取状态。`Step()` 在所有执行守卫释放前保留请求强引用，即使日志回调释放调用方最后一个句柄，也不会提前析构；回调中的递归 `Step()` 仍返回 Busy。
 
@@ -87,18 +99,18 @@ Qwen3 的 `Truncate(length)` 恢复到指定长度；Hybrid 向前截断时返�
 
 执行步骤及 Reset/Truncate 的设备变更异常会归一为 `ErrorCode::RuntimeFault`，使当前设备域失效；其他会话的后续执行也会失败。配置的分配额度拒绝属于 `ResourceLimit`：Forward 先 drain 并 Reset 受影响会话，其余会话可以继续使用。设备域通过 `RuntimeFaultRecord` 在固定存储中保留首个诊断，最多 1024 字节并保持 UTF-8 边界。同步设备异常先记录再 drain，成功 drain 不会清除故障，后续 drain/析构异常也不会覆盖首因；空诊断使用默认设备故障消息。
 
-`DeviceRuntime::Create()` 对 Context 构造时的 SYCL/oneDNN 异常使用相同分类；构造失败时尚无已发布的设备域可供排空。`LoadQwen3Nf4`、`LoadQwen35Nf4` 及显式 Session 初始化通过 `RunDeviceLifecycle` 处理已存在设备域上的创建工作：
+`DeviceRuntime::Create()` 对 Context 构造时的 `sycl::exception` / `aurex::AurexException` 异常使用相同分类；构造失败时尚无已发布的设备域可供排空。`LoadQwen3Nf4`、`LoadQwen35Nf4`、`LoadQwen35Bf16`、`LoadQwen4ExpNf4` 及显式 Session 初始化通过 `RunDeviceLifecycle` 处理已存在设备域上的创建工作：
 
 | 故障位置或类型 | 处理 |
 | --- | --- |
-| `sycl::exception`、`dnnl::error`、已有的 `Error(RuntimeFault)` | 先记录首因，尝试 drain，再以首因抛 `RuntimeFault`；不会因清理成功而恢复健康 |
+| `sycl::exception`、`aurex::AurexException`、已有的 `Error(RuntimeFault)` | 先记录首因，尝试 drain，再以首因抛 `RuntimeFault`；不会因清理成功而恢复健康（CPU 故障单测中的 `FakeDnnlException` 仅用于覆盖泛型异常分支） |
 | 工作成功后的最终 `Context::synchronize()` | 任意异常都记录为设备域故障，资源不得作为初始化成功发布 |
 | 参数、模型配置、文件或主机分配异常 | 本身只影响当前操作；已有 `ErrorCode` 保留，`std::invalid_argument` 映射为 `InvalidArgument`，其余离开生命周期边界的异常保持原类型和内容；若异常清理的 drain 失败，则以设备域故障收敛 |
 | Model/Session 析构中的 drain | 不向析构调用者抛异常，将故障保留在设备域中供生命周期管理者检查 |
 
 加载完成后先通过最终 drain，才返回 `LoadedModel`。Session 的临时 cache/state 也只有通过最终 drain 后才转为已发布状态并增加 `activeSessions`；初始化失败不会让未获得额度的 Session 在析构时扣减计数。Busy、ContextOverflow、模型不支持、配置错误和资源准入拒绝不应被调用方一律升级成设备域故障；普通错误后的 drain 正常时，同域已有会话仍可继续使用。这些规则不增加总显存准入能力，内存预算仍按前述 payload 范围计算。
 
-权重加载的局部恢复路径保留上述分类。`SafeTensors.cpp` 的逐 tensor 容错加载会原样重抛 `sycl::exception`，停止该次加载，避免设备上传失败被吞掉后继续返回部分权重；这一分配/上传路径未执行 oneDNN primitive。Qwen3.5 Hybrid 的 tied `lm_head` 预处理同样原样传播 SYCL/oneDNN 异常，由外层加载生命周期归一为 `RuntimeFault`。普通非设备异常仍遵循既有逐 tensor 恢复或直接 embedding 权重回退逻辑。
+权重加载的局部恢复路径保留上述分类。`SafeTensors.cpp` 的逐 tensor 容错加载会原样重抛 `sycl::exception`，停止该次加载，避免设备上传失败被吞掉后继续返回部分权重。Qwen3.5 Hybrid 的 tied `lm_head` 预处理对局部回退保留独立设备异常传播，由外层加载生命周期归一为 `RuntimeFault`。普通非设备异常仍遵循既有逐 tensor 恢复或直接 embedding 权重回退逻辑。
 
 `DeviceRuntime::FaultMessage() const` 返回 `std::optional<std::string>`：健康域为 `nullopt`，故障域为首因副本，包含不抛异常的析构 drain 留下的诊断。该查询取得设备执行锁，可能等待当前 GPU 步骤，应在负责创建/销毁资源的生命周期或清理线程上调用；transport reader 不应依赖它排空事件管道。它不会清除故障或自行通知 Scheduler。
 
@@ -106,9 +118,9 @@ Qwen3 的 `Truncate(length)` 恢复到指定长度；Hybrid 向前截断时返�
 
 ## 当前边界与验证
 
-当前 Token API 支持 greedy、固定 seed 采样、已有 repetition/presence/frequency penalties，以及显式停止 token。它继承现有采样算子的行为；不改变旧生成接口的采样规则。`thinking_budget_tokens` 必须为 -1；聊天模板、thinking budget、工具调用和文本流解析尚未迁入这个低层驱动，旧接口继续支持原有能力。
+当前 Token API 支持 greedy、固定 seed 采样、已有 repetition/presence/frequency penalties、显式停止 token 以及请求级 `RequestOptions::thinkingBudget`（非负预算须提供合法的 tokenizer 标记元数据，且同时传入 `GenerationConfig::thinking_budget_tokens` 与 `RequestOptions::thinkingBudget` 时二者必须一致；详情见 [thinking-budget.md](thinking-budget.md)）。聊天模板、工具调用与文本流解析由宿主层（HTTP Server / 旧文本适配器 / CLI）负责。
 
-`LoadQwen3Nf4` 与 `LoadQwen35Nf4` 分别接受对应模型的 NF4 文本权重，`LoadQwen35Bf16` 复用同一共享会话执行、采样、预算和故障框架。视觉、ASR/TTS、Diffusion 等共享会话能力通过独立媒体 Worker 或旧入口提供；Hybrid 媒体 setter 只作用于旧默认 Session。发布显式 Session 后，backend 拒绝 reload 或 LoRA 替换，且 `ExecutionPolicy` 中与会话状态布局相关的开关（如 `q35_force_host_grouped_linear`）在存在活动会话时保持冻结。接口约定见 [IPC v2 文档](inference-ipc-v2.md) 与 [HTTP/SSE 服务](inference-server.md)。
+`LoadQwen3Nf4`、`LoadQwen35Nf4`、`LoadQwen35Bf16` 与 `LoadQwen4ExpNf4` 共用同一共享会话执行、采样、预算和故障框架。视觉、ASR/TTS、Diffusion 等能力通过独立媒体 Worker 或旧入口提供；Hybrid 媒体 setter 只作用于旧默认 Session。发布显式 Session 后，backend 拒绝 reload 或 LoRA 替换，且 `ExecutionPolicy` 中与会话状态布局相关的开关（如 `q35_force_host_grouped_linear`）在存在活动会话时保持冻结。接口约定见 [IPC v2 文档](inference-ipc-v2.md) 与 [HTTP/SSE 服务](inference-server.md)。
 
 本轮主任务已统一验证 `AilaRuntimeFaultTests` 的 7 组 CPU 用例通过，覆盖同步 SYCL/oneDNN 类型注入、首因不被后续 drain 覆盖、成功工作仍需通过最终 drain、普通 host/file/参数/准入失败保持局部、清理设备故障覆盖普通失败、析构与有界诊断、权重恢复边界。`AilaSchedulerTests` 新增的 3 组生命周期故障用例也已通过，整个测试目标为 22/22；覆盖已完成未读流保留、Submit 准入竞争回滚及日志回调重入报告。CPU 测试使用可注入的异常类型和 drain/gate，不创建 SYCL Context，不代表真实 GPU/driver 故障注入。
 

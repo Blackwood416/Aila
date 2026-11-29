@@ -2,7 +2,7 @@
 
 `RequestState`、IPC v2 与 C++ HTTP/SSE 服务共用请求级预算。旧 `ThinkingBudgetController` 及旧 C ABI 的生成路径保持原有接口。
 
-HTTP 接受 `max_thinking_tokens`、`thinking_budget`、`thinking_budget_tokens` 三个互斥别名。`-1` 禁用预算，`0` 使用 no-think 模板；正整数上限为服务的生成额度上限。正预算且没有显式 `enable_thinking` 时开启 thinking，显式 false 仍保持 false。预算为 0 时覆盖显式 true。非法类型、重复别名和低于 -1 的值返回 400。结束标记来自服务加载的可信 tokenizer，不能由 HTTP 客户端指定。
+HTTP 接受 `max_thinking_tokens`、`thinking_budget`、`thinking_budget_tokens` 三个互斥别名，以及 `enable_thinking`、`reasoning_effort`。处理顺序为：`-1` 仅关闭预算上限；未显式提供 `enable_thinking` 时，先参考 `reasoning_effort` 或正预算推定是否开启 thinking（显式 `enable_thinking=false` 保持关闭）；最后若预算为 `0` 则强制关闭 thinking（覆盖显式 `true` 与 `reasoning_effort`）。正整数预算上限为服务的生成额度上限；非法类型、重复别名和低于 -1 的值返回 400。结束标记来自服务加载的可信 tokenizer，不能由 HTTP 客户端指定。
 
 ```json
 {

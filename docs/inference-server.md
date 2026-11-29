@@ -40,6 +40,12 @@ $env:AILA_VLM_KV_QUANT = '0'
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen35_bf16 --model ./models/Qwen3.5-0.8B --port 8080
 ```
 
+启动 Qwen4Exp（Qwen3.8-Flash-Next）使用 `qwen4exp_nf4` 后端（推荐使用 `tools/server/start-qwen38.ps1`，默认组合 `--sessions 1 --decode-batch-size 1`；需确保 checkpoint 的 `tokenizer_config.json` 包含合法 `chat_template`，否则服务虽可进入 ready，首条聊天请求会返回 `500 invalid_server_configuration`）：
+
+```powershell
+./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen4exp_nf4 --model <QWEN38_MODEL_DIR> --context 12288 --prefill-chunk-size 8192 --kv-type auto --sessions 1 --decode-batch-size 1 --port 8080
+```
+
 加载完成后，stdout 输出包含 `event=ready`、端口、模型名、backend 和 Worker epoch 的 JSON；`/health` 与最终 report 也提供 backend。后端与模型配置不匹配时启动失败，不自动切换。Ctrl+C 停止接入新请求、取消活动请求、关闭 socket，并等待 Worker 退出。也可指定 `--shutdown-file PATH`，由受控启动程序创建该文件触发关闭；`--report PATH` 将最终状态写成 JSON。没有 HTTP 关闭端点。
 
 主要选项：
@@ -58,7 +64,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
 | `--cors-origin` | `*` | CORS `Access-Control-Allow-Origin` 响应头（`*`、指定 Origin，或 `none`/`off` 关闭）；支持持久化到 `restart_required.cors_origin` |
-| `--api-key` | 空 | 可选 Bearer 鉴权密钥（未指定且配置文件未设置时回退 `AILA_SERVER_API_KEY` 环境变量；显式传入 `""` 或省略则关闭鉴权）；拒绝控制字符/换行/NUL |
+| `--api-key` | 空 | 可选 Bearer 鉴权密钥（拒绝控制字符/换行/NUL）。生效规则见下文鉴权表：命令行显式传 `--api-key ""` 会强制关闭鉴权并阻止回退到 `AILA_SERVER_API_KEY`；省略 `--api-key` 且配置文件 `api_key` 为空时，仍会回退读取启动环境中的 `AILA_SERVER_API_KEY`（通过 WebUI 清除后重启若原启动环境存在 `AILA_SERVER_API_KEY`，重启后会再次生效） |
 | `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由、`/api/config`、`/api/logs` 与 `/api/restart`（使相关端点返回 404） |
 | `--open` | false | 绑定 HTTP 监听端口后立即调用默认浏览器打开 WebUI（仅 CLI 生效，不写入 `aila-server.json`；`0.0.0.0` / `::` 自动映射为 `127.0.0.1`） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
@@ -74,7 +80,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
 | `--max-new-tokens` | 1024 | 1–32768，超过 context 时缩至 context−1 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
-| `--max-body-bytes` | 65536 | 请求体与渲染后 prompt 字节上限 |
+| `--max-body-bytes` | 65536 | 聊天请求体与渲染后 prompt 的应用层字节上限（可配置至 4 MiB）；Drogon 框架层对所有请求（含媒体路由）的请求体/内存上限为 32 MiB |
 | `--max-output-bytes` | 262144 | 4096–4194304，原始文本和序列化输出分别受限；预留 2048 字节错误收尾 |
 | `--stream-buffer-bytes` | 65536 | 32768–1048576，Trantor 待写数据门限 |
 | `--stream-stall-ms` | 5000 | 100–60000，持续无法接纳下一帧的时间 |
@@ -84,7 +90,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 可用 `--memory-sample-ms 100` 开启独立的运行时USM采样，默认0关闭，允许100–60000ms。启用后 `/health` 增加带状态、年龄和停止标记的 `runtime_memory` 缓存；HTTP线程不作内存RPC。busy/未初始化不表示零占用，查询失败停止采样并保留错误。字段和限制见 [运行时分配快照](runtime-memory.md)。
 
-`--decode-batch-size 2..4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力（`qwen4exp_nf4` 当前不支持连续批处理，需配合 `--sessions 1 --decode-batch-size 1`）；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。`qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 在 `B=2..4` 下使用多行权重复用（NF4/BF16 投影、`lm_head`、融合 `Gate+Up+SwiGLU`、RMSNorm、RoPE、GPU DeltaNet 及 `attention_decode_rows`）；Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；`AILA_FUSE_RESIDUAL_ADD=1` 时，三个后端也均回退到完整 B=1 路径，保留原残差融合语义。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA 与分页 KV 不由本开关启用。
+`--decode-batch-size 2..4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。`qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 在 `B=2..4` 下使用多行权重复用；`qwen4exp_nf4` 不支持原生连续合批，但配置合法的较大批上限不会在协议层被自动拒绝，调度器会逐行推进（`tools/server/start-qwen38.ps1` 默认选用 `--sessions 1 --decode-batch-size 1`）。Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；强制单行请配置 `--decode-batch-size 1`。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA 与分页 KV 不由本开关启用。
 
 ## HTTP 接口
 
@@ -92,7 +98,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | --- | --- |
 | `OPTIONS *` | CORS 预检请求，在鉴权与路由校验前直接返回 `204 No Content`（`Cache-Control: no-store`）；启用 CORS 时附带 `Access-Control-Allow-*` 响应头（无需 `Authorization`） |
 | `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、多模态实验室 ASR/TTS/YOLO 拖拽与剪贴板粘贴/标注图导出、实时日志查看器、`/health` 监控、服务配置、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
-| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听/`cors_origin`/`api_key` 等）；`GET` 响应严格脱敏，仅返回 `api_key_configured` 布尔值而不回传明文 `api_key`；`POST` 省略 `api_key` 时保留现有密钥，传空串 `""` 清除；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
+| `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog`、`active`/`saved` 的 `env` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听/`cors_origin`/`api_key` 等）；`GET` 响应仅对专用 `api_key` 字段做脱敏（返回 `api_key_configured` 布尔值而不回传明文 `api_key`，而 `env` / `active_env_effective` 会按路径回显实际值，该接口受 Bearer 鉴权保护）；`POST` 省略 `api_key` 时保留现有密钥，传空串 `""` 清除；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
 | `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
 | `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
@@ -103,6 +109,14 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | `POST /v1/vision/detections` | YOLO26 目标检测（支持 `multipart/form-data` `image`/`file` 或 JSON `image_base64`/`image_url`，返回边界框、置信度与类别） |
 
 当启用 `--api-key`（或 `AILA_SERVER_API_KEY` / `aila-server.json` 中的 `restart_required.api_key`）时：
+
+| 来源组合 | 最终鉴权行为 |
+| --- | --- |
+| CLI `--api-key <非空>` | 启用鉴权（优先级最高） |
+| CLI `--api-key ""` | 关闭鉴权，且阻止回退到配置或 `AILA_SERVER_API_KEY` |
+| 省略 CLI，配置 `api_key` 非空 | 启用鉴权 |
+| 省略 CLI，配置 `api_key` 为空或缺省 | 若进程环境中存在非空 `AILA_SERVER_API_KEY` 则回退启用；否则关闭（注意 `POST /api/restart` 继承原启动环境） |
+
 - **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js`、`/favicon.ico`）。
 - **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
 - 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
@@ -143,8 +157,10 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 | `repetition_penalty` | 可表示为 float 的正有限数，转换后不能为 0；默认 1 |
 | `presence_penalty`、`frequency_penalty` | 可表示为 float 的有限数，默认 0 |
 | `n` | 仅支持 1 |
+| `store` | 可选，仅接受 `false` 或 `null`（兼容 OpenAI 客户端，不持久化会话） |
 | `enable_thinking` | boolean，默认 false；控制可信模型模板的 thinking 开关 |
-| `max_thinking_tokens` / `thinking_budget` / `thinking_budget_tokens` | 三选一；-1 禁用、0 关闭 thinking、正整数限定 reasoning 内容 token；未显式提供开关时正预算开启 thinking |
+| `reasoning_effort` | 可选字符串（如 `"none"`/`"low"`/`"medium"`/`"high"` 等）；在未显式指定 `enable_thinking` 时影响 thinking 开关与推理力度，但最终若预算为 `0` 仍强制关闭 thinking |
+| `max_thinking_tokens` / `thinking_budget` / `thinking_budget_tokens` | 三选一；`-1` 仅关闭预算上限、`0` 强制关闭 thinking、正整数限定 reasoning 内容 token；未显式提供 `enable_thinking` 时正预算开启 thinking |
 
 未知字段、重复键、错误类型、非法 Unicode、非有限数、额外 JSON 文本均拒绝。`stop` 字符串、媒体、logprobs、response_format 和请求侧模板覆盖尚未支持。模板优先使用 `tokenizer_config.json` 中的可信 `chat_template`；缺少时 Qwen3 使用固定 ChatML fallback，带工具或工具历史时使用工具感知版本，Hybrid 使用项目已有 `qwen35-fixed-v20` 模板。HTTP 不读取独立 `chat_template.jinja`，也不接受环境变量或请求参数覆盖模板；因此不承诺与该独立文件渲染的 prompt token 相同。检查点自带模板负责渲染相应工具能力；服务不尝试改写任意 Jinja 模板的语义。
 
@@ -202,7 +218,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 `pendingWriteBytes()` 对 memory/async 节点求和；遇到未支持的 TLS、文件、同步流节点返回 SIZE_MAX，由服务关闭连接。它不把 bytesSent 当作客户端消费确认。Channel 补丁处理同批事件中读回调先禁用写入的情况，避免继续调用陈旧的写就绪回调；有效写事件仍正常分发。构建另使用保留原始输出字节的 `/showIncludes` 探针，修正本机 CMake/MSVC 输出编码导致的头文件依赖丢失；脚本检查 Ninja 依赖有效。
 
-HTTP body 限制为 64 KiB，连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
+聊天请求体与渲染后 prompt 的默认应用层上限为 64 KiB（`--max-body-bytes` 可配至 4 MiB）；Drogon 框架层的请求体与内存上限为 32 MiB（媒体路由 `/v1/audio/*`、`/v1/vision/detections` 受此上限约束），连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
 
 远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
 
@@ -276,6 +292,6 @@ Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模
 7. **顶栏自适应精简** *(已完成)*：将 `.topbar-actions` 次要操作（日志、API、语言、主题）收拢进 `#topbar-more-wrap` 响应式分组（宽屏 `>= 1180px` 内联平铺，中窄屏自动折叠为弹出菜单），避免挤压标题与模型徽章。
 8. **纯多模态（无 LLM）模式首页引导** *(已完成)*：当 `modalities.llm === false` 时禁用对话输入并隐藏并发/参数入口，在首页直接呈现可点击的已加载模态能力卡片与未加载提示，并在首次就绪时自动打开首个已加载模态实验室。
 9. **CORS 跨域支持** *(已完成)*：新增 `--cors-origin`（默认 `*`，`none`/`off` 可关闭）及 `restart_required.cors_origin`；`registerPreRoutingAdvice` 在鉴权与路由检查之前处理 `OPTIONS` 预检返回 `204 No Content`，`registerPreSendingAdvice` 为所有 JSON/SSE/4xx/5xx/OPTIONS 响应统一附加 `Access-Control-Allow-*` 响应头，支持 Cherry Studio / LobeChat / 浏览器端客户端直连。
-10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(已完成)*：支持 `--api-key`、环境变量 `AILA_SERVER_API_KEY` 与 `aila-server.json` 持久化重启；对 `/v1/*` 与 `/api/*` 执行常量时间 Bearer 校验（无效返回 401 + `WWW-Authenticate`），保留 `OPTIONS`、`/health`（含 `auth_required`）及静态 WebUI 页面公开访问；`GET /api/config` 仅返回 `api_key_configured` 不泄露明文；WebUI 内置 `#auth-modal` 登录弹窗（`localStorage` 持久化并自动注入 Bearer 头）、顶栏入口及 `#api-modal` 自动示例集成。
+10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(已完成)*：支持 `--api-key`、环境变量 `AILA_SERVER_API_KEY` 与 `aila-server.json` 持久化重启；对 `/v1/*` 与 `/api/*` 执行常量时间 Bearer 校验（无效返回 401 + `WWW-Authenticate`），保留 `OPTIONS`、`/health`（含 `auth_required`）及静态 WebUI 页面公开访问；`GET /api/config` 对专用 `api_key` 字段仅返回 `api_key_configured` 不泄露明文（环境变量映射按受保护接口回显）；WebUI 内置 `#auth-modal` 登录弹窗（`localStorage` 持久化并自动注入 Bearer 头）、顶栏入口及 `#api-modal` 自动示例集成。
 11. **错误提示友好化映射** *(已完成)*：新增共享 `formatFriendlyError` 中英文映射器，将 401 鉴权失败、413 超限、上下文溢出（`context_length_exceeded`）、429 槽位繁忙、503 初始化/模型未加载、超时/流式停滞、音视频/图片解码失败及网络断连翻译为带可操作参数建议的提示卡片，并在聊天错误框、多模态实验室与服务配置横幅中保留可折叠原始报错详情。
 

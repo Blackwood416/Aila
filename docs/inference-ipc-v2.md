@@ -8,7 +8,7 @@
 
 ## 1. 首片边界及兼容模式
 
-- 一个 v2 Worker 拥有一个 `DeviceRuntime` 设备域和一个 `Scheduler`，最多加载一个 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16 模型；各 Session 独立持有 BF16 KV，Hybrid 同时隔离递归/卷积状态和 host mirror。默认按完整 prefill/decode 步骤轮转；显式配置后，可将同 LoadedModel/固定 adapter 的就绪 decode 行按层聚合，prefill 仍独立轮转，in-order queue 保持原约定。
+- 一个 v2 Worker 拥有一个 `DeviceRuntime` 设备域和一个 `Scheduler`，最多加载一个 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4（`qwen4exp_nf4`）模型；各 Session 独立持有 KV（Qwen3/Qwen3.5 为 BF16 KV；Qwen4Exp 支持 BF16 与 INT8 KV），Hybrid 与 Qwen4Exp 同时隔离递归/卷积状态与 host mirror。默认按完整 prefill/decode 步骤轮转；显式配置后，可将支持合批之同 LoadedModel/固定 adapter 的就绪 decode 行按层聚合，prefill 仍独立轮转，in-order queue 保持原约定。
 - v1 `--ffi-worker`、`WorkerDispatcher`、`CApiWorkerEngine` 继续提供旧命令。新增私有启动模式 `--ffi-worker-v2`；同一进程启动后固定模式，不在已建立的管道上切换协议。
 - v2 使用 `protocol=2`；`abi=1` 仍表示现有公共 C ABI 版本。IPC 版本与公共 ABI 版本分别管理。现有 `kProtocolVersion=1` 不应直接全局改为 2，让旧调用方无意中发送新协议。
 - 新的宿主端内部 C++ API 和独立异步 C ABI 选择 v2；旧公开函数默认继续使用 v1。可通过 `AILA_LEGACY_TEXT_V2=1` 启用 [旧文本适配器](legacy-text-adapter.md)，由宿主处理模板、reasoning、工具解析和历史，再提交 token 请求。媒体驱动仍使用 v1。
@@ -25,16 +25,27 @@ Worker 在创建 GPU 资源前发送唯一 `kind=handshake, method=worker.hello,
 | --- | --- |
 | `epoch` | OS 生成的 128 位随机值，32 个小写十六进制字符；每次 Worker 启动重新生成 |
 | `supportedProtocols` | 首片为 `[2]`；表示当前启动模式支持的协议 |
-| `capabilities` | 实际可用的字符串集合；当前为 `token_requests_v1`、`qwen3_nf4_bf16_kv`、`qwen35_nf4_bf16_kv`、`qwen35_bf16_bf16_kv`、`session_lifecycle_v1`、`multi_inflight_v1`、`cumulative_ack_v1`、`domain_epoch_v1`、`allocation_limits_v1`、`thinking_budget_v1`、`session_context_v1`、`prefill_only_v1`、`thinking_budget_close_once_v1`、`host_sampling_v1`、`legacy_prefill_logits_v1`、`extended_generation_v1`、`worker_log_control_v1`、`runtime_memory_v1`、`continuous_batching_v1` |
+| `capabilities` | 实际可用的字符串集合；当前包含 `token_requests_v1`、`qwen3_nf4_bf16_kv`、`qwen35_nf4_bf16_kv`、`qwen35_bf16_bf16_kv`、`qwen4exp_nf4_bf16_kv`、`qwen4exp_nf4_int8_kv`、`session_lifecycle_v1`、`multi_inflight_v1`、`cumulative_ack_v1`、`domain_epoch_v1`、`allocation_limits_v1`、`thinking_budget_v1`、`session_context_v1`、`prefill_only_v1`、`thinking_budget_close_once_v1`、`host_sampling_v1`、`legacy_prefill_logits_v1`、`extended_generation_v1`、`extended_context_v1`、`worker_log_control_v1`、`runtime_memory_v1`、`continuous_batching_v1` |
 | `hardLimits` | 本文准入表的上限；包含帧、对象、调度及传输限制 |
 
 宿主先保留原身份校验，再发送 `worker.configure`，携带 `epoch`、`requiredCapabilities` 和不超过 hardLimits 的 `limits`。Worker 返回选定的完整 limits 和 capabilities；宿主确认能力齐全、数值合法后进入 Ready。未知必需能力返回 `UnsupportedCapability`，超上限参数返回 `InvalidArgument`，不能悄悄改变请求中的限制。未配置时只允许 configure、worker.query 和 shutdown；configure 成功后不能再次修改域的限额。
 
 可选 `extended_generation_v1` 是上述默认生成上限的显式扩展：hello 的原字段和 `hardLimits.maxGeneratedTokens=1024` 保持兼容；只有 configure 的 requiredCapabilities 包含该能力时，生成额度可申请至 32768。该扩展只改变 maxGeneratedTokens，其他 limits 仍受 hello 上限约束；若 Worker 发布了低于 1024 的生成上限，扩展不能覆盖它。新 Client 在调用者显式设置 maxGeneratedTokens>1024 时自动将此能力列为必需，旧 peer 在发送 configure 前被拒绝。configure 响应必须精确回显申请值，不能把 2048 静默降成 1024。普通调用方仍按原 1024 上限握手。
 
+可选 `extended_context_v1` 与 `extended_generation_v1` 相互独立，用于长上下文（如 Qwen4Exp 262K）扩展四项默认额度：
+
+| 字段 | 默认上限（无扩展） | `extended_context_v1` 上限 |
+| --- | ---: | ---: |
+| `maxPromptTokens` | 4,096 | 262,144 |
+| `maxCommandAttachmentBytes` | 16 KiB (16,384 B) | 1 MiB (1,048,576 B) |
+| `maxPrefillChunkSize` | 512 | 8,192 |
+| `maxOutstandingTokens` | 32,768 | 1,179,648 |
+
+当 Client 配置的任一上述字段超过默认值时，自动将 `extended_context_v1` 加入 `requiredCapabilities`；未请求扩展的调用方保持原默认上限。
+
 可选 `continuous_batching_v1` 只扩展 configure payload，不向 `Limits` 或 hello 的 hardLimits 增加字段。`max_decode_batch_size` 是可选 u32，缺省为 1；合法值为 1..4 且不超过配置的 `maxActiveRequests`。普通 Client 的默认 `maxDecodeBatchSize=1` 省略该字段，不要求新能力；显式大于 1 时自动加入 requiredCapabilities。缺能力的旧 peer 在发送 configure 前被拒绝，Worker 也拒绝没有对应 required capability 的扩展配置。成功响应必须精确回显批上限，省略解析为 1；宿主拒绝静默降级、提高或未请求的上限。配置在本 Worker 生命周期内固定，活动/在途请求、Session、cache、token 和传输额度不随之扩大。能力表示调度接口可用，不表示所有模型/诊断模式都具备原生合批路径；执行边界见 [连续 decode 合批](continuous-batching.md)。
 
-握手读取先使用现有有界 bootstrap 帧限制；configure 后按 v2 的较小限制读取。默认宿主必需能力保留原 Qwen3 集合，Hybrid 与 BF16 权重是可选扩展；`LoadQwen35` / `LoadQwen35Bf16` 分别检查 configure 结果含 `qwen35_nf4_bf16_kv` / `qwen35_bf16_bf16_kv`，缺少时局部拒绝，不发送加载命令。两者复用原有 `model.load` 字段；仅提供 Hybrid NF4 的旧 Worker 不会被当作支持 BF16 权重。configure 不能返回 hello 未声明的能力，model.load 的成功结果必须含所请求后端能力。能力协商不放宽 build ID 校验。当前不发布 FP8 KV、运行中 LoRA 替换、文本解码或 HTTP wire 能力；聊天与 HTTP 由宿主层完成。
+握手读取先使用现有有界 bootstrap 帧限制；configure 后按 v2 的较小限制读取。默认宿主必需能力保留原 Qwen3 集合，Hybrid、BF16 与 Qwen4Exp 是可选扩展：`LoadQwen35` / `LoadQwen35Bf16` / `LoadQwen4Exp` 分别检查 configure 结果含 `qwen35_nf4_bf16_kv` / `qwen35_bf16_bf16_kv` / `qwen4exp_nf4_bf16_kv`（或 `qwen4exp_nf4_int8_kv`），缺少时局部拒绝，不发送加载命令。当前仅 `qwen4exp_nf4` 支持 `kvType: "int8"`。configure 不能返回 hello 未声明的能力，model.load 的成功结果必须含所请求后端能力。能力协商不放宽 build ID 校验。当前不发布 FP8 KV、运行中 LoRA 替换、文本解码或 HTTP wire 能力；聊天与 HTTP 由宿主层完成。
 
 ## 3. 帧、关联与句柄标识
 
@@ -98,7 +109,7 @@ Scheduler 的 `Read(terminal)` 会归还其调度额度。IPC sender 读到 term
 | `worker.query` | 无 | `domainStatus`, Scheduler 的 accepting/stopping/faulted 和各额度计数，传输计数；不遍历所有请求输出 |
 | `worker.set_log_level` | `level: u32`，仅 0/1/2/3；需 `worker_log_control_v1` | `level`，精确回显已应用的 Worker 级别 |
 | `worker.memory_query` | 无；需 `runtime_memory_v1` | `state: "uninitialized" / "busy" / "ready"`，`memory: object/null`；仅ready时有本次账本 |
-| `model.load` | `backend: "qwen3_nf4" / "qwen35_nf4" / "qwen35_bf16"`, `modelDirectory: string`, `kvType: "bf16"`, `maxSequenceLength: u32`, `maxSessions: u32`, `maxSessionCacheBytes: u64` | `modelId`, `vocabSize`, `maxSequenceLength`, `sessionReservationBytes`, 所加载后端的实际能力 |
+| `model.load` | `backend: "qwen3_nf4" / "qwen35_nf4" / "qwen35_bf16" / "qwen4exp_nf4"`, `modelDirectory: string`, `kvType: "bf16" / "int8"`（仅 `qwen4exp_nf4` 支持 `"int8"`）, `maxSequenceLength: u32`, `maxSessions: u32`, `maxSessionCacheBytes: u64`；可选（需 `allocation_limits_v1`）：`allocationLimits: { maxDeviceBytes: u64, maxPinnedHostBytes: u64, maxSessionHostBytes: u64 }` | `modelId`, `vocabSize`, `maxSequenceLength`, `sessionReservationBytes`, 所加载后端的实际能力；携带 `allocationLimits` 时返回 `memory: { limits: { maxDeviceBytes, maxPinnedHostBytes, maxSessionHostBytes }, residentDeviceBytes: u64, sessionHostReservationBytes: u64 }` |
 | `session.create` | `modelId` | `sessionId`, `modelId`, `capacity`, `cacheBytes`, `contextLength: 0` |
 | `session.query` | `sessionId` | `modelId`, `capacity`, `cacheBytes`, `busy`, `contextLength: u32/null`；Busy 时长度为 null，不能假称得到精确缓存前缀 |
 | `session.reset` | `sessionId`；需 `session_context_v1` | `sessionId`, `modelId`, `capacity`, `cacheBytes`, `busy: false`, `contextLength: 0` |
@@ -109,6 +120,8 @@ Scheduler 的 `Read(terminal)` 会归还其调度额度。IPC sender 读到 term
 | `request.ack` | `inferenceId`, `consumedSequence: u64` | `acknowledgedSequence`；累计确认，不是新增额度数 |
 | `handle.release` | `type: "model"/"session"/"request"`, `id: u64` | `releaseAccepted: true`；Request 可以仍处于内部收尾状态 |
 | `worker.shutdown` | `graceMs: u32`，不得超过配置的关闭上限 | `domainStatus: "closed"`, `lastEventOrdinal`，仅在设备收尾及事件发送屏障后返回 |
+
+`allocation_limits_v1` 扩展 `model.load` 请求与成功响应：未协商该能力或未传入 `allocationLimits` 时省略相关字段；协商后可传三项 `u64`（全零对象表示“启用能力但无额外上限”，`AilaServer` 即使限额全零也会发送），Worker 必须在 `memory.limits` 中精确回显三项上限并返回加载完成时的 `residentDeviceBytes` 与 `sessionHostReservationBytes`，Client 拒绝缺失、篡改或未经请求的回显。
 
 `worker_log_control_v1` 只增加独立命令，不改变原日志事件或默认必需能力。级别在 Worker 控制线程应用到共享 logger，0/1/2/3 为 debug/info/warning/error，不提交 GPU 工作；响应前已产生的低级别日志可能仍在有界队列中。设置对所有 Model/Session 生效，超时不撤销已提交命令。Client 在发送前检查能力和输入，并核对响应级别；默认新 Client 通过独立有界队列提供日志读取，丢弃日志仍推进连接 eventOrdinal，不影响关闭屏障或 token credit。
 
@@ -210,16 +223,16 @@ AND terminal 摘要与 final 摘要相同
 | 限制 | 首片默认 | 归还或适用边界 |
 | --- | ---: | --- |
 | Scheduler active/outstanding | 4 / 64 | 沿用现有 Scheduler；outstanding 包含 core 终态尚未被读取的流 |
-| prompt/generated/stop IDs | 4096 / 1024 / 64 | 默认每请求；显式协商 extended_generation_v1 后 generated 可至 32768，事件总数为 generated + 1 |
-| outstanding token reservation | 32768 | prompt + maxNewTokens；IPC 镜像额度直到终态 ACK，不因 core 提前归还而放宽 |
-| prefill chunk/core token ring | 512 / 128 | 沿用现有 Scheduler |
+| prompt/generated/stop IDs | 4096 / 1024 / 64 | 默认每请求；协商 `extended_generation_v1` 后 generated 可至 32768；协商 `extended_context_v1` 后 prompt 可至 262144，事件总数为 generated + 1 |
+| outstanding token reservation | 32768 | prompt + maxNewTokens（协商 `extended_context_v1` 后可至 1,179,648）；IPC 镜像额度直到终态 ACK，不因 core 提前归还而放宽 |
+| prefill chunk/core token ring | 512 / 128 | 沿用现有 Scheduler（协商 `extended_context_v1` 后 prefill chunk 可至 8,192） |
 | maxLoadedModels/maxSessions | 1 / 4 | 包含父句柄已关闭但仍被子对象强持有的资源 |
 | Model/Scheduler cache byte limit | 配置值，默认 0 | 只计 Session 缓存，0 表示使用数量上限；不是完整显存预算 |
 | IPC outstanding requests | 64 | accepted 前预留；终态消费 ACK 或连接关闭后的安全清理才归还 |
 | retained Request handles | 256 | 已消费终态但用户未 release 的小型快照也占此额度；避免远程 registry 无界增长 |
 | tokenWindow | 32 | 每请求最多 32 个已发送、尚未 ACK 的 token；host 预留同等容量 |
 | encoded token/terminal/final bytes | 1 KiB / 8 KiB / 8 KiB | 每帧含 prefix/header；terminal/final 各有独立预留，不抢占 token 容量 |
-| command header/attachment | 64 KiB / 16 KiB | 首片附件仅为最多 4096 个 token；读取 prefix 后、分配 body 前检查 |
+| command header/attachment | 64 KiB / 16 KiB | 默认附件最多 4096 个 token（协商 `extended_context_v1` 后附件可至 1 MiB）；读取 prefix 后、分配 body 前检查 |
 | pending short RPC | 64，其中 16 个控制预留 | submit 在 accepted/rejected 后释放短 RPC 槽，最终响应由 Request entry 跟踪 |
 | ingress/transport bytes | 每端各 8 MiB | ingress 与 output 分别记账；包括已解析输入、待发帧、路由 ring、终态/响应槽及未完成写入 |
 | log queue bytes | 64 KiB | 超额丢弃并累计 droppedLogs，不能阻塞推理日志回调 |
@@ -274,15 +287,15 @@ registry 查找后取强引用，释放 registry 锁再调用 Submit/Cancel/Snap
 | 正常 cancel、core 输出背压 | 仅对应 Request；保留已发布事件、一次 terminal 和 final |
 | release 后访问、跨 Model/Session 类型使用、StaleEpoch | 返回 InvalidHandle/StaleEpoch；不重启健康 Worker |
 | 执行或 Submit 观察到 typed RuntimeFault | 标记整个设备域 faulted，停止 load/create/submit，Scheduler 使未终结请求 Failed，并发 domain.fault 通知 |
-| 模型加载或 Session 初始化发生设备异常 | 保存同步 SYCL/oneDNN 首因，完成异常清理并以 RuntimeFault 上报；成功初始化还需通过最终 drain，生命周期执行器负责域广播 |
+| 模型加载或 Session 初始化发生设备异常 | 保存同步 SYCL/`aurex::AurexException` 首因，完成异常清理并以 RuntimeFault 上报；成功初始化还需通过最终 drain，生命周期执行器负责域广播 |
 | framing 损坏、事件计数失配、Worker 退出、连接级读写失败 | 关闭连接，宿主一次性终结所有尚未终结的本地请求并失效远端句柄 |
 | 单个请求的等待超时 | 上层请求 Cancel 或 release；不得直接沿用 v1 的“该请求超时便杀 Worker” |
 
 core 的 `Forward/Reset/Truncate` 执行失败会标记 `DeviceState` 并抛出 typed `ErrorCode::RuntimeFault`；Scheduler 在 Step 或 Submit 的 `RequestState::Create` 中观察到这类错误后停止准入并终结其余未结束请求。`DeviceState` 标记与 Scheduler 故障状态仍是不同层的状态：生命周期执行器通过 `Scheduler::ReportRuntimeFault()` 显式转发加载、初始化和清理故障，不能把一次普通加载异常直接等同于域广播。
 
-`ModelSessionBackend::Initialize` 和 `LoadedModel::LoadNf4` 现通过 `RunDeviceLifecycle` 先记录同步 SYCL/oneDNN 异常，再尝试 drain；即使后续 synchronize 成功，也以首因抛出 `RuntimeFault`。首因使用有界固定存储，后续 drain/析构故障不覆盖它。加载在最终 drain 通过后才返回 `LoadedModel`；Session 也只有最终 drain 通过后才发布 cache/state 并增加活动会话计数。普通参数、配置、文件、主机分配和准入失败保持局部语义；若清理的 drain 也失败，则按域故障收敛。
+`ModelSessionBackend::Initialize` 和 `LoadedModel::Load*` 现通过 `RunDeviceLifecycle` 先记录同步 `sycl::exception` / `aurex::AurexException` 异常，再尝试 drain；即使后续 synchronize 成功，也以首因抛出 `RuntimeFault`。首因使用有界固定存储，后续 drain/析构故障不覆盖它。加载在最终 drain 通过后才返回 `LoadedModel`；Session 也只有最终 drain 通过后才发布 cache/state 并增加活动会话计数。普通参数、配置、文件、主机分配和准入失败保持局部语义；若清理的 drain 也失败，则按域故障收敛。
 
-SafeTensors 的逐 tensor 恢复会原样传播 SYCL 上传异常，Qwen3.5 tied projection 回退会原样传播 SYCL/oneDNN 异常，避免把设备错误吞掉后继续加载。析构 drain 不抛异常，其故障由生命周期/清理线程通过 `DeviceRuntime::FaultMessage()` 查询并转发给 Scheduler；该查询取得设备执行锁，不在 transport reader 上执行。`ReportRuntimeFault()` 不等待 GPU 步骤或 join，首因可由 `SchedulerSnapshot::faultMessage` 读取；已发布 terminal 保持原状态，尚未发布的 token/terminal 与故障报告按同一调度锁确定先后顺序。分类与广播的 CPU 注入门禁已经通过，详情见 [共享会话故障语义](shared-sessions.md#设备域故障与生命周期) 和第 10 节。
+SafeTensors 的逐 tensor 恢复会原样传播 SYCL 上传异常，Qwen3.5 tied projection 回退也有局部设备异常处理，避免把设备错误吞掉后继续加载（CPU 故障单测中的 `FakeDnnlException` 仅用于覆盖泛型异常分支）。析构 drain 不抛异常，其故障由生命周期/清理线程通过 `DeviceRuntime::FaultMessage()` 查询并转发给 Scheduler；该查询取得设备执行锁，不在 transport reader 上执行。`ReportRuntimeFault()` 不等待 GPU 步骤或 join，首因可由 `SchedulerSnapshot::faultMessage` 读取；已发布 terminal 保持原状态，尚未发布的 token/terminal 与故障报告按同一调度锁确定先后顺序。分类与广播的 CPU 注入门禁已经通过，详情见 [共享会话故障语义](shared-sessions.md#设备域故障与生命周期) 和第 10 节。
 
 域 fault 通知为 requestId=0 的事件，带 epoch、`errorCode: "RuntimeFault"` 和有界 message；不占请求 sequence。它通知句柄禁止再次执行，不是“可以立即删除全部输出路由”的指令。已完成请求的终态不因之后域 fault 被改写；尚未完成的流尽量收到原 Scheduler 的 RuntimeFault terminal。旧 epoch 的只读 drain/ack/release 在这个已故障连接内仍可用于清理，但任何新执行都失败。
 
@@ -308,7 +321,7 @@ SafeTensors 的逐 tensor 恢复会原样传播 SYCL 上传异常，Qwen3.5 tied
 1. v2 codec/schema、private host connection 和 CPU fake Worker 已实现；验证两个 submit 可同时处于 accepted，在 A 仍生成时 B 能 accepted，cancel/query/release 有独立结果路由。客户端受控 transport 单测已通过；用 gate 控制步骤，不依赖 sleep 猜测交错。
 2. 接入现有 Model/Session/Scheduler，运行同模型 A/B 和 1/2/4 Session token 测试；对照直接进程内请求，保持各请求分块形状、seed 和 penalties 一致。
 3. 使用 `maxNewTokens > tokenWindow + coreRing` 且不会提前命中 stop 的长请求 A，例如默认窗口/ring 下生成 256 token，并确保 Session 容量足够。停住 A 的 token 消费，确认 A 用完窗口和 core ring 后被局部取消；B 持续完成。再 release A，确认 bridge 强持有请求完成私有排空并归还所有对象/传输额度。另测短请求和 Finalizing 保持正常完成，不能用前文 128-token 示例要求必然触发背压。
-4. 完成 v1 ABI、日志线程、owner、运行时隔离的兼容门禁，才形成独立可回归提交。真实 HTTP/SSE 在这之后接 v2 host API，不在首片加入文本生成兼容宣称。
+4. v1 ABI、日志线程、owner、运行时隔离的兼容门禁已建立；普通 C++ `AilaServer.exe`（支持 Qwen3 / Qwen3.5 Hybrid / Qwen4Exp）与异步 C ABI `AilaInference.dll`（暴露 Qwen3 / Qwen3.5 三个后端，详见 [async-c-api.md](async-c-api.md)）均已落地。
 
 ### 不能复用的旧整请求语义
 

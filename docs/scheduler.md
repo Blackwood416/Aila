@@ -1,20 +1,20 @@
 # Token 请求调度器
 
-`src/inference/Scheduler.hpp` 提供进程内的自动多会话调度。每个 Scheduler 有一个提交线程，使用已有 `SessionState / RequestState` 执行 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16（支持 `maxDecodeBatchSize` 1..4 连续合批），共享会话使用 BF16 KV。该接口链接 `AilaLib`；跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)，资源接口见 [shared-sessions.md](shared-sessions.md)，Hybrid 状态约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)。
+`src/inference/Scheduler.hpp` 提供进程内的自动多会话调度。每个 Scheduler 有一个提交线程，使用已有 `SessionState / RequestState` 执行 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16（支持 `maxDecodeBatchSize` 1..4 连续合批，要求 BF16 KV）或 Qwen4Exp NF4（支持 BF16/INT8 KV 与 MTP，不支持连续合批）。该接口链接 `AilaLib`；跨进程接口约定见 [IPC v2](inference-ipc-v2.md)，HTTP 服务约定见 [inference-server.md](inference-server.md)，资源接口见 [shared-sessions.md](shared-sessions.md)，Hybrid 状态约定见 [qwen35-shared-sessions.md](qwen35-shared-sessions.md)。
 
 ## 执行与公平性
 
-一个调度 quantum 是完整的 prefill 分块、一个 decode token，或最后一次 `Finalizing`。每步返回前完成设备工作，随后轮转到下一个活动请求。长 prompt 的块大小被 `maxPrefillChunkSize` 限制；请求可以指定更小的块。单 token prompt 继续使用后端原有的 decode 快路径。
+一个调度 quantum 是完整的 prefill 分块、单行或同模型多行连续合批的 decode 步骤（`maxDecodeBatchSize` 1..4）、MTP 投机窗口步骤（一次设备前向可提交多位置并在后续逐步发布），或最后一次 `Finalizing`。每步返回前完成设备工作，随后轮转到下一个活动请求。长 prompt 的块大小被 `maxPrefillChunkSize` 限制；请求可以指定更小的块。单 token prompt 继续使用后端原有的 decode 快路径。
 
 Qwen3 与 Hybrid 的具体 LayerPlan 在加载时绑定层投影、缓存索引和下一层/最终 norm；Hybrid 明确区分 Full Attention 与 DeltaNet，切换请求时使用各自的 KV、递归矩阵和卷积状态。NF4 投影内核与融合顺序保持；分组 DeltaNet 的卷积历史写回另修复了既有跨工作组竞争，见 Hybrid 会话文档。两个显式 backend 都返回最后有效位置的一行 logits，Scheduler 不从共享张量容量推断采样行。
 
 最多 `maxActiveRequests` 个请求参与轮转，其余按提交顺序等待。新获得活动名额的请求排在刚完成本轮的请求之前。取消的排队请求可以在步骤边界直接终结，无需等待活动名额；这类维护与正常执行交替，避免取消流量饿死 decode。
 
-同一设备域使用一个 Scheduler。多个调用线程可以 Submit、读取自己的流、Cancel 和查询快照，输出消费不在提交线程上执行。两类模型的会话长度都是由会话操作锁保护的私有主机元数据；提交空闲 Session 不需要等待另一个 Session 占用的设备执行锁。加载模型及预创建 Session 仍由调用者完成，设备互斥锁保护共享执行槽；此版本没有跨请求 GEMM 合批、分页 KV 或多 GPU 调度。
+同一设备域使用一个 Scheduler。多个调用线程可以 Submit、读取自己的流、Cancel 和查询快照，输出消费不在提交线程上执行。会话长度是由会话操作锁保护的私有主机元数据；提交空闲 Session 不需要等待另一个 Session 占用的设备执行锁。加载模型及预创建 Session 仍由调用者完成，设备互斥锁保护共享执行槽；当 `maxDecodeBatchSize > 1` 且模型支持合批时，Scheduler 会收集同模型的就绪 decode/finalizing 成员组成批次（见 [continuous-batching.md](continuous-batching.md)）。此版本不支持分页 KV 或多 GPU 调度。
 
 ## 使用示例
 
-输入必须已经按模型模板编码为 token；Scheduler 不执行聊天格式化、thinking budget 或文本/工具流解析。
+输入必须已经按模型模板编码为 token；聊天模板与文本/工具流解析由宿主负责，请求级思考预算（`RequestOptions::thinkingBudget`）由底层 `RequestState` 执行（详见 [thinking-budget.md](thinking-budget.md)）。
 
 ```cpp
 #include "inference/Model.hpp"
@@ -65,6 +65,7 @@ scheduler.Shutdown();
 | 设置 | 默认 | 约束 |
 | --- | ---: | --- |
 | `maxActiveRequests` | 4 | 参与轮转的请求数 |
+| `maxDecodeBatchSize` | 1 | 连续 decode 合批上限，合法范围 `1..4` 且不得超过 `maxActiveRequests` |
 | `maxOutstandingRequests` | 64 | 排队、活动和已结束但尚未消费终态的请求总数 |
 | `maxPromptTokens` | 4096 | 每次新增输入，不含 Session 已有缓存 |
 | `maxGeneratedTokens` | 1024 | 每个请求的 `max_new_tokens` 上限 |
@@ -78,7 +79,7 @@ scheduler.Shutdown();
 
 正常消费 terminal 后，或丢弃最后一个句柄且执行安全结束后，额度才归还。完成但无人读取的输出不能无限积累。归还额度前实际销毁 token ring；底层 Request 在发布终态前释放模型/Session 的所有权。终态被消费后的句柄仍可查询其小型快照；这些由调用方保留的句柄不再占用调度额度。
 
-`SchedulerOptions::maxSessionCacheBytes` 按请求所持 Session 的 `CacheBytes()` 保守计数，不合并同一个已完成 Session 的重复引用。Qwen3 计 BF16 KV；Hybrid 计 Full KV、DeltaNet 递归矩阵和卷积状态。Session 在 Submit 前已经创建，分配前的会话数、device 与 host 限制分别由 `ModelOptions::maxSessions / maxSessionCacheBytes / maxSessionHostBytes` 负责。
+`SchedulerOptions::maxSessionCacheBytes` 按请求所持 Session 的 `CacheBytes()` 保守计数，不合并同一个已完成 Session 的重复引用。Qwen3 计 BF16 KV；Hybrid 计 Full KV、DeltaNet 递归矩阵和卷积状态；Qwen4Exp 计其 BF16/INT8 KV、递归与 MTP 预留。Session 在 Submit 前已经创建，分配前的会话数、device 与 host 限制分别由 `ModelOptions::maxSessions / maxSessionCacheBytes / maxSessionHostBytes` 负责。
 
 Hybrid 的 host 额度为常驻 float mirror × `(1 + maxRecurrentSnapshots)`。每会话默认最多 4 个快照，0 禁用快照但保留 mirror；实际快照按需分配，复制前先淘汰超额的最旧项。模型和 backend 共用 `SessionMemory.hpp` 的溢出检查与 payload 公式；`SessionHostReservationBytes()` 可查询每会话预留。Scheduler 当前没有单独的 host snapshot 额度字段。
 
@@ -102,7 +103,7 @@ ring 满时，在下一次会产生 token 的步骤之前取消该请求，终�
 | `RuntimeFault` | Failed | 收到设备域故障，整个调度器停止准入并终结其余请求 |
 | `Failed` | Failed | 其他请求异常，只影响该请求 |
 
-取消/失败后的缓存只保证保留实际消费的前缀，可能尚未包含最后一个已发布 token；复用长期 Session 前，应查询 `ContextLength()`，补算或 Reset。设备域故障后必须销毁相应旧域资源并重新加载，不能复用失效 Session。
+普通取消/失败后的缓存只保证保留实际消费的前缀，可能尚未包含最后一个已发布 token；若发生额度拒绝（`AllocationLimitExceeded` / `ResourceLimit`），单行会 drain 后 Reset 该 Session，合批会 Reset 本步全部成员；MTP 特定取消检查点会调用 `ResetCancelledWindow` 将长度归零。复用长期 Session 前，应始终查询 `ContextLength()` 决定补算或完整重放。设备域故障后必须销毁相应旧域资源并重新加载，不能复用失效 Session。
 
 Hybrid 的 `SessionState::Truncate(requestedLength)` 可能恢复到更早的保留 checkpoint，没有可用 checkpoint 时重置为 0；相同长度截断是 no-op。必须根据返回的实际长度补算历史。恢复同时处理递归矩阵、卷积历史、环形位置和 host/device 一致性，其他 Session 不受影响；活动请求持有会话租约时，Reset/Truncate 仍返回 Busy。
 
@@ -122,7 +123,7 @@ if (auto message = runtime->FaultMessage()) {
 }
 ```
 
-共享模型加载和 Session 初始化现已将 `sycl::exception`、`dnnl::error` 及已有的 `RuntimeFault` 归一为设备域故障，并在成功发布资源前完成最终 drain。普通 host/file/config 错误及 Busy/额度拒绝保持局部影响；若随后 drain 本身失败，仍按设备域故障处理。首因、清理及权重加载回退的详细分类见 [共享会话的设备域故障](shared-sessions.md#设备域故障与生命周期)。
+共享模型加载和 Session 初始化现已将 `sycl::exception`、`aurex::AurexException` 及已有的 `RuntimeFault` 归一为设备域故障，并在成功发布资源前完成最终 drain（CPU 故障单测中的 `FakeDnnlException` 仅用于覆盖泛型异常分支）。普通 host/file/config 错误及 Busy/额度拒绝保持局部影响；若随后 drain 本身失败，仍按设备域故障处理。首因、清理及权重加载回退的详细分类见 [共享会话的设备域故障](shared-sessions.md#设备域故障与生命周期)。
 
 ## 关闭与回调
 

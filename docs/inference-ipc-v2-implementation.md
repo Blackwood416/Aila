@@ -4,7 +4,7 @@
 
 ## 接入范围
 
-`--ffi-worker-v2` 启动模式与 `src/runtime/InferenceClient.hpp` 内部 C++ API 使用一个设备域、一个 Scheduler 和最多一个 Qwen3 NF4 或 Qwen3.5 Hybrid NF4/BF16 模型，共享模型权重，最多创建四个独立 BF16 KV Session。Hybrid 各自持有 DeltaNet 递归矩阵、卷积历史及 host mirror；输入输出均为 token ID。
+`--ffi-worker-v2` 启动模式与 `src/runtime/InferenceClient.hpp` 内部 C++ API 使用一个设备域、一个 Scheduler 和最多一个 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4（`qwen4exp_nf4`）模型，共享模型权重，最多创建四个独立 Session（Qwen3/Qwen3.5 为 BF16 KV，Qwen4Exp 支持 BF16/INT8 KV）。Hybrid 与 Qwen4Exp 各自持有 DeltaNet 递归矩阵、卷积历史及 host mirror；输入输出均为 token ID。各入口覆盖范围：C++ `InferenceClient` 与 `AilaServer.exe` 已接入全部 4 个后端；异步 C ABI（[async-c-api.md](async-c-api.md)）暴露 `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`。
 
 旧 `--ffi-worker`、`WorkerProcess` 和公共 C ABI 默认继续使用 protocol 1；显式启用 `AILA_LEGACY_TEXT_V2=1` 后，[旧文本适配器](legacy-text-adapter.md) 通过独立异步 C ABI 接入 v2。v2 的 protocol 为 2，ABI 仍为 1。聊天模板、reasoning 和工具解析由宿主处理；IPC 仍仅传 token。请求级 [thinking budget](thinking-budget.md) 通过可选能力传递可信标记元数据；音视频和运行中 adapter 替换尚未迁移。
 
@@ -36,6 +36,7 @@ modelOptions.maxSequenceLength = 512;
 auto model = client->LoadQwen3(modelDirectory, modelOptions);
 // 对 Qwen3.5 Hybrid NF4，改用 client->LoadQwen35(modelDirectory, modelOptions)。
 // 对未量化 Qwen3.5 BF16，改用 client->LoadQwen35Bf16(modelDirectory, modelOptions)。
+// 对 Qwen4Exp NF4（支持 BF16/INT8 KV），改用 client->LoadQwen4Exp(modelDirectory, modelOptions)。
 auto session = model->CreateSession();
 
 InferenceRequestOptions options;
@@ -62,6 +63,7 @@ client->Shutdown();
 | `LoadQwen3` | `qwen3_nf4` | NF4 / BF16 | `qwen3_nf4_bf16_kv` |
 | `LoadQwen35` | `qwen35_nf4` | NF4 / BF16 | `qwen35_nf4_bf16_kv` |
 | `LoadQwen35Bf16` | `qwen35_bf16` | BF16 / BF16 | `qwen35_bf16_bf16_kv` |
+| `LoadQwen4Exp` | `qwen4exp_nf4` | NF4 / BF16 或 INT8 | `qwen4exp_nf4_bf16_kv` / `qwen4exp_nf4_int8_kv`（唯一支持 INT8 KV 的共享后端） |
 
 默认 requiredCapabilities 保留原 Qwen3 集合；hello/configure 可以额外发布 Hybrid 与 BF16 权重能力，加载前检查已配置的能力，模型返回值再核对所请求后端。BF16 复用相同的 wire 字段、资源预算和生命周期执行器；不修改 protocol/ABI 版本，也不自动转换权重。缺少可选能力时本次加载局部失败，不发送 `model.load`，已支持的 NF4 连接仍可使用；configure 返回 hello 未声明的能力或模型返回其他权重后端能力属于协议故障。实际进程连接仍要求匹配的 build ID，此处兼容描述不取消版本身份校验。
 
@@ -91,9 +93,11 @@ Scheduler 的执行完成、bridge 读取 terminal、pipe 写完、宿主读取�
 
 ## 有界输出与慢消费者
 
-默认 tokenWindow 为 32，core token ring 为 128，最多 64 条未排空请求，最多 256 个保留请求句柄。默认每请求 prompt/generated/stop ID 上限为 4096/1024/64；总 prompt + maxNewTokens 预留上限为 32768。
+默认 tokenWindow 为 32，core token ring 为 128，最多 64 条未排空请求，最多 256 个保留请求句柄。默认每请求 prompt/generated/stop ID 上限为 4096/1024/64；prefill chunk 默认上限 512，命令附件默认 16 KiB，总 prompt + maxNewTokens 预留上限为 32768。
 
-显式设置 `InferenceClientOptions::limits.maxGeneratedTokens` 为 1025–32768 时，Client 自动要求 `extended_generation_v1`，在 configure 阶段申请准确额度。默认 hello/schema/限额保持原样，未支持的 peer 在 configure 前失败；Worker 降低的上限和所有其他资源边界仍保留。旧文本 adapter 按 context capacity 申请此扩展，从而让 1200-token 等请求通过一次完整 Request 保持 RNG、penalty history 和 thinking 状态，不拆成多个生成请求。
+- 显式设置 `InferenceClientOptions::limits.maxGeneratedTokens` 为 1025–32768 时，Client 自动要求 `extended_generation_v1`，在 configure 阶段申请准确额度。
+- 显式设置任一长上下文额度超过默认值时（`maxPromptTokens > 4096` 至 262,144、`maxCommandAttachmentBytes > 16 KiB` 至 1 MiB、`maxPrefillChunkSize > 512` 至 8,192、`maxOutstandingTokens > 32768` 至 1,179,648），Client 自动要求 `extended_context_v1`（与 `extended_generation_v1` 独立）。
+默认 hello/schema/限额保持原样，未支持的 peer 在 configure 前失败；Worker 降低的上限和所有其他资源边界仍保留。旧文本 adapter 按 context capacity 申请 `extended_generation_v1`，从而让 1200-token 等请求通过一次完整 Request 保持 RNG、penalty history 和 thinking 状态，不拆成多个生成请求。
 
 每端 ingress/transport 预算默认各 8 MiB，日志队列 64 KiB。Worker 为控制响应、日志与保留句柄预留预算，再接受新的流；每流最多有一个 staged/in-flight token 帧。日志回调只做有界入队，不写 pipe。超出日志预算时丢弃并计数。configure 不能把日志上限降到已经排队或正在发送的数据以下。
 
@@ -105,7 +109,7 @@ Client 通过 `ReadLog(timeout)` 提供单独的有界日志消费，按消息�
 
 ## 故障与关闭
 
-加载/初始化会保留首次同步 SYCL/oneDNN 异常，即使后续 drain 成功，也会归一为 RuntimeFault。加载器的 best-effort tensor 恢复不会吞掉这些设备异常。普通文件、配置或 host allocation 失败仍保持局部语义；若随后的设备 drain 也失败，则升级为域故障。
+加载/初始化会保留首次同步 `sycl::exception` / `aurex::AurexException` 设备异常，即使后续 drain 成功，也会归一为 RuntimeFault（CPU 故障单测中的 `FakeDnnlException` 仅用于覆盖泛型异常分支）。加载器的 best-effort tensor 恢复不会吞掉这些设备异常。普通文件、配置或 host allocation 失败仍保持局部语义；若随后的设备 drain 也失败，则升级为域故障。
 
 生命周期执行器捕获 RuntimeFault 后调用 `Scheduler::ReportRuntimeFault()`，停止准入并广播；析构 drain 的故障通过 `DeviceRuntime::FaultMessage()` 继续传播。已发布终态不改写，未结束请求在安全边界失败。domain.fault 事件不删除既有输出路由，ACK/release 仍可收尾。损坏 framing、计数失配、管道故障或 Worker 退出会失效整个连接，宿主为尚未交付终态的请求选择一次本地失败终态，不伪造未知的 wire eventCount。
 

@@ -2,7 +2,7 @@
 
 `LoadedModel::LoadQwen35Nf4` 与 `LoadedModel::LoadQwen35Bf16` 分别将 Qwen3.5 Hybrid NF4 / BF16 权重接入同一 `SessionState / RequestState / Scheduler` 框架。权重与可变 oneDNN 绑定、激活和投影 scratch 共用一个执行槽，设备域的执行锁串行保护该槽。多个会话在完整 prefill 分块、decode 或 finalization 之间轮转。BF16 入口仅接受未量化模型配置和 BF16 text matrix，现已接入 IPC/HTTP。
 
-该入口面向 token 文本推理，要求 BF16 KV。Qwen3.5 的旧 CLI、媒体入口和多行 logits 约定继续通过默认 Session 外观运行。共享 API 尚未提供图像输入、thinking budget 或新的公共 C ABI。[IPC v2](inference-ipc-v2-implementation.md) 的 `InferenceClient::LoadQwen35` / `LoadQwen35Bf16` 与 [HTTP/SSE 服务](inference-server.md) 的 `--backend qwen35_nf4` / `qwen35_bf16` 分别接入相应权重后端，共用 Session 生命周期、资源预算和 Qwen3.5 聊天格式化。
+该入口面向 token 文本推理，要求 BF16 KV。Qwen3.5 的旧 CLI、媒体入口和多行 logits 约定继续通过默认 Session 外观运行。共享 API 已支持请求级 [thinking budget](thinking-budget.md)（由宿主传入可信 tokenizer 标记，由 `RequestState` 执行强制关闭）与独立异步 C ABI（[async-c-api.md](async-c-api.md)），但尚未提供图像输入。[IPC v2](inference-ipc-v2-implementation.md) 的 `InferenceClient::LoadQwen35` / `LoadQwen35Bf16` 与 [HTTP/SSE 服务](inference-server.md) 的 `--backend qwen35_nf4` / `qwen35_bf16` 分别接入相应权重后端，共用 Session 生命周期、资源预算和 Qwen3.5 聊天格式化。
 
 ## 独立状态与层执行
 
@@ -65,19 +65,19 @@ auto request = scheduler.Submit(session, promptTokens, options);
 
 这些 Session 额度与 `DeviceRuntime::SetAllocationLimits` 独立；后者还约束权重和共享 workspace 的显式 USM，详见 [执行资源](execution-resources.md)。它们不覆盖全部 oneDNN/driver 分配、STL/allocator 元数据或网络缓冲，因此不构成完整的进程内存或 WDDM 驻留显存预算。host 快照按需分配，额度按上限预留；快照复制前先淘汰超额的最旧项，避免同时持有第 N+1 份快照 payload。
 
-Forward 与 Reset/Truncate 的设备执行异常会失效共享设备域。加载和 Session 初始化已保留首次同步 SYCL/oneDNN 异常并归一为 `RuntimeFault`；成功发布前还要完成最终 drain。普通文件/配置/准入失败保持局部语义，清理 drain 失败才进一步升级为域故障。生命周期执行器查询析构 drain 留下的首因并向 Scheduler 广播，详细约定见 [IPC v2 故障语义](inference-ipc-v2.md)。
+Forward 与 Reset/Truncate 的设备执行异常会失效共享设备域。加载和 Session 初始化已保留首次同步 `sycl::exception` / `aurex::AurexException` 异常并归一为 `RuntimeFault`；成功发布前还要完成最终 drain。普通文件/配置/准入失败保持局部语义，清理 drain 失败才进一步升级为域故障。生命周期执行器查询析构 drain 留下的首因并向 Scheduler 广播，详细约定见 [IPC v2 故障语义](inference-ipc-v2.md)。
 
 ## 回滚、续写与取消
 
 快照沿用已有时机：多 token prefill 分块结束，以及 decode 长度达到 `AILA_Q35_PREFILL_STEP` 边界（默认 64）。共享会话只保留最近 N 个 checkpoint；旧默认会话保留原有快照策略。
 
-上述默认 4 个快照用于进程内 API。远端 v2 没有 Reset/Truncate 命令，Worker 适配器固定关闭快照，保留续写和必须的 host mirror；HTTP 每次创建独立 Session。以后开放远端回滚时还需要增加实际恢复长度、host 字节准入及对应验收，不能假设已有远端会话可回滚。
+上述默认 4 个快照用于进程内 API。远端 v2、异步 C ABI 与 HTTP 服务均已支持 `session.reset` / `session.truncate`（通过 `session_context_v1`），且 HTTP 默认开启跨请求 LCP 前缀复用（`--reuse-sessions 1`）；但 Worker 适配器仍固定将远端 Hybrid 的 `maxRecurrentSnapshots` 设为 `0`（仅保留续写所需的 host mirror），因此向前截断无可用 checkpoint 时会返回实际恢复长度 `0`，调用方必须按返回的实际长度重放前缀。
 
 `SessionState::Truncate(requestedLength)` 返回实际恢复长度。它选择不大于 requestedLength 的最近保留 checkpoint；没有合适快照时重置为 0。调用者必须从返回位置补算自己的输入历史，不能把请求的长度当作实际缓存长度。例如已有 checkpoint 11、17，在长度 21 时请求截断到 20，实际返回 17。
 
 每次恢复同时处理递归矩阵、卷积历史、环形位置和 host/device 一致性，然后排空状态复制，才允许后续操作或销毁。Full KV 按恢复后的逻辑长度覆盖续写。恢复点之后的快照被移除，其他 Session 的状态保持独立。
 
-一个 Session 同时只允许一个生成租约，活动时 Reset/Truncate/直接 Forward 返回 Busy。取消与丢弃句柄在安全步骤边界生效；取消后的缓存可能不含最后一个已发布 token，应查询实际长度并按自己的历史协议补算或 Reset。请求状态、停止 token、错误与输出背压规则沿用 [scheduler.md](scheduler.md)。
+一个 Session 同时只允许一个生成租约，活动时 Reset/Truncate/直接 Forward 返回 Busy。取消与丢弃句柄在安全步骤边界生效：普通取消/失败保留实际已消费前缀（可能不含最后一个已发布 token）；额度拒绝（`ResourceLimit`）会先 drain 再 Reset 受影响会话（合批时重置本步全部成员）；上层复用前应始终查询 `ContextLength()` 决定补算或完整重放。请求状态、停止 token、错误与输出背压规则沿用 [scheduler.md](scheduler.md)。
 
 ## KV 配置与验证入口
 
