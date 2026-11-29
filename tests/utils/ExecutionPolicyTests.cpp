@@ -145,7 +145,7 @@ void test_legacy_global_overrides_fallback() {
     expect(p.kv_quant == true, "legacy g_kv_quant_override should apply when env is unset");
     expect(p.q35_prefill_step == 48, "legacy g_q35_prefill_step_override should apply when env/CLI unset");
 
-    // Explicit env still beats legacy globals
+    // Explicit env still beats legacy globals in ExecutionPolicy::Resolve
     set_env_var("AILA_KV_QUANT", "0");
     set_env_var("AILA_Q35_PREFILL_STEP", "96");
     const auto p2 = aila::ExecutionPolicy::Resolve({}, "AILA_VLM_KV_QUANT");

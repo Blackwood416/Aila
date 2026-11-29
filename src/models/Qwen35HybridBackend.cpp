@@ -272,7 +272,7 @@ bool Qwen35HybridBackend::use_decode_ffn_custom_path(int seq_len) const {
 }
 
 bool Qwen35HybridBackend::use_decode_jm_custom_path(int seq_len) const {
-    return !is_nf4_ && decode_ffn_custom_enabled_ && seq_len == 1;
+    return !is_nf4_ && decode_ffn_custom_enabled_ && policy_.bf16_gemv && seq_len == 1;
 }
 
 void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_custom(
@@ -1422,6 +1422,9 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
         policy_.q35_debug_linear_compare || policy_.q35_force_host_grouped_linear) {
         return false;
     }
+    if (aila::env::read_int("AILA_ATTN_DECODE_WINDOW", 0) > 0) {
+        return false;
+    }
     if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_) {
         return false;
     }
@@ -2548,9 +2551,15 @@ void Qwen35HybridBackend::CaptureSnapshot(
         (session.boundedSnapshots_ && session.maxSnapshots_ == 0)) {
         return;
     }
-    int step = (!has_explicit_policy_ && aila::env::g_q35_prefill_step_override > 0)
-        ? aila::env::g_q35_prefill_step_override
-        : policy_.q35_prefill_step;
+    int step = policy_.q35_prefill_step;
+    if (!has_explicit_policy_) {
+        const int env_step = aila::env::read_int("AILA_Q35_PREFILL_STEP", 0);
+        if (env_step > 0) {
+            step = env_step;
+        } else if (aila::env::g_q35_prefill_step_override > 0) {
+            step = aila::env::g_q35_prefill_step_override;
+        }
+    }
     if (step <= 0) step = 64;
     if (tokenCount <= 1 && nextLength % step != 0) return;
 

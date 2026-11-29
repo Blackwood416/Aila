@@ -95,16 +95,27 @@ Qwen3Backend::Session::Session(Context& ctx, const Qwen3Config& config,
 
 Qwen3Backend::Session::~Session() {
     InvalidateDecodeGraph();
+    if (context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
 }
 
 void Qwen3Backend::Session::InvalidateDecodeGraph() {
+    if (decodeGraph_ && context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
     decodeGraph_.reset();
     decodeGraphArena_.reset();
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
 }
 
-Qwen3Backend::~Qwen3Backend() = default;
+Qwen3Backend::~Qwen3Backend() {
+    defaultSession_.reset();
+    if (context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
+}
 
 std::unique_ptr<Qwen3Backend::Session>
 Qwen3Backend::CreateSessionImpl(Context& ctx) {
@@ -681,6 +692,9 @@ void Qwen3Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
 
 bool Qwen3Backend::CanUseDecodeGraph(const Session& session) const {
     if (!policy_.q3_decode_graph || policy_.q3_profile_decode) {
+        return false;
+    }
+    if (aila::env::read_int("AILA_ATTN_DECODE_WINDOW", 0) > 0) {
         return false;
     }
     if (!decoderPlan_ || !embed_weight_ || !embed_weight_->valid() ||
