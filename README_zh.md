@@ -10,7 +10,7 @@
 > [!NOTE]
 > 该项目仍在积极开发中，并不能兼顾支持的所有模型。部分模型的性能可能并不理想。
 
-基于 **SYCL + oneDNN** 构建的高性能 LLM 推理引擎，专为 **Intel Arc 显卡** 设计。针对 bitsandbytes 4-bit (NF4) 量化模型提供手写优化 kernel，包括融合反量化+矩阵乘法、GEMV 解码，以及 Qwen3.5 混合架构的 GPU DeltaNet 循环加速。
+基于 **SYCL + Level Zero + Aurex** 构建的高性能 LLM 推理引擎（辅助路径保留 oneDNN），专为 **Intel Arc 显卡** 设计。针对 bitsandbytes 4-bit (NF4) 与 BF16 模型提供手写优化 ESIMD/SYCL kernel、原生 Level Zero Regular Command List 解码图（Decode Graph），以及 Qwen3.5 混合架构的 GPU DeltaNet 循环加速。
 
 ## ✨ 功能特性
 
@@ -454,8 +454,15 @@ python export_bnb_nf4.py \
 ## 🛠️ 从源码构建
 
 ```powershell
-# 需要：Intel oneAPI Base Toolkit 2026.1+、MSVC (VS 2022+)、CMake 3.24+、Ninja
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor
+# 需要：Intel oneAPI Base Toolkit 2026.2+、Level Zero SDK 1.33+、MSVC (VS 2022+)、CMake 3.24+、Ninja
+# 快速 GPU 开发迭代构建（DG2 AOT + -fno-sycl-rdc + per_source）
+pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
+
+# 正式发行 / 基准测试构建（DG2 AOT + -fno-sycl-rdc + per_kernel）
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
+
+# JIT 开发构建（不编 AOT，适合纯逻辑/CPU 改动快速编译）
+pwsh -NoProfile -File build.ps1 -BuildDir build-dev -Profile Dev
 
 # 构建纯 MSVC HTTP/SSE 服务（首次会自动编译固定的 Drogon/Trantor/JsonCpp 依赖）
 pwsh -NoProfile -File tools/server/build.ps1
@@ -464,10 +471,7 @@ pwsh -NoProfile -File tools/server/build.ps1
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 
 # 清理构建
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Clean
-
-# Debug 构建
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Config Debug
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release -Clean
 ```
 
 输出：

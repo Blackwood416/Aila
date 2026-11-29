@@ -10,7 +10,7 @@
 > [!NOTE]
 > This project is under active development and does not yet fully support all listed models. Some models performance may not be optimal.
 
-A high-performance LLM inference engine for **Intel Arc GPUs**, built with **SYCL + oneDNN**. Features hand-optimized kernels for bitsandbytes 4-bit (NF4) quantized models, fused dequant+matmul, and GPU-accelerated DeltaNet recurrence for Qwen3.5 hybrid architectures.
+A high-performance LLM inference engine for **Intel Arc GPUs**, built with **SYCL + Level Zero + Aurex** (with oneDNN for auxiliary paths). Features hand-optimized ESIMD/SYCL kernels for bitsandbytes 4-bit (NF4) and BF16 models, native Level Zero Regular Command List Decode Graphs, and GPU-accelerated DeltaNet recurrence for Qwen3.5 hybrid architectures.
 
 ## ✨ Features
 
@@ -461,8 +461,15 @@ Requirements: `torch`, `transformers`, `bitsandbytes` with Intel XPU backend.
 ## 🛠️ Build from Source
 
 ```powershell
-# Requires: Intel oneAPI Base Toolkit 2026.1+, MSVC (VS 2022+), CMake 3.24+, Ninja
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor
+# Requires: Intel oneAPI Base Toolkit 2026.2+, Level Zero SDK 1.33+, MSVC (VS 2022+), CMake 3.24+, Ninja
+# Fast GPU development build (DG2 AOT + -fno-sycl-rdc + per_source)
+pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
+
+# Release / Benchmark build (DG2 AOT + -fno-sycl-rdc + per_kernel)
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
+
+# JIT development build (no AOT; fastest compile for CPU/logic changes)
+pwsh -NoProfile -File build.ps1 -BuildDir build-dev -Profile Dev
 
 # Build the pure MSVC HTTP/SSE server (first run also builds pinned Drogon/Trantor/JsonCpp deps)
 pwsh -NoProfile -File tools/server/build.ps1
@@ -471,10 +478,7 @@ pwsh -NoProfile -File tools/server/build.ps1
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 
 # Clean build
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Clean
-
-# Debug build
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Config Debug
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release -Clean
 ```
 
 Outputs:

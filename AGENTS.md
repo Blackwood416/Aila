@@ -1,6 +1,6 @@
-# Aila Project Guide (Post-Refactor Architecture)
+# Aila Project Guide
 
-Aila is a high-performance SYCL-based LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It supports bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
+Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It integrates **Aurex** (`Aurex::aurex`) for ESIMD XMX GEMM, native Level Zero Regular Command List Decode Graphs, and fused Domain-I kernels, supporting bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid, DiffusionGemma) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
 
 ---
 
@@ -9,27 +9,42 @@ Aila is a high-performance SYCL-based LLM inference engine optimized for Intel A
 ### Requirements
 - **OS**: Windows 10/11 x64
 - **Toolchains**:
-  - Intel oneAPI Base Toolkit 2026.1 (DPC++ compiler `icx-cl`, oneDNN 3.11, oneTBB, SYCL runtime)
-  - Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17)
+  - Intel oneAPI Base Toolkit 2026.2 (`icx-cl 2026.2.0`, oneDNN 3.13.2, oneTBB, SYCL / Level Zero SDK 1.33.1)
+  - Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex)
   - CMake >= 3.24, Ninja >= 1.12, Python >= 3.10, PowerShell 7 (`pwsh`)
+  - Sibling **Aurex** repo (`../Aurex` or `-DAILA_AUREX_DIR=<path>`)
 
 ### Building the Primary Runtime (Worker, Lib, Tests)
+`build.ps1` supports `-Profile Dev|Dev-AOT|Release|Benchmark|Custom`:
+
+| Profile | Mode | Purpose |
+|---|---|---|
+| `Dev` | JIT (`AILA_SYCL_AOT_DG2=OFF`, `SYCL_CACHE_PERSISTENT=0`) | Fast compile for CPU/logic development |
+| `Dev-AOT` | DG2 AOT + `-fno-sycl-rdc` + `per_source` | Recommended GPU kernel/runtime iteration (~3× faster incremental AOT builds) |
+| `Release` / `Benchmark` | DG2 AOT + `-fno-sycl-rdc` + `per_kernel` | Production builds & benchmarking |
+
 ```powershell
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor
+# Fast GPU iteration (DG2 AOT, -fno-sycl-rdc, per_source)
+pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
+
+# Release / Benchmark build
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
 ```
-Artifacts produced in `build-refactor/`:
+Note: `SYCL_CACHE_PERSISTENT=1` is disabled by default because `sycl9.dll` on Windows oneAPI 2026.2 can crash (`0xC0000005`). Bundled SYCL PCH (`cmake/AilaSyclPch.cmake`) is automatically disabled when `AILA_SYCL_NO_RDC=ON`.
+
+Artifacts produced in the build directory:
 - `Aila.exe`: Standalone CLI inference binary.
 - `AilaWorker.exe`: IPC v2 inference worker host.
 - `AilaShared.dll`: Public C ABI export (`aila_api.h`) with legacy adapter.
 - `AilaInference.dll`: Core async C ABI export (`aila_inference.h`).
-- 54 CTest test executables.
+- CTest test executables (CPU, ABI, GPU kernel/batch/session/policy suites).
 
 ### Building the HTTP/SSE Inference Server
 ```powershell
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 ```
 Artifacts produced in `build-refactor-server/`:
-- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/oneDNN linkage).
+- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/oneDNN linkage).
 
 ---
 
@@ -56,17 +71,19 @@ Artifacts produced in `build-refactor-server/`:
                               | SYCL In-Order Queue
 +-------------------------------------------------------------+
 |                 Intel Arc GPU (e.g. A770 16GB)              |
+|  - Aurex ESIMD XMX GEMM & L0 Decode Graphs (GraphControl)   |
 |  - Packed NF4 GEMV / GEMM         - Multi-row Attention     |
-|  - XMX Joint Matrix Acceleration  - oneDNN MatMul Fallback  |
+|  - XMX Joint Matrix Acceleration  - oneDNN (Qwen4Exp/Aux)   |
 +-------------------------------------------------------------+
 ```
 
 ### Resource Ownership Hierarchy
 | Component | Responsibility & Lifetime |
 |---|---|
-| `DeviceRuntime` | Manages SYCL queue/device, oneDNN engine, and explicit USM allocation ledger (`device_budget_`, `host_budget_`). |
+| `DeviceRuntime` | Manages SYCL queue/device, shared `aurex::Context`, oneDNN engine (auxiliary), and explicit USM allocation ledger (`device_budget_`, `host_budget_`, including external Aurex decode-graph arenas via `track_external_device_bytes`). |
+| `ExecutionPolicy` | Immutable snapshot of runtime execution knobs captured once per backend (`src/core/ExecutionPolicy.hpp`), replacing scattered hot-path env reads and enforcing `Explicit Env > CLI/Server Flag > Code Default`. |
 | `LoadedModel` | Read-only model configuration, fused NF4/BF16 weights, and static layer plans. Loaded once; shared across all sessions. |
-| `Session` | Per-conversation state: independent KV caches (Full Attention), DeltaNet recurrent matrix & conv history (Linear Attention), and checkpoint snapshots. |
+| `Session` | Per-conversation state: independent KV caches (Full Attention), DeltaNet recurrent matrix & conv history (Linear Attention), per-session `DecodeGraphCache` (holding `shared_ptr<aurex::Context>`), and checkpoint snapshots. |
 | `Request` | Single generation lifecycle: input prompt token IDs, generation limits, sampling parameters (RNG seed, temp, top-k/p, penalties), thinking budget controller, and stream cancellation flags. |
 | `Scheduler` | Round-robin token/chunk scheduler running on a dedicated worker thread. Handles dynamic continuous batching, admission limits, backpressure, and fault propagation. |
 
@@ -78,11 +95,12 @@ Artifacts produced in `build-refactor-server/`:
 - NormalFloat 4-bit weights packed into `uint8` (2 × 4-bit nibbles per byte) with per-block float absmax and a 16-element float dequantization LUT.
 - 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
 
-### Continuous Decode Batching (P7 + Multi-Row Weight Reuse)
+### Continuous Decode Batching & Aurex Decode Graphs
 - **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
+- **Aurex Level Zero Decode Graphs**: Single-row text decode on `Qwen3Backend` (`AILA_Q3_DECODE_GRAPH=1`) and `Qwen35HybridBackend` (`AILA_Q35_DECODE_GRAPH=1`) captures the full layer stack into a closed native Level Zero Regular Command List (`aurex::ExecutableGraph`) with fixed-address `GraphControl` indirect replay and dedicated fixed-address `decode_logits`, automatically guarded against unsupported modes (quantized KV, decode window/sink, LoRA, multimodal/MRoPE).
 - **Multi-Row Decode Projections & LM Head**:
   - NF4: `Bnb4BitLinear::ForwardDecodeRows` (`packed_nf4_decode_rows_bf16<2..4>`) reuses weights across all `in_features >= 512` shapes; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
-  - BF16: `Linear::ForwardDecodeRows` (`bf16_gemv_bf16`) reuses `lm_head` and BF16 weights across 2–4 rows; `Qwen35HybridTextBackend` uses `run_decode_jm_matvec_rows` and `run_decode_ffn_gate_up_swiglu_rows`.
+  - BF16: `Linear::ForwardDecodeRows` (`bf16_gemv_bf16` / Aurex BF16 GEMV) reuses `lm_head` and BF16 weights across 2–4 rows; `HybridDecodeBatchExecutor` dispatches per-row Aurex/Aila symmetry for mixed text+multimodal batches.
 - **Multi-Row Elementwise, Norm & DeltaNet**:
   - `ops::rms_norm_decode_rows`, `ops::fused_add_rms_norm_decode_rows`, `ops::sigmoid_mul_rows`, `ops::decode_prepare_qkv*_rows`, and `run_linear_delta_decode_rows_gpu` eliminate per-row launch loops while preserving B=1 row arithmetic.
 - **Multi-Row Decode Attention (`attention_decode_rows`)**:
@@ -92,9 +110,8 @@ Artifacts produced in `build-refactor-server/`:
   - Window/sink or mixed-threshold rows gracefully fall back to per-row dispatch.
 
 ### Model Backends
-- `Qwen3Bnb4Backend`: Dense Qwen3 models (0.6B, 4B) with BNB NF4 weights and GQA full attention.
-- `Qwen35HybridBnb4Backend`: Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`).
-- `Qwen35HybridTextBackend`: Qwen3.5 Hybrid with unquantized BF16 weights.
+- `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
+- `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
 - `Qwen4ExpBnb4Backend`: Qwen3.8-Flash-Next (48-layer Hybrid: 36 Gated DeltaNet + 12 Query-Sparse Attention, 512 routed NF4 experts top-8 + 1 shared expert, 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency). See `docs/Qwen38FlashNext_A770_Handoff.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
 - `Gemma4VisionEncoder` / `YOLO26`: Vision tower and object detection modules.
