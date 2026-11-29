@@ -108,6 +108,10 @@ void Qwen3Backend::Session::InvalidateDecodeGraph() {
     decodeGraphArena_.reset();
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
+    if (graphTrackedDeviceBytes_ > 0 && context_) {
+        context_->release_external_device_bytes(graphTrackedDeviceBytes_);
+    }
+    graphTrackedDeviceBytes_ = 0;
 }
 
 Qwen3Backend::~Qwen3Backend() {
@@ -755,6 +759,16 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
             static_cast<size_t>(8) *
                 (static_cast<size_t>(2 * ff_dim_ + fused_qkv_dim_ + hidden_size_) * sizeof(bf16) + 256) +
                 4096);
+        const size_t tracked_bytes = est_bytes + sizeof(aurex::GraphControl);
+        ctx.track_external_device_bytes(tracked_bytes);
+        struct ExternalBudgetGuard {
+            Context& ctx;
+            size_t bytes;
+            bool active = true;
+            ~ExternalBudgetGuard() {
+                if (active) ctx.release_external_device_bytes(bytes);
+            }
+        } budget_guard{ctx, tracked_bytes, true};
         auto arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, est_bytes);
         auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
 
@@ -866,6 +880,8 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+        session.graphTrackedDeviceBytes_ = tracked_bytes;
+        budget_guard.active = false;
         return true;
     } catch (const std::exception& e) {
         AILA_LOG_WARN("[Qwen3] Aurex decode graph compilation failed; falling back to eager: %s", e.what());

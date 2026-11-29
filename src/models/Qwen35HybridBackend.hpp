@@ -94,6 +94,7 @@ public:
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;
         const void* graphLogitsPtr_ = nullptr;
+        std::size_t graphTrackedDeviceBytes_ = 0;
     };
 
     Qwen35HybridBackend();
@@ -202,6 +203,7 @@ private:
         Tensor gate;
         Tensor up;
         Tensor logits;
+        Tensor decode_logits;
         Tensor decode_scores;
         Tensor decode_attn_partials;
         Tensor scores;

@@ -145,7 +145,7 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_BNB4_FUSED_PREFILL` | int | `-1` (auto) | Prefill GEMM mode: `1` forces fused NF4 GEMM, `0` forces oneDNN JIT GEMM, `-1` (auto) uses fused XMX for 9B+ with XMX enabled and oneDNN for 4B/0.8B |
+| `AILA_BNB4_FUSED_PREFILL` | int | `-1` (auto) | Prefill GEMM mode: `1` forces fused NF4 GEMM, `0` forces oneDNN/Aurex GEMM, `-1` (auto) uses fused XMX for 9B+ with XMX enabled and Aurex/oneDNN for 4B/0.8B |
 | `AILA_Q35_PREFILL_XMX` | bool | auto | Qwen3.5 prefill dense-NF4 XMX Joint Matrix GEMM on A770. Defaults to `true` for 9B (`hidden_size >= 4096`) and `false` for 4B/0.8B |
 | `AILA_BNB4_GEMM_XMX` | bool | unset | Process-wide override for the A770 dense-NF4 XMX GEMM: `1` forces it on, `0` forces it off. Unset follows the per-backend default (on for Qwen3.5 prefill, off elsewhere) |
 
@@ -169,7 +169,7 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q3_DECODE_GRAPH` | bool | `true` | Compile each Qwen3 Session's single-token decode path into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len). Automatically falls back to eager when LoRA, quantized KV, or decode stage profiling is active |
+| `AILA_Q3_DECODE_GRAPH` | bool | `true` | Compile each Qwen3 Session's single-token decode path into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len). Automatically falls back to eager when LoRA, quantized KV, sliding window (`AILA_ATTN_DECODE_WINDOW > 0`), or decode stage profiling is active |
 
 ### Attention Window Tuning
 
@@ -190,7 +190,7 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_DECODE_GRAPH` | bool | `true` | Compile each Qwen3.5 Hybrid Session's single-token decode path (DeltaNet + Gated Full Attention) into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len/conv_head). Automatically falls back to eager when LoRA, quantized KV, MRoPE/vision overrides, host grouped linear, or decode profiling/debug flags are active |
+| `AILA_Q35_DECODE_GRAPH` | bool | `true` | Compile each Qwen3.5 Hybrid Session's single-token decode path (DeltaNet + Gated Full Attention) into a zero-rebuild native Level Zero `aurex::ExecutableGraph` (dynamic `GraphControl` step/seq_len/conv_head). Automatically falls back to eager when LoRA, quantized KV, sliding window (`AILA_ATTN_DECODE_WINDOW > 0`), MRoPE/vision overrides, host grouped linear, or decode profiling/debug flags are active |
 | `AILA_Q35_LINEAR_DELTA` | bool | `true` | Qwen3.5 linear attention mode: `1` = GPU DeltaNet recurrent path, `0` = legacy attention fallback (requires `AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR`) |
 | `AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR` | bool | `false` | Allow legacy linear attention path (not recommended) |
 | `AILA_Q35_EXPERIMENTAL_GQA_FASTPATH` | bool | `false` | Enable experimental GQA grouped fast path for linear attention |
@@ -375,7 +375,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_BF16_GEMV` | int | `1` | Enable native bf16 GEMV kernel for TTS decode (SG=16, vec8+FMA). Set to `0` to fall back to oneDNN matmul. Provides ~9x TTS throughput improvement |
+| `AILA_BF16_GEMV` | int | `1` | Enable native/Aurex bf16 GEMV kernel for decode projections and TTS decode. Set to `0` to fall back to dense GEMM |
 | `AILA_TTS_STREAM_BATCH` | int | `4` | Number of audio frames per streaming TTS callback chunk. Higher values reduce callback overhead at the cost of increased latency |
 | `AILA_TTS_MIMI_TRANSPOSE_CONV_VEC8` | bool | `true` | Reorder Mimi transpose-conv weights for contiguous vec8 input/weight loads |
 | `AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL` | bool | `true` | Fuse Mimi decoder kernel-1 conv2 output with residual accumulation |

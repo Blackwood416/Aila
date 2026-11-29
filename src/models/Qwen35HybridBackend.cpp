@@ -418,6 +418,10 @@ void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
     graphLogitsPtr_ = nullptr;
+    if (graphTrackedDeviceBytes_ > 0 && context_) {
+        context_->release_external_device_bytes(graphTrackedDeviceBytes_);
+    }
+    graphTrackedDeviceBytes_ = 0;
 }
 
 Qwen35HybridBackend::Session::~Session() {
@@ -1397,7 +1401,19 @@ bool Qwen35HybridBackend::load(Context& ctx,
 }
 
 void Qwen35HybridBackend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+    // Guard P1-3: flipping q35_force_host_grouped_linear after live sessions have
+    // started accumulating DeltaNet conv ring state would mix host/GPU ring layouts.
+    if (policy_.q35_force_host_grouped_linear != policy.q35_force_host_grouped_linear &&
+        (explicitSessionsCreated_ || (defaultSession_ && defaultSession_->CurrentLength() > 0))) {
+        AILA_LOG_WARN("[Qwen3.5] Ignoring runtime change to q35_force_host_grouped_linear while sessions are active");
+    }
+    const bool preserve_force_host =
+        (explicitSessionsCreated_ || (defaultSession_ && defaultSession_->CurrentLength() > 0));
+    const bool prev_force_host = policy_.q35_force_host_grouped_linear;
     policy_ = policy;
+    if (preserve_force_host) {
+        policy_.q35_force_host_grouped_linear = prev_force_host;
+    }
     has_explicit_policy_ = true;
     legacyQuantizedKv_ = policy_.kv_quant;
     for (auto& layer : layers_) {
@@ -1507,13 +1523,13 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
 }
 
 bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
-    if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
-        buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
+    if (!buf_.decode_logits.valid()) {
+        buf_.decode_logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
     }
     auto aurex_ctx = ctx.aurex_shared();
     if (session.decodeGraph_ &&
         session.graphAurexCtx_.get() == aurex_ctx.get() &&
-        session.graphLogitsPtr_ == buf_.logits.data()) {
+        session.graphLogitsPtr_ == buf_.decode_logits.data()) {
         return true;
     }
     if (session.decodeGraph_) {
@@ -1526,6 +1542,16 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         const size_t est_bytes = std::max<size_t>(
             512 * 1024,
             static_cast<size_t>(10) * (max_inter * sizeof(bf16) + 256) + 4096);
+        const size_t tracked_bytes = est_bytes + sizeof(aurex::GraphControl);
+        ctx.track_external_device_bytes(tracked_bytes);
+        struct ExternalBudgetGuard {
+            Context& ctx;
+            size_t bytes;
+            bool active = true;
+            ~ExternalBudgetGuard() {
+                if (active) ctx.release_external_device_bytes(bytes);
+            }
+        } budget_guard{ctx, tracked_bytes, true};
         auto arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, est_bytes);
         auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
 
@@ -1667,7 +1693,7 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         auto tLmW = gb.bind_external(aurex::TensorView::make_2d(
             lm_w_ptr, cfg_.vocab_size, H, aurex::DType::BF16, aurex::BLayout::ColMajorNT));
         auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
-            buf_.logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
+            buf_.decode_logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
         gb.gemv_bf16(tLmW, tNormed, tLogits);
 
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
@@ -1679,8 +1705,10 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         session.graphAurexCtx_ = std::move(aurex_ctx);
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
-        session.graphLogitsPtr_ = buf_.logits.data();
+        session.graphLogitsPtr_ = buf_.decode_logits.data();
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+        session.graphTrackedDeviceBytes_ = tracked_bytes;
+        budget_guard.active = false;
         return true;
     } catch (const std::exception& e) {
         AILA_LOG_WARN("[Qwen3.5] Aurex decode graph compilation failed; falling back to eager: %s", e.what());
@@ -2353,10 +2381,10 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         session.currentLength_ = cached_len;
         if (lastTokenOnly) {
             lastTokenLogits_ = Tensor::view(
-                ctx, buf_.logits.data(), {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+                ctx, buf_.decode_logits.data(), {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.decode_logits.dtype());
             return lastTokenLogits_;
         }
-        return buf_.logits;
+        return buf_.decode_logits;
     }
 
     const bool s_profile_decode = policy_.q35_profile_decode;

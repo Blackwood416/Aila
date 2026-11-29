@@ -66,6 +66,7 @@ public:
         std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;
+        std::size_t graphTrackedDeviceBytes_ = 0;
     };
 
     ~Qwen3Backend() override;

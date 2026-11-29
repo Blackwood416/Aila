@@ -1,5 +1,7 @@
 param(
-    [string]$BuildDir = 'build',
+    [string]$BuildDir = '',
+    [ValidateSet('Dev', 'Dev-AOT', 'Release', 'Benchmark', 'Custom')]
+    [string]$Profile = 'Custom',
     [ValidateSet('Release', 'RelWithDebInfo', 'Debug', 'MinSizeRel')]
     [string]$Config = 'Release',
     [string]$OneApiStack = 'oneapi-2026.2',
@@ -7,10 +9,50 @@ param(
     [string[]]$Targets = @(),
     [switch]$Clean,
     [switch]$AotDg2,
+    [switch]$EnableRdc,
+    [ValidateSet('per_kernel', 'per_source', 'auto', 'off')]
+    [string]$DeviceCodeSplit = 'per_kernel',
+    [int]$ParallelLinkJobs = 16,
     [int]$Jobs = 36
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Apply build profile defaults when -Profile is specified.
+switch ($Profile) {
+    'Dev' {
+        if (-not $BuildDir) { $BuildDir = 'build-dev' }
+        $AotDg2 = $false
+        $EnableRdc = $false
+    }
+    'Dev-AOT' {
+        if (-not $BuildDir) { $BuildDir = 'build-aot' }
+        $AotDg2 = $true
+        $EnableRdc = $false
+        if (-not $PSBoundParameters.ContainsKey('DeviceCodeSplit')) {
+            $DeviceCodeSplit = 'per_source'
+        }
+    }
+    'Release' {
+        if (-not $BuildDir) { $BuildDir = 'build-release' }
+        $AotDg2 = $true
+        $EnableRdc = $false
+        if (-not $PSBoundParameters.ContainsKey('DeviceCodeSplit')) {
+            $DeviceCodeSplit = 'per_kernel'
+        }
+    }
+    'Benchmark' {
+        if (-not $BuildDir) { $BuildDir = 'build-release' }
+        $AotDg2 = $true
+        $EnableRdc = $false
+        if (-not $PSBoundParameters.ContainsKey('DeviceCodeSplit')) {
+            $DeviceCodeSplit = 'per_kernel'
+        }
+    }
+    default {
+        if (-not $BuildDir) { $BuildDir = 'build' }
+    }
+}
 
 . (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
 
@@ -59,6 +101,7 @@ $stackCompilerPath = Join-Path $stack.compilerRoot 'bin\icx-cl.exe'
 $stackTbbCMakeDir = Join-Path $stack.tbbRoot 'lib\cmake\tbb'
 $stackLegacyOption = if ($stack.allowLegacyCompiler) { 'ON' } else { 'OFF' }
 $aotDg2Option = if ($AotDg2) { 'ON' } else { 'OFF' }
+$noRdcOption = if ($EnableRdc) { 'OFF' } else { 'ON' }
 
 Push-Location $repoRoot
 try {
@@ -70,7 +113,10 @@ try {
         "-DCMAKE_CXX_COMPILER=$stackCompilerPath",
         "-DTBB_DIR=$stackTbbCMakeDir",
         "-DAILA_ALLOW_LEGACY_ONEAPI_BASELINE=$stackLegacyOption",
-        "-DAILA_SYCL_AOT_DG2=$aotDg2Option"
+        "-DAILA_SYCL_AOT_DG2=$aotDg2Option",
+        "-DAILA_SYCL_NO_RDC=$noRdcOption",
+        "-DAILA_SYCL_DEVICE_CODE_SPLIT=$DeviceCodeSplit",
+        "-DAILA_SYCL_MAX_PARALLEL_LINK_JOBS=$ParallelLinkJobs"
     )
     & cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) {
@@ -88,7 +134,8 @@ try {
     Write-Host ("   oneAPI stack : {0} ({1})" -f $stackMeta.name, $stackMeta.role)
     Write-Host ("   compiler     : {0}" -f $buildMeta.compiler)
     Write-Host ("   generator    : {0}" -f $buildMeta.generator)
-    Write-Host ("   DG2 AOT      : {0}" -f $aotDg2Option)
+    Write-Host ("   profile      : {0}" -f $Profile)
+    Write-Host ("   DG2 AOT      : {0} (NO_RDC={1}, split={2}, link_jobs={3})" -f $aotDg2Option, $noRdcOption, $DeviceCodeSplit, $ParallelLinkJobs)
 
     $buildArgs = @('--build', $buildDirPath, '--config', $Config, '--parallel', $Jobs)
     $normalizedTargets = @($Targets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })

@@ -1,7 +1,10 @@
 include_guard(GLOBAL)
 
 function(aila_configure_sycl_pch)
-    if(NOT (AILA_ENABLE_SYCL_PCH AND WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "Ninja"))
+    # IntelLLVM 2026.2 cannot produce a valid bundled device .pchi under -fno-sycl-rdc
+    # ("not a valid PCH file: file too small"), and refuses to consume an RDC PCH from
+    # a -fno-sycl-rdc TU. Disable SYCL PCH automatically when AILA_SYCL_NO_RDC is ON.
+    if(NOT (AILA_ENABLE_SYCL_PCH AND NOT AILA_SYCL_NO_RDC AND WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "Ninja"))
         return()
     endif()
 
@@ -78,6 +81,11 @@ function(aila_configure_sycl_pch)
     if(AILA_SYCL_AOT_DG2)
         list(APPEND AILA_PCH_AOT_FLAGS -fsycl-targets=spir64_gen)
     endif()
+    # Note: Do NOT pass -fno-sycl-rdc when generating the bundled PCH!
+    # Under icx-cl 2026.2, -fno-sycl-rdc with header-only PCH output produces a
+    # truncated device .pchi bundle ("not a valid PCH file: file too small").
+    # Compiling TUs with -fno-sycl-rdc can consume a standard SYCL PCH cleanly.
+    set(AILA_PCH_SPLIT_FLAG "-fsycl-device-code-split=${AILA_SYCL_DEVICE_CODE_SPLIT}")
 
     add_custom_command(
         OUTPUT "${AILA_SYCL_PCH_FILE}"
@@ -90,7 +98,7 @@ function(aila_configure_sycl_pch)
             ${AILA_PCH_CRT_FLAG}
             -fsycl
             ${AILA_PCH_AOT_FLAGS}
-            -fsycl-device-code-split=per_kernel
+            ${AILA_PCH_SPLIT_FLAG}
             -fsycl-default-sub-group-size=16
             "${AILA_SYCL_PCH_HEADER}"
             -clang:-o "-clang:${AILA_SYCL_PCH_FILE}"

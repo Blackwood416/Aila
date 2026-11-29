@@ -88,13 +88,15 @@ struct HybridDecodeBatchExecutor {
                 ctx.queue().memcpy(target, source, static_cast<size_t>(model.hidden_size_) * sizeof(bf16));
             }
         }
-        bool useAurexSymmetry = !useHostGroupedLinear;
-        for (int r = 0; r < count && useAurexSymmetry; ++r) {
-            if (!model.CanUseDecodeGraph(*sessions[static_cast<size_t>(r)])) {
-                useAurexSymmetry = false;
-            }
+        bool rowUseAurex[4] = {};
+        bool anyAurexSymmetry = false;
+        bool allAurexSymmetry = !useHostGroupedLinear;
+        for (int r = 0; r < count; ++r) {
+            rowUseAurex[r] = !useHostGroupedLinear && model.CanUseDecodeGraph(*sessions[static_cast<size_t>(r)]);
+            anyAurexSymmetry = anyAurexSymmetry || rowUseAurex[r];
+            allAurexSymmetry = allAurexSymmetry && rowUseAurex[r];
         }
-        if (useAurexSymmetry) {
+        if (allAurexSymmetry) {
             const auto x_v = aurex::TensorView::make_2d(
                 buf.hidden.data(), count, model.hidden_size_, aurex::DType::BF16);
             const auto w_v = aurex::TensorView::make_1d(
@@ -102,6 +104,25 @@ struct HybridDecodeBatchExecutor {
             const auto o_v = aurex::TensorView::make_2d(
                 buf.normed.data(), count, model.hidden_size_, aurex::DType::BF16);
             aurex::rmsnorm_bf16(ctx.aurex(), x_v, w_v, o_v, model.cfg_.rms_norm_eps);
+        } else if (anyAurexSymmetry) {
+            const auto w_v = aurex::TensorView::make_1d(
+                model.decoderPlan_->initialNormWeight->data(), model.hidden_size_, aurex::DType::BF16);
+            for (int r = 0; r < count; ++r) {
+                if (rowUseAurex[r]) {
+                    const auto x_v = aurex::TensorView::make_2d(
+                        buf.hidden.template data_as<bf16>() + static_cast<size_t>(r) * model.hidden_size_,
+                        1, model.hidden_size_, aurex::DType::BF16);
+                    const auto o_v = aurex::TensorView::make_2d(
+                        buf.normed.template data_as<bf16>() + static_cast<size_t>(r) * model.hidden_size_,
+                        1, model.hidden_size_, aurex::DType::BF16);
+                    aurex::rmsnorm_bf16(ctx.aurex(), x_v, w_v, o_v, model.cfg_.rms_norm_eps);
+                } else {
+                    auto in_row = row(buf.hidden, r, model.hidden_size_);
+                    auto out_row = row(buf.normed, r, model.hidden_size_);
+                    ops::rms_norm_decode_rows(ctx, in_row, *model.decoderPlan_->initialNormWeight,
+                                              model.cfg_.rms_norm_eps, out_row, 1, model.hidden_size_);
+                }
+            }
         } else {
             normalizeRows(buf.hidden, *model.decoderPlan_->initialNormWeight, buf.normed);
         }
@@ -127,7 +148,7 @@ struct HybridDecodeBatchExecutor {
                         auto out = row(buf.attn_out, r, model.linear_kv_dim_);
                         model.run_linear_delta_host(ctx, layer, cache, qkv, z, a, b, 1, out);
                     }
-                } else if (useAurexSymmetry) {
+                } else if (allAurexSymmetry) {
                     const auto conv_w_v = aurex::TensorView::make_2d(
                         layer.linear_conv1d_weight->data(), model.linear_qkv_dim_,
                         model.linear_conv_kernel_dim_, aurex::DType::BF16);
@@ -158,6 +179,44 @@ struct HybridDecodeBatchExecutor {
                         cache.device_state_dirty = true;
                         cache.linear_conv_head = (cache.linear_conv_head + 1) % (model.linear_conv_kernel_dim_ - 1);
                     }
+                } else if (anyAurexSymmetry) {
+                    const auto conv_w_v = aurex::TensorView::make_2d(
+                        layer.linear_conv1d_weight->data(), model.linear_qkv_dim_,
+                        model.linear_conv_kernel_dim_, aurex::DType::BF16);
+                    const auto norm_w_v = aurex::TensorView::make_1d(
+                        layer.linear_norm_weight->data(), model.linear_head_dim_, aurex::DType::F32);
+                    const auto a_log_v = aurex::TensorView::make_1d(
+                        layer.linear_A_log->data(), model.linear_kv_heads_, aurex::DType::F32);
+                    const auto dt_bias_v = aurex::TensorView::make_1d(
+                        layer.linear_dt_bias->data(), model.linear_kv_heads_, aurex::DType::BF16);
+                    for (int r = 0; r < count; ++r) {
+                        auto& cache = sessions[static_cast<size_t>(r)]->layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                        if (rowUseAurex[r]) {
+                            const auto lin_all_v = aurex::TensorView::make_2d(
+                                buf.linear_all.template data_as<bf16>() + static_cast<size_t>(r) * model.linear_all_dim_,
+                                1, model.linear_all_dim_, aurex::DType::BF16);
+                            const auto state_v = aurex::TensorView::make_3d(
+                                cache.linear_state.data(), model.linear_kv_heads_,
+                                model.linear_head_dim_, model.cfg_.linear_value_head_dim, aurex::DType::F32);
+                            const auto conv_s_v = aurex::TensorView::make_2d(
+                                cache.linear_conv_state.data(), model.linear_conv_kernel_dim_ - 1,
+                                model.linear_conv_channels_, aurex::DType::F32);
+                            const auto out_v = aurex::TensorView::make_2d(
+                                buf.attn_out.template data_as<bf16>() + static_cast<size_t>(r) * model.linear_kv_dim_,
+                                1, model.linear_kv_dim_, aurex::DType::BF16);
+                            aurex::gdn_decode_bf16(
+                                ctx.aurex(), lin_all_v, conv_w_v, norm_w_v, a_log_v, dt_bias_v,
+                                state_v, conv_s_v, out_v, cache.linear_conv_head,
+                                model.linear_q_heads_, model.linear_kv_heads_, model.cfg_.rms_norm_eps);
+                            cache.device_state_dirty = true;
+                            cache.linear_conv_head = (cache.linear_conv_head + 1) % (model.linear_conv_kernel_dim_ - 1);
+                        } else {
+                            decltype(&cache) singleCache[1] = {&cache};
+                            auto lin_row = row(buf.linear_all, r, model.linear_all_dim_);
+                            auto out_row = row(buf.attn_out, r, model.linear_kv_dim_);
+                            model.run_linear_delta_decode_rows_gpu(ctx, layer, singleCache, 1, lin_row, out_row);
+                        }
+                    }
                 } else {
                     decltype(&sessions[0]->layerCaches_[0]) layerCaches[4] = {};
                     for (int r = 0; r < count; ++r) {
@@ -168,7 +227,7 @@ struct HybridDecodeBatchExecutor {
                 projection.template ForwardDecodeRows<Slot::LinearOutput>(ctx, layer, buf.attn_out, buf.gate, count);
             } else {
                 projection.template ForwardDecodeRows<Slot::FullQkv>(ctx, layer, buf.normed, buf.full_qkv, count);
-                if (useAurexSymmetry) {
+                if (allAurexSymmetry) {
                     const auto q_norm_v = aurex::TensorView::make_1d(
                         layer.q_norm_weight->data(), model.full_head_dim_, aurex::DType::BF16);
                     const auto k_norm_v = aurex::TensorView::make_1d(
@@ -202,6 +261,91 @@ struct HybridDecodeBatchExecutor {
                             model.full_q_heads_, model.full_kv_heads_,
                             session.currentLength_ + 1, cap, 0.0f);
                         aurex::sigmoid_mul_bf16(ctx.aurex(), attn_v, gate_v, attn_v);
+                    }
+                    projection.template ForwardDecodeRows<Slot::FullOutput>(ctx, layer, buf.attn_out, buf.gate, count);
+                } else if (anyAurexSymmetry) {
+                    const auto q_norm_v = aurex::TensorView::make_1d(
+                        layer.q_norm_weight->data(), model.full_head_dim_, aurex::DType::BF16);
+                    const auto k_norm_v = aurex::TensorView::make_1d(
+                        layer.k_norm_weight->data(), model.full_head_dim_, aurex::DType::BF16);
+                    for (int r = 0; r < count; ++r) {
+                        auto& session = *sessions[static_cast<size_t>(r)];
+                        auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                        if (rowUseAurex[r]) {
+                            const int cap = session.Capacity();
+                            const auto fqkv_v = aurex::TensorView::make_2d(
+                                buf.full_qkv.template data_as<bf16>() + static_cast<size_t>(r) * model.full_fused_qkv_dim_,
+                                1, model.full_fused_qkv_dim_, aurex::DType::BF16);
+                            const auto q_v = aurex::TensorView::make_2d(
+                                buf.q.template data_as<bf16>() + static_cast<size_t>(r) * model.full_q_dim_,
+                                1, model.full_q_dim_, aurex::DType::BF16);
+                            const auto gate_v = aurex::TensorView::make_2d(
+                                buf.z.template data_as<bf16>() + static_cast<size_t>(r) * model.full_q_dim_,
+                                1, model.full_q_dim_, aurex::DType::BF16);
+                            const auto kc_v = aurex::TensorView::make_3d(
+                                cache.k.data(), model.full_kv_heads_, cap, model.full_head_dim_, aurex::DType::BF16);
+                            const auto vc_v = aurex::TensorView::make_3d(
+                                cache.v.data(), model.full_kv_heads_, cap, model.full_head_dim_, aurex::DType::BF16);
+                            const auto attn_v = aurex::TensorView::make_2d(
+                                buf.attn_out.template data_as<bf16>() + static_cast<size_t>(r) * model.full_q_dim_,
+                                1, model.full_q_dim_, aurex::DType::BF16);
+                            aurex::decode_prepare_qgkv_partial_bf16(
+                                ctx.aurex(), fqkv_v, q_norm_v, k_norm_v, kc_v, vc_v, q_v, gate_v,
+                                session.currentLength_, model.full_q_heads_, model.full_kv_heads_,
+                                model.full_head_dim_, rotary, model.cfg_.rope.rope_theta, model.cfg_.rms_norm_eps);
+                            aurex::sdpa_decode_bf16(
+                                ctx.aurex(), q_v, kc_v, vc_v, attn_v,
+                                model.full_q_heads_, model.full_kv_heads_,
+                                session.currentLength_ + 1, cap, 0.0f);
+                            aurex::sigmoid_mul_bf16(ctx.aurex(), attn_v, gate_v, attn_v);
+                        } else {
+                            ops::DecodePrepareQkvRow prepareRow{};
+                            ops::DecodeRowGeometry attentionRow{};
+                            prepareRow.k_cache = &cache.k;
+                            prepareRow.v_cache = &cache.v;
+                            prepareRow.start_pos = session.currentLength_;
+                            prepareRow.pos_t = static_cast<const int*>(session.mropePosT_.data());
+                            prepareRow.pos_h = static_cast<const int*>(session.mropePosH_.data());
+                            prepareRow.pos_w = static_cast<const int*>(session.mropePosW_.data());
+                            prepareRow.prompt_pos_len = session.mropePromptLength_;
+                            prepareRow.text_pos_delta = session.mropeTextPositionDelta_;
+                            attentionRow.k_cache = &cache.k;
+                            attentionRow.v_cache = &cache.v;
+                            attentionRow.cached_len = session.currentLength_ + 1;
+                            auto fqkv_row = row(buf.full_qkv, r, model.full_fused_qkv_dim_);
+                            auto q_row = row(buf.q, r, model.full_q_dim_);
+                            auto z_row = row(buf.z, r, model.full_q_dim_);
+                            auto out_row = row(buf.attn_out, r, model.full_q_dim_);
+                            if (model.cfg_.attn_output_gate) {
+                                ops::decode_prepare_qgkv_packed_partial_rows(
+                                    ctx, fqkv_row, model.full_fused_qkv_dim_, q_row, z_row,
+                                    *layer.q_norm_weight, *layer.k_norm_weight,
+                                    &prepareRow, 1,
+                                    model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, model.cfg_.rms_norm_eps,
+                                    rotary, model.cfg_.rope.rope_theta, model.cfg_.rope.mrope_interleaved,
+                                    model.cfg_.rope.mrope_section[0], model.cfg_.rope.mrope_section[1], model.cfg_.rope.mrope_section[2]);
+                            } else {
+                                ops::decode_prepare_qkv_partial_rows(
+                                    ctx, fqkv_row, model.full_fused_qkv_dim_,
+                                    *layer.q_norm_weight, *layer.k_norm_weight,
+                                    &prepareRow, 1,
+                                    model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, model.cfg_.rms_norm_eps,
+                                    rotary, model.cfg_.rope.rope_theta, model.cfg_.rope.mrope_interleaved,
+                                    model.cfg_.rope.mrope_section[0], model.cfg_.rope.mrope_section[1], model.cfg_.rope.mrope_section[2]);
+                            }
+                            Tensor& attentionQuery = model.cfg_.attn_output_gate ? q_row : fqkv_row;
+                            const int attentionStride = model.cfg_.attn_output_gate
+                                ? model.full_q_dim_ : model.full_fused_qkv_dim_;
+                            ops::attention_decode_rows(ctx, attentionQuery, attentionStride,
+                                                       out_row, buf.decode_scores,
+                                                       &attentionRow, 1,
+                                                       model.full_q_heads_, model.full_kv_heads_,
+                                                       model.full_head_dim_, attentionRow.cached_len,
+                                                       &buf.decode_attn_partials);
+                            if (model.cfg_.attn_output_gate) {
+                                ops::sigmoid_mul(ctx, out_row, z_row, out_row, model.full_q_dim_);
+                            }
+                        }
                     }
                     projection.template ForwardDecodeRows<Slot::FullOutput>(ctx, layer, buf.attn_out, buf.gate, count);
                 } else {
@@ -280,7 +424,7 @@ struct HybridDecodeBatchExecutor {
             // changes those semantics, even with the same mathematical SiLU.
             // Backends that can fuse several rows in one launch do so here; the
             // per-row path remains the fallback and is numerically equivalent.
-            if (useAurexSymmetry && layer.gate_up_proj.IsBf16()) {
+            if (anyAurexSymmetry && layer.gate_up_proj.IsBf16()) {
                 const bool use_jm = model.use_decode_jm_custom_path(1);
                 void* w_ptr = (use_jm && layer.gate_up_weight_jm && layer.gate_up_weight_jm->valid())
                     ? const_cast<void*>(layer.gate_up_weight_jm->data())
@@ -291,13 +435,23 @@ struct HybridDecodeBatchExecutor {
                     w_ptr, 2 * model.ff_dim_, model.hidden_size_,
                     aurex::DType::BF16, aurex::BLayout::ColMajorNT);
                 for (int r = 0; r < count; ++r) {
-                    const auto x_v = aurex::TensorView::make_2d(
-                        buf.normed.template data_as<bf16>() + static_cast<size_t>(r) * model.hidden_size_,
-                        1, model.hidden_size_, aurex::DType::BF16);
-                    const auto y_v = aurex::TensorView::make_2d(
-                        buf.gate.template data_as<bf16>() + static_cast<size_t>(r) * model.ff_dim_,
-                        1, model.ff_dim_, aurex::DType::BF16);
-                    aurex::gemv_bf16_gate_up_swiglu(ctx.aurex(), w_v, x_v, y_v);
+                    if (rowUseAurex[r]) {
+                        const auto x_v = aurex::TensorView::make_2d(
+                            buf.normed.template data_as<bf16>() + static_cast<size_t>(r) * model.hidden_size_,
+                            1, model.hidden_size_, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(
+                            buf.gate.template data_as<bf16>() + static_cast<size_t>(r) * model.ff_dim_,
+                            1, model.ff_dim_, aurex::DType::BF16);
+                        aurex::gemv_bf16_gate_up_swiglu(ctx.aurex(), w_v, x_v, y_v);
+                    } else {
+                        auto input = row(buf.normed, r, model.hidden_size_);
+                        auto gate = row(buf.gate, r, model.ff_dim_);
+                        if (!projection.TryFusedGateUp(ctx, layer, input, gate, model.ff_dim_)) {
+                            auto gateUp = row(buf.gate_up, r, 2 * model.ff_dim_);
+                            projection.template Forward<Slot::FfnGateUp>(ctx, layer, input, gateUp, 1);
+                            ops::fused_gate_up_swiglu(ctx, gateUp, gate, model.ff_dim_);
+                        }
+                    }
                 }
             } else if (!projection.TryFusedGateUpRows(ctx, layer, buf.normed, buf.gate, count)) {
                 for (int r = 0; r < count; ++r) {

@@ -224,6 +224,18 @@ public:
         device_budget_.Check(bytes, "Device");
     }
 
+    // Track external device USM owned by auxiliary runtimes (e.g. Aurex DeviceArena / GraphControl)
+    // in the same device budget ledger so admission tests and memory ceilings remain exact.
+    void track_external_device_bytes(size_t bytes) {
+        if (bytes == 0) return;
+        device_budget_.Acquire(bytes, "Device");
+    }
+
+    void release_external_device_bytes(size_t bytes) noexcept {
+        if (bytes == 0) return;
+        device_budget_.Release(bytes);
+    }
+
     // One instance per Context, never per process/thread. All accesses use the
     // same external execution lock as queue submission and mutable bindings.
     template <typename T>

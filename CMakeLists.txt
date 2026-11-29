@@ -34,6 +34,12 @@ option(AILA_ALLOW_LEGACY_ONEAPI_BASELINE
     "Allow the temporary oneAPI 2025.3 comparison build" OFF)
 option(AILA_SYCL_AOT_DG2
     "Compile Aila + Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
+option(AILA_SYCL_NO_RDC
+    "Disable SYCL relocatable device code (-fno-sycl-rdc) so AOT ocloc runs per-TU in parallel and links in seconds" ON)
+set(AILA_SYCL_DEVICE_CODE_SPLIT "per_kernel" CACHE STRING
+    "SYCL device code split mode (per_kernel, per_source, auto, off)")
+set(AILA_SYCL_MAX_PARALLEL_LINK_JOBS "16" CACHE STRING
+    "Max parallel device-code link jobs passed to -fsycl-max-parallel-link-jobs (0 = compiler default)")
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt" AILA_VERSION_RAW)
 string(STRIP "${AILA_VERSION_RAW}" AILA_PUBLIC_API_VERSION)
@@ -129,16 +135,48 @@ else()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -ffast-math -std=c++17")
 endif()
 
+set(AILA_SYCL_BACKEND_OPTS
+    "-Xfinalizer -SBIDBundle -Xfinalizer -SWSBDepReduction -Xfinalizer -nopresched -Xfinalizer -twoSrcBundleBCR")
+if(AILA_SYCL_AOT_DG2)
+    set(AILA_SYCL_XS_ARG
+        "SHELL:-Xs \"-device dg2 -options \\\"-ze-intel-enable-auto-large-GRF-mode ${AILA_SYCL_BACKEND_OPTS}\\\"\"")
+else()
+    set(AILA_SYCL_XS_ARG
+        "SHELL:-Xs \"${AILA_SYCL_BACKEND_OPTS}\"")
+endif()
+
+set(AILA_SYCL_RDC_COMPILE_OPTS)
+set(AILA_SYCL_LINK_OPTS -fsycl)
+if(AILA_SYCL_NO_RDC)
+    list(APPEND AILA_SYCL_RDC_COMPILE_OPTS -fno-sycl-rdc)
+    if(AILA_SYCL_AOT_DG2)
+        list(APPEND AILA_SYCL_RDC_COMPILE_OPTS "${AILA_SYCL_XS_ARG}")
+    endif()
+    # With -fno-sycl-rdc, device binaries are finalized per-TU during compilation (-c);
+    # linking uses plain -fsycl to avoid Windows icx-cl 2026.2 'error: empty table'.
+else()
+    if(AILA_SYCL_AOT_DG2)
+        list(APPEND AILA_SYCL_LINK_OPTS -fsycl-targets=spir64_gen)
+    endif()
+    list(APPEND AILA_SYCL_LINK_OPTS "-fsycl-device-code-split=${AILA_SYCL_DEVICE_CODE_SPLIT}")
+    if(AILA_SYCL_MAX_PARALLEL_LINK_JOBS GREATER 0)
+        list(APPEND AILA_SYCL_LINK_OPTS
+            "-fsycl-max-parallel-link-jobs=${AILA_SYCL_MAX_PARALLEL_LINK_JOBS}")
+    endif()
+endif()
+
+set(AILA_SYCL_SPLIT_OPT "-fsycl-device-code-split=${AILA_SYCL_DEVICE_CODE_SPLIT}")
+
 add_library(AilaSyclOptions INTERFACE)
 target_compile_options(AilaSyclOptions INTERFACE
     -fsycl
     $<$<BOOL:${AILA_SYCL_AOT_DG2}>:-fsycl-targets=spir64_gen>
-    -fsycl-device-code-split=per_kernel
+    ${AILA_SYCL_RDC_COMPILE_OPTS}
+    ${AILA_SYCL_SPLIT_OPT}
     $<$<BOOL:${MSVC}>:-fsycl-default-sub-group-size=16>
 )
 target_link_options(AilaSyclOptions INTERFACE
-    -fsycl
-    $<$<BOOL:${AILA_SYCL_AOT_DG2}>:-fsycl-targets=spir64_gen>
+    ${AILA_SYCL_LINK_OPTS}
 )
 if(WIN32 AND MSVC)
     get_filename_component(AILA_SYCL_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -431,6 +469,9 @@ set(AUREX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(AUREX_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 set(AUREX_BUILD_ONEDNN_BENCH OFF CACHE BOOL "" FORCE)
 set(AUREX_SYCL_AOT_DG2 ${AILA_SYCL_AOT_DG2} CACHE BOOL "" FORCE)
+set(AUREX_SYCL_NO_RDC ${AILA_SYCL_NO_RDC} CACHE BOOL "" FORCE)
+set(AUREX_SYCL_DEVICE_CODE_SPLIT "${AILA_SYCL_DEVICE_CODE_SPLIT}" CACHE STRING "" FORCE)
+set(AUREX_SYCL_MAX_PARALLEL_LINK_JOBS "${AILA_SYCL_MAX_PARALLEL_LINK_JOBS}" CACHE STRING "" FORCE)
 if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     set(AUREX_L0_INCLUDE_DIR "${AILA_LEVEL_ZERO_INCLUDE_DIR}" CACHE PATH "" FORCE)
     set(AUREX_L0_LOADER_LIB "${AILA_LEVEL_ZERO_LOADER_LIBRARY}" CACHE FILEPATH "" FORCE)
