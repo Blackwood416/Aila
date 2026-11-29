@@ -115,10 +115,13 @@ operation. Callers may handle the error and explicitly initialize again where
 their own recovery policy permits. Always deploy the proxy and worker from the
 same release; cross-version worker compatibility is not promised.
 
-The worker's current directory is the selected runtime directory. For embedded
-hosts, pass an absolute `model_dir` to `aila_engine_init`; otherwise a relative
-model path is interpreted relative to `AILA_RUNTIME_DLL_DIR`, not the host's
-current directory.
+The worker's current directory is the selected runtime directory. Under default
+v1, `AilaShared.dll` forwards paths as-is to the worker (so relative `model_dir`,
+audio/image, and output paths resolve relative to `AILA_RUNTIME_DLL_DIR`, not the
+host's current directory). Under `AILA_LEGACY_TEXT_V2=1`, the host reads config
+and tokenizer first, normalizes the model path, and may share one worker across
+compatible Engines. For all embedded hosts, always pass absolute paths for model
+directories, media files, and output files.
 
 ## Quick Example
 
@@ -180,7 +183,7 @@ Returns `0` on success, non-zero on failure. On failure, call `aila_last_error_c
 The model directory must contain:
 - `config.json` — model architecture configuration
 - `tokenizer.json` (or `tokenizer_config.json` + vocab files) — tokenizer data
-- `model.safetensors` or sharded `model-*.safetensors` — weights
+- `model.safetensors`, or `model.safetensors.index.json` together with all sharded `model-*.safetensors` files referenced by the index (both eager and lazy loaders read the index file when single-file `model.safetensors` is absent)
 
 #### `aila_engine_destroy`
 
@@ -455,15 +458,15 @@ char* aila_transcribe(
 ```
 
 Transcribes an audio file (blocking). Supports WAV, MP3, FLAC, and other audio formats.
-If the loaded model does not support ASR (i.e. not configured with Qwen3-ASR model), the call will be gracefully intercepted, returning `NULL` and setting the error code to `AILA_ERR_RUNTIME` (6).
+If the loaded model does not support ASR, ordinary v1 non-ASR models return `NULL` with `AILA_ERR_RUNTIME` (6), while YOLO26 or the v2 legacy text adapter return `NULL` with `AILA_ERR_MODEL_CAPABILITY` (7).
 
-- `wav_path` — Path to the audio file.
+- `wav_path` — Path to the audio file (use an absolute path in split-layout hosts).
 - `config` — Generation configuration (can be `NULL` for defaults).
 - `forced_language` — Optional language name to force (e.g., `"Chinese"`, `"English"`). Set to `NULL` or `""` for auto-detection.
 - `system_prompt` — Optional system prompt to guide/bias transcription (e.g., spelling/role bias). Can be `NULL`.
-- `segment_sec` — Segment split duration in seconds. Set to `<= 0.0` to disable segmentation and transcribe as a single chunk.
+- `segment_sec` — Segment split duration in seconds. Set to `0.0` to disable segmentation and transcribe as a single chunk; negative or non-finite values are rejected (`AILA_ERR_INVALID_ARGUMENT`).
 - `past_text_conditioning` — `1` to enable past-text conditioning (uses previous transcript segment as historical context for next segment), `0` to disable.
-- `token_callback` — Optional real-time streaming callback receiving segment pieces as they are decoded.
+- `token_callback` — Optional callback invoked after each decoded segment (may also deliver inter-segment space separators; note that offline `aila_transcribe` ignores the callback's return value and does not abort mid-transcription).
 - `user_data` — Optional user-defined pointer passed back to `token_callback`.
 - `language_out` — If not `NULL`, receives a newly allocated UTF-8 string containing the recognized/forced language name (e.g., `"Chinese"`, `"English"`). The caller **must** free this string with `aila_free_string()`.
 
@@ -638,7 +641,7 @@ AilaTTSStream* aila_synthesize_stream(
 );
 ```
 
-Starts asynchronous streaming TTS synthesis. Audio chunks are delivered via `callback` as they become available. The function returns immediately — use `aila_stream_wait` to block until synthesis completes.
+Starts asynchronous streaming TTS synthesis. Audio chunks are delivered via `callback` on a background thread as they become available. Internally, `aila_synthesize_stream` waits until the background request has been written (or exits early), so `callback` **may be invoked before `aila_synthesize_stream` returns the handle** — initialize all callback state and root managed delegates/objects before calling `aila_synthesize_stream`. Use `aila_stream_wait` from a non-callback thread to block until synthesis completes (calling `aila_stream_wait` from inside `callback` returns `AILA_ERR_RUNTIME`).
 
 Parameters match `aila_synthesize` with two additions:
 - `callback` — Called for each audio chunk as it is generated. Must not be `NULL`.
@@ -1039,6 +1042,7 @@ Returns a human-readable error message. The pointer is valid until the next API 
 | 4 | `AILA_ERR_VISION_NOT_ENABLED` | Vision content in prompt but vision not enabled |
 | 5 | `AILA_ERR_CONTEXT_OVERFLOW` | Prompt exceeds context window |
 | 6 | `AILA_ERR_RUNTIME` | Generic runtime error |
+| 7 | `AILA_ERR_MODEL_CAPABILITY` | Operation unsupported by the loaded model (e.g., YOLO26 vs text/ASR/TTS, or media calls on v2 legacy text adapter) |
 
 ### Logging
 
@@ -1377,47 +1381,50 @@ struct AilaGenConfig {
     public int stream_chunk_size;
 }
 
+// All Aila C API strings are UTF-8 (LPUTF8Str on .NET Core / .NET 5+);
+// always declare CallingConvention.Cdecl explicitly.
 class Aila {
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate int AilaTokenCallback(IntPtr tokenText, IntPtr userData);
-    [DllImport("AilaShared.dll")] static extern IntPtr aila_engine_create();
-    [DllImport("AilaShared.dll")] static extern int aila_engine_init(IntPtr e, string dir, int maxSeq);
-    [DllImport("AilaShared.dll")] static extern IntPtr aila_generate(IntPtr e, string prompt, ref AilaGenConfig cfg);
-    [DllImport("AilaShared.dll")] static extern IntPtr aila_transcribe(
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_engine_create();
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_engine_init(IntPtr e, [MarshalAs(UnmanagedType.LPUTF8Str)] string dir, int maxSeq);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_generate(IntPtr e, [MarshalAs(UnmanagedType.LPUTF8Str)] string prompt, ref AilaGenConfig cfg);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_transcribe(
         IntPtr e,
-        string wavPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string wavPath,
         ref AilaGenConfig cfg,
-        string forcedLang,
-        string systemPrompt,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string forcedLang,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string systemPrompt,
         float segmentSec,
         int pastTextConditioning,
         AilaTokenCallback tokenCallback,
         IntPtr userData,
         out IntPtr langOut
     );
-    [DllImport("AilaShared.dll")] static extern IntPtr aila_transcribe_stream_create(IntPtr e, ref AilaGenConfig cfg, string forcedLang, string systemPrompt);
-    [DllImport("AilaShared.dll")] static extern int aila_transcribe_stream_feed(IntPtr s, float[] samples, int sampleCount);
-    [DllImport("AilaShared.dll")] static extern int aila_transcribe_stream_get_text(IntPtr s, out IntPtr stableOut, out IntPtr partialOut);
-    [DllImport("AilaShared.dll")] static extern void aila_transcribe_stream_destroy(IntPtr s);
-    [DllImport("AilaShared.dll")] static extern void aila_free_string(IntPtr s);
-    [DllImport("AilaShared.dll")] static extern void aila_engine_destroy(IntPtr e);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_transcribe_stream_create(IntPtr e, ref AilaGenConfig cfg, [MarshalAs(UnmanagedType.LPUTF8Str)] string forcedLang, [MarshalAs(UnmanagedType.LPUTF8Str)] string systemPrompt);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_transcribe_stream_feed(IntPtr s, float[] samples, int sampleCount);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_transcribe_stream_get_text(IntPtr s, out IntPtr stableOut, out IntPtr partialOut);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_transcribe_stream_destroy(IntPtr s);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_free_string(IntPtr s);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_engine_destroy(IntPtr e);
 
     // TTS APIs
-    [DllImport("AilaShared.dll")] static extern int aila_synthesize(IntPtr e, string text, string speakerAudioPath, string speakerName, string instructText, string language, ref AilaGenConfig cfg, string outputWavPath);
-    [DllImport("AilaShared.dll")] static extern int aila_extract_speaker_embedding(IntPtr e, string audioPath, out IntPtr outEmbedding, out int outEmbeddingDim);
-    [DllImport("AilaShared.dll")] static extern int aila_synthesize_wav(IntPtr e, int[] textTokens, int textTokensLen, float[] speakerEmbedding, int speakerEmbeddingLen, ref AilaGenConfig cfg, out IntPtr outSamples, out int outSampleCount);
-    [DllImport("AilaShared.dll")] static extern void aila_free_samples(IntPtr samples);
-    [DllImport("AilaShared.dll")] static extern int aila_decode_mimi_vocoder(IntPtr e, int[] codes, int nFrames, out IntPtr outSamples, out int outSampleCount);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_synthesize(IntPtr e, [MarshalAs(UnmanagedType.LPUTF8Str)] string text, [MarshalAs(UnmanagedType.LPUTF8Str)] string speakerAudioPath, [MarshalAs(UnmanagedType.LPUTF8Str)] string speakerName, [MarshalAs(UnmanagedType.LPUTF8Str)] string instructText, [MarshalAs(UnmanagedType.LPUTF8Str)] string language, ref AilaGenConfig cfg, [MarshalAs(UnmanagedType.LPUTF8Str)] string outputWavPath);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_extract_speaker_embedding(IntPtr e, [MarshalAs(UnmanagedType.LPUTF8Str)] string audioPath, out IntPtr outEmbedding, out int outEmbeddingDim);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_synthesize_wav(IntPtr e, int[] textTokens, int textTokensLen, float[] speakerEmbedding, int speakerEmbeddingLen, ref AilaGenConfig cfg, out IntPtr outSamples, out int outSampleCount);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_free_samples(IntPtr samples);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_decode_mimi_vocoder(IntPtr e, int[] codes, int nFrames, out IntPtr outSamples, out int outSampleCount);
 
-    // ForceAligner
+    // ForceAligner (for aila_align_words, marshal each word manually to UTF-8 IntPtr[] and free after the call)
     [StructLayout(LayoutKind.Sequential)] struct AilaAlignedWord { public IntPtr text; public int start_ms; public int end_ms; }
-    [DllImport("AilaShared.dll")] static extern int aila_align(IntPtr e, float[] samples, int n, int sr, string text, string lang, out IntPtr outWords, out int outCount);
-    [DllImport("AilaShared.dll")] static extern int aila_align_words(IntPtr e, float[] samples, int n, int sr, string[] words, int nWords, out IntPtr outWords, out int outCount);
-    [DllImport("AilaShared.dll")] static extern void aila_free_aligned_words(IntPtr words, int count);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_align(IntPtr e, float[] samples, int n, int sr, [MarshalAs(UnmanagedType.LPUTF8Str)] string text, [MarshalAs(UnmanagedType.LPUTF8Str)] string lang, out IntPtr outWords, out int outCount);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_align_words(IntPtr e, float[] samples, int n, int sr, IntPtr[] utf8Words, int nWords, out IntPtr outWords, out int outCount);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_free_aligned_words(IntPtr words, int count);
 
     // TTS Streaming
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate void AilaAudioCallback(IntPtr samples, int sampleCount, IntPtr userData);
-    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_synthesize_stream(IntPtr e, string text, string speakerAudioPath, string speakerName, string instructText, string language, ref AilaGenConfig cfg, AilaAudioCallback callback, IntPtr userData);
+    [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr aila_synthesize_stream(IntPtr e, [MarshalAs(UnmanagedType.LPUTF8Str)] string text, [MarshalAs(UnmanagedType.LPUTF8Str)] string speakerAudioPath, [MarshalAs(UnmanagedType.LPUTF8Str)] string speakerName, [MarshalAs(UnmanagedType.LPUTF8Str)] string instructText, [MarshalAs(UnmanagedType.LPUTF8Str)] string language, ref AilaGenConfig cfg, AilaAudioCallback callback, IntPtr userData);
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_stream_wait(IntPtr stream);
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_stream_destroy(IntPtr stream);
 

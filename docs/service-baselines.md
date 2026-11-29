@@ -21,6 +21,13 @@
 | watchdog | benchmark 每进程 600 秒；lifecycle 每进程 900 秒 |
 | 生命周期增长门限 | 每进程预热后至最终空闲：private bytes 增长不超过 128 MiB，句柄增长不超过 64 |
 
+> [!NOTE]
+> **当前工具链边界提示**：
+> - **前缀复用**：`AilaServer.exe` 默认开启 LCP 会话前缀复用（`--reuse-sessions 1`），命中后 `usage` 会新增 `cached_tokens`。`service_benchmark.py` 当前未自动固定 `--reuse-sessions 0`，却按完整 `usage` 与冷参考做等值比对；基线测试时请确认 `/health` 状态并在需要冷参考比对时确保前缀复用策略一致。
+> - **同目录配置文件**：`service_benchmark.py` 未自动传受控 `--config` 或 `--memory-sample-ms 0`；若 `AilaServer.exe` 同目录存在 `aila-server.json`，Server 会自动读取并可能注入环境变量（包括 trace 路径）或内存采样。正式基线前请确保 EXE 目录无残留配置。
+> - **离线批宽身份**：`service_benchmark.py` 在线核对 `max_decode_batch_size`，但 `service_baseline.py` 离线 `load_run` 的跨轮 identity 目前不含 `decode_batch_size`，请勿将不同 `--decode-batch-size` 的归档混入同一次 `service_baseline.py` 汇总。
+> - **多行 Trace 入口**：`service_benchmark.py --execution-trace` 仅允许 `--mode probe`（强制 `sessions=1`、`concurrency=[1]`），验证 2–4 行 `decode_batch` 证据请使用 `tests/server/batching_gpu_tests.py` 或独立并发测试。
+
 每个 benchmark 有 8 次独立参考、28 次预热和 280 次正式请求，共 316 次。每个 lifecycle 有 8 次参考、8 次预热和 512 次正式请求，共 528 次。参考和预热不计入性能样本；其失败仍使整轮失败。每个完成请求必须与相同 payload 的独立参考逐字段一致，包括 content/reasoning 摘要、usage 和结束原因。
 
 mixed 的单并发 20 轮交替两种输入，分开后每种只有 10 个批次样本；其余组合每轮有 20 个批次样本。报告保留实际 count，不把不同输入混在一起增加样本量。temperature=0 的本轮基线只验收 greedy 服务输出，采样 RNG 的隔离由其他固定 seed 用例验证。

@@ -8,7 +8,7 @@
 
 ## 生命周期与线程约定
 
-1. `client_start` 或显式的 `client_start_with_batching` 验证 UTF-8 运行目录和 Worker 身份，完成协议协商。Worker 必须与 DLL 的 `aila_inference_build_id()` 匹配。
+1. `client_start` 或显式的 `client_start_with_batching` 验证运行目录与 Worker 身份并完成协议协商。`runtime_directory` 必须是**绝对 UTF-8 路径**；`worker_executable` 为 `NULL` 时默认使用 `runtime_directory` 内的 `AilaWorker.exe`，显式指定时也必须直接位于该目录内；路径组件与 Worker 均受重解析点（reparse point）校验；Worker 子进程 cwd 固定为 `runtime_directory`，且必须与 DLL 的 `aila_inference_build_id()` 匹配。
 2. `model_load` 选择权重后端；`session_create` 创建独立缓存状态。
 3. `request_submit` 复制 token 和选项，在收到 accepted 后返回。生成继续在 Worker 内运行。
 4. `request_read` 在调用线程交付一个 token 或终态。超时返回 `TIMEOUT`；消费终态后返回 `END_OF_STREAM`。超时不会取消请求。
@@ -45,7 +45,7 @@ Client 可降低活动/在途请求数、Session 数、prompt/输出 token、保
 
 `aila_inference_client_start_with_batching(runtime_directory, worker_executable, options, max_decode_batch_size, out_handle, error)` 使用额外的整数参数配置 decode 合批，不占用旧 ClientOptions 的 reserved 字段。上限必须为 1..4 且不超过 `options.max_active_requests`；NULL options 使用原默认值。传入 1 与原 `client_start` 相同，省略新的 configure 字段且不要求新能力；大于 1 协商 `continuous_batching_v1` 并核对精确回显。非法参数在启动 Worker 前拒绝，缺能力明确返回 unsupported，配置在 Worker 生命周期内固定。新入口复用原错误输出与失败清零 out_handle 规则，不改变其他对象、事件或额度结构。
 
-合批只聚合兼容的独立 decode/finalizing 行；prefill 仍按请求分块轮转。同 LoadedModel 对象在加载时绑定的 adapter 组合固定，不能混入另一模型或 adapter。采样、thinking budget、取消、输出环和累计 ACK 仍归各请求；不支持合批的后端、Qwen3 的 `AILA_PROFILE_Q3_DECODE=1` 或 Hybrid 旧诊断模式回退为原单请求执行。`AILA_FUSE_RESIDUAL_ADD=1` 时，三个后端也均回退到完整 B=1 路径，保留原残差融合语义。原 `client_start` 以及旧文本适配器不会因为新 DLL 提供该导出而自动启用合批。
+合批只聚合兼容的独立 decode/finalizing 行；prefill 仍按请求分块轮转。同 LoadedModel 对象在加载时绑定的 adapter 组合固定，不能混入另一模型或 adapter。采样、thinking budget、取消、输出环和累计 ACK 仍归各请求；不支持合批的后端、Qwen3 的 `AILA_PROFILE_Q3_DECODE=1` 或 Hybrid 旧诊断模式回退为原单请求执行（强制单行请传 `max_decode_batch_size = 1`）。原 `client_start` 以及旧文本适配器不会因为新 DLL 提供该导出而自动启用合批。
 
 模型支持可选的 `allocation_limits_enabled` 及 device、pinned host、Session host 额度。显式 USM 和 mirror/checkpoint payload 的计量不等同于驱动分配或进程 RSS。限额为 0 表示没有该项字节上限。
 
@@ -70,6 +70,7 @@ Request 接收独立采样参数、seed、stop token 和 prefill chunk。`thinki
 ```c
 #include "aila_inference.h"
 
+/* runtime 与 model 须为绝对 UTF-8 路径，例如 "C:/aila/aila_runtime" 与 "C:/aila/models/qwen3-0.6B-bnb-nf4-offline" */
 int generate(const char* runtime, const char* model, const int32_t* ids, uint32_t count) {
     AilaInferenceError error = {sizeof(error), AILA_INFERENCE_ABI_VERSION};
     AilaInferenceClientHandle client = 0;

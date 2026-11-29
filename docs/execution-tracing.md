@@ -20,7 +20,7 @@
 | `forward` | 一个实际 token chunk 的执行；正常 end 前已完成现有最终排空 |
 | `decode_batch` | 一个含 2..4 个独立 Session 的 decode 步骤；`token_count` 为实际行数，正常 end 前已排空；不是单条序列的 prompt 长度 |
 | `backend_forward` | 后端调用的主机入口/返回；**end 不表示 GPU 已完成** |
-| `sampling` / `logits_read` | 采样或读取 logits 的主机调用，内部阻塞复制另有记录 |
+| `sampling` / `logits_read` | 采样或读取 logits 的主机调用；合批中若全部行均为 greedy 且不捕获 logits，`argmax_rows` 只发一个继承共享批宽（Session ID 未绑定）的 `sampling` scope，另一路径逐行打点；scope 结束仍可能早于统一 D2H，完成边界以相关 `copy_d2h_wait` 或 `decode_batch` 正常结束为准 |
 | `queue_wait` | 现有 `Context::synchronize()` 的入口与成功返回 |
 | `copy_h2d_wait` / `copy_d2h_wait` | 现有 blocking copy、event wait 和异步异常检查 |
 | `session_reset` / `session_truncate` | 显式状态变更及已有排空；不是 HTTP 断连的必经路径 |
@@ -32,7 +32,7 @@
 
 每行包含 `schema_version=1`、本文件 `trace_id`、连续 `seq`、PID/TID、UTC/单调时钟纳秒、scope/parent ID、operation、event/status，以及可继承的模型/Session ID、phase、token_count、position、target_position。`phase` 跟随后端形状：一个 token 的 prompt 也使用 decode 路径。`-1` 表示未知/不适用；model/session 的 `0` 表示未绑定。
 
-合批外层只绑定共享模型，Session ID 与位置未绑定；每行的 `sampling` / `logits_read` 子 scope 重新绑定该 Session、它自己的位置和 `token_count=1`。B=1 仍记录原 `forward`，不能仅凭配置上限推断发生了多行执行。分析器接受新增的 `decode_batch` 操作并验证 scope 的字段继承与配对；未需要读取 logits 或采样的 Finalizing 行不会产生对应子 scope。
+合批外层只绑定共享模型，Session ID 与位置未绑定；逐行采样/读 logits 路径下子 scope 重新绑定各自 Session、位置与 `token_count=1`，而全行 greedy 无 logits 捕获的 `argmax_rows` 路径只发一个继承批宽的 `sampling` scope（Session ID 未绑定）。B=1 仍记录原 `forward`，不能仅凭配置上限推断发生了多行执行。分析器接受新增的 `decode_batch` 操作并验证 scope 的字段继承与配对；未需要读取 logits 或采样的 Finalizing 行不会产生对应子 scope。
 
 模型/Session ID 属于诊断记录，不是 IPC 句柄；不会写 prompt、生成 token ID、权重或张量内容。没有全局逐 kernel 完成序列。单调时钟用于本文件排序，UTC 用于与 runner/系统事件关联；系统校时可能让 UTC 回退。
 
@@ -44,7 +44,7 @@
 
 失败同时保存在进程级原子标记中，直到进程结束都不清除。最终 `trace_close` 有可能整行可读，但其 flush 返回失败；此时仅解析文件无法辨别。IPC Worker 在 `Stop()` 释放运行时、Context 和记录器之后检查该标记，以非零退出码报告失败；宿主已有的进程退出检查将其传播为关闭失败。不能只凭文件完整或关闭响应成功验收，也不从析构抛异常。
 
-HTTP runner 的 `--execution-trace` 只允许与短 `--mode probe` 一起使用。它在本次新 run 目录创建 `execution-trace` 子目录并设置 Worker 环境；未指定该选项时移除继承的 `AILA_EXECUTION_TRACE_DIR`，防止旧路径混入证据或静默改变性能测量。
+HTTP runner 的 `--execution-trace` 只允许与短 `--mode probe` 一起使用（probe 固定 `sessions=1`、`concurrency=[1]`，因此不能通过该入口产生 2–4 行 `decode_batch` 证据；验证多行 `decode_batch` trace 需使用 `tests/server/batching_gpu_tests.py` 或独立启动带 `AILA_EXECUTION_TRACE_DIR` 的并发 Server）。它在本次新 run 目录创建 `execution-trace` 子目录并设置 Worker 环境；未指定该选项时移除父进程继承的 `AILA_EXECUTION_TRACE_DIR`（注意：若 `AilaServer.exe` 同目录存在 `aila-server.json`，其配置仍可能重新注入环境变量，基准运行应确保无意外同目录配置或显式指定受控 `--config`）。
 
 `--probe-cancel` 进一步要求 `--mode probe --execution-trace`，固定执行三个串行步骤：完整独立参考、首个内容事件后断连、创建新 Session 并对照原参考。普通 probe 仍只执行两次完整请求。取消目标默认最多 16 个生成 token，必须满足 `new-tokens < cancel-new-tokens <= 16`；会话数仍为 1、context 不超过 512、整轮 watchdog 不超过 60 秒。此入口复用 batch 的取消计数、具体请求 retirement、idle 与参考一致性检查，不进入至少 257 次请求的 lifecycle 循环。目标提前完成、被超时取消或复用输出改变都算失败。
 

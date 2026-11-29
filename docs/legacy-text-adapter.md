@@ -2,7 +2,7 @@
 
 Windows 上设置 `AILA_LEGACY_TEXT_V2=1`，可将 `aila_api.h` 的旧文本入口接入新的 Model / Session / Request。默认值为 0，待完整兼容与资源边界验收后再切换默认路径。此模式不改变旧 C 结构或导出符号。
 
-支持纯文本 Qwen3 NF4、Qwen3.5 Hybrid NF4，以及无 vision/audio metadata 的 Hybrid BF16。带视觉或音频能力、量化 KV、Hybrid legacy linear、Diffusion、TTS、ASR 和检测模型继续使用现有 v1 驱动；开关关闭时所有模型使用原路径。具有 vision 配置的 BF16 模型即使只输入文字，也不会自动改成纯文本模型。
+支持纯文本 Qwen3 NF4、Qwen3.5 Hybrid NF4，以及无 vision/audio metadata 的 Hybrid BF16。只有模型筛选未通过（如带视觉/音频能力、量化 KV、Hybrid legacy linear、Diffusion、TTS、ASR、检测模型）或开关关闭时才回退到现有 v1 驱动；一旦通过筛选进入 v2 路径，若 `AilaInference.dll` 缺失、ABI 不匹配或 build ID 校验失败，初始化将直接失败而不会静默回退到 v1。具有 vision 配置的 BF16 模型即使只输入文字，也不会自动改成纯文本模型。
 
 ## 宿主与 Worker
 
@@ -21,8 +21,8 @@ Windows 上设置 `AILA_LEGACY_TEXT_V2=1`，可将 `aila_api.h` 的旧文本入�
 - 新 `request_prefill` 仅执行输入，不采样、不输出 token、不消耗采样 RNG；用于长 prompt 分段和取消后的前缀恢复。`max_new_tokens=0` 的旧调用也走此路径。
 - 保留旧 ABI 的 thinking 语义：预算 0 只关闭模板默认思考；正预算使用 host sampler，最多强制关闭一次。正常新 token API 的默认策略保持每次重新进入 thinking 都受预算约束。
 - Hybrid 使用显式的 `legacy_prefill_logits_v1` 请求策略：旧后端在非初始 2–16 token 分块返回多行 logits，旧生成循环从第一行采样。适配器保留该行为；新 Session API/HTTP 继续默认取最后有效行，投影和 attention 计算不变。
-- 回调在发起调用的线程执行。回调重入同一 Engine 返回 Busy 对应的旧错误；独立 Engine 可继续执行。文本流调用保留 Proxy owner，允许回调中销毁外层 Engine 后安全返回。
-- 提前中止时取消并排空远端，回滚多执行的 token，恢复调用者接受的前缀。该行为使用独立前缀参考验收：旧 v1 回调路径可能抛异常而绕过原本的上下文对齐，不能用那个缺陷作为恢复长度标准。
+- 回调在发起调用的线程执行。在回调内重入同一 Engine 的生成调用返回 `AILA_ERR_INVALID_ARGUMENT`（1）；独立 Engine 可继续执行。文本流调用保留 Proxy owner，允许回调中销毁外层 Engine 后安全返回。
+- 提前中止时取消并排空远端，并按调用者接受的前缀对齐上下文：触发取消的那次回调所对应的 token 已包含在保留前缀中；`FINAL` 事件中的中止可能发生在生成完成后；若连接故障导致远端不可达，上下文对齐仅尽力执行。该行为使用独立前缀参考验收：旧 v1 回调路径可能抛异常而绕过原本的上下文对齐，不能用那个缺陷作为恢复长度标准。
 - 保留 48 次连续相同 token 的循环保护；第 48 个计入上下文，流回调只交付前 47 个。
 
 ## 当前边界

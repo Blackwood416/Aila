@@ -4,6 +4,9 @@ Aila's chat formatting layer converts OpenAI-style chat requests into model
 prompt text, then parses raw assistant text back into a structured assistant
 result. Tool execution is intentionally outside the inference engine.
 
+> [!NOTE]
+> **Scope**: This document describes the local CLI / C++ `InferenceEngine` / legacy C ABI (`AilaShared.dll`) chat formatting layer. The HTTP/SSE server (`AilaServer.exe`) enforces its own strict JSON whitelist (for example, `tool_policy`, `chat_template_kwargs`, and `reasoning_budget` are rejected on HTTP; HTTP uses `max_thinking_tokens` / `thinking_budget` / `thinking_budget_tokens` and independent template selection). See [inference-server.md](inference-server.md) for HTTP request and SSE schemas.
+
 ## Components
 
 | Component | Responsibility |
@@ -98,8 +101,11 @@ them as hard failures.
 
 Thinking budget aliases `reasoning_budget`, `thinking_budget`, and
 `thinking_budget_tokens` are accepted in request JSON. `-1` disables budget
-control, `0` requests no-think prompt mode, and positive values cap generated
-tokens inside `<think>`.
+control; `0` passes `enable_thinking=false` to the template (actual effect
+depends on the selected template); positive values cap generated tokens inside
+`<think>` on autoregressive decoding paths (`DiffusionGemma` runs its separate
+canvas denoising loop and returns before creating an autoregressive budget
+controller, though metadata still echoes the requested budget value).
 
 ## Structured Output
 
@@ -149,10 +155,14 @@ Callers execute returned tool calls externally and append their results as
 assistant tool call, external tool result, and final answer. It checks
 structure rather than exact wording.
 
-`finish_reason` is `"stop"` when decoding ended on EOS, `"length"` when
-`max_new_tokens` was exhausted, `"loop_guard"` when Aila stopped repetitive
-decode, and `"tool_calls"` when the assistant result contains parsed tool
-calls. `"tool_policy"` indicates a strict tool policy violation.
+`finish_reason` is determined in precedence order: `"loop_guard"` (repetitive
+decode stopped) > `"length"` (`max_new_tokens` exhausted) > `"tool_calls"`
+(parsed tool calls present) > `"stop"` (EOS). Under `tool_policy: "strict"`, a
+policy violation overrides `finish_reason` to `"tool_policy"` even if parsed
+`tool_calls` remain present in the payload. Callers should therefore check
+`finish_reason == "tool_calls"` (together with `warnings` and canonical
+`tool_calls`) before executing tools, rather than triggering execution solely
+because `tool_calls` is non-empty.
 
 `metadata` reports the selected template name, model family, effective
 reasoning budget, whether budget enforcement forced or attempted a `</think>`
