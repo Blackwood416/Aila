@@ -30,7 +30,7 @@ pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
 # Release / Benchmark build
 pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
 ```
-Note: `SYCL_CACHE_PERSISTENT=1` is disabled by default because `sycl9.dll` on Windows oneAPI 2026.2 can crash (`0xC0000005`). Bundled SYCL PCH (`cmake/AilaSyclPch.cmake`) is automatically disabled when `AILA_SYCL_NO_RDC=ON`.
+Note: `SYCL_CACHE_PERSISTENT=1` is disabled by default because `sycl9.dll` on Windows oneAPI 2026.2 can crash (`0xC0000005`). Per-TU `-fno-sycl-rdc` is active only when both `AILA_SYCL_AOT_DG2=ON` and `AILA_SYCL_NO_RDC=ON` (JIT `Dev` keeps `-Xs` `-Xfinalizer` flags on the link line); bundled SYCL PCH (`cmake/AilaSyclPch.cmake`) is automatically disabled when effective `-fno-sycl-rdc` (`AILA_SYCL_USE_NO_RDC`) is ON.
 
 Artifacts produced in the build directory:
 - `Aila.exe`: Standalone CLI inference binary.

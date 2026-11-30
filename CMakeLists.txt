@@ -145,19 +145,27 @@ else()
         "SHELL:-Xs \"${AILA_SYCL_BACKEND_OPTS}\"")
 endif()
 
+set(AILA_SYCL_USE_NO_RDC OFF)
+if(AILA_SYCL_NO_RDC AND AILA_SYCL_AOT_DG2)
+    set(AILA_SYCL_USE_NO_RDC ON)
+endif()
+
 set(AILA_SYCL_RDC_COMPILE_OPTS)
 set(AILA_SYCL_LINK_OPTS -fsycl)
-if(AILA_SYCL_NO_RDC)
-    list(APPEND AILA_SYCL_RDC_COMPILE_OPTS -fno-sycl-rdc)
-    if(AILA_SYCL_AOT_DG2)
-        list(APPEND AILA_SYCL_RDC_COMPILE_OPTS "${AILA_SYCL_XS_ARG}")
-    endif()
-    # With -fno-sycl-rdc, device binaries are finalized per-TU during compilation (-c);
-    # linking uses plain -fsycl to avoid Windows icx-cl 2026.2 'error: empty table'.
+if(AILA_SYCL_USE_NO_RDC)
+    # With -fno-sycl-rdc under DG2 AOT, ocloc runs per-TU during compilation (-c), producing
+    # final device binaries inside each .obj. Linking uses plain -fsycl to avoid Windows
+    # icx-cl 2026.2 'error: empty table'.
+    list(APPEND AILA_SYCL_RDC_COMPILE_OPTS -fno-sycl-rdc "${AILA_SYCL_XS_ARG}")
 else()
+    # Under JIT (AILA_SYCL_AOT_DG2=OFF) or explicit RDC AOT (AILA_SYCL_NO_RDC=OFF),
+    # sycl-post-link and clang-offload-wrapper run at link time, and icx-cl ignores -Xs
+    # during -c. Always forward target/backend options on the link line so -Xfinalizer
+    # flags are preserved.
     if(AILA_SYCL_AOT_DG2)
         list(APPEND AILA_SYCL_LINK_OPTS -fsycl-targets=spir64_gen)
     endif()
+    list(APPEND AILA_SYCL_LINK_OPTS "${AILA_SYCL_XS_ARG}")
     list(APPEND AILA_SYCL_LINK_OPTS "-fsycl-device-code-split=${AILA_SYCL_DEVICE_CODE_SPLIT}")
     if(AILA_SYCL_MAX_PARALLEL_LINK_JOBS GREATER 0)
         list(APPEND AILA_SYCL_LINK_OPTS
@@ -1068,9 +1076,6 @@ target_include_directories(AilaQwen4ExpModelSpecTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaCore AilaSyclOptions)
-if(AILA_SYCL_AOT_DG2)
-    target_link_options(AilaQwen4ExpModelSpecTests PRIVATE "SHELL:-Xs \"-device dg2\"")
-endif()
 add_test(NAME AilaQwen4ExpModelSpecTests COMMAND AilaQwen4ExpModelSpecTests)
 set_tests_properties(AilaQwen4ExpModelSpecTests PROPERTIES LABELS "cpu;modelspec" TIMEOUT 60)
 

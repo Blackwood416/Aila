@@ -3,8 +3,9 @@ include_guard(GLOBAL)
 function(aila_configure_sycl_pch)
     # IntelLLVM 2026.2 cannot produce a valid bundled device .pchi under -fno-sycl-rdc
     # ("not a valid PCH file: file too small"), and refuses to consume an RDC PCH from
-    # a -fno-sycl-rdc TU. Disable SYCL PCH automatically when AILA_SYCL_NO_RDC is ON.
-    if(NOT (AILA_ENABLE_SYCL_PCH AND NOT AILA_SYCL_NO_RDC AND WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "Ninja"))
+    # a -fno-sycl-rdc TU. Disable SYCL PCH automatically when effective -fno-sycl-rdc
+    # (AILA_SYCL_USE_NO_RDC: AILA_SYCL_NO_RDC AND AILA_SYCL_AOT_DG2) is ON.
+    if(NOT (AILA_ENABLE_SYCL_PCH AND NOT AILA_SYCL_USE_NO_RDC AND WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "Ninja"))
         return()
     endif()
 
