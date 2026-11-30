@@ -49,6 +49,18 @@ struct ExecutionResult {
     std::vector<float> logits; // Populated only when explicitly requested.
 };
 
+struct VisionSegmentMeta {
+    int tokenCount = 0;
+    int gridT = 1;
+    int gridH = 1;
+    int gridW = 1;
+};
+
+struct VisionEncodeResult {
+    int imageTokenId = -1;
+    std::vector<VisionSegmentMeta> segments;
+};
+
 // A single-sequence two-position window. The incoming pending token is always
 // consumed. An accepted first output may also be cached; the bonus never is.
 // The selector runs synchronously before prefix commit, under execution locks.
@@ -119,6 +131,8 @@ public:
         const DecodeWindowSelector& acceptFirst, int maxWidth = 0) { return std::nullopt; }
     virtual std::vector<ExecutionResult> ForwardDecodeBatch(
         const std::vector<BackendDecodeInput>& rows);
+    virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
+    virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
 };
 
 class RequestState;
@@ -149,6 +163,8 @@ public:
 
     void Reset();
     int Truncate(int length);
+    VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
+    void ApplyVisionPrompt(const std::vector<int>& promptIds);
     std::vector<float> ForwardLogits(const std::vector<int>& tokenIds);
     // Explicit diagnostic/model API: acquires every idle session atomically
     // with respect to execution (Busy rolls all acquired leases back). Input

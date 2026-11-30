@@ -20,6 +20,7 @@ public:
     size_t SessionReservationBytes() const noexcept override {
         return model->SessionReservationBytes();
     }
+    bool VisionEnabled() const noexcept override { return model->VisionEnabled(); }
     std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const override { return memory; }
 
 private:

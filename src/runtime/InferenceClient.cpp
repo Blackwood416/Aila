@@ -26,7 +26,8 @@ void require(bool condition, const std::string& message) {
 bool control_method(wire::Method method) {
     return method != wire::Method::ModelLoad && method != wire::Method::SessionCreate &&
         method != wire::Method::RequestSubmit && method != wire::Method::SessionReset &&
-        method != wire::Method::SessionTruncate && method != wire::Method::WorkerMemoryQuery;
+        method != wire::Method::SessionTruncate && method != wire::Method::WorkerMemoryQuery &&
+        method != wire::Method::SessionVisionEncode && method != wire::Method::SessionVisionApply;
 }
 
 bool identity_equal(const wire::Identity& a, const wire::Identity& b) {
@@ -317,6 +318,7 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             static_cast<uint64_t>(command.promptIds.size()) * 8 +
             static_cast<uint64_t>(command.stopTokenIds.size()) * sizeof(int32_t) + command.modelDirectory.size();
         for (const auto& capability : command.requiredCapabilities) bytes += sizeof(std::string) + capability.size();
+        for (const auto& path : command.imagePaths) bytes += sizeof(std::string) + path.size();
         return bytes;
     }
 
@@ -419,6 +421,12 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             std::find(capabilities.begin(), capabilities.end(), "runtime_memory_v1") == capabilities.end()) {
             throw InferenceClientError(ClientErrorCode::RemoteError,
                     "Worker did not negotiate runtime_memory_v1", wire::ErrorCode::UnsupportedCapability);
+        }
+        if ((command.method == wire::Method::SessionVisionEncode ||
+             command.method == wire::Method::SessionVisionApply) &&
+            std::find(capabilities.begin(), capabilities.end(), "vision_chat_v1") == capabilities.end()) {
+            throw InferenceClientError(ClientErrorCode::RemoteError,
+                    "Worker did not negotiate vision_chat_v1", wire::ErrorCode::UnsupportedCapability);
         }
         command.rpcId = 0;
     }
@@ -676,7 +684,8 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                 }
                 if (response.kind == wire::ResponseKind::Result &&
                     (response.method == wire::Method::SessionQuery || response.method == wire::Method::SessionReset ||
-                     response.method == wire::Method::SessionTruncate)) {
+                     response.method == wire::Method::SessionTruncate ||
+                     response.method == wire::Method::SessionVisionApply)) {
                     require(response.session.sessionId == item->command.sessionId &&
                             response.session.modelId == item->command.modelId &&
                             response.session.capacity == item->command.maxSequenceLength &&
@@ -685,6 +694,12 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                     if (response.method == wire::Method::SessionTruncate)
                         require(response.session.contextLength && *response.session.contextLength <= item->command.contextLength,
                                 "Session truncate restored beyond its requested length");
+                }
+                if (response.kind == wire::ResponseKind::Result &&
+                    response.method == wire::Method::SessionVisionEncode) {
+                    require(response.vision.sessionId == item->command.sessionId &&
+                            response.vision.segments.size() == item->command.imagePaths.size(),
+                            "Vision encode response identity or segment count mismatch");
                 }
                 if (response.kind == wire::ResponseKind::Result && response.method == wire::Method::RequestQuery && item->route) {
                     require(response.request.summary.generatedTokens <= item->route->maxGenerated &&
@@ -1366,6 +1381,29 @@ wire::SessionInfo InferenceSession::Reset(std::chrono::milliseconds timeout) {
 }
 wire::SessionInfo InferenceSession::Truncate(uint32_t length, std::chrono::milliseconds timeout) {
     return ContextOperation(wire::Method::SessionTruncate, length, timeout);
+}
+wire::VisionEncodeInfo InferenceSession::EncodeVision(std::vector<std::string> imagePaths,
+                                                      std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionVisionEncode;
+    command.sessionId = info_.sessionId;
+    command.imagePaths = std::move(imagePaths);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).vision;
+}
+wire::SessionInfo InferenceSession::ApplyVision(std::vector<int32_t> promptIds,
+                                                std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionVisionApply;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.promptIds = std::move(promptIds);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
 }
 wire::SessionInfo InferenceSession::ContextOperation(wire::Method method, uint32_t length,
                                                     std::chrono::milliseconds timeout) {

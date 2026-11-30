@@ -4,6 +4,7 @@
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
 #include "server/ServerLog.hpp"
+#include "utils/ModelSpec.hpp"
 
 #include <Windows.h>
 #include <json/json.h>
@@ -189,6 +190,55 @@ std::filesystem::path DefaultConfigPath() {
             return std::filesystem::path(L"aila-server.json");
         }
         buffer.resize(buffer.size() * 2);
+    }
+}
+
+std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem::path& modelDir,
+                                                          std::string* detail) {
+    if (modelDir.empty()) return std::nullopt;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(modelDir, ec)) return std::nullopt;
+    ModelSpec spec;
+    std::string err;
+    if (!aila::modelspec::load_from_dir(modelDir.u8string(), spec, &err)) {
+        if (detail) *detail = err;
+        return std::nullopt;
+    }
+    switch (spec.family) {
+        case ModelFamily::Qwen3Dense:
+            if (spec.is_bitsandbytes_4bit()) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
+                return std::string("qwen3_nf4");
+            }
+            if (detail) *detail = "Qwen3 dense BF16 has no shared-model server backend yet";
+            return std::nullopt;
+        case ModelFamily::Qwen35Hybrid: {
+            const bool nf4 = spec.is_bitsandbytes_4bit();
+            if (detail) {
+                *detail = "model_type=" + spec.model_type +
+                          (nf4 ? ", bnb_nf4" : ", bf16") +
+                          (spec.has_vision() ? ", vision" : "");
+            }
+            return std::string(nf4 ? "qwen35_nf4" : "qwen35_bf16");
+        }
+        case ModelFamily::Qwen4Exp:
+            if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
+            return std::string("qwen4exp_nf4");
+        case ModelFamily::Qwen3ASR:
+            if (detail) *detail = "model_type=" + spec.model_type;
+            return std::string("qwen3_asr");
+        case ModelFamily::Qwen3ForceAligner:
+            if (detail) *detail = "model_type=" + spec.model_type;
+            return std::string("qwen3_forced_aligner");
+        case ModelFamily::Qwen3TTS:
+            if (detail) *detail = "model_type=" + spec.model_type;
+            return std::string("qwen3_tts");
+        case ModelFamily::Yolo26:
+            if (detail) *detail = "yolo26";
+            return std::string("yolo26");
+        default:
+            if (detail) *detail = "unsupported model family: " + spec.model_type;
+            return std::nullopt;
     }
 }
 

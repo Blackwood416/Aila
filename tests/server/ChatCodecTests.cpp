@@ -1745,6 +1745,61 @@ void MoveAndConstruction() {
     auto noPrompt = prepared; noPrompt.promptIds.clear();
     ExpectError([&] { ChatOutput output(Identity(), noPrompt); }, 500, "invalid_server_configuration");
 }
+
+void VisionChatPrepareAndFinalize(const Fixture& fixture) {
+    auto visionSettings = fixture.settings;
+    visionSettings.family = ModelFamily::Qwen35Hybrid;
+    visionSettings.allowVision = true;
+
+    // 1x1 PNG encoded as base64 data URI
+    const std::string dataUri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    Json::Value body = Request();
+    body["messages"][0]["content"] = Json::arrayValue;
+    Json::Value imgPart(Json::objectValue);
+    imgPart["type"] = "image_url";
+    imgPart["image_url"]["url"] = dataUri;
+    imgPart["image_url"]["detail"] = "auto";
+    Json::Value txtPart(Json::objectValue);
+    txtPart["type"] = "text";
+    txtPart["text"] = "What is this?";
+    body["messages"][0]["content"].append(imgPart);
+    body["messages"][0]["content"].append(txtPart);
+
+    auto prepared = PrepareChat(Serialize(body), fixture.hybrid, visionSettings);
+    Expect(prepared.images.size() == 1 && prepared.images[0].ext == ".png" && !prepared.images[0].bytes.empty(),
+           "Vision image was not extracted");
+    Expect(prepared.promptIds.empty() && !prepared.renderedPromptTemplate.empty(),
+           "Vision prompt should defer tokenization until FinalizeVisionChat");
+
+    FinalizeVisionChat(prepared, {4}, fixture.hybrid, visionSettings);
+    Expect(!prepared.promptIds.empty() && prepared.renderedPromptTemplate.empty(),
+           "FinalizeVisionChat did not produce promptIds");
+
+    // Reject remote HTTP URLs (SSRF guard)
+    auto ssrf = body;
+    ssrf["messages"][0]["content"][0]["image_url"]["url"] = "https://example.com/a.png";
+    ExpectError([&] { PrepareChat(Serialize(ssrf), fixture.hybrid, visionSettings); },
+                400, "invalid_parameter", "messages[0].content[0].image_url.url");
+
+    // Reject invalid base64
+    auto badB64 = body;
+    badB64["messages"][0]["content"][0]["image_url"]["url"] = "data:image/jpeg;base64,@@@not_base64@@@";
+    ExpectError([&] { PrepareChat(Serialize(badB64), fixture.hybrid, visionSettings); },
+                400, "invalid_parameter", "messages[0].content[0].image_url.url");
+
+    // Reject images in system role
+    auto sysImg = body;
+    sysImg["messages"][0]["role"] = "system";
+    ExpectError([&] { PrepareChat(Serialize(sysImg), fixture.hybrid, visionSettings); },
+                400, "invalid_parameter", "messages[0].content[0]");
+
+    // Text-only request exceeding maxBodyBytes must still get 413 even when allowVision=true
+    auto bigText = Request();
+    bigText["messages"][0]["content"] = std::string(visionSettings.maxBodyBytes + 128, 'a');
+    ExpectError([&] { PrepareChat(Serialize(bigText), fixture.hybrid, visionSettings); },
+                413, "request_too_large");
+}
 } // namespace
 
 int main() {
@@ -1788,7 +1843,8 @@ int main() {
             {"remote and local failures", RemoteAndLocalFailures},
             {"completion summary validation", InvalidCompletionSummaries},
             {"empty output, length, and idempotence", EmptyLengthAndIdempotence},
-            {"move and construction invariants", MoveAndConstruction}
+            {"move and construction invariants", MoveAndConstruction},
+            {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

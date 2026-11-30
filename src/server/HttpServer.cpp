@@ -363,6 +363,12 @@ public:
         chat.maxContextTokens = model ? model->Info().maxSequenceLength : options.contextTokens;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(options.prefillChunkSize, chat.maxPromptTokens);
+        bool hasVision = false;
+        if (model) {
+            const auto& caps = model->Info().capabilities;
+            hasVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
+        }
+        chat.allowVision = hasVision;
         maxNewTokensCeiling = newCeiling;
     }
 
@@ -669,7 +675,8 @@ public:
         if (!request->getHeader("content-encoding").empty() && request->getHeader("content-encoding") != "identity")
             throw ApiError(415, "unsupported_content_encoding", "Compressed request bodies are not supported");
         const auto snap = SnapshotConfig();
-        if (request->body().size() > snap.options.maxBodyBytes)
+        const size_t bodyLimit = snap.chat.allowVision ? (32ULL * 1024ULL * 1024ULL) : snap.options.maxBodyBytes;
+        if (request->body().size() > bodyLimit)
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
         identity.id = "chatcmpl-" + client->Snapshot().epoch.substr(0, 12) + "-" + std::to_string(++nextId);
@@ -859,6 +866,7 @@ public:
         value["port"] = Json::UInt(options.port);
         value["log_level"] = options.logLevel;
         value["modalities"]["llm"] = static_cast<bool>(snapModel);
+        value["modalities"]["vision"] = chat.allowVision;
         value["modalities"]["asr"] = static_cast<bool>(snapAsr);
         value["modalities"]["align"] = static_cast<bool>(snapAlign);
         value["modalities"]["tts"] = static_cast<bool>(snapTts);
@@ -1264,12 +1272,13 @@ void RequestRun::Execute() noexcept {
     std::string outcome = "failed";
     std::string finishReason;
     std::string errorReason;
+    bool hasVisionRequest = false;
     auto releaseInference = [&] {
         // Release stays on the request job, never the HTTP loop. Publish the
         // reusable session before the terminal tells the agent to continue.
         if (request) { request->Release(); request.reset(); }
-        if (session && service && service->options.reuseSessions && outcome == "completed" &&
-            !cancelled.load() && !ioFailed.load()) {
+        if (session && service && service->options.reuseSessions && !hasVisionRequest &&
+            outcome == "completed" && !cancelled.load() && !ioFailed.load()) {
             try {
                 const auto state = session->Query(2s);
                 const bool keep = !state.busy && state.contextLength &&
@@ -1287,47 +1296,65 @@ void RequestRun::Execute() noexcept {
         if (session) { session->Release(); session.reset(); }
         inferenceDone.store(true);
     };
+    struct ScopedVisionTempFiles {
+        std::vector<std::filesystem::path> paths;
+        std::vector<std::string> utf8Paths;
+        void Cleanup() noexcept {
+            for (const auto& p : paths) {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+            paths.clear();
+            utf8Paths.clear();
+        }
+        ~ScopedVisionTempFiles() { Cleanup(); }
+    };
     try {
         if (!service || !Alive()) throw ApiError(503, "server_stopping", "Request cancelled before preparation");
         const auto configSnap = service->SnapshotConfig();
         auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
-        const size_t totalPromptTokens = prepared.promptIds.size();
-        if (service->options.reuseSessions) {
-            completedTokens = prepared.promptIds;
-            completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
-        }
+        hasVisionRequest = !prepared.images.empty();
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
         const auto createDeadline = std::min(deadline, Clock::now() + 2s);
         while (!session && Alive()) {
             try {
                 const auto budget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
-                auto cached = service->TakeSession(prepared.promptIds);
-                session = std::move(cached.session);
-                if (session) {
-                    lcpTokens = cached.commonPrefix;
-                    if (cached.commonPrefix == 0) {
+                if (hasVisionRequest) {
+                    auto cached = service->TakeSession({});
+                    session = std::move(cached.session);
+                    if (session) {
                         session->Reset(budget);
-                        cachedPromptTokens = 0;
-                    } else if (cached.commonPrefix == cached.cachedTokens) {
-                        cachedPromptTokens = cached.commonPrefix;
-                        truncRestored = cached.commonPrefix;
-                    } else {
-                        const auto truncated = session->Truncate(static_cast<uint32_t>(cached.commonPrefix), budget);
-                        size_t restored = 0;
-                        if (truncated.contextLength && *truncated.contextLength <= cached.commonPrefix) {
-                            restored = *truncated.contextLength;
-                        } else {
+                    }
+                    cachedPromptTokens = 0;
+                } else {
+                    auto cached = service->TakeSession(prepared.promptIds);
+                    session = std::move(cached.session);
+                    if (session) {
+                        lcpTokens = cached.commonPrefix;
+                        if (cached.commonPrefix == 0) {
                             session->Reset(budget);
+                            cachedPromptTokens = 0;
+                        } else if (cached.commonPrefix == cached.cachedTokens) {
+                            cachedPromptTokens = cached.commonPrefix;
+                            truncRestored = cached.commonPrefix;
+                        } else {
+                            const auto truncated = session->Truncate(static_cast<uint32_t>(cached.commonPrefix), budget);
+                            size_t restored = 0;
+                            if (truncated.contextLength && *truncated.contextLength <= cached.commonPrefix) {
+                                restored = *truncated.contextLength;
+                            } else {
+                                session->Reset(budget);
+                            }
+                            if (prefix_diag_enabled()) {
+                                AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
+                                    cached.cachedTokens, cached.commonPrefix, restored);
+                            }
+                            cachedPromptTokens = restored;
+                            truncRestored = restored;
                         }
-                        if (prefix_diag_enabled()) {
-                            AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
-                                cached.cachedTokens, cached.commonPrefix, restored);
-                        }
-                        cachedPromptTokens = restored;
-                        truncRestored = restored;
                     }
                 }
                 if (!session) session = service->model->CreateSession(budget);
@@ -1339,9 +1366,54 @@ void RequestRun::Execute() noexcept {
             }
         }
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
+        if (hasVisionRequest) {
+            ScopedVisionTempFiles tempFiles;
+            static std::atomic<uint64_t> sVisionTmpSeq{0};
+            const auto tmpDir = std::filesystem::temp_directory_path();
+            const DWORD pid = GetCurrentProcessId();
+            tempFiles.paths.reserve(prepared.images.size());
+            tempFiles.utf8Paths.reserve(prepared.images.size());
+            for (size_t i = 0; i < prepared.images.size(); ++i) {
+                auto& img = prepared.images[i];
+                const uint64_t seq = ++sVisionTmpSeq;
+                const auto filePath = tmpDir / ("aila_vchat_" + std::to_string(pid) + "_" +
+                                                std::to_string(seq) + img.ext);
+                std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
+                if (!ofs.is_open()) {
+                    throw ApiError(500, "vision_temp_file_failed", "Could not stage image for vision encoder");
+                }
+                ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()));
+                ofs.close();
+                if (!ofs) {
+                    throw ApiError(500, "vision_temp_file_failed", "Could not write staged image for vision encoder");
+                }
+                img.bytes.clear();
+                img.bytes.shrink_to_fit();
+                tempFiles.paths.push_back(filePath);
+                tempFiles.utf8Paths.push_back(filePath.u8string());
+            }
+            const auto encodeBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            const auto encoded = session->EncodeVision(tempFiles.utf8Paths, encodeBudget);
+            tempFiles.Cleanup();
+            std::vector<uint32_t> tokenCounts;
+            tokenCounts.reserve(encoded.segments.size());
+            for (const auto& seg : encoded.segments) {
+                tokenCounts.push_back(seg.tokenCount);
+            }
+            FinalizeVisionChat(prepared, tokenCounts, *service->tokenizer, configSnap.chat);
+            if (!Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before vision apply");
+            const auto applyBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            session->ApplyVision(prepared.promptIds, applyBudget);
+        }
+        const size_t totalPromptTokens = prepared.promptIds.size();
+        if (service->options.reuseSessions && !hasVisionRequest) {
+            completedTokens = prepared.promptIds;
+            completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
+        }
         DefaultServerLog().Info("http",
             "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
             " stream=" + (streaming ? "true" : "false") +
+            " images=" + std::to_string(prepared.images.size()) +
             " prompt_tokens=" + std::to_string(totalPromptTokens) +
             " cached_tokens=" + std::to_string(cachedPromptTokens) +
             " lcp=" + std::to_string(lcpTokens) +
@@ -1376,7 +1448,7 @@ void RequestRun::Execute() noexcept {
                 else SendJson(std::move(completion.json), completion.httpStatus);
                 break;
             }
-            if (service->options.reuseSessions) completedTokens.push_back(next.event->tokenId);
+            if (service->options.reuseSessions && !hasVisionRequest) completedTokens.push_back(next.event->tokenId);
             auto frames = output->PushText(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming && !OfferAll(std::move(frames))) break;
         }
@@ -1978,6 +2050,7 @@ int RunHttpServer(const ServerOptions& options,
             item["created"] = Json::Int64(0); item["owned_by"] = "aila";
             item["context_length"] = snap.chat.maxContextTokens;
             item["max_completion_tokens"] = snap.chat.maxNewTokens;
+            item["vision"] = snap.chat.allowVision;
             value["data"].append(std::move(item));
         }
         if (service->asrWorker) {
@@ -2475,6 +2548,9 @@ int RunHttpServer(const ServerOptions& options,
                         clientOptions.requiredCapabilities.end()) clientOptions.requiredCapabilities.emplace_back(llmCapability);
                     clientOptions.requiredCapabilities.emplace_back("allocation_limits_v1");
                     if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
+                    if (options.backend == "qwen35_nf4" || options.backend == "qwen35_bf16") {
+                        clientOptions.requiredCapabilities.emplace_back("vision_chat_v1");
+                    }
                     if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
 
                     DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string());

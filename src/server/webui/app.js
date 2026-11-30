@@ -69,7 +69,8 @@
     healthTimer: null,
     lastHealth: null,
     healthReachable: false,
-    modalities: { llm: true, asr: false, align: false, tts: false, yolo: false },
+    modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
+    pendingImages: [], // [{ dataUrl, name }]
     autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
@@ -218,6 +219,19 @@
   function saveState() {
     try {
       localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(state.sessions));
+    } catch {
+      // QuotaExceeded fallback: persist sessions without inline base64 images.
+      try {
+        const compact = state.sessions.map((s) => ({
+          ...s,
+          messages: Array.isArray(s.messages)
+            ? s.messages.map((m) => (m && m.images ? { ...m, images: undefined } : m))
+            : [],
+        }));
+        localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(compact));
+      } catch { /* ignore storage quota errors */ }
+    }
+    try {
       localStorage.setItem(STORAGE_ACTIVE, state.activeId || '');
       localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(state.settings));
       localStorage.setItem(STORAGE_VIEW, state.viewMode);
@@ -702,8 +716,14 @@
       el.className = 'msg ' + (msg.role === 'user' ? 'msg-user' : 'msg-assistant');
       el.dataset.idx = String(idx);
       if (msg.role === 'user') {
+        let imgsHtml = '';
+        if (Array.isArray(msg.images) && msg.images.length) {
+          imgsHtml = '<div class="msg-images">' +
+            msg.images.map((src) => '<img class="msg-img-thumb" src="' + esc(src) + '" alt="image" />').join('') +
+            '</div>';
+        }
         el.innerHTML =
-          '<div class="msg-bubble">' + esc(msg.content) + '</div>' +
+          '<div class="msg-bubble">' + imgsHtml + esc(msg.content) + '</div>' +
           '<div class="msg-footer">' +
           (!sessionStreaming
             ? '<button class="btn btn-ghost btn-xs copy-msg-btn" type="button" data-idx="' + idx + '">' + esc(t('copy')) + '</button>' +
@@ -1251,9 +1271,36 @@
     const apiMessages = [];
     const sys = (state.settings.systemPrompt || '').trim();
     if (sys) apiMessages.push({ role: 'system', content: sys });
-    for (const m of messages) {
+    const allowVision = Boolean(state.modalities && state.modalities.vision);
+    // Keep at most 8 images total across history (most recent first) to respect server limit.
+    let remainingImgSlots = 8;
+    const includeImageMask = new Array(messages.length).fill(0);
+    if (allowVision) {
+      for (let i = messages.length - 1; i >= 0 && remainingImgSlots > 0; i--) {
+        const m = messages[i];
+        if (m && m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+          const take = Math.min(remainingImgSlots, m.images.length);
+          includeImageMask[i] = take;
+          remainingImgSlots -= take;
+        }
+      }
+    }
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
       if (m.role === 'user' || m.role === 'assistant') {
-        apiMessages.push({ role: m.role, content: String(m.content || '') });
+        const takeImgs = includeImageMask[i] || 0;
+        if (m.role === 'user' && takeImgs > 0 && Array.isArray(m.images) && m.images.length) {
+          const parts = [];
+          const startIdx = m.images.length - takeImgs;
+          for (let j = startIdx; j < m.images.length; j++) {
+            parts.push({ type: 'image_url', image_url: { url: m.images[j] } });
+          }
+          const txt = String(m.content || '');
+          if (txt) parts.push({ type: 'text', text: txt });
+          apiMessages.push({ role: 'user', content: parts });
+        } else {
+          apiMessages.push({ role: m.role, content: String(m.content || '') });
+        }
       }
     }
     const payload = {
@@ -1508,13 +1555,17 @@
     }
   }
 
-  async function sendToSession(session, rawText) {
-    const text = String(rawText || '').trim();
-    if (!text || !session || isSessionStreaming(session.id)) return;
+  async function sendToSession(session, rawText, images) {
+    const imgs = Array.isArray(images) ? images.filter(Boolean) : [];
+    let text = String(rawText || '').trim();
+    if (!text && imgs.length) text = t('vlImageFallbackPrompt');
+    if ((!text && !imgs.length) || !session || isSessionStreaming(session.id)) return;
     if (isDefaultTitle(session.title) && session.messages.length === 0) {
       session.title = text.replace(/\s+/g, ' ').slice(0, 36) + (text.length > 36 ? '...' : '');
     }
-    session.messages.push({ id: uid(), role: 'user', content: text });
+    const userMsg = { id: uid(), role: 'user', content: text };
+    if (imgs.length) userMsg.images = imgs;
+    session.messages.push(userMsg);
     saveState();
     await streamAssistantResponse(session);
   }
@@ -1524,7 +1575,10 @@
     const session = ensureSession();
     if (isSessionStreaming(session.id)) return;
     const text = (overrideText !== undefined ? overrideText : $('prompt-input').value).trim();
-    if (!text) return;
+    const attached = overrideText === undefined && state.modalities && state.modalities.vision
+      ? state.pendingImages.map((item) => item.dataUrl)
+      : [];
+    if (!text && !attached.length) return;
 
     if (state.editIndex !== null) {
       session.messages = session.messages.slice(0, state.editIndex);
@@ -1533,8 +1587,12 @@
     if (overrideText === undefined) {
       $('prompt-input').value = '';
       autoResizeInput();
+      if (state.pendingImages.length) {
+        state.pendingImages = [];
+        renderPendingImages();
+      }
     }
-    await sendToSession(session, text);
+    await sendToSession(session, text, attached);
   }
 
   async function broadcastToGrid() {
@@ -1700,6 +1758,103 @@
     return { turns, chars };
   }
 
+  function readImageFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !String(file.type || '').startsWith('image/')) {
+        reject(new Error(t('vlBadImageErr')));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error(t('vlBadImageErr')));
+      reader.onload = () => {
+        const rawUrl = String(reader.result || '');
+        const img = new Image();
+        img.onerror = () => resolve(rawUrl);
+        img.onload = () => {
+          const maxSide = 1024;
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (!w || !h) { resolve(rawUrl); return; }
+          if (w <= maxSide && h <= maxSide && file.size <= 512 * 1024) {
+            resolve(rawUrl);
+            return;
+          }
+          if (w > maxSide || h > maxSide) {
+            const scale = maxSide / Math.max(w, h);
+            w = Math.max(1, Math.round(w * scale));
+            h = Math.max(1, Math.round(h * scale));
+          }
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL('image/jpeg', 0.88));
+          } catch {
+            resolve(rawUrl);
+          }
+        };
+        img.src = rawUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderPendingImages() {
+    const strip = $('composer-images');
+    if (!strip) return;
+    const show = Boolean(state.modalities && state.modalities.vision && !isMediaOnlyMode() && state.pendingImages.length);
+    strip.classList.toggle('hidden', !show);
+    if (!show) {
+      strip.innerHTML = '';
+      return;
+    }
+    strip.innerHTML = state.pendingImages.map((item, idx) =>
+      '<div class="composer-img-chip">' +
+      '<img src="' + esc(item.dataUrl) + '" alt="' + esc(item.name || 'image') + '" />' +
+      '<button class="composer-img-remove" type="button" data-img-idx="' + idx + '" aria-label="Remove">&times;</button>' +
+      '</div>'
+    ).join('');
+  }
+
+  async function addPendingImageFiles(files) {
+    if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
+    const list = Array.from(files || []).filter((f) => f && String(f.type || '').startsWith('image/'));
+    if (!list.length) return;
+    let added = 0;
+    for (const file of list) {
+      if (state.pendingImages.length >= 8) {
+        showToast(t('vlMaxImagesErr'), 'warn');
+        break;
+      }
+      try {
+        const dataUrl = await readImageFileAsDataUrl(file);
+        state.pendingImages.push({ dataUrl, name: file.name || 'image' });
+        added++;
+      } catch {
+        showToast(t('vlBadImageErr'), 'err');
+      }
+    }
+    if (added > 0) {
+      renderPendingImages();
+      showToast(t('vlImageAdded', { count: added }), 'ok', 1800);
+    }
+  }
+
+  function updateComposerVisionUi() {
+    const mediaOnly = isMediaOnlyMode();
+    const hasVision = Boolean(state.modalities && state.modalities.vision && !mediaOnly);
+    const badge = $('vision-badge');
+    if (badge) badge.classList.toggle('hidden', !hasVision);
+    const btn = $('attach-img-btn');
+    if (btn) {
+      btn.classList.toggle('hidden', !hasVision);
+      btn.disabled = !hasVision;
+    }
+    renderPendingImages();
+  }
+
   function updateComposerMicUi() {
     const btn = $('mic-btn');
     if (!btn) return;
@@ -1834,6 +1989,7 @@
           batch: state.server.maxDecodeBatchSize,
         });
     updateEmptyStateModalities();
+    updateComposerVisionUi();
     updateComposerMicUi();
     updateSendModeUi();
     const concInfo = $('concurrent-server-info');
@@ -1953,6 +2109,7 @@
       if (data.modalities) {
         state.modalities = {
           llm: Boolean(data.modalities.llm),
+          vision: Boolean(data.modalities.vision),
           asr: Boolean(data.modalities.asr),
           align: Boolean(data.modalities.align),
           tts: Boolean(data.modalities.tts),
@@ -2624,6 +2781,7 @@
       '<li>' + esc(t('apiCompatThinking')) + '</li>' +
       '<li>' + esc(t('apiCompatSampling')) + '</li>' +
       '<li>' + esc(t('apiCompatLimits', { maxGen: state.server.maxCompletionTokens, ctx: state.server.contextLength })) + '</li>' +
+      (state.modalities && state.modalities.vision ? '<li>' + esc(t('apiCompatVision')) + '</li>' : '') +
       '<li>' + esc(t('apiCompatStrict')) + '</li>' +
       '</ul>' +
       '</section>';
@@ -3122,10 +3280,77 @@
     });
 
     $('chat-messages').addEventListener('click', async (e) => {
+      const thumb = e.target.closest('.msg-img-thumb');
+      if (thumb && thumb.src) {
+        window.open(thumb.src, '_blank', 'noopener');
+        return;
+      }
       const session = getActiveSession();
       if (await handleMessageClick(e, session)) return;
       const editBtn = e.target.closest('.edit-msg-btn');
       if (editBtn) { setEditMode(Number(editBtn.dataset.idx)); }
+    });
+
+    if ($('attach-img-btn') && $('chat-img-file')) {
+      $('attach-img-btn').addEventListener('click', () => $('chat-img-file').click());
+      $('chat-img-file').addEventListener('change', async (e) => {
+        try {
+          if (e.target.files && e.target.files.length) {
+            await addPendingImageFiles(e.target.files);
+          }
+        } finally {
+          e.target.value = '';
+        }
+      });
+    }
+    if ($('composer-images')) {
+      $('composer-images').addEventListener('click', (e) => {
+        const rm = e.target.closest('.composer-img-remove');
+        if (!rm) return;
+        const idx = Number(rm.dataset.imgIdx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.pendingImages.length) {
+          state.pendingImages.splice(idx, 1);
+          renderPendingImages();
+        }
+      });
+    }
+    const composerBox = document.querySelector('.composer');
+    if (composerBox) {
+      composerBox.addEventListener('dragover', (e) => {
+        if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
+        e.preventDefault();
+        composerBox.classList.add('is-dragover');
+      });
+      composerBox.addEventListener('dragleave', () => {
+        composerBox.classList.remove('is-dragover');
+      });
+      composerBox.addEventListener('drop', async (e) => {
+        composerBox.classList.remove('is-dragover');
+        if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) {
+          e.preventDefault();
+          await addPendingImageFiles(files);
+        }
+      });
+    }
+    document.addEventListener('paste', async (e) => {
+      if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
+      const mediaModal = $('media-modal');
+      if (mediaModal && !mediaModal.classList.contains('hidden')) return;
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const item of items) {
+        if (item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) {
+        e.preventDefault();
+        await addPendingImageFiles(files);
+      }
     });
 
     $('empty-state').addEventListener('click', (e) => {

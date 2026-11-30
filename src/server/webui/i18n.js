@@ -510,6 +510,13 @@
       errNetworkHint: 'Check that AilaServer is still running (Health pill), or bypass system/TUN proxy rules for 127.0.0.1.',
       errUnknownSummary: 'Request failed',
       errUnknownHint: 'Open Logs or Health Monitor for detailed diagnostics.',
+      visionBadge: 'VL',
+      attachImgTitle: 'Attach image(s) for Vision Chat (click, drag & drop, or Ctrl+V paste)',
+      vlMaxImagesErr: 'At most 8 images can be attached per message',
+      vlImageAdded: 'Attached {count} image(s)',
+      vlImageFallbackPrompt: 'Describe this image.',
+      vlBadImageErr: 'Could not read image file',
+      apiCompatVision: 'Vision Chat (VL): user messages accept OpenAI image_url (data:image/...;base64,...) parts (up to 8 images).',
     },
     zh: {
       pageTitle: 'Aila 推理工作台',
@@ -1017,6 +1024,13 @@
       errNetworkHint: '请确认 AilaServer 正在运行（查看顶部健康状态），若本机开启了代理/TUN，请确保 127.0.0.1 走直连。',
       errUnknownSummary: '请求执行失败',
       errUnknownHint: '可打开「运行日志」或「健康监控」查看详细诊断信息。',
+      visionBadge: '视觉',
+      attachImgTitle: '添加图片进行视觉对话（支持点击、拖拽或 Ctrl+V 粘贴）',
+      vlMaxImagesErr: '单条消息最多附加 8 张图片',
+      vlImageAdded: '已添加 {count} 张图片',
+      vlImageFallbackPrompt: '请描述这张图片。',
+      vlBadImageErr: '无法读取图片文件',
+      apiCompatVision: '视觉对话 (VL)：user 消息支持 OpenAI image_url (data:image/...;base64,...) 多模态内容（最多 8 张图）。',
     },
   };
 

@@ -16,6 +16,7 @@
 #include "utils/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
+#include "vision/Qwen35VisionEncoder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -133,6 +134,9 @@ struct LoadedModelState {
     uint64_t traceModelId = 0;
     std::unique_ptr<ModelWeights> weights;
     std::unique_ptr<IModelBackend> backend;
+    std::unique_ptr<aila::vision::Qwen35VisionEncoder> visionEncoder;
+    bool visionEnabled = false;
+    int visionImageTokenId = -1;
     std::unique_ptr<ExecutionWorkspace> workspace;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp;
 
@@ -143,6 +147,7 @@ struct LoadedModelState {
         device->DrainNoThrow();
         workspace.reset();
         mtp.reset();
+        visionEncoder.reset();
         backend.reset();
         weights.reset();
         if (registeredModel) --device->loadedModels;
@@ -257,10 +262,195 @@ public:
         std::lock_guard<std::mutex> lock(model->device->mutex);
         model->device->CheckUsable();
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
+        ClearPendingVision();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (mtpState) { mtpState->length = 0; mtpState->valid = true; }
         stage.Complete();
         model->device->CheckUsable();
+    }
+
+    VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
+        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend>) {
+            (void)imagePaths;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
+        } else {
+            auto& device = *model->device;
+            std::lock_guard<std::mutex> lock(device.mutex);
+            device.CheckUsable();
+            if (!model->visionEnabled || !model->visionEncoder || !model->visionEncoder->ready() ||
+                model->visionImageTokenId < 0) {
+                throw Error(ErrorCode::UnsupportedModel, "Loaded model does not have an active vision encoder");
+            }
+            const int hiddenSize = model->visionEncoder->out_hidden_size();
+            if (hiddenSize <= 0) {
+                throw Error(ErrorCode::RuntimeFault, "Vision encoder reported invalid output hidden size");
+            }
+            std::vector<VisionSegmentMeta> segments;
+            segments.reserve(imagePaths.size());
+            std::vector<sycl::ext::oneapi::bfloat16> flatEmbeddings;
+            try {
+                for (const auto& path : imagePaths) {
+                    aila::vision::VisionEncodeResult encoded;
+                    std::string err;
+                    if (!model->visionEncoder->encode_image(path, encoded, &err)) {
+                        throw Error(ErrorCode::InvalidArgument,
+                                    err.empty() ? "Failed to encode vision image" : err);
+                    }
+                    if (encoded.token_count <= 0 ||
+                        encoded.embeddings.size() !=
+                            static_cast<size_t>(encoded.token_count) * static_cast<size_t>(hiddenSize)) {
+                        throw Error(ErrorCode::RuntimeFault,
+                                    "Vision encoder returned mismatched token/embedding dimensions");
+                    }
+                    segments.push_back({
+                        encoded.token_count,
+                        std::max(1, encoded.llm_grid_t),
+                        std::max(1, encoded.llm_grid_h),
+                        std::max(1, encoded.llm_grid_w),
+                    });
+                    flatEmbeddings.insert(flatEmbeddings.end(),
+                                          encoded.embeddings.begin(),
+                                          encoded.embeddings.end());
+                }
+                device.context.synchronize();
+            } catch (const Error&) {
+                throw;
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                device.DrainNoThrow();
+                device.CheckUsable();
+                throw Error(ErrorCode::ResourceLimit, error.what());
+            } catch (const sycl::exception& error) {
+                device.RecordFaultNoThrow(error.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (const aurex::AurexException& error) {
+                device.RecordFaultNoThrow(error.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (const std::exception& error) {
+                throw Error(ErrorCode::InvalidArgument, error.what());
+            }
+            pendingVisionSegments = segments;
+            pendingVisionEmbeddings = std::move(flatEmbeddings);
+            pendingVisionHiddenSize = hiddenSize;
+            device.CheckUsable();
+            return {model->visionImageTokenId, std::move(segments)};
+        }
+    }
+
+    void ApplyVisionPrompt(const std::vector<int>& promptIds) override {
+        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend>) {
+            (void)promptIds;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
+        } else {
+            auto& device = *model->device;
+            std::lock_guard<std::mutex> lock(device.mutex);
+            device.CheckUsable();
+            if (!model->visionEnabled || model->visionImageTokenId < 0) {
+                throw Error(ErrorCode::UnsupportedModel, "Loaded model does not have an active vision encoder");
+            }
+            if (cache->CurrentLength() != 0) {
+                throw Error(ErrorCode::InvalidArgument, "Vision prompt requires an empty session context");
+            }
+            if (pendingVisionSegments.empty() || pendingVisionEmbeddings.empty() || pendingVisionHiddenSize <= 0) {
+                throw Error(ErrorCode::InvalidArgument, "No encoded vision images pending for this session");
+            }
+            size_t totalVisionTokens = 0;
+            for (const auto& seg : pendingVisionSegments) {
+                totalVisionTokens += static_cast<size_t>(seg.tokenCount);
+            }
+            const int imagePadId = model->visionImageTokenId;
+            std::vector<int> imagePositions;
+            imagePositions.reserve(totalVisionTokens);
+            for (size_t i = 0; i < promptIds.size(); ++i) {
+                if (promptIds[i] == imagePadId) {
+                    imagePositions.push_back(static_cast<int>(i));
+                }
+            }
+            if (imagePositions.size() != totalVisionTokens) {
+                throw Error(ErrorCode::InvalidArgument,
+                            "Mismatch between rendered image tokens and encoded vision tokens");
+            }
+
+            std::vector<int> posT(promptIds.size(), 0);
+            std::vector<int> posH(promptIds.size(), 0);
+            std::vector<int> posW(promptIds.size(), 0);
+            size_t nextSegment = 0;
+            int currentPos = 0;
+            for (size_t i = 0; i < promptIds.size();) {
+                if (promptIds[i] != imagePadId) {
+                    size_t j = i + 1;
+                    while (j < promptIds.size() && promptIds[j] != imagePadId) ++j;
+                    for (size_t k = i; k < j; ++k) {
+                        const int textPos = currentPos + static_cast<int>(k - i);
+                        posT[k] = textPos;
+                        posH[k] = textPos;
+                        posW[k] = textPos;
+                    }
+                    currentPos += static_cast<int>(j - i);
+                    i = j;
+                    continue;
+                }
+                size_t j = i + 1;
+                while (j < promptIds.size() && promptIds[j] == imagePadId) ++j;
+                if (nextSegment >= pendingVisionSegments.size()) {
+                    throw Error(ErrorCode::InvalidArgument,
+                                "Missing multimodal segment metadata for image tokens");
+                }
+                const auto& seg = pendingVisionSegments[nextSegment++];
+                const int seqLen = static_cast<int>(j - i);
+                const int gridT = std::max(1, seg.gridT);
+                const int gridH = std::max(1, seg.gridH);
+                const int gridW = std::max(1, seg.gridW);
+                if (seqLen != seg.tokenCount || gridT * gridH * gridW != seqLen) {
+                    throw Error(ErrorCode::InvalidArgument,
+                                "Vision grid metadata does not match rendered image token count");
+                }
+                size_t outIdx = i;
+                for (int t = 0; t < gridT; ++t) {
+                    for (int h = 0; h < gridH; ++h) {
+                        for (int w = 0; w < gridW; ++w) {
+                            posT[outIdx] = currentPos + t;
+                            posH[outIdx] = currentPos + h;
+                            posW[outIdx] = currentPos + w;
+                            ++outIdx;
+                        }
+                    }
+                }
+                currentPos += std::max({gridT, gridH, gridW});
+                i = j;
+            }
+            if (nextSegment != pendingVisionSegments.size()) {
+                throw Error(ErrorCode::InvalidArgument,
+                            "Not all encoded vision segments were placed in the prompt");
+            }
+            int maxPos = 0;
+            for (size_t i = 0; i < promptIds.size(); ++i) {
+                maxPos = std::max(maxPos, std::max({posT[i], posH[i], posW[i]}));
+            }
+            const int textPosDelta = maxPos + 1 - static_cast<int>(promptIds.size());
+            try {
+                ModelBackend().SetEmbeddingOverrides(*cache, imagePositions,
+                                                     pendingVisionEmbeddings, pendingVisionHiddenSize);
+                ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                ModelBackend().ClearEmbeddingOverrides(*cache);
+                ModelBackend().ClearMropePositions(*cache);
+                device.DrainNoThrow();
+                device.CheckUsable();
+                throw Error(ErrorCode::ResourceLimit, error.what());
+            } catch (const std::exception& error) {
+                device.RecordFaultNoThrow(error.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown vision prompt application failure");
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
+            ClearPendingVision();
+            device.CheckUsable();
+        }
     }
 
     int Truncate(int length) override {
@@ -700,10 +890,19 @@ private:
         }
     }
 
+    void ClearPendingVision() noexcept {
+        pendingVisionSegments.clear();
+        pendingVisionEmbeddings.clear();
+        pendingVisionHiddenSize = 0;
+    }
+
     std::shared_ptr<LoadedModelState> model;
     uint64_t traceSessionId = 0;
     std::unique_ptr<typename Backend::Session> cache;
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtpState;
+    std::vector<VisionSegmentMeta> pendingVisionSegments;
+    std::vector<sycl::ext::oneapi::bfloat16> pendingVisionEmbeddings;
+    int pendingVisionHiddenSize = 0;
 };
 
 } // namespace detail
@@ -929,6 +1128,30 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
         }
+        if (hybrid && spec.vision.enabled) {
+            auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+            std::string visionErr;
+            try {
+                if (visionEnc->load(context, *loaded->weights, spec, modelDirectory, &visionErr) &&
+                    visionEnc->ready() && spec.vision.image_token_id >= 0) {
+                    loaded->visionEncoder = std::move(visionEnc);
+                    loaded->visionEnabled = true;
+                    loaded->visionImageTokenId = spec.vision.image_token_id;
+                    AILA_LOG_INFO("[LoadedModel] Qwen3.5 vision encoder ready (out_hidden=%d image_token_id=%d)",
+                                  loaded->visionEncoder->out_hidden_size(), loaded->visionImageTokenId);
+                } else {
+                    AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder unavailable, continuing text-only: %s",
+                                  visionErr.empty() ? "invalid vision config" : visionErr.c_str());
+                }
+            } catch (const sycl::exception&) {
+                throw;
+            } catch (const aurex::AurexException&) {
+                throw;
+            } catch (const std::exception& visionEx) {
+                AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder load failed, continuing text-only: %s",
+                              visionEx.what());
+            }
+        }
         if (qwen4exp) {
             const size_t kvElementBytes =
                 (quantizedCache && aila::env::kv_quant_format_is_int8()) ? 1 : 2;
@@ -1143,6 +1366,8 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
 
 int LoadedModel::VocabSize() const noexcept { return state->vocabSize; }
 int LoadedModel::MaxSequenceLength() const noexcept { return state->options.maxSequenceLength; }
+bool LoadedModel::VisionEnabled() const noexcept { return state->visionEnabled; }
+int LoadedModel::VisionImageTokenId() const noexcept { return state->visionImageTokenId; }
 size_t LoadedModel::SessionReservationBytes() const noexcept { return state->sessionReservationBytes; }
 size_t LoadedModel::SessionHostReservationBytes() const noexcept { return state->sessionHostReservationBytes; }
 

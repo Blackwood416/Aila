@@ -1734,6 +1734,80 @@ void Qwen35HybridBackend::BuildDecoderPlan() {
     decoderPlan_ = std::move(plan);
 }
 
+void Qwen35HybridBackend::SetEmbeddingOverrides(
+    Session& session,
+    const std::vector<int>& positions,
+    const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
+    int hidden_size) {
+    ValidateSession(session);
+    if (positions.empty() || embeddings.empty() || hidden_size <= 0 ||
+        positions.size() > std::numeric_limits<size_t>::max() / static_cast<size_t>(hidden_size) ||
+        embeddings.size() != positions.size() * static_cast<size_t>(hidden_size)) {
+        ClearEmbeddingOverrides(session);
+        return;
+    }
+    auto newPositions = positions;
+    auto newValues = embeddings;
+    // Forward borrows the host vectors for asynchronous copies.
+    session.context_->synchronize();
+    session.InvalidateDecodeGraph();
+    session.embeddingOverridePositions_.swap(newPositions);
+    session.embeddingOverrideValues_.swap(newValues);
+    session.embeddingOverrideHiddenSize_ = hidden_size;
+}
+
+void Qwen35HybridBackend::ClearEmbeddingOverrides(Session& session) {
+    ValidateSession(session);
+    if (!session.embeddingOverrideValues_.empty()) session.context_->synchronize();
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+}
+
+void Qwen35HybridBackend::SetMropePositions(Context& ctx,
+                                            Session& session,
+                                            const std::vector<int>& pos_t,
+                                            const std::vector<int>& pos_h,
+                                            const std::vector<int>& pos_w,
+                                            int text_pos_delta) {
+    ValidateSession(session);
+    if (pos_t.empty() || pos_h.empty() || pos_w.empty() ||
+        pos_t.size() != pos_h.size() || pos_t.size() != pos_w.size()) {
+        ClearMropePositions(session);
+        return;
+    }
+    if (pos_t.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("Qwen35HybridBackend: too many MRoPE positions");
+    }
+    const size_t bytes = aila::memory::checked_memory_product(pos_t.size(), sizeof(int));
+    const auto shape = std::vector<int64_t>{static_cast<int64_t>(pos_t.size())};
+    auto newT = Tensor::allocate(ctx, shape, aila::DType::s32);
+    auto newH = Tensor::allocate(ctx, shape, aila::DType::s32);
+    auto newW = Tensor::allocate(ctx, shape, aila::DType::s32);
+    ctx.memcpy_h2d(newT.data(), pos_t.data(), bytes);
+    ctx.memcpy_h2d(newH.data(), pos_h.data(), bytes);
+    ctx.memcpy_h2d(newW.data(), pos_w.data(), bytes);
+    // These blocking copies also retire earlier work borrowing the old tensors.
+    session.InvalidateDecodeGraph();
+    session.mropePosT_ = std::move(newT);
+    session.mropePosH_ = std::move(newH);
+    session.mropePosW_ = std::move(newW);
+    session.mropePromptLength_ = static_cast<int>(pos_t.size());
+    session.mropeTextPositionDelta_ = text_pos_delta;
+}
+
+void Qwen35HybridBackend::ClearMropePositions(Session& session) {
+    ValidateSession(session);
+    if (session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
+        session.context_->synchronize();
+    }
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
+}
+
 void Qwen35HybridBackend::set_embedding_overrides(
     const std::vector<int>& positions,
     const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
@@ -1747,23 +1821,12 @@ void Qwen35HybridBackend::set_embedding_overrides(
     if (!context_ || !sessionOwner_) {
         throw std::logic_error("Qwen35HybridBackend: embedding overrides require a loaded model");
     }
-    auto& session = DefaultSession(*context_);
-    auto newPositions = positions;
-    auto newValues = embeddings;
-    // Forward borrows the host vectors for asynchronous copies.
-    context_->synchronize();
-    session.embeddingOverridePositions_.swap(newPositions);
-    session.embeddingOverrideValues_.swap(newValues);
-    session.embeddingOverrideHiddenSize_ = hidden_size;
+    SetEmbeddingOverrides(DefaultSession(*context_), positions, embeddings, hidden_size);
 }
 
 void Qwen35HybridBackend::clear_embedding_overrides() {
     if (!defaultSession_) return;
-    auto& session = *defaultSession_;
-    if (!session.embeddingOverrideValues_.empty()) session.context_->synchronize();
-    session.embeddingOverridePositions_.clear();
-    session.embeddingOverrideValues_.clear();
-    session.embeddingOverrideHiddenSize_ = 0;
+    ClearEmbeddingOverrides(*defaultSession_);
 }
 
 void Qwen35HybridBackend::set_mrope_positions(Context& ctx,
@@ -1776,37 +1839,12 @@ void Qwen35HybridBackend::set_mrope_positions(Context& ctx,
         clear_mrope_positions();
         return;
     }
-    if (pos_t.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument("Qwen35HybridBackend: too many MRoPE positions");
-    }
-    auto& session = DefaultSession(ctx);
-    const size_t bytes = aila::memory::checked_memory_product(pos_t.size(), sizeof(int));
-    const auto shape = std::vector<int64_t>{static_cast<int64_t>(pos_t.size())};
-    auto newT = Tensor::allocate(ctx, shape, aila::DType::s32);
-    auto newH = Tensor::allocate(ctx, shape, aila::DType::s32);
-    auto newW = Tensor::allocate(ctx, shape, aila::DType::s32);
-    ctx.memcpy_h2d(newT.data(), pos_t.data(), bytes);
-    ctx.memcpy_h2d(newH.data(), pos_h.data(), bytes);
-    ctx.memcpy_h2d(newW.data(), pos_w.data(), bytes);
-    // These blocking copies also retire earlier work borrowing the old tensors.
-    session.mropePosT_ = std::move(newT);
-    session.mropePosH_ = std::move(newH);
-    session.mropePosW_ = std::move(newW);
-    session.mropePromptLength_ = static_cast<int>(pos_t.size());
-    session.mropeTextPositionDelta_ = text_pos_delta;
+    SetMropePositions(ctx, DefaultSession(ctx), pos_t, pos_h, pos_w, text_pos_delta);
 }
 
 void Qwen35HybridBackend::clear_mrope_positions() {
     if (!defaultSession_) return;
-    auto& session = *defaultSession_;
-    if (session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
-        session.context_->synchronize();
-    }
-    session.mropePosT_ = Tensor();
-    session.mropePosH_ = Tensor();
-    session.mropePosW_ = Tensor();
-    session.mropePromptLength_ = 0;
-    session.mropeTextPositionDelta_ = 0;
+    ClearMropePositions(*defaultSession_);
 }
 
 void Qwen35HybridBackend::run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
@@ -2650,6 +2688,15 @@ bool Qwen35HybridBackend::truncate_kv_cache(int new_len) {
 void Qwen35HybridBackend::Reset(Session& session) {
     ValidateSession(session);
     session.context_->synchronize();
+    session.InvalidateDecodeGraph();
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
     session.snapshots_.clear();
     for (auto& cache : session.layerCaches_) {
         if (cache.linear_state.valid()) {

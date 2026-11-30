@@ -25,6 +25,7 @@ enum class Method {
     SessionReset, SessionTruncate,
     WorkerSetLogLevel,
     WorkerMemoryQuery,
+    SessionVisionEncode, SessionVisionApply,
 };
 enum class ObjectType { Model, Session, Request };
 enum class RequestStatus { Queued, Prefill, Decode, Finalizing, Completed, Cancelled, Failed };
@@ -241,6 +242,7 @@ struct Command {
     std::optional<AllocationLimits> allocationLimits;
     uint64_t sessionId = 0;
     uint32_t contextLength = 0; // session.truncate target; reply may restore an earlier checkpoint.
+    std::vector<std::string> imagePaths; // Optional vision_chat_v1: session.vision_encode input paths.
     uint64_t inferenceId = 0;
     uint32_t prefillChunkSize = 512;
     std::vector<int32_t> promptIds;
@@ -285,6 +287,17 @@ struct SessionInfo {
     uint64_t cacheBytes = 0;
     bool busy = false;
     std::optional<uint32_t> contextLength;
+};
+struct VisionSegmentMeta {
+    uint32_t tokenCount = 0;
+    uint32_t gridT = 1;
+    uint32_t gridH = 1;
+    uint32_t gridW = 1;
+};
+struct VisionEncodeInfo {
+    uint64_t sessionId = 0;
+    int32_t imageTokenId = -1;
+    std::vector<VisionSegmentMeta> segments;
 };
 struct RequestInfo {
     Summary summary;
@@ -331,6 +344,7 @@ struct Response {
     uint32_t logLevel = 1; // worker.set_log_level result echoes the applied level.
     ModelInfo model;
     SessionInfo session;
+    VisionEncodeInfo vision;
     RequestInfo request;
     bool cancelRequested = false;
     uint64_t acknowledgedSequence = 0;

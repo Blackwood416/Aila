@@ -115,6 +115,8 @@ struct ConfigPresence {
 };
 
 std::filesystem::path DefaultConfigPath();
+std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem::path& modelDir,
+                                                          std::string* detail = nullptr);
 bool IsValidModelId(std::string_view value) noexcept;
 bool IsValidHost(std::string_view value) noexcept;
 bool IsValidBackend(std::string_view value) noexcept;

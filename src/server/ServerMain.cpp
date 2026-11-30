@@ -75,7 +75,7 @@ void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
                  "  --config PATH               Persistent JSON config file (default: aila-server.json beside AilaServer.exe)\n"
-                 "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26\n"
+                 "  --backend NAME              Auto-detected from --model when omitted; or explicit qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26\n"
                  "  --asr-model PATH            Co-host Qwen3-ASR model directory\n"
                  "  --align-model PATH          Co-host Qwen3-ForcedAligner model directory\n"
                  "  --tts-model PATH            Co-host Qwen3-TTS model directory\n"
@@ -310,6 +310,17 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("Invalid AILA_SERVER_API_KEY");
                 }
                 options.apiKey = *envKey;
+            }
+        }
+
+        if (!options.modelDirectory.empty() && !cliProvided.backend && !filePresence.backend) {
+            std::string inferDetail;
+            if (const auto inferred = aila::server::InferServerBackendFromModelDir(
+                    options.modelDirectory, &inferDetail)) {
+                options.backend = *inferred;
+                aila::server::DefaultServerLog().Info("server",
+                    "Auto-detected backend=" + options.backend + " from " + options.modelDirectory.u8string() +
+                    (inferDetail.empty() ? "" : " (" + inferDetail + ")"));
             }
         }
 

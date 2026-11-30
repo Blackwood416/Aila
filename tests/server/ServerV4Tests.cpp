@@ -392,6 +392,74 @@ void TestForcedAlignerConfigAndPayload() {
     }, "Mismatched textByteCount must throw");
 }
 
+void TestModelSpecBackendInference() {
+    using namespace aila::server;
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_modelspec_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    auto writeJson = [&](const std::string& sub, const std::string& filename, const std::string& json) {
+        const auto dir = base / sub;
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream ofs(dir / filename, std::ios::binary | std::ios::trunc);
+        ofs << json;
+        return dir;
+    };
+
+    const auto q35Nf4 = writeJson("q35_nf4", "config.json", R"({
+        "model_type": "qwen3_5",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 248320},
+        "vision_config": {"depth": 12, "hidden_size": 768, "out_hidden_size": 1024}
+    })");
+    Expect(InferServerBackendFromModelDir(q35Nf4) == std::optional<std::string>("qwen35_nf4"),
+           "Qwen3.5 NF4 should infer qwen35_nf4");
+
+    const auto q35Bf16 = writeJson("q35_bf16", "config.json", R"({
+        "model_type": "qwen3_5",
+        "text_config": {"hidden_size": 2560, "num_hidden_layers": 32, "vocab_size": 248320}
+    })");
+    Expect(InferServerBackendFromModelDir(q35Bf16) == std::optional<std::string>("qwen35_bf16"),
+           "Qwen3.5 BF16 should infer qwen35_bf16");
+
+    const auto q3Nf4 = writeJson("q3_nf4", "config.json", R"({
+        "model_type": "qwen3",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(InferServerBackendFromModelDir(q3Nf4) == std::optional<std::string>("qwen3_nf4"),
+           "Qwen3 NF4 should infer qwen3_nf4");
+
+    const auto asr = writeJson("asr", "config.json", R"({"model_type": "qwen3_asr"})");
+    Expect(InferServerBackendFromModelDir(asr) == std::optional<std::string>("qwen3_asr"),
+           "Qwen3-ASR should infer qwen3_asr");
+
+    const auto align = writeJson("align", "config.json", R"({
+        "model_type": "qwen3_asr",
+        "thinker_config": {"model_type": "qwen3_forced_aligner", "classify_num": 5000}
+    })");
+    Expect(InferServerBackendFromModelDir(align) == std::optional<std::string>("qwen3_forced_aligner"),
+           "Qwen3-ForcedAligner should infer qwen3_forced_aligner");
+
+    const std::string topoHash(64, 'a');
+    const auto yolo = writeJson("yolo", "config.json",
+        std::string(R"({"model_type":"yolo26","format_version":1,"task":"detect","scale":"n",)") +
+        R"("input_width":640,"input_height":640,"num_classes":1,"reg_max":1,"end2end":true,)" +
+        R"("dtype":"float16","strides":[8,16,32],"class_names":["person"],"topology_sha256":")" + topoHash + R"("})");
+    (void)writeJson("yolo", "manifest.json",
+        std::string(R"({"format":"aila-yolo26-conversion","format_version":1,"scale":"n","num_classes":1,"topology_sha256":")") +
+        topoHash + R"("})");
+    Expect(InferServerBackendFromModelDir(yolo) == std::optional<std::string>("yolo26"),
+           "YOLO26 manifest should infer yolo26");
+
+    const auto emptyDir = base / "empty";
+    std::filesystem::create_directories(emptyDir, ec);
+    Expect(!InferServerBackendFromModelDir(emptyDir).has_value(),
+           "Directory without config.json/manifest.json should return nullopt");
+
+    std::filesystem::remove_all(base, ec);
+}
+
 } // namespace
 
 int main() {
@@ -402,6 +470,7 @@ int main() {
         TestCliOpenAndRestartHelpers();
         TestCorsAndApiKeyAuth();
         TestForcedAlignerConfigAndPayload();
+        TestModelSpecBackendInference();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

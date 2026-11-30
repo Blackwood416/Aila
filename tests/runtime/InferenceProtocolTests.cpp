@@ -358,6 +358,7 @@ void TestModelCapabilities() {
     current.emplace_back("continuous_batching_v1");
     current.emplace_back("qwen4exp_nf4_bf16_kv");
     current.emplace_back("qwen4exp_nf4_int8_kv");
+    current.emplace_back("vision_chat_v1");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
            wire::model_capability("qwen35_nf4", "bf16") == "qwen35_nf4_bf16_kv" &&
@@ -1146,6 +1147,72 @@ void TestRuntimeMemory() {
     Expect(!wire::make_response(result, frame, error), "Busy response published an old snapshot");
 }
 
+void TestVisionChatExtension() {
+    wire::ValidationError error;
+    const auto caps = wire::supported_capabilities();
+    Expect(std::find(caps.begin(), caps.end(), "vision_chat_v1") != caps.end(),
+           "supported_capabilities must advertise vision_chat_v1");
+
+    // session.vision_encode command round-trip
+    auto encCmd = Command(wire::Method::SessionVisionEncode);
+    encCmd.sessionId = 7;
+    encCmd.imagePaths = {"C:/tmp/a.jpg", "C:/tmp/b.png"};
+    Frame encFrame;
+    Success(wire::make_command(encCmd, encFrame, error), error);
+    wire::Command encParsed;
+    Success(wire::parse_command(encFrame, encParsed, error), error);
+    Expect(encParsed.sessionId == 7 && encParsed.imagePaths == encCmd.imagePaths,
+           "session.vision_encode command fields changed");
+
+    // Reject empty or >8 imagePaths
+    encCmd.imagePaths.clear();
+    Expect(!wire::make_command(encCmd, encFrame, error), "Empty imagePaths accepted");
+    encCmd.imagePaths.assign(9, "C:/tmp/a.jpg");
+    Expect(!wire::make_command(encCmd, encFrame, error), "9 imagePaths accepted");
+
+    // session.vision_encode response round-trip
+    auto encRes = Result(wire::Method::SessionVisionEncode);
+    encRes.vision.sessionId = 7;
+    encRes.vision.imageTokenId = 248056;
+    encRes.vision.segments = {{64, 1, 8, 8}, {32, 1, 4, 8}};
+    Frame encResFrame;
+    Success(wire::make_response(encRes, encResFrame, error), error);
+    wire::Response encResParsed;
+    Success(wire::parse_response(encResFrame, encResParsed, error), error);
+    Expect(encResParsed.vision.sessionId == 7 && encResParsed.vision.imageTokenId == 248056 &&
+           encResParsed.vision.segments.size() == 2 &&
+           encResParsed.vision.segments[0].tokenCount == 64 &&
+           encResParsed.vision.segments[1].gridH == 4,
+           "session.vision_encode response changed");
+
+    // Reject mismatched tokenCount != gridT * gridH * gridW
+    encRes.vision.segments[0].tokenCount = 63;
+    Expect(!wire::make_response(encRes, encResFrame, error), "Mismatched vision grid accepted");
+
+    // session.vision_apply command & response round-trip
+    auto applyCmd = Command(wire::Method::SessionVisionApply);
+    applyCmd.sessionId = 7;
+    applyCmd.promptIds = {1, 248056, 248056, 2};
+    Frame applyFrame;
+    Success(wire::make_command(applyCmd, applyFrame, error), error);
+    Expect(applyFrame.attachment.size() == 4 * sizeof(int32_t), "session.vision_apply missing token attachment");
+    wire::Command applyParsed;
+    Success(wire::parse_command(applyFrame, applyParsed, error), error);
+    Expect(applyParsed.sessionId == 7 && applyParsed.promptIds == applyCmd.promptIds,
+           "session.vision_apply command changed");
+
+    auto applyRes = Result(wire::Method::SessionVisionApply);
+    applyRes.session = {7, 3, 4096, 1024, false, 0};
+    Frame applyResFrame;
+    Success(wire::make_response(applyRes, applyResFrame, error), error);
+    wire::Response applyResParsed;
+    Success(wire::parse_response(applyResFrame, applyResParsed, error), error);
+    Expect(applyResParsed.session.sessionId == 7 && applyResParsed.session.contextLength == 0 &&
+           !applyResParsed.session.busy, "session.vision_apply response changed");
+    applyRes.session.contextLength = 1;
+    Expect(!wire::make_response(applyRes, applyResFrame, error), "Nonzero contextLength after vision_apply accepted");
+}
+
 } // namespace
 
 int main() {
@@ -1172,6 +1239,7 @@ int main() {
         {"token log domain and query events", TestTokenLogDomainAndQuery},
         {"optional Worker log level and strict schema", TestWorkerLogControl},
         {"optional runtime memory states, exact integers and invariants", TestRuntimeMemory},
+        {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
     };
     for (const auto& test : tests) {
         try {

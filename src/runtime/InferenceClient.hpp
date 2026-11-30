@@ -259,6 +259,12 @@ public:
     // Returns actual restored checkpoint length, possibly below requested.
     wire::SessionInfo Truncate(uint32_t length,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Optional vision_chat_v1: encode local image files into session-scoped pending vision
+    // embeddings, then bind them + MRoPE positions to the finalized tokenized prompt.
+    wire::VisionEncodeInfo EncodeVision(std::vector<std::string> imagePaths,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    wire::SessionInfo ApplyVision(std::vector<int32_t> promptIds,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     void Release() noexcept;
 
 private:

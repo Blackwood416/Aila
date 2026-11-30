@@ -132,6 +132,18 @@ public:
     void Reset(Session& session);
     // Restore the nearest retained checkpoint <= length, or reset to zero.
     int Truncate(Session& session, int newLength);
+    void SetEmbeddingOverrides(Session& session,
+                               const std::vector<int>& positions,
+                               const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
+                               int hidden_size);
+    void ClearEmbeddingOverrides(Session& session);
+    void SetMropePositions(Context& ctx,
+                           Session& session,
+                           const std::vector<int>& pos_t,
+                           const std::vector<int>& pos_h,
+                           const std::vector<int>& pos_w,
+                           int text_pos_delta);
+    void ClearMropePositions(Session& session);
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }

@@ -38,6 +38,12 @@ struct ChatSettings {
     size_t maxOutputBytes = 262144;
     double defaultTemperature = 0.6;
     ModelFamily family = ModelFamily::Qwen3Dense;
+    bool allowVision = false;
+};
+
+struct ChatVisionImage {
+    std::string bytes;
+    std::string ext;
 };
 
 struct PreparedChat {
@@ -45,6 +51,9 @@ struct PreparedChat {
     bool includeUsage = false;
     bool parallelToolCalls = true;
     std::vector<int32_t> promptIds;
+    std::vector<ChatVisionImage> images;
+    std::string renderedPromptTemplate;
+    std::string visionSentinelPrefix;
     runtime::InferenceRequestOptions options;
     chat::ChatRequest chatRequest;
     // A generation prompt can already contain an opening <think> marker.
@@ -52,11 +61,18 @@ struct PreparedChat {
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
 };
 
-// Strict text and function-tool OpenAI-style input. Unknown fields and unsupported features
+// Strict text and function-tool OpenAI-style input (plus data-URI image parts when
+// settings.allowVision is true). Unknown fields and unsupported features
 // are rejected before template rendering or inference admission. The full
 // prompt + requested generation must fit the Session, including reused tokens.
 PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer,
                          const ChatSettings& settings);
+
+// Finalize a multimodal PreparedChat after worker-side vision encoding has returned
+// the per-image token counts. Expands image sentinels into <|vision_start|> + N*<|image_pad|>
+// + <|vision_end|>, tokenizes, and checks context limits.
+void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
+                        const Tokenizer& tokenizer, const ChatSettings& settings);
 
 // Tool markers can be added-token IDs that legacy Tokenizer::decode hides.
 // Preserve them only for an HTTP request that actually offers function tools.

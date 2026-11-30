@@ -53,7 +53,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
+| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
@@ -97,13 +97,13 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 方法与路径 | 行为 |
 | --- | --- |
 | `OPTIONS *` | CORS 预检请求，在鉴权与路由校验前直接返回 `204 No Content`（`Cache-Control: no-store`）；启用 CORS 时附带 `Access-Control-Allow-*` 响应头（无需 `Authorization`） |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、多模态实验室 ASR/TTS/YOLO 拖拽与剪贴板粘贴/标注图导出、实时日志查看器、`/health` 监控、服务配置、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、Qwen3.5 VL 视觉对话图片上传/拖拽/`Ctrl+V` 粘贴与缩略图预览、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、顶栏 ASR/Align/TTS/YOLO 快捷入口与多模态实验室、实时日志查看器、`/health` 监控、服务配置、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
 | `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog`、`active`/`saved` 的 `env` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听/`cors_origin`/`api_key` 等）；`GET` 响应仅对专用 `api_key` 字段做脱敏（返回 `api_key_configured` 布尔值而不回传明文 `api_key`，而 `env` / `active_env_effective` 会按路径回显实际值，该接口受 Bearer 鉴权保护）；`POST` 省略 `api_key` 时保留现有密钥，传空串 `""` 清除；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
 | `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
 | `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
-| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表（初始化期间返回 503 `server_initializing`） |
-| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
+| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/Align/TTS/YOLO）的 OpenAI 风格模型列表；LLM 条目包含 `vision` 布尔标记指示是否已启用视觉编码器（初始化期间返回 503 `server_initializing`） |
+| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应；加载含视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）时支持 OpenAI 风格 `image_url` / `image`（`data:image/...;base64,...`）多模态对话（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
 | `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，支持 `segment_sec` 与 `past_text_conditioning`，返回 `json`/`verbose_json`/`text`） |
 | `POST /v1/audio/alignments` | Qwen3-ForcedAligner 强制时间戳对齐（支持 `multipart/form-data` `file`+`text`+`language` 或 JSON `audio_base64`，返回字/词级毫秒 `start_ms`/`end_ms` 列表） |
 | `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64`/`voice_clone_mode` 声音克隆与采样参数，返回 `audio/wav` 或原始 `pcm`） |
@@ -142,7 +142,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 | --- | --- |
 | `model`、`messages` | 必填；model 必须等于 `--model-id`，messages 为 1–256 条文本消息 |
 | 消息 `role` | `system`、`developer`、`user`、`assistant`、`tool` |
-| 消息 `content` | 字符串，或含 1–256 个 `{ "type":"text", "text":"..." }` 的数组；文本段顺序拼接；携带非空 tool_calls 的 assistant 可省略或传 null |
+| 消息 `content` | 字符串，或含 1–256 个内容段的数组（`{ "type":"text", "text":"..." }`）；加载支持视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）时，`user` 消息额外支持最多 8 个 `{ "type":"image_url", "image_url":{"url":"data:image/...;base64,..."} }` 或 `{ "type":"image", "image":"data:image/...;base64,..." }` 图片段（单图 ≤ 16 MiB、整包 ≤ 32 MiB，拒绝 `http://`/`https://`/`file://` 以防 SSRF）；携带非空 tool_calls 的 assistant 可省略或传 null |
 | 消息 `name`、`reasoning_content` | name 为 1–64 字节字符串；reasoning_content 仅允许 assistant 消息 |
 | assistant `tool_calls` | 1–128 个 `{id,type:"function",function:{name,arguments}}`；arguments 必须是严格 JSON object 的字符串 |
 | tool `tool_call_id` | 必填，关联上一轮尚未完成的 assistant 调用；历史中 ID 唯一、结果不可重复，全部结果返回后才能开始下一普通消息 |
@@ -163,7 +163,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 | `reasoning_effort` | 可选字符串（如 `"none"`/`"low"`/`"medium"`/`"high"` 等）；在未显式指定 `enable_thinking` 时影响 thinking 开关与推理力度，但最终若预算为 `0` 仍强制关闭 thinking |
 | `max_thinking_tokens` / `thinking_budget` / `thinking_budget_tokens` | 三选一；`-1` 仅关闭预算上限、`0` 强制关闭 thinking、正整数限定 reasoning 内容 token；未显式提供 `enable_thinking` 时正预算开启 thinking |
 
-未知字段、重复键、错误类型、非法 Unicode、非有限数、额外 JSON 文本均拒绝。`stop` 字符串、媒体、logprobs、response_format 和请求侧模板覆盖尚未支持。模板优先使用 `tokenizer_config.json` 中的可信 `chat_template`；缺少时 Qwen3 使用固定 ChatML fallback，带工具或工具历史时使用工具感知版本，Hybrid 使用项目已有 `qwen35-fixed-v20` 模板。HTTP 不读取独立 `chat_template.jinja`，也不接受环境变量或请求参数覆盖模板；因此不承诺与该独立文件渲染的 prompt token 相同。检查点自带模板负责渲染相应工具能力；服务不尝试改写任意 Jinja 模板的语义。
+未知字段、重复键、错误类型、非法 Unicode、非有限数、额外 JSON 文本均拒绝。`stop` 字符串、音频/视频对话输入、远程图片 URL、logprobs、response_format 和请求侧模板覆盖尚未支持。模板优先使用 `tokenizer_config.json` 中的可信 `chat_template`；缺少时 Qwen3 使用固定 ChatML fallback，带工具或工具历史时使用工具感知版本，Hybrid 使用项目已有 `qwen35-fixed-v20` 模板。HTTP 不读取独立 `chat_template.jinja`，也不接受环境变量或请求参数覆盖模板；因此不承诺与该独立文件渲染的 prompt token 相同。检查点自带模板负责渲染相应工具能力；服务不尝试改写任意 Jinja 模板的语义。
 
 工具定义传入可信模板，服务返回调用给客户端处理。例如：
 
@@ -195,7 +195,7 @@ SSE 在完整工具块验证后发布调用；较长参数再按最多 1024 个�
 
 thinking budget 的标记来自可信 tokenizer，结束序列计入总输出额度与 usage。剩余空间放不下完整结束序列时，可以提前以 `length` 完成；具体强制关闭、RNG 和 KV 语义见 [请求级预算](thinking-budget.md)。
 
-Hybrid 固定模板沿用项目的 `preserve_thinking=true` 默认值，保留并规范化 assistant 历史中的 inline 或独立 reasoning；本轮未实现历史思维块自动剥离。`<|think_on|>` / `<|think_off|>` 文本开关可覆盖 `enable_thinking`，服务根据渲染后的实际后缀判断是否已进入 reasoning。0.8B 与 4B 的 HTTP 默认均显式关闭 thinking，开启后 reasoning token 同样计入生成额度。结束 token 从 tokenizer 获取并去重，不复用 Qwen3 的硬编码 ID；本地 Hybrid 检查点同时使用 `<|im_end|>`（248046）和 `<|endoftext|>`（248044）。具有 vision 元数据的模型仍只开放文本请求。
+Hybrid 固定模板沿用项目的 `preserve_thinking=true` 默认值，保留并规范化 assistant 历史中的 inline 或独立 reasoning；本轮未实现历史思维块自动剥离。`<|think_on|>` / `<|think_off|>` 文本开关可覆盖 `enable_thinking`，服务根据渲染后的实际后缀判断是否已进入 reasoning。0.8B 与 4B 的 HTTP 默认均显式关闭 thinking，开启后 reasoning token 同样计入生成额度。结束 token 从 tokenizer 获取并去重，不复用 Qwen3 的硬编码 ID；本地 Hybrid 检查点同时使用 `<|im_end|>`（248046）和 `<|endoftext|>`（248044）。包含 `vision_config` 与视觉权重的 Qwen3.5 Hybrid（NF4 与 BF16）在 Worker 内自动共用已加载的 `LoadedModel` 权重初始化 `Qwen35VisionEncoder`，通过 IPC v2 `vision_chat_v1`（`session.vision_encode` / `session.vision_apply`）完成图片编码与每会话 MRoPE / embedding override 注入，并通过 `/health` 的 `modalities.vision` 与 `/v1/models` 的 `vision` 标志对外暴露；纯文本模型及纯文本请求仍严格沿用原有 `max_body_bytes` 与前缀复用快路径。
 
 usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来自 Worker 的生成摘要，包含输出控制 token 和 reasoning token；它不等于文本字符数。正常生成因长度结束且最后 token 只构成合法 UTF-8 字符的前缀时，用一个 U+FFFD 收尾；非法 UTF-8、StopToken 时不完整字符及异常断流返回错误。
 

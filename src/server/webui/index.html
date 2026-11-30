@@ -60,6 +60,7 @@
           <div class="title-group">
             <h1 id="session-title" class="session-title">New Chat</h1>
             <span id="model-badge" class="badge">loading...</span>
+            <span id="vision-badge" class="badge badge-ok hidden" data-i18n="visionBadge">VL</span>
           </div>
         </div>
         <div class="topbar-actions">
@@ -166,9 +167,18 @@
             <span data-i18n="editBanner">Editing message — sending will branch from here</span>
             <button id="cancel-edit-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="cancel">Cancel</button>
           </div>
+          <div id="composer-images" class="composer-images hidden"></div>
           <div class="composer">
             <textarea id="prompt-input" rows="1" data-i18n-placeholder="inputPlaceholder" aria-label="Message input"></textarea>
             <div class="composer-actions">
+              <input id="chat-img-file" type="file" accept="image/*" multiple class="hidden" />
+              <button id="attach-img-btn" class="btn btn-sm hidden" type="button" data-i18n-title="attachImgTitle" aria-label="Attach image">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+                  <circle cx="8.5" cy="8.5" r="1.5"/>
+                  <polyline points="21 15 16 10 5 21"/>
+                </svg>
+              </button>
               <button id="mic-btn" class="btn btn-sm hidden" type="button" data-i18n-title="micBtnTitle" aria-label="Voice input">
                 <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>

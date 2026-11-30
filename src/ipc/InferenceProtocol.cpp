@@ -32,6 +32,8 @@ constexpr std::pair<Method, std::string_view> MethodNames[] = {
     {Method::SessionReset, "session.reset"}, {Method::SessionTruncate, "session.truncate"},
     {Method::WorkerSetLogLevel, "worker.set_log_level"},
     {Method::WorkerMemoryQuery, "worker.memory_query"},
+    {Method::SessionVisionEncode, "session.vision_encode"},
+    {Method::SessionVisionApply, "session.vision_apply"},
 };
 constexpr std::pair<ObjectType, std::string_view> ObjectNames[] = {
     {ObjectType::Model, "model"}, {ObjectType::Session, "session"}, {ObjectType::Request, "request"},
@@ -625,6 +627,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("continuous_batching_v1");
     capabilities.emplace_back("qwen4exp_nf4_bf16_kv");
     capabilities.emplace_back("qwen4exp_nf4_int8_kv");
+    capabilities.emplace_back("vision_chat_v1");
     return capabilities;
 }
 std::string_view model_capability(std::string_view backend, std::string_view kvType) noexcept {
@@ -986,6 +989,24 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             json.U64("sessionId", command.sessionId);
             json.U64("contextLength", command.contextLength);
             break;
+        case Method::SessionVisionEncode:
+            if (command.imagePaths.empty() || command.imagePaths.size() > 8) {
+                return Fail(error, ErrorCode::InvalidArgument, "imagePaths must contain between 1 and 8 paths");
+            }
+            for (const auto& path : command.imagePaths) {
+                if (path.empty() || !SafeText(path, MaxModelPathBytes)) {
+                    return Fail(error, ErrorCode::InvalidArgument, "Each image path must be a non-empty bounded UTF-8 string");
+                }
+            }
+            json.U64("sessionId", command.sessionId);
+            json.Strings("imagePaths", command.imagePaths);
+            break;
+        case Method::SessionVisionApply:
+            if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+            json.U64("sessionId", command.sessionId);
+            json.U64("promptTokenCount", command.promptIds.size());
+            json.String("promptEncoding", "i32le");
+            break;
         case Method::RequestSubmit: {
             if (command.stopTokenIds.size() > limits.maxStopTokenIds ||
                 !encode_token_ids(command.promptIds, candidate.attachment, error, limits)) {
@@ -1046,7 +1067,9 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
         parsed.rpcId = frame.header.request_id;
         if (!parse_method(frame.header.method, parsed.method)) return Fail(error, code, "Unsupported command method");
         if (!Epoch(object, parsed.epoch, error, code)) return false;
-        if (parsed.method != Method::RequestSubmit && !NoAttachment(frame, error, code)) return false;
+        if (parsed.method != Method::RequestSubmit &&
+            parsed.method != Method::SessionVisionApply &&
+            !NoAttachment(frame, error, code)) return false;
         switch (parsed.method) {
         case Method::WorkerConfigure: {
             Object configuration;
@@ -1101,6 +1124,38 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
             if (parsed.contextLength > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()))
                 return Fail(error, code, "Truncate length exceeds int32 range");
             break;
+        case Method::SessionVisionEncode: {
+            if (!Fields(object, {"epoch", "sessionId", "imagePaths"}, {}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
+            simdjson::dom::array array;
+            if (object.at_key("imagePaths").get_array().get(array) != simdjson::SUCCESS ||
+                array.size() == 0 || array.size() > 8) {
+                return Fail(error, code, "imagePaths must be an array of 1..8 paths");
+            }
+            parsed.imagePaths.reserve(array.size());
+            for (const auto element : array) {
+                std::string_view value;
+                if (element.get_string().get(value) != simdjson::SUCCESS ||
+                    value.empty() || !SafeText(value, MaxModelPathBytes)) {
+                    return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
+                }
+                parsed.imagePaths.emplace_back(value);
+            }
+            break;
+        }
+        case Method::SessionVisionApply: {
+            uint64_t tokenCount = 0;
+            std::string encoding;
+            if (!Fields(object, {"epoch", "sessionId", "promptTokenCount", "promptEncoding"}, {}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code) ||
+                !Unsigned(object, "promptTokenCount", tokenCount, error, code) ||
+                !Text(object, "promptEncoding", encoding, 16, error, code)) return false;
+            if (encoding != "i32le" || tokenCount == 0) {
+                return Fail(error, code, "Invalid token encoding or empty vision prompt");
+            }
+            if (!decode_token_ids(frame.attachment, tokenCount, parsed.promptIds, error, limits)) return false;
+            break;
+        }
         case Method::RequestSubmit: {
             uint64_t tokenCount = 0;
             std::string encoding;
@@ -1513,6 +1568,7 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             case Method::SessionQuery:
             case Method::SessionReset:
             case Method::SessionTruncate:
+            case Method::SessionVisionApply:
                 json.U64("sessionId", response.session.sessionId);
                 json.U64("modelId", response.session.modelId);
                 json.U64("capacity", response.session.capacity);
@@ -1521,6 +1577,35 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 if (response.session.contextLength) json.U64("contextLength", *response.session.contextLength);
                 else json.Null("contextLength");
                 break;
+            case Method::SessionVisionEncode: {
+                if (!PositiveId(response.vision.sessionId) ||
+                    response.vision.imageTokenId < 0 ||
+                    response.vision.segments.empty() || response.vision.segments.size() > 8) {
+                    return Fail(error, ErrorCode::InvalidArgument, "Invalid vision encode response payload");
+                }
+                json.U64("sessionId", response.vision.sessionId);
+                json.U64("imageTokenId", static_cast<uint32_t>(response.vision.imageTokenId));
+                std::string segmentsJson = "[";
+                for (size_t i = 0; i < response.vision.segments.size(); ++i) {
+                    const auto& seg = response.vision.segments[i];
+                    if (seg.tokenCount == 0 || seg.gridT == 0 || seg.gridH == 0 || seg.gridW == 0 ||
+                        static_cast<uint64_t>(seg.gridT) * seg.gridH * seg.gridW != seg.tokenCount) {
+                        return Fail(error, ErrorCode::InvalidArgument, "Invalid vision segment dimensions");
+                    }
+                    Json segObj(512);
+                    segObj.U64("tokenCount", seg.tokenCount);
+                    segObj.U64("gridT", seg.gridT);
+                    segObj.U64("gridH", seg.gridH);
+                    segObj.U64("gridW", seg.gridW);
+                    std::string segStr;
+                    if (!segObj.Finish(segStr, error)) return false;
+                    if (i > 0) segmentsJson.push_back(',');
+                    segmentsJson.append(segStr);
+                }
+                segmentsJson.push_back(']');
+                json.ObjectValue("segments", segmentsJson);
+                break;
+            }
             case Method::RequestCancel:
                 json.Bool("cancelRequested", response.cancelRequested);
                 json.String("executionStatus", to_string(response.summary.status));
@@ -1652,7 +1737,8 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
             case Method::SessionCreate:
             case Method::SessionQuery:
             case Method::SessionReset:
-            case Method::SessionTruncate: {
+            case Method::SessionTruncate:
+            case Method::SessionVisionApply: {
                 if (parsed.method == Method::SessionCreate) {
                     if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "contextLength"}, {}, error, code)) return false;
                 } else if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "busy", "contextLength"}, {}, error, code) ||
@@ -1666,13 +1752,47 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                     if (error.message.empty()) Fail(error, code, "Invalid session metadata");
                     return false;
                 }
-                if ((parsed.method == Method::SessionCreate || parsed.method == Method::SessionReset) &&
+                if ((parsed.method == Method::SessionCreate || parsed.method == Method::SessionReset ||
+                     parsed.method == Method::SessionVisionApply) &&
                     parsed.session.contextLength != std::optional<uint32_t>{0}) {
-                    return Fail(error, code, "New or reset sessions must have zero context length");
+                    return Fail(error, code, "New, reset, or vision-applied sessions must have zero context length");
                 }
-                if ((parsed.method == Method::SessionReset || parsed.method == Method::SessionTruncate) &&
+                if ((parsed.method == Method::SessionReset || parsed.method == Method::SessionTruncate ||
+                     parsed.method == Method::SessionVisionApply) &&
                     (parsed.session.busy || !parsed.session.contextLength))
                     return Fail(error, code, "A completed context operation requires an idle Session and actual context length");
+                break;
+            }
+            case Method::SessionVisionEncode: {
+                uint32_t imageTokenId = 0;
+                if (!Fields(object, {"epoch", "sessionId", "imageTokenId", "segments"}, {}, error, code) ||
+                    !Id(object, "sessionId", parsed.vision.sessionId, error, code) ||
+                    !Unsigned(object, "imageTokenId", imageTokenId, error, code)) return false;
+                if (imageTokenId >= (uint32_t{1} << 31)) {
+                    return Fail(error, code, "imageTokenId exceeds int32 range");
+                }
+                parsed.vision.imageTokenId = static_cast<int32_t>(imageTokenId);
+                simdjson::dom::array array;
+                if (object.at_key("segments").get_array().get(array) != simdjson::SUCCESS ||
+                    array.size() == 0 || array.size() > 8) {
+                    return Fail(error, code, "segments must be an array of 1..8 vision segments");
+                }
+                parsed.vision.segments.reserve(array.size());
+                for (const auto element : array) {
+                    Object segObj;
+                    VisionSegmentMeta seg;
+                    if (element.get_object().get(segObj) != simdjson::SUCCESS ||
+                        !Fields(segObj, {"tokenCount", "gridT", "gridH", "gridW"}, {}, error, code) ||
+                        !Unsigned(segObj, "tokenCount", seg.tokenCount, error, code) ||
+                        !Unsigned(segObj, "gridT", seg.gridT, error, code) ||
+                        !Unsigned(segObj, "gridH", seg.gridH, error, code) ||
+                        !Unsigned(segObj, "gridW", seg.gridW, error, code)) return false;
+                    if (seg.tokenCount == 0 || seg.gridT == 0 || seg.gridH == 0 || seg.gridW == 0 ||
+                        static_cast<uint64_t>(seg.gridT) * seg.gridH * seg.gridW != seg.tokenCount) {
+                        return Fail(error, code, "Vision segment tokenCount does not match gridT*gridH*gridW");
+                    }
+                    parsed.vision.segments.push_back(seg);
+                }
                 break;
             }
             case Method::RequestCancel:

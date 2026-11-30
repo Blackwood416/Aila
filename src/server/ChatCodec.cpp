@@ -29,6 +29,9 @@ namespace wire = ipc::v2;
 // The per-request limit is ChatSettings::maxBodyBytes, which the server CLI may
 // raise from the 64 KiB floor up to this ceiling.
 constexpr size_t kProtocolMaxBodyBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxVisionBodyBytes = 32 * 1024 * 1024;
+constexpr size_t kMaxVisionImages = 8;
+constexpr size_t kMaxSingleImageBytes = 16 * 1024 * 1024;
 constexpr size_t kMinimumBodyBytes = 64 * 1024;
 constexpr size_t kMaxMessages = 256;
 constexpr size_t kMaxTools = 128;
@@ -247,7 +250,91 @@ void ValidateTools(const Json::Value& root) {
     }
 }
 
-void ValidateMessages(const Json::Value& messages) {
+ChatVisionImage DecodeImageDataUri(std::string_view uri, const std::string& param) {
+    constexpr std::string_view kPrefix = "data:image/";
+    if (uri.size() <= kPrefix.size() || uri.compare(0, kPrefix.size(), kPrefix) != 0) {
+        Invalid(param, "Only data:image/...;base64,... image URIs are supported");
+    }
+    const size_t comma = uri.find(',', kPrefix.size());
+    if (comma == std::string_view::npos) {
+        Invalid(param, "Malformed image data URI (missing comma separator)");
+    }
+    const std::string_view meta = uri.substr(kPrefix.size(), comma - kPrefix.size());
+    const size_t semi = meta.find(';');
+    if (semi == std::string_view::npos) {
+        Invalid(param, "Image data URI must specify ;base64");
+    }
+    std::string subtype(meta.substr(0, semi));
+    for (char& ch : subtype) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    std::string_view rest = meta.substr(semi + 1);
+    bool hasBase64 = false;
+    while (!rest.empty()) {
+        const size_t nextSemi = rest.find(';');
+        std::string_view token = nextSemi == std::string_view::npos ? rest : rest.substr(0, nextSemi);
+        std::string lowerToken(token);
+        for (char& ch : lowerToken) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+        if (lowerToken == "base64") hasBase64 = true;
+        if (nextSemi == std::string_view::npos) break;
+        rest.remove_prefix(nextSemi + 1);
+    }
+    if (!hasBase64) {
+        Invalid(param, "Image data URI must use base64 encoding");
+    }
+    std::string ext;
+    if (subtype == "jpeg" || subtype == "jpg") ext = ".jpg";
+    else if (subtype == "png") ext = ".png";
+    else if (subtype == "webp") ext = ".webp";
+    else if (subtype == "bmp") ext = ".bmp";
+    else if (subtype == "gif") ext = ".gif";
+    else Invalid(param, "Unsupported image MIME subtype (supported: jpeg, png, webp, bmp, gif)");
+
+    const std::string_view payload = uri.substr(comma + 1);
+    std::string bytes;
+    bytes.reserve((payload.size() / 4) * 3);
+    int val = 0;
+    int valb = -8;
+    int padCount = 0;
+    for (const unsigned char ch : payload) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '=') {
+            ++padCount;
+            if (padCount > 2) Invalid(param, "Invalid base64 padding in image data URI");
+            continue;
+        }
+        if (padCount > 0) Invalid(param, "Unexpected characters after base64 padding in image data URI");
+        int d = -1;
+        if (ch >= 'A' && ch <= 'Z') d = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') d = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') d = ch - '0' + 52;
+        else if (ch == '+') d = 62;
+        else if (ch == '/') d = 63;
+        else Invalid(param, "Invalid base64 character in image data URI");
+        val = (val << 6) | d;
+        valb += 6;
+        if (valb >= 0) {
+            if (bytes.size() >= kMaxSingleImageBytes) {
+                throw ApiError(413, "image_too_large", "Decoded image exceeds the 16 MiB limit", param);
+            }
+            bytes.push_back(static_cast<char>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    if (bytes.empty()) {
+        Invalid(param, "Image data URI decoded to empty payload");
+    }
+    return {std::move(bytes), std::move(ext)};
+}
+
+struct ExtractedImages {
+    std::vector<ChatVisionImage> images;
+    size_t totalUriBytes = 0;
+};
+
+void ValidateMessages(const Json::Value& messages, bool allowVision, ExtractedImages& extracted) {
     if (!messages.isArray() || messages.empty() || messages.size() > kMaxMessages) {
         Invalid("messages", "Expected between 1 and 256 text messages");
     }
@@ -300,16 +387,77 @@ void ValidateMessages(const Json::Value& messages) {
         if (hasCalls && content.isNull()) continue;
         if (content.isString()) continue;
         if (!content.isArray() || content.empty() || content.size() > 256) {
-            Invalid(prefix + ".content", "Message content must be text or an array of text parts");
+            Invalid(prefix + ".content", "Message content must be text or an array of content parts");
         }
         for (Json::ArrayIndex partIndex = 0; partIndex < content.size(); ++partIndex) {
             const auto& part = content[partIndex];
             const auto parameter = prefix + ".content[" + std::to_string(partIndex) + "]";
-            Fields(part, {"type", "text"}, parameter);
-            if (String(part["type"], parameter + ".type", false, 32) != "text") {
-                throw ApiError(400, "unsupported_content_type", "Only text content parts are supported", parameter + ".type");
+            if (!allowVision) {
+                Fields(part, {"type", "text"}, parameter);
+                if (String(part["type"], parameter + ".type", false, 32) != "text") {
+                    throw ApiError(400, "unsupported_content_type", "Only text content parts are supported", parameter + ".type");
+                }
+                String(part["text"], parameter + ".text");
+                continue;
             }
-            String(part["text"], parameter + ".text");
+            if (!part.isObject()) Invalid(parameter, "Expected a JSON object");
+            const auto partType = String(part["type"], parameter + ".type", false, 32);
+            if (partType == "text") {
+                Fields(part, {"type", "text"}, parameter);
+                String(part["text"], parameter + ".text");
+            } else if (partType == "image_url" || partType == "image") {
+                if (role != "user") {
+                    Invalid(parameter, "Only user messages may contain image parts");
+                }
+                if (extracted.images.size() >= kMaxVisionImages) {
+                    Invalid(parameter, "At most 8 images are supported per chat request");
+                }
+                std::string uri;
+                std::string uriParam = parameter + ".image_url";
+                if (partType == "image_url") {
+                    Fields(part, {"type", "image_url"}, parameter);
+                    const auto& imgField = part["image_url"];
+                    if (imgField.isString()) {
+                        uri = String(imgField, uriParam, false, kMaxVisionBodyBytes);
+                    } else if (imgField.isObject()) {
+                        Fields(imgField, {"url", "detail"}, uriParam);
+                        uri = String(imgField["url"], uriParam + ".url", false, kMaxVisionBodyBytes);
+                        uriParam += ".url";
+                        if (imgField.isMember("detail")) {
+                            const auto detail = String(imgField["detail"], parameter + ".image_url.detail", false, 16);
+                            if (detail != "auto" && detail != "low" && detail != "high") {
+                                Invalid(parameter + ".image_url.detail", "detail must be auto, low, or high");
+                            }
+                        }
+                    } else {
+                        Invalid(uriParam, "image_url must be a data URI string or {url} object");
+                    }
+                } else {
+                    Fields(part, {"type", "image", "image_url"}, parameter);
+                    if (part.isMember("image") && part["image"].isString()) {
+                        uriParam = parameter + ".image";
+                        uri = String(part["image"], uriParam, false, kMaxVisionBodyBytes);
+                    } else if (part.isMember("image_url")) {
+                        const auto& imgField = part["image_url"];
+                        if (imgField.isString()) {
+                            uri = String(imgField, uriParam, false, kMaxVisionBodyBytes);
+                        } else if (imgField.isObject()) {
+                            Fields(imgField, {"url", "detail"}, uriParam);
+                            uri = String(imgField["url"], uriParam + ".url", false, kMaxVisionBodyBytes);
+                            uriParam += ".url";
+                        } else {
+                            Invalid(uriParam, "image_url must be a data URI string or {url} object");
+                        }
+                    } else {
+                        Invalid(parameter, "image content part must provide image or image_url");
+                    }
+                }
+                extracted.totalUriBytes += uri.size();
+                extracted.images.push_back(DecodeImageDataUri(uri, uriParam));
+            } else {
+                throw ApiError(400, "unsupported_content_type",
+                               "Only text and image_url/image content parts are supported", parameter + ".type");
+            }
         }
     }
     if (!pendingCalls.empty()) Invalid("messages", "Tool history ends with unresolved assistant calls");
@@ -493,7 +641,8 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         settings.maxOutputBytes < kMinimumOutputBytes) {
         throw ApiError(500, "invalid_server_configuration", "Server chat limits or model identity are invalid");
     }
-    const auto root = ParseBody(body, settings.maxBodyBytes);
+    const size_t parseLimit = settings.allowVision ? kMaxVisionBodyBytes : settings.maxBodyBytes;
+    const auto root = ParseBody(body, parseLimit);
     Fields(root, {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens",
                   "temperature", "top_p", "top_k", "seed", "repetition_penalty", "presence_penalty",
                   "frequency_penalty", "n", "enable_thinking", "max_thinking_tokens",
@@ -516,7 +665,13 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     const auto requestedModel = String(root["model"], "model", false, 256);
     if (requestedModel != settings.modelId) throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
-    ValidateMessages(root["messages"]);
+    ExtractedImages extracted;
+    ValidateMessages(root["messages"], settings.allowVision, extracted);
+    const size_t nonImageBodyBytes = body.size() > extracted.totalUriBytes ? (body.size() - extracted.totalUriBytes) : 0;
+    if ((extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
+        (!extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {
+        throw ApiError(413, "request_too_large", "Chat request body exceeds the configured byte limit");
+    }
     ValidateTools(root);
     PreparedChat prepared;
     if (root.isMember("parallel_tool_calls")) prepared.parallelToolCalls = Boolean(root["parallel_tool_calls"], "parallel_tool_calls");
@@ -578,6 +733,15 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     if (thinkingBudget && *thinkingBudget == 0) thinking = false;
 
+    std::string sentinelPrefix;
+    if (!extracted.images.empty()) {
+        sentinelPrefix = "<<AILA_VISION_IMG_";
+        while (body.find(sentinelPrefix) != std::string_view::npos) {
+            sentinelPrefix.push_back('_');
+        }
+    }
+    size_t nextImageIndex = 0;
+
     // Only this normalized object reaches the existing permissive ChatJson
     // reader; request-provided template kwargs and overrides never do.
     Json::Value normalized(Json::objectValue);
@@ -587,7 +751,14 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         if (message["content"].isNull()) message["content"] = "";
         if (!message["content"].isArray()) continue;
         std::string content;
-        for (const auto& part : message["content"]) content += part["text"].asString();
+        for (const auto& part : message["content"]) {
+            const auto partType = part["type"].asString();
+            if (partType == "text") {
+                content += part["text"].asString();
+            } else if (partType == "image_url" || partType == "image") {
+                content += sentinelPrefix + std::to_string(nextImageIndex++) + ">>";
+            }
+        }
         // Qwen's text templates expect message.content to be one string.
         message["content"] = std::move(content);
     }
@@ -635,17 +806,23 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     if (rendered.text.size() > settings.maxBodyBytes) throw ApiError(413, "prompt_too_large", "Rendered prompt exceeds the server byte limit", "messages");
     prepared.startsInReasoning = StartsInReasoning(rendered.text);
-    const auto ids = tokenizer.encode(rendered.text);
-    if (ids.empty() || ids.size() > settings.maxPromptTokens) {
-        Invalid("messages", "Rendered prompt token count exceeds the server limit or is empty");
-    }
-    if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
-        throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_completion_tokens");
-    }
-    prepared.promptIds.reserve(ids.size());
-    for (const int token : ids) {
-        if (token < 0 || token >= tokenizer.vocab_size()) throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid prompt token");
-        prepared.promptIds.push_back(static_cast<int32_t>(token));
+    if (extracted.images.empty()) {
+        const auto ids = tokenizer.encode(rendered.text);
+        if (ids.empty() || ids.size() > settings.maxPromptTokens) {
+            Invalid("messages", "Rendered prompt token count exceeds the server limit or is empty");
+        }
+        if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
+            throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_completion_tokens");
+        }
+        prepared.promptIds.reserve(ids.size());
+        for (const int token : ids) {
+            if (token < 0 || token >= tokenizer.vocab_size()) throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid prompt token");
+            prepared.promptIds.push_back(static_cast<int32_t>(token));
+        }
+    } else {
+        prepared.images = std::move(extracted.images);
+        prepared.renderedPromptTemplate = std::move(rendered.text);
+        prepared.visionSentinelPrefix = std::move(sentinelPrefix);
     }
     for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>")}) {
         if (candidate >= 0 && candidate < tokenizer.vocab_size() && tokenizer.is_eos(candidate) &&
@@ -671,6 +848,55 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
     return prepared;
+}
+
+void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
+                        const Tokenizer& tokenizer, const ChatSettings& settings) {
+    if (prepared.images.empty() || prepared.renderedPromptTemplate.empty() || prepared.visionSentinelPrefix.empty()) {
+        throw ApiError(500, "vision_prompt_state_invalid", "Prepared chat does not contain pending vision images");
+    }
+    if (tokenCounts.size() != prepared.images.size()) {
+        throw ApiError(500, "vision_segment_mismatch", "Encoded vision segment count does not match request image count");
+    }
+    std::string expanded = prepared.renderedPromptTemplate;
+    for (size_t i = 0; i < tokenCounts.size(); ++i) {
+        if (tokenCounts[i] == 0) {
+            throw ApiError(500, "vision_segment_empty", "Encoded vision segment produced zero tokens");
+        }
+        const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
+        const size_t pos = expanded.find(sentinel);
+        if (pos == std::string::npos) {
+            throw ApiError(500, "vision_sentinel_missing", "Image placeholder missing from rendered chat template");
+        }
+        std::string replacement;
+        replacement.reserve(32 + static_cast<size_t>(tokenCounts[i]) * 13);
+        replacement += "<|vision_start|>";
+        for (uint32_t t = 0; t < tokenCounts[i]; ++t) {
+            replacement += "<|image_pad|>";
+        }
+        replacement += "<|vision_end|>";
+        expanded.replace(pos, sentinel.size(), replacement);
+    }
+    const auto ids = tokenizer.encode(expanded);
+    if (ids.empty() || ids.size() > settings.maxPromptTokens) {
+        Invalid("messages", "Rendered multimodal prompt token count exceeds the server limit or is empty");
+    }
+    if (ids.size() > settings.maxContextTokens ||
+        prepared.options.generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
+        throw ApiError(400, "context_length_exceeded",
+                       "Multimodal prompt and requested completion do not fit the configured context",
+                       "max_completion_tokens");
+    }
+    prepared.promptIds.clear();
+    prepared.promptIds.reserve(ids.size());
+    for (const int token : ids) {
+        if (token < 0 || token >= tokenizer.vocab_size()) {
+            throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid multimodal prompt token");
+        }
+        prepared.promptIds.push_back(static_cast<int32_t>(token));
+    }
+    prepared.renderedPromptTemplate.clear();
+    prepared.renderedPromptTemplate.shrink_to_fit();
 }
 
 std::string DecodeChatToken(const Tokenizer& tokenizer, const PreparedChat& prepared, int32_t tokenId) {

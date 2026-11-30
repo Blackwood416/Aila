@@ -127,7 +127,8 @@ core::SchedulerOptions CoreLimits(const wire::Limits& limits, uint32_t maxDecode
 
 bool IsControl(std::string_view method) noexcept {
     return method != "model.load" && method != "session.create" && method != "request.submit" &&
-        method != "session.reset" && method != "session.truncate" && method != "worker.memory_query";
+        method != "session.reset" && method != "session.truncate" && method != "worker.memory_query" &&
+        method != "session.vision_encode" && method != "session.vision_apply";
 }
 
 struct CommandFailure : std::runtime_error {
@@ -602,6 +603,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         response.model.memory = record->memory;
                         response.model.capabilities.emplace_back("allocation_limits_v1");
                     }
+                    if (record->model->VisionEnabled()) {
+                        response.model.capabilities.emplace_back("vision_input_v1");
+                    }
                     self->SendResponse(std::move(response), input);
                 });
             });
@@ -712,6 +716,107 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     auto response = self->ResponseFor(*input);
                     response.session = {record->id, record->model->id,
                         static_cast<uint32_t>(record->session->Capacity()), record->session->CacheBytes(), false, restored};
+                    self->SendResponse(std::move(response), input);
+                });
+            });
+        } catch (...) { record->contextPending = false; throw; }
+    }
+
+    void VisionEncode(const std::shared_ptr<Input>& input, wire::Command command) {
+        RequireReady();
+        auto record = Session(command.sessionId);
+        if (record->contextPending || record->session->Busy())
+            throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
+        auto self = shared_from_this();
+        record->contextPending = true;
+        try {
+            Lifecycle([self, input, record, paths = std::move(command.imagePaths)] {
+                std::exception_ptr failure;
+                core::VisionEncodeResult encoded;
+                try {
+                    self->RequireReady();
+                    encoded = record->session->EncodeVisionImages(paths);
+                    self->CheckLifecycleFault();
+                    self->RequireReady();
+                } catch (...) {
+                    failure = std::current_exception();
+                    bool runtimeCause = false;
+                    try { std::rethrow_exception(failure); }
+                    catch (const core::Error& error) {
+                        runtimeCause = error.Code() == core::ErrorCode::RuntimeFault;
+                        if (runtimeCause) self->PublishFault(error.what());
+                    } catch (...) {}
+                    try {
+                        self->CheckLifecycleFault();
+                        if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
+                    } catch (...) { failure = std::current_exception(); }
+                }
+                self->Post([self, input, record, encoded = std::move(encoded), failure] {
+                    record->contextPending = false;
+                    if (failure) { self->RejectException(input, failure); return; }
+                    if (self->stopping.load() || self->domainFaulted.load()) {
+                        self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
+                                     "Worker stopped before vision encode publication");
+                        return;
+                    }
+                    auto response = self->ResponseFor(*input);
+                    response.vision.sessionId = record->id;
+                    response.vision.imageTokenId = encoded.imageTokenId;
+                    response.vision.segments.reserve(encoded.segments.size());
+                    for (const auto& seg : encoded.segments) {
+                        response.vision.segments.push_back({
+                            static_cast<uint32_t>(seg.tokenCount),
+                            static_cast<uint32_t>(seg.gridT),
+                            static_cast<uint32_t>(seg.gridH),
+                            static_cast<uint32_t>(seg.gridW),
+                        });
+                    }
+                    self->SendResponse(std::move(response), input);
+                });
+            });
+        } catch (...) { record->contextPending = false; throw; }
+    }
+
+    void VisionApply(const std::shared_ptr<Input>& input, wire::Command command) {
+        RequireReady();
+        auto record = Session(command.sessionId);
+        if (record->contextPending || record->session->Busy())
+            throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
+        auto self = shared_from_this();
+        record->contextPending = true;
+        try {
+            std::vector<int> prompt(command.promptIds.begin(), command.promptIds.end());
+            Lifecycle([self, input, record, prompt = std::move(prompt)] {
+                std::exception_ptr failure;
+                try {
+                    self->RequireReady();
+                    record->session->ApplyVisionPrompt(prompt);
+                    self->CheckLifecycleFault();
+                    self->RequireReady();
+                } catch (...) {
+                    failure = std::current_exception();
+                    bool runtimeCause = false;
+                    try { std::rethrow_exception(failure); }
+                    catch (const core::Error& error) {
+                        runtimeCause = error.Code() == core::ErrorCode::RuntimeFault;
+                        if (runtimeCause) self->PublishFault(error.what());
+                    } catch (...) {}
+                    try {
+                        self->CheckLifecycleFault();
+                        if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
+                    } catch (...) { failure = std::current_exception(); }
+                }
+                self->Post([self, input, record, failure] {
+                    record->contextPending = false;
+                    if (failure) { self->RejectException(input, failure); return; }
+                    if (self->stopping.load() || self->domainFaulted.load()) {
+                        self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
+                                     "Worker stopped before vision prompt publication");
+                        return;
+                    }
+                    auto response = self->ResponseFor(*input);
+                    response.session = {record->id, record->model->id,
+                        static_cast<uint32_t>(record->session->Capacity()), record->session->CacheBytes(), false, 0};
                     self->SendResponse(std::move(response), input);
                 });
             });
@@ -863,6 +968,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 }
                 case wire::Method::SessionReset:
                 case wire::Method::SessionTruncate: ChangeContext(input, command); break;
+                case wire::Method::SessionVisionEncode: VisionEncode(input, std::move(command)); break;
+                case wire::Method::SessionVisionApply: VisionApply(input, std::move(command)); break;
                 case wire::Method::RequestSubmit: Submit(input, std::move(command)); break;
                 case wire::Method::RequestCancel: {
                     auto record = Request(command.inferenceId);

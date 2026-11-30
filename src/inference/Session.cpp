@@ -39,6 +39,14 @@ std::vector<ExecutionResult> SessionBackend::ForwardDecodeBatch(
     throw Error(ErrorCode::UnsupportedModel, "Session backend does not support decode batching");
 }
 
+VisionEncodeResult SessionBackend::EncodeVisionImages(const std::vector<std::string>&) {
+    throw Error(ErrorCode::UnsupportedModel, "Session backend does not support vision inputs");
+}
+
+void SessionBackend::ApplyVisionPrompt(const std::vector<int>&) {
+    throw Error(ErrorCode::UnsupportedModel, "Session backend does not support vision inputs");
+}
+
 SessionState::SessionState(std::unique_ptr<SessionBackend> backend)
     : backend(std::move(backend)),
       capacity(this->backend ? this->backend->Capacity() : 0),
@@ -111,6 +119,45 @@ int SessionState::Truncate(int length) {
     }
     Release();
     return restoredLength;
+}
+
+VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::string>& imagePaths) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (imagePaths.empty() || imagePaths.size() > 8) {
+            throw Error(ErrorCode::InvalidArgument, "Vision encoding requires between 1 and 8 image paths");
+        }
+        auto result = backend->EncodeVisionImages(imagePaths);
+        Release();
+        return result;
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+void SessionState::ApplyVisionPrompt(const std::vector<int>& promptIds) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        ValidateTokens(promptIds, vocabSize);
+        if (CheckedContextLength(*backend, capacity) != 0) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "Vision prompt application requires an empty session context");
+        }
+        if (promptIds.size() > static_cast<size_t>(capacity)) {
+            throw Error(ErrorCode::ContextOverflow,
+                        "Vision prompt exceeds the session context capacity");
+        }
+        backend->ApplyVisionPrompt(promptIds);
+        Release();
+    } catch (...) {
+        Release();
+        throw;
+    }
 }
 
 std::vector<float> SessionState::ForwardLogits(const std::vector<int>& tokenIds) {

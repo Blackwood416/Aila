@@ -93,6 +93,8 @@ public:
     std::shared_ptr<SessionState> CreateSession();
     int VocabSize() const noexcept;
     int MaxSequenceLength() const noexcept;
+    bool VisionEnabled() const noexcept;
+    int VisionImageTokenId() const noexcept;
     size_t ActiveSessions() const;
     size_t SessionReservationBytes() const noexcept;
     size_t SessionHostReservationBytes() const noexcept;

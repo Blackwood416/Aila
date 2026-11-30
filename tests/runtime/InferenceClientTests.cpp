@@ -176,6 +176,17 @@ public:
             response.session.contextLength = command.method == wire::Method::SessionReset ? 0 : command.contextLength;
             sessions_.at(command.sessionId) = response.session;
             break;
+        case wire::Method::SessionVisionEncode:
+            response.vision.sessionId = command.sessionId;
+            response.vision.imageTokenId = 248056;
+            response.vision.segments.assign(command.imagePaths.size(), {4, 1, 2, 2});
+            break;
+        case wire::Method::SessionVisionApply:
+            response.session = sessions_.at(command.sessionId);
+            response.session.contextLength = 0;
+            response.session.busy = false;
+            sessions_.at(command.sessionId) = response.session;
+            break;
         case wire::Method::RequestSubmit: {
             Record record;
             record.submit = command;
