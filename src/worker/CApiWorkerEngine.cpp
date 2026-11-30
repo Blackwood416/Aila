@@ -1,4 +1,5 @@
 #include "worker/CApiWorkerEngine.hpp"
+#include "audio/AudioPreprocessor.hpp"
 
 #include <atomic>
 #include <limits>
@@ -31,9 +32,13 @@ void CApiWorkerEngine::reset_context() { aila_engine_reset_context(engine_); }
 
 int CApiWorkerEngine::context_length() const { return aila_engine_context_length(engine_); }
 
-int CApiWorkerEngine::last_error_code() const { return aila_last_error_code(engine_); }
+int CApiWorkerEngine::last_error_code() const {
+    if (local_error_code_ != AILA_OK) return local_error_code_;
+    return aila_last_error_code(engine_);
+}
 
 std::string CApiWorkerEngine::last_error_message() const {
+    if (local_error_code_ != AILA_OK) return local_error_message_;
     const char* message = aila_last_error_message(engine_);
     return message == nullptr ? std::string{} : std::string(message);
 }
@@ -331,10 +336,46 @@ int CApiWorkerEngine::synthesize_stream(
 bool CApiWorkerEngine::align(
     const aila::worker::AlignmentRequest& request,
     std::vector<aila::worker::AlignedWordResult>& output) {
+    local_error_code_ = AILA_OK;
+    local_error_message_.clear();
     AilaAlignedWord* words = nullptr;
     int count = 0;
     int status = AILA_ERR_RUNTIME;
-    if (request.method == aila::worker::AlignmentMethod::Text) {
+    if (request.method == aila::worker::AlignmentMethod::File) {
+        AudioBuffer audio;
+        std::string load_error;
+        if (!load_audio(request.audio_path, audio, &load_error)) {
+            local_error_code_ = AILA_ERR_INVALID_ARGUMENT;
+            local_error_message_ = load_error.empty() ? "Failed to decode audio file for alignment" : load_error;
+            output.clear();
+            return false;
+        }
+        std::vector<float> mono;
+        if (audio.channels > 1) {
+            const size_t frames = audio.samples.size() / static_cast<size_t>(audio.channels);
+            mono.resize(frames);
+            for (size_t i = 0; i < frames; ++i) {
+                float sum = 0.0f;
+                for (int c = 0; c < audio.channels; ++c) {
+                    sum += audio.samples[i * static_cast<size_t>(audio.channels) + static_cast<size_t>(c)];
+                }
+                mono[i] = sum / static_cast<float>(audio.channels);
+            }
+        } else {
+            mono = std::move(audio.samples);
+        }
+        if (mono.empty() || audio.sample_rate <= 0 ||
+            mono.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+            local_error_code_ = AILA_ERR_INVALID_ARGUMENT;
+            local_error_message_ = "Decoded audio for alignment is empty or invalid";
+            output.clear();
+            return false;
+        }
+        status = aila_align(
+            engine_, mono.data(), static_cast<int>(mono.size()),
+            audio.sample_rate, request.text.c_str(), request.language.c_str(),
+            &words, &count);
+    } else if (request.method == aila::worker::AlignmentMethod::Text) {
         status = aila_align(
             engine_, request.samples.data(), static_cast<int>(request.samples.size()),
             request.sample_rate, request.text.c_str(), request.language.c_str(),

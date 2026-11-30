@@ -75,11 +75,13 @@ void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
                  "  --config PATH               Persistent JSON config file (default: aila-server.json beside AilaServer.exe)\n"
-                 "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26\n"
+                 "  --backend NAME              qwen3_nf4 (default), qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26\n"
                  "  --asr-model PATH            Co-host Qwen3-ASR model directory\n"
+                 "  --align-model PATH          Co-host Qwen3-ForcedAligner model directory\n"
                  "  --tts-model PATH            Co-host Qwen3-TTS model directory\n"
                  "  --yolo-model PATH           Co-host YOLO26 model directory\n"
                  "  --asr-max-seq N             Max sequence length for ASR worker, 32..262144 (4096)\n"
+                 "  --align-max-seq N           Max sequence length for ForcedAligner worker, 32..262144 (4096)\n"
                  "  --tts-max-seq N             Max sequence length for TTS worker, 32..262144 (4096)\n"
                  "  --kv-type TYPE              auto (default), bf16, or int8 (qwen4exp_nf4 only)\n"
                  "  --host ADDR                 Listen address (127.0.0.1)\n"
@@ -146,9 +148,11 @@ int main(int argc, char** argv) {
             }
             else if (name == "--model") { options.modelDirectory = std::filesystem::u8path(value); cliProvided.model = true; }
             else if (name == "--asr-model") { options.asrModelDirectory = std::filesystem::u8path(value); cliProvided.asrModel = true; }
+            else if (name == "--align-model") { options.alignModelDirectory = std::filesystem::u8path(value); cliProvided.alignModel = true; }
             else if (name == "--tts-model") { options.ttsModelDirectory = std::filesystem::u8path(value); cliProvided.ttsModel = true; }
             else if (name == "--yolo-model") { options.yoloModelDirectory = std::filesystem::u8path(value); cliProvided.yoloModel = true; }
             else if (name == "--asr-max-seq") { options.asrMaxSeq = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.asrMaxSeq = true; }
+            else if (name == "--align-max-seq") { options.alignMaxSeq = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.alignMaxSeq = true; }
             else if (name == "--tts-max-seq") { options.ttsMaxSeq = static_cast<uint32_t>(Number(value, 32, 262144, name)); cliProvided.ttsMaxSeq = true; }
             else if (name == "--log-level") {
                 const auto parsed = aila::server::TryParseLogLevel(value);
@@ -239,6 +243,9 @@ int main(int argc, char** argv) {
                 if (!cliProvided.asrModel && filePresence.asrModel && !fileConfig.restartRequired.asrModel.empty()) {
                     options.asrModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.asrModel);
                 }
+                if (!cliProvided.alignModel && filePresence.alignModel && !fileConfig.restartRequired.alignModel.empty()) {
+                    options.alignModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.alignModel);
+                }
                 if (!cliProvided.ttsModel && filePresence.ttsModel && !fileConfig.restartRequired.ttsModel.empty()) {
                     options.ttsModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.ttsModel);
                 }
@@ -246,6 +253,7 @@ int main(int argc, char** argv) {
                     options.yoloModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.yoloModel);
                 }
                 if (!cliProvided.asrMaxSeq && filePresence.asrMaxSeq) options.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+                if (!cliProvided.alignMaxSeq && filePresence.alignMaxSeq) options.alignMaxSeq = fileConfig.restartRequired.alignMaxSeq;
                 if (!cliProvided.ttsMaxSeq && filePresence.ttsMaxSeq) options.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
                 if (!cliProvided.logFile && filePresence.logFile && !fileConfig.restartRequired.logFile.empty()) {
                     options.logFile = std::filesystem::u8path(fileConfig.restartRequired.logFile);
@@ -307,13 +315,16 @@ int main(int argc, char** argv) {
 
         if (!aila::server::IsValidBackend(options.backend)) {
             throw std::invalid_argument(
-                "--backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26");
+                "--backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
         }
-        // Single-modality convenience: --backend qwen3_asr|qwen3_tts|yolo26 with --model PATH
-        if ((options.backend == "qwen3_asr" || options.backend == "qwen3_tts" || options.backend == "yolo26") &&
+        // Single-modality convenience: --backend qwen3_asr|qwen3_forced_aligner|qwen3_tts|yolo26 with --model PATH
+        if ((options.backend == "qwen3_asr" || options.backend == "qwen3_forced_aligner" ||
+             options.backend == "qwen3_tts" || options.backend == "yolo26") &&
             !options.modelDirectory.empty()) {
             if (options.backend == "qwen3_asr" && options.asrModelDirectory.empty()) {
                 options.asrModelDirectory = std::move(options.modelDirectory);
+            } else if (options.backend == "qwen3_forced_aligner" && options.alignModelDirectory.empty()) {
+                options.alignModelDirectory = std::move(options.modelDirectory);
             } else if (options.backend == "qwen3_tts" && options.ttsModelDirectory.empty()) {
                 options.ttsModelDirectory = std::move(options.modelDirectory);
             } else if (options.backend == "yolo26" && options.yoloModelDirectory.empty()) {
@@ -326,7 +337,8 @@ int main(int argc, char** argv) {
             options.workerExecutable = DefaultWorkerExecutable();
         }
         if (options.modelDirectory.empty() && options.asrModelDirectory.empty() &&
-            options.ttsModelDirectory.empty() && options.yoloModelDirectory.empty()) {
+            options.alignModelDirectory.empty() && options.ttsModelDirectory.empty() &&
+            options.yoloModelDirectory.empty()) {
             Usage();
             throw std::invalid_argument("--model is required");
         }
@@ -392,6 +404,7 @@ int main(int argc, char** argv) {
             options.modelId = options.backend == "qwen3_nf4" ? "qwen3"
                 : options.backend == "qwen4exp_nf4" ? "qwen4exp"
                 : options.backend == "qwen3_asr" ? "qwen3-asr"
+                : options.backend == "qwen3_forced_aligner" ? "qwen3-forced-aligner"
                 : options.backend == "qwen3_tts" ? "qwen3-tts"
                 : options.backend == "yolo26" ? "yolo26" : "qwen3.5";
         }
@@ -404,6 +417,8 @@ int main(int argc, char** argv) {
             options.modelDirectory = std::filesystem::absolute(options.modelDirectory).lexically_normal();
         if (!options.asrModelDirectory.empty())
             options.asrModelDirectory = std::filesystem::absolute(options.asrModelDirectory).lexically_normal();
+        if (!options.alignModelDirectory.empty())
+            options.alignModelDirectory = std::filesystem::absolute(options.alignModelDirectory).lexically_normal();
         if (!options.ttsModelDirectory.empty())
             options.ttsModelDirectory = std::filesystem::absolute(options.ttsModelDirectory).lexically_normal();
         if (!options.yoloModelDirectory.empty())
@@ -436,9 +451,11 @@ int main(int argc, char** argv) {
                 }
             }
             if (filePresence.asrModel) saved.restartRequired.asrModel = fileConfig.restartRequired.asrModel;
+            if (filePresence.alignModel) saved.restartRequired.alignModel = fileConfig.restartRequired.alignModel;
             if (filePresence.ttsModel) saved.restartRequired.ttsModel = fileConfig.restartRequired.ttsModel;
             if (filePresence.yoloModel) saved.restartRequired.yoloModel = fileConfig.restartRequired.yoloModel;
             if (filePresence.asrMaxSeq) saved.restartRequired.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+            if (filePresence.alignMaxSeq) saved.restartRequired.alignMaxSeq = fileConfig.restartRequired.alignMaxSeq;
             if (filePresence.ttsMaxSeq) saved.restartRequired.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
             if (filePresence.logFile) saved.restartRequired.logFile = fileConfig.restartRequired.logFile;
             if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;

@@ -74,6 +74,8 @@ public:
 private:
     AilaEngine* engine_ = nullptr;
     std::unordered_map<uint64_t, AilaTranscribeStream*> asr_streams_;
+    int local_error_code_ = AILA_OK;
+    std::string local_error_message_;
 };
 
 } // namespace aila::worker

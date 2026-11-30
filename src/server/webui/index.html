@@ -75,6 +75,20 @@
             <span id="health-pill-text">Connecting</span>
             <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
           </button>
+          <div id="media-quick-bar" class="media-quick-bar" role="group" aria-label="Multimodal quick launch">
+            <button class="btn btn-sm media-quick-btn" type="button" data-media-tab="asr" data-i18n-title="openAsrLab">
+              <span class="mod-dot"></span><span>ASR</span>
+            </button>
+            <button class="btn btn-sm media-quick-btn" type="button" data-media-tab="align" data-i18n-title="openAlignLab">
+              <span class="mod-dot"></span><span>Align</span>
+            </button>
+            <button class="btn btn-sm media-quick-btn" type="button" data-media-tab="tts" data-i18n-title="openTtsLab">
+              <span class="mod-dot"></span><span>TTS</span>
+            </button>
+            <button class="btn btn-sm media-quick-btn" type="button" data-media-tab="yolo" data-i18n-title="openYoloLab">
+              <span class="mod-dot"></span><span>YOLO</span>
+            </button>
+          </div>
           <button id="media-btn" class="btn btn-sm" type="button" data-i18n-title="mediaBtnTitle">
             <span data-i18n="mediaBtn">Media Lab</span>
           </button>
@@ -337,6 +351,7 @@
           <option value="aila">aila</option>
           <option value="worker:llm">worker:llm</option>
           <option value="worker:asr">worker:asr</option>
+          <option value="worker:align">worker:align</option>
           <option value="worker:tts">worker:tts</option>
           <option value="worker:yolo">worker:yolo</option>
         </select>
@@ -360,6 +375,7 @@
       <div class="modal-body">
         <div class="media-tabs" role="tablist">
           <button class="btn btn-sm media-tab-btn btn-active" type="button" data-media-tab="asr" data-i18n="mediaTabAsr">ASR Speech-to-Text</button>
+          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="align" data-i18n="mediaTabAlign">ForcedAligner</button>
           <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="tts" data-i18n="mediaTabTts">TTS Text-to-Speech</button>
           <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="yolo" data-i18n="mediaTabYolo">YOLO Object Detection</button>
         </div>

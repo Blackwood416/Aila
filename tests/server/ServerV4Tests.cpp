@@ -351,6 +351,47 @@ void TestCorsAndApiKeyAuth() {
                  "Control chars in restart_required.api_key must fail");
 }
 
+void TestForcedAlignerConfigAndPayload() {
+    using namespace aila::server;
+
+    Expect(IsValidBackend("qwen3_forced_aligner"), "qwen3_forced_aligner must be valid backend");
+
+    PersistentServerConfig cfg;
+    const Json::Value patch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "backend": "qwen3_forced_aligner",
+            "align_model": "models/Qwen3-ForcedAligner-0.6B",
+            "align_max_seq": 8192
+        }
+    })");
+    ConfigPresence presence;
+    ApplyConfigPatch(patch, cfg, 4096, false, &presence);
+    Expect(presence.alignModel && cfg.restartRequired.alignModel == "models/Qwen3-ForcedAligner-0.6B",
+           "align_model patch stored");
+    Expect(presence.alignMaxSeq && cfg.restartRequired.alignMaxSeq == 8192, "align_max_seq patch stored");
+    const Json::Value jsonOut = ToJson(cfg);
+    Expect(jsonOut["restart_required"]["align_model"].asString() == "models/Qwen3-ForcedAligner-0.6B",
+           "ToJson emits align_model");
+    Expect(jsonOut["restart_required"]["align_max_seq"].asUInt() == 8192u, "ToJson emits align_max_seq");
+
+    const std::string rawText = std::string("\xE4\xBD\xA0\xE5\xA5\xBD"); // "你好" (6 bytes UTF-8)
+    std::vector<std::byte> attachment;
+    attachment.reserve(rawText.size());
+    for (unsigned char ch : rawText) attachment.push_back(static_cast<std::byte>(ch));
+    const auto items = ParseAlignmentResultPayload(
+        R"({"wordCount":2,"textByteCount":6,"words":[{"textOffset":0,"textBytes":3,"startMs":100,"endMs":320},{"textOffset":3,"textBytes":3,"startMs":320,"endMs":640}]})",
+        attachment);
+    Expect(items.size() == 2, "ParseAlignmentResultPayload item count");
+    Expect(items[0].text == "\xE4\xBD\xA0" && items[0].startMs == 100 && items[0].endMs == 320, "Item 0 parsed");
+    Expect(items[1].text == "\xE5\xA5\xBD" && items[1].startMs == 320 && items[1].endMs == 640, "Item 1 parsed");
+
+    ExpectThrows([&] {
+        (void)ParseAlignmentResultPayload(
+            R"({"wordCount":1,"textByteCount":99,"words":[{"textOffset":0,"textBytes":3,"startMs":0,"endMs":10}]})",
+            attachment);
+    }, "Mismatched textByteCount must throw");
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +401,7 @@ int main() {
         TestMediaHelpers();
         TestCliOpenAndRestartHelpers();
         TestCorsAndApiKeyAuth();
+        TestForcedAlignerConfigAndPayload();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

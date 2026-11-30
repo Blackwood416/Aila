@@ -16,6 +16,7 @@ struct ServerOptions {
     std::filesystem::path workerExecutable;
     std::filesystem::path modelDirectory;
     std::filesystem::path asrModelDirectory;
+    std::filesystem::path alignModelDirectory;
     std::filesystem::path ttsModelDirectory;
     std::filesystem::path yoloModelDirectory;
     std::filesystem::path logFile;
@@ -41,6 +42,7 @@ struct ServerOptions {
     uint32_t maxDecodeBatchSize = 1;
     uint32_t contextTokens = 4096;
     uint32_t asrMaxSeq = 4096;
+    uint32_t alignMaxSeq = 4096;
     uint32_t ttsMaxSeq = 4096;
     uint32_t prefillChunkSize = 512;
     bool reuseSessions = true;

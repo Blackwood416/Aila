@@ -155,9 +155,11 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            enableWebUi == other.enableWebUi &&
            logFile == other.logFile &&
            asrModel == other.asrModel &&
+           alignModel == other.alignModel &&
            ttsModel == other.ttsModel &&
            yoloModel == other.yoloModel &&
            asrMaxSeq == other.asrMaxSeq &&
+           alignMaxSeq == other.alignMaxSeq &&
            ttsMaxSeq == other.ttsMaxSeq &&
            context == other.context &&
            prefillChunkSize == other.prefillChunkSize &&
@@ -205,8 +207,8 @@ bool IsValidHost(std::string_view value) noexcept {
 
 bool IsValidBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen35_nf4" || value == "qwen35_bf16" ||
-           value == "qwen4exp_nf4" || value == "qwen3_asr" || value == "qwen3_tts" ||
-           value == "yolo26";
+           value == "qwen4exp_nf4" || value == "qwen3_asr" || value == "qwen3_forced_aligner" ||
+           value == "qwen3_tts" || value == "yolo26";
 }
 
 bool IsValidKvType(std::string_view value) noexcept {
@@ -355,15 +357,17 @@ Json::Value ParseStrictConfigJson(std::string_view body) {
 
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel) {
     const bool hasAnyModel = HasNonWhitespace(config.model) || HasNonWhitespace(config.asrModel) ||
-                             HasNonWhitespace(config.ttsModel) || HasNonWhitespace(config.yoloModel);
+                             HasNonWhitespace(config.alignModel) || HasNonWhitespace(config.ttsModel) ||
+                             HasNonWhitespace(config.yoloModel);
     if ((!allowEmptyModel && !hasAnyModel) || config.model.size() > 4096 ||
-        config.asrModel.size() > 4096 || config.ttsModel.size() > 4096 ||
-        config.yoloModel.size() > 4096 || config.logFile.size() > 4096) {
+        config.asrModel.size() > 4096 || config.alignModel.size() > 4096 ||
+        config.ttsModel.size() > 4096 || config.yoloModel.size() > 4096 ||
+        config.logFile.size() > 4096) {
         InvalidParam("restart_required.model", "At least one model path must be configured and paths must not exceed 4096 bytes");
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_tts or yolo26");
+                     "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -385,6 +389,9 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (config.asrMaxSeq < 32 || config.asrMaxSeq > 262144) {
         InvalidParam("restart_required.asr_max_seq", "asr_max_seq must be in 32..262144");
+    }
+    if (config.alignMaxSeq < 32 || config.alignMaxSeq > 262144) {
+        InvalidParam("restart_required.align_max_seq", "align_max_seq must be in 32..262144");
     }
     if (config.ttsMaxSeq < 32 || config.ttsMaxSeq > 262144) {
         InvalidParam("restart_required.tts_max_seq", "tts_max_seq must be in 32..262144");
@@ -493,7 +500,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         CheckAllowedFields(rr, {
             "model", "backend", "kv_type", "host", "port", "cors_origin", "api_key",
             "enable_webui", "log_file",
-            "asr_model", "tts_model", "yolo_model", "asr_max_seq", "tts_max_seq",
+            "asr_model", "align_model", "tts_model", "yolo_model",
+            "asr_max_seq", "align_max_seq", "tts_max_seq",
             "context", "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
             "mtp", "mtp_max_context", "warmup", "memory_sample_ms",
             "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes", "env"
@@ -544,6 +552,10 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             target.restartRequired.asrModel = RequireString(rr["asr_model"], "restart_required.asr_model", true, 4096);
             if (presence) presence->asrModel = true;
         }
+        if (rr.isMember("align_model")) {
+            target.restartRequired.alignModel = RequireString(rr["align_model"], "restart_required.align_model", true, 4096);
+            if (presence) presence->alignModel = true;
+        }
         if (rr.isMember("tts_model")) {
             target.restartRequired.ttsModel = RequireString(rr["tts_model"], "restart_required.tts_model", true, 4096);
             if (presence) presence->ttsModel = true;
@@ -556,6 +568,11 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             target.restartRequired.asrMaxSeq = static_cast<uint32_t>(
                 RequireUnsignedRange(rr["asr_max_seq"], "restart_required.asr_max_seq", 32, 262144));
             if (presence) presence->asrMaxSeq = true;
+        }
+        if (rr.isMember("align_max_seq")) {
+            target.restartRequired.alignMaxSeq = static_cast<uint32_t>(
+                RequireUnsignedRange(rr["align_max_seq"], "restart_required.align_max_seq", 32, 262144));
+            if (presence) presence->alignMaxSeq = true;
         }
         if (rr.isMember("tts_max_seq")) {
             target.restartRequired.ttsMaxSeq = static_cast<uint32_t>(
@@ -725,9 +742,11 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["enable_webui"] = config.enableWebUi;
     value["log_file"] = config.logFile;
     value["asr_model"] = config.asrModel;
+    value["align_model"] = config.alignModel;
     value["tts_model"] = config.ttsModel;
     value["yolo_model"] = config.yoloModel;
     value["asr_max_seq"] = Json::UInt(config.asrMaxSeq);
+    value["align_max_seq"] = Json::UInt(config.alignMaxSeq);
     value["tts_max_seq"] = Json::UInt(config.ttsMaxSeq);
     value["context"] = Json::UInt(config.context);
     value["prefill_chunk_size"] = Json::UInt(config.prefillChunkSize);
@@ -816,9 +835,11 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.enableWebUi = options.enableWebUi;
     config.logFile = options.logFile.u8string();
     config.asrModel = options.asrModelDirectory.u8string();
+    config.alignModel = options.alignModelDirectory.u8string();
     config.ttsModel = options.ttsModelDirectory.u8string();
     config.yoloModel = options.yoloModelDirectory.u8string();
     config.asrMaxSeq = options.asrMaxSeq;
+    config.alignMaxSeq = options.alignMaxSeq;
     config.ttsMaxSeq = options.ttsMaxSeq;
     config.context = options.contextTokens;
     config.prefillChunkSize = options.prefillChunkSize;

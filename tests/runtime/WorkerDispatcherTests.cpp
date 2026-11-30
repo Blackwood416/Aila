@@ -1071,6 +1071,33 @@ void test_alignment_wire_methods_validate_and_preserve_inputs() {
                    std::vector<std::string>({u8"猫", "", u8"dog🐕"}),
            name, "pre-tokenized words changed");
 
+    const Frame align_file_resp = dispatcher.dispatch(
+        request(3210, "align.file",
+                u8R"({"wavPath":"C:\\音频\\测试.wav","text":"你好世界","language":"Chinese"})"),
+        should_shutdown);
+    expect(align_file_resp.header.kind == "result" && state.alignment_calls == 3,
+           name, "valid align.file request failed");
+    expect(state.alignment_request.method == AlignmentMethod::File &&
+               state.alignment_request.audio_path == u8R"(C:\音频\测试.wav)" &&
+               state.alignment_request.text == u8"你好世界" &&
+               state.alignment_request.language == "Chinese",
+           name, "align.file arguments changed");
+    expect(attachment_string(align_file_resp) == u8"你好", name, "align.file attachment changed");
+
+    Frame bad_align_file = request(
+        3211, "align.file",
+        R"({"wavPath":"a.wav","text":"","language":"Chinese"})");
+    expect(dispatcher.dispatch(bad_align_file, should_shutdown).header.kind == "error" &&
+               state.alignment_calls == 3,
+           name, "empty text in align.file reached adapter");
+    Frame attached_align_file = request(
+        3212, "align.file",
+        R"({"wavPath":"a.wav","text":"hi","language":"English"})");
+    attached_align_file.attachment.push_back(std::byte{1});
+    expect(dispatcher.dispatch(attached_align_file, should_shutdown).header.kind == "error" &&
+               state.alignment_calls == 3,
+           name, "align.file accepted unexpected attachment");
+
     const int calls = state.alignment_calls;
     for (std::string payload : {
              R"({"sampleCount":4,"sampleRate":1,"elementSize":4,"byteCount":12,"text":"x","language":"y"})",

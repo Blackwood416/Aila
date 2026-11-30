@@ -43,9 +43,11 @@ struct RestartRequiredConfig {
     bool enableWebUi = true;
     std::string logFile;
     std::string asrModel;
+    std::string alignModel;
     std::string ttsModel;
     std::string yoloModel;
     uint32_t asrMaxSeq = 4096;
+    uint32_t alignMaxSeq = 4096;
     uint32_t ttsMaxSeq = 4096;
     uint32_t context = 4096;
     uint32_t prefillChunkSize = 512;
@@ -91,9 +93,11 @@ struct ConfigPresence {
     bool enableWebUi = false;
     bool logFile = false;
     bool asrModel = false;
+    bool alignModel = false;
     bool ttsModel = false;
     bool yoloModel = false;
     bool asrMaxSeq = false;
+    bool alignMaxSeq = false;
     bool ttsMaxSeq = false;
     bool context = false;
     bool prefillChunkSize = false;

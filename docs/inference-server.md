@@ -1,6 +1,6 @@
 # C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
-`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
+`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
 服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
 
@@ -53,10 +53,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_tts` 或 `yolo26` |
+| `--backend` | `qwen3_nf4` | `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
-| `--asr-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
-| `--asr-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / TTS Worker 最大序列长度 |
+| `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
+| `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
 | `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |
 | `--log-file` | 空 | 可选 UTF-8 日志落盘文件路径（stderr 始终输出结构化日志，stdout 仅保留 `ready` 与关闭摘要） |
 | `--env` | 无 | 可重复传入 `KEY=VALUE`，在启动 Worker 前写入进程环境；受保护的运行时键自动附加到 `AILA_WORKER_ENV_PASSTHROUGH` |
@@ -104,8 +104,9 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/TTS/YOLO）的 OpenAI 风格模型列表（初始化期间返回 503 `server_initializing`） |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
-| `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，返回 `json`/`verbose_json`/`text`） |
-| `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64` 声音克隆，返回 `audio/wav` 或原始 `pcm`） |
+| `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，支持 `segment_sec` 与 `past_text_conditioning`，返回 `json`/`verbose_json`/`text`） |
+| `POST /v1/audio/alignments` | Qwen3-ForcedAligner 强制时间戳对齐（支持 `multipart/form-data` `file`+`text`+`language` 或 JSON `audio_base64`，返回字/词级毫秒 `start_ms`/`end_ms` 列表） |
+| `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64`/`voice_clone_mode` 声音克隆与采样参数，返回 `audio/wav` 或原始 `pcm`） |
 | `POST /v1/vision/detections` | YOLO26 目标检测（支持 `multipart/form-data` `image`/`file` 或 JSON `image_base64`/`image_url`，返回边界框、置信度与类别） |
 
 当启用 `--api-key`（或 `AILA_SERVER_API_KEY` / `aila-server.json` 中的 `restart_required.api_key`）时：
@@ -118,7 +119,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 省略 CLI，配置 `api_key` 为空或缺省 | 若进程环境中存在非空 `AILA_SERVER_API_KEY` 则回退启用；否则关闭（注意 `POST /api/restart` 继承原启动环境） |
 
 - **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js`、`/favicon.ico`）。
-- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
+- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
 - 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
 
 示例：
@@ -285,7 +286,7 @@ Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模
 3. **多模态融入主对话与实验室操作效率提升** *(已实现)*：
    - 对话输入框支持麦克风语音输入（浏览器录制并重采样编码为 16kHz 单声道 PCM16 WAV 送入 `/v1/audio/transcriptions`）；
    - 助手回复操作栏支持一键朗读（调用 `/v1/audio/speech` 在气泡下方内联播放）；
-   - 多模态实验室 ASR/YOLO 支持拖拽文件、`Ctrl+V` 剪贴板粘贴图片、TTS 音色/语言快捷预设（`vivian`、`serena`、`uncle_fu` 等），YOLO 支持下载带检测框的标注 PNG。
+   - 顶栏提供 `ASR / Align / TTS / YOLO` 一级模态直达入口与加载状态指示灯；多模态实验室支持拖拽文件、`Ctrl+V` 剪贴板粘贴图片、ASR 分段上下文开关与一键发送到对齐、ForcedAligner 交互式字/词级时间轴播放定位与 JSON/SRT 导出、TTS 音色/语言预设与 `voice_clone_mode` + 高级采样参数，YOLO 支持下载带检测框的标注 PNG。
 4. **首 Token 前排队/Prefill 等待状态反馈** *(已实现)*：从发出请求到首 token 到达之间在气泡内显示动态阶段提示与已等待秒数（如等待推理槽位 / 正在处理上下文 Prefill），消除长提示词等待期间空白光标带来的“假死”感。
 5. **危险操作二次确认 + 会话导出/导入与重命名** *(已完成)*：「清空所有会话」及删除非空会话增加确认；支持会话重命名、导出 Markdown / JSON 与备份导入（合并去重且不干扰流式输出会话）。
 6. **键盘快捷键与全局 Toast 反馈** *(已完成)*：支持 `Esc` 按优先级关闭最上层弹窗/菜单/抽屉/编辑态、全局操作轻量 Toast 提示、以及 `Enter` / `Ctrl+Enter` 发送快捷键切换（`localStorage` 持久化并同步单聊/并发窗格）。

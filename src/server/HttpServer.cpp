@@ -299,6 +299,7 @@ public:
     struct PlannedModalities {
         bool llm = false;
         bool asr = false;
+        bool align = false;
         bool tts = false;
         bool yolo = false;
     };
@@ -312,6 +313,7 @@ public:
         }
         plannedModalities.llm = !this->options.modelDirectory.empty();
         plannedModalities.asr = !this->options.asrModelDirectory.empty();
+        plannedModalities.align = !this->options.alignModelDirectory.empty();
         plannedModalities.tts = !this->options.ttsModelDirectory.empty();
         plannedModalities.yolo = !this->options.yoloModelDirectory.empty();
         chat.modelId = this->options.modelId;
@@ -367,6 +369,7 @@ public:
     void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
         std::lock_guard<std::mutex> lock(mutex);
         if (modality == "asr") asrWorker = std::move(worker);
+        else if (modality == "align") alignWorker = std::move(worker);
         else if (modality == "tts") ttsWorker = std::move(worker);
         else if (modality == "yolo") yoloWorker = std::move(worker);
     }
@@ -404,6 +407,7 @@ public:
         std::string appliedLogLevel;
         std::shared_ptr<host::InferenceClient> llmClient;
         std::shared_ptr<MediaWorkerClient> asr;
+        std::shared_ptr<MediaWorkerClient> align;
         std::shared_ptr<MediaWorkerClient> tts;
         std::shared_ptr<MediaWorkerClient> yolo;
         Json::Value payload;
@@ -427,6 +431,7 @@ public:
                 appliedLogLevel = options.logLevel;
                 llmClient = client;
                 asr = asrWorker;
+                align = alignWorker;
                 tts = ttsWorker;
                 yolo = yoloWorker;
             }
@@ -442,6 +447,7 @@ public:
                 }
             }
             if (asr) asr->SetLogLevel(workerLevel);
+            if (align) align->SetLogLevel(workerLevel);
             if (tts) tts->SetLogLevel(workerLevel);
             if (yolo) yolo->SetLogLevel(workerLevel);
         }
@@ -770,6 +776,7 @@ public:
         }
         workerLog.reset();
         if (asrWorker) asrWorker->Shutdown();
+        if (alignWorker) alignWorker->Shutdown();
         if (ttsWorker) ttsWorker->Shutdown();
         if (yoloWorker) yoloWorker->Shutdown();
         pool.Stop();
@@ -786,6 +793,7 @@ public:
         std::shared_ptr<host::InferenceClient> snapClient;
         std::shared_ptr<host::InferenceModel> snapModel;
         std::shared_ptr<MediaWorkerClient> snapAsr;
+        std::shared_ptr<MediaWorkerClient> snapAlign;
         std::shared_ptr<MediaWorkerClient> snapTts;
         std::shared_ptr<MediaWorkerClient> snapYolo;
         {
@@ -793,6 +801,7 @@ public:
             snapClient = client;
             snapModel = model;
             snapAsr = asrWorker;
+            snapAlign = alignWorker;
             snapTts = ttsWorker;
             snapYolo = yoloWorker;
         }
@@ -810,10 +819,11 @@ public:
             llmPending = snapshot.pendingCommands;
         }
         const bool asrHealthy = !snapAsr || snapAsr->IsHealthy();
+        const bool alignHealthy = !snapAlign || snapAlign->IsHealthy();
         const bool ttsHealthy = !snapTts || snapTts->IsHealthy();
         const bool yoloHealthy = !snapYolo || snapYolo->IsHealthy();
         const bool allHealthy = (!snapClient || llmStatus == wire::DomainStatus::Ready) &&
-                                asrHealthy && ttsHealthy && yoloHealthy;
+                                asrHealthy && alignHealthy && ttsHealthy && yoloHealthy;
 
         std::lock_guard<std::mutex> lock(mutex);
         Json::Value value;
@@ -839,6 +849,7 @@ public:
         value["init_detail"] = initDetail;
         value["planned_modalities"]["llm"] = plannedModalities.llm;
         value["planned_modalities"]["asr"] = plannedModalities.asr;
+        value["planned_modalities"]["align"] = plannedModalities.align;
         value["planned_modalities"]["tts"] = plannedModalities.tts;
         value["planned_modalities"]["yolo"] = plannedModalities.yolo;
         value["model"] = options.modelId;
@@ -849,10 +860,12 @@ public:
         value["log_level"] = options.logLevel;
         value["modalities"]["llm"] = static_cast<bool>(snapModel);
         value["modalities"]["asr"] = static_cast<bool>(snapAsr);
+        value["modalities"]["align"] = static_cast<bool>(snapAlign);
         value["modalities"]["tts"] = static_cast<bool>(snapTts);
         value["modalities"]["yolo"] = static_cast<bool>(snapYolo);
         value["modality_models"]["llm"] = snapModel ? options.modelDirectory.u8string() : "";
         value["modality_models"]["asr"] = snapAsr ? snapAsr->ModelDirectory().u8string() : "";
+        value["modality_models"]["align"] = snapAlign ? snapAlign->ModelDirectory().u8string() : "";
         value["modality_models"]["tts"] = snapTts ? snapTts->ModelDirectory().u8string() : "";
         value["modality_models"]["yolo"] = snapYolo ? snapYolo->ModelDirectory().u8string() : "";
         value["max_sessions"] = options.maxSessions;
@@ -958,6 +971,7 @@ public:
     std::shared_ptr<host::InferenceModel> model;
     std::shared_ptr<const Tokenizer> tokenizer;
     std::shared_ptr<MediaWorkerClient> asrWorker;
+    std::shared_ptr<MediaWorkerClient> alignWorker;
     std::shared_ptr<MediaWorkerClient> ttsWorker;
     std::shared_ptr<MediaWorkerClient> yoloWorker;
     std::unique_ptr<WorkerLogCapture> workerLog;
@@ -1457,8 +1471,15 @@ struct ParsedAsrHttp {
     std::string prompt;
     std::string responseFormat = "json";
     float segmentSec = 0.0f;
+    int pastTextConditioning = 1;
     std::optional<double> temperature;
 };
+
+bool ParseBoolOrIntFlagStr(std::string_view text, int& out) noexcept {
+    if (text == "1" || text == "true" || text == "TRUE" || text == "True") { out = 1; return true; }
+    if (text == "0" || text == "false" || text == "FALSE" || text == "False") { out = 0; return true; }
+    return false;
+}
 
 ParsedAsrHttp ParseAsrHttpRequest(const drogon::HttpRequestPtr& request) {
     ParsedAsrHttp parsed;
@@ -1504,6 +1525,13 @@ ParsedAsrHttp ParseAsrHttpRequest(const drogon::HttpRequestPtr& request) {
             }
             parsed.segmentSec = static_cast<float>(v);
         }
+        if (auto it = params.find("past_text_conditioning"); it != params.end() && !it->second.empty()) {
+            int flag = 1;
+            if (!ParseBoolOrIntFlagStr(it->second, flag)) {
+                throw ApiError(400, "invalid_parameter", "past_text_conditioning must be boolean or 0/1", "past_text_conditioning");
+            }
+            parsed.pastTextConditioning = flag;
+        }
     } else if (ct == "application/json") {
         simdjson::dom::parser parser;
         simdjson::dom::element root;
@@ -1542,6 +1570,18 @@ ParsedAsrHttp ParseAsrHttpRequest(const drogon::HttpRequestPtr& request) {
             }
             parsed.segmentSec = static_cast<float>(d);
         }
+        simdjson::dom::element pastEl;
+        if (obj["past_text_conditioning"].get(pastEl) == simdjson::SUCCESS) {
+            bool b = false;
+            int64_t iv = 0;
+            if (pastEl.get_bool().get(b) == simdjson::SUCCESS) {
+                parsed.pastTextConditioning = b ? 1 : 0;
+            } else if (pastEl.get_int64().get(iv) == simdjson::SUCCESS && (iv == 0 || iv == 1)) {
+                parsed.pastTextConditioning = static_cast<int>(iv);
+            } else {
+                throw ApiError(400, "invalid_parameter", "past_text_conditioning must be boolean or 0/1", "past_text_conditioning");
+            }
+        }
     } else {
         throw ApiError(415, "unsupported_media_type", "Use multipart/form-data or application/json");
     }
@@ -1549,6 +1589,72 @@ ParsedAsrHttp ParseAsrHttpRequest(const drogon::HttpRequestPtr& request) {
     if (parsed.responseFormat != "json" && parsed.responseFormat != "verbose_json" &&
         parsed.responseFormat != "text") {
         throw ApiError(400, "invalid_parameter", "response_format must be json, verbose_json or text", "response_format");
+    }
+    return parsed;
+}
+
+struct ParsedAlignHttp {
+    std::string audioBytes;
+    std::string filenameExt = ".wav";
+    std::string text;
+    std::string language = "Chinese";
+};
+
+ParsedAlignHttp ParseAlignHttpRequest(const drogon::HttpRequestPtr& request) {
+    ParsedAlignHttp parsed;
+    const auto ct = MediaContentTypeBase(request);
+    if (ct == "multipart/form-data") {
+        drogon::MultiPartParser mp;
+        if (mp.parse(request) != 0) {
+            throw ApiError(400, "invalid_request", "Malformed multipart/form-data body");
+        }
+        const auto& files = mp.getFiles();
+        const drogon::HttpFile* audioFile = nullptr;
+        for (const auto& f : files) {
+            if (f.getItemName() == "file" || f.getItemName() == "audio") {
+                audioFile = &f;
+                break;
+            }
+        }
+        if (!audioFile && !files.empty()) audioFile = &files.front();
+        if (!audioFile || audioFile->fileLength() == 0) {
+            throw ApiError(400, "invalid_parameter", "Missing audio file upload ('file')", "file");
+        }
+        parsed.audioBytes.assign(audioFile->fileContent());
+        const auto ext = audioFile->getFileExtension();
+        if (!ext.empty()) parsed.filenameExt = "." + std::string(ext);
+
+        const auto& params = mp.getParameters();
+        if (auto it = params.find("text"); it != params.end()) parsed.text = it->second;
+        if (auto it = params.find("language"); it != params.end() && !it->second.empty()) parsed.language = it->second;
+    } else if (ct == "application/json") {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root;
+        simdjson::dom::object obj;
+        if (parser.parse(request->body().data(), request->body().size()).get(root) != simdjson::SUCCESS ||
+            root.get_object().get(obj) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_json", "Expected a valid JSON object");
+        }
+        std::string_view b64;
+        if (obj["audio_base64"].get_string().get(b64) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_parameter", "audio_base64 is required", "audio_base64");
+        }
+        parsed.audioBytes = DecodeBase64Field(b64, "audio_base64");
+        std::string_view sv;
+        if (obj["ext"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+            parsed.filenameExt = std::string(sv);
+        } else if (obj["filename"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+            const auto dot = sv.rfind('.');
+            if (dot != std::string_view::npos) parsed.filenameExt = std::string(sv.substr(dot));
+        }
+        if (obj["text"].get_string().get(sv) == simdjson::SUCCESS) parsed.text.assign(sv);
+        if (obj["language"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) parsed.language.assign(sv);
+    } else {
+        throw ApiError(415, "unsupported_media_type", "Use multipart/form-data or application/json");
+    }
+
+    if (parsed.text.empty()) {
+        throw ApiError(400, "invalid_parameter", "text must be a non-empty string", "text");
     }
     return parsed;
 }
@@ -1733,6 +1839,7 @@ int RunHttpServer(const ServerOptions& options,
 
     const bool hasLlm = !options.modelDirectory.empty();
     const bool hasAsr = !options.asrModelDirectory.empty();
+    const bool hasAlign = !options.alignModelDirectory.empty();
     const bool hasTts = !options.ttsModelDirectory.empty();
     const bool hasYolo = !options.yoloModelDirectory.empty();
 
@@ -1756,6 +1863,7 @@ int RunHttpServer(const ServerOptions& options,
         };
         addMod("llm", hasLlm);
         addMod("asr", hasAsr);
+        addMod("align", hasAlign);
         addMod("tts", hasTts);
         addMod("yolo", hasYolo);
         DefaultServerLog().Info("server",
@@ -1807,7 +1915,8 @@ int RunHttpServer(const ServerOptions& options,
         const bool allowWebUiApi = service->options.enableWebUi &&
             (path == "/api/config" || path == "/api/logs" || path == "/api/restart");
         const bool allowMediaPath =
-            path == "/v1/audio/transcriptions" || path == "/v1/audio/speech" || path == "/v1/vision/detections";
+            path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
+            path == "/v1/audio/speech" || path == "/v1/vision/detections";
         if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
@@ -1879,6 +1988,14 @@ int RunHttpServer(const ServerOptions& options,
             item["context_length"] = snap.options.asrMaxSeq;
             value["data"].append(std::move(item));
         }
+        if (service->alignWorker) {
+            Json::Value item;
+            item["id"] = "qwen3-forced-aligner"; item["object"] = "model";
+            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
+            item["modality"] = "align";
+            item["context_length"] = snap.options.alignMaxSeq;
+            value["data"].append(std::move(item));
+        }
         if (service->ttsWorker) {
             Json::Value item;
             item["id"] = "qwen3-tts"; item["object"] = "model";
@@ -1929,7 +2046,7 @@ int RunHttpServer(const ServerOptions& options,
                 try {
                     const auto res = service->asrWorker->Transcribe(
                         parsed->audioBytes, parsed->filenameExt, parsed->language,
-                        parsed->prompt, parsed->segmentSec, 1, parsed->temperature);
+                        parsed->prompt, parsed->segmentSec, parsed->pastTextConditioning, parsed->temperature);
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
                     DefaultServerLog().Info("http",
                         "finished POST /v1/audio/transcriptions status=200 language=" + res.language +
@@ -1969,6 +2086,71 @@ int RunHttpServer(const ServerOptions& options,
             reply(JsonResponse(error.ToJson(), error.httpStatus));
         } catch (const std::exception& err) {
             reply(JsonResponse(ApiError(500, "asr_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/v1/audio/alignments", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try {
+            if (!service->ready.load()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
+            if (!service->alignWorker) {
+                throw ApiError(503, "model_not_loaded", "No ForcedAligner model is loaded (--align-model)");
+            }
+            auto parsed = std::make_shared<ParsedAlignHttp>(ParseAlignHttpRequest(request));
+            const size_t audioBytesCount = parsed->audioBytes.size();
+            const size_t textLen = parsed->text.size();
+            auto sharedReply = std::make_shared<Reply>(std::move(reply));
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, textLen] {
+                const auto t0 = Clock::now();
+                DefaultServerLog().Info("http",
+                    "admitted POST /v1/audio/alignments bytes=" + std::to_string(audioBytesCount) +
+                    " ext=" + parsed->filenameExt + " chars=" + std::to_string(textLen) +
+                    " language=" + parsed->language);
+                try {
+                    const auto res = service->alignWorker->Align(
+                        parsed->audioBytes, parsed->filenameExt, parsed->text, parsed->language);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Info("http",
+                        "finished POST /v1/audio/alignments status=200 count=" + std::to_string(res.items.size()) +
+                        " duration_ms=" + std::to_string(ms));
+                    Json::Value out(Json::objectValue);
+                    out["object"] = "audio.alignment";
+                    out["model"] = "qwen3-forced-aligner";
+                    out["text"] = res.text;
+                    out["language"] = res.language;
+                    out["count"] = Json::UInt64(res.items.size());
+                    out["duration_ms"] = Json::Int64(ms);
+                    Json::Value arr(Json::arrayValue);
+                    for (const auto& it : res.items) {
+                        Json::Value item(Json::objectValue);
+                        item["text"] = it.text;
+                        item["start_ms"] = it.startMs;
+                        item["end_ms"] = it.endMs;
+                        arr.append(std::move(item));
+                    }
+                    out["items"] = std::move(arr);
+                    (*sharedReply)(JsonResponse(JsonText(out), 200));
+                } catch (const MediaWorkerError& err) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    DefaultServerLog().Warn("http",
+                        "failed POST /v1/audio/alignments status=" + std::to_string(err.HttpStatus()) +
+                        " duration_ms=" + std::to_string(ms) + " error=" + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
+                } catch (const std::exception& err) {
+                    DefaultServerLog().Error("http", std::string("failed POST /v1/audio/alignments: ") + err.what());
+                    (*sharedReply)(JsonResponse(ApiError(500, "align_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
+            }
+        } catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/audio/alignments status=" + std::to_string(error.httpStatus) +
+                " error=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "align_failed", err.what()).ToJson(), 500));
         }
     }, {drogon::Post});
 
@@ -2247,6 +2429,7 @@ int RunHttpServer(const ServerOptions& options,
             std::shared_ptr<host::InferenceClient> loadedClient;
             std::unique_ptr<WorkerLogCapture> loadedLog;
             std::shared_ptr<MediaWorkerClient> loadedAsr;
+            std::shared_ptr<MediaWorkerClient> loadedAlign;
             std::shared_ptr<MediaWorkerClient> loadedTts;
             std::shared_ptr<MediaWorkerClient> loadedYolo;
             try {
@@ -2352,6 +2535,7 @@ int RunHttpServer(const ServerOptions& options,
                 };
 
                 startMediaWorker(loadedAsr, "asr", options.asrModelDirectory, static_cast<int>(options.asrMaxSeq));
+                startMediaWorker(loadedAlign, "align", options.alignModelDirectory, static_cast<int>(options.alignMaxSeq));
                 startMediaWorker(loadedTts, "tts", options.ttsModelDirectory, static_cast<int>(options.ttsMaxSeq));
                 startMediaWorker(loadedYolo, "yolo", options.yoloModelDirectory, 1);
 
@@ -2375,6 +2559,7 @@ int RunHttpServer(const ServerOptions& options,
                 ready["epoch"] = service->client ? service->client->Snapshot().epoch : "media-only";
                 ready["modalities"]["llm"] = static_cast<bool>(service->model);
                 ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
+                ready["modalities"]["align"] = static_cast<bool>(service->alignWorker);
                 ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
                 ready["modalities"]["yolo"] = static_cast<bool>(service->yoloWorker);
                 DefaultServerLog().Info("server",
@@ -2388,6 +2573,7 @@ int RunHttpServer(const ServerOptions& options,
                 }
                 loadedLog.reset();
                 if (loadedAsr) loadedAsr->Shutdown();
+                if (loadedAlign) loadedAlign->Shutdown();
                 if (loadedTts) loadedTts->Shutdown();
                 if (loadedYolo) loadedYolo->Shutdown();
                 initException = std::current_exception();
@@ -2400,6 +2586,7 @@ int RunHttpServer(const ServerOptions& options,
                 }
                 loadedLog.reset();
                 if (loadedAsr) loadedAsr->Shutdown();
+                if (loadedAlign) loadedAlign->Shutdown();
                 if (loadedTts) loadedTts->Shutdown();
                 if (loadedYolo) loadedYolo->Shutdown();
                 initException = std::current_exception();

@@ -898,6 +898,42 @@ ipc::Frame WorkerDispatcher::dispatch(const ipc::Frame& request, bool& should_sh
             return result(request, detection_result_json(detections));
         }
 
+        if (request.header.method == "align.file") {
+            if (!initialized_) {
+                return error(request, AILA_ERR_INVALID_ARGUMENT, "engine is not initialized");
+            }
+            if (!request.attachment.empty()) {
+                return error(request, AILA_ERR_INVALID_ARGUMENT, "align.file does not accept an attachment");
+            }
+            simdjson::dom::object object;
+            std::string_view wav_path;
+            std::string_view text;
+            std::string_view language;
+            if (payload.get_object().get(object) != simdjson::SUCCESS ||
+                object["wavPath"].get_string().get(wav_path) != simdjson::SUCCESS ||
+                object["text"].get_string().get(text) != simdjson::SUCCESS ||
+                object["language"].get_string().get(language) != simdjson::SUCCESS ||
+                wav_path.empty() || text.empty() ||
+                !require_c_string_safe(wav_path) || !require_c_string_safe(text) ||
+                !require_c_string_safe(language) ||
+                !simdjson::validate_utf8(wav_path) || !simdjson::validate_utf8(text) ||
+                !simdjson::validate_utf8(language)) {
+                return error(request, AILA_ERR_INVALID_ARGUMENT, "alignment file request is malformed");
+            }
+            AlignmentRequest alignment;
+            alignment.method = AlignmentMethod::File;
+            alignment.audio_path.assign(wav_path.data(), wav_path.size());
+            alignment.text.assign(text.data(), text.size());
+            alignment.language.assign(language.data(), language.size());
+            std::vector<AlignedWordResult> output;
+            if (!engine_->align(alignment, output)) {
+                int code = engine_->last_error_code();
+                if (code == AILA_OK) code = AILA_ERR_RUNTIME;
+                return error(request, code, engine_->last_error_message());
+            }
+            return alignment_result(request, output);
+        }
+
         if (request.header.method == "align" || request.header.method == "align.words") {
             if (!initialized_) {
                 return error(request, AILA_ERR_INVALID_ARGUMENT, "engine is not initialized");

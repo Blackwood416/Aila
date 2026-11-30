@@ -69,6 +69,8 @@
       let flag = '--model';
       if (context === 'asr' || lcMsg.includes('asr') || lcMsg.includes('--asr-model')) {
         mod = 'ASR'; field = 'asr_model'; flag = '--asr-model';
+      } else if (context === 'align' || lcMsg.includes('align') || lcMsg.includes('--align-model')) {
+        mod = 'ForcedAligner'; field = 'align_model'; flag = '--align-model';
       } else if (context === 'tts' || lcMsg.includes('tts') || lcMsg.includes('--tts-model')) {
         mod = 'TTS'; field = 'tts_model'; flag = '--tts-model';
       } else if (context === 'yolo' || lcMsg.includes('yolo') || lcMsg.includes('--yolo-model')) {
@@ -262,6 +264,7 @@
   function renderMediaOnlyCardsHtml(mods) {
     const defs = [
       { key: 'asr', titleKey: 'openAsrLab', descKey: 'mediaCapAsrDesc', ep: '/v1/audio/transcriptions' },
+      { key: 'align', titleKey: 'openAlignLab', descKey: 'mediaCapAlignDesc', ep: '/v1/audio/alignments' },
       { key: 'tts', titleKey: 'openTtsLab', descKey: 'mediaCapTtsDesc', ep: '/v1/audio/speech' },
       { key: 'yolo', titleKey: 'openYoloLab', descKey: 'mediaCapYoloDesc', ep: '/v1/vision/detections' },
     ];
@@ -761,26 +764,45 @@
   // ---------- Multimodal Lab State ----------
   const TTS_SPEAKER_PRESETS = ['vivian', 'serena', 'uncle_fu', 'ryan', 'aiden', 'ono_anna', 'sohee', 'eric', 'dylan'];
   const TTS_LANG_PRESETS = ['Chinese', 'English', 'Japanese', 'Korean', 'German', 'French', 'Spanish', 'Russian', 'Italian', 'Portuguese'];
+  const ALIGN_LANG_PRESETS = ['Chinese', 'English', 'Japanese', 'Korean', 'Cantonese', 'French', 'German', 'Spanish'];
 
   const mediaState = {
     tab: 'asr',
-    modalities: { llm: false, asr: false, tts: false, yolo: false },
+    modalities: { llm: false, asr: false, align: false, tts: false, yolo: false },
     asrFile: null,
     asrLang: '',
     asrPrompt: '',
     asrSeg: '0',
+    asrPastCond: true,
     asrRecording: false,
     asrRecClock: '00:00',
     asrRecorder: null,
     asrResult: null,
     asrError: '',
     asrBusy: false,
+    alignFile: null,
+    alignAudioUrl: '',
+    alignText: '',
+    alignLang: 'Chinese',
+    alignRecording: false,
+    alignRecClock: '00:00',
+    alignRecorder: null,
+    alignResult: null,
+    alignActiveIdx: -1,
+    alignError: '',
+    alignBusy: false,
     ttsText: '',
     ttsVoice: '',
     ttsInstruct: '',
     ttsLang: '',
     ttsFormat: 'wav',
+    ttsCloneMode: '0',
     ttsRefText: '',
+    ttsTemp: '',
+    ttsTopP: '',
+    ttsTopK: '',
+    ttsRepPenalty: '',
+    ttsMaxTokens: '',
     ttsAudioUrl: '',
     ttsDurationMs: 0,
     ttsError: '',
@@ -799,25 +821,40 @@
     if ($('media-asr-lang')) mediaState.asrLang = $('media-asr-lang').value;
     if ($('media-asr-prompt')) mediaState.asrPrompt = $('media-asr-prompt').value;
     if ($('media-asr-seg')) mediaState.asrSeg = $('media-asr-seg').value;
+    if ($('media-asr-past')) mediaState.asrPastCond = Boolean($('media-asr-past').checked);
+    if ($('media-align-text')) mediaState.alignText = $('media-align-text').value;
+    if ($('media-align-lang')) mediaState.alignLang = $('media-align-lang').value;
     if ($('media-tts-text')) mediaState.ttsText = $('media-tts-text').value;
     if ($('media-tts-voice')) mediaState.ttsVoice = $('media-tts-voice').value;
     if ($('media-tts-instruct')) mediaState.ttsInstruct = $('media-tts-instruct').value;
     if ($('media-tts-lang')) mediaState.ttsLang = $('media-tts-lang').value;
     if ($('media-tts-format')) mediaState.ttsFormat = $('media-tts-format').value || 'wav';
+    if ($('media-tts-clone-mode')) mediaState.ttsCloneMode = $('media-tts-clone-mode').value || '0';
     if ($('media-tts-ref-text')) mediaState.ttsRefText = $('media-tts-ref-text').value;
+    if ($('media-tts-temp')) mediaState.ttsTemp = $('media-tts-temp').value;
+    if ($('media-tts-top-p')) mediaState.ttsTopP = $('media-tts-top-p').value;
+    if ($('media-tts-top-k')) mediaState.ttsTopK = $('media-tts-top-k').value;
+    if ($('media-tts-rep')) mediaState.ttsRepPenalty = $('media-tts-rep').value;
+    if ($('media-tts-max-tokens')) mediaState.ttsMaxTokens = $('media-tts-max-tokens').value;
     if ($('media-yolo-conf')) mediaState.yoloConf = $('media-yolo-conf').value;
     if ($('media-yolo-max')) mediaState.yoloMaxDet = $('media-yolo-max').value;
   }
 
   function updateMediaStatusPills() {
-    const pills = $('media-status-pills');
-    if (!pills) return;
     const mods = mediaState.modalities || {};
-    pills.innerHTML = ['asr', 'tts', 'yolo'].map((m) => {
+    const pills = $('media-status-pills');
+    if (pills) {
+      pills.innerHTML = ['asr', 'align', 'tts', 'yolo'].map((m) => {
+        const ok = Boolean(mods[m]);
+        return '<span class="badge ' + (ok ? 'badge-ok' : '') + '">' +
+          esc(m.toUpperCase()) + ': ' + esc(t(ok ? 'mediaLoaded' : 'mediaNotLoaded')) + '</span>';
+      }).join('');
+    }
+    for (const btn of document.querySelectorAll('.media-quick-btn[data-media-tab]')) {
+      const m = btn.dataset.mediaTab;
       const ok = Boolean(mods[m]);
-      return '<span class="badge ' + (ok ? 'badge-ok' : '') + '">' +
-        esc(m.toUpperCase()) + ': ' + esc(t(ok ? 'mediaLoaded' : 'mediaNotLoaded')) + '</span>';
-    }).join('');
+      btn.classList.toggle('is-loaded', ok);
+    }
   }
 
   function renderYoloCanvas(imgUrl, detections) {
@@ -883,6 +920,9 @@
         '<input id="media-asr-prompt" type="text" value="' + esc(mediaState.asrPrompt) + '" placeholder=""></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrSegmentLabel')) + '</span></div>' +
         '<input id="media-asr-seg" type="number" min="0" step="1" value="' + esc(mediaState.asrSeg || '0') + '"></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrPastCondLabel')) + '</span></div>' +
+        '<label class="field-row" style="margin:4px 0 0;"><span class="muted">' + esc(t('asrPastCondHint')) + '</span>' +
+        '<input id="media-asr-past" type="checkbox"' + (mediaState.asrPastCond ? ' checked' : '') + '></label></div>' +
         '</div>' +
         '<div class="media-actions-row">' +
         '<button id="media-asr-mic-btn" class="btn btn-sm' + (mediaState.asrRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
@@ -896,8 +936,86 @@
       if (mediaState.asrResult) {
         html += '<div class="media-result-box">' +
           '<div class="media-result-head"><strong>' + esc(t('asrResultTitle')) + '</strong>' +
-          '<span class="muted mono">lang=' + esc(mediaState.asrResult.language || '-') + ' · ' + esc(mediaState.asrResult.duration_ms) + ' ms</span></div>' +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+          '<span class="muted mono">lang=' + esc(mediaState.asrResult.language || '-') + ' · ' + esc(mediaState.asrResult.duration_ms) + ' ms</span>' +
+          (mods.align && mediaState.asrFile && (mediaState.asrResult.text || '').trim()
+            ? '<button id="media-asr-to-align" class="btn btn-xs" type="button">' + esc(t('asrSendToAlign')) + '</button>'
+            : '') +
+          '</div></div>' +
           '<pre class="media-result-text">' + esc(mediaState.asrResult.text || '') + '</pre></div>';
+      }
+      html += '</div>';
+      body.innerHTML = html;
+      return;
+    }
+
+    if (mediaState.tab === 'align') {
+      const loaded = Boolean(mods.align);
+      let html = '';
+      if (!loaded) {
+        html += '<div class="config-banner warn">' + esc(t('alignNotLoadedHint')) + '</div>';
+      }
+      const alignFileName = mediaState.alignFile ? mediaState.alignFile.name : '';
+      const alignLangChips = ALIGN_LANG_PRESETS.map((lg) =>
+        '<button type="button" class="btn btn-xs preset-chip' + (mediaState.alignLang === lg ? ' btn-active' : '') +
+        '" data-align-lang="' + esc(lg) + '">' + esc(lg) + '</button>'
+      ).join('');
+      html += '<div class="media-panel">' +
+        '<div id="media-align-dropzone" class="media-dropzone" tabindex="0">' +
+        '<div>' + esc(t('alignDropHint')) + '</div>' +
+        (alignFileName ? '<div class="media-dropzone-file mono">' + esc(alignFileName) + '</div>' : '') +
+        '<input id="media-align-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
+        '</div>' +
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignTextLabel')) + '</span></div>' +
+        '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignLangLabel')) + '</span></div>' +
+        '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'Chinese') + '" placeholder="Chinese / English">' +
+        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + alignLangChips + '</div></div>' +
+        '<div class="media-actions-row">' +
+        '<button id="media-align-mic-btn" class="btn btn-sm' + (mediaState.alignRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
+        (mediaState.alignBusy || !loaded ? ' disabled' : '') + '>' +
+        esc(mediaState.alignRecording ? t('alignMicStop', { sec: mediaState.alignRecClock }) : t('asrMicStart')) + '</button>' +
+        '<button id="media-align-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.alignBusy || !loaded ? ' disabled' : '') + '>' +
+        esc(t(mediaState.alignBusy ? 'alignRunning' : 'alignRunBtn')) + '</button></div>';
+      if (mediaState.alignError) {
+        html += '<div class="config-banner err">' + (typeof mediaState.alignError === 'string' ? esc(mediaState.alignError) : renderFriendlyErrorHtml(mediaState.alignError)) + '</div>';
+      }
+      if (mediaState.alignAudioUrl) {
+        html += '<audio id="align-audio-player" controls src="' + esc(mediaState.alignAudioUrl) + '" style="width:100%;"></audio>';
+      }
+      if (mediaState.alignResult) {
+        const items = Array.isArray(mediaState.alignResult.items) ? mediaState.alignResult.items : [];
+        html += '<div class="media-result-box">' +
+          '<div class="media-result-head"><strong>' + esc(t('alignResultTitle')) + '</strong>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+          '<span class="muted mono">count=' + items.length + ' · lang=' + esc(mediaState.alignResult.language || '-') + ' · ' + esc(mediaState.alignResult.duration_ms || 0) + ' ms</span>' +
+          '<button id="media-align-dl-json" class="btn btn-xs" type="button">' + esc(t('alignDownloadJson')) + '</button>' +
+          '<button id="media-align-dl-srt" class="btn btn-xs" type="button">' + esc(t('alignDownloadSrt')) + '</button>' +
+          '</div></div>';
+        if (!items.length) {
+          html += '<div class="muted">' + esc(t('alignEmptyItems')) + '</div>';
+        } else {
+          html += '<div class="align-chips">' +
+            items.map((it, idx) =>
+              '<button type="button" class="align-chip' + (mediaState.alignActiveIdx === idx ? ' is-active' : '') +
+              '" data-align-idx="' + idx + '" data-start-ms="' + esc(it.start_ms) + '" data-end-ms="' + esc(it.end_ms) +
+              '" title="' + esc(it.start_ms + 'ms - ' + it.end_ms + 'ms') + '">' +
+              '<span class="align-chip-word">' + esc(it.text) + '</span>' +
+              '<span class="align-chip-ms mono">' + esc((Number(it.start_ms) / 1000).toFixed(2)) + 's</span>' +
+              '</button>'
+            ).join('') +
+            '</div>' +
+            '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
+            '<th>#</th><th>' + esc(t('alignColWord')) + '</th><th>' + esc(t('alignColStart')) + '</th><th>' + esc(t('alignColEnd')) + '</th><th>' + esc(t('alignColDur')) + '</th>' +
+            '</tr></thead><tbody>' +
+            items.map((it, idx) =>
+              '<tr><td class="mono">' + (idx + 1) + '</td><td>' + esc(it.text) + '</td><td class="mono">' +
+              esc(it.start_ms) + ' ms</td><td class="mono">' + esc(it.end_ms) + ' ms</td><td class="mono">' +
+              esc(Math.max(0, Number(it.end_ms) - Number(it.start_ms))) + ' ms</td></tr>'
+            ).join('') +
+            '</tbody></table></div>';
+        }
+        html += '</div>';
       }
       html += '</div>';
       body.innerHTML = html;
@@ -943,7 +1061,26 @@
         '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefTextLabel')) + '</span></div>' +
         '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsCloneModeLabel')) + '</span></div>' +
+        '<select id="media-tts-clone-mode">' +
+        '<option value="0"' + (mediaState.ttsCloneMode === '0' ? ' selected' : '') + '>' + esc(t('ttsCloneModeAuto')) + '</option>' +
+        '<option value="1"' + (mediaState.ttsCloneMode === '1' ? ' selected' : '') + '>' + esc(t('ttsCloneModeIcl')) + '</option>' +
+        '<option value="2"' + (mediaState.ttsCloneMode === '2' ? ' selected' : '') + '>' + esc(t('ttsCloneModeXvec')) + '</option>' +
+        '</select></div>' +
         '</div>' +
+        '<details class="tts-adv-details"><summary>' + esc(t('ttsAdvancedSampling')) + '</summary>' +
+        '<div class="config-grid" style="margin-top:8px;">' +
+        '<div class="config-field"><div class="config-field-head"><span>temperature</span></div>' +
+        '<input id="media-tts-temp" type="number" min="0" max="2" step="0.05" value="' + esc(mediaState.ttsTemp) + '" placeholder="default"></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>top_p</span></div>' +
+        '<input id="media-tts-top-p" type="number" min="0.05" max="1" step="0.05" value="' + esc(mediaState.ttsTopP) + '" placeholder="default"></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>top_k</span></div>' +
+        '<input id="media-tts-top-k" type="number" min="0" max="10000" step="1" value="' + esc(mediaState.ttsTopK) + '" placeholder="default"></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>repetition_penalty</span></div>' +
+        '<input id="media-tts-rep" type="number" min="0.1" max="10" step="0.05" value="' + esc(mediaState.ttsRepPenalty) + '" placeholder="default"></div>' +
+        '<div class="config-field"><div class="config-field-head"><span>max_tokens</span></div>' +
+        '<input id="media-tts-max-tokens" type="number" min="1" max="32768" step="16" value="' + esc(mediaState.ttsMaxTokens) + '" placeholder="default"></div>' +
+        '</div></details>' +
         '<div class="media-actions-row">' +
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
@@ -1049,6 +1186,7 @@
     if (lang) fd.append('language', lang);
     if (prompt) fd.append('prompt', prompt);
     if (seg) fd.append('segment_sec', seg);
+    fd.append('past_text_conditioning', mediaState.asrPastCond ? '1' : '0');
 
     mediaState.asrBusy = true;
     mediaState.asrError = '';
@@ -1104,6 +1242,112 @@
     }
   }
 
+  function setAlignAudioFile(file) {
+    if (!file) return;
+    mediaState.alignFile = file;
+    mediaState.alignError = '';
+    mediaState.alignResult = null;
+    mediaState.alignActiveIdx = -1;
+    if (mediaState.alignAudioUrl) URL.revokeObjectURL(mediaState.alignAudioUrl);
+    mediaState.alignAudioUrl = URL.createObjectURL(file);
+    renderMediaLab(true);
+  }
+
+  function formatSrtTime(ms) {
+    const total = Math.max(0, Math.round(Number(ms) || 0));
+    const hh = String(Math.floor(total / 3600000)).padStart(2, '0');
+    const mm = String(Math.floor((total % 3600000) / 60000)).padStart(2, '0');
+    const ss = String(Math.floor((total % 60000) / 1000)).padStart(2, '0');
+    const mmm = String(total % 1000).padStart(3, '0');
+    return hh + ':' + mm + ':' + ss + ',' + mmm;
+  }
+
+  function buildAlignmentSrt(items) {
+    return (items || []).map((it, idx) =>
+      String(idx + 1) + '\n' +
+      formatSrtTime(it.start_ms) + ' --> ' + formatSrtTime(Math.max(it.end_ms, it.start_ms + 1)) + '\n' +
+      String(it.text || '') + '\n'
+    ).join('\n');
+  }
+
+  async function runAlignLab() {
+    captureMediaInputsBeforeRender();
+    const fileInput = $('media-align-file');
+    const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.alignFile;
+    if (!file) {
+      mediaState.alignError = 'Please select an audio file first.';
+      renderMediaLab(true);
+      return;
+    }
+    const text = (mediaState.alignText || '').trim();
+    if (!text) {
+      mediaState.alignError = 'Please enter transcript text to align.';
+      renderMediaLab(true);
+      return;
+    }
+    mediaState.alignFile = file;
+    if (!mediaState.alignAudioUrl) {
+      mediaState.alignAudioUrl = URL.createObjectURL(file);
+    }
+    const fd = new FormData();
+    fd.append('file', file, file.name || 'audio.wav');
+    fd.append('text', text);
+    const lang = (mediaState.alignLang || 'Chinese').trim();
+    if (lang) fd.append('language', lang);
+
+    mediaState.alignBusy = true;
+    mediaState.alignError = '';
+    mediaState.alignActiveIdx = -1;
+    renderMediaLab();
+    try {
+      const resp = await doFetch('/v1/audio/alignments', { method: 'POST', body: fd });
+      if (!resp.ok) throw await buildErrorFromResponse(resp, 'align');
+      mediaState.alignResult = await resp.json();
+    } catch (err) {
+      mediaState.alignError = errorToInfo(err, 'align');
+    } finally {
+      mediaState.alignBusy = false;
+      renderMediaLab();
+    }
+  }
+
+  async function toggleAlignLabMic() {
+    captureMediaInputsBeforeRender();
+    if (mediaState.alignRecorder && mediaState.alignRecorder.isRecording()) {
+      try {
+        const res = await mediaState.alignRecorder.stop();
+        mediaState.alignRecording = false;
+        if (res && res.file) {
+          setAlignAudioFile(res.file);
+          return;
+        }
+      } catch (err) {
+        mediaState.alignRecording = false;
+        mediaState.alignError = t('micPermissionErr', { err: err.message || String(err) });
+      }
+      renderMediaLab();
+      return;
+    }
+    mediaState.alignError = '';
+    mediaState.alignRecClock = '00:00';
+    mediaState.alignRecorder = createAudioRecorder({
+      onTick(_ms, clockStr) {
+        mediaState.alignRecClock = clockStr;
+        const btn = $('media-align-mic-btn');
+        if (btn) btn.textContent = t('alignMicStop', { sec: clockStr });
+      },
+    });
+    try {
+      await mediaState.alignRecorder.start();
+      mediaState.alignRecording = true;
+      renderMediaLab();
+    } catch (err) {
+      mediaState.alignRecording = false;
+      mediaState.alignError = t('micPermissionErr', { err: err.message || String(err) });
+      renderMediaLab();
+    }
+  }
+
   async function runTtsLab() {
     captureMediaInputsBeforeRender();
     const text = (mediaState.ttsText || '').trim();
@@ -1122,6 +1366,21 @@
     if (instruct) payload.instruct = instruct;
     if (lang) payload.language = lang;
     if (refText) payload.reference_text = refText;
+    const cloneMode = Number(mediaState.ttsCloneMode || '0');
+    if (Number.isInteger(cloneMode) && cloneMode >= 0 && cloneMode <= 2 && cloneMode !== 0) {
+      payload.voice_clone_mode = cloneMode;
+    }
+    const maybeAddNum = (raw, key, isInt) => {
+      const s = String(raw || '').trim();
+      if (!s) return;
+      const v = isInt ? parseInt(s, 10) : parseFloat(s);
+      if (Number.isFinite(v)) payload[key] = v;
+    };
+    maybeAddNum(mediaState.ttsTemp, 'temperature', false);
+    maybeAddNum(mediaState.ttsTopP, 'top_p', false);
+    maybeAddNum(mediaState.ttsTopK, 'top_k', true);
+    maybeAddNum(mediaState.ttsRepPenalty, 'repetition_penalty', false);
+    maybeAddNum(mediaState.ttsMaxTokens, 'max_tokens', true);
 
     const refFile = $('media-tts-ref-file') && $('media-tts-ref-file').files && $('media-tts-ref-file').files[0];
     if (refFile) {
@@ -1229,9 +1488,15 @@
     modal.classList.toggle('hidden', !open);
     if (open) {
       renderMediaLab();
-    } else if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
-      mediaState.asrRecorder.cancel();
-      mediaState.asrRecording = false;
+    } else {
+      if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
+        mediaState.asrRecorder.cancel();
+        mediaState.asrRecording = false;
+      }
+      if (mediaState.alignRecorder && mediaState.alignRecorder.isRecording()) {
+        mediaState.alignRecorder.cancel();
+        mediaState.alignRecording = false;
+      }
     }
   }
 
@@ -1272,6 +1537,14 @@
     }
 
     if ($('media-btn')) $('media-btn').addEventListener('click', () => openMediaModal(true));
+    if ($('media-quick-bar')) {
+      $('media-quick-bar').addEventListener('click', (e) => {
+        const qbtn = e.target.closest('.media-quick-btn[data-media-tab]');
+        if (qbtn) {
+          window.AilaExtras.openMediaTab(qbtn.dataset.mediaTab);
+        }
+      });
+    }
     if ($('media-close-btn')) $('media-close-btn').addEventListener('click', () => openMediaModal(false));
     if ($('media-modal')) {
       $('media-modal').addEventListener('click', (e) => {
@@ -1299,8 +1572,61 @@
           renderMediaLab();
           return;
         }
+        const alignLangChip = e.target.closest('[data-align-lang]');
+        if (alignLangChip) {
+          captureMediaInputsBeforeRender();
+          mediaState.alignLang = alignLangChip.dataset.alignLang || 'Chinese';
+          renderMediaLab();
+          return;
+        }
+        const alignChip = e.target.closest('.align-chip[data-start-ms]');
+        if (alignChip) {
+          const idx = Number(alignChip.dataset.alignIdx);
+          const startMs = Number(alignChip.dataset.startMs) || 0;
+          mediaState.alignActiveIdx = Number.isInteger(idx) ? idx : -1;
+          for (const el of document.querySelectorAll('.align-chip')) {
+            el.classList.toggle('is-active', Number(el.dataset.alignIdx) === mediaState.alignActiveIdx);
+          }
+          const player = $('align-audio-player');
+          if (player) {
+            player.currentTime = Math.max(0, startMs / 1000);
+            player.play().catch(() => {});
+          }
+          return;
+        }
+        if (e.target.closest('#media-asr-to-align')) {
+          captureMediaInputsBeforeRender();
+          if (mediaState.asrFile) {
+            mediaState.alignFile = mediaState.asrFile;
+            if (mediaState.alignAudioUrl) URL.revokeObjectURL(mediaState.alignAudioUrl);
+            mediaState.alignAudioUrl = URL.createObjectURL(mediaState.asrFile);
+          }
+          if (mediaState.asrResult && mediaState.asrResult.text) {
+            mediaState.alignText = mediaState.asrResult.text;
+          }
+          if (mediaState.asrResult && mediaState.asrResult.language) {
+            mediaState.alignLang = mediaState.asrResult.language;
+          }
+          mediaState.alignResult = null;
+          mediaState.alignError = '';
+          mediaState.tab = 'align';
+          renderMediaLab();
+          return;
+        }
+        if (e.target.closest('#media-align-dl-json') && mediaState.alignResult) {
+          downloadTextFile('aila_alignment.json', JSON.stringify(mediaState.alignResult, null, 2), 'application/json;charset=utf-8');
+          showToast(t('toastAlignExported'), 'ok');
+          return;
+        }
+        if (e.target.closest('#media-align-dl-srt') && mediaState.alignResult) {
+          downloadTextFile('aila_alignment.srt', buildAlignmentSrt(mediaState.alignResult.items), 'text/plain;charset=utf-8');
+          showToast(t('toastAlignExported'), 'ok');
+          return;
+        }
         if (e.target.closest('#media-asr-mic-btn')) { toggleAsrLabMic(); return; }
         if (e.target.closest('#media-asr-run')) { runAsrLab(); return; }
+        if (e.target.closest('#media-align-mic-btn')) { toggleAlignLabMic(); return; }
+        if (e.target.closest('#media-align-run')) { runAlignLab(); return; }
         if (e.target.closest('#media-tts-run')) { runTtsLab(); return; }
         if (e.target.closest('#media-yolo-run')) { runYoloLab(); return; }
         if (e.target.closest('#media-yolo-download')) { downloadYoloAnnotatedPng(); return; }
@@ -1315,6 +1641,8 @@
           mediaState.asrFile = e.target.files[0];
           mediaState.asrError = '';
           renderMediaLab(true);
+        } else if (e.target.id === 'media-align-file' && e.target.files && e.target.files[0]) {
+          setAlignAudioFile(e.target.files[0]);
         } else if (e.target.id === 'media-yolo-file' && e.target.files && e.target.files[0]) {
           setYoloPreviewFile(e.target.files[0]);
         }
@@ -1341,6 +1669,8 @@
           mediaState.asrFile = file;
           mediaState.asrError = '';
           renderMediaLab(true);
+        } else if (dz.id === 'media-align-dropzone') {
+          setAlignAudioFile(file);
         } else if (dz.id === 'media-yolo-dropzone') {
           setYoloPreviewFile(file);
         }
@@ -1384,7 +1714,7 @@
     buildSessionMarkdown,
     renderMediaOnlyCardsHtml,
     openMediaTab(tab) {
-      if (tab === 'asr' || tab === 'tts' || tab === 'yolo') {
+      if (tab === 'asr' || tab === 'align' || tab === 'tts' || tab === 'yolo') {
         mediaState.tab = tab;
       }
       openMediaModal(true);
@@ -1441,18 +1771,23 @@
           'curl -s "' + baseUrl + '/v1/audio/transcriptions" \\\n' +
           curlAuth +
           '  -F "file=@sample.wav" -F "response_format=json"\n\n' +
-          '# 5. TTS text-to-speech\n' +
+          '# 5. ForcedAligner word/char timestamps\n' +
+          'curl -s "' + baseUrl + '/v1/audio/alignments" \\\n' +
+          curlAuth +
+          '  -F "file=@sample.wav" -F "text=你好，我是艾丽亚。" -F "language=Chinese"\n\n' +
+          '# 6. TTS text-to-speech\n' +
           'curl -s "' + baseUrl + '/v1/audio/speech" \\\n' +
           curlAuth +
           '  -H "Content-Type: application/json" \\\n' +
           '  -d \'{"input":"你好，欢迎使用 Aila 推理服务。","response_format":"wav"}\' -o speech.wav\n\n' +
-          '# 6. YOLO26 object detection\n' +
+          '# 7. YOLO26 object detection\n' +
           'curl -s "' + baseUrl + '/v1/vision/detections" \\\n' +
           curlAuth +
           '  -F "image=@photo.jpg" -F "confidence=0.25" -F "max_detections=50"',
-        python: '\n# Multimodal endpoints (ASR / TTS / YOLO)\n' +
+        python: '\n# Multimodal endpoints (ASR / ForcedAligner / TTS / YOLO)\n' +
           'import requests\n' +
           'asr = requests.post("' + baseUrl + '/v1/audio/transcriptions", files={"file": open("sample.wav", "rb")}' + pyHeadersArg + ').json()\n' +
+          'aln = requests.post("' + baseUrl + '/v1/audio/alignments", files={"file": open("sample.wav", "rb")}, data={"text": "你好，我是艾丽亚。", "language": "Chinese"}' + pyHeadersArg + ').json()\n' +
           'wav = requests.post("' + baseUrl + '/v1/audio/speech", json={"input": "Hello Aila", "response_format": "wav"}' + pyHeadersArg + ').content\n' +
           'det = requests.post("' + baseUrl + '/v1/vision/detections", files={"image": open("photo.jpg", "rb")}, data={"confidence": "0.25"}' + pyHeadersArg + ').json()\n',
         js: '\n// Multimodal endpoints (ASR / TTS / YOLO)\n' +

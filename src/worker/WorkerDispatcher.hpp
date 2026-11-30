@@ -93,10 +93,12 @@ struct AsrStreamConfig {
 enum class AlignmentMethod {
     Text,
     Words,
+    File,
 };
 
 struct AlignmentRequest {
     AlignmentMethod method = AlignmentMethod::Text;
+    std::string audio_path;
     std::vector<float> samples;
     int sample_rate = 0;
     std::string text;

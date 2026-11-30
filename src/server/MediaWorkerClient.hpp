@@ -35,6 +35,18 @@ struct AsrResult {
     std::string language;
 };
 
+struct AlignedItem {
+    std::string text;
+    int startMs = 0;
+    int endMs = 0;
+};
+
+struct AlignResult {
+    std::string text;
+    std::string language;
+    std::vector<AlignedItem> items;
+};
+
 struct VisionDetection {
     float x1 = 0.0f;
     float y1 = 0.0f;
@@ -74,6 +86,8 @@ std::string EncodePcm16BytesFromFloat(const float* samples, size_t sampleCount);
 std::string NormalizeWavBytesToPcm16(std::string_view wavBytes, bool rawPcmOnly = false);
 bool DecodeBase64Strict(std::string_view input, std::string& output);
 std::vector<VisionDetection> ParseDetectionResultJson(std::string_view payloadJson);
+std::vector<AlignedItem> ParseAlignmentResultPayload(std::string_view payloadJson,
+                                                     const std::vector<std::byte>& attachment);
 
 class MediaWorkerClient final {
 public:
@@ -105,6 +119,11 @@ public:
                          float segmentSec = 0.0f,
                          int pastTextConditioning = 1,
                          std::optional<double> temperature = std::nullopt);
+
+    AlignResult Align(std::string_view audioBytes,
+                      std::string_view filenameExt,
+                      std::string_view text,
+                      std::string_view language = "Chinese");
 
     TtsResult Synthesize(const TtsRequestParams& params);
 

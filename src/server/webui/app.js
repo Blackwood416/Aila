@@ -69,7 +69,7 @@
     healthTimer: null,
     lastHealth: null,
     healthReachable: false,
-    modalities: { llm: true, asr: false, tts: false, yolo: false },
+    modalities: { llm: true, asr: false, align: false, tts: false, yolo: false },
     autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
@@ -1797,7 +1797,7 @@
 
   function updateModelUi() {
     const mediaOnly = isMediaOnlyMode();
-    const loadedMods = ['asr', 'tts', 'yolo'].filter((m) => Boolean(state.modalities && state.modalities[m])).map((m) => m.toUpperCase());
+    const loadedMods = ['asr', 'align', 'tts', 'yolo'].filter((m) => Boolean(state.modalities && state.modalities[m])).map((m) => m.toUpperCase());
     $('model-badge').textContent = mediaOnly
       ? (loadedMods.length ? loadedMods.join('+') : 'media-only')
       : state.server.modelId;
@@ -1877,7 +1877,7 @@
 
     const planned = h.planned_modalities || {};
     const readyMods = h.modalities || {};
-    const modOrder = ['llm', 'asr', 'tts', 'yolo'];
+    const modOrder = ['llm', 'asr', 'align', 'tts', 'yolo'];
     const pillsHtml = modOrder
       .filter((m) => planned[m])
       .map((m) => {
@@ -1954,6 +1954,7 @@
         state.modalities = {
           llm: Boolean(data.modalities.llm),
           asr: Boolean(data.modalities.asr),
+          align: Boolean(data.modalities.align),
           tts: Boolean(data.modalities.tts),
           yolo: Boolean(data.modalities.yolo),
         };
@@ -1991,7 +1992,7 @@
       }
       if (!state.autoOpenedMediaOnly && !state.initUi.active && !state.initUi.restarting && isMediaOnlyMode()) {
         state.autoOpenedMediaOnly = true;
-        const firstTab = ['asr', 'tts', 'yolo'].find((m) => Boolean(state.modalities[m]));
+        const firstTab = ['asr', 'align', 'tts', 'yolo'].find((m) => Boolean(state.modalities[m]));
         if (firstTab && window.AilaExtras && typeof window.AilaExtras.openMediaTab === 'function') {
           window.AilaExtras.openMediaTab(firstTab);
         }
@@ -2163,7 +2164,7 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'qwen3_asr', 'qwen3_tts', 'yolo26'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
@@ -2190,9 +2191,11 @@
       cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
       cfgInputField('restart_required', 'log_file', 'text', 'cfgLogFile', t('cfgLogFileHint'), actRr.log_file || '', savRr.log_file || '') +
       cfgInputField('restart_required', 'asr_model', 'text', 'cfgAsrModel', t('cfgAsrModelHint'), actRr.asr_model || '', savRr.asr_model || '') +
+      cfgInputField('restart_required', 'align_model', 'text', 'cfgAlignModel', t('cfgAlignModelHint'), actRr.align_model || '', savRr.align_model || '') +
       cfgInputField('restart_required', 'tts_model', 'text', 'cfgTtsModel', t('cfgTtsModelHint'), actRr.tts_model || '', savRr.tts_model || '') +
       cfgInputField('restart_required', 'yolo_model', 'text', 'cfgYoloModel', t('cfgYoloModelHint'), actRr.yolo_model || '', savRr.yolo_model || '') +
       cfgInputField('restart_required', 'asr_max_seq', 'int', 'cfgAsrMaxSeq', t('cfgAsrMaxSeqHint'), actRr.asr_max_seq ?? 4096, savRr.asr_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
+      cfgInputField('restart_required', 'align_max_seq', 'int', 'cfgAlignMaxSeq', t('cfgAlignMaxSeqHint'), actRr.align_max_seq ?? 4096, savRr.align_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'tts_max_seq', 'int', 'cfgTtsMaxSeq', t('cfgTtsMaxSeqHint'), actRr.tts_max_seq ?? 4096, savRr.tts_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'prefill_chunk_size', 'int', 'cfgPrefillChunk', t('cfgPrefillChunkHint'), actRr.prefill_chunk_size, savRr.prefill_chunk_size, { min: 1, max: 8192, step: 64 }) +
@@ -2595,6 +2598,7 @@
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/v1/models</span><span class="muted">' + esc(t('apiEpModelsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/chat/completions</span><span class="muted">' + esc(t('apiEpChatDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/transcriptions</span><span class="muted">' + esc(t('apiEpAsrDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/alignments</span><span class="muted">' + esc(t('apiEpAlignDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/speech</span><span class="muted">' + esc(t('apiEpTtsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/vision/detections</span><span class="muted">' + esc(t('apiEpYoloDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET / POST</span><span class="api-ep-path">/api/config</span><span class="muted">' + esc(t('apiEpConfigDesc')) + '</span></div>' +

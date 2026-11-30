@@ -396,6 +396,54 @@ std::vector<VisionDetection> ParseDetectionResultJson(std::string_view payloadJs
     return out;
 }
 
+std::vector<AlignedItem> ParseAlignmentResultPayload(std::string_view payloadJson,
+                                                     const std::vector<std::byte>& attachment) {
+    simdjson::dom::parser parser;
+    simdjson::dom::element root;
+    simdjson::dom::object obj;
+    uint64_t wordCount = 0;
+    uint64_t textByteCount = 0;
+    simdjson::dom::array words;
+    if (parser.parse(payloadJson.data(), payloadJson.size()).get(root) != simdjson::SUCCESS ||
+        root.get_object().get(obj) != simdjson::SUCCESS ||
+        obj["wordCount"].get_uint64().get(wordCount) != simdjson::SUCCESS ||
+        obj["textByteCount"].get_uint64().get(textByteCount) != simdjson::SUCCESS ||
+        obj["words"].get_array().get(words) != simdjson::SUCCESS ||
+        textByteCount != attachment.size()) {
+        throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment result JSON from worker");
+    }
+    std::vector<AlignedItem> out;
+    out.reserve(static_cast<size_t>(wordCount));
+    for (simdjson::dom::element elem : words) {
+        simdjson::dom::object itemObj;
+        uint64_t textOffset = 0;
+        uint64_t textBytes = 0;
+        int64_t startMs = 0;
+        int64_t endMs = 0;
+        if (elem.get_object().get(itemObj) != simdjson::SUCCESS ||
+            itemObj["textOffset"].get_uint64().get(textOffset) != simdjson::SUCCESS ||
+            itemObj["textBytes"].get_uint64().get(textBytes) != simdjson::SUCCESS ||
+            itemObj["startMs"].get_int64().get(startMs) != simdjson::SUCCESS ||
+            itemObj["endMs"].get_int64().get(endMs) != simdjson::SUCCESS ||
+            textOffset > attachment.size() ||
+            textBytes > attachment.size() - textOffset) {
+            throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment item from worker");
+        }
+        AlignedItem item;
+        if (textBytes > 0) {
+            item.text.assign(reinterpret_cast<const char*>(attachment.data() + textOffset),
+                             static_cast<size_t>(textBytes));
+        }
+        item.startMs = static_cast<int>(startMs);
+        item.endMs = static_cast<int>(endMs);
+        out.push_back(std::move(item));
+    }
+    if (out.size() != static_cast<size_t>(wordCount)) {
+        throw MediaWorkerError(500, "worker_protocol_error", "Alignment word count mismatch from worker");
+    }
+    return out;
+}
+
 MediaWorkerClient::MediaWorkerClient(std::string modality,
                                      std::filesystem::path workerExecutable,
                                      std::filesystem::path modelDirectory,
@@ -640,6 +688,48 @@ AsrResult MediaWorkerClient::Transcribe(std::string_view audioBytes,
                             static_cast<size_t>(languageBytes));
     }
     return out;
+}
+
+AlignResult MediaWorkerClient::Align(std::string_view audioBytes,
+                                     std::string_view filenameExt,
+                                     std::string_view text,
+                                     std::string_view language) {
+    if (audioBytes.empty()) {
+        throw MediaWorkerError(400, "invalid_request", "Audio input must not be empty");
+    }
+    if (text.empty()) {
+        throw MediaWorkerError(400, "invalid_request", "Alignment text must not be empty");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsHealthy()) {
+        throw MediaWorkerError(503, "worker_unavailable", "ForcedAligner worker is not healthy");
+    }
+    ApplyPendingLogLevelLocked();
+
+    ScopedTempFile tempAudio(filenameExt.empty() ? std::string_view(".wav") : filenameExt);
+    tempAudio.WriteAll(audioBytes);
+
+    const std::string effectiveLang = language.empty() ? std::string("Chinese") : std::string(language);
+    const std::string payload =
+        std::string("{\"wavPath\":") + JsonString(tempAudio.Utf8Path()) +
+        ",\"text\":" + JsonString(text) +
+        ",\"language\":" + JsonString(effectiveLang) + "}";
+
+    const ipc::Frame resp = RequestLocked("align.file", payload, {}, std::chrono::minutes(10));
+    if (resp.header.kind == "error") {
+        const int code = ParseWorkerErrorCode(resp);
+        throw MediaWorkerError(HttpStatusForWorkerCode(code), "align_failed",
+                               ParseWorkerErrorMessage(resp, "Forced alignment failed"));
+    }
+    if (resp.header.kind != "result" || resp.header.method != "align.file") {
+        throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment response from worker");
+    }
+
+    AlignResult result;
+    result.text.assign(text);
+    result.language = effectiveLang;
+    result.items = ParseAlignmentResultPayload(resp.header.payload_json, resp.attachment);
+    return result;
 }
 
 TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
