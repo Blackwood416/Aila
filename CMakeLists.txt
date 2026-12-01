@@ -275,8 +275,6 @@ set(CORE_OPS_SOURCES
     src/lora/LoraLoader.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
-    src/ops/Bnb4EsimdGemv.cpp
-    src/ops/Bnb4EsimdGemm.cpp
     src/ops/Projection.cpp
     src/ops/NormOps.cpp
     src/ops/AttentionOps.cpp
@@ -956,8 +954,6 @@ set_tests_properties(AilaRuntimeDllSelectionCMakeTests PROPERTIES LABELS "cpu;cm
 
 add_executable(AilaBnb4BitLinearKernelTests
     tests/ops/Bnb4BitLinearKernelTests.cpp
-    src/ops/Bnb4EsimdGemv.cpp
-    src/ops/Bnb4EsimdGemm.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
@@ -1043,8 +1039,6 @@ target_link_libraries(AilaYolo26InferRefAdapter PRIVATE AilaCoreOps)
 
 add_executable(AilaDiffusionGemmaNf4InferRefAdapter
     tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp
-    src/ops/Bnb4EsimdGemv.cpp
-    src/ops/Bnb4EsimdGemm.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)
@@ -1060,8 +1054,6 @@ target_link_libraries(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
 
 add_executable(AilaQwen4ExpInferRefAdapter
     tests/inferref/Qwen4ExpInferRefAdapter.cpp
-    src/ops/Bnb4EsimdGemv.cpp
-    src/ops/Bnb4EsimdGemm.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
     src/memory/LargePages.cpp)

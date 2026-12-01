@@ -1,16 +1,11 @@
 #include "GdnChunkOps.hpp"
+#include "core/AurexBridge.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
-#include <functional>
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/esimd.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 namespace ops {
 namespace {
-namespace esimd = sycl::ext::intel::esimd;
-template <typename T, int N>
-using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
 
 constexpr int D=128, T=16, P=3*D+2, M=T+D;
 
@@ -161,246 +156,15 @@ void product_f32(Context& ctx,const float* a,const float* d,const float* base,
         });
 }
 
-// Register-resident ESIMD fused chunk scan.
-// One work-group (16 ESIMD threads, GRF=256) per value head keeps all 128 rows
-// of its 8-column recurrent state slice resident in GRFs (split into 4x32-row
-// arrays so GenXPromoteArray promotes 100% to registers with zero stack spill).
-// Global state[heads, 128, 128] is therefore read ONCE at entry and written ONCE
-// at exit instead of once per 16-token chunk, while preserving the exact FP32
-// reduction order verified by AilaGdnChunkTests --scan-parity (state_nrmse ~ 1e-7).
-struct EsimdGdnChunkScanKernel {
-    static constexpr int kWg = 16;
-    static constexpr int kVCols = D / kWg; // 8
-
-    const float* p;
-    float* state;
-    float* raw;
-    int heads;
-    int count;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        constexpr int kQtOff = 0;      // 16 * 128 * 4 = 8192 B
-        constexpr int kKtOff = 8192;   // 16 * 128 * 4 = 8192 B
-        constexpr int kLOff  = 16384;  // 16 * 16 * 4  = 1024 B
-        constexpr int kQkOff = 17408;  // 16 * 16 * 4  = 1024 B
-        constexpr int kAOff  = 18432;  // 16 * 4       = 64 B
-        constexpr int kBOff  = 18496;  // 16 * 4       = 64 B
-        constexpr int kSlmBytes = 18560;
-        esimd::slm_init<kSlmBytes>();
-
-        const int h = static_cast<int>(it.get_group(0));
-        const int tid = static_cast<int>(it.get_local_linear_id());
-        const int v0 = tid * kVCols;
-
-        float* col_base = state + static_cast<size_t>(h) * D * D + v0;
-
-        esimd_simd<float, kVCols> s0[32], s1[32], s2[32], s3[32];
-        for (int u = 0; u < 32; ++u) {
-            s0[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(0 + u) * D);
-            s1[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(32 + u) * D);
-            s2[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(64 + u) * D);
-            s3[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(96 + u) * D);
-        }
-
-        const size_t row_stride = static_cast<size_t>(heads) * P;
-        const size_t out_row_stride = static_cast<size_t>(heads) * D;
-
-        for (int start = 0; start < count; start += T) {
-            const int n = (count - start) < T ? (count - start) : T;
-            const float* base = p + static_cast<size_t>(start) * row_stride + static_cast<size_t>(h) * P;
-
-            // Load Q/K rows for t = tid (16 threads == T) into SLM via 16-float LSC block loads.
-            if (tid < n) {
-                const float* r = base + static_cast<size_t>(tid) * row_stride;
-#pragma unroll
-                for (int c = 0; c < D; c += 16) {
-                    esimd::slm_block_store<float, 16>(kQtOff + (tid * D + c) * 4, esimd::block_load<float, 16>(r + c));
-                    esimd::slm_block_store<float, 16>(kKtOff + (tid * D + c) * 4, esimd::block_load<float, 16>(r + D + c));
-                }
-                esimd::slm_scalar_store<float>(kAOff + tid * 4, r[3 * D + 1]);
-                esimd::slm_scalar_store<float>(kBOff + tid * 4, r[3 * D]);
-            } else {
-                esimd_simd<float, 16> z(0.0f);
-#pragma unroll
-                for (int c = 0; c < D; c += 16) {
-                    esimd::slm_block_store<float, 16>(kQtOff + (tid * D + c) * 4, z);
-                    esimd::slm_block_store<float, 16>(kKtOff + (tid * D + c) * 4, z);
-                }
-                esimd::slm_scalar_store<float>(kAOff + tid * 4, 1.0f);
-                esimd::slm_scalar_store<float>(kBOff + tid * 4, 0.0f);
-            }
-            esimd::barrier();
-
-            esimd_simd<float, 16> av = esimd::slm_block_load<float, 16>(kAOff);
-            esimd_simd<float, 16> bv = esimd::slm_block_load<float, 16>(kBOff);
-
-            esimd_simd<float, 16> pref;
-            float prod = 1.0f;
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                prod *= float(av[t]);
-                pref[t] = prod;
-            }
-            const float dec = prod;
-
-            esimd_simd<float, 16> tail_rat;
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                float r = 1.0f;
-                for (int j = t + 1; j < n; ++j) r *= float(av[j]);
-                tail_rat[t] = r;
-            }
-
-            // Each thread tid computes row i = tid of l[16,16] and qk[16,16].
-            {
-                esimd_simd<float, 16> l_row(0.0f);
-                esimd_simd<float, 16> qk_row(0.0f);
-                if (tid < n) {
-                    esimd_simd<float, 32> qi0 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 0) * 4);
-                    esimd_simd<float, 32> qi1 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 32) * 4);
-                    esimd_simd<float, 32> qi2 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 64) * 4);
-                    esimd_simd<float, 32> qi3 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 96) * 4);
-                    esimd_simd<float, 32> ki0 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 0) * 4);
-                    esimd_simd<float, 32> ki1 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 32) * 4);
-                    esimd_simd<float, 32> ki2 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 64) * 4);
-                    esimd_simd<float, 32> ki3 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 96) * 4);
-                    const float bi = float(bv[tid]);
-                    for (int j = 0; j <= tid; ++j) {
-                        esimd_simd<float, 32> kj0 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 0) * 4);
-                        esimd_simd<float, 32> kj1 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 32) * 4);
-                        esimd_simd<float, 32> kj2 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 64) * 4);
-                        esimd_simd<float, 32> kj3 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 96) * 4);
-                        esimd_simd<float, 32> kks = ki0 * kj0 + ki1 * kj1 + ki2 * kj2 + ki3 * kj3;
-                        esimd_simd<float, 32> qks = qi0 * kj0 + qi1 * kj1 + qi2 * kj2 + qi3 * kj3;
-                        const float kk = esimd::reduce<float>(kks, std::plus<>{});
-                        const float qk = esimd::reduce<float>(qks, std::plus<>{});
-                        float ratio = 1.0f;
-                        for (int t = j + 1; t <= tid; ++t) ratio *= float(av[t]);
-                        if (j < tid) l_row[j] = bi * ratio * kk;
-                        qk_row[j] = ratio * qk;
-                    }
-                }
-                esimd::slm_block_store<float, 16>(kLOff + tid * 64, l_row);
-                esimd::slm_block_store<float, 16>(kQkOff + tid * 64, qk_row);
-            }
-            esimd::barrier();
-
-            esimd_simd<float, kVCols> d_reg[T];
-            esimd_simd<float, kVCols> qs_reg[T];
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                d_reg[t] = 0.0f;
-                qs_reg[t] = 0.0f;
-            }
-
-            auto project_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int j0 = j_base + sub * 16;
-                    const int s_off = sub * 16;
-#pragma unroll
-                    for (int t = 0; t < T; ++t) {
-                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * D + j0) * 4);
-                        esimd_simd<float, 16> qv = esimd::slm_block_load<float, 16>(kQtOff + (t * D + j0) * 4);
-                        esimd_simd<float, kVCols> dt = d_reg[t];
-                        esimd_simd<float, kVCols> qt_acc = qs_reg[t];
-#pragma unroll
-                        for (int u = 0; u < 16; ++u) {
-                            dt += float(kv[u]) * sb[s_off + u];
-                            qt_acc += float(qv[u]) * sb[s_off + u];
-                        }
-                        d_reg[t] = dt;
-                        qs_reg[t] = qt_acc;
-                    }
-                }
-            };
-            project_quarter(s0, 0);
-            project_quarter(s1, 32);
-            project_quarter(s2, 64);
-            project_quarter(s3, 96);
-
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                esimd_simd<float, kVCols> val(0.0f);
-                if (t < n) {
-                    val = esimd::block_load<float, kVCols>(
-                        base + static_cast<size_t>(t) * row_stride + 2 * D + v0);
-                }
-                esimd_simd<float, kVCols> dv = float(bv[t]) * (val - float(pref[t]) * d_reg[t]);
-                if (t > 0) {
-                    esimd_simd<float, 16> lrow = esimd::slm_block_load<float, 16>(kLOff + t * 64);
-#pragma unroll
-                    for (int j = 0; j < t; ++j) {
-                        dv -= float(lrow[j]) * d_reg[j];
-                    }
-                }
-                d_reg[t] = dv;
-            }
-
-#pragma unroll
-            for (int m = 0; m < T; ++m) {
-                if (m < n) {
-                    esimd_simd<float, 16> qkrow = esimd::slm_block_load<float, 16>(kQkOff + m * 64);
-                    esimd_simd<float, kVCols> sum(0.0f);
-#pragma unroll
-                    for (int t = 0; t <= m; ++t) {
-                        sum += float(qkrow[t]) * d_reg[t];
-                    }
-                    esimd::block_store<float, kVCols>(
-                        raw + static_cast<size_t>(start + m) * out_row_stride + static_cast<size_t>(h) * D + v0,
-                        sum + float(pref[m]) * qs_reg[m]);
-                }
-            }
-
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                d_reg[t] *= float(tail_rat[t]);
-            }
-            auto update_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int j0 = j_base + sub * 16;
-                    const int s_off = sub * 16;
-#pragma unroll
-                    for (int u = 0; u < 16; ++u) sb[s_off + u] *= dec;
-#pragma unroll
-                    for (int t = 0; t < T; ++t) {
-                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * D + j0) * 4);
-                        esimd_simd<float, kVCols> dt = d_reg[t];
-#pragma unroll
-                        for (int u = 0; u < 16; ++u) {
-                            sb[s_off + u] += float(kv[u]) * dt;
-                        }
-                    }
-                }
-            };
-            update_quarter(s0, 0);
-            update_quarter(s1, 32);
-            update_quarter(s2, 64);
-            update_quarter(s3, 96);
-            esimd::barrier();
-        }
-
-        for (int u = 0; u < 32; ++u) {
-            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(0 + u) * D, s0[u]);
-            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(32 + u) * D, s1[u]);
-            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(64 + u) * D, s2[u]);
-            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(96 + u) * D, s3[u]);
-        }
-    }
-};
-
 void chunk_scan(Context& ctx, const float* p, float* state, float* raw,
     int heads, int count) {
-    ctx.queue().parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(heads) * EsimdGdnChunkScanKernel::kWg,
-                          EsimdGdnChunkScanKernel::kWg),
-        EsimdGdnChunkScanKernel{p, state, raw, heads, count});
+    const auto prep_v = aurex::TensorView::make_1d(
+        const_cast<float*>(p), static_cast<int64_t>(count) * heads * P, aurex::DType::F32);
+    const auto state_v = aurex::TensorView::make_3d(
+        state, heads, D, D, aurex::DType::F32);
+    const auto raw_v = aurex::TensorView::make_3d(
+        raw, count, heads, D, aurex::DType::F32);
+    aurex::gdn_chunk_scan_f32(ctx.aurex(), prep_v, state_v, raw_v, heads, count);
 }
 
 void finish(Context& ctx,DeltaNetGeometry g,DeltaNetWeights w,const bf16* input,

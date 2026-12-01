@@ -4,7 +4,6 @@
 #include "core/AurexBridge.hpp"
 #include "memory/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
-#include "ops/Bnb4EsimdGemv.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #if defined(AILA_HAS_LEVEL_ZERO)
 #include <level_zero/ze_api.h>
@@ -2096,25 +2095,13 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             }
             const Bnb4BitLinear* nf4 = proj.AsNf4();
             const int bs = nf4->blocksize();
-            const float* qmap_raw = nf4->is_standard_nf4_qmap()
-                ? nullptr
-                : static_cast<const float*>(nf4->quant_map_tensor()->data());
-            aurex::TensorId esimd_out{};
-            if (ops::record_esimd_nf4_gemv_l0(
-                    ctx, gb, x, proj.OutFeatures(), proj.InFeatures(), bs,
-                    static_cast<const uint8_t*>(nf4->packed_weight_tensor()->data()),
-                    nf4->active_absmax_data(), nf4->has_bf16_absmax(), qmap_raw, esimd_out)) {
-                return esimd_out;
-            }
-            if (!nf4->absmax_f32_tensor().valid()) {
-                throw std::runtime_error("EnsureDecodeGraph: NF4 projection requires ESIMD or F32 absmax");
-            }
             auto tWp = gb.bind_external(aurex::TensorView::make_2d(
                 const_cast<void*>(nf4->packed_weight_tensor()->data()),
                 proj.OutFeatures(), proj.InFeatures() / 2, aurex::DType::U8));
             auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
-                const_cast<void*>(nf4->absmax_f32_tensor().data()),
-                proj.OutFeatures(), proj.InFeatures() / bs, aurex::DType::F32));
+                const_cast<void*>(nf4->active_absmax_data()),
+                proj.OutFeatures(), proj.InFeatures() / bs,
+                nf4->has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32));
             aurex::TensorId tQmap{};
             if (!nf4->is_standard_nf4_qmap()) {
                 tQmap = gb.bind_external(aurex::TensorView::make_1d(
@@ -2309,31 +2296,20 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             if (layer.gate_up_proj.IsNf4()) {
                 const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
                 const int bs = nf4->blocksize();
-                const float* qmap_raw = nf4->is_standard_nf4_qmap()
-                    ? nullptr
-                    : static_cast<const float*>(nf4->quant_map_tensor()->data());
-                if (!ops::record_esimd_nf4_gate_up_swiglu_l0(
-                        ctx, gb, tNormed, ff_dim_, layer.gate_up_proj.InFeatures(), bs,
-                        static_cast<const uint8_t*>(nf4->packed_weight_tensor()->data()),
-                        nf4->active_absmax_data(), nf4->has_bf16_absmax(), qmap_raw, tAct)) {
-                    if (!nf4->absmax_f32_tensor().valid()) {
-                        throw std::runtime_error("EnsureDecodeGraph: NF4 gate_up requires ESIMD or F32 absmax");
-                    }
-                    auto tWp = gb.bind_external(aurex::TensorView::make_2d(
-                        const_cast<void*>(nf4->packed_weight_tensor()->data()),
-                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
-                        aurex::DType::U8));
-                    auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
-                        const_cast<void*>(nf4->absmax_f32_tensor().data()),
-                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
-                        aurex::DType::F32));
-                    aurex::TensorId tQmap{};
-                    if (!nf4->is_standard_nf4_qmap()) {
-                        tQmap = gb.bind_external(aurex::TensorView::make_1d(
-                            const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
-                    }
-                    tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+                auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
+                    aurex::DType::U8));
+                auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->active_absmax_data()),
+                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
+                    nf4->has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32));
+                aurex::TensorId tQmap{};
+                if (!nf4->is_standard_nf4_qmap()) {
+                    tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                        const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
                 }
+                tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
             } else {
                 auto tWgu = gb.bind_external(aurex::TensorView::make_2d(
                     bf16_gemv_weight_ptr(layer.gate_up_proj, layer.gate_up_weight_jm),
@@ -2362,8 +2338,8 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             gb.gemv_bf16(tLmW, tNormed, tLogits);
         }
 
-        const bool has_argmax = ops::record_esimd_argmax_l0(
-            ctx, gb, tLogits, cfg_.vocab_size, &host_block->argmax_out);
+        gb.argmax_bf16(tLogits, {}, &host_block->argmax_out);
+        const bool has_argmax = true;
 
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
 

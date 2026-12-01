@@ -1414,14 +1414,13 @@ int run_esimd_nf4_prefill_gemm_test() {
 
         for (bool scales_bf16 : {false, true}) {
             ctx.queue().memset(y_dev.data(), 0, y_dev.size_bytes());
-            if (!ops::try_esimd_nf4_gemm_bf16(
-                    ctx, wp_dev.data_as<uint8_t>(),
-                    scales_bf16 ? abs_bf16_dev.data() : abs_f32_dev.data(),
-                    scales_bf16, x_dev.data_as<bf16>(), y_dev.data_as<bf16>(),
-                    c.M, c.N, c.K, Block)) {
-                std::cerr << "FAIL esimd_nf4_prefill_gemm returned false for " << c.tag << "\n";
-                return 1;
-            }
+            const auto a_v = aurex::TensorView::make_2d(x_dev.data(), c.M, c.K, aurex::DType::BF16);
+            const auto w_v = aurex::TensorView::make_2d(wp_dev.data(), c.N, c.K / 2, aurex::DType::U8);
+            const auto s_v = scales_bf16
+                ? aurex::TensorView::make_2d(abs_bf16_dev.data(), c.N, blocks_per_row, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(abs_f32_dev.data(), c.N, blocks_per_row, aurex::DType::F32);
+            const auto c_v = aurex::TensorView::make_2d(y_dev.data(), c.M, c.N, aurex::DType::BF16);
+            aurex::gemm_nf4_bf16(ctx.aurex(), a_v, w_v, s_v, c_v, Block, nullptr);
             ctx.synchronize();
             std::vector<bf16> h_y(static_cast<size_t>(c.M) * c.N);
             ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
@@ -1512,14 +1511,13 @@ int run_esimd_nf4_prefill_swiglu_test() {
 
         for (bool scales_bf16 : {false, true}) {
             ctx.queue().memset(y_dev.data(), 0, y_dev.size_bytes());
-            if (!ops::try_esimd_nf4_gate_up_swiglu_gemm_bf16(
-                    ctx, wp_dev.data_as<uint8_t>(),
-                    scales_bf16 ? abs_bf16_dev.data() : abs_f32_dev.data(),
-                    scales_bf16, x_dev.data_as<bf16>(), y_dev.data_as<bf16>(),
-                    c.M, c.ff_dim, c.K, Block)) {
-                std::cerr << "FAIL esimd_nf4_prefill_swiglu returned false for " << c.tag << "\n";
-                return 1;
-            }
+            const auto a_v = aurex::TensorView::make_2d(x_dev.data(), c.M, c.K, aurex::DType::BF16);
+            const auto w_v = aurex::TensorView::make_2d(wp_dev.data(), N2, c.K / 2, aurex::DType::U8);
+            const auto s_v = scales_bf16
+                ? aurex::TensorView::make_2d(abs_bf16_dev.data(), N2, blocks_per_row, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(abs_f32_dev.data(), N2, blocks_per_row, aurex::DType::F32);
+            const auto o_v = aurex::TensorView::make_2d(y_dev.data(), c.M, c.ff_dim, aurex::DType::BF16);
+            aurex::gemm_nf4_gate_up_swiglu_bf16(ctx.aurex(), a_v, w_v, s_v, o_v, Block);
             ctx.synchronize();
             std::vector<bf16> h_y(static_cast<size_t>(c.M) * c.ff_dim);
             ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
@@ -1560,15 +1558,29 @@ int run_esimd_nf4_prefill_swiglu_test() {
         std::cout << "[PASS] esimd_nf4_prefill_swiglu " << c.tag
                   << " (" << c.M << "x" << c.ff_dim << "x" << c.K << ")\n";
     }
-    // Verify non-128-aligned ff_dim cleanly declines without dispatching.
+    // Verify non-128-aligned ff_dim cleanly declines in Bnb4BitLinear::try_forward_prefill_gate_up_swiglu.
     {
         Tensor dummy_w = Tensor::allocate(ctx, {2 * 260 * 256}, aila::DType::u8);
         Tensor dummy_s = Tensor::allocate(ctx, {2 * 260 * 8}, aila::DType::f32);
-        Tensor dummy_x = Tensor::allocate(ctx, {32, 512}, aila::DType::bf16);
-        Tensor dummy_y = Tensor::allocate(ctx, {32, 260}, aila::DType::bf16);
-        if (ops::try_esimd_nf4_gate_up_swiglu_gemm_bf16(
-                ctx, dummy_w.data_as<uint8_t>(), dummy_s.data(), false,
-                dummy_x.data_as<bf16>(), dummy_y.data_as<bf16>(), 32, 260, 512, Block)) {
+        Tensor dummy_qm = Tensor::allocate(ctx, {16}, aila::DType::f32);
+        Tensor dummy_x = Tensor::allocate(ctx, {96, 512}, aila::DType::bf16);
+        Tensor dummy_y = Tensor::allocate(ctx, {96, 260}, aila::DType::bf16);
+        ctx.memcpy_h2d(dummy_qm.data(), std_qmap, sizeof(std_qmap));
+        Bnb4BitWeightRef wref{};
+        wref.name = "unaligned_ff";
+        wref.packed_weight = &dummy_w;
+        wref.absmax = &dummy_s;
+        wref.quant_map = &dummy_qm;
+        wref.quant_state.blocksize = Block;
+        wref.quant_state.shape = {2 * 260, 512};
+        wref.quant_state.quant_type = "nf4";
+        Bnb4BitLinear lin;
+        std::string err;
+        if (!lin.init(ctx, wref, &err)) {
+            std::cerr << "FAIL esimd_nf4_prefill_swiglu unaligned init: " << err << "\n";
+            return 1;
+        }
+        if (Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(ctx, lin, dummy_x, dummy_y, 260, 96)) {
             std::cerr << "FAIL esimd_nf4_prefill_swiglu accepted unaligned ff_dim=260\n";
             return 1;
         }
@@ -1597,10 +1609,7 @@ int run_esimd_argmax_l0_test() {
         auto tLogits = gb.bind_external(
             aurex::TensorView::make_2d(logits_dev.data(), 1, V, aurex::DType::BF16));
         *host_out = -12345;
-        if (!ops::record_esimd_argmax_l0(ctx, gb, tLogits, V, host_out)) {
-            std::cerr << "FAIL esimd_argmax_l0 " << tag << ": recorder returned false\n";
-            return 1;
-        }
+        gb.argmax_bf16(tLogits, {}, host_out);
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
         exec.replay(/*sync=*/true);
         if (*host_out != expected) {
