@@ -374,8 +374,8 @@ bool Qwen35VisionEncoder::load(Context& ctx,
     merger_fc1_out_ = 0;
     merger_fc2_bias_ = nullptr;
     patch_proj_ = Linear();
-    merger_fc1_ = Linear();
-    merger_fc2_ = Linear();
+    merger_fc1_ = VisionLinear{};
+    merger_fc2_ = VisionLinear{};
     ctx_ = &ctx;
 
     if (spec.family != ModelFamily::Qwen35Hybrid || !spec.vision.enabled) {
@@ -445,6 +445,77 @@ bool Qwen35VisionEncoder::load(Context& ctx,
         return false;
     }
 
+    std::vector<std::string> nf4_aux_to_erase;
+    auto is_nf4_weight = [&](const std::string& name) -> bool {
+        const std::string qstate = name + ".quant_state.bitsandbytes__nf4";
+        if (weights.has(qstate) || weights.has_host(qstate)) return true;
+        if (weights.has(name) && weights.get(name).dtype() == aila::DType::u8) return true;
+        if (weights.has_host(name) && weights.host_view(name).dtype == DT_U8) return true;
+        return false;
+    };
+    auto upload_bnb_vision = [&](const std::string& name) {
+        const std::string suffixes[] = {
+            "", ".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map",
+            ".quant_state.bitsandbytes__nf4",
+        };
+        for (const auto& suffix : suffixes) {
+            const std::string full = name + suffix;
+            if (!weights.has(full) && weights.has_host(full)) {
+                weights.upload(full, ctx);
+            }
+        }
+    };
+    auto init_vision_linear = [&](const std::string& name,
+                                  int expected_in,
+                                  int expected_out,
+                                  int& actual_out,
+                                  VisionLinear& dst) -> bool {
+        if (is_nf4_weight(name)) {
+            upload_bnb_vision(name);
+            Bnb4BitWeightRef ref;
+            if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, error_message, expected_in)) {
+                return false;
+            }
+            const int64_t in_f = ref.logical_in_features();
+            const int64_t out_f = ref.logical_out_features();
+            if (in_f != expected_in || (expected_out > 0 && out_f != expected_out) || out_f <= 0) {
+                set_error(error_message, "Vision NF4 weight shape mismatch for " + name);
+                return false;
+            }
+            if (!dst.init_nf4(ctx, ref, error_message)) {
+                return false;
+            }
+            actual_out = static_cast<int>(out_f);
+            nf4_aux_to_erase.push_back(name + ".absmax");
+            nf4_aux_to_erase.push_back(name + ".nested_absmax");
+            nf4_aux_to_erase.push_back(name + ".nested_quant_map");
+            nf4_aux_to_erase.push_back(name + ".quant_state.bitsandbytes__nf4");
+            return true;
+        }
+        Tensor* w = ensure_bf16_weight(ctx, weights, name, error_message);
+        if (!w) return false;
+        if (expected_out > 0) {
+            if (w->numel() != static_cast<int64_t>(expected_out) * expected_in) {
+                set_error(error_message, "Vision weight shape mismatch for " + name);
+                return false;
+            }
+            actual_out = expected_out;
+        } else {
+            if (w->numel() % expected_in != 0) {
+                set_error(error_message, "Vision weight shape mismatch for " + name);
+                return false;
+            }
+            actual_out = static_cast<int>(w->numel() / expected_in);
+            if (actual_out <= 0) {
+                set_error(error_message, "Vision weight shape mismatch for " + name);
+                return false;
+            }
+        }
+        dst.init_dense(ctx, *w, expected_in, actual_out);
+        return true;
+    };
+
+    int nf4_vision_layers = 0;
     blocks_.resize(static_cast<size_t>(depth_));
     for (int i = 0; i < depth_; ++i) {
         BlockWeights& b = blocks_[static_cast<size_t>(i)];
@@ -452,19 +523,15 @@ bool Qwen35VisionEncoder::load(Context& ctx,
 
         b.ln1_weight = get_tensor(weights, p + "norm1.weight", error_message);
         b.ln1_bias = get_tensor(weights, p + "norm1.bias", error_message);
-        Tensor* qkv_weight = ensure_bf16_weight(ctx, weights, p + "attn.qkv.weight", error_message);
         b.qkv_bias = get_tensor(weights, p + "attn.qkv.bias", error_message);
-        Tensor* proj_weight = ensure_bf16_weight(ctx, weights, p + "attn.proj.weight", error_message);
         b.proj_bias = get_tensor(weights, p + "attn.proj.bias", error_message);
         b.ln2_weight = get_tensor(weights, p + "norm2.weight", error_message);
         b.ln2_bias = get_tensor(weights, p + "norm2.bias", error_message);
-        Tensor* fc1_weight = ensure_bf16_weight(ctx, weights, p + "mlp.linear_fc1.weight", error_message);
         b.fc1_bias = get_tensor(weights, p + "mlp.linear_fc1.bias", error_message);
-        Tensor* fc2_weight = ensure_bf16_weight(ctx, weights, p + "mlp.linear_fc2.weight", error_message);
         b.fc2_bias = get_tensor(weights, p + "mlp.linear_fc2.bias", error_message);
 
-        if (!b.ln1_weight || !b.ln1_bias || !qkv_weight || !b.qkv_bias || !proj_weight || !b.proj_bias ||
-            !b.ln2_weight || !b.ln2_bias || !fc1_weight || !b.fc1_bias || !fc2_weight || !b.fc2_bias) {
+        if (!b.ln1_weight || !b.ln1_bias || !b.qkv_bias || !b.proj_bias ||
+            !b.ln2_weight || !b.ln2_bias || !b.fc1_bias || !b.fc2_bias) {
             return false;
         }
 
@@ -487,35 +554,24 @@ bool Qwen35VisionEncoder::load(Context& ctx,
             return false;
         }
 
-        if (qkv_weight->numel() != static_cast<int64_t>(3 * hidden_size_) * hidden_size_ ||
-            b.qkv_bias->numel() != static_cast<int64_t>(3 * hidden_size_)) {
-            set_error(error_message, "Vision attn.qkv shape mismatch");
-            return false;
-        }
-        if (proj_weight->numel() != static_cast<int64_t>(hidden_size_) * hidden_size_ ||
-            b.proj_bias->numel() != hidden_size_) {
-            set_error(error_message, "Vision attn.proj shape mismatch");
-            return false;
-        }
-        if (fc1_weight->numel() != static_cast<int64_t>(intermediate_size_) * hidden_size_ ||
-            b.fc1_bias->numel() != intermediate_size_) {
-            set_error(error_message, "Vision mlp.linear_fc1 shape mismatch");
-            return false;
-        }
-        if (fc2_weight->numel() != static_cast<int64_t>(hidden_size_) * intermediate_size_ ||
+        if (b.qkv_bias->numel() != static_cast<int64_t>(3 * hidden_size_) ||
+            b.proj_bias->numel() != hidden_size_ ||
+            b.fc1_bias->numel() != intermediate_size_ ||
             b.fc2_bias->numel() != hidden_size_) {
-            set_error(error_message, "Vision mlp.linear_fc2 shape mismatch");
+            set_error(error_message, "Vision block bias shape mismatch");
             return false;
         }
 
-        b.qkv = Linear();
-        b.qkv.init(ctx, *qkv_weight, hidden_size_, 3 * hidden_size_);
-        b.proj = Linear();
-        b.proj.init(ctx, *proj_weight, hidden_size_, hidden_size_);
-        b.fc1 = Linear();
-        b.fc1.init(ctx, *fc1_weight, hidden_size_, intermediate_size_);
-        b.fc2 = Linear();
-        b.fc2.init(ctx, *fc2_weight, intermediate_size_, hidden_size_);
+        int out_dim = 0;
+        if (!init_vision_linear(p + "attn.qkv.weight", hidden_size_, 3 * hidden_size_, out_dim, b.qkv) ||
+            !init_vision_linear(p + "attn.proj.weight", hidden_size_, hidden_size_, out_dim, b.proj) ||
+            !init_vision_linear(p + "mlp.linear_fc1.weight", hidden_size_, intermediate_size_, out_dim, b.fc1) ||
+            !init_vision_linear(p + "mlp.linear_fc2.weight", intermediate_size_, hidden_size_, out_dim, b.fc2)) {
+            return false;
+        }
+        if (b.qkv.is_nf4 || b.proj.is_nf4 || b.fc1.is_nf4 || b.fc2.is_nf4) {
+            ++nf4_vision_layers;
+        }
     }
 
     const int merger_in_dim = hidden_size_ * merge_size_ * merge_size_;
@@ -540,11 +596,9 @@ bool Qwen35VisionEncoder::load(Context& ctx,
         }
     }
 
-    Tensor* merger_fc1_weight = ensure_bf16_weight(ctx, weights, "model.visual.merger.linear_fc1.weight", error_message);
     merger_fc1_bias_ = get_tensor(weights, "model.visual.merger.linear_fc1.bias", error_message);
-    Tensor* merger_fc2_weight = ensure_bf16_weight(ctx, weights, "model.visual.merger.linear_fc2.weight", error_message);
     merger_fc2_bias_ = get_tensor(weights, "model.visual.merger.linear_fc2.bias", error_message);
-    if (!merger_fc1_weight || !merger_fc1_bias_ || !merger_fc2_weight || !merger_fc2_bias_) {
+    if (!merger_fc1_bias_ || !merger_fc2_bias_) {
         return false;
     }
     if (!require_floatish(merger_fc1_bias_, "model.visual.merger.linear_fc1.bias") ||
@@ -552,21 +606,18 @@ bool Qwen35VisionEncoder::load(Context& ctx,
         return false;
     }
 
-    if (merger_fc1_weight->numel() % merger_in_dim != 0) {
-        set_error(error_message, "Vision merger.linear_fc1 weight shape mismatch");
+    if (!init_vision_linear("model.visual.merger.linear_fc1.weight", merger_in_dim, 0, merger_fc1_out_, merger_fc1_)) {
         return false;
     }
-    merger_fc1_out_ = static_cast<int>(merger_fc1_weight->numel() / merger_in_dim);
     if (merger_fc1_out_ <= 0 || merger_fc1_bias_->numel() != merger_fc1_out_) {
         set_error(error_message, "Vision merger.linear_fc1 bias shape mismatch");
         return false;
     }
 
-    if (merger_fc2_weight->numel() % merger_fc1_out_ != 0) {
-        set_error(error_message, "Vision merger.linear_fc2 weight shape mismatch");
+    int merger_fc2_out = 0;
+    if (!init_vision_linear("model.visual.merger.linear_fc2.weight", merger_fc1_out_, 0, merger_fc2_out, merger_fc2_)) {
         return false;
     }
-    const int merger_fc2_out = static_cast<int>(merger_fc2_weight->numel() / merger_fc1_out_);
     if (merger_fc2_out != out_hidden_size_) {
         std::ostringstream oss;
         oss << "Vision merger output mismatch: config out_hidden_size=" << out_hidden_size_
@@ -579,10 +630,16 @@ bool Qwen35VisionEncoder::load(Context& ctx,
         return false;
     }
 
-    merger_fc1_.init(ctx, *merger_fc1_weight, merger_in_dim, merger_fc1_out_);
-    merger_fc2_.init(ctx, *merger_fc2_weight, merger_fc1_out_, out_hidden_size_);
-
     ctx.synchronize();
+    for (const auto& aux_name : nf4_aux_to_erase) {
+        if (weights.has(aux_name)) {
+            weights.erase(aux_name);
+        }
+    }
+    if (nf4_vision_layers > 0 || merger_fc1_.is_nf4 || merger_fc2_.is_nf4) {
+        AILA_LOG_INFO("[Vision] Qwen3.5 NF4 vision weights enabled (nf4_blocks=%d/%d merger_nf4=%d)",
+                      nf4_vision_layers, depth_, (merger_fc1_.is_nf4 || merger_fc2_.is_nf4) ? 1 : 0);
+    }
     loaded_ = true;
     return true;
 }
@@ -610,7 +667,6 @@ void Qwen35VisionEncoder::ensure_runtime_buffers(int image_bytes,
         buf_.v = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
         buf_.attn_out = Tensor::allocate(*ctx_, {num_patches, hidden_size_}, aila::DType::bf16);
         buf_.ffn = Tensor::allocate(*ctx_, {num_patches, intermediate_size_}, aila::DType::bf16);
-        buf_.scores = Tensor::allocate(*ctx_, {num_heads_, num_patches, num_patches}, aila::DType::f32);
         patch_capacity_ = num_patches;
     }
 
@@ -651,7 +707,7 @@ void Qwen35VisionEncoder::release_runtime_buffers() {
     buf_.merger_normed = Tensor();
     buf_.merger_hidden = Tensor();
     buf_.merger_out = Tensor();
-    buf_.scores = Tensor();
+    bnb_scratch_ = Bnb4BitLinearScratch();
 
     if (ctx_) {
         if (pos_y_device_) ctx_->free_device(pos_y_device_);
@@ -1033,7 +1089,6 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     Tensor v = Tensor::view(*ctx_, buf_.v.data(), {num_patches, hidden_size_}, aila::DType::bf16);
     Tensor attn_out = Tensor::view(*ctx_, buf_.attn_out.data(), {num_patches, hidden_size_}, aila::DType::bf16);
     Tensor ffn = Tensor::view(*ctx_, buf_.ffn.data(), {num_patches, intermediate_size_}, aila::DType::bf16);
-    Tensor scores = Tensor::view(*ctx_, buf_.scores.data(), {num_heads_, num_patches, num_patches}, aila::DType::f32);
     Tensor merger_normed = Tensor::view(*ctx_, buf_.merger_normed.data(), {out_tokens, merger_in_dim}, aila::DType::bf16);
     Tensor merger_hidden = Tensor::view(*ctx_, buf_.merger_hidden.data(), {out_tokens, merger_fc1_out_}, aila::DType::bf16);
     Tensor merger_out = Tensor::view(*ctx_, buf_.merger_out.data(), {out_tokens, out_hidden_size_}, aila::DType::bf16);
@@ -1092,11 +1147,11 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
 
         if (profile_blocks) stage_start = clock::now();
         if (b.qkv_bias && vision_split_qkv_bias_fused() != 0) {
-            b.qkv.forward(*ctx_, normed, qkv, num_patches);
+            b.qkv.forward(*ctx_, normed, qkv, num_patches, bnb_scratch_);
         } else if (b.qkv_bias && vision_linear_bias_fused() != 0) {
-            b.qkv.forward_bias(*ctx_, normed, *b.qkv_bias, qkv, num_patches);
+            b.qkv.forward_bias(*ctx_, normed, *b.qkv_bias, qkv, num_patches, bnb_scratch_);
         } else {
-            b.qkv.forward(*ctx_, normed, qkv, num_patches);
+            b.qkv.forward(*ctx_, normed, qkv, num_patches, bnb_scratch_);
             if (b.qkv_bias) {
                 ops::bias_add_inplace(*ctx_, qkv, *b.qkv_bias, num_patches, 3 * hidden_size_);
             }
@@ -1121,14 +1176,14 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
         if (profile_blocks) block_rope_k_ms += gpu_stage_ms(stage_start);
 
         if (profile_blocks) stage_start = clock::now();
-        ops::attention_bidi(*ctx_, q, k, v, attn_out, scores, num_patches, num_heads_, head_dim_);
+        ops::attention_bidi(*ctx_, q, k, v, attn_out, empty_tensor_, num_patches, num_heads_, head_dim_);
         if (profile_blocks) block_attn_ms += gpu_stage_ms(stage_start);
 
         if (profile_blocks) stage_start = clock::now();
         if (b.proj_bias && vision_linear_bias_fused() != 0) {
-            b.proj.forward_bias(*ctx_, attn_out, *b.proj_bias, *scratch, num_patches);
+            b.proj.forward_bias(*ctx_, attn_out, *b.proj_bias, *scratch, num_patches, bnb_scratch_);
         } else {
-            b.proj.forward(*ctx_, attn_out, *scratch, num_patches);
+            b.proj.forward(*ctx_, attn_out, *scratch, num_patches, bnb_scratch_);
             if (b.proj_bias) {
                 ops::bias_add_inplace(*ctx_, *scratch, *b.proj_bias, num_patches, hidden_size_);
             }
@@ -1146,13 +1201,13 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
         if (profile_blocks) stage_start = clock::now();
         if (b.fc1_bias && vision_linear_bias_fused() != 0) {
             if (vision_fc1_gelu_fused() != 0) {
-                b.fc1.forward_bias_gelu_tanh(*ctx_, normed, *b.fc1_bias, ffn, num_patches);
+                b.fc1.forward_bias_gelu_tanh(*ctx_, normed, *b.fc1_bias, ffn, num_patches, bnb_scratch_);
             } else {
-                b.fc1.forward_bias(*ctx_, normed, *b.fc1_bias, ffn, num_patches);
+                b.fc1.forward_bias(*ctx_, normed, *b.fc1_bias, ffn, num_patches, bnb_scratch_);
                 ops::gelu_tanh_inplace(*ctx_, ffn, num_patches * intermediate_size_);
             }
         } else {
-            b.fc1.forward(*ctx_, normed, ffn, num_patches);
+            b.fc1.forward(*ctx_, normed, ffn, num_patches, bnb_scratch_);
             if (b.fc1_bias) {
                 ops::bias_add_inplace(*ctx_, ffn, *b.fc1_bias, num_patches, intermediate_size_);
             }
@@ -1162,9 +1217,9 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
 
         if (profile_blocks) stage_start = clock::now();
         if (b.fc2_bias && vision_linear_bias_fused() != 0) {
-            b.fc2.forward_bias(*ctx_, ffn, *b.fc2_bias, *scratch, num_patches);
+            b.fc2.forward_bias(*ctx_, ffn, *b.fc2_bias, *scratch, num_patches, bnb_scratch_);
         } else {
-            b.fc2.forward(*ctx_, ffn, *scratch, num_patches);
+            b.fc2.forward(*ctx_, ffn, *scratch, num_patches, bnb_scratch_);
             if (b.fc2_bias) {
                 ops::bias_add_inplace(*ctx_, *scratch, *b.fc2_bias, num_patches, hidden_size_);
             }
@@ -1198,14 +1253,14 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     if (merger_fc1_bias_ && vision_linear_bias_fused() != 0) {
         if (vision_fc1_gelu_fused() != 0) {
             merger_fc1_.forward_bias_gelu_tanh(*ctx_, *merger_src, *merger_fc1_bias_,
-                                               merger_hidden, out_tokens);
+                                               merger_hidden, out_tokens, bnb_scratch_);
         } else {
             merger_fc1_.forward_bias(*ctx_, *merger_src, *merger_fc1_bias_,
-                                     merger_hidden, out_tokens);
+                                     merger_hidden, out_tokens, bnb_scratch_);
             ops::gelu_tanh_inplace(*ctx_, merger_hidden, out_tokens * merger_fc1_out_);
         }
     } else {
-        merger_fc1_.forward(*ctx_, *merger_src, merger_hidden, out_tokens);
+        merger_fc1_.forward(*ctx_, *merger_src, merger_hidden, out_tokens, bnb_scratch_);
         if (merger_fc1_bias_) {
             ops::bias_add_inplace(*ctx_, merger_hidden, *merger_fc1_bias_, out_tokens, merger_fc1_out_);
         }
@@ -1213,9 +1268,9 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     }
 
     if (merger_fc2_bias_ && vision_linear_bias_fused() != 0) {
-        merger_fc2_.forward_bias(*ctx_, merger_hidden, *merger_fc2_bias_, merger_out, out_tokens);
+        merger_fc2_.forward_bias(*ctx_, merger_hidden, *merger_fc2_bias_, merger_out, out_tokens, bnb_scratch_);
     } else {
-        merger_fc2_.forward(*ctx_, merger_hidden, merger_out, out_tokens);
+        merger_fc2_.forward(*ctx_, merger_hidden, merger_out, out_tokens, bnb_scratch_);
         if (merger_fc2_bias_) {
             ops::bias_add_inplace(*ctx_, merger_out, *merger_fc2_bias_, out_tokens, out_hidden_size_);
         }
@@ -1228,6 +1283,13 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     out.embeddings.resize(static_cast<size_t>(out_tokens) * static_cast<size_t>(out_hidden_size_));
     ctx_->memcpy_d2h(out.embeddings.data(), merger_out.data(), out.embeddings.size() * sizeof(bf16));
     const double merger_ms = stage_ms(stage_start);
+
+    // On 27B-class models (out_hidden >= 4096), releasing transient vision
+    // activations (~150-200 MB) immediately after synchronous D2H keeps full
+    // VRAM headroom available for the subsequent LLM prefill on 16 GB GPUs.
+    if (out_hidden_size_ >= 4096) {
+        release_runtime_buffers();
+    }
 
     if (profile) {
         const double total_ms = stage_ms(t_total_start);

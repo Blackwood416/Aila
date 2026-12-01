@@ -52,7 +52,8 @@ struct Bnb4BitLinearScratch {
     int weight_in_capacity = 0;
     int weight_out_capacity = 0;
 
-    void ensure(Context& ctx, int seq_len, int in_features, int out_features, bool need_weight);
+    void ensure(Context& ctx, int seq_len, int in_features, int out_features,
+                bool need_weight, bool need_input = true);
 };
 
 class Bnb4BitLinear {
@@ -71,6 +72,7 @@ public:
           fused_prefill_mode_(other.fused_prefill_mode_),
           gemm_xmx_override_(other.gemm_xmx_override_),
           onednn_min_m_(other.onednn_min_m_),
+          is_standard_nf4_qmap_(other.is_standard_nf4_qmap_),
           lora_attachments_(std::move(other.lora_attachments_)),
           lora_scratch_(std::move(other.lora_scratch_)) {
         if (weight_.packed_weight == &other.owned_packed_weight_) {
@@ -95,6 +97,7 @@ public:
             fused_prefill_mode_ = other.fused_prefill_mode_;
             gemm_xmx_override_ = other.gemm_xmx_override_;
             onednn_min_m_ = other.onednn_min_m_;
+            is_standard_nf4_qmap_ = other.is_standard_nf4_qmap_;
             lora_attachments_ = std::move(other.lora_attachments_);
             lora_scratch_ = std::move(other.lora_scratch_);
             if (owns_packed) {
@@ -177,6 +180,7 @@ public:
     const Tensor& absmax_f32_tensor() const { return absmax_f32_; }
     const Tensor* quant_map_tensor() const { return weight_.quant_map; }
     int blocksize() const { return weight_.quant_state.blocksize; }
+    bool is_standard_nf4_qmap() const { return is_standard_nf4_qmap_; }
 
     // Allow the dense prefill path to select the A770 XMX Joint Matrix GEMM.
     // Off by default; backends opt in after validating numerics for their
@@ -212,6 +216,8 @@ private:
                               const std::vector<const Bnb4BitLinear*>& sources,
                               std::string* error_message);
     void dequantize_weight(Context& ctx, Tensor& weight_bf16_view);
+    void dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_view,
+                                int row_offset, int row_count);
 
     Bnb4BitWeightRef weight_{};
     Tensor owned_packed_weight_;
@@ -225,6 +231,7 @@ private:
     int fused_prefill_mode_ = -1;
     std::optional<bool> gemm_xmx_override_;
     int onednn_min_m_ = 128;
+    bool is_standard_nf4_qmap_ = false;
 
     std::vector<LoraAttachment> lora_attachments_;
     Tensor lora_scratch_;

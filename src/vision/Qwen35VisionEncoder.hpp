@@ -2,6 +2,7 @@
 
 #include "engine/Types.hpp"
 #include "utils/SafeTensors.hpp"
+#include "../ops/Bnb4BitLinear.hpp"
 #include "../ops/Ops.hpp"
 #include <string>
 #include <vector>
@@ -36,18 +37,75 @@ public:
     bool warmup(std::string* error_message) override;
 
 private:
+    struct VisionLinear {
+        bool is_nf4 = false;
+        int out_features = 0;
+        Linear dense;
+        Bnb4BitLinear bnb4;
+
+        void init_dense(Context& ctx, Tensor& weight, int in_f, int out_f) {
+            is_nf4 = false;
+            out_features = out_f;
+            bnb4 = Bnb4BitLinear();
+            dense = Linear();
+            dense.init(ctx, weight, in_f, out_f);
+        }
+
+        bool init_nf4(Context& ctx, const Bnb4BitWeightRef& ref, std::string* err) {
+            dense = Linear();
+            bnb4 = Bnb4BitLinear();
+            if (!bnb4.init(ctx, ref, err)) {
+                return false;
+            }
+            bnb4.set_allow_async_dequant(true);
+            bnb4.set_direct_prefill_io(true);
+            is_nf4 = true;
+            out_features = bnb4.out_features();
+            return true;
+        }
+
+        void forward(Context& ctx, Tensor& in, Tensor& out, int rows, Bnb4BitLinearScratch& scratch) {
+            if (is_nf4) {
+                bnb4.forward(ctx, scratch, in, out, rows);
+            } else {
+                dense.forward(ctx, in, out, rows);
+            }
+        }
+
+        void forward_bias(Context& ctx, Tensor& in, Tensor& bias, Tensor& out, int rows,
+                          Bnb4BitLinearScratch& scratch) {
+            if (is_nf4) {
+                bnb4.forward(ctx, scratch, in, out, rows);
+                ops::bias_add_inplace(ctx, out, bias, rows, out_features);
+            } else {
+                dense.forward_bias(ctx, in, bias, out, rows);
+            }
+        }
+
+        void forward_bias_gelu_tanh(Context& ctx, Tensor& in, Tensor& bias, Tensor& out, int rows,
+                                    Bnb4BitLinearScratch& scratch) {
+            if (is_nf4) {
+                bnb4.forward(ctx, scratch, in, out, rows);
+                ops::bias_add_inplace(ctx, out, bias, rows, out_features);
+                ops::gelu_tanh_inplace(ctx, out, rows * out_features);
+            } else {
+                dense.forward_bias_gelu_tanh(ctx, in, bias, out, rows);
+            }
+        }
+    };
+
     struct BlockWeights {
         Tensor* ln1_weight = nullptr;
         Tensor* ln1_bias = nullptr;
-        Linear qkv;
+        VisionLinear qkv;
         Tensor* qkv_bias = nullptr;
-        Linear proj;
+        VisionLinear proj;
         Tensor* proj_bias = nullptr;
         Tensor* ln2_weight = nullptr;
         Tensor* ln2_bias = nullptr;
-        Linear fc1;
+        VisionLinear fc1;
         Tensor* fc1_bias = nullptr;
-        Linear fc2;
+        VisionLinear fc2;
         Tensor* fc2_bias = nullptr;
     };
 
@@ -66,7 +124,6 @@ private:
         Tensor merger_normed;  // bf16 [out_cap, merger_in_dim]
         Tensor merger_hidden;  // bf16 [out_cap, merger_fc1_out]
         Tensor merger_out;     // bf16 [out_cap, out_hidden]
-        Tensor scores;         // f32 [num_heads, patch_cap, patch_cap]
     };
 
     bool loaded_ = false;
@@ -99,13 +156,14 @@ private:
 
     Tensor* merger_norm_weight_ = nullptr;
     Tensor* merger_norm_bias_ = nullptr;
-    Linear merger_fc1_;
+    VisionLinear merger_fc1_;
     Tensor* merger_fc1_bias_ = nullptr;
     int merger_fc1_out_ = 0;
-    Linear merger_fc2_;
+    VisionLinear merger_fc2_;
     Tensor* merger_fc2_bias_ = nullptr;
 
     RuntimeBuffers buf_;
+    Bnb4BitLinearScratch bnb_scratch_;
     Tensor empty_tensor_;
     std::deque<Tensor> owned_weights_;
 

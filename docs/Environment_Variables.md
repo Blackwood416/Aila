@@ -148,7 +148,7 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_BNB4_FUSED_PREFILL` | int | `-1` (auto) | Prefill GEMM mode (`-1` = auto, `1` = prefer fused NF4 GEMM, `0` = prefer dequant + Aurex GEMM; note `force_dense_xmx_` can still select XMX when enabled). Final dispatch also depends on projection shape, `M` threshold, and blocksize |
-| `AILA_Q35_PREFILL_XMX` | bool | auto | Qwen3.5 prefill dense-NF4 XMX Joint Matrix GEMM on A770. Defaults to `1` for NF4 models with `hidden_size >= 4096` and `0` otherwise |
+| `AILA_Q35_PREFILL_XMX` | bool | `0` | Qwen3.5 prefill fused dense-NF4 GEMM on A770. Defaults to `0` so all NF4 shapes use coalesced N-tiled (`<= 32 MB`) dequantization + Aurex `gemm_bf16` (5x–10x faster on medium/large `M` without WDDM VRAM overflow); set `1` to force fused NF4 GEMM |
 | `AILA_BNB4_GEMM_XMX` | bool | unset | Process-wide override for the A770 dense-NF4 XMX GEMM: `1` forces it on, `0` forces it off. Unset follows the per-backend default |
 
 ---
@@ -227,7 +227,7 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_PREFILL_CHUNK` | int | `512` | Qwen3.5 prompt prefill chunk size. Caps temporary attention/runtime scratch memory during long prompt or incremental prefill. Set to `0` to disable chunking |
+| `AILA_Q35_PREFILL_CHUNK` | int | `512` (`256` if `hidden_size >= 4096`) | Qwen3.5 prompt prefill chunk size. Caps temporary attention/runtime scratch memory during long prompt or incremental prefill (27B-class models default to `256` to preserve 16 GB VRAM headroom). Set to `0` to disable chunking |
 | `AILA_Q35_PREFILL_STEP` | int | `64` | Qwen3.5 DeltaNet recurrent-state checkpoint interval used for context rollback; must be positive. Follows `Env > --q35-prefill-step > default` precedence |
 | `AILA_Q35_PREFILL_TOKENWISE` | bool | `false` | Tokenwise prefill mode (debug only — feeds tokens one at a time) |
 
@@ -299,7 +299,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_PREFILL_CHUNK` | int | `8192` (Qwen4Exp) / `512` (Qwen3.5) | Maximum prompt slice length per prefill forward. |
+| `AILA_Q35_PREFILL_CHUNK` | int | `8192` (Qwen4Exp) / `512` (Qwen3.5, `256` if `hidden_size >= 4096`) | Maximum prompt slice length per prefill forward. |
 | `AILA_Q4E_PREFILL_XMX` | bool | `1` | Enable XMX / Aurex GEMM paths for dense NF4 prefill projections. |
 | `AILA_BNB4_ONEDNN_MIN_M` | int | `128` | Legacy variable name (kept for compatibility): minimum sequence length `M` at which dense NF4 projections route to vectorized `dequantize_weight` + Aurex GEMM. |
 | `AILA_Q4E_DIRECT_PREFILL_IO` | bool | `1` | Read/write prefill projection inputs and outputs directly without intermediate scratch copies. |

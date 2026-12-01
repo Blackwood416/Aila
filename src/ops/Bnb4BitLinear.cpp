@@ -124,6 +124,35 @@ void set_error(std::string* error_message, const std::string& message) {
     }
 }
 
+inline constexpr float kStandardNf4QuantMap[16] = {
+    -1.0f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+    0.0f,
+    0.07958029955625534f,
+    0.16093020141124725f,
+    0.24611230194568634f,
+    0.33791524171829224f,
+    0.4407079219818115f,
+    0.5626170039176941f,
+    0.7229568362236023f,
+    1.0f,
+};
+
+bool is_standard_nf4_quant_map(const float* qmap, size_t n) {
+    if (!qmap || n != 16) return false;
+    for (size_t i = 0; i < 16; ++i) {
+        if (std::abs(qmap[i] - kStandardNf4QuantMap[i]) > 1e-6f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool can_use_packed_decode_fastpath(const Bnb4BitWeightRef& weight,
                                     int seq_len) {
     if (seq_len != 1) {
@@ -532,35 +561,39 @@ void packed_nf4_decode_rows_bf16(Context& ctx,
 
 } // namespace
 
-void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features, int out_features, bool need_weight) {
+void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
+                                  int out_features, bool need_weight, bool need_input) {
     const bool need_io = seq_len > 0;
     const bool grow_seq = need_io && (seq_len > seq_capacity);
-    const bool grow_input = need_io && (in_features > input_dim_capacity);
+    const bool grow_input = need_io && need_input && (in_features > input_dim_capacity);
     const bool grow_output = need_io && (out_features > output_dim_capacity);
     const int64_t needed_weight_elems = static_cast<int64_t>(in_features) * static_cast<int64_t>(out_features);
     const int64_t curr_weight_elems = weight_bf16.valid() ? weight_bf16.numel() : 0;
     const bool grow_weight = need_weight && (needed_weight_elems > curr_weight_elems);
 
     const int new_seq_cap = need_io ? (grow_seq ? round_up_seq(seq_len, 64) : seq_capacity) : seq_capacity;
-    const int new_input_dim_cap = need_io ? std::max(input_dim_capacity, in_features) : input_dim_capacity;
+    const int new_input_dim_cap = (need_io && need_input)
+        ? std::max(input_dim_capacity, in_features) : input_dim_capacity;
     const int new_output_dim_cap = need_io ? std::max(output_dim_capacity, out_features) : output_dim_capacity;
 
     // Tensor move-assignment frees the old USM allocation immediately.  Make
     // sure an earlier in-order kernel is no longer using a buffer before a
     // growth operation replaces it.
-    if ((grow_seq || grow_input) && input_bf16.valid() ||
-        (grow_seq || grow_output) && output_bf16.valid() ||
+    const bool realloc_input = need_input && (grow_seq || grow_input) && new_input_dim_cap > 0;
+    const bool realloc_output = (grow_seq || grow_output) && new_output_dim_cap > 0;
+    if ((realloc_input && input_bf16.valid()) ||
+        (realloc_output && output_bf16.valid()) ||
         (grow_weight && weight_bf16.valid())) {
         ctx.synchronize();
     }
 
-    if (grow_seq || grow_input) {
+    if (realloc_input) {
         input_bf16 = Tensor::allocate(ctx,
                                      {(int64_t)new_seq_cap, (int64_t)new_input_dim_cap},
                                      aila::DType::bf16);
     }
 
-    if (grow_seq || grow_output) {
+    if (realloc_output) {
         output_bf16 = Tensor::allocate(ctx,
                                       {(int64_t)new_seq_cap, (int64_t)new_output_dim_cap},
                                       aila::DType::bf16);
@@ -619,6 +652,14 @@ bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::stri
     }
     absmax_f32_ = Tensor::allocate(ctx, {(int64_t)block_count}, aila::DType::f32);
     ctx.memcpy_h2d(absmax_f32_.data(), host_absmax.data(), host_absmax.size() * sizeof(float));
+    is_standard_nf4_qmap_ = false;
+    if (weight.quant_map && weight.quant_map->valid() &&
+        weight.quant_map->dtype() == aila::DType::f32 &&
+        weight.quant_map->numel() == 16) {
+        float host_qmap[16] = {};
+        ctx.memcpy_d2h(host_qmap, weight.quant_map->data(), sizeof(host_qmap));
+        is_standard_nf4_qmap_ = is_standard_nf4_quant_map(host_qmap, 16);
+    }
     return true;
 }
 
@@ -754,6 +795,7 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
         fused_prefill_mode_ = first->fused_prefill_mode_;
         gemm_xmx_override_ = first->gemm_xmx_override_;
         onednn_min_m_ = first->onednn_min_m_;
+        is_standard_nf4_qmap_ = is_standard_nf4_quant_map(ref_quant_map.data(), ref_quant_map.size());
 
         ctx.synchronize();
     } catch (...) {
@@ -776,19 +818,82 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
 }
 
 void Bnb4BitLinear::dequantize_weight(Context& ctx, Tensor& weight_bf16_view) {
+    dequantize_weight_rows(ctx, weight_bf16_view, 0, out_features_);
+}
+
+void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_view,
+                                           int row_offset, int row_count) {
     const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight_.packed_weight->data());
     const float* quant_map_ptr = static_cast<const float*>(weight_.quant_map->data());
     const float* absmax_ptr = static_cast<const float*>(absmax_f32_.data());
     bf16* out_ptr = static_cast<bf16*>(weight_bf16_view.data());
 
-    const int64_t packed_bytes = weight_.packed_num_bytes();
     const int64_t total_values = weight_.logical_numel();
     const int64_t in_features = weight_.logical_in_features();
-    const int64_t out_features = weight_.logical_out_features();
     const int blocksize = weight_.quant_state.blocksize;
+    if (row_count <= 0) return;
 
-    if ((packed_bytes % 4 == 0) && (in_features % 8 == 0) && (blocksize >= 8) && (blocksize % 8 == 0)) {
-        const size_t words = static_cast<size_t>(packed_bytes / 4);
+    const int64_t row_bytes = in_features / 2;
+    const int64_t start_byte = static_cast<int64_t>(row_offset) * row_bytes;
+    const int64_t tile_bytes = static_cast<int64_t>(row_count) * row_bytes;
+    const int64_t base_flat = static_cast<int64_t>(row_offset) * in_features;
+    const int64_t out_stride = static_cast<int64_t>(row_count);
+
+    // Coalesced 16(N) x 32(K) SLM-transpose NF4 dequantization:
+    //   - Phase 1: 16 lanes read 16 contiguous packed bytes (32 K elems) per row (100% coalesced load)
+    //   - Phase 2: 16 lanes write 16 contiguous BF16 outputs along N per K row (100% coalesced store)
+    if ((row_count % 16 == 0) && (in_features % 32 == 0) &&
+        (blocksize >= 32) && (blocksize % 32 == 0)) {
+        const size_t tiles_n = static_cast<size_t>(row_count / 16);
+        const size_t tiles_k = static_cast<size_t>(in_features / 32);
+        const size_t total_tiles = tiles_n * tiles_k;
+        const size_t wg = 256;
+        const size_t global = total_tiles * wg;
+        const uint8_t* tile_packed_base = packed_ptr + start_byte;
+        const int64_t blocks_per_row = in_features / blocksize;
+        const float* tile_absmax_base = absmax_ptr + static_cast<int64_t>(row_offset) * blocks_per_row;
+        ctx.queue().submit([&](sycl::handler& cgh) {
+            sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
+            // [32][17] padded transpose buffer avoids 16-way SLM bank conflicts.
+            sycl::local_accessor<bf16, 1> tile_slm(sycl::range<1>(32 * 17), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(global, wg),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const size_t lid = item.get_local_id(0);
+                    if (lid < 16) qmap_slm[lid] = quant_map_ptr[lid];
+                    sycl::group_barrier(item.get_group());
+
+                    const size_t tile_id = item.get_group(0);
+                    const size_t tn_idx = tile_id / tiles_k;
+                    const size_t tk_idx = tile_id % tiles_k;
+                    const int64_t n_base = static_cast<int64_t>(tn_idx) * 16;
+                    const int64_t k_base = static_cast<int64_t>(tk_idx) * 32;
+
+                    const int64_t ty = static_cast<int64_t>(lid >> 4); // 0..15
+                    const int64_t tx = static_cast<int64_t>(lid & 15); // 0..15
+
+                    const uint8_t packed =
+                        tile_packed_base[(n_base + ty) * row_bytes + (k_base >> 1) + tx];
+                    const float am =
+                        tile_absmax_base[(n_base + ty) * blocks_per_row + (k_base / blocksize)];
+                    tile_slm[(2 * tx) * 17 + ty] = bf16(qmap_slm[(packed >> 4) & 0x0Fu] * am);
+                    tile_slm[(2 * tx + 1) * 17 + ty] = bf16(qmap_slm[packed & 0x0Fu] * am);
+
+                    sycl::group_barrier(item.get_group());
+
+                    out_ptr[(k_base + ty) * out_stride + (n_base + tx)] =
+                        tile_slm[ty * 17 + tx];
+                    out_ptr[(k_base + 16 + ty) * out_stride + (n_base + tx)] =
+                        tile_slm[(16 + ty) * 17 + tx];
+                });
+        });
+        return;
+    }
+
+    if ((in_features % 8 == 0) && (tile_bytes % 4 == 0) &&
+        (blocksize >= 8) && (blocksize % 8 == 0)) {
+        const size_t words = static_cast<size_t>(tile_bytes / 4);
+        const uint32_t* tile_packed_u32 = reinterpret_cast<const uint32_t*>(packed_ptr + start_byte);
         const size_t wg = 256;
         const size_t global = ((words + wg - 1) / wg) * wg;
         ctx.queue().submit([&](sycl::handler& cgh) {
@@ -798,47 +903,47 @@ void Bnb4BitLinear::dequantize_weight(Context& ctx, Tensor& weight_bf16_view) {
                 [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
                     const size_t lid = item.get_local_id(0);
                     if (lid < 16) qmap_slm[lid] = quant_map_ptr[lid];
-                    item.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(item.get_group());
                     const size_t w = item.get_global_id(0);
                     if (w >= words) return;
-                    const uint32_t u = reinterpret_cast<const uint32_t*>(packed_ptr)[w];
-                    const int64_t flat0 = static_cast<int64_t>(w) * 8;
-                    const int64_t row = flat0 / in_features;
-                    const int64_t col0 = flat0 % in_features;
-                    const float am = absmax_ptr[flat0 / blocksize];
-                    int64_t out_idx = col0 * out_features + row;
+                    const uint32_t u = tile_packed_u32[w];
+                    const int64_t local_flat0 = static_cast<int64_t>(w) * 8;
+                    const int64_t local_row = local_flat0 / in_features;
+                    const int64_t col0 = local_flat0 % in_features;
+                    const float am = absmax_ptr[(base_flat + local_flat0) / blocksize];
+                    int64_t out_idx = col0 * out_stride + local_row;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint8_t byte = static_cast<uint8_t>((u >> (b * 8)) & 0xFFu);
                         out_ptr[out_idx] = bf16(qmap_slm[(byte >> 4) & 0x0Fu] * am);
-                        out_idx += out_features;
+                        out_idx += out_stride;
                         out_ptr[out_idx] = bf16(qmap_slm[byte & 0x0Fu] * am);
-                        out_idx += out_features;
+                        out_idx += out_stride;
                     }
                 });
         });
         return;
     }
 
-    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(packed_bytes)), [=](sycl::id<1> idx) {
-        const int64_t byte_index = static_cast<int64_t>(idx[0]);
+    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(tile_bytes)), [=](sycl::id<1> idx) {
+        const int64_t byte_index = start_byte + static_cast<int64_t>(idx[0]);
         const uint8_t packed = packed_ptr[byte_index];
         const uint8_t hi = static_cast<uint8_t>((packed >> 4) & 0x0F);
         const uint8_t lo = static_cast<uint8_t>(packed & 0x0F);
 
         const int64_t flat0 = byte_index * 2;
         if (flat0 < total_values) {
-            const int64_t row = flat0 / in_features;
+            const int64_t row = flat0 / in_features - row_offset;
             const int64_t col = flat0 % in_features;
-            const int64_t out_index = col * out_features + row;
+            const int64_t out_index = col * out_stride + row;
             out_ptr[out_index] = bf16(quant_map_ptr[hi] * absmax_ptr[flat0 / blocksize]);
         }
 
         const int64_t flat1 = flat0 + 1;
         if (flat1 < total_values) {
-            const int64_t row = flat1 / in_features;
+            const int64_t row = flat1 / in_features - row_offset;
             const int64_t col = flat1 % in_features;
-            const int64_t out_index = col * out_features + row;
+            const int64_t out_index = col * out_stride + row;
             out_ptr[out_index] = bf16(quant_map_ptr[lo] * absmax_ptr[flat1 / blocksize]);
         }
     });
@@ -905,7 +1010,8 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     const auto y_view = aurex::TensorView::make_2d(
         output.data(), rows, ff_dim, aurex::DType::BF16);
     aurex::gemv_nf4_gate_up_swiglu_bf16(
-        ctx.aurex(), w_view, s_view, x_view, y_view, blocksize, &qmap_view);
+        ctx.aurex(), w_view, s_view, x_view, y_view, blocksize,
+        fused_gate_up.is_standard_nf4_qmap_ ? nullptr : &qmap_view);
     return true;
 }
 
@@ -1065,7 +1171,8 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
     const auto y_view = aurex::TensorView::make_2d(
         output.data(), rows, out_features_, aurex::DType::BF16);
     aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                         weight_.quant_state.blocksize, &qmap_view);
+                         weight_.quant_state.blocksize,
+                         is_standard_nf4_qmap_ ? nullptr : &qmap_view);
     if (!lora_attachments_.empty()) {
         // The in-order queue safely reuses the retained single-row adapter
         // intermediate, including attachments with different ranks/overlaps.
@@ -1151,7 +1258,8 @@ void Bnb4BitLinear::forward(Context& ctx,
         const auto y_view = aurex::TensorView::make_1d(
             output.data(), out_features_, aurex::DType::BF16);
         aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                             weight_.quant_state.blocksize, &qmap_view);
+                             weight_.quant_state.blocksize,
+                             is_standard_nf4_qmap_ ? nullptr : &qmap_view);
         if (!lora_attachments_.empty()) {
             apply_lora_decode(ctx, input, output);
         }
@@ -1165,6 +1273,43 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool disjoint = input_address <= output_address
         ? input_bytes <= output_address - input_address
         : output_bytes <= input_address - output_address;
+
+    // Small-M prefill is memory-bandwidth bound: dispatching Aurex's specialized
+    // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
+    // beats dequant+GEMM for M <= 8 on all shapes and M <= 16 on large (>32 MB
+    // dequant) projections.
+    const int64_t full_bf16_bytes =
+        static_cast<int64_t>(in_features_) * static_cast<int64_t>(out_features_) * sizeof(bf16);
+    const int max_gemv_m = (full_bf16_bytes > 32LL * 1024 * 1024) ? 16 : 8;
+    if (seq_len >= 2 && seq_len <= max_gemv_m && disjoint &&
+        can_use_packed_decode_fastpath(weight_, 1) &&
+        weight_.quant_map && weight_.quant_map->valid()) {
+        const auto w_view = aurex::TensorView::make_2d(
+            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+        const auto s_view = aurex::TensorView::make_2d(
+            absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+        const auto qmap_view = aurex::TensorView::make_1d(
+            weight_.quant_map->data(), 16, aurex::DType::F32);
+        const auto* qmap_ptr = is_standard_nf4_qmap_ ? nullptr : &qmap_view;
+        const auto* in_base = static_cast<const bf16*>(input.data());
+        auto* out_base = static_cast<bf16*>(output.data());
+        for (int r0 = 0; r0 < seq_len; r0 += 4) {
+            const int step = std::min(4, seq_len - r0);
+            const auto x_view = aurex::TensorView::make_2d(
+                const_cast<bf16*>(in_base + static_cast<size_t>(r0) * in_features_),
+                step, in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_2d(
+                out_base + static_cast<size_t>(r0) * out_features_,
+                step, out_features_, aurex::DType::BF16);
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                                 weight_.quant_state.blocksize, qmap_ptr);
+        }
+        if (!lora_attachments_.empty()) {
+            apply_lora_prefill(ctx, input, output, seq_len);
+        }
+        return;
+    }
+
     const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
 
     const int blocksize = weight_.quant_state.blocksize;
@@ -1195,7 +1340,7 @@ void Bnb4BitLinear::forward(Context& ctx,
                                  static_cast<const bf16*>(input.data()),
                                  static_cast<bf16*>(output.data()),
                                  seq_len, out_features_, in_features_,
-                                 blocksize);
+                                 blocksize, is_standard_nf4_qmap_);
             return;
         }
 
@@ -1214,10 +1359,94 @@ void Bnb4BitLinear::forward(Context& ctx,
                              static_cast<const bf16*>(fused_input.data()),
                              static_cast<bf16*>(fused_output.data()),
                              seq_len, out_features_, in_features_,
-                             blocksize);
+                             blocksize, is_standard_nf4_qmap_);
         ctx.queue().memcpy(output.data(), fused_output.data(), output_bytes);
         if (!lora_attachments_.empty()) {
             apply_lora_prefill(ctx, input, output, seq_len);
+        }
+        return;
+    }
+
+    // Cap temporary BF16 dequantization scratch at 32 MB by tiling along N.
+    // On 27B-class models (e.g. gate_up [34816, 5120] = 340 MB full BF16),
+    // N-tiling cuts peak scratch by >10x (avoiding WDDM VRAM eviction on 16 GB
+    // Arc A770) while hitting Aurex's full-speed GRF=256 XMX BF16 GEMM (5x-10x
+    // faster than fused NF4 GEMM on medium/large M).
+    constexpr int64_t kMaxDequantWeightBytes = 32LL * 1024 * 1024;
+    const int64_t row_bf16_bytes = static_cast<int64_t>(in_features_) * sizeof(bf16);
+    const int64_t full_weight_bytes = static_cast<int64_t>(out_features_) * row_bf16_bytes;
+    int tile_n = out_features_;
+    if (full_weight_bytes > kMaxDequantWeightBytes && row_bf16_bytes > 0) {
+        int max_rows = static_cast<int>(kMaxDequantWeightBytes / row_bf16_bytes);
+        if (max_rows >= 192) {
+            tile_n = (max_rows / 192) * 192;
+        } else {
+            tile_n = std::max(64, (max_rows / 64) * 64);
+        }
+        tile_n = std::min(out_features_, tile_n);
+    }
+
+    if (tile_n < out_features_) {
+        scratch.ensure(ctx, seq_len, in_features_, tile_n, true, !direct_io);
+        if (direct_io) g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+        Tensor input_bf16 = Tensor::view(ctx, direct_io ? input.data() : scratch.input_bf16.data(),
+                                         {seq_len, (int64_t)in_features_},
+                                         aila::DType::bf16);
+        if (!direct_io) ctx.queue().memcpy(input_bf16.data(), input.data(), input_bytes);
+
+        const auto a_view = aurex::TensorView::make_2d(
+            input_bf16.data(), seq_len, in_features_, aurex::DType::BF16);
+        bf16* dst_base = static_cast<bf16*>(output.data());
+        const bf16* tile_src_base = static_cast<const bf16*>(scratch.output_bf16.data());
+        const int total_n = out_features_;
+
+        g_prefill_dispatch_stats.on_demand_dequant.fetch_add(1, std::memory_order_relaxed);
+        for (int n0 = 0; n0 < out_features_; n0 += tile_n) {
+            const int tn = std::min(tile_n, out_features_ - n0);
+            Tensor weight_tile = Tensor::view(ctx, scratch.weight_bf16.data(),
+                                              {(int64_t)in_features_, (int64_t)tn},
+                                              aila::DType::bf16);
+            dequantize_weight_rows(ctx, weight_tile, n0, tn);
+            if (!allow_async_dequant_) {
+                ctx.synchronize();
+                g_prefill_dispatch_stats.sync_wait.fetch_add(1, std::memory_order_relaxed);
+            }
+            const auto b_view = aurex::TensorView::make_2d(
+                weight_tile.data(), in_features_, tn,
+                aurex::DType::BF16, aurex::BLayout::RowMajor);
+            const auto c_view = aurex::TensorView::make_2d(
+                scratch.output_bf16.data(), seq_len, tn, aurex::DType::BF16);
+            aurex::gemm_bf16(ctx.aurex(), a_view, b_view, c_view);
+
+            if ((tn % 8 == 0) && (n0 % 8 == 0) && (total_n % 8 == 0)) {
+                const size_t vec_cols = static_cast<size_t>(tn / 8);
+                const size_t total_vec_cols = static_cast<size_t>(total_n / 8);
+                const size_t n0_vec = static_cast<size_t>(n0 / 8);
+                const size_t total_vecs = static_cast<size_t>(seq_len) * vec_cols;
+                const auto* src_v = reinterpret_cast<const sycl::vec<bf16, 8>*>(tile_src_base);
+                auto* dst_v = reinterpret_cast<sycl::vec<bf16, 8>*>(dst_base);
+                ctx.queue().parallel_for(sycl::range<1>(total_vecs), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t r = i / vec_cols;
+                    const size_t c = i % vec_cols;
+                    dst_v[r * total_vec_cols + n0_vec + c] = src_v[i];
+                });
+            } else {
+                const size_t total_elems = static_cast<size_t>(seq_len) * static_cast<size_t>(tn);
+                const size_t tn_sz = static_cast<size_t>(tn);
+                const size_t total_n_sz = static_cast<size_t>(total_n);
+                const size_t n0_sz = static_cast<size_t>(n0);
+                ctx.queue().parallel_for(sycl::range<1>(total_elems), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t r = i / tn_sz;
+                    const size_t c = i % tn_sz;
+                    dst_base[r * total_n_sz + n0_sz + c] = tile_src_base[i];
+                });
+            }
+        }
+
+        if (!lora_attachments_.empty()) {
+            apply_lora_prefill(ctx, input_bf16, output, seq_len);
         }
         return;
     }
