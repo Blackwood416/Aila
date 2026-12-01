@@ -207,30 +207,34 @@ Documented regressions to avoid:
 
 ## 8. Development, Hygiene & Anti-Entropy Specification
 
-To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these seven rules:
+To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these eight rules:
 
 1. **Mandatory Verification Tiers (`tools/verify-q4e.ps1`)**:
    - Run `-Tier fast` during inner-loop operator/kernel iteration.
    - Run `-Tier ctest` (`qwen4_exp` + `cpu|abi` 100% green) before every code commit.
    - Run `-Tier real` (real-model E2E tolerance + `--preset-model` checkpoint parity + `tools/prefill-bench.ps1` back-to-back A/B) before changing any production default.
-2. **Zero Dead-Experiment Retention (Test-Then-Prune)**:
+2. **Aurex-First Operator & ESIMD Boundary (`../Aurex`)**:
+   - **Put reusable GPU kernels in Aurex**: Implement all new or upgraded ESIMD / XMX (`dpasw`) / general-purpose GPU operator kernels and their native Level Zero `GraphBuilder` nodes (GEMM/GEMV, quantized ops, fused activations/norms, attention/GDN scans, argmax) in the sibling `../Aurex` repo and consume them via `aurex::*` / `aurex::GraphBuilder` so every model backend benefits. Keep `src/` free of `*Esimd*` files and `SYCL_ESIMD_KERNEL` definitions.
+   - **Keep runtime orchestration and memory management in Aila**: Graph-level scheduling (`GraphControl` single-submit command lists, Main Copy Engine host KV offload pipelines), host/mmap residency (`embed_tokens`, snapshots), and VRAM budget/compression policies (BF16 absmax compaction, Q8 `lm_head`, N-tiling, session budgets) stay in Aila.
+   - **Cross-repo gate**: Before modifying `../Aurex`, read `../Aurex/AGENTS.md` and satisfy its kernel gates (`spillMemSize == 0 B`, `privateMemSize == 0 B`, exact L0 `numKernelArgs` ABI, all Aurex GPU test suites passing), then verify end-to-end in Aila and commit both repos.
+3. **Zero Dead-Experiment Retention (Test-Then-Prune)**:
    - Develop candidate kernels or schedules behind a default-OFF flag or inside the subsystem's existing `--bench` harness (`AilaBnb4BitLinearKernelTests`, `AilaGdnChunkTests`, `AilaMoeExpertXmxTests`, `AilaQsaAttentionProbe`).
    - Measure paired back-to-back A/B in a single session. If a candidate wins and passes Tier 2 + Tier 3, promote it and **delete the superseded branch**. If it is neutral or negative, **revert/delete it immediately**—never leave losing or superseded kernel modes parked behind environment flags in production files.
-3. **No Ad-Hoc Probe Headers or One-Off Campaign Scripts**:
+4. **No Ad-Hoc Probe Headers or One-Off Campaign Scripts**:
    - Do not add new `tests/models/*Probe.hpp` or `*Acceptance.hpp` files included into `Qwen4ExpToleranceTests.cpp`. Add unit/operator tests to the canonical test binary for that subsystem.
    - Do not commit one-off `.py` or `.ps1` campaign wrappers into `perf/qwen4exp/`. Temporary scripts, CSVs, and logs belong exclusively in gitignored `tmp/`.
-4. **Single-Source Documentation (`docs/`)**:
+5. **Single-Source Documentation (`docs/`)**:
    - `docs/Qwen38FlashNext_A770_Handoff.md` is the **single authoritative architecture and performance reference** for `Qwen4Exp`.
    - `docs/Environment_Variables.md` is the **single authoritative registry** of active environment variables.
    - Do not create chronological session diaries, process plans, or JSON result dumps in `docs/plans/`. Update the authoritative reference in place when architecture or scoreboard numbers change.
-5. **Environment Variable Precedence Discipline**:
+6. **Environment Variable Precedence Discipline**:
    - Effective precedence is strictly: `Explicit Environment Variable > CLI / Server Flag > Code Default`.
    - Before modifying a code default, verify all call sites and update `docs/Environment_Variables.md` in the same commit.
-6. **Hardware & Numeric Safety Invariants**:
+7. **Hardware & Numeric Safety Invariants**:
    - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1400`, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.
    - **Single-Row vs. Multi-Row Symmetry**: Single-row and batched (`_rows`) entry points for the same operator must dispatch to numerically symmetric kernel variants so verification and interior-checkpoint canaries stay aligned.
-7. **Commit on Every Completed Round**:
+8. **Commit on Every Completed Round**:
    - Unless the user explicitly asks to defer committing, create a git commit for all verified changes at the end of every completed round (staging only intentional project files, keeping local untracked directories such as `.pi/` unstaged) and include the resulting commit ID in the final reply.
 
 
