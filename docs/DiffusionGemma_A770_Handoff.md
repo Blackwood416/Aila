@@ -506,7 +506,18 @@ DiffusionGemma multimodal reasoning is fully integrated via `Gemma4VisionEncoder
    - 27 Transformer encoder layers with RMSNorm Q/K scaling (`scaling = 1.0f`) and unweighted `v_norm`.
    - $3 \times 3$ average pooling downsamples 2304 patches to $16 \times 16 = 256$ soft visual tokens.
    - Standardized using `std_bias` / `std_scale`, unweighted pre-projection RMSNorm, and XMX-accelerated NF4 projection ($1152 \to 2816$).
-4. **End-to-End Image-Text Reasoning**:
-   - Injected into prompt token positions with prompt-wide attention mask.
-   - Manually smoke-tested on local image-text prompts; `tests/vision/DiffusionGemmaVisionTests.cpp` currently covers vision weight loading and image-encoding stats only (it does not assert QA accuracy or task labels).
+4. **End-to-End Image-Text Reasoning & HTTP/SSE Serving**:
+   - Injected into prompt token positions with prompt-wide attention mask; both file paths and in-memory `ContentPart::binary_data` decode via shared `encode_rgb()`.
+   - **VL `UR_RESULT_ERROR_DEVICE_LOST` Fix (Fused Decoder)**: `DiffusionGemmaBnb4Backend::Buffers` now allocates a dedicated `router_in` tensor (`{max_q, hidden_size=2816}`) instead of aliasing `sc_gate` (`{max_q, intermediate_size=2112}`), eliminating per-layer out-of-bounds writes in `ops::fused_post_attn_residual_norms` under default `AILA_DG_FUSED_DECODER=1`. Covered by `test_fused_post_attn_hidden_gt_intermediate` in `AilaDiffusionGemmaFusionTests`.
+   - **A770 16 GiB VRAM Reduction (~786 MB Peak Savings)**:
+     - Shared single `Bnb4GroupedMoEScratch` across all 30 sequential MoE layers (via `Bnb4GroupedMoE::set_shared_scratch`), plus on-demand `moe_gpu_ref` allocation (`AILA_DG_MOE_HARNESS=1` only).
+     - Removed unused `Gemma4VisionEncoder::RuntimeBuffers::scores` (`{16, 2304, 2304}` F32 = 340 MB) and `hidden_b` (~5 MB).
+     - Measured on Arc A770 (15932 MB physical VRAM, `max_seq=2048`, default `AILA_DG_FUSED_DECODER=1`, `bus.jpg` VL prompt):
+       - After model load: `14371.68 MB` (weights unchanged)
+       - After warmup: `15549.69 MB` → **`15119.33 MB`** (`-430.36 MB`)
+       - CLI VL peak: `16039.36 MB` (exceeded physical VRAM) → **`15253.70 MB`** (`-785.66 MB`, `678 MB` physical headroom)
+       - `AilaServer` multi-request Text + SSE + VL peak: **`15315.68 MB`**
+   - **`AilaServer` & WebUI Integration**:
+     - Auto-detected as `backend=diffusion_gemma_nf4` (default `model_id=diffusion-gemma`, `max_seq` capped at `2048`), hosted via isolated IPC v1 `AilaWorker.exe` (`MediaWorkerClient::GenerateMessagesStream`) while keeping `AilaServer.exe` pure MSVC C++17.
+     - Supports `/v1/chat/completions` (Text + base64 data-URI VL, JSON + SSE streaming, SSRF guard) and exposes `AILA_DIFFUSION_STEPS`, `AILA_DG_RELEASE_VISION`, `AILA_DG_MOE_BATCHED`, and `AILA_DG_MOE_GPU` in `/api/config` (`EnvCatalog`) and WebUI.
 

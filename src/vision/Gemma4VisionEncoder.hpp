@@ -66,7 +66,6 @@ private:
     struct RuntimeBuffers {
         Tensor patch_input;       // bf16 [num_patches, patch_dim]
         Tensor hidden_a;          // bf16 [num_patches, hidden_size]
-        Tensor hidden_b;          // bf16 [num_patches, hidden_size]
         Tensor normed;            // bf16 [num_patches, hidden_size]
         Tensor q;                 // bf16 [num_patches, hidden_size]
         Tensor k;                 // bf16 [num_patches, hidden_size]
@@ -75,9 +74,8 @@ private:
         Tensor gate;              // bf16 [num_patches, intermediate_size]
         Tensor up;                // bf16 [num_patches, intermediate_size]
         Tensor ffn_out;           // bf16 [num_patches, hidden_size]
-        Tensor scores;            // f32 [num_heads, num_patches, num_patches]
-        Tensor pooled;            // bf16 [280, hidden_size]
-        Tensor embed_out;         // bf16 [280, out_hidden_size]
+        Tensor pooled;            // bf16 [out_tokens, hidden_size]
+        Tensor embed_out;         // bf16 [out_tokens, out_hidden_size]
         Bnb4BitLinearScratch linear_scratch;
     };
 
@@ -113,6 +111,12 @@ private:
     RuntimeBuffers buf_;
     Tensor empty_tensor_;
     std::deque<Tensor> owned_weights_;
+
+    bool encode_rgb(int width,
+                    int height,
+                    const std::vector<uint8_t>& rgb,
+                    VisionEncodeResult& out,
+                    std::string* error_message);
 
     static bool read_image_rgb(const std::string& uri,
                                int& width,

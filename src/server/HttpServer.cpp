@@ -326,7 +326,9 @@ public:
         chat.defaultTemperature = this->options.defaultTemperature;
         chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
             ? ModelFamily::Qwen3Dense
-            : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp : ModelFamily::Qwen35Hybrid;
+            : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
+            : this->options.backend == "diffusion_gemma_nf4" ? ModelFamily::DiffusionGemma
+            : ModelFamily::Qwen35Hybrid;
         persistentLoaded = this->options.persistentConfigLoaded;
         if (this->options.hasInitialSavedConfig) {
             savedConfig = this->options.initialSavedConfig;
@@ -373,6 +375,15 @@ public:
         maxNewTokensCeiling = newCeiling;
     }
 
+    void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
+        std::lock_guard<std::mutex> lock(mutex);
+        diffusionWorker = std::move(worker);
+        chat.maxContextTokens = maxSeq;
+        chat.maxPromptTokens = maxSeq;
+        chat.allowVision = visionEnabled;
+        maxNewTokensCeiling = maxSeq > 1 ? std::min<uint32_t>(maxNewTokensCeiling, maxSeq - 1) : 1;
+    }
+
     void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
         std::lock_guard<std::mutex> lock(mutex);
         if (modality == "asr") asrWorker = std::move(worker);
@@ -413,6 +424,7 @@ public:
         const Json::Value root = ParseStrictConfigJson(body);
         std::string appliedLogLevel;
         std::shared_ptr<host::InferenceClient> llmClient;
+        std::shared_ptr<MediaWorkerClient> diffusion;
         std::shared_ptr<MediaWorkerClient> asr;
         std::shared_ptr<MediaWorkerClient> align;
         std::shared_ptr<MediaWorkerClient> tts;
@@ -437,6 +449,7 @@ public:
             if (options.logLevel != prevLogLevel || root.isMember("immediate") && root["immediate"].isMember("log_level")) {
                 appliedLogLevel = options.logLevel;
                 llmClient = client;
+                diffusion = diffusionWorker;
                 asr = asrWorker;
                 align = alignWorker;
                 tts = ttsWorker;
@@ -453,6 +466,7 @@ public:
                     DefaultServerLog().Warn("config", std::string("Failed pushing log_level to LLM worker: ") + e.what());
                 }
             }
+            if (diffusion) diffusion->SetLogLevel(workerLevel);
             if (asr) asr->SetLogLevel(workerLevel);
             if (align) align->SetLogLevel(workerLevel);
             if (tts) tts->SetLogLevel(workerLevel);
@@ -663,10 +677,14 @@ public:
             throw ApiError(503, "worker_unavailable", "The inference service is stopping");
         if (!ready.load())
             throw ApiError(503, "server_initializing", "Models are still loading; please wait");
-        if (!client || !model || !tokenizer)
+        const bool hasSharedLlm = static_cast<bool>(client && model && tokenizer);
+        const bool hasDiffusionLlm = static_cast<bool>(diffusionWorker);
+        if (!hasSharedLlm && !hasDiffusionLlm)
             throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
-        if (client->Snapshot().status != wire::DomainStatus::Ready)
+        if (hasSharedLlm && client->Snapshot().status != wire::DomainStatus::Ready)
             throw ApiError(503, "worker_unavailable", "The inference service is not ready");
+        if (hasDiffusionLlm && !diffusionWorker->IsHealthy())
+            throw ApiError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
         auto connection = request->getConnectionPtr().lock();
         if (!connection || !connection->connected()) return;
         const auto& contentType = request->getHeader("content-type");
@@ -680,7 +698,8 @@ public:
         if (request->body().size() > bodyLimit)
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
-        identity.id = "chatcmpl-" + client->Snapshot().epoch.substr(0, 12) + "-" + std::to_string(++nextId);
+        const std::string epochTag = hasSharedLlm ? client->Snapshot().epoch.substr(0, 12) : "diffusionv1";
+        identity.id = "chatcmpl-" + epochTag + "-" + std::to_string(++nextId);
         identity.model = snap.options.modelId;
         identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -783,6 +802,7 @@ public:
             }
         }
         workerLog.reset();
+        if (diffusionWorker) diffusionWorker->Shutdown();
         if (asrWorker) asrWorker->Shutdown();
         if (alignWorker) alignWorker->Shutdown();
         if (ttsWorker) ttsWorker->Shutdown();
@@ -800,6 +820,7 @@ public:
         const bool isReady = ready.load();
         std::shared_ptr<host::InferenceClient> snapClient;
         std::shared_ptr<host::InferenceModel> snapModel;
+        std::shared_ptr<MediaWorkerClient> snapDiffusion;
         std::shared_ptr<MediaWorkerClient> snapAsr;
         std::shared_ptr<MediaWorkerClient> snapAlign;
         std::shared_ptr<MediaWorkerClient> snapTts;
@@ -808,6 +829,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex);
             snapClient = client;
             snapModel = model;
+            snapDiffusion = diffusionWorker;
             snapAsr = asrWorker;
             snapAlign = alignWorker;
             snapTts = ttsWorker;
@@ -818,6 +840,7 @@ public:
         std::string llmError;
         uint64_t llmOutstanding = 0;
         uint64_t llmPending = 0;
+        const bool isStopping = stopping.load();
         if (snapClient) {
             const auto snapshot = snapClient->Snapshot(); // No RPC or device lock on an HTTP loop.
             llmStatus = snapshot.status;
@@ -825,17 +848,27 @@ public:
             llmError = snapshot.error;
             llmOutstanding = snapshot.outstandingRequests;
             llmPending = snapshot.pendingCommands;
+        } else if (snapDiffusion) {
+            llmEpoch = "diffusion-v1";
+            llmError = snapDiffusion->LastError();
+            if (snapDiffusion->IsHealthy()) {
+                llmStatus = wire::DomainStatus::Ready;
+            } else if (isStopping && llmError.empty()) {
+                llmStatus = wire::DomainStatus::Closed;
+            } else {
+                llmStatus = wire::DomainStatus::Faulted;
+            }
         }
+        const bool diffusionHealthy = !snapDiffusion || snapDiffusion->IsHealthy();
         const bool asrHealthy = !snapAsr || snapAsr->IsHealthy();
         const bool alignHealthy = !snapAlign || snapAlign->IsHealthy();
         const bool ttsHealthy = !snapTts || snapTts->IsHealthy();
         const bool yoloHealthy = !snapYolo || snapYolo->IsHealthy();
         const bool allHealthy = (!snapClient || llmStatus == wire::DomainStatus::Ready) &&
-                                asrHealthy && alignHealthy && ttsHealthy && yoloHealthy;
+                                diffusionHealthy && asrHealthy && alignHealthy && ttsHealthy && yoloHealthy;
 
         std::lock_guard<std::mutex> lock(mutex);
         Json::Value value;
-        const bool isStopping = stopping.load();
         if (!isReady) {
             if (isStopping) {
                 value["status"] = "stopping";
@@ -850,7 +883,7 @@ public:
         } else {
             value["status"] = allHealthy && !isStopping ? "ok" :
                 isStopping && allHealthy ? "stopping" :
-                snapClient ? std::string(wire::to_string(llmStatus)) : "faulted";
+                (snapClient || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : "faulted";
             value["initializing"] = false;
         }
         value["init_stage"] = initStage;
@@ -866,13 +899,14 @@ public:
         value["host"] = options.host;
         value["port"] = Json::UInt(options.port);
         value["log_level"] = options.logLevel;
-        value["modalities"]["llm"] = static_cast<bool>(snapModel);
+        const bool llmLoaded = static_cast<bool>(snapModel) || static_cast<bool>(snapDiffusion);
+        value["modalities"]["llm"] = llmLoaded;
         value["modalities"]["vision"] = chat.allowVision;
         value["modalities"]["asr"] = static_cast<bool>(snapAsr);
         value["modalities"]["align"] = static_cast<bool>(snapAlign);
         value["modalities"]["tts"] = static_cast<bool>(snapTts);
         value["modalities"]["yolo"] = static_cast<bool>(snapYolo);
-        value["modality_models"]["llm"] = snapModel ? options.modelDirectory.u8string() : "";
+        value["modality_models"]["llm"] = llmLoaded ? options.modelDirectory.u8string() : "";
         value["modality_models"]["asr"] = snapAsr ? snapAsr->ModelDirectory().u8string() : "";
         value["modality_models"]["align"] = snapAlign ? snapAlign->ModelDirectory().u8string() : "";
         value["modality_models"]["tts"] = snapTts ? snapTts->ModelDirectory().u8string() : "";
@@ -956,7 +990,7 @@ public:
         transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
         transport["pause_ticks"] = Json::UInt64(pauseTicks);
         auto& ipc = value["ipc"];
-        ipc["status"] = snapClient ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
+        ipc["status"] = (snapClient || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
         ipc["epoch"] = llmEpoch;
         if (!llmError.empty()) ipc["error"] = llmError;
         ipc["outstanding_requests"] = Json::UInt64(llmOutstanding);
@@ -979,6 +1013,7 @@ public:
     std::shared_ptr<host::InferenceClient> client;
     std::shared_ptr<host::InferenceModel> model;
     std::shared_ptr<const Tokenizer> tokenizer;
+    std::shared_ptr<MediaWorkerClient> diffusionWorker;
     std::shared_ptr<MediaWorkerClient> asrWorker;
     std::shared_ptr<MediaWorkerClient> alignWorker;
     std::shared_ptr<MediaWorkerClient> ttsWorker;
@@ -1313,6 +1348,87 @@ void RequestRun::Execute() noexcept {
     try {
         if (!service || !Alive()) throw ApiError(503, "server_stopping", "Request cancelled before preparation");
         const auto configSnap = service->SnapshotConfig();
+        if (service->diffusionWorker) {
+            auto prepared = PrepareDiffusionChat(body, configSnap.chat);
+            body.clear(); body.shrink_to_fit();
+            streaming = prepared.stream;
+            hasVisionRequest = !prepared.images.empty();
+            ScopedVisionTempFiles tempFiles;
+            if (hasVisionRequest) {
+                static std::atomic<uint64_t> sDgVisionTmpSeq{0};
+                const auto tmpDir = std::filesystem::temp_directory_path();
+                const DWORD pid = GetCurrentProcessId();
+                tempFiles.paths.reserve(prepared.images.size());
+                tempFiles.utf8Paths.reserve(prepared.images.size());
+                for (size_t i = 0; i < prepared.images.size(); ++i) {
+                    auto& img = prepared.images[i];
+                    const uint64_t seq = ++sDgVisionTmpSeq;
+                    const auto filePath = tmpDir / ("aila_dgchat_" + std::to_string(pid) + "_" +
+                                                    std::to_string(seq) + img.ext);
+                    std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
+                    if (!ofs.is_open()) {
+                        throw ApiError(500, "vision_temp_file_failed", "Could not stage image for DiffusionGemma");
+                    }
+                    ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()));
+                    ofs.close();
+                    if (!ofs) {
+                        throw ApiError(500, "vision_temp_file_failed", "Could not write staged image for DiffusionGemma");
+                    }
+                    img.bytes.clear();
+                    img.bytes.shrink_to_fit();
+                    tempFiles.paths.push_back(filePath);
+                    tempFiles.utf8Paths.push_back(filePath.u8string());
+                }
+            }
+            const std::string messagesJson = BuildDiffusionMessagesJson(prepared, tempFiles.utf8Paths);
+            DefaultServerLog().Info("http",
+                "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
+                " backend=diffusion_gemma_nf4 stream=" + (streaming ? "true" : "false") +
+                " images=" + std::to_string(prepared.images.size()));
+            output = std::make_unique<ChatOutput>(identity, prepared, configSnap.options.maxOutputBytes);
+            if (Alive() && streaming) { SendHeaders(); OfferAll(output->Begin()); }
+            DiffusionChatParams dgParams;
+            dgParams.maxNewTokens = prepared.options.generation.maxNewTokens;
+            dgParams.temperature = prepared.options.generation.temperature;
+            dgParams.topP = prepared.options.generation.topP;
+            dgParams.topK = prepared.options.generation.topK;
+            dgParams.repetitionPenalty = prepared.options.generation.repetitionPenalty;
+            dgParams.presencePenalty = prepared.options.generation.presencePenalty;
+            dgParams.frequencyPenalty = prepared.options.generation.frequencyPenalty;
+            dgParams.doSample = prepared.options.generation.doSample;
+            const auto runBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            const auto dgRes = service->diffusionWorker->GenerateMessagesStream(
+                messagesJson,
+                dgParams,
+                [&](std::string_view chunk) -> bool {
+                    if (!Alive()) return false;
+                    auto frames = output->PushText(chunk);
+                    if (streaming && !OfferAll(std::move(frames))) return false;
+                    return Alive();
+                },
+                [&]() -> bool { return !Alive(); },
+                runBudget);
+            tempFiles.Cleanup();
+            wire::Summary summary;
+            if (dgRes.cancelled || !Alive()) {
+                summary.status = wire::RequestStatus::Cancelled;
+                summary.endReason = wire::EndReason::Cancelled;
+            } else {
+                summary.status = wire::RequestStatus::Completed;
+                summary.endReason = wire::EndReason::StopToken;
+            }
+            summary.promptTokensProcessed = 0;
+            summary.generatedTokens = std::min<uint32_t>(
+                dgRes.emittedChunks, prepared.options.generation.maxNewTokens);
+            summary.eventCount = static_cast<uint64_t>(summary.generatedTokens) + 1;
+            generated = dgRes.emittedChunks;
+            finishReason = std::string(wire::to_string(summary.endReason));
+            auto completion = output->Finish(summary, false);
+            outcome = completion.failed ? "failed" : "completed";
+            releaseInference();
+            if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
+            else SendJson(std::move(completion.json), completion.httpStatus);
+        } else {
         auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
@@ -1453,9 +1569,14 @@ void RequestRun::Execute() noexcept {
             auto frames = output->PushText(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming && !OfferAll(std::move(frames))) break;
         }
+        }
     } catch (const ApiError& error) {
         errorReason = error.what();
         try { SendError(error, output.get()); } catch (...) { Cancel("response_failed"); }
+    } catch (const MediaWorkerError& error) {
+        errorReason = error.what();
+        try { SendError(ApiError(error.HttpStatus(), error.Code(), error.what()), output.get()); }
+        catch (...) { Cancel("response_failed"); }
     } catch (const host::InferenceClientError& error) {
         errorReason = error.what();
         try { SendError(ClientError(error), output.get()); } catch (...) { Cancel("response_failed"); }
@@ -1916,8 +2037,9 @@ int RunHttpServer(const ServerOptions& options,
     const bool hasTts = !options.ttsModelDirectory.empty();
     const bool hasYolo = !options.yoloModelDirectory.empty();
 
+    const bool isDiffusionLlm = hasLlm && options.backend == "diffusion_gemma_nf4";
     std::string llmCapability;
-    if (hasLlm) {
+    if (hasLlm && !isDiffusionLlm) {
         llmCapability = wire::model_capability(options.backend, options.kvType);
         if (llmCapability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
         wire::Limits serverLimits;
@@ -2045,7 +2167,7 @@ int RunHttpServer(const ServerOptions& options,
         Json::Value value;
         value["object"] = "list";
         value["data"] = Json::Value(Json::arrayValue);
-        if (service->model) {
+        if (service->model || service->diffusionWorker) {
             Json::Value item;
             item["id"] = snap.options.modelId; item["object"] = "model";
             item["created"] = Json::Int64(0); item["owned_by"] = "aila";
@@ -2502,6 +2624,7 @@ int RunHttpServer(const ServerOptions& options,
             };
             std::shared_ptr<host::InferenceClient> loadedClient;
             std::unique_ptr<WorkerLogCapture> loadedLog;
+            std::shared_ptr<MediaWorkerClient> loadedDiffusion;
             std::shared_ptr<MediaWorkerClient> loadedAsr;
             std::shared_ptr<MediaWorkerClient> loadedAlign;
             std::shared_ptr<MediaWorkerClient> loadedTts;
@@ -2517,7 +2640,27 @@ int RunHttpServer(const ServerOptions& options,
                     return;
                 }
 
-                if (hasLlm) {
+                if (hasLlm && isDiffusionLlm) {
+                    service->SetInitProgress("loading_llm", options.modelDirectory.u8string());
+                    const uint32_t dgMaxSeq = std::min<uint32_t>(options.contextTokens, 2048);
+                    DefaultServerLog().Info("worker:llm",
+                        "Starting DiffusionGemma worker model=" + options.modelDirectory.u8string() +
+                        " max_seq=" + std::to_string(dgMaxSeq) +
+                        " warmup=" + (options.warmup ? "on" : "off"));
+                    const auto loadStart = Clock::now();
+                    loadedDiffusion = std::make_shared<MediaWorkerClient>(
+                        "diffusion_gemma", options.workerExecutable, options.modelDirectory,
+                        options.expectedBuildId, static_cast<int>(dgMaxSeq), DefaultServerLog());
+                    loadedDiffusion->Start(mediaLogLevel);
+                    const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
+                    const auto releaseEnv = ReadProcessEnvUtf8("AILA_DG_RELEASE_VISION");
+                    const bool releaseVision = releaseEnv && (*releaseEnv == "1" || *releaseEnv == "true" || *releaseEnv == "TRUE");
+                    const bool visionEnabled = !releaseVision;
+                    DefaultServerLog().Info("worker:llm",
+                        "DiffusionGemma worker ready in " + std::to_string(loadMs) + " ms (max_seq=" +
+                        std::to_string(dgMaxSeq) + ", vision=" + (visionEnabled ? "on" : "off") + ")");
+                    service->PublishDiffusionWorker(std::move(loadedDiffusion), visionEnabled, dgMaxSeq);
+                } else if (hasLlm) {
                     service->SetInitProgress("loading_llm", options.modelDirectory.u8string());
                     auto loadedTokenizer = std::make_shared<Tokenizer>();
                     if (!loadedTokenizer->load(options.modelDirectory.u8string())) {
@@ -2634,8 +2777,9 @@ int RunHttpServer(const ServerOptions& options,
                 ready["max_sessions"] = service->options.maxSessions;
                 ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
                 ready["worker_build_id"] = service->options.expectedBuildId;
-                ready["epoch"] = service->client ? service->client->Snapshot().epoch : "media-only";
-                ready["modalities"]["llm"] = static_cast<bool>(service->model);
+                ready["epoch"] = service->client ? service->client->Snapshot().epoch
+                    : service->diffusionWorker ? "diffusion-v1" : "media-only";
+                ready["modalities"]["llm"] = static_cast<bool>(service->model) || static_cast<bool>(service->diffusionWorker);
                 ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
                 ready["modalities"]["align"] = static_cast<bool>(service->alignWorker);
                 ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
@@ -2650,6 +2794,7 @@ int RunHttpServer(const ServerOptions& options,
                     try { loadedClient->Shutdown(5s); } catch (...) {}
                 }
                 loadedLog.reset();
+                if (loadedDiffusion) loadedDiffusion->Shutdown();
                 if (loadedAsr) loadedAsr->Shutdown();
                 if (loadedAlign) loadedAlign->Shutdown();
                 if (loadedTts) loadedTts->Shutdown();
@@ -2663,6 +2808,7 @@ int RunHttpServer(const ServerOptions& options,
                     try { loadedClient->Shutdown(5s); } catch (...) {}
                 }
                 loadedLog.reset();
+                if (loadedDiffusion) loadedDiffusion->Shutdown();
                 if (loadedAsr) loadedAsr->Shutdown();
                 if (loadedAlign) loadedAlign->Shutdown();
                 if (loadedTts) loadedTts->Shutdown();

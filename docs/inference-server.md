@@ -1,6 +1,6 @@
 # C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
-`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
+`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`（对 DiffusionGemma 及多模态模型通过隔离 IPC v1 Worker 托管）。Worker 加载一份 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16、Qwen4Exp NF4 或 DiffusionGemma NF4（Text + Vision）权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
 服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
 
@@ -53,7 +53,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
+| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`diffusion_gemma_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
@@ -103,7 +103,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
 | `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
 | `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/Align/TTS/YOLO）的 OpenAI 风格模型列表；LLM 条目包含 `vision` 布尔标记指示是否已启用视觉编码器（初始化期间返回 503 `server_initializing`） |
-| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应；加载含视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）时支持 OpenAI 风格 `image_url` / `image`（`data:image/...;base64,...`）多模态对话（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
+| `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应；加载含视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）或 DiffusionGemma NF4（未设置 `AILA_DG_RELEASE_VISION=1`）时支持 OpenAI 风格 `image_url` / `image`（`data:image/...;base64,...`）多模态对话（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
 | `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，支持 `segment_sec` 与 `past_text_conditioning`，返回 `json`/`verbose_json`/`text`） |
 | `POST /v1/audio/alignments` | Qwen3-ForcedAligner 强制时间戳对齐（支持 `multipart/form-data` `file`+`text`+`language` 或 JSON `audio_base64`，返回字/词级毫秒 `start_ms`/`end_ms` 列表） |
 | `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64`/`voice_clone_mode` 声音克隆与采样参数，返回 `audio/wav` 或原始 `pcm`） |

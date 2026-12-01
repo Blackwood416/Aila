@@ -628,7 +628,15 @@ std::string ApiError::ToJson() const {
     return JsonText(result);
 }
 
-PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, const ChatSettings& settings) {
+struct ParsedChatCore {
+    PreparedChat prepared;
+    ExtractedImages extracted;
+    std::string sentinelPrefix;
+    std::optional<uint32_t> thinkingBudget;
+    const char* budgetField = nullptr;
+};
+
+ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settings) {
     // The published absolute profile is the elementwise maximum of both
     // optional extensions, so a server may be configured for either or both.
     const auto absolute = wire::absolute_limits();
@@ -665,15 +673,15 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     const auto requestedModel = String(root["model"], "model", false, 256);
     if (requestedModel != settings.modelId) throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
-    ExtractedImages extracted;
-    ValidateMessages(root["messages"], settings.allowVision, extracted);
-    const size_t nonImageBodyBytes = body.size() > extracted.totalUriBytes ? (body.size() - extracted.totalUriBytes) : 0;
-    if ((extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
-        (!extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {
+    ParsedChatCore core;
+    ValidateMessages(root["messages"], settings.allowVision, core.extracted);
+    const size_t nonImageBodyBytes = body.size() > core.extracted.totalUriBytes ? (body.size() - core.extracted.totalUriBytes) : 0;
+    if ((core.extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
+        (!core.extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {
         throw ApiError(413, "request_too_large", "Chat request body exceeds the configured byte limit");
     }
     ValidateTools(root);
-    PreparedChat prepared;
+    auto& prepared = core.prepared;
     if (root.isMember("parallel_tool_calls")) prepared.parallelToolCalls = Boolean(root["parallel_tool_calls"], "parallel_tool_calls");
     if (root.isMember("stream")) prepared.stream = Boolean(root["stream"], "stream");
     if (root.isMember("stream_options")) {
@@ -713,31 +721,28 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     if (root.isMember("presence_penalty")) generation.presencePenalty = Number(root["presence_penalty"], "presence_penalty");
     if (root.isMember("frequency_penalty")) generation.frequencyPenalty = Number(root["frequency_penalty"], "frequency_penalty");
-    const char* budgetField = nullptr;
-    std::optional<uint32_t> thinkingBudget;
     for (const char* field : {"max_thinking_tokens", "thinking_budget", "thinking_budget_tokens"}) {
         if (!root.isMember(field)) continue;
-        if (budgetField) Invalid(field, "Supply only one thinking budget field");
-        budgetField = field;
+        if (core.budgetField) Invalid(field, "Supply only one thinking budget field");
+        core.budgetField = field;
         const auto& value = root[field];
         if (value.type() == Json::intValue && value.isInt64() && value.asInt64() == -1) continue;
-        thinkingBudget = static_cast<uint32_t>(Unsigned(value, field, settings.maxNewTokens));
+        core.thinkingBudget = static_cast<uint32_t>(Unsigned(value, field, settings.maxNewTokens));
     }
     bool thinking = root.isMember("enable_thinking") ? Boolean(root["enable_thinking"], "enable_thinking")
-        : thinkingBudget && *thinkingBudget > 0;
+        : core.thinkingBudget && *core.thinkingBudget > 0;
     // An explicit request effort enables reasoning unless it is explicitly off,
     // matching the checkpoint template's enable_thinking gate.
     if (!root.isMember("enable_thinking") && root.isMember("reasoning_effort") && !root["reasoning_effort"].isNull()) {
         const auto effort = root["reasoning_effort"].asString();
         thinking = effort != "off" && effort != "none";
     }
-    if (thinkingBudget && *thinkingBudget == 0) thinking = false;
+    if (core.thinkingBudget && *core.thinkingBudget == 0) thinking = false;
 
-    std::string sentinelPrefix;
-    if (!extracted.images.empty()) {
-        sentinelPrefix = "<<AILA_VISION_IMG_";
-        while (body.find(sentinelPrefix) != std::string_view::npos) {
-            sentinelPrefix.push_back('_');
+    if (!core.extracted.images.empty()) {
+        core.sentinelPrefix = "<<AILA_VISION_IMG_";
+        while (body.find(core.sentinelPrefix) != std::string_view::npos) {
+            core.sentinelPrefix.push_back('_');
         }
     }
     size_t nextImageIndex = 0;
@@ -756,7 +761,7 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
             if (partType == "text") {
                 content += part["text"].asString();
             } else if (partType == "image_url" || partType == "image") {
-                content += sentinelPrefix + std::to_string(nextImageIndex++) + ">>";
+                content += core.sentinelPrefix + std::to_string(nextImageIndex++) + ">>";
             }
         }
         // Qwen's text templates expect message.content to be one string.
@@ -765,7 +770,7 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     normalized["chat_template_kwargs"]["enable_thinking"] = thinking;
     std::string error;
     auto generationConfig = GenerationConfigFor(generation);
-    if (thinkingBudget) generationConfig.thinking_budget_tokens = static_cast<int>(*thinkingBudget);
+    if (core.thinkingBudget) generationConfig.thinking_budget_tokens = static_cast<int>(*core.thinkingBudget);
     if (!chat::parse_chat_request_json(JsonText(normalized), generationConfig, prepared.chatRequest, &error)) {
         throw ApiError(400, "invalid_messages", "Could not parse validated chat messages", "messages");
     }
@@ -779,6 +784,95 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         prepared.chatRequest.messages.front().role == chat::ChatRole::Developer) {
         prepared.chatRequest.messages.front().role = chat::ChatRole::System;
     }
+    return core;
+}
+
+PreparedChat PrepareDiffusionChat(std::string_view body, const ChatSettings& settings) {
+    auto core = PrepareChatCore(body, settings);
+    core.prepared.images = std::move(core.extracted.images);
+    core.prepared.visionSentinelPrefix = std::move(core.sentinelPrefix);
+    core.prepared.workerTokenized = true;
+    return std::move(core.prepared);
+}
+
+std::string BuildDiffusionMessagesJson(const PreparedChat& prepared,
+                                       const std::vector<std::string>& stagedImagePaths) {
+    if (stagedImagePaths.size() != prepared.images.size()) {
+        throw ApiError(500, "vision_segment_mismatch", "Staged vision image count does not match prepared chat");
+    }
+    Json::Value arr(Json::arrayValue);
+    const auto roleName = [](chat::ChatRole role) -> const char* {
+        switch (role) {
+            case chat::ChatRole::System: return "system";
+            case chat::ChatRole::Developer: return "system";
+            case chat::ChatRole::User: return "user";
+            case chat::ChatRole::Assistant: return "assistant";
+            case chat::ChatRole::Tool: return "tool";
+        }
+        return "user";
+    };
+    const std::string& prefix = prepared.visionSentinelPrefix;
+    for (const auto& msg : prepared.chatRequest.messages) {
+        Json::Value entry(Json::objectValue);
+        entry["role"] = roleName(msg.role);
+        std::string text;
+        for (const auto& part : msg.content) {
+            if (part.type == ::ContentType::Text) {
+                text += part.text;
+            }
+        }
+        if (prefix.empty() || text.find(prefix) == std::string::npos) {
+            entry["content"] = text;
+        } else {
+            Json::Value parts(Json::arrayValue);
+            size_t pos = 0;
+            while (pos < text.size()) {
+                const size_t hit = text.find(prefix, pos);
+                if (hit == std::string::npos) {
+                    Json::Value p(Json::objectValue);
+                    p["type"] = "text";
+                    p["text"] = text.substr(pos);
+                    parts.append(std::move(p));
+                    break;
+                }
+                if (hit > pos) {
+                    Json::Value p(Json::objectValue);
+                    p["type"] = "text";
+                    p["text"] = text.substr(pos, hit - pos);
+                    parts.append(std::move(p));
+                }
+                const size_t numStart = hit + prefix.size();
+                const size_t endMarker = text.find(">>", numStart);
+                if (endMarker == std::string::npos) {
+                    throw ApiError(500, "vision_prompt_state_invalid", "Malformed vision image sentinel");
+                }
+                const std::string idxStr = text.substr(numStart, endMarker - numStart);
+                const size_t imgIdx = static_cast<size_t>(std::stoull(idxStr));
+                if (imgIdx >= stagedImagePaths.size()) {
+                    throw ApiError(500, "vision_prompt_state_invalid", "Vision image sentinel index out of range");
+                }
+                Json::Value imgPart(Json::objectValue);
+                imgPart["type"] = "image";
+                imgPart["image"] = stagedImagePaths[imgIdx];
+                parts.append(std::move(imgPart));
+                pos = endMarker + 2;
+            }
+            entry["content"] = std::move(parts);
+        }
+        arr.append(std::move(entry));
+    }
+    return JsonText(arr);
+}
+
+PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, const ChatSettings& settings) {
+    auto core = PrepareChatCore(body, settings);
+    auto& prepared = core.prepared;
+    auto& extracted = core.extracted;
+    auto& sentinelPrefix = core.sentinelPrefix;
+    auto& thinkingBudget = core.thinkingBudget;
+    const char* budgetField = core.budgetField;
+    auto& generation = prepared.options.generation;
+    std::string error;
     if (tokenizer.vocab_size() <= 0) throw ApiError(500, "tokenizer_unavailable", "Server tokenizer is not loaded");
 
     // Select the trusted checkpoint template (or the fixed service fallback)
@@ -1222,7 +1316,8 @@ struct ChatOutput::State {
 ChatOutput::ChatOutput(ChatIdentity identity, const PreparedChat& prepared, size_t maxOutputBytes) {
     if (maxOutputBytes < kMinimumOutputBytes || identity.id.empty() || identity.id.size() > 128 ||
         identity.model.empty() || identity.model.size() > 256 || identity.createdUnixSeconds < 0 ||
-        !ValidUtf8(identity.id) || !ValidUtf8(identity.model) || prepared.promptIds.empty()) {
+        !ValidUtf8(identity.id) || !ValidUtf8(identity.model) ||
+        (!prepared.workerTokenized && prepared.promptIds.empty())) {
         throw ApiError(500, "invalid_server_configuration", "Invalid chat response identity or output budget");
     }
     state_ = std::make_unique<State>(std::move(identity), prepared, maxOutputBytes);

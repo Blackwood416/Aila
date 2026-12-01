@@ -240,12 +240,35 @@ private:
 // forward() is host-driven for v1 correctness: tokens are grouped by expert on
 // the host, per-expert rows are dequantized on the GPU, and per-group GEMMs
 // run through oneDNN.
+struct Bnb4GroupedMoEScratch {
+    Tensor src;
+    Tensor gate_up_out;
+    Tensor proj;
+    Tensor down_out;
+    Tensor gate_up_w;
+    Tensor down_w;
+    Tensor tokens_dev;
+    Tensor weights_dev;
+    Tensor transfer_weights_dev;
+    int scratch_rows = 0;
+    int hidden = 0;
+    int moe_intermediate = 0;
+    int accumulate_scratch_rows = 0;
+};
+
 class Bnb4GroupedMoE {
 public:
     bool init(Context& ctx, const Bnb4BitWeightRef& gate_up,
               const Bnb4BitWeightRef& down, int hidden_size,
               int moe_intermediate_size, int num_experts,
               std::string* error_message = nullptr);
+
+    // Optional cross-layer shared scratch. Callers that execute MoE layers
+    // serially can share one scratch instance across all layers to avoid
+    // duplicating ~12-15 MB of dequantized expert weights and staging per layer.
+    void set_shared_scratch(Bnb4GroupedMoEScratch* shared) noexcept {
+        shared_scratch_ = shared;
+    }
 
     // input: [tokens * hidden_size] bf16 host
     // expert_ids: [tokens * top_k] int (selected expert indices)
@@ -307,18 +330,12 @@ private:
     int down_in_features_ = 0;
     int down_rows_per_expert_ = 0;
 
-    Tensor src_;
-    Tensor gate_up_out_;
-    Tensor proj_;
-    Tensor down_out_;
-    Tensor gate_up_w_;
-    Tensor down_w_;
-    Tensor tokens_dev_;
-    Tensor weights_dev_;
-    Tensor transfer_weights_dev_;
-    int accumulate_scratch_rows_ = 0;
+    Bnb4GroupedMoEScratch owned_scratch_;
+    Bnb4GroupedMoEScratch* shared_scratch_ = nullptr;
+    Bnb4GroupedMoEScratch& scratch() noexcept {
+        return shared_scratch_ ? *shared_scratch_ : owned_scratch_;
+    }
 
-    int scratch_rows_ = 0;
     std::vector<int> route_counts_;
     std::vector<int> route_offsets_;
     std::vector<int> route_cursors_;

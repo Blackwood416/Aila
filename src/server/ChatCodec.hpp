@@ -58,6 +58,9 @@ struct PreparedChat {
     chat::ChatRequest chatRequest;
     // A generation prompt can already contain an opening <think> marker.
     bool startsInReasoning = false;
+    // True when prompt tokenization happens inside an isolated IPC v1 worker
+    // (e.g. DiffusionGemma), so host-side promptIds is intentionally empty.
+    bool workerTokenized = false;
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
 };
 
@@ -67,6 +70,16 @@ struct PreparedChat {
 // prompt + requested generation must fit the Session, including reused tokens.
 PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer,
                          const ChatSettings& settings);
+
+// Prepare an OpenAI-style chat request (text and optional data-URI images) for
+// an IPC v1 external chat backend such as DiffusionGemma, where template
+// rendering, vision encoding, and tokenization occur inside the worker.
+PreparedChat PrepareDiffusionChat(std::string_view body, const ChatSettings& settings);
+
+// Serialize a PreparedChat from PrepareDiffusionChat into an OpenAI-style
+// messages JSON array, substituting any image sentinels with staged local paths.
+std::string BuildDiffusionMessagesJson(const PreparedChat& prepared,
+                                       const std::vector<std::string>& stagedImagePaths);
 
 // Finalize a multimodal PreparedChat after worker-side vision encoding has returned
 // the per-image token counts. Expands image sentinels into <|vision_start|> + N*<|image_pad|>

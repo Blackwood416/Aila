@@ -284,6 +284,7 @@ bool DiffusionGemmaBnb4Backend::load(Context& ctx, ModelWeights& weights,
                        error_message)) {
             return false;
         }
+        moe->set_shared_scratch(&buf_.moe_scratch);
 
         layer.input_ln = &weights.get(prefix + "input_layernorm.weight");
         layer.post_attn_ln = &weights.get(prefix + "post_attention_layernorm.weight");
@@ -1006,8 +1007,10 @@ void DiffusionGemmaBnb4Backend::ensure_buffers(Context& ctx, int q_len,
                                 aila::DType::bf16);
     buf_.moe_device_out = Tensor::allocate(ctx, {max_q, hidden},
                                            aila::DType::bf16);
-    buf_.moe_gpu_ref = Tensor::allocate(ctx, {max_q, hidden},
-                                        aila::DType::bf16);
+    if (aila::env::read_flag("AILA_DG_MOE_HARNESS", false)) {
+        buf_.moe_gpu_ref = Tensor::allocate(ctx, {max_q, hidden},
+                                            aila::DType::bf16);
+    }
     // Shared batched MoE transfer buffer: capacity for every routed row
     // (tokens x top_k) of one decoder pass, reused across layers.
     buf_.moe_transfer = Tensor::allocate(
@@ -1025,6 +1028,11 @@ void DiffusionGemmaBnb4Backend::ensure_buffers(Context& ctx, int q_len,
     buf_.expert_weights_dev = Tensor::allocate(
         ctx, {static_cast<int64_t>(max_q) * tc.top_k_experts},
         aila::DType::f32);
+    // Dedicated [max_q, hidden] scratch for fused router input.
+    // Do NOT alias buf_.sc_gate ([max_q, intermediate_size]), because on
+    // DiffusionGemma 26B intermediate_size (2112) < hidden_size (2816).
+    buf_.router_in = Tensor::allocate(
+        ctx, {max_q, hidden}, aila::DType::bf16);
     buf_.router_scores = Tensor::allocate(
         ctx, {max_q, tc.num_experts}, aila::DType::bf16);
 
@@ -1336,7 +1344,7 @@ void DiffusionGemmaBnb4Backend::run_layer_forward(
         ops::fused_post_attn_residual_norms(
             ctx, hidden, buf_.attn_o, *layer.post_attn_ln,
             *layer.pre_ff_ln, *layer.pre_ff_ln_2, *layer.router_scale,
-            buf_.normed, buf_.sc_normed, buf_.sc_gate,
+            buf_.normed, buf_.sc_normed, buf_.router_in,
             seq_len, hidden_size, tc.rms_norm_eps);
     } else {
         ops::rms_norm(ctx, buf_.attn_o, *layer.post_attn_ln, tc.rms_norm_eps,
@@ -1398,7 +1406,7 @@ void DiffusionGemmaBnb4Backend::run_layer_forward(
 
     // MoE path (parallel to MLP, routed from the pre-MLP residual).
     if (fused_decoder && !dump_layer0) {
-        layer.router_linear.forward(ctx, buf_.sc_gate, buf_.router_scores, seq_len);
+        layer.router_linear.forward(ctx, buf_.router_in, buf_.router_scores, seq_len);
     } else {
         ops::rms_norm_unweighted(ctx, hidden, tc.rms_norm_eps, buf_.normed,
                                  seq_len, hidden_size);

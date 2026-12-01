@@ -79,6 +79,22 @@ struct TtsResult {
     std::string contentType; // "audio/wav" or "audio/pcm"
 };
 
+struct DiffusionChatParams {
+    uint32_t maxNewTokens = 256;
+    double temperature = 0.6;
+    double topP = 0.95;
+    uint32_t topK = 20;
+    double repetitionPenalty = 1.0;
+    double presencePenalty = 0.0;
+    double frequencyPenalty = 0.0;
+    bool doSample = true;
+};
+
+struct DiffusionChatResult {
+    bool cancelled = false;
+    uint64_t emittedChunks = 0;
+};
+
 // Pure-host audio / vision / base64 helpers (also covered by CPU unit tests).
 std::string EncodePcm16WavFromFloat(const float* samples, size_t sampleCount,
                                     uint32_t sampleRate = 24000, uint16_t channels = 1);
@@ -130,6 +146,13 @@ public:
     std::vector<VisionDetection> DetectEncoded(std::string_view imageBytes,
                                                float confidenceThreshold = 0.25f,
                                                int maxDetections = 100);
+
+    DiffusionChatResult GenerateMessagesStream(
+        std::string_view messagesJson,
+        const DiffusionChatParams& params,
+        const std::function<bool(std::string_view)>& onChunk,
+        const std::function<bool()>& isCancelled,
+        std::chrono::milliseconds timeout = std::chrono::minutes(10));
 
 private:
     void ApplyPendingLogLevelLocked();

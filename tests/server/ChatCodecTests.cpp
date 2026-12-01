@@ -1800,6 +1800,68 @@ void VisionChatPrepareAndFinalize(const Fixture& fixture) {
     ExpectError([&] { PrepareChat(Serialize(bigText), fixture.hybrid, visionSettings); },
                 413, "request_too_large");
 }
+void DiffusionChatPrepareAndMessagesJson() {
+    ChatSettings settings;
+    settings.modelId = "diffusion-gemma";
+    settings.family = ModelFamily::DiffusionGemma;
+    settings.maxContextTokens = 2048;
+    settings.maxPromptTokens = 2048;
+    settings.maxNewTokens = 512;
+    settings.allowVision = true;
+
+    // 1x1 PNG base64
+    const std::string dataUri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    Json::Value body(Json::objectValue);
+    body["model"] = "diffusion-gemma";
+    body["stream"] = true;
+    body["max_tokens"] = 64;
+    body["temperature"] = 0.0;
+    Json::Value msg(Json::objectValue);
+    msg["role"] = "user";
+    Json::Value parts(Json::arrayValue);
+    Json::Value pImg(Json::objectValue);
+    pImg["type"] = "image_url";
+    pImg["image_url"]["url"] = dataUri;
+    parts.append(pImg);
+    Json::Value pText(Json::objectValue);
+    pText["type"] = "text";
+    pText["text"] = "Describe this image.";
+    parts.append(pText);
+    msg["content"] = parts;
+    body["messages"].append(msg);
+
+    const auto prepared = PrepareDiffusionChat(Serialize(body), settings);
+    Expect(prepared.stream && prepared.workerTokenized && prepared.promptIds.empty() &&
+               prepared.images.size() == 1 && prepared.images[0].ext == ".png",
+           "PrepareDiffusionChat did not extract data-URI image");
+    const std::string messagesJson = BuildDiffusionMessagesJson(prepared, {"C:/tmp/test.png"});
+    Expect(messagesJson.find("\"type\":\"image\"") != std::string::npos &&
+           messagesJson.find("C:/tmp/test.png") != std::string::npos &&
+           messagesJson.find("Describe this image.") != std::string::npos,
+           "BuildDiffusionMessagesJson did not reconstruct multimodal message parts");
+
+    // ChatOutput must accept workerTokenized PreparedChat with empty promptIds.
+    ChatOutput out({"chatcmpl-dg-1", "diffusion-gemma", 1700000000}, prepared, 65536);
+    const auto beginFrames = out.Begin();
+    const auto chunkFrames = out.PushText("Two men near a bus.");
+    wire::Summary dgSummary;
+    dgSummary.status = wire::RequestStatus::Completed;
+    dgSummary.endReason = wire::EndReason::StopToken;
+    dgSummary.promptTokensProcessed = 0;
+    dgSummary.generatedTokens = 5;
+    dgSummary.eventCount = 6;
+    const auto completion = out.Finish(dgSummary, false);
+    Expect(!completion.failed && completion.httpStatus == 200 && !beginFrames.empty() &&
+               !chunkFrames.empty() && completion.json.find("Two men near a bus.") != std::string::npos,
+           "ChatOutput failed to finalize DiffusionGemma workerTokenized response");
+
+    // SSRF rejection must still apply to DiffusionGemma VL requests.
+    body["messages"][0]["content"][0]["image_url"]["url"] = "http://127.0.0.1/secret.png";
+    ExpectError([&] { (void)PrepareDiffusionChat(Serialize(body), settings); },
+                400, "invalid_parameter", "messages[0].content[0].image_url.url");
+}
+
 } // namespace
 
 int main() {
@@ -1844,7 +1906,8 @@ int main() {
             {"completion summary validation", InvalidCompletionSummaries},
             {"empty output, length, and idempotence", EmptyLengthAndIdempotence},
             {"move and construction invariants", MoveAndConstruction},
-            {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }}
+            {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }},
+            {"diffusion gemma multimodal prepare and messages json", DiffusionChatPrepareAndMessagesJson}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

@@ -1067,7 +1067,7 @@
       batch: state.server.maxDecodeBatchSize,
     });
     const hintEl = $('concurrent-batch-hint');
-    if (state.server.maxDecodeBatchSize <= 1 && state.server.backend !== 'qwen4exp_nf4') {
+    if (state.server.maxDecodeBatchSize <= 1 && state.server.backend !== 'qwen4exp_nf4' && state.server.backend !== 'diffusion_gemma_nf4') {
       hintEl.textContent = t('concurrentBatchHint', { sessions: state.server.maxSessions });
       hintEl.classList.remove('hidden');
     } else {
@@ -2321,7 +2321,7 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +

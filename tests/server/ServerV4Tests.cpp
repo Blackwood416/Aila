@@ -136,6 +136,7 @@ void TestServerConfigAndEnv() {
     bool foundSycl = false;
     bool foundQ3Graph = false;
     bool foundQ35Graph = false;
+    bool foundDgSteps = false;
     bool foundDead = false;
     for (const auto& item : catalog) {
         const std::string key = item["key"].asString();
@@ -145,8 +146,8 @@ void TestServerConfigAndEnv() {
         }
         if (key == "AILA_Q3_DECODE_GRAPH") foundQ3Graph = true;
         if (key == "AILA_Q35_DECODE_GRAPH") foundQ35Graph = true;
-        if (key == "AILA_DIFFUSION_STEPS" || key == "AILA_DG_MOE_GPU" ||
-            key == "AILA_LORA_DIR" || key == "AILA_TTS_STREAM_BATCH" ||
+        if (key == "AILA_DIFFUSION_STEPS") foundDgSteps = true;
+        if (key == "AILA_LORA_DIR" || key == "AILA_TTS_STREAM_BATCH" ||
             key == "AILA_DECODE_CHUNK_SIZE" || key == "AILA_CHAT_TEMPLATE" ||
             key == "AILA_DEBUG_PROMPT_TEXT") {
             foundDead = true;
@@ -154,7 +155,8 @@ void TestServerConfigAndEnv() {
     }
     Expect(foundSycl, "SYCL_CACHE_PERSISTENT missing from EnvCatalog");
     Expect(foundQ3Graph && foundQ35Graph, "Decode graph toggles missing from EnvCatalog");
-    Expect(!foundDead, "Dead/CLI-only or unsupported-backend keys must not remain in EnvCatalog");
+    Expect(foundDgSteps, "AILA_DIFFUSION_STEPS missing from EnvCatalog");
+    Expect(!foundDead, "Dead/CLI-only keys must not remain in EnvCatalog");
 
     // Precedence & passthrough test using unique test variable names.
     _wputenv_s(L"AILA_TEST_V4_OS", L"from_os");
@@ -451,6 +453,17 @@ void TestModelSpecBackendInference() {
     Expect(InferServerBackendFromModelDir(q3Bf16) == std::optional<std::string>("qwen3_bf16"),
            "Qwen3 BF16 should infer qwen3_bf16");
     Expect(IsValidBackend("qwen3_bf16"), "qwen3_bf16 must be a valid server backend");
+
+    const auto dgNf4 = writeJson("dg_nf4", "config.json", R"({
+        "model_type": "diffusion_gemma",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4"},
+        "canvas_length": 256,
+        "text_config": {"hidden_size": 2816, "num_hidden_layers": 30, "vocab_size": 262144},
+        "vision_config": {"hidden_size": 1152}
+    })");
+    Expect(InferServerBackendFromModelDir(dgNf4) == std::optional<std::string>("diffusion_gemma_nf4"),
+           "DiffusionGemma NF4 should infer diffusion_gemma_nf4");
+    Expect(IsValidBackend("diffusion_gemma_nf4"), "diffusion_gemma_nf4 must be a valid server backend");
 
     const auto asr = writeJson("asr", "config.json", R"({"model_type": "qwen3_asr"})");
     Expect(InferServerBackendFromModelDir(asr) == std::optional<std::string>("qwen3_asr"),

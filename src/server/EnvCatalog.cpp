@@ -170,13 +170,21 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Experimental whole-token SYCL command-graph capture for decode.",
          "Experimental flag; keep off unless benchmarking command graphs."},
 
-        // 7. ASR / TTS / YOLO
-        {"AILA_BF16_GEMV", "ASR / TTS / YOLO", "int", "1",
+        // 7. ASR / TTS / YOLO / DiffusionGemma
+        {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
          "Native BF16 GEMV kernel for BF16 linear decode & TTS (0=fallback).", ""},
-        {"AILA_YOLO_DUMP_DIR", "ASR / TTS / YOLO", "path", "",
+        {"AILA_YOLO_DUMP_DIR", "ASR / TTS / YOLO / DiffusionGemma", "path", "",
          "Directory to dump YOLO debug visualizations and predictions.", ""},
-        {"AILA_NO_MROPE", "ASR / TTS / YOLO", "bool", "0",
+        {"AILA_NO_MROPE", "ASR / TTS / YOLO / DiffusionGemma", "bool", "0",
          "Disable multimodal rotary position IDs in ASR/Align media workers (debug/compatibility).", ""},
+        {"AILA_DIFFUSION_STEPS", "ASR / TTS / YOLO / DiffusionGemma", "int", "25",
+         "Override DiffusionGemma max denoising steps per 256-token canvas.", ""},
+        {"AILA_DG_RELEASE_VISION", "ASR / TTS / YOLO / DiffusionGemma", "bool", "0",
+         "Free DiffusionGemma vision tower weights at load (text-only mode, saves VRAM).", ""},
+        {"AILA_DG_MOE_BATCHED", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
+         "DiffusionGemma batched MoE transfer path.", ""},
+        {"AILA_DG_MOE_GPU", "ASR / TTS / YOLO / DiffusionGemma", "bool", "0",
+         "GPU-resident MoE output accumulation for DiffusionGemma.", ""},
 
         // 8. Device & Runtime Passthrough
         {"ONEAPI_DEVICE_SELECTOR", "Device & Runtime Passthrough", "string", "",

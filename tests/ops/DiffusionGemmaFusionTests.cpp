@@ -423,6 +423,84 @@ void run_prefetch_benchmark(Context& ctx) {
     std::cout << "========================================================\n" << std::endl;
 }
 
+static void test_fused_post_attn_hidden_gt_intermediate(Context& ctx) {
+    // Regression test for DiffusionGemma-26B VL geometry where
+    // seq_len (282) > canvas_length (256) and hidden_size (2816) > intermediate_size (2112).
+    constexpr int seq_len = 282;
+    constexpr int hidden_size = 2816;
+    constexpr float eps = 1e-6f;
+
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<bf16> hidden_h(static_cast<size_t>(seq_len) * hidden_size);
+    std::vector<bf16> attn_o_h(static_cast<size_t>(seq_len) * hidden_size);
+    std::vector<bf16> post_ln_h(hidden_size), pre_ff_h(hidden_size), pre_ff2_h(hidden_size), rscale_h(hidden_size);
+    for (auto& v : hidden_h) v = bf16(dist(rng));
+    for (auto& v : attn_o_h) v = bf16(dist(rng));
+    for (int i = 0; i < hidden_size; ++i) {
+        post_ln_h[i] = bf16(0.5f + 0.5f * dist(rng));
+        pre_ff_h[i] = bf16(0.5f + 0.5f * dist(rng));
+        pre_ff2_h[i] = bf16(0.5f + 0.5f * dist(rng));
+        rscale_h[i] = bf16(0.5f + 0.5f * dist(rng));
+    }
+
+    Tensor hidden_dev = Tensor::allocate(ctx, {seq_len, hidden_size}, aila::DType::bf16);
+    Tensor attn_o_dev = Tensor::allocate(ctx, {seq_len, hidden_size}, aila::DType::bf16);
+    Tensor post_ln = Tensor::allocate(ctx, {hidden_size}, aila::DType::bf16);
+    Tensor pre_ff = Tensor::allocate(ctx, {hidden_size}, aila::DType::bf16);
+    Tensor pre_ff2 = Tensor::allocate(ctx, {hidden_size}, aila::DType::bf16);
+    Tensor rscale = Tensor::allocate(ctx, {hidden_size}, aila::DType::bf16);
+    Tensor mlp_normed = Tensor::allocate(ctx, {seq_len, hidden_size}, aila::DType::bf16);
+    Tensor moe_normed = Tensor::allocate(ctx, {seq_len, hidden_size}, aila::DType::bf16);
+    Tensor router_in = Tensor::allocate(ctx, {seq_len, hidden_size}, aila::DType::bf16);
+
+    ctx.memcpy_h2d(hidden_dev.data(), hidden_h.data(), hidden_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(attn_o_dev.data(), attn_o_h.data(), attn_o_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(post_ln.data(), post_ln_h.data(), post_ln_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(pre_ff.data(), pre_ff_h.data(), pre_ff_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(pre_ff2.data(), pre_ff2_h.data(), pre_ff2_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(rscale.data(), rscale_h.data(), rscale_h.size() * sizeof(bf16));
+
+    ops::fused_post_attn_residual_norms(
+        ctx, hidden_dev, attn_o_dev, post_ln, pre_ff, pre_ff2, rscale,
+        mlp_normed, moe_normed, router_in, seq_len, hidden_size, eps);
+    ctx.synchronize();
+
+    std::vector<bf16> router_out(static_cast<size_t>(seq_len) * hidden_size);
+    ctx.memcpy_d2h(router_out.data(), router_in.data(), router_out.size() * sizeof(bf16));
+
+    // Spot-check first and last row against scalar reference.
+    const float root_size = 1.0f / std::sqrt(static_cast<float>(hidden_size));
+    for (int row : {0, seq_len - 1}) {
+        float sum_sq_post = 0.0f;
+        for (int h = 0; h < hidden_size; ++h) {
+            float v = static_cast<float>(attn_o_h[static_cast<size_t>(row) * hidden_size + h]);
+            sum_sq_post += v * v;
+        }
+        float inv_post = 1.0f / std::sqrt(sum_sq_post / static_cast<float>(hidden_size) + eps);
+        std::vector<float> h_new(hidden_size);
+        float sum_sq_h = 0.0f;
+        for (int h = 0; h < hidden_size; ++h) {
+            float v = static_cast<float>(hidden_h[static_cast<size_t>(row) * hidden_size + h]) +
+                      static_cast<float>(attn_o_h[static_cast<size_t>(row) * hidden_size + h]) *
+                          inv_post * static_cast<float>(post_ln_h[h]);
+            h_new[h] = v;
+            sum_sq_h += v * v;
+        }
+        float inv_h = 1.0f / std::sqrt(sum_sq_h / static_cast<float>(hidden_size) + eps);
+        for (int h = 0; h < hidden_size; ++h) {
+            float ref = static_cast<float>(bf16(static_cast<float>(bf16(h_new[h] * inv_h * static_cast<float>(rscale_h[h]))) * root_size));
+            float got = static_cast<float>(router_out[static_cast<size_t>(row) * hidden_size + h]);
+            if (!approx_equal(got, ref, 0.05f)) {
+                std::cerr << "Mismatch in fused_post_attn_residual_norms row=" << row
+                          << " h=" << h << " got=" << got << " ref=" << ref << std::endl;
+                exit(1);
+            }
+        }
+    }
+    std::cout << "[Test] Fused Post-Attn Residual Norms (seq=282, hidden=2816) PASSED!" << std::endl;
+}
+
 int main(int argc, char** argv) {
     bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -436,6 +514,7 @@ int main(int argc, char** argv) {
 
     test_prefetch_compilation(ctx);
     test_fused_qkv_norm_rope(ctx);
+    test_fused_post_attn_hidden_gt_intermediate(ctx);
     test_fused_post_logits(ctx);
     test_diffusion_accept_renoise(ctx);
 

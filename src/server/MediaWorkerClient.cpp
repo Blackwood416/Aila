@@ -451,7 +451,7 @@ MediaWorkerClient::MediaWorkerClient(std::string modality,
                                      int maxSeqLen,
                                      ServerLog& logger)
     : modality_(std::move(modality)),
-      logSource_("worker:" + modality_),
+      logSource_(modality_ == "diffusion_gemma" ? "worker:llm" : ("worker:" + modality_)),
       workerExecutable_(std::move(workerExecutable)),
       modelDirectory_(std::move(modelDirectory)),
       expectedBuildId_(std::move(expectedBuildId)),
@@ -868,6 +868,102 @@ std::vector<VisionDetection> MediaWorkerClient::DetectEncoded(std::string_view i
         throw MediaWorkerError(500, "worker_protocol_error", "Malformed vision detection response from worker");
     }
     return ParseDetectionResultJson(resp.header.payload_json);
+}
+
+DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
+    std::string_view messagesJson,
+    const DiffusionChatParams& params,
+    const std::function<bool(std::string_view)>& onChunk,
+    const std::function<bool()>& isCancelled,
+    std::chrono::milliseconds timeout) {
+    if (messagesJson.empty()) {
+        throw MediaWorkerError(400, "invalid_request", "Messages JSON must not be empty");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsHealthy()) {
+        throw MediaWorkerError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
+    }
+    ApplyPendingLogLevelLocked();
+
+    // Reset context before each stateless HTTP chat completion so prior turns
+    // or vision embedding overrides never leak across requests.
+    const ipc::Frame resetResp = RequestLocked("engine.reset", "{}", {}, std::chrono::seconds(10));
+    if (resetResp.header.kind != "result") {
+        throw MediaWorkerError(500, "worker_reset_failed",
+                               ParseWorkerErrorMessage(resetResp, "Failed resetting DiffusionGemma worker context"));
+    }
+
+    std::ostringstream cfg;
+    cfg.imbue(std::locale::classic());
+    cfg << "{\"max_new_tokens\":" << params.maxNewTokens
+        << ",\"temperature\":" << JsonFloat(params.temperature)
+        << ",\"top_k\":" << params.topK
+        << ",\"top_p\":" << JsonFloat(params.topP)
+        << ",\"repetition_penalty\":" << JsonFloat(params.repetitionPenalty)
+        << ",\"presence_penalty\":" << JsonFloat(params.presencePenalty)
+        << ",\"frequency_penalty\":" << JsonFloat(params.frequencyPenalty)
+        << ",\"do_sample\":" << (params.doSample ? 1 : 0)
+        << ",\"decode_chunk_size\":12"
+        << ",\"stream_chunk_size\":4}";
+
+    ipc::Frame req;
+    req.header.protocol = ipc::kProtocolVersion;
+    req.header.abi = ipc::kPublicAbiVersion;
+    req.header.request_id = nextRequestId_++;
+    if (nextRequestId_ == 0 || nextRequestId_ == (std::numeric_limits<uint64_t>::max)()) {
+        nextRequestId_ = 1;
+    }
+    req.header.kind = "request";
+    req.header.method = "generate.messages_stream";
+    req.header.payload_json = std::string("{\"input\":") + JsonString(messagesJson) +
+                              ",\"config\":" + cfg.str() + "}";
+
+    DiffusionChatResult result;
+    const ipc::Frame resp = worker_.request_stream(
+        req,
+        [&](const ipc::Frame& event) -> runtime::WorkerProcess::StreamEventAction {
+            if (event.header.kind != "event" || event.header.method != "generate.messages_stream" ||
+                event.header.request_id != req.header.request_id) {
+                throw MediaWorkerError(500, "worker_protocol_error", "Invalid DiffusionGemma stream event identity");
+            }
+            simdjson::dom::parser parser;
+            simdjson::dom::element root;
+            std::string_view kind;
+            if (parser.parse(event.header.payload_json).get(root) == simdjson::SUCCESS &&
+                root["event"].get_string().get(kind) == simdjson::SUCCESS) {
+                if (kind == "end") {
+                    return runtime::WorkerProcess::StreamEventAction::End;
+                }
+                if (kind == "token") {
+                    if (isCancelled && isCancelled()) {
+                        result.cancelled = true;
+                        return runtime::WorkerProcess::StreamEventAction::Cancel;
+                    }
+                    if (!event.attachment.empty()) {
+                        std::string_view chunk(reinterpret_cast<const char*>(event.attachment.data()),
+                                               event.attachment.size());
+                        ++result.emittedChunks;
+                        if (onChunk && !onChunk(chunk)) {
+                            result.cancelled = true;
+                            return runtime::WorkerProcess::StreamEventAction::Cancel;
+                        }
+                    }
+                }
+            }
+            return runtime::WorkerProcess::StreamEventAction::Continue;
+        },
+        timeout,
+        isCancelled);
+
+    if (resp.header.kind == "error") {
+        const int code = ParseWorkerErrorCode(resp);
+        throw MediaWorkerError(HttpStatusForWorkerCode(code), "generation_failed",
+                               ParseWorkerErrorMessage(resp, "DiffusionGemma generation failed"));
+    }
+    if (resp.header.kind != "result" || resp.header.method != "generate.messages_stream") {
+        throw MediaWorkerError(500, "worker_protocol_error", "Malformed DiffusionGemma stream result from worker");
+    }
+    return result;
 }
 
 } // namespace aila::server

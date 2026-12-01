@@ -289,8 +289,8 @@ void apply_gemma4_vision_2d_rope(Context& ctx, Tensor& q, Tensor& k,
 bool Gemma4VisionEncoder::encode_image(const ContentPart& part,
                                        VisionEncodeResult& out,
                                        std::string* error_message) {
-    if (!loaded_) {
-        set_error(error_message, "Gemma4VisionEncoder is not loaded");
+    if (!loaded_ || !ctx_) {
+        set_error(error_message, "Gemma4VisionEncoder is not initialized");
         return false;
     }
 
@@ -307,7 +307,7 @@ bool Gemma4VisionEncoder::encode_image(const ContentPart& part,
         }
     }
 
-    return encode_image(part.uri, out, error_message);
+    return encode_rgb(width, height, rgb, out, error_message);
 }
 
 bool Gemma4VisionEncoder::encode_image(const std::string& uri,
@@ -325,6 +325,15 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
         return false;
     }
 
+    return encode_rgb(width, height, rgb, out, error_message);
+}
+
+bool Gemma4VisionEncoder::encode_rgb(int width,
+                                     int height,
+                                     const std::vector<uint8_t>& rgb,
+                                     VisionEncodeResult& out,
+                                     std::string* error_message) {
+    (void)error_message;
     // Aspect-ratio preserving resize according to Gemma4 patch budget (max_patches = 2520, pooling_k = 3)
     int target_w = 768;
     int target_h = 768;
@@ -332,7 +341,7 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
 
     std::vector<uint8_t> resized_rgb;
     if (width == target_w && height == target_h) {
-        resized_rgb = std::move(rgb);
+        resized_rgb = rgb;
     } else {
         resize_rgb_bicubic(rgb, width, height, target_w, target_h, resized_rgb);
     }
@@ -342,10 +351,10 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
     const int num_patches = grid_w * grid_h;   // e.g. 2304
     const int patch_dim = 3 * patch_size_ * patch_size_; // 768
 
-    // Allocate runtime device buffers
+    // Allocate runtime device buffers (ops::attention_bidi uses online softmax
+    // and ignores scores_buf, so avoid allocating a ~340 MB f32 score matrix).
     buf_.patch_input = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(patch_dim)}, aila::DType::bf16);
     buf_.hidden_a = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
-    buf_.hidden_b = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
     buf_.normed = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
     buf_.q = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
     buf_.k = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
@@ -354,7 +363,6 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
     buf_.gate = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, aila::DType::bf16);
     buf_.up = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(intermediate_size_)}, aila::DType::bf16);
     buf_.ffn_out = Tensor::allocate(*ctx_, {static_cast<size_t>(num_patches), static_cast<size_t>(hidden_size_)}, aila::DType::bf16);
-    buf_.scores = Tensor::allocate(*ctx_, {static_cast<size_t>(num_heads_), static_cast<size_t>(num_patches), static_cast<size_t>(num_patches)}, aila::DType::f32);
 
     // Prepare scaled patch rows on host (Gemma4 scales 2 * (x - 0.5))
     std::vector<bf16> patch_rows(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
@@ -428,7 +436,7 @@ bool Gemma4VisionEncoder::encode_image(const std::string& uri,
         apply_gemma4_vision_2d_rope(*ctx_, buf_.q, buf_.k, num_patches, grid_w, num_heads_, head_dim_, 100.0f);
 
         // Attention: QK^T * 1.0 (Gemma4 vision scaling = 1.0) + Softmax + V accumulation
-        ops::attention_bidi(*ctx_, buf_.q, buf_.k, buf_.v, buf_.attn_out, buf_.scores, num_patches, num_heads_, head_dim_, 1.0f);
+        ops::attention_bidi(*ctx_, buf_.q, buf_.k, buf_.v, buf_.attn_out, empty_tensor_, num_patches, num_heads_, head_dim_, 1.0f);
 
         // O proj: attn_out -> ffn_out
         layer.o_proj.forward(*ctx_, buf_.linear_scratch, buf_.attn_out, buf_.ffn_out, num_patches);

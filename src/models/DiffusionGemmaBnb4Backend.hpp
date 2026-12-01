@@ -143,6 +143,7 @@ private:
         Tensor moe_transfer;
         Tensor moe_token_ids;
         Tensor moe_weights;
+        Tensor router_in;
         Tensor router_scores;
         Tensor sc_normed, sc_gate, sc_up, sc_proj, sc_down;
         Tensor logits_bf16;
@@ -161,6 +162,7 @@ private:
         Bnb4BitLinearScratch mlp_scratch;
         Bnb4BitLinearScratch mlp_down_scratch;
         Bnb4BitLinearScratch sc_scratch;
+        Bnb4GroupedMoEScratch moe_scratch;
         Linear lm_head;
         Linear soft_embed;
     };

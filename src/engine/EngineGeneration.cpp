@@ -255,6 +255,7 @@ std::string InferenceEngine::current_model_family_name() const {
         case ModelFamily::Qwen4Exp: return "qwen4_exp";
         case ModelFamily::Qwen35Hybrid: return "qwen3_5_hybrid";
         case ModelFamily::Qwen3Dense: return "qwen3";
+        case ModelFamily::DiffusionGemma: return "diffusion_gemma";
         default: return "unknown";
         }
     }

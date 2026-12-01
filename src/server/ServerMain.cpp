@@ -75,7 +75,7 @@ void Usage() {
     std::cout << "AilaServer --model <model directory> [--worker <AilaWorker.exe>] [options]\n"
                  "  --worker PATH               Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe beside AilaServer.exe)\n"
                  "  --config PATH               Persistent JSON config file (default: aila-server.json beside AilaServer.exe)\n"
-                 "  --backend NAME              Auto-detected from --model when omitted; or explicit qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26\n"
+                 "  --backend NAME              Auto-detected from --model when omitted; or explicit qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26\n"
                  "  --asr-model PATH            Co-host Qwen3-ASR model directory\n"
                  "  --align-model PATH          Co-host Qwen3-ForcedAligner model directory\n"
                  "  --tts-model PATH            Co-host Qwen3-TTS model directory\n"
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
 
         if (!aila::server::IsValidBackend(options.backend)) {
             throw std::invalid_argument(
-                "--backend must be qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                "--backend must be qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
         }
         // Single-modality convenience: --backend qwen3_asr|qwen3_forced_aligner|qwen3_tts|yolo26 with --model PATH
         if ((options.backend == "qwen3_asr" || options.backend == "qwen3_forced_aligner" ||
@@ -414,6 +414,7 @@ int main(int argc, char** argv) {
         if (!cliProvided.modelId && !filePresence.modelId) {
             options.modelId = (options.backend == "qwen3_nf4" || options.backend == "qwen3_bf16") ? "qwen3"
                 : options.backend == "qwen4exp_nf4" ? "qwen4exp"
+                : options.backend == "diffusion_gemma_nf4" ? "diffusion-gemma"
                 : options.backend == "qwen3_asr" ? "qwen3-asr"
                 : options.backend == "qwen3_forced_aligner" ? "qwen3-forced-aligner"
                 : options.backend == "qwen3_tts" ? "qwen3-tts"

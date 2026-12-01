@@ -1601,31 +1601,45 @@ bool Bnb4GroupedMoE::init(Context& ctx, const Bnb4BitWeightRef& gate_up,
         }
         return false;
     }
-    scratch_rows_ = 0;
+    owned_scratch_.scratch_rows = 0;
     return true;
 }
 
 void Bnb4GroupedMoE::ensure_scratch(Context& ctx, int rows) {
-    if (rows <= scratch_rows_) return;
-    scratch_rows_ = rows;
-    src_ = Tensor::allocate(ctx, {scratch_rows_, hidden_},
-                            aila::DType::bf16);
-    gate_up_out_ = Tensor::allocate(
-        ctx, {scratch_rows_, 2 * moe_intermediate_},
-        aila::DType::bf16);
-    proj_ = Tensor::allocate(ctx, {scratch_rows_, moe_intermediate_},
-                             aila::DType::bf16);
-    down_out_ = Tensor::allocate(ctx, {scratch_rows_, hidden_},
+    Bnb4GroupedMoEScratch& s = scratch();
+    const bool dims_changed =
+        (s.hidden != hidden_ || s.moe_intermediate != moe_intermediate_);
+    if (!dims_changed && rows <= s.scratch_rows && s.gate_up_w.valid()) return;
+    if (s.src.valid() || s.gate_up_w.valid()) {
+        ctx.synchronize();
+    }
+    if (dims_changed || !s.gate_up_w.valid()) {
+        s.hidden = hidden_;
+        s.moe_intermediate = moe_intermediate_;
+        s.gate_up_w = Tensor::allocate(
+            ctx, {gate_up_in_features_, 2 * moe_intermediate_},
+            aila::DType::bf16);
+        s.down_w = Tensor::allocate(
+            ctx, {down_in_features_, hidden_},
+            aila::DType::bf16);
+        s.scratch_rows = 0;
+    }
+    if (rows > s.scratch_rows) {
+        s.scratch_rows = rows;
+        s.src = Tensor::allocate(ctx, {s.scratch_rows, hidden_},
                                  aila::DType::bf16);
-    gate_up_w_ = Tensor::allocate(
-        ctx, {gate_up_in_features_, 2 * moe_intermediate_},
+        s.gate_up_out = Tensor::allocate(
+            ctx, {s.scratch_rows, 2 * moe_intermediate_},
+            aila::DType::bf16);
+        s.proj = Tensor::allocate(ctx, {s.scratch_rows, moe_intermediate_},
                                   aila::DType::bf16);
-    down_w_ = Tensor::allocate(ctx, {down_in_features_, hidden_},
-                               aila::DType::bf16);
-    tokens_dev_ = Tensor::allocate(ctx, {scratch_rows_},
-                                   aila::DType::s32);
-    weights_dev_ = Tensor::allocate(ctx, {scratch_rows_},
-                                    aila::DType::f32);
+        s.down_out = Tensor::allocate(ctx, {s.scratch_rows, hidden_},
+                                      aila::DType::bf16);
+        s.tokens_dev = Tensor::allocate(ctx, {s.scratch_rows},
+                                        aila::DType::s32);
+        s.weights_dev = Tensor::allocate(ctx, {s.scratch_rows},
+                                         aila::DType::f32);
+    }
 }
 
 void Bnb4GroupedMoE::run_matmul(Context& ctx, int rows, int in_n, int out_n,
@@ -1786,6 +1800,7 @@ void Bnb4GroupedMoE::forward(Context& ctx,
     build_route_layout(expert_ids, expert_weights, tokens, top_k);
     diag_mark();
     ensure_scratch(ctx, route_max_rows_);
+    Bnb4GroupedMoEScratch& s = scratch();
     diag_mark();
 
     std::vector<bf16> acc(static_cast<size_t>(tokens) * hidden_, bf16(0.0f));
@@ -1803,28 +1818,28 @@ void Bnb4GroupedMoE::forward(Context& ctx,
                         input.data() + static_cast<size_t>(token) * hidden_,
                         static_cast<size_t>(hidden_) * sizeof(bf16));
         }
-        ctx.memcpy_h2d(src_.data(), gather.data(),
+        ctx.memcpy_h2d(s.src.data(), gather.data(),
                        static_cast<size_t>(count) * hidden_ * sizeof(bf16));
         diag_section(diag_memcpy_ms);
 
         dequant_subset(ctx, gate_up_, expert, gate_up_rows_per_expert_,
-                       gate_up_w_);
+                       s.gate_up_w);
         diag_section(diag_dequant_ms);
         run_matmul(ctx, count, gate_up_in_features_, 2 * moe_intermediate_,
-                   static_cast<uint64_t>(count) * 2 + 0, src_, gate_up_w_,
-                   gate_up_out_);
+                   static_cast<uint64_t>(count) * 2 + 0, s.src, s.gate_up_w,
+                   s.gate_up_out);
         diag_section(diag_matmul_ms);
-        moe_gelu_tanh_gate_up_mul(ctx, gate_up_out_, proj_, count,
+        moe_gelu_tanh_gate_up_mul(ctx, s.gate_up_out, s.proj, count,
                                   moe_intermediate_);
         diag_section(diag_matmul_ms);
 
-        dequant_subset(ctx, down_, expert, down_rows_per_expert_, down_w_);
+        dequant_subset(ctx, down_, expert, down_rows_per_expert_, s.down_w);
         diag_section(diag_dequant_ms);
         run_matmul(ctx, count, down_in_features_, hidden_,
-                   static_cast<uint64_t>(count) * 2 + 1, proj_, down_w_,
-                   down_out_);
+                   static_cast<uint64_t>(count) * 2 + 1, s.proj, s.down_w,
+                   s.down_out);
         diag_section(diag_matmul_ms);
-        ctx.memcpy_d2h(row_out.data(), down_out_.data(),
+        ctx.memcpy_d2h(row_out.data(), s.down_out.data(),
                        static_cast<size_t>(count) * hidden_ * sizeof(bf16));
         diag_section(diag_memcpy_ms);
 
@@ -1973,6 +1988,7 @@ void Bnb4GroupedMoE::forward_batched_gpu(
 
     build_route_layout(expert_ids, expert_weights, tokens, top_k);
         ensure_scratch(ctx, route_max_rows_);
+        Bnb4GroupedMoEScratch& s = scratch();
 
         ctx.memcpy_h2d(token_ids_dev.data(), route_token_ids_.data(),
                        static_cast<size_t>(total_rows) * sizeof(int));
@@ -1994,16 +2010,16 @@ void Bnb4GroupedMoE::forward_batched_gpu(
                 {count, hidden_}, aila::DType::bf16);
 
             dequant_subset(ctx, gate_up_, expert, gate_up_rows_per_expert_,
-                           gate_up_w_);
+                           s.gate_up_w);
             run_matmul(ctx, count, gate_up_in_features_, 2 * moe_intermediate_,
                        static_cast<uint64_t>(count) * 2 + 0, src_view,
-                       gate_up_w_, gate_up_out_);
-            moe_gelu_tanh_gate_up_mul(ctx, gate_up_out_, proj_, count,
+                       s.gate_up_w, s.gate_up_out);
+            moe_gelu_tanh_gate_up_mul(ctx, s.gate_up_out, s.proj, count,
                                       moe_intermediate_);
 
-            dequant_subset(ctx, down_, expert, down_rows_per_expert_, down_w_);
+            dequant_subset(ctx, down_, expert, down_rows_per_expert_, s.down_w);
             run_matmul(ctx, count, down_in_features_, hidden_,
-                       static_cast<uint64_t>(count) * 2 + 1, proj_, down_w_,
+                       static_cast<uint64_t>(count) * 2 + 1, s.proj, s.down_w,
                        dst_view);
         }
 
@@ -2022,22 +2038,23 @@ void Bnb4GroupedMoE::forward_batched_gpu(
                 token_transfer_weights[static_cast<size_t>(token * top_k + k)] = group_weights[r];
             }
         }
-        if (total_rows > accumulate_scratch_rows_) {
-            accumulate_scratch_rows_ = total_rows;
-            transfer_weights_dev_ = Tensor::allocate(
-                ctx, {accumulate_scratch_rows_},
+        if (total_rows > s.accumulate_scratch_rows) {
+            if (s.transfer_weights_dev.valid()) ctx.synchronize();
+            s.accumulate_scratch_rows = total_rows;
+            s.transfer_weights_dev = Tensor::allocate(
+                ctx, {s.accumulate_scratch_rows},
                 aila::DType::f32);
         }
         ctx.memcpy_h2d(token_ids_dev.data(), token_transfer_indices.data(),
                        static_cast<size_t>(total_rows) * sizeof(int));
-        ctx.memcpy_h2d(transfer_weights_dev_.data(),
+        ctx.memcpy_h2d(s.transfer_weights_dev.data(),
                        token_transfer_weights.data(),
                        static_cast<size_t>(total_rows) * sizeof(float));
 
         run_moe_accumulate_gpu(
             ctx, transfer_ptr,
             static_cast<const int*>(token_ids_dev.data()),
-            static_cast<const float*>(transfer_weights_dev_.data()),
+            static_cast<const float*>(s.transfer_weights_dev.data()),
             output.data_as<bf16>(), tokens, hidden_, top_k);
 }
 
@@ -2072,6 +2089,7 @@ void Bnb4GroupedMoE::forward_batched_impl(
 
     build_route_layout(expert_ids, expert_weights, tokens, top_k);
     ensure_scratch(ctx, route_max_rows_);
+    Bnb4GroupedMoEScratch& s = scratch();
 
     ctx.memcpy_h2d(token_ids_dev.data(), route_token_ids_.data(),
                    static_cast<size_t>(total_rows) * sizeof(int));
@@ -2095,16 +2113,16 @@ void Bnb4GroupedMoE::forward_batched_impl(
             {count, hidden_}, aila::DType::bf16);
 
         dequant_subset(ctx, gate_up_, expert, gate_up_rows_per_expert_,
-                       gate_up_w_);
+                       s.gate_up_w);
         run_matmul(ctx, count, gate_up_in_features_, 2 * moe_intermediate_,
                    static_cast<uint64_t>(count) * 2 + 0, src_view,
-                   gate_up_w_, gate_up_out_);
-        moe_gelu_tanh_gate_up_mul(ctx, gate_up_out_, proj_, count,
+                   s.gate_up_w, s.gate_up_out);
+        moe_gelu_tanh_gate_up_mul(ctx, s.gate_up_out, s.proj, count,
                                   moe_intermediate_);
 
-        dequant_subset(ctx, down_, expert, down_rows_per_expert_, down_w_);
+        dequant_subset(ctx, down_, expert, down_rows_per_expert_, s.down_w);
         run_matmul(ctx, count, down_in_features_, hidden_,
-                   static_cast<uint64_t>(count) * 2 + 1, proj_, down_w_,
+                   static_cast<uint64_t>(count) * 2 + 1, s.proj, s.down_w,
                    dst_view);
     }
 
