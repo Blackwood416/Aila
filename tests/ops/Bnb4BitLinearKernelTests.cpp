@@ -1108,6 +1108,207 @@ int run_q8_lm_head_aurex_w8a16_test() {
     return 0;
 }
 
+int run_esimd_nf4_compact_bf16_test() {
+    Context ctx;
+    constexpr int Block = 64;
+
+    struct ShapeCase {
+        const char* tag;
+        int N;
+        int K;
+        bool custom_qmap;
+    };
+    const ShapeCase cases[] = {
+        {"std_128B_k1",   256,   768, false},
+        {"std_256B_k1",   256,   512, false},
+        {"std_256B_k2",   256,  4096, false},
+        {"std_256B_k4",   128, 10240, false},
+        {"custom_256B_k2", 128, 4096, true},
+    };
+
+    for (const auto& c : cases) {
+        std::vector<float> h_qmap(16);
+        if (c.custom_qmap) {
+            for (int i = 0; i < 16; ++i) h_qmap[static_cast<size_t>(i)] = (static_cast<float>(i) - 7.5f) * 0.125f;
+        } else {
+            for (int i = 0; i < 16; ++i) h_qmap[static_cast<size_t>(i)] = kStandardNf4QuantMap[i];
+        }
+
+        const int blocks_per_row = c.K / Block;
+        std::vector<float> h_absmax(static_cast<size_t>(c.N) * blocks_per_row);
+        uint32_t rng = 0x13579bdfu ^ static_cast<uint32_t>(c.K * 17 + c.N);
+        auto next_u32 = [&]() {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        for (size_t i = 0; i < h_absmax.size(); ++i) {
+            h_absmax[i] = 0.05f + 0.25f * static_cast<float>(next_u32() & 0xFFu) / 255.0f;
+        }
+        std::vector<uint8_t> h_packed(static_cast<size_t>(c.N) * (c.K / 2));
+        for (size_t i = 0; i < h_packed.size(); ++i) {
+            h_packed[i] = static_cast<uint8_t>(next_u32() >> 24);
+        }
+
+        Tensor packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_packed.size())}, aila::DType::u8);
+        Tensor absmax_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_absmax.size())}, aila::DType::f32);
+        Tensor qmap_dev = Tensor::allocate(ctx, {16}, aila::DType::f32);
+        ctx.memcpy_h2d(packed_dev.data(), h_packed.data(), h_packed.size());
+        ctx.memcpy_h2d(absmax_dev.data(), h_absmax.data(), h_absmax.size() * sizeof(float));
+        ctx.memcpy_h2d(qmap_dev.data(), h_qmap.data(), h_qmap.size() * sizeof(float));
+
+        Bnb4BitWeightRef wref{};
+        wref.name = c.tag;
+        wref.packed_weight = &packed_dev;
+        wref.absmax = &absmax_dev;
+        wref.quant_map = &qmap_dev;
+        wref.quant_state.blocksize = Block;
+        wref.quant_state.shape = {c.N, c.K};
+        wref.quant_state.quant_type = "nf4";
+
+        Bnb4BitLinear lin;
+        std::string err;
+        if (!lin.init(ctx, wref, &err)) {
+            std::cerr << "FAIL esimd_nf4 init " << c.tag << ": " << err << "\n";
+            return 1;
+        }
+        if (lin.is_standard_nf4_qmap() != !c.custom_qmap) {
+            std::cerr << "FAIL esimd_nf4 is_standard_nf4_qmap mismatch for " << c.tag << "\n";
+            return 1;
+        }
+
+        constexpr int kMaxRows = 32;
+        std::vector<bf16> h_x(static_cast<size_t>(kMaxRows) * c.K);
+        for (int r = 0; r < kMaxRows; ++r) {
+            for (int k = 0; k < c.K; ++k) {
+                const float v = (static_cast<float>(static_cast<int>(next_u32() % 29) - 14)) * 0.02f;
+                h_x[static_cast<size_t>(r) * c.K + k] = bf16(v);
+            }
+        }
+        Tensor x_dev = Tensor::allocate(ctx, {kMaxRows, c.K}, aila::DType::bf16);
+        Tensor y_dev = Tensor::allocate(ctx, {kMaxRows, c.N}, aila::DType::bf16);
+        Tensor gu_dev = Tensor::allocate(ctx, {4, c.N / 2}, aila::DType::bf16);
+        ctx.memcpy_h2d(x_dev.data(), h_x.data(), h_x.size() * sizeof(bf16));
+
+        Bnb4BitLinearScratch scratch;
+        auto check_phase = [&](bool compacted) -> int {
+            auto scale_at = [&](size_t idx) -> double {
+                return compacted ? static_cast<double>(static_cast<float>(bf16(h_absmax[idx])))
+                                 : static_cast<double>(h_absmax[idx]);
+            };
+            auto cpu_dot = [&](int r, int n) -> double {
+                double sum = 0.0;
+                for (int k = 0; k < c.K; ++k) {
+                    const uint8_t nib = nf4_at(h_packed, n, k, c.K);
+                    const double w = static_cast<double>(h_qmap[nib]) *
+                                     scale_at(static_cast<size_t>(n) * blocks_per_row + (k / Block));
+                    sum += static_cast<double>(static_cast<float>(h_x[static_cast<size_t>(r) * c.K + k])) * w;
+                }
+                return sum;
+            };
+
+            // 1. Decode rows=1 (forward) and rows=2,3,4 (ForwardDecodeRows)
+            for (int rows : {1, 2, 3, 4}) {
+                Tensor x_view = Tensor::view(ctx, x_dev.data(), {rows, c.K}, aila::DType::bf16);
+                Tensor y_view = Tensor::view(ctx, y_dev.data(), {rows, c.N}, aila::DType::bf16);
+                if (rows == 1) {
+                    lin.forward(ctx, scratch, x_view, y_view, 1);
+                } else {
+                    lin.ForwardDecodeRows(ctx, scratch, x_view, y_view, rows);
+                }
+                ctx.synchronize();
+                std::vector<bf16> h_y(static_cast<size_t>(rows) * c.N);
+                ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
+                double max_diff = 0.0;
+                for (int r = 0; r < rows; ++r) {
+                    for (int n = 0; n < c.N; ++n) {
+                        const double ref = cpu_dot(r, n);
+                        const double got = static_cast<float>(h_y[static_cast<size_t>(r) * c.N + n]);
+                        const double diff = std::abs(got - ref);
+                        max_diff = std::max(max_diff, diff);
+                        const double tol = 0.05 + 0.025 * std::abs(ref);
+                        if (!std::isfinite(got) || diff > tol) {
+                            std::cerr << "FAIL esimd_nf4_gemv " << c.tag
+                                      << " compact=" << compacted << " rows=" << rows
+                                      << " r=" << r << " n=" << n
+                                      << " got=" << got << " ref=" << ref << "\n";
+                            return 1;
+                        }
+                    }
+                }
+                (void)max_diff;
+            }
+
+            // 2. Fused GateUp+SwiGLU for rows=1 and rows=4
+            const int ff_dim = c.N / 2;
+            for (int rows : {1, 4}) {
+                Tensor x_view = Tensor::view(ctx, x_dev.data(), {rows, c.K}, aila::DType::bf16);
+                Tensor gu_view = Tensor::view(ctx, gu_dev.data(), {rows, ff_dim}, aila::DType::bf16);
+                if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx, lin, x_view, gu_view, ff_dim, rows)) {
+                    std::cerr << "FAIL esimd_nf4_gate_up returned false for " << c.tag << "\n";
+                    return 1;
+                }
+                ctx.synchronize();
+                std::vector<bf16> h_gu(static_cast<size_t>(rows) * ff_dim);
+                ctx.memcpy_d2h(h_gu.data(), gu_dev.data(), h_gu.size() * sizeof(bf16));
+                for (int r = 0; r < rows; ++r) {
+                    for (int row = 0; row < ff_dim; ++row) {
+                        const double g = cpu_dot(r, row);
+                        const double u = cpu_dot(r, ff_dim + row);
+                        const double ref = (g / (1.0 + std::exp(-g))) * u;
+                        const double got = static_cast<float>(h_gu[static_cast<size_t>(r) * ff_dim + row]);
+                        const double diff = std::abs(got - ref);
+                        const double tol = 0.08 + 0.03 * std::abs(ref);
+                        if (!std::isfinite(got) || diff > tol) {
+                            std::cerr << "FAIL esimd_nf4_gate_up " << c.tag
+                                      << " compact=" << compacted << " rows=" << rows
+                                      << " r=" << r << " row=" << row
+                                      << " got=" << got << " ref=" << ref << "\n";
+                            return 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. Prefill path (seq_len=32) after BF16 compaction verifies N-Tiled dequant<bf16>
+            if (compacted) {
+                lin.forward(ctx, scratch, x_dev, y_dev, kMaxRows);
+                ctx.synchronize();
+                std::vector<bf16> h_y(static_cast<size_t>(kMaxRows) * c.N);
+                ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
+                for (int r : {0, 15, kMaxRows - 1}) {
+                    for (int n = 0; n < c.N; n += 7) {
+                        const double ref = cpu_dot(r, n);
+                        const double got = static_cast<float>(h_y[static_cast<size_t>(r) * c.N + n]);
+                        const double diff = std::abs(got - ref);
+                        const double tol = 0.08 + 0.03 * std::abs(ref);
+                        if (!std::isfinite(got) || diff > tol) {
+                            std::cerr << "FAIL esimd_nf4_prefill_bf16absmax " << c.tag
+                                      << " r=" << r << " n=" << n
+                                      << " got=" << got << " ref=" << ref << "\n";
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        };
+
+        if (check_phase(false) != 0) return 1;
+        if (!lin.compact_absmax_to_bf16(ctx)) {
+            std::cerr << "FAIL compact_absmax_to_bf16 returned false for " << c.tag << "\n";
+            return 1;
+        }
+        if (!lin.has_bf16_absmax() || lin.absmax_f32_tensor().valid()) {
+            std::cerr << "FAIL compact_absmax_to_bf16 did not release F32 absmax for " << c.tag << "\n";
+            return 1;
+        }
+        if (check_phase(true) != 0) return 1;
+        std::cout << "[PASS] esimd_nf4_compact_bf16 " << c.tag
+                  << " (" << c.N << "x" << c.K << ")\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1131,7 +1332,8 @@ int main() {
                        run_packed_nf4_gemm_shape_test(256, 2112, 2816, true) |
                        run_real_scgate_kernel_test() |
                        run_real_qproj_kernel_test() |
-                       run_q8_lm_head_aurex_w8a16_test();
+                       run_q8_lm_head_aurex_w8a16_test() |
+                       run_esimd_nf4_compact_bf16_test();
     if (failed != 0) {
         std::cout << "AilaBnb4BitLinearKernelTests: failed\n";
         return failed;

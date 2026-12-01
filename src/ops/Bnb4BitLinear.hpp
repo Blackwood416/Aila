@@ -63,6 +63,7 @@ public:
         : weight_(std::move(other.weight_)),
           owned_packed_weight_(std::move(other.owned_packed_weight_)),
           absmax_f32_(std::move(other.absmax_f32_)),
+          absmax_bf16_(std::move(other.absmax_bf16_)),
           in_features_(other.in_features_),
           out_features_(other.out_features_),
           allow_dense_xmx_(other.allow_dense_xmx_),
@@ -88,6 +89,7 @@ public:
             weight_ = std::move(other.weight_);
             owned_packed_weight_ = std::move(other.owned_packed_weight_);
             absmax_f32_ = std::move(other.absmax_f32_);
+            absmax_bf16_ = std::move(other.absmax_bf16_);
             in_features_ = other.in_features_;
             out_features_ = other.out_features_;
             allow_dense_xmx_ = other.allow_dense_xmx_;
@@ -178,6 +180,16 @@ public:
     int out_features() const { return out_features_; }
     const Tensor* packed_weight_tensor() const { return weight_.packed_weight; }
     const Tensor& absmax_f32_tensor() const { return absmax_f32_; }
+    const Tensor& absmax_bf16_tensor() const { return absmax_bf16_; }
+    bool has_bf16_absmax() const { return absmax_bf16_.valid(); }
+    bool has_valid_absmax() const { return absmax_bf16_.valid() || absmax_f32_.valid(); }
+    const void* active_absmax_data() const {
+        return absmax_bf16_.valid() ? absmax_bf16_.data() : absmax_f32_.data();
+    }
+    // Compresses expanded F32 absmax scales into BF16 (50% VRAM & scale bandwidth
+    // savings, ~760 MB saved on 27B models). Only activates when the shape is
+    // eligible for the native ESIMD NF4 GEMV path (K % 256 == 0, blocksize == 64).
+    bool compact_absmax_to_bf16(Context& ctx);
     const Tensor* quant_map_tensor() const { return weight_.quant_map; }
     int blocksize() const { return weight_.quant_state.blocksize; }
     bool is_standard_nf4_qmap() const { return is_standard_nf4_qmap_; }
@@ -222,6 +234,7 @@ private:
     Bnb4BitWeightRef weight_{};
     Tensor owned_packed_weight_;
     Tensor absmax_f32_;
+    Tensor absmax_bf16_;
     int in_features_ = 0;
     int out_features_ = 0;
     bool allow_dense_xmx_ = false;

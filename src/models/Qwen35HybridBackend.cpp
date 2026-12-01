@@ -4,7 +4,11 @@
 #include "core/AurexBridge.hpp"
 #include "memory/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
+#include "ops/Bnb4EsimdGemv.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
+#if defined(AILA_HAS_LEVEL_ZERO)
+#include <level_zero/ze_api.h>
+#endif
 #include "profile/Profiling.hpp"
 #include "utils/DxgiMemory.hpp"
 #include "utils/EnvUtils.hpp"
@@ -586,6 +590,10 @@ void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
     graphHiddenDev_ = nullptr;
+    if (graphHostHidden_ && context_) {
+        context_->free_host(graphHostHidden_);
+    }
+    graphHostHidden_ = nullptr;
     graphLogitsPtr_ = nullptr;
     if (graphTrackedDeviceBytes_ > 0 && context_) {
         context_->release_external_device_bytes(graphTrackedDeviceBytes_);
@@ -1245,6 +1253,8 @@ bool Qwen35HybridBackend::load(Context& ctx,
     const bool q35_prefill_xmx = is_nf4_
         ? policy_.q35_prefill_xmx.value_or(false)
         : false;
+    const bool compact_nf4_absmax = is_nf4_ && large_hybrid_model && !q35_prefill_xmx;
+    size_t compact_absmax_saved_bytes = 0;
     const bool bf16_prepare_gemv = !decode_ffn_custom_enabled_;
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
@@ -1343,6 +1353,13 @@ bool Qwen35HybridBackend::load(Context& ctx,
                     p.SetAllowDenseXmx(true);
                     if (embed_host_.valid() || cfg_.hidden_size >= 4096) {
                         p.SetForceDenseXmx(true);
+                    }
+                }
+                if (compact_nf4_absmax && p.IsNf4()) {
+                    const size_t before_bytes = p.AsNf4()->absmax_f32_tensor().valid()
+                        ? p.AsNf4()->absmax_f32_tensor().size_bytes() : 0;
+                    if (p.CompactAbsmaxToBf16(ctx) && before_bytes > 0) {
+                        compact_absmax_saved_bytes += before_bytes / 2;
                     }
                 }
             };
@@ -1480,6 +1497,11 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 erase_bnb_aux_only(name);
             }
         }
+    }
+
+    if (compact_absmax_saved_bytes > 0) {
+        AILA_LOG_INFO("[Qwen3.5] Compacted NF4 absmax scales to BF16 (%.1f MB VRAM saved)",
+                      static_cast<double>(compact_absmax_saved_bytes) / (1024.0 * 1024.0));
     }
 
     final_norm_weight_ = plus_one_norm_weight("model.language_model.norm.weight");
@@ -1889,7 +1911,7 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
             const Bnb4BitLinear* nf4 = proj.AsNf4();
             return nf4 && nf4->supports_decode_graph() &&
                    nf4->packed_weight_tensor() && nf4->packed_weight_tensor()->valid() &&
-                   nf4->absmax_f32_tensor().valid() &&
+                   nf4->has_valid_absmax() &&
                    nf4->quant_map_tensor() && nf4->quant_map_tensor()->valid() &&
                    nf4->blocksize() > 0;
         }
@@ -1998,6 +2020,19 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             }
             const Bnb4BitLinear* nf4 = proj.AsNf4();
             const int bs = nf4->blocksize();
+            const float* qmap_raw = nf4->is_standard_nf4_qmap()
+                ? nullptr
+                : static_cast<const float*>(nf4->quant_map_tensor()->data());
+            aurex::TensorId esimd_out{};
+            if (ops::record_esimd_nf4_gemv_l0(
+                    ctx, gb, x, proj.OutFeatures(), proj.InFeatures(), bs,
+                    static_cast<const uint8_t*>(nf4->packed_weight_tensor()->data()),
+                    nf4->active_absmax_data(), nf4->has_bf16_absmax(), qmap_raw, esimd_out)) {
+                return esimd_out;
+            }
+            if (!nf4->absmax_f32_tensor().valid()) {
+                throw std::runtime_error("EnsureDecodeGraph: NF4 projection requires ESIMD or F32 absmax");
+            }
             auto tWp = gb.bind_external(aurex::TensorView::make_2d(
                 const_cast<void*>(nf4->packed_weight_tensor()->data()),
                 proj.OutFeatures(), proj.InFeatures() / 2, aurex::DType::U8));
@@ -2012,10 +2047,40 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
         };
 
+        bf16* host_hidden = nullptr;
+        struct HostHiddenGuard {
+            Context& ctx;
+            bf16*& ptr;
+            bool active = true;
+            ~HostHiddenGuard() {
+                if (active && ptr) {
+                    ctx.free_host(ptr);
+                    ptr = nullptr;
+                }
+            }
+        } host_hidden_guard{ctx, host_hidden, true};
+
         aurex::TensorId tHidden;
         if (embed_host_.valid()) {
             tHidden = gb.bind_external(
                 aurex::TensorView::make_2d(hidden_dev, 1, H, aurex::DType::BF16));
+#if defined(AILA_HAS_LEVEL_ZERO)
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            host_hidden = static_cast<bf16*>(ctx.alloc_host(row_bytes));
+            gb.custom_l0_node(
+                {}, {tHidden},
+                [host_hidden, row_bytes](
+                    ze_command_list_handle_t cmd_list,
+                    const std::vector<void*>&,
+                    const std::vector<void*>& outs) {
+                    const ze_result_t r = zeCommandListAppendMemoryCopy(
+                        cmd_list, outs[0], host_hidden, row_bytes, nullptr, 0, nullptr);
+                    if (r != ZE_RESULT_SUCCESS) {
+                        throw std::runtime_error("EnsureDecodeGraph: host_embed_h2d L0 memcpy failed");
+                    }
+                },
+                "host_embed_h2d");
+#endif
         } else {
             auto tTokenId = gb.bind_external(
                 aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
@@ -2084,20 +2149,31 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             if (layer.gate_up_proj.IsNf4()) {
                 const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
                 const int bs = nf4->blocksize();
-                auto tWp = gb.bind_external(aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4->packed_weight_tensor()->data()),
-                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
-                    aurex::DType::U8));
-                auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4->absmax_f32_tensor().data()),
-                    layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
-                    aurex::DType::F32));
-                aurex::TensorId tQmap{};
-                if (!nf4->is_standard_nf4_qmap()) {
-                    tQmap = gb.bind_external(aurex::TensorView::make_1d(
-                        const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                const float* qmap_raw = nf4->is_standard_nf4_qmap()
+                    ? nullptr
+                    : static_cast<const float*>(nf4->quant_map_tensor()->data());
+                if (!ops::record_esimd_nf4_gate_up_swiglu_l0(
+                        ctx, gb, tNormed, ff_dim_, layer.gate_up_proj.InFeatures(), bs,
+                        static_cast<const uint8_t*>(nf4->packed_weight_tensor()->data()),
+                        nf4->active_absmax_data(), nf4->has_bf16_absmax(), qmap_raw, tAct)) {
+                    if (!nf4->absmax_f32_tensor().valid()) {
+                        throw std::runtime_error("EnsureDecodeGraph: NF4 gate_up requires ESIMD or F32 absmax");
+                    }
+                    auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                        const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
+                        aurex::DType::U8));
+                    auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                        const_cast<void*>(nf4->absmax_f32_tensor().data()),
+                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
+                        aurex::DType::F32));
+                    aurex::TensorId tQmap{};
+                    if (!nf4->is_standard_nf4_qmap()) {
+                        tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                            const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                    }
+                    tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
                 }
-                tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
             } else {
                 auto tWgu = gb.bind_external(aurex::TensorView::make_2d(
                     bf16_gemv_weight_ptr(layer.gate_up_proj, layer.gate_up_weight_jm),
@@ -2138,9 +2214,11 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
         session.graphHiddenDev_ = hidden_dev;
+        session.graphHostHidden_ = host_hidden;
         session.graphLogitsPtr_ = buf_.decode_logits.data();
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
         session.graphTrackedDeviceBytes_ = tracked_bytes;
+        host_hidden_guard.active = false;
         budget_guard.active = false;
         return true;
     } catch (const std::exception& e) {
@@ -2750,6 +2828,13 @@ struct Qwen35HybridBackend::ProjectionPolicy {
             model.run_decode_ffn_gate_up_swiglu_custom(ctx, layer, input, output);
             return true;
         }
+        if (layer.gate_up_proj.IsNf4()) {
+            const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
+            if (nf4 && nf4->is_standard_nf4_qmap() && nf4->blocksize() == 64 &&
+                width >= 4096 && (layer.gate_up_proj.InFeatures() & 511) == 0) {
+                return false;
+            }
+        }
         return layer.gate_up_proj.TryForwardSwiGLU(ctx, input, output, width, 1);
     }
 
@@ -2851,16 +2936,35 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         ctrl.step = start_pos;
         ctrl.seq_len = cached_len;
         ctrl.slots[0] = conv_head;
-        if (embed_host_.valid()) {
-            Tensor graphHiddenView = Tensor::view(
-                ctx, session.graphHiddenDev_, {1, static_cast<int64_t>(hidden_size_)}, aila::DType::bf16);
-            EmbedTokens(ctx, token_ids_device, 1, graphHiddenView);
+        if (embed_host_.valid() && session.graphHostHidden_ != nullptr) {
+            // Drain any pending SYCL work (e.g. previous step's device argmax) while
+            // reading the 4-byte token id, stage the 10 KB embedding row into pinned
+            // host USM, and let the L0 Decode Graph DMA it directly without a SYCL sync.
+            int token_id = 0;
+            ctx.memcpy_d2h(&token_id, token_ids_device, sizeof(int));
+            const int64_t vocab_rows = embed_host_.shape[0];
+            if (token_id < 0 || token_id >= vocab_rows) {
+                throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(token_id) +
+                                         " outside host embedding table");
+            }
+            const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+            std::memcpy(session.graphHostHidden_,
+                        embed_host_.ptr + static_cast<size_t>(token_id) * row_bytes,
+                        row_bytes);
+            session.decodeGraph_->update_control(ctrl);
+            session.decodeGraph_->replay(/*sync=*/true);
         } else {
-            ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
+            if (embed_host_.valid()) {
+                Tensor graphHiddenView = Tensor::view(
+                    ctx, session.graphHiddenDev_, {1, static_cast<int64_t>(hidden_size_)}, aila::DType::bf16);
+                EmbedTokens(ctx, token_ids_device, 1, graphHiddenView);
+            } else {
+                ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
+            }
+            ctx.synchronize();
+            session.decodeGraph_->update_control(ctrl);
+            session.decodeGraph_->replay(/*sync=*/true);
         }
-        ctx.queue().memcpy(session.decodeGraph_->device_control_ptr(), &ctrl, sizeof(aurex::GraphControl));
-        ctx.synchronize();
-        session.decodeGraph_->replay(/*sync=*/true);
 
         const int next_conv_head = (conv_head + 1) % (linear_conv_kernel_dim_ - 1);
         for (const auto& plan : decoderPlan_->layers) {

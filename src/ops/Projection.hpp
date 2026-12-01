@@ -83,6 +83,7 @@ public:
     void SetForceDenseXmx(bool value);
     void SetAllowAsyncDequant(bool value);
     void SetDirectPrefillIo(bool value);
+    bool CompactAbsmaxToBf16(Context& ctx);
 
     // Apply model-scoped execution policy to the active BF16/NF4 adapter.
     void ApplyPolicy(const aila::ExecutionPolicy& policy);

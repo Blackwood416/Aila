@@ -1,4 +1,5 @@
 #include "Bnb4BitLinear.hpp"
+#include "Bnb4EsimdGemv.hpp"
 #include "Ops.hpp"
 #include "core/AurexBridge.hpp"
 #include "../utils/DeviceException.hpp"
@@ -619,6 +620,7 @@ bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::stri
     }
 
     owned_packed_weight_ = Tensor();
+    absmax_bf16_ = Tensor();
     weight_ = weight;
     apply_policy(aila::ExecutionPolicy::Resolve());
     in_features_ = static_cast<int>(weight.logical_in_features());
@@ -761,6 +763,7 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
 
     owned_packed_weight_ = Tensor::allocate(ctx, {total_packed_bytes}, aila::DType::u8);
     absmax_f32_ = Tensor::allocate(ctx, {total_absmax_values}, aila::DType::f32);
+    absmax_bf16_ = Tensor();
 
     size_t packed_offset = 0;
     size_t absmax_offset = 0;
@@ -817,22 +820,43 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
     return true;
 }
 
+bool Bnb4BitLinear::compact_absmax_to_bf16(Context& ctx) {
+    if (absmax_bf16_.valid()) return true;
+    if (!absmax_f32_.valid() || in_features_ <= 0 || out_features_ <= 0 ||
+        (in_features_ & 255) != 0 || weight_.quant_state.blocksize != 64) {
+        return false;
+    }
+    const int64_t n = absmax_f32_.numel();
+    if (n <= 0) return false;
+    Tensor compact = Tensor::allocate(ctx, {n}, aila::DType::bf16);
+    const float* src = absmax_f32_.data_as<float>();
+    bf16* dst = compact.data_as<bf16>();
+    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> idx) {
+        dst[idx[0]] = bf16(src[idx[0]]);
+    });
+    ctx.synchronize();
+    absmax_bf16_ = std::move(compact);
+    absmax_f32_ = Tensor();
+    return true;
+}
+
 void Bnb4BitLinear::dequantize_weight(Context& ctx, Tensor& weight_bf16_view) {
     dequantize_weight_rows(ctx, weight_bf16_view, 0, out_features_);
 }
 
-void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_view,
-                                           int row_offset, int row_count) {
-    const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight_.packed_weight->data());
-    const float* quant_map_ptr = static_cast<const float*>(weight_.quant_map->data());
-    const float* absmax_ptr = static_cast<const float*>(absmax_f32_.data());
-    bf16* out_ptr = static_cast<bf16*>(weight_bf16_view.data());
+namespace {
 
-    const int64_t total_values = weight_.logical_numel();
-    const int64_t in_features = weight_.logical_in_features();
-    const int blocksize = weight_.quant_state.blocksize;
-    if (row_count <= 0) return;
-
+template <typename ScaleT>
+void dequantize_weight_rows_typed(Context& ctx,
+                                  const uint8_t* packed_ptr,
+                                  const float* quant_map_ptr,
+                                  const ScaleT* absmax_ptr,
+                                  bf16* out_ptr,
+                                  int64_t total_values,
+                                  int64_t in_features,
+                                  int blocksize,
+                                  int row_offset,
+                                  int row_count) {
     const int64_t row_bytes = in_features / 2;
     const int64_t start_byte = static_cast<int64_t>(row_offset) * row_bytes;
     const int64_t tile_bytes = static_cast<int64_t>(row_count) * row_bytes;
@@ -851,7 +875,7 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
         const size_t global = total_tiles * wg;
         const uint8_t* tile_packed_base = packed_ptr + start_byte;
         const int64_t blocks_per_row = in_features / blocksize;
-        const float* tile_absmax_base = absmax_ptr + static_cast<int64_t>(row_offset) * blocks_per_row;
+        const ScaleT* tile_absmax_base = absmax_ptr + static_cast<int64_t>(row_offset) * blocks_per_row;
         ctx.queue().submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
             // [32][17] padded transpose buffer avoids 16-way SLM bank conflicts.
@@ -874,8 +898,8 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
 
                     const uint8_t packed =
                         tile_packed_base[(n_base + ty) * row_bytes + (k_base >> 1) + tx];
-                    const float am =
-                        tile_absmax_base[(n_base + ty) * blocks_per_row + (k_base / blocksize)];
+                    const float am = static_cast<float>(
+                        tile_absmax_base[(n_base + ty) * blocks_per_row + (k_base / blocksize)]);
                     tile_slm[(2 * tx) * 17 + ty] = bf16(qmap_slm[(packed >> 4) & 0x0Fu] * am);
                     tile_slm[(2 * tx + 1) * 17 + ty] = bf16(qmap_slm[packed & 0x0Fu] * am);
 
@@ -910,7 +934,7 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
                     const int64_t local_flat0 = static_cast<int64_t>(w) * 8;
                     const int64_t local_row = local_flat0 / in_features;
                     const int64_t col0 = local_flat0 % in_features;
-                    const float am = absmax_ptr[(base_flat + local_flat0) / blocksize];
+                    const float am = static_cast<float>(absmax_ptr[(base_flat + local_flat0) / blocksize]);
                     int64_t out_idx = col0 * out_stride + local_row;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
@@ -936,7 +960,7 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
             const int64_t row = flat0 / in_features - row_offset;
             const int64_t col = flat0 % in_features;
             const int64_t out_index = col * out_stride + row;
-            out_ptr[out_index] = bf16(quant_map_ptr[hi] * absmax_ptr[flat0 / blocksize]);
+            out_ptr[out_index] = bf16(quant_map_ptr[hi] * static_cast<float>(absmax_ptr[flat0 / blocksize]));
         }
 
         const int64_t flat1 = flat0 + 1;
@@ -944,9 +968,31 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
             const int64_t row = flat1 / in_features - row_offset;
             const int64_t col = flat1 % in_features;
             const int64_t out_index = col * out_stride + row;
-            out_ptr[out_index] = bf16(quant_map_ptr[lo] * absmax_ptr[flat1 / blocksize]);
+            out_ptr[out_index] = bf16(quant_map_ptr[lo] * static_cast<float>(absmax_ptr[flat1 / blocksize]));
         }
     });
+}
+
+} // namespace
+
+void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_view,
+                                           int row_offset, int row_count) {
+    if (row_count <= 0) return;
+    const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight_.packed_weight->data());
+    const float* quant_map_ptr = static_cast<const float*>(weight_.quant_map->data());
+    bf16* out_ptr = static_cast<bf16*>(weight_bf16_view.data());
+    const int64_t total_values = weight_.logical_numel();
+    const int64_t in_features = weight_.logical_in_features();
+    const int blocksize = weight_.quant_state.blocksize;
+    if (absmax_bf16_.valid()) {
+        dequantize_weight_rows_typed<bf16>(
+            ctx, packed_ptr, quant_map_ptr, absmax_bf16_.data_as<bf16>(), out_ptr,
+            total_values, in_features, blocksize, row_offset, row_count);
+    } else {
+        dequantize_weight_rows_typed<float>(
+            ctx, packed_ptr, quant_map_ptr, absmax_f32_.data_as<float>(), out_ptr,
+            total_values, in_features, blocksize, row_offset, row_count);
+    }
 }
 
 bool Bnb4BitLinear::SupportsDecodeQ8() const {
@@ -990,7 +1036,7 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     const auto& w = fused_gate_up.weight_;
     if (!w.packed_weight || !w.packed_weight->valid()) return false;
     if (!w.quant_map || !w.quant_map->valid()) return false;
-    if (!fused_gate_up.absmax_f32_.valid()) return false;
+    if (!fused_gate_up.has_valid_absmax()) return false;
     if (fused_gate_up.out_features_ != 2 * ff_dim) return false;
 
     const int in_features = fused_gate_up.in_features_;
@@ -999,6 +1045,22 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     if (input.numel() < static_cast<int64_t>(rows) * in_features ||
         output.numel() < static_cast<int64_t>(rows) * ff_dim) return false;
 
+    const float* qmap_ptr = fused_gate_up.is_standard_nf4_qmap_
+        ? nullptr
+        : static_cast<const float*>(w.quant_map->data());
+    if (ops::try_esimd_nf4_gate_up_swiglu_bf16(
+            ctx,
+            static_cast<const uint8_t*>(w.packed_weight->data()),
+            fused_gate_up.active_absmax_data(),
+            fused_gate_up.has_bf16_absmax(),
+            qmap_ptr,
+            static_cast<const bf16*>(input.data()),
+            static_cast<bf16*>(output.data()),
+            ff_dim, in_features, blocksize, rows)) {
+        return true;
+    }
+
+    if (!fused_gate_up.absmax_f32_.valid()) return false;
     const auto w_view = aurex::TensorView::make_2d(
         w.packed_weight->data(), 2 * ff_dim, in_features / 2, aurex::DType::U8);
     const auto s_view = aurex::TensorView::make_2d(
@@ -1160,19 +1222,32 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
         return;
     }
 
-    const auto w_view = aurex::TensorView::make_2d(
-        weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
-    const auto s_view = aurex::TensorView::make_2d(
-        absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
-    const auto qmap_view = aurex::TensorView::make_1d(
-        weight_.quant_map->data(), 16, aurex::DType::F32);
-    const auto x_view = aurex::TensorView::make_2d(
-        input.data(), rows, in_features_, aurex::DType::BF16);
-    const auto y_view = aurex::TensorView::make_2d(
-        output.data(), rows, out_features_, aurex::DType::BF16);
-    aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                         weight_.quant_state.blocksize,
-                         is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+    const float* qmap_ptr = is_standard_nf4_qmap_
+        ? nullptr
+        : static_cast<const float*>(weight_.quant_map->data());
+    if (!ops::try_esimd_nf4_gemv_bf16(
+            ctx,
+            static_cast<const uint8_t*>(weight_.packed_weight->data()),
+            active_absmax_data(),
+            has_bf16_absmax(),
+            qmap_ptr,
+            static_cast<const bf16*>(input.data()),
+            static_cast<bf16*>(output.data()),
+            out_features_, in_features_, weight_.quant_state.blocksize, rows)) {
+        const auto w_view = aurex::TensorView::make_2d(
+            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+        const auto s_view = aurex::TensorView::make_2d(
+            absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+        const auto qmap_view = aurex::TensorView::make_1d(
+            weight_.quant_map->data(), 16, aurex::DType::F32);
+        const auto x_view = aurex::TensorView::make_2d(
+            input.data(), rows, in_features_, aurex::DType::BF16);
+        const auto y_view = aurex::TensorView::make_2d(
+            output.data(), rows, out_features_, aurex::DType::BF16);
+        aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                             weight_.quant_state.blocksize,
+                             is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+    }
     if (!lora_attachments_.empty()) {
         // The in-order queue safely reuses the retained single-row adapter
         // intermediate, including attachments with different ranks/overlaps.
@@ -1190,7 +1265,7 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
 
 bool Bnb4BitLinear::supports_decode_graph() const {
     return in_features_ > 0 && out_features_ > 0 && !has_lora() &&
-           can_use_packed_decode_fastpath(weight_, 1);
+           has_valid_absmax() && can_use_packed_decode_fastpath(weight_, 1);
 }
 
 bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, Tensor& output,
@@ -1247,19 +1322,32 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool use_packed_decode_fastpath =
         can_use_packed_decode_fastpath(weight_, seq_len);
     if (use_packed_decode_fastpath) {
-        const auto w_view = aurex::TensorView::make_2d(
-            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
-        const auto s_view = aurex::TensorView::make_2d(
-            absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
-        const auto qmap_view = aurex::TensorView::make_1d(
-            weight_.quant_map->data(), 16, aurex::DType::F32);
-        const auto x_view = aurex::TensorView::make_1d(
-            input.data(), in_features_, aurex::DType::BF16);
-        const auto y_view = aurex::TensorView::make_1d(
-            output.data(), out_features_, aurex::DType::BF16);
-        aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                             weight_.quant_state.blocksize,
-                             is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+        const float* qmap_ptr = is_standard_nf4_qmap_
+            ? nullptr
+            : static_cast<const float*>(weight_.quant_map->data());
+        if (!ops::try_esimd_nf4_gemv_bf16(
+                ctx,
+                static_cast<const uint8_t*>(weight_.packed_weight->data()),
+                active_absmax_data(),
+                has_bf16_absmax(),
+                qmap_ptr,
+                static_cast<const bf16*>(input.data()),
+                static_cast<bf16*>(output.data()),
+                out_features_, in_features_, weight_.quant_state.blocksize, 1)) {
+            const auto w_view = aurex::TensorView::make_2d(
+                weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+            const auto s_view = aurex::TensorView::make_2d(
+                absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+            const auto qmap_view = aurex::TensorView::make_1d(
+                weight_.quant_map->data(), 16, aurex::DType::F32);
+            const auto x_view = aurex::TensorView::make_1d(
+                input.data(), in_features_, aurex::DType::BF16);
+            const auto y_view = aurex::TensorView::make_1d(
+                output.data(), out_features_, aurex::DType::BF16);
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                                 weight_.quant_state.blocksize,
+                                 is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+        }
         if (!lora_attachments_.empty()) {
             apply_lora_decode(ctx, input, output);
         }
@@ -1274,7 +1362,7 @@ void Bnb4BitLinear::forward(Context& ctx,
         ? input_bytes <= output_address - input_address
         : output_bytes <= input_address - output_address;
 
-    // Small-M prefill is memory-bandwidth bound: dispatching Aurex's specialized
+    // Small-M prefill is memory-bandwidth bound: dispatching specialized
     // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
     // beats dequant+GEMM for M <= 8 on all shapes and M <= 16 on large (>32 MB
     // dequant) projections.
@@ -1284,25 +1372,37 @@ void Bnb4BitLinear::forward(Context& ctx,
     if (seq_len >= 2 && seq_len <= max_gemv_m && disjoint &&
         can_use_packed_decode_fastpath(weight_, 1) &&
         weight_.quant_map && weight_.quant_map->valid()) {
-        const auto w_view = aurex::TensorView::make_2d(
-            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
-        const auto s_view = aurex::TensorView::make_2d(
-            absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
-        const auto qmap_view = aurex::TensorView::make_1d(
-            weight_.quant_map->data(), 16, aurex::DType::F32);
-        const auto* qmap_ptr = is_standard_nf4_qmap_ ? nullptr : &qmap_view;
+        const float* qmap_raw = is_standard_nf4_qmap_
+            ? nullptr
+            : static_cast<const float*>(weight_.quant_map->data());
         const auto* in_base = static_cast<const bf16*>(input.data());
         auto* out_base = static_cast<bf16*>(output.data());
         for (int r0 = 0; r0 < seq_len; r0 += 4) {
             const int step = std::min(4, seq_len - r0);
-            const auto x_view = aurex::TensorView::make_2d(
-                const_cast<bf16*>(in_base + static_cast<size_t>(r0) * in_features_),
-                step, in_features_, aurex::DType::BF16);
-            const auto y_view = aurex::TensorView::make_2d(
-                out_base + static_cast<size_t>(r0) * out_features_,
-                step, out_features_, aurex::DType::BF16);
-            aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
-                                 weight_.quant_state.blocksize, qmap_ptr);
+            const bf16* x_slice = in_base + static_cast<size_t>(r0) * in_features_;
+            bf16* y_slice = out_base + static_cast<size_t>(r0) * out_features_;
+            if (!ops::try_esimd_nf4_gemv_bf16(
+                    ctx,
+                    static_cast<const uint8_t*>(weight_.packed_weight->data()),
+                    active_absmax_data(),
+                    has_bf16_absmax(),
+                    qmap_raw,
+                    x_slice, y_slice,
+                    out_features_, in_features_, weight_.quant_state.blocksize, step)) {
+                const auto w_view = aurex::TensorView::make_2d(
+                    weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+                const auto s_view = aurex::TensorView::make_2d(
+                    absmax_f32_.data(), out_features_, in_features_ / weight_.quant_state.blocksize, aurex::DType::F32);
+                const auto qmap_view = aurex::TensorView::make_1d(
+                    weight_.quant_map->data(), 16, aurex::DType::F32);
+                const auto x_view = aurex::TensorView::make_2d(
+                    const_cast<bf16*>(x_slice), step, in_features_, aurex::DType::BF16);
+                const auto y_view = aurex::TensorView::make_2d(
+                    y_slice, step, out_features_, aurex::DType::BF16);
+                aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                                     weight_.quant_state.blocksize,
+                                     is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+            }
         }
         if (!lora_attachments_.empty()) {
             apply_lora_prefill(ctx, input, output, seq_len);
@@ -1323,7 +1423,7 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool use_fused_prefill = ((fused_prefill_mode == 1) ||
                                     (force_dense_xmx_) ||
                                     (fused_prefill_mode == -1 && xmx_allowed && !shape_prefers_onednn)) &&
-                                   (seq_len > 1);
+                                   (seq_len > 1) && absmax_f32_.valid();
     if (use_fused_prefill &&
         (blocksize % 2) == 0 &&
         (128 % blocksize) == 0 &&

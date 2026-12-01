@@ -99,6 +99,7 @@ public:
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;
         bf16* graphHiddenDev_ = nullptr;
+        bf16* graphHostHidden_ = nullptr;
         const void* graphLogitsPtr_ = nullptr;
         std::size_t graphTrackedDeviceBytes_ = 0;
         std::shared_ptr<sycl::queue> kvCopyQueue_;

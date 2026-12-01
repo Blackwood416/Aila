@@ -217,6 +217,13 @@ void Projection::SetDirectPrefillIo(bool value) {
     }
 }
 
+bool Projection::CompactAbsmaxToBf16(Context& ctx) {
+    if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
+        return bnb->compact_absmax_to_bf16(ctx);
+    }
+    return false;
+}
+
 void Projection::ApplyPolicy(const aila::ExecutionPolicy& policy) {
     if (auto* linear = std::get_if<Linear>(&impl_)) {
         linear->set_enable_bf16_gemv(policy.bf16_gemv);
