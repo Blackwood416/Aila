@@ -471,7 +471,12 @@ struct HybridDecodeBatchExecutor {
         // Batched LM head reads the vocabulary matrix once across all sequences
         // while keeping every row's single-row GEMV reduction order.
         model.ForwardLmHead(ctx, buf.normed, model.batchLogits_, count);
-        for (auto* session : sessions) model.CaptureSnapshot(ctx, *session, session->currentLength_ + 1, 1);
+        ctx.clear_precomputed_argmax();
+        ctx.clear_cached_device_token();
+        for (auto* session : sessions) {
+            session->graphNeedsSyclSync_ = true;
+            model.CaptureSnapshot(ctx, *session, session->currentLength_ + 1, 1);
+        }
         for (auto* session : sessions) ++session->currentLength_;
         return model.batchLogitsView_;
     }

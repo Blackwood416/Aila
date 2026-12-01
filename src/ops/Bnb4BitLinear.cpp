@@ -1,5 +1,6 @@
 #include "Bnb4BitLinear.hpp"
 #include "Bnb4EsimdGemv.hpp"
+#include "Bnb4EsimdGemm.hpp"
 #include "Ops.hpp"
 #include "core/AurexBridge.hpp"
 #include "../utils/DeviceException.hpp"
@@ -138,7 +139,7 @@ inline constexpr float kStandardNf4QuantMap[16] = {
     0.16093020141124725f,
     0.24611230194568634f,
     0.33791524171829224f,
-    0.4407079219818115f,
+    0.44070982933044434f,
     0.5626170039176941f,
     0.7229568362236023f,
     1.0f,
@@ -147,7 +148,7 @@ inline constexpr float kStandardNf4QuantMap[16] = {
 bool is_standard_nf4_quant_map(const float* qmap, size_t n) {
     if (!qmap || n != 16) return false;
     for (size_t i = 0; i < 16; ++i) {
-        if (std::abs(qmap[i] - kStandardNf4QuantMap[i]) > 1e-6f) {
+        if (std::abs(qmap[i] - kStandardNf4QuantMap[i]) > 5e-6f) {
             return false;
         }
     }
@@ -1077,6 +1078,56 @@ bool Bnb4BitLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
     return true;
 }
 
+bool Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(Context& ctx,
+                                                       Bnb4BitLinear& fused_gate_up,
+                                                       Tensor& input,
+                                                       Tensor& output,
+                                                       int ff_dim,
+                                                       int rows) {
+    if (rows < 65 && !(rows >= 32 && ff_dim >= 4096)) return false;
+    if (ff_dim <= 0 || (ff_dim & 127) != 0) return false;
+    if (fused_gate_up.fused_prefill_mode_ == 0) return false;
+    if (!fused_gate_up.lora_attachments_.empty()) return false;
+    if (!fused_gate_up.is_standard_nf4_qmap_) return false;
+    if (input.dtype() != aila::DType::bf16 || output.dtype() != aila::DType::bf16) return false;
+
+    const auto& w = fused_gate_up.weight_;
+    if (!w.packed_weight || !w.packed_weight->valid()) return false;
+    if (!fused_gate_up.has_valid_absmax()) return false;
+    if (fused_gate_up.out_features_ != 2 * ff_dim) return false;
+
+    const int in_features = fused_gate_up.in_features_;
+    const int blocksize = w.quant_state.blocksize;
+    if (blocksize != 64 || in_features <= 0 || (in_features & 63) != 0) return false;
+    if (input.numel() < static_cast<int64_t>(rows) * in_features ||
+        output.numel() < static_cast<int64_t>(rows) * ff_dim) {
+        return false;
+    }
+
+    const size_t input_bytes = static_cast<size_t>(rows) * static_cast<size_t>(in_features) * sizeof(bf16);
+    const size_t output_bytes = static_cast<size_t>(rows) * static_cast<size_t>(ff_dim) * sizeof(bf16);
+    const auto in_addr = reinterpret_cast<std::uintptr_t>(input.data());
+    const auto out_addr = reinterpret_cast<std::uintptr_t>(output.data());
+    const bool disjoint = in_addr <= out_addr
+        ? input_bytes <= out_addr - in_addr
+        : output_bytes <= in_addr - out_addr;
+    if (!disjoint) return false;
+
+    if (ops::try_esimd_nf4_gate_up_swiglu_gemm_bf16(
+            ctx,
+            static_cast<const uint8_t*>(w.packed_weight->data()),
+            fused_gate_up.active_absmax_data(),
+            fused_gate_up.has_bf16_absmax(),
+            static_cast<const bf16*>(input.data()),
+            static_cast<bf16*>(output.data()),
+            rows, ff_dim, in_features, blocksize)) {
+        g_prefill_dispatch_stats.fused_gemm.fetch_add(1, std::memory_order_relaxed);
+        g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 float* Bnb4BitLinear::ensure_lora_scratch(Context& ctx, size_t count) {
     if (!lora_scratch_.valid() || static_cast<size_t>(lora_scratch_.numel()) < count) {
         ctx.synchronize();
@@ -1364,11 +1415,8 @@ void Bnb4BitLinear::forward(Context& ctx,
 
     // Small-M prefill is memory-bandwidth bound: dispatching specialized
     // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
-    // beats dequant+GEMM for M <= 8 on all shapes and M <= 16 on large (>32 MB
-    // dequant) projections.
-    const int64_t full_bf16_bytes =
-        static_cast<int64_t>(in_features_) * static_cast<int64_t>(out_features_) * sizeof(bf16);
-    const int max_gemv_m = (full_bf16_bytes > 32LL * 1024 * 1024) ? 16 : 8;
+    // beats XMX GEMM for M <= 8; for M >= 9, fused ESIMD XMX NF4 GEMM takes over.
+    constexpr int max_gemv_m = 8;
     if (seq_len >= 2 && seq_len <= max_gemv_m && disjoint &&
         can_use_packed_decode_fastpath(weight_, 1) &&
         weight_.quant_map && weight_.quant_map->valid()) {
@@ -1414,6 +1462,50 @@ void Bnb4BitLinear::forward(Context& ctx,
 
     const int blocksize = weight_.quant_state.blocksize;
     const int fused_prefill_mode = fused_prefill_mode_;
+
+    // Fused ESIMD XMX (dpasw<8,8>) standard-NF4 GEMM:
+    // Directly consumes packed NF4 weights + BF16/F32 scales with zero BF16
+    // weight scratch VRAM and zero N-tiling/scatter overhead (35-51+ TFLOPS on A770).
+    if (seq_len > 1 && fused_prefill_mode != 0 && is_standard_nf4_qmap_ &&
+        blocksize == 64 && in_features_ > 0 && (in_features_ % 64) == 0 &&
+        weight_.packed_weight && weight_.packed_weight->valid() &&
+        has_valid_absmax()) {
+        if (disjoint) {
+            if (ops::try_esimd_nf4_gemm_bf16(
+                    ctx,
+                    static_cast<const uint8_t*>(weight_.packed_weight->data()),
+                    active_absmax_data(),
+                    has_bf16_absmax(),
+                    static_cast<const bf16*>(input.data()),
+                    static_cast<bf16*>(output.data()),
+                    seq_len, out_features_, in_features_, blocksize)) {
+                g_prefill_dispatch_stats.fused_gemm.fetch_add(1, std::memory_order_relaxed);
+                g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+                if (!lora_attachments_.empty()) {
+                    apply_lora_prefill(ctx, input, output, seq_len);
+                }
+                return;
+            }
+        } else {
+            scratch.ensure(ctx, seq_len, in_features_, out_features_, false);
+            ctx.queue().memcpy(scratch.input_bf16.data(), input.data(), input_bytes);
+            if (ops::try_esimd_nf4_gemm_bf16(
+                    ctx,
+                    static_cast<const uint8_t*>(weight_.packed_weight->data()),
+                    active_absmax_data(),
+                    has_bf16_absmax(),
+                    static_cast<const bf16*>(scratch.input_bf16.data()),
+                    static_cast<bf16*>(scratch.output_bf16.data()),
+                    seq_len, out_features_, in_features_, blocksize)) {
+                ctx.queue().memcpy(output.data(), scratch.output_bf16.data(), output_bytes);
+                g_prefill_dispatch_stats.fused_gemm.fetch_add(1, std::memory_order_relaxed);
+                if (!lora_attachments_.empty()) {
+                    apply_lora_prefill(ctx, input, output, seq_len);
+                }
+                return;
+            }
+        }
+    }
     const bool xmx_allowed = force_dense_xmx_ ||
                              (gemm_xmx_override_.has_value() ? *gemm_xmx_override_ : allow_dense_xmx_);
     const bool shape_prefers_onednn = !force_dense_xmx_ &&

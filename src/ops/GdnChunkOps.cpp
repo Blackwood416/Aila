@@ -1,10 +1,17 @@
 #include "GdnChunkOps.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
+#include <functional>
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 namespace ops {
 namespace {
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+
 constexpr int D=128, T=16, P=3*D+2, M=T+D;
 
 void prepare_inputs(Context& ctx, DeltaNetGeometry g, DeltaNetWeights w,
@@ -154,138 +161,246 @@ void product_f32(Context& ctx,const float* a,const float* d,const float* base,
         });
 }
 
-// Fused chunk scan. One work-group per value head walks every T-token chunk in
-// order, so the head's recurrent state column stays with the thread that owns it
-// and the per-chunk launch pair disappears. On a 7878-token prompt the old shape
-// issued (7878/16) * 36 layers * 2 = ~35.4k launches of 48 work-groups each, and
-// an observer-free trace priced them at 3.82 s (solve_chunk 3.08 s across 17,820
-// calls at 0.173 ms each, product_f32 0.74 s) against roughly 1.4 TFLOP of real
-// arithmetic - the launches, not the math, were the cost.
-//
-// The arithmetic order is unchanged: each iteration of the chunk loop performs
-// exactly the operations solve_chunk followed by product_f32 performed, in the
-// same reduction order. The only deviation is FP32 last-bit codegen (different
-// FMA contraction inside a loop body); AilaGdnChunkTests --scan-parity pins it.
-//
-// q/k, the causal matrix and the triangular factor live in SLM (26 KB total). The
-// first version re-read q/k from `prepared` and measured 0.36 ms per chunk at
-// v_heads=48 against 0.30 ms for the two-launch pair, because the T*D*2 broadcast
-// reads in the S0 projections and the T*T*D dot products are issue-bound even
-// when they hit L1.
+// Register-resident ESIMD fused chunk scan.
+// One work-group (16 ESIMD threads, GRF=256) per value head keeps all 128 rows
+// of its 8-column recurrent state slice resident in GRFs (split into 4x32-row
+// arrays so GenXPromoteArray promotes 100% to registers with zero stack spill).
+// Global state[heads, 128, 128] is therefore read ONCE at entry and written ONCE
+// at exit instead of once per 16-token chunk, while preserving the exact FP32
+// reduction order verified by AilaGdnChunkTests --scan-parity (state_nrmse ~ 1e-7).
+struct EsimdGdnChunkScanKernel {
+    static constexpr int kWg = 16;
+    static constexpr int kVCols = D / kWg; // 8
+
+    const float* p;
+    float* state;
+    float* raw;
+    int heads;
+    int count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kQtOff = 0;      // 16 * 128 * 4 = 8192 B
+        constexpr int kKtOff = 8192;   // 16 * 128 * 4 = 8192 B
+        constexpr int kLOff  = 16384;  // 16 * 16 * 4  = 1024 B
+        constexpr int kQkOff = 17408;  // 16 * 16 * 4  = 1024 B
+        constexpr int kAOff  = 18432;  // 16 * 4       = 64 B
+        constexpr int kBOff  = 18496;  // 16 * 4       = 64 B
+        constexpr int kSlmBytes = 18560;
+        esimd::slm_init<kSlmBytes>();
+
+        const int h = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int v0 = tid * kVCols;
+
+        float* col_base = state + static_cast<size_t>(h) * D * D + v0;
+
+        esimd_simd<float, kVCols> s0[32], s1[32], s2[32], s3[32];
+        for (int u = 0; u < 32; ++u) {
+            s0[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(0 + u) * D);
+            s1[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(32 + u) * D);
+            s2[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(64 + u) * D);
+            s3[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(96 + u) * D);
+        }
+
+        const size_t row_stride = static_cast<size_t>(heads) * P;
+        const size_t out_row_stride = static_cast<size_t>(heads) * D;
+
+        for (int start = 0; start < count; start += T) {
+            const int n = (count - start) < T ? (count - start) : T;
+            const float* base = p + static_cast<size_t>(start) * row_stride + static_cast<size_t>(h) * P;
+
+            // Load Q/K rows for t = tid (16 threads == T) into SLM via 16-float LSC block loads.
+            if (tid < n) {
+                const float* r = base + static_cast<size_t>(tid) * row_stride;
+#pragma unroll
+                for (int c = 0; c < D; c += 16) {
+                    esimd::slm_block_store<float, 16>(kQtOff + (tid * D + c) * 4, esimd::block_load<float, 16>(r + c));
+                    esimd::slm_block_store<float, 16>(kKtOff + (tid * D + c) * 4, esimd::block_load<float, 16>(r + D + c));
+                }
+                esimd::slm_scalar_store<float>(kAOff + tid * 4, r[3 * D + 1]);
+                esimd::slm_scalar_store<float>(kBOff + tid * 4, r[3 * D]);
+            } else {
+                esimd_simd<float, 16> z(0.0f);
+#pragma unroll
+                for (int c = 0; c < D; c += 16) {
+                    esimd::slm_block_store<float, 16>(kQtOff + (tid * D + c) * 4, z);
+                    esimd::slm_block_store<float, 16>(kKtOff + (tid * D + c) * 4, z);
+                }
+                esimd::slm_scalar_store<float>(kAOff + tid * 4, 1.0f);
+                esimd::slm_scalar_store<float>(kBOff + tid * 4, 0.0f);
+            }
+            esimd::barrier();
+
+            esimd_simd<float, 16> av = esimd::slm_block_load<float, 16>(kAOff);
+            esimd_simd<float, 16> bv = esimd::slm_block_load<float, 16>(kBOff);
+
+            esimd_simd<float, 16> pref;
+            float prod = 1.0f;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                prod *= float(av[t]);
+                pref[t] = prod;
+            }
+            const float dec = prod;
+
+            esimd_simd<float, 16> tail_rat;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float r = 1.0f;
+                for (int j = t + 1; j < n; ++j) r *= float(av[j]);
+                tail_rat[t] = r;
+            }
+
+            // Each thread tid computes row i = tid of l[16,16] and qk[16,16].
+            {
+                esimd_simd<float, 16> l_row(0.0f);
+                esimd_simd<float, 16> qk_row(0.0f);
+                if (tid < n) {
+                    esimd_simd<float, 32> qi0 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 0) * 4);
+                    esimd_simd<float, 32> qi1 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 32) * 4);
+                    esimd_simd<float, 32> qi2 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 64) * 4);
+                    esimd_simd<float, 32> qi3 = esimd::slm_block_load<float, 32>(kQtOff + (tid * D + 96) * 4);
+                    esimd_simd<float, 32> ki0 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 0) * 4);
+                    esimd_simd<float, 32> ki1 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 32) * 4);
+                    esimd_simd<float, 32> ki2 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 64) * 4);
+                    esimd_simd<float, 32> ki3 = esimd::slm_block_load<float, 32>(kKtOff + (tid * D + 96) * 4);
+                    const float bi = float(bv[tid]);
+                    for (int j = 0; j <= tid; ++j) {
+                        esimd_simd<float, 32> kj0 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 0) * 4);
+                        esimd_simd<float, 32> kj1 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 32) * 4);
+                        esimd_simd<float, 32> kj2 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 64) * 4);
+                        esimd_simd<float, 32> kj3 = esimd::slm_block_load<float, 32>(kKtOff + (j * D + 96) * 4);
+                        esimd_simd<float, 32> kks = ki0 * kj0 + ki1 * kj1 + ki2 * kj2 + ki3 * kj3;
+                        esimd_simd<float, 32> qks = qi0 * kj0 + qi1 * kj1 + qi2 * kj2 + qi3 * kj3;
+                        const float kk = esimd::reduce<float>(kks, std::plus<>{});
+                        const float qk = esimd::reduce<float>(qks, std::plus<>{});
+                        float ratio = 1.0f;
+                        for (int t = j + 1; t <= tid; ++t) ratio *= float(av[t]);
+                        if (j < tid) l_row[j] = bi * ratio * kk;
+                        qk_row[j] = ratio * qk;
+                    }
+                }
+                esimd::slm_block_store<float, 16>(kLOff + tid * 64, l_row);
+                esimd::slm_block_store<float, 16>(kQkOff + tid * 64, qk_row);
+            }
+            esimd::barrier();
+
+            esimd_simd<float, kVCols> d_reg[T];
+            esimd_simd<float, kVCols> qs_reg[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                d_reg[t] = 0.0f;
+                qs_reg[t] = 0.0f;
+            }
+
+            auto project_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int j0 = j_base + sub * 16;
+                    const int s_off = sub * 16;
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * D + j0) * 4);
+                        esimd_simd<float, 16> qv = esimd::slm_block_load<float, 16>(kQtOff + (t * D + j0) * 4);
+                        esimd_simd<float, kVCols> dt = d_reg[t];
+                        esimd_simd<float, kVCols> qt_acc = qs_reg[t];
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            dt += float(kv[u]) * sb[s_off + u];
+                            qt_acc += float(qv[u]) * sb[s_off + u];
+                        }
+                        d_reg[t] = dt;
+                        qs_reg[t] = qt_acc;
+                    }
+                }
+            };
+            project_quarter(s0, 0);
+            project_quarter(s1, 32);
+            project_quarter(s2, 64);
+            project_quarter(s3, 96);
+
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                esimd_simd<float, kVCols> val(0.0f);
+                if (t < n) {
+                    val = esimd::block_load<float, kVCols>(
+                        base + static_cast<size_t>(t) * row_stride + 2 * D + v0);
+                }
+                esimd_simd<float, kVCols> dv = float(bv[t]) * (val - float(pref[t]) * d_reg[t]);
+                if (t > 0) {
+                    esimd_simd<float, 16> lrow = esimd::slm_block_load<float, 16>(kLOff + t * 64);
+#pragma unroll
+                    for (int j = 0; j < t; ++j) {
+                        dv -= float(lrow[j]) * d_reg[j];
+                    }
+                }
+                d_reg[t] = dv;
+            }
+
+#pragma unroll
+            for (int m = 0; m < T; ++m) {
+                if (m < n) {
+                    esimd_simd<float, 16> qkrow = esimd::slm_block_load<float, 16>(kQkOff + m * 64);
+                    esimd_simd<float, kVCols> sum(0.0f);
+#pragma unroll
+                    for (int t = 0; t <= m; ++t) {
+                        sum += float(qkrow[t]) * d_reg[t];
+                    }
+                    esimd::block_store<float, kVCols>(
+                        raw + static_cast<size_t>(start + m) * out_row_stride + static_cast<size_t>(h) * D + v0,
+                        sum + float(pref[m]) * qs_reg[m]);
+                }
+            }
+
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                d_reg[t] *= float(tail_rat[t]);
+            }
+            auto update_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int j0 = j_base + sub * 16;
+                    const int s_off = sub * 16;
+#pragma unroll
+                    for (int u = 0; u < 16; ++u) sb[s_off + u] *= dec;
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * D + j0) * 4);
+                        esimd_simd<float, kVCols> dt = d_reg[t];
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            sb[s_off + u] += float(kv[u]) * dt;
+                        }
+                    }
+                }
+            };
+            update_quarter(s0, 0);
+            update_quarter(s1, 32);
+            update_quarter(s2, 64);
+            update_quarter(s3, 96);
+            esimd::barrier();
+        }
+
+        for (int u = 0; u < 32; ++u) {
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(0 + u) * D, s0[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(32 + u) * D, s1[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(64 + u) * D, s2[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(96 + u) * D, s3[u]);
+        }
+    }
+};
+
 void chunk_scan(Context& ctx, const float* p, float* state, float* raw,
     int heads, int count) {
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float,1> l(T*T,cgh), mat(M*T,cgh);
-        sycl::local_accessor<float,1> qt(T*D,cgh), kt(T*D,cgh);
-        sycl::local_accessor<float,1> a(T,cgh), beta(T,cgh), prefix(T,cgh);
-        sycl::local_accessor<float,1> decay(1,cgh);
-        cgh.parallel_for(sycl::nd_range<1>(size_t(heads)*D,D),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int h=int(item.get_group(0)), v=int(item.get_local_id(0));
-                float* col=state+size_t(h)*D*D;
-                for(int start=0;start<count;start+=T) {
-                    const int n=(count-start)<T?(count-start):T;
-                    // `base` is this chunk's prepared tile for head h; the first D
-                    // floats are q, the next D are k, then v, beta and log-decay.
-                    const auto* base=p+size_t(start)*heads*P+size_t(h)*P;
-                    const auto row=[&](int t) { return base+size_t(t)*heads*P; };
-                    // Tail rows are zero-filled exactly like solve_chunk, which is
-                    // what keeps the t>=n matrix rows and S0 projections neutral.
-                    for(int t=0;t<T;++t) {
-                        if(t<n) {
-                            const auto* r=base+size_t(t)*heads*P;
-                            qt[t*D+v]=r[v]; kt[t*D+v]=r[D+v];
-                        } else {qt[t*D+v]=0.f;kt[t*D+v]=0.f;}
-                    }
-                    if(v<T) {
-                        if(v<n) {
-                            const auto* r=row(v);
-                            a[v]=r[3*D+1]; beta[v]=r[3*D];
-                        } else {a[v]=1.f;beta[v]=0.f;}
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                    if(v==0) {
-                        float prod=1.f; for(int t=0;t<T;++t) {prod*=a[t];prefix[t]=prod;}
-                        decay[0]=prod;
-                    }
-                    for(int ij=v;ij<T*T;ij+=D) {
-                        const int i=ij/T,j=ij%T;
-                        float kk=0.f,qk=0.f,ratio=1.f;
-                        if(j<=i && i<n) {
-                            const int ib=i*D, jb=j*D;
-                            for(int d=0;d<D;++d) {kk+=kt[ib+d]*kt[jb+d];qk+=qt[ib+d]*kt[jb+d];}
-                            for(int t=j+1;t<=i;++t) ratio*=a[t];
-                        }
-                        l[ij]=j<i?beta[i]*ratio*kk:0.f;
-                        mat[i*T+j]=ratio*qk;
-                    }
-                    // Decayed K^T forms the lower block of the final matrix product.
-                    for(int t=0;t<T;++t) {
-                        float ratio=1.f; for(int j=t+1;j<n;++j) ratio*=a[j];
-                        mat[(T+v)*T+t]=kt[t*D+v]*ratio;
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-                    // d holds k*S0 during the projection and is overwritten in-place
-                    // with the triangular delta solution (each t reads d[t] once and
-                    // only prior d[j<t]), freeing 32 GRFs in SIMD16 without changing
-                    // FP32 arithmetic order.
-                    float d[T]={},qs[T]={};
-                    // The S0 projections touch one strided element of the state
-                    // column per j, so a naive j loop serialises on 128 separate
-                    // L2 round trips. Four independent loads per block keep the
-                    // latency pipeline full without spilling registers in 128-GRF mode.
-                    constexpr int kPrefetch=4;
-                    for(int j0=0;j0<D;j0+=kPrefetch) {
-                        float sv[kPrefetch];
-                        #pragma unroll
-                        for(int u=0;u<kPrefetch;++u) sv[u]=col[size_t(j0+u)*D+v];
-                        #pragma unroll
-                        for(int u=0;u<kPrefetch;++u) {
-                            #pragma unroll
-                            for(int t=0;t<T;++t) {
-                                d[t]+=kt[t*D+j0+u]*sv[u]; qs[t]+=qt[t*D+j0+u]*sv[u];
-                            }
-                        }
-                    }
-                    #pragma unroll
-                    for(int t=0;t<T;++t) {
-                        const float val=t<n?row(t)[2*D+v]:0.f;
-                        float dv=beta[t]*(val-prefix[t]*d[t]);
-                        #pragma unroll
-                        for(int j=0;j<t;++j) dv-=l[t*T+j]*d[j];
-                        d[t]=dv;
-                    }
-                    #pragma unroll
-                    for(int m=0;m<T;++m) {
-                        float sum=0.f;
-                        #pragma unroll
-                        for(int t=0;t<T;++t) sum+=mat[m*T+t]*d[t];
-                        if(m<n) raw[(size_t(start+m)*heads+h)*D+v]=sum+prefix[m]*qs[m];
-                    }
-                    // The state update is a strided read-modify-write; four rows
-                    // in flight hide the round trip the same way.
-                    constexpr int kUpdateBlock=4;
-                    for(int m0=T;m0<M;m0+=kUpdateBlock) {
-                        float sv[kUpdateBlock], sum[kUpdateBlock];
-                        #pragma unroll
-                        for(int u=0;u<kUpdateBlock;++u) {
-                            sv[u]=col[size_t(m0-T+u)*D+v];
-                            float acc=0.f;
-                            #pragma unroll
-                            for(int t=0;t<T;++t) acc+=mat[(m0+u)*T+t]*d[t];
-                            sum[u]=acc;
-                        }
-                        const float dec=decay[0];
-                        #pragma unroll
-                        for(int u=0;u<kUpdateBlock;++u)
-                            col[size_t(m0-T+u)*D+v]=dec*sv[u]+sum[u];
-                    }
-                    // SLM tiles and scalars are reused by the next chunk; no thread
-                    // may rewrite them while another still reads them.
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-            });
-    });
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(heads) * EsimdGdnChunkScanKernel::kWg,
+                          EsimdGdnChunkScanKernel::kWg),
+        EsimdGdnChunkScanKernel{p, state, raw, heads, count});
 }
 
 void finish(Context& ctx,DeltaNetGeometry g,DeltaNetWeights w,const bf16* input,

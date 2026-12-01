@@ -452,14 +452,30 @@ void argmax_rows_impl(Context& ctx, const bf16* l_base, int vocab_size, int rows
 } // namespace
 
 void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result) {
+    int cached_id = 0;
+    if (d_result && ctx.consume_precomputed_argmax(logits.data(), vocab_size, &cached_id)) {
+        // Mirror the host-resident graph argmax into d_result asynchronously
+        // (by value, zero host memory borrow) and publish the 1-shot cached token
+        // so the next decode graph step skips a synchronous SYCL D2H readback.
+        ctx.queue().fill<int>(d_result, cached_id, 1);
+        ctx.set_cached_device_token(d_result, cached_id);
+        return;
+    }
+    ctx.clear_cached_device_token();
     argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
 }
 
 void argmax_rows(Context& ctx, Tensor& logits, int vocab_size, int rows, int* d_results) {
+    ctx.clear_precomputed_argmax();
+    ctx.clear_cached_device_token();
     argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, rows, d_results);
 }
 
 int argmax(Context& ctx, Tensor& logits, int vocab_size) {
+    int cached_id = 0;
+    if (ctx.consume_precomputed_argmax(logits.data(), vocab_size, &cached_id)) {
+        return cached_id;
+    }
     int* d_result = static_cast<int*>(ctx.alloc_device(sizeof(int)));
     int h_result = 0;
     try {
@@ -608,6 +624,8 @@ void sample_with_config_device(Context& ctx, Tensor& logits, int vocab_size,
         ops::argmax(ctx, logits, vocab_size, d_result);
         return;
     }
+    ctx.clear_precomputed_argmax();
+    ctx.clear_cached_device_token();
 
     constexpr float neg_inf = -1.0e30f;
     bf16* l_ptr = static_cast<bf16*>(logits.data());

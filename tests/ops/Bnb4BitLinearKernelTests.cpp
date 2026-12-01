@@ -1309,6 +1309,365 @@ int run_esimd_nf4_compact_bf16_test() {
     return 0;
 }
 
+int run_standard_nf4_qmap_recognition_test() {
+    Context ctx;
+    // Exact bitsandbytes NF4 quant_map emitted by real checkpoints (entry 12 = 0.44070982933044434f).
+    const float bnb_qmap[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+        0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+        0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+    };
+    float custom_qmap[16];
+    std::memcpy(custom_qmap, bnb_qmap, sizeof(bnb_qmap));
+    custom_qmap[12] += 1e-3f;
+
+    constexpr int N = 64, K = 256, Block = 64;
+    Tensor wp = Tensor::allocate(ctx, {N * K / 2}, aila::DType::u8);
+    Tensor abs = Tensor::allocate(ctx, {N * (K / Block)}, aila::DType::f32);
+    Tensor qm_std = Tensor::allocate(ctx, {16}, aila::DType::f32);
+    Tensor qm_custom = Tensor::allocate(ctx, {16}, aila::DType::f32);
+    ctx.queue().memset(wp.data(), 0x77, wp.size_bytes());
+    ctx.queue().fill(abs.data_as<float>(), 1.0f, N * (K / Block));
+    ctx.memcpy_h2d(qm_std.data(), bnb_qmap, sizeof(bnb_qmap));
+    ctx.memcpy_h2d(qm_custom.data(), custom_qmap, sizeof(custom_qmap));
+    ctx.synchronize();
+
+    Bnb4BitWeightRef wref_std{};
+    wref_std.name = "std_nf4";
+    wref_std.packed_weight = &wp;
+    wref_std.absmax = &abs;
+    wref_std.quant_map = &qm_std;
+    wref_std.quant_state.blocksize = Block;
+    wref_std.quant_state.shape = {N, K};
+    wref_std.quant_state.quant_type = "nf4";
+
+    Bnb4BitLinear lin_std;
+    std::string err;
+    if (!lin_std.init(ctx, wref_std, &err) || !lin_std.is_standard_nf4_qmap()) {
+        std::cerr << "FAIL standard_nf4_qmap_recognition: real bitsandbytes qmap rejected: " << err << "\n";
+        return 1;
+    }
+
+    Bnb4BitWeightRef wref_custom = wref_std;
+    wref_custom.name = "custom_nf4";
+    wref_custom.quant_map = &qm_custom;
+    Bnb4BitLinear lin_custom;
+    if (!lin_custom.init(ctx, wref_custom, &err) || lin_custom.is_standard_nf4_qmap()) {
+        std::cerr << "FAIL standard_nf4_qmap_recognition: perturbed custom qmap accepted as standard\n";
+        return 1;
+    }
+    std::cout << "[PASS] standard_nf4_qmap_recognition\n";
+    return 0;
+}
+
+int run_esimd_nf4_prefill_gemm_test() {
+    Context ctx;
+    constexpr int Block = 64;
+    const float std_qmap[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+        0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+        0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+    };
+
+    struct Case { const char* tag; int M; int N; int K; };
+    const Case cases[] = {
+        {"tile_64x128_tailM",      37, 256, 512},
+        {"tile_128x128_tailMN",   101, 160, 512},
+        {"tile_128x256_unalignN", 140, 524, 512},
+    };
+
+    for (const auto& c : cases) {
+        const int blocks_per_row = c.K / Block;
+        std::vector<uint8_t> h_packed(static_cast<size_t>(c.N) * (c.K / 2));
+        for (int n = 0; n < c.N; ++n) {
+            for (int kh = 0; kh < c.K / 2; ++kh) {
+                const uint8_t hi = static_cast<uint8_t>((n * 5 + kh * 11 + 3) & 0x0F);
+                const uint8_t lo = static_cast<uint8_t>((n * 7 + kh * 13 + 9) & 0x0F);
+                h_packed[static_cast<size_t>(n) * (c.K / 2) + kh] = static_cast<uint8_t>((hi << 4) | lo);
+            }
+        }
+        std::vector<float> h_abs_f32(static_cast<size_t>(c.N) * blocks_per_row);
+        std::vector<bf16> h_abs_bf16(h_abs_f32.size());
+        for (size_t i = 0; i < h_abs_f32.size(); ++i) {
+            h_abs_f32[i] = 0.04f + 0.002f * static_cast<float>(i % 41);
+            h_abs_bf16[i] = bf16(h_abs_f32[i]);
+        }
+        std::vector<bf16> h_x(static_cast<size_t>(c.M) * c.K);
+        for (int m = 0; m < c.M; ++m) {
+            for (int k = 0; k < c.K; ++k) {
+                const float v = static_cast<float>(((m * 17 + k * 7) % 29) - 14) * 0.03f;
+                h_x[static_cast<size_t>(m) * c.K + k] = bf16(v);
+            }
+        }
+
+        Tensor wp_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_packed.size())}, aila::DType::u8);
+        Tensor abs_f32_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_abs_f32.size())}, aila::DType::f32);
+        Tensor abs_bf16_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_abs_bf16.size())}, aila::DType::bf16);
+        Tensor x_dev = Tensor::allocate(ctx, {c.M, c.K}, aila::DType::bf16);
+        Tensor y_dev = Tensor::allocate(ctx, {c.M, c.N}, aila::DType::bf16);
+        ctx.memcpy_h2d(wp_dev.data(), h_packed.data(), h_packed.size());
+        ctx.memcpy_h2d(abs_f32_dev.data(), h_abs_f32.data(), h_abs_f32.size() * sizeof(float));
+        ctx.memcpy_h2d(abs_bf16_dev.data(), h_abs_bf16.data(), h_abs_bf16.size() * sizeof(bf16));
+        ctx.memcpy_h2d(x_dev.data(), h_x.data(), h_x.size() * sizeof(bf16));
+
+        for (bool scales_bf16 : {false, true}) {
+            ctx.queue().memset(y_dev.data(), 0, y_dev.size_bytes());
+            if (!ops::try_esimd_nf4_gemm_bf16(
+                    ctx, wp_dev.data_as<uint8_t>(),
+                    scales_bf16 ? abs_bf16_dev.data() : abs_f32_dev.data(),
+                    scales_bf16, x_dev.data_as<bf16>(), y_dev.data_as<bf16>(),
+                    c.M, c.N, c.K, Block)) {
+                std::cerr << "FAIL esimd_nf4_prefill_gemm returned false for " << c.tag << "\n";
+                return 1;
+            }
+            ctx.synchronize();
+            std::vector<bf16> h_y(static_cast<size_t>(c.M) * c.N);
+            ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
+
+            auto scale_at = [&](size_t idx) -> double {
+                return scales_bf16 ? static_cast<double>(static_cast<float>(h_abs_bf16[idx]))
+                                   : static_cast<double>(h_abs_f32[idx]);
+            };
+            const int sample_rows[] = {0, c.M / 2, c.M - 1};
+            for (int m : sample_rows) {
+                for (int n = 0; n < c.N; ++n) {
+                    double ref = 0.0;
+                    for (int k = 0; k < c.K; ++k) {
+                        const uint8_t nib = nf4_at(h_packed, n, k, c.K);
+                        const double w = static_cast<double>(std_qmap[nib]) *
+                                         scale_at(static_cast<size_t>(n) * blocks_per_row + (k / Block));
+                        ref += static_cast<double>(static_cast<float>(h_x[static_cast<size_t>(m) * c.K + k])) * w;
+                    }
+                    const double got = static_cast<float>(h_y[static_cast<size_t>(m) * c.N + n]);
+                    const double diff = std::abs(got - ref);
+                    const double tol = 0.06 + 0.025 * std::abs(ref);
+                    if (!std::isfinite(got) || diff > tol) {
+                        std::cerr << "FAIL esimd_nf4_prefill_gemm " << c.tag
+                                  << " bf16_scales=" << scales_bf16
+                                  << " m=" << m << " n=" << n
+                                  << " got=" << got << " ref=" << ref << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::cout << "[PASS] esimd_nf4_prefill_gemm " << c.tag
+                  << " (" << c.M << "x" << c.N << "x" << c.K << ")\n";
+    }
+    return 0;
+}
+
+int run_esimd_nf4_prefill_swiglu_test() {
+    Context ctx;
+    constexpr int Block = 64;
+    const float std_qmap[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+        0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+        0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+    };
+
+    struct Case { const char* tag; int M; int ff_dim; int K; };
+    const Case cases[] = {
+        {"swiglu_tailM_ff256", 101, 256, 512},
+        {"swiglu_full_tile",   256, 512, 512},
+    };
+
+    for (const auto& c : cases) {
+        const int N2 = 2 * c.ff_dim;
+        const int blocks_per_row = c.K / Block;
+        std::vector<uint8_t> h_packed(static_cast<size_t>(N2) * (c.K / 2));
+        for (int n = 0; n < N2; ++n) {
+            for (int kh = 0; kh < c.K / 2; ++kh) {
+                const uint8_t hi = static_cast<uint8_t>((n * 3 + kh * 11 + 5) & 0x0F);
+                const uint8_t lo = static_cast<uint8_t>((n * 9 + kh * 5 + 1) & 0x0F);
+                h_packed[static_cast<size_t>(n) * (c.K / 2) + kh] = static_cast<uint8_t>((hi << 4) | lo);
+            }
+        }
+        std::vector<float> h_abs_f32(static_cast<size_t>(N2) * blocks_per_row);
+        std::vector<bf16> h_abs_bf16(h_abs_f32.size());
+        for (size_t i = 0; i < h_abs_f32.size(); ++i) {
+            h_abs_f32[i] = 0.035f + 0.0015f * static_cast<float>(i % 37);
+            h_abs_bf16[i] = bf16(h_abs_f32[i]);
+        }
+        std::vector<bf16> h_x(static_cast<size_t>(c.M) * c.K);
+        for (int m = 0; m < c.M; ++m) {
+            for (int k = 0; k < c.K; ++k) {
+                const float v = static_cast<float>(((m * 13 + k * 5) % 27) - 13) * 0.03f;
+                h_x[static_cast<size_t>(m) * c.K + k] = bf16(v);
+            }
+        }
+
+        Tensor wp_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_packed.size())}, aila::DType::u8);
+        Tensor abs_f32_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_abs_f32.size())}, aila::DType::f32);
+        Tensor abs_bf16_dev = Tensor::allocate(ctx, {static_cast<int64_t>(h_abs_bf16.size())}, aila::DType::bf16);
+        Tensor x_dev = Tensor::allocate(ctx, {c.M, c.K}, aila::DType::bf16);
+        Tensor y_dev = Tensor::allocate(ctx, {c.M, c.ff_dim}, aila::DType::bf16);
+        ctx.memcpy_h2d(wp_dev.data(), h_packed.data(), h_packed.size());
+        ctx.memcpy_h2d(abs_f32_dev.data(), h_abs_f32.data(), h_abs_f32.size() * sizeof(float));
+        ctx.memcpy_h2d(abs_bf16_dev.data(), h_abs_bf16.data(), h_abs_bf16.size() * sizeof(bf16));
+        ctx.memcpy_h2d(x_dev.data(), h_x.data(), h_x.size() * sizeof(bf16));
+
+        for (bool scales_bf16 : {false, true}) {
+            ctx.queue().memset(y_dev.data(), 0, y_dev.size_bytes());
+            if (!ops::try_esimd_nf4_gate_up_swiglu_gemm_bf16(
+                    ctx, wp_dev.data_as<uint8_t>(),
+                    scales_bf16 ? abs_bf16_dev.data() : abs_f32_dev.data(),
+                    scales_bf16, x_dev.data_as<bf16>(), y_dev.data_as<bf16>(),
+                    c.M, c.ff_dim, c.K, Block)) {
+                std::cerr << "FAIL esimd_nf4_prefill_swiglu returned false for " << c.tag << "\n";
+                return 1;
+            }
+            ctx.synchronize();
+            std::vector<bf16> h_y(static_cast<size_t>(c.M) * c.ff_dim);
+            ctx.memcpy_d2h(h_y.data(), y_dev.data(), h_y.size() * sizeof(bf16));
+
+            auto scale_at = [&](size_t idx) -> double {
+                return scales_bf16 ? static_cast<double>(static_cast<float>(h_abs_bf16[idx]))
+                                   : static_cast<double>(h_abs_f32[idx]);
+            };
+            auto cpu_dot = [&](int m, int n) -> double {
+                double acc = 0.0;
+                for (int k = 0; k < c.K; ++k) {
+                    const uint8_t nib = nf4_at(h_packed, n, k, c.K);
+                    const double w = static_cast<double>(std_qmap[nib]) *
+                                     scale_at(static_cast<size_t>(n) * blocks_per_row + (k / Block));
+                    acc += static_cast<double>(static_cast<float>(h_x[static_cast<size_t>(m) * c.K + k])) * w;
+                }
+                return acc;
+            };
+            const int sample_rows[] = {0, c.M / 2, c.M - 1};
+            for (int m : sample_rows) {
+                for (int j = 0; j < c.ff_dim; ++j) {
+                    const double g = cpu_dot(m, j);
+                    const double u = cpu_dot(m, c.ff_dim + j);
+                    const double ref = (g / (1.0 + std::exp(-g))) * u;
+                    const double got = static_cast<float>(h_y[static_cast<size_t>(m) * c.ff_dim + j]);
+                    const double diff = std::abs(got - ref);
+                    const double tol = 0.08 + 0.03 * std::abs(ref);
+                    if (!std::isfinite(got) || diff > tol) {
+                        std::cerr << "FAIL esimd_nf4_prefill_swiglu " << c.tag
+                                  << " bf16_scales=" << scales_bf16
+                                  << " m=" << m << " j=" << j
+                                  << " got=" << got << " ref=" << ref << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::cout << "[PASS] esimd_nf4_prefill_swiglu " << c.tag
+                  << " (" << c.M << "x" << c.ff_dim << "x" << c.K << ")\n";
+    }
+    // Verify non-128-aligned ff_dim cleanly declines without dispatching.
+    {
+        Tensor dummy_w = Tensor::allocate(ctx, {2 * 260 * 256}, aila::DType::u8);
+        Tensor dummy_s = Tensor::allocate(ctx, {2 * 260 * 8}, aila::DType::f32);
+        Tensor dummy_x = Tensor::allocate(ctx, {32, 512}, aila::DType::bf16);
+        Tensor dummy_y = Tensor::allocate(ctx, {32, 260}, aila::DType::bf16);
+        if (ops::try_esimd_nf4_gate_up_swiglu_gemm_bf16(
+                ctx, dummy_w.data_as<uint8_t>(), dummy_s.data(), false,
+                dummy_x.data_as<bf16>(), dummy_y.data_as<bf16>(), 32, 260, 512, Block)) {
+            std::cerr << "FAIL esimd_nf4_prefill_swiglu accepted unaligned ff_dim=260\n";
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int run_esimd_argmax_l0_test() {
+#if defined(AILA_HAS_LEVEL_ZERO)
+    Context ctx;
+    auto aurex_ctx = ctx.aurex_shared();
+    int32_t* host_out = static_cast<int32_t*>(ctx.alloc_host(sizeof(int32_t)));
+    struct HostOutGuard {
+        Context& ctx;
+        int32_t* ptr;
+        ~HostOutGuard() { if (ptr) ctx.free_host(ptr); }
+    } host_guard{ctx, host_out};
+
+    auto run_case = [&](const char* tag, const std::vector<bf16>& logits, int expected) -> int {
+        const int V = static_cast<int>(logits.size());
+        Tensor logits_dev = Tensor::allocate(ctx, {1, static_cast<int64_t>(V)}, aila::DType::bf16);
+        ctx.memcpy_h2d(logits_dev.data(), logits.data(), logits.size() * sizeof(bf16));
+
+        aurex::DeviceArena arena(*aurex_ctx, 64 * 1024);
+        aurex::GraphBuilder gb(*aurex_ctx, arena);
+        auto tLogits = gb.bind_external(
+            aurex::TensorView::make_2d(logits_dev.data(), 1, V, aurex::DType::BF16));
+        *host_out = -12345;
+        if (!ops::record_esimd_argmax_l0(ctx, gb, tLogits, V, host_out)) {
+            std::cerr << "FAIL esimd_argmax_l0 " << tag << ": recorder returned false\n";
+            return 1;
+        }
+        auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+        exec.replay(/*sync=*/true);
+        if (*host_out != expected) {
+            std::cerr << "FAIL esimd_argmax_l0 " << tag << ": got=" << *host_out
+                      << " expected=" << expected << "\n";
+            return 1;
+        }
+        return 0;
+    };
+
+    // 1. Full Qwen3.5 vocab_size=248320 with unique max near the end
+    {
+        std::vector<bf16> v(248320);
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i] = bf16(-10.0f + static_cast<float>(i % 199) * 0.05f);
+        }
+        v[248307] = bf16(42.5f);
+        if (run_case("qwen35_vocab_248320", v, 248307) != 0) return 1;
+    }
+    // 2. Non-32-aligned tail vocab_size=1003 with winner inside scalar tail
+    {
+        std::vector<bf16> v(1003, bf16(-3.0f));
+        v[1001] = bf16(7.25f);
+        if (run_case("tail_1003", v, 1001) != 0) return 1;
+    }
+    // 3. Strict tie-breaking across multiple WGs and lanes (smallest index wins)
+    {
+        std::vector<bf16> v(70000, bf16(-1.0f));
+        v[65539] = bf16(12.0f);
+        v[32771] = bf16(12.0f);
+        v[32768] = bf16(12.0f);
+        v[1029] = bf16(12.0f);
+        if (run_case("tie_break_smallest_idx", v, 1029) != 0) return 1;
+    }
+    // 4. NaN handling + all-NaN fallback to 0 + all-neg-inf / -0.0==+0.0 tie-break
+    {
+        auto make_raw_bf16 = [](uint16_t bits) -> bf16 {
+            bf16 v{};
+            std::memcpy(&v, &bits, sizeof(bits));
+            return v;
+        };
+        const bf16 nan_v = make_raw_bf16(0x7FC0u);
+        const bf16 ninf_v = make_raw_bf16(0xFF80u);
+        const bf16 nzero_v = make_raw_bf16(0x8000u);
+        const bf16 pzero_v = make_raw_bf16(0x0000u);
+
+        std::vector<bf16> v_all_nan(257, nan_v);
+        if (run_case("all_nan_fallback_0", v_all_nan, 0) != 0) return 1;
+
+        std::vector<bf16> v_mixed_nan(4099, nan_v);
+        v_mixed_nan[3999] = bf16(-100.0f);
+        v_mixed_nan[4098] = bf16(-50.0f);
+        if (run_case("mixed_nan_valid_tail", v_mixed_nan, 4098) != 0) return 1;
+
+        std::vector<bf16> v_all_ninf(513, ninf_v);
+        if (run_case("all_ninf_idx_0", v_all_ninf, 0) != 0) return 1;
+
+        std::vector<bf16> v_signed_zero(128, bf16(-1.0f));
+        v_signed_zero[17] = nzero_v;
+        v_signed_zero[64] = pzero_v;
+        if (run_case("neg_zero_eq_pos_zero_tie", v_signed_zero, 17) != 0) return 1;
+    }
+    std::cout << "[PASS] esimd_argmax_l0 (248320, tail, tie-break, NaN/-inf)\n";
+#endif
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1333,7 +1692,11 @@ int main() {
                        run_real_scgate_kernel_test() |
                        run_real_qproj_kernel_test() |
                        run_q8_lm_head_aurex_w8a16_test() |
-                       run_esimd_nf4_compact_bf16_test();
+                       run_esimd_nf4_compact_bf16_test() |
+                       run_standard_nf4_qmap_recognition_test() |
+                       run_esimd_nf4_prefill_gemm_test() |
+                       run_esimd_nf4_prefill_swiglu_test() |
+                       run_esimd_argmax_l0_test();
     if (failed != 0) {
         std::cout << "AilaBnb4BitLinearKernelTests: failed\n";
         return failed;

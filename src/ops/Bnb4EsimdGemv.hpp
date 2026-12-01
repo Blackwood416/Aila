@@ -72,4 +72,14 @@ bool record_esimd_nf4_gate_up_swiglu_l0(Context& ctx,
                                         const float* qmap_or_null,
                                         aurex::TensorId& out);
 
+// Records a 2-pass ESIMD BF16 argmax + 4-byte D2H copy to pinned host memory
+// directly into a Level Zero Regular Command List via GraphBuilder::custom_l0_node.
+// Tie-breaking matches ops::argmax (strictly greater value, or equal value with
+// smaller index; returns 0 if all logits are NaN).
+bool record_esimd_argmax_l0(Context& ctx,
+                            aurex::GraphBuilder& gb,
+                            aurex::TensorId logits,
+                            int vocab_size,
+                            int32_t* host_argmax_out);
+
 } // namespace ops

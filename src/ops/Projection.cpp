@@ -127,7 +127,8 @@ bool Projection::TryForwardSwiGLU(Context& ctx, Tensor& input, Tensor& output,
             return Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
                 ctx, *bnb, input, output, ff_dim, rows);
         }
-        return false;
+        return Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(
+            ctx, *bnb, input, output, ff_dim, rows);
     }
 
     if (auto* linear = std::get_if<Linear>(&impl_)) {

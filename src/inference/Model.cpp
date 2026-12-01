@@ -554,8 +554,18 @@ private:
         try {
             LogSessionBoundary(context, "pre", static_cast<int>(tokenIds.size()), prefillRemaining, -1);
             slot.Ensure(context, tokenIds.size());
-            context.memcpy_h2d_async(slot.tokenIds.data(), tokenIds.data(),
-                                     tokenIds.size() * sizeof(int));
+            bool skippedTokenIdH2D = false;
+            if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                const bool legacyPrefill = sampling && sampling->legacyPrefillLogits;
+                if (!legacyPrefill && tokenIds.size() == 1 &&
+                    ModelBackend().PrepareDecodeGraph(context, *cache)) {
+                    skippedTokenIdH2D = true;
+                }
+            }
+            if (!skippedTokenIdH2D) {
+                context.memcpy_h2d_async(slot.tokenIds.data(), tokenIds.data(),
+                                         tokenIds.size() * sizeof(int));
+            }
             Tensor* forwardedLogits = nullptr;
             const auto backendStart = workSummary ? WorkClock::now() : WorkClock::time_point{};
             {
@@ -588,6 +598,10 @@ private:
                         }
                         forwardedLogits = &ModelBackend().Forward(context, *cache,
                             slot.tokenIds.data_as<int>(), static_cast<int>(tokenIds.size()), options);
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                        forwardedLogits = &ModelBackend().Forward(
+                            context, *cache, slot.tokenIds.data_as<int>(),
+                            static_cast<int>(tokenIds.size()), tokenIds.data());
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
@@ -843,8 +857,13 @@ private:
                         throw std::runtime_error("Qwen4Exp returned nonfinite or invalid greedy logits");
                     result.tokenId = selected.index;
                 } else {
-                    ops::argmax(context, logits, VocabSize(), slot.sampledId.data_as<int>());
-                    context.memcpy_d2h(&result.tokenId, slot.sampledId.data(), sizeof(int));
+                    int precomputed = 0;
+                    if (context.consume_precomputed_argmax(logits.data(), VocabSize(), &precomputed)) {
+                        result.tokenId = precomputed;
+                    } else {
+                        ops::argmax(context, logits, VocabSize(), slot.sampledId.data_as<int>());
+                        context.memcpy_d2h(&result.tokenId, slot.sampledId.data(), sizeof(int));
+                    }
                 }
             } else if (!sampling->forceHost && ops::can_use_device_sampling(VocabSize(), sampling->config)) {
                 std::uniform_real_distribution<float> uniform(0.0f, 1.0f);

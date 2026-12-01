@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -38,7 +39,7 @@ inline constexpr float kStandardNf4Lut[16] = {
     0.16093020141124725f,
     0.24611230194568634f,
     0.33791524171829224f,
-    0.4407079219818115f,
+    0.44070982933044434f,
     0.5626170039176941f,
     0.7229568362236023f,
     1.0f,
@@ -1005,6 +1006,181 @@ bool record_gate_up_l0_typed(Context& ctx, aurex::GraphBuilder& gb,
     return true;
 }
 
+constexpr int kArgmaxGroups = 64;
+constexpr int kArgmaxThreadsPerWg = 16;
+constexpr int32_t kArgmaxNanKey = std::numeric_limits<int32_t>::min();       // -2147483648 (strictly < sentinel)
+constexpr int32_t kArgmaxInitKey = std::numeric_limits<int32_t>::min() + 1;  // -2147483647 (< -inf key -32640)
+
+// Order-preserving integer key for raw IEEE-754 BF16 bits, immune to -ffast-math:
+//   NaN        -> kArgmaxNanKey (-2147483648, never wins over kArgmaxInitKey)
+//   -0.0, +0.0 -> 0 (equal keys tie-break by smaller index)
+//   positive   -> +raw in [0, +32640] (+inf = +32640)
+//   negative   -> -(raw & 0x7FFF) in [-32640, -1] (-inf = -32640)
+SYCL_ESIMD_FUNCTION inline int32_t bf16_raw_to_ord_key_scalar(uint16_t raw) {
+    const uint16_t mag = static_cast<uint16_t>(raw & 0x7FFFu);
+    if (mag > 0x7F80u) return kArgmaxNanKey;
+    if (mag == 0u) return 0;
+    return (raw & 0x8000u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+}
+
+SYCL_ESIMD_FUNCTION inline esimd_simd<int32_t, 32> bf16_raw_to_ord_key_32(esimd_simd<uint16_t, 32> raw) {
+    esimd_simd<uint16_t, 32> mag = raw & uint16_t(0x7FFFu);
+    esimd_simd<int32_t, 32> mag_i = esimd::convert<int32_t>(mag);
+    auto is_neg = (raw & uint16_t(0x8000u)) != uint16_t(0);
+    auto is_nan = mag > uint16_t(0x7F80u);
+    esimd_simd<int32_t, 32> key = esimd::merge(-mag_i, mag_i, is_neg);
+    return esimd::merge(esimd_simd<int32_t, 32>(kArgmaxNanKey), key, is_nan);
+}
+
+SYCL_ESIMD_FUNCTION inline void reduce_argmax_16(
+    esimd_simd<int32_t, 16> v16, esimd_simd<int32_t, 16> i16,
+    int32_t& out_v, int32_t& out_i) {
+    auto v16_lo = v16.select<8, 1>(0);
+    auto v16_hi = v16.select<8, 1>(8);
+    auto i16_lo = i16.select<8, 1>(0);
+    auto i16_hi = i16.select<8, 1>(8);
+    auto m8 = (v16_hi > v16_lo) | ((v16_hi == v16_lo) & (i16_hi < i16_lo));
+    esimd_simd<int32_t, 8> v8 = esimd::merge(v16_hi, v16_lo, m8);
+    esimd_simd<int32_t, 8> i8 = esimd::merge(i16_hi, i16_lo, m8);
+
+    auto v8_lo = v8.select<4, 1>(0);
+    auto v8_hi = v8.select<4, 1>(4);
+    auto i8_lo = i8.select<4, 1>(0);
+    auto i8_hi = i8.select<4, 1>(4);
+    auto m4 = (v8_hi > v8_lo) | ((v8_hi == v8_lo) & (i8_hi < i8_lo));
+    esimd_simd<int32_t, 4> v4 = esimd::merge(v8_hi, v8_lo, m4);
+    esimd_simd<int32_t, 4> i4 = esimd::merge(i8_hi, i8_lo, m4);
+
+    auto v4_lo = v4.select<2, 1>(0);
+    auto v4_hi = v4.select<2, 1>(2);
+    auto i4_lo = i4.select<2, 1>(0);
+    auto i4_hi = i4.select<2, 1>(2);
+    auto m2 = (v4_hi > v4_lo) | ((v4_hi == v4_lo) & (i4_hi < i4_lo));
+    esimd_simd<int32_t, 2> v2 = esimd::merge(v4_hi, v4_lo, m2);
+    esimd_simd<int32_t, 2> i2 = esimd::merge(i4_hi, i4_lo, m2);
+
+    const int32_t a_v = v2[0];
+    const int32_t b_v = v2[1];
+    const int32_t a_i = i2[0];
+    const int32_t b_i = i2[1];
+    if (b_v > a_v || (b_v == a_v && b_i < a_i)) {
+        out_v = b_v;
+        out_i = b_i;
+    } else {
+        out_v = a_v;
+        out_i = a_i;
+    }
+}
+
+SYCL_ESIMD_FUNCTION inline void reduce_argmax_32(
+    esimd_simd<int32_t, 32> v32, esimd_simd<int32_t, 32> i32,
+    int32_t& out_v, int32_t& out_i) {
+    auto v_lo = v32.select<16, 1>(0);
+    auto v_hi = v32.select<16, 1>(16);
+    auto i_lo = i32.select<16, 1>(0);
+    auto i_hi = i32.select<16, 1>(16);
+    auto m16 = (v_hi > v_lo) | ((v_hi == v_lo) & (i_hi < i_lo));
+    esimd_simd<int32_t, 16> v16 = esimd::merge(v_hi, v_lo, m16);
+    esimd_simd<int32_t, 16> i16 = esimd::merge(i_hi, i_lo, m16);
+    reduce_argmax_16(v16, i16, out_v, out_i);
+}
+
+struct EsimdArgmaxPass1Kernel {
+    const uint16_t* logits_raw;
+    int32_t* partial_keys;
+    int32_t* partial_ids;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kArgmaxThreadsPerWg * 8>();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int tid = wg * kArgmaxThreadsPerWg + lid;
+        constexpr int kTotalThreads = kArgmaxGroups * kArgmaxThreadsPerWg;
+        constexpr int kStride = kTotalThreads * 32;
+        constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+
+        esimd_simd<int32_t, 32> best_v(kArgmaxInitKey);
+        esimd_simd<int32_t, 32> best_i(kIntMax);
+        int32_t tail_v = kArgmaxInitKey;
+        int32_t tail_i = kIntMax;
+
+        for (int base = tid * 32; base < vocab_size; base += kStride) {
+            if (base + 32 <= vocab_size) {
+                esimd_simd<uint16_t, 32> raw = esimd::block_load<uint16_t, 32>(logits_raw + base);
+                esimd_simd<int32_t, 32> kv = bf16_raw_to_ord_key_32(raw);
+                esimd_simd<int32_t, 32> idx(base, 1);
+                auto better = (kv > best_v) | ((kv == best_v) & (idx < best_i));
+                best_v = esimd::merge(kv, best_v, better);
+                best_i = esimd::merge(idx, best_i, better);
+            } else {
+                for (int i = base; i < vocab_size; ++i) {
+                    const int32_t kv = bf16_raw_to_ord_key_scalar(logits_raw[i]);
+                    if (kv > tail_v || (kv == tail_v && i < tail_i)) {
+                        tail_v = kv;
+                        tail_i = i;
+                    }
+                }
+            }
+        }
+
+        int32_t thr_v = kArgmaxInitKey;
+        int32_t thr_i = kIntMax;
+        reduce_argmax_32(best_v, best_i, thr_v, thr_i);
+        if (tail_v > thr_v || (tail_v == thr_v && tail_i < thr_i)) {
+            thr_v = tail_v;
+            thr_i = tail_i;
+        }
+
+        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(lid) * 4u, thr_v);
+        esimd::slm_scalar_store<int32_t>(
+            static_cast<uint32_t>(kArgmaxThreadsPerWg * 4 + lid * 4), thr_i);
+        esimd::barrier();
+
+        if (lid == 0) {
+            esimd_simd<int32_t, 16> gv = esimd::slm_block_load<int32_t, 16>(0u);
+            esimd_simd<int32_t, 16> gi =
+                esimd::slm_block_load<int32_t, 16>(static_cast<uint32_t>(kArgmaxThreadsPerWg * 4));
+            int32_t wg_v = kArgmaxInitKey;
+            int32_t wg_i = kIntMax;
+            reduce_argmax_16(gv, gi, wg_v, wg_i);
+            partial_keys[wg] = wg_v;
+            partial_ids[wg] = wg_i;
+        }
+    }
+};
+
+struct EsimdArgmaxPass2Kernel {
+    const int32_t* partial_keys;
+    const int32_t* partial_ids;
+    int32_t* out_idx;
+
+    void operator()(sycl::nd_item<1>) const SYCL_ESIMD_KERNEL {
+        esimd_simd<int32_t, 32> v0 = esimd::block_load<int32_t, 32>(partial_keys);
+        esimd_simd<int32_t, 32> v1 = esimd::block_load<int32_t, 32>(partial_keys + 32);
+        esimd_simd<int32_t, 32> i0 = esimd::block_load<int32_t, 32>(partial_ids);
+        esimd_simd<int32_t, 32> i1 = esimd::block_load<int32_t, 32>(partial_ids + 32);
+        auto m = (v1 > v0) | ((v1 == v0) & (i1 < i0));
+        esimd_simd<int32_t, 32> v32 = esimd::merge(v1, v0, m);
+        esimd_simd<int32_t, 32> i32 = esimd::merge(i1, i0, m);
+        int32_t best_v = kArgmaxInitKey;
+        int32_t best_i = std::numeric_limits<int32_t>::max();
+        reduce_argmax_32(v32, i32, best_v, best_i);
+        *out_idx = (best_i == std::numeric_limits<int32_t>::max()) ? 0 : best_i;
+    }
+};
+
+void instantiate_esimd_argmax_kernels(sycl::queue& q, const uint16_t* logits_raw,
+                                      int32_t* pk, int32_t* pi, int32_t* out, int vocab_size) {
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(kArgmaxGroups * kArgmaxThreadsPerWg),
+                          sycl::range<1>(kArgmaxThreadsPerWg)),
+        EsimdArgmaxPass1Kernel{logits_raw, pk, pi, vocab_size});
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
+        EsimdArgmaxPass2Kernel{pk, pi, out});
+}
+
 #endif // AILA_HAS_LEVEL_ZERO
 
 } // namespace
@@ -1119,6 +1295,71 @@ bool record_esimd_nf4_gate_up_swiglu_l0(Context& ctx,
 #else
     (void)ctx; (void)gb; (void)x; (void)ff_dim; (void)K; (void)group_size;
     (void)w_packed; (void)scales; (void)scales_bf16; (void)qmap_or_null; (void)out;
+    return false;
+#endif
+}
+
+bool record_esimd_argmax_l0(Context& ctx,
+                            aurex::GraphBuilder& gb,
+                            aurex::TensorId logits,
+                            int vocab_size,
+                            int32_t* host_argmax_out) {
+#if defined(AILA_HAS_LEVEL_ZERO)
+    if (!logits.valid() || vocab_size <= 0 || !host_argmax_out) {
+        return false;
+    }
+    // Keep both ESIMD argmax functors ODR-used in the SYCL device bundle.
+    if (vocab_size == std::numeric_limits<int>::min()) {
+        instantiate_esimd_argmax_kernels(ctx.queue(), nullptr, nullptr, nullptr, nullptr, 0);
+    }
+    auto entry1 = get_or_load_l0_kernel<EsimdArgmaxPass1Kernel>(ctx, "esimd_argmax_p1", 4u);
+    auto entry2 = get_or_load_l0_kernel<EsimdArgmaxPass2Kernel>(ctx, "esimd_argmax_p2", 3u);
+    auto tPartKeys = gb.alloc_virtual_1d(kArgmaxGroups, aurex::DType::I32);
+    auto tPartIds = gb.alloc_virtual_1d(kArgmaxGroups, aurex::DType::I32);
+    auto tOutIdx = gb.alloc_virtual_1d(1, aurex::DType::I32);
+
+    gb.custom_l0_node(
+        {logits}, {tPartKeys, tPartIds, tOutIdx},
+        [entry1, entry2, vocab_size, host_argmax_out](
+            ze_command_list_handle_t cmd_list,
+            const std::vector<void*>& ins,
+            const std::vector<void*>& outs) {
+            std::lock_guard<std::mutex> lock(l0_kernel_mutex());
+            const uint16_t* logits_ptr = static_cast<const uint16_t*>(ins[0]);
+            int32_t* part_keys = static_cast<int32_t*>(outs[0]);
+            int32_t* part_ids = static_cast<int32_t*>(outs[1]);
+            int32_t* out_idx = static_cast<int32_t*>(outs[2]);
+
+            ze_kernel_handle_t zk1 = entry1->ze_kernel;
+            ze_check_local(zeKernelSetArgumentValue(zk1, 0, sizeof(logits_ptr), &logits_ptr), "argmax_p1 logits");
+            ze_check_local(zeKernelSetArgumentValue(zk1, 1, sizeof(part_keys), &part_keys), "argmax_p1 pk");
+            ze_check_local(zeKernelSetArgumentValue(zk1, 2, sizeof(part_ids), &part_ids), "argmax_p1 pi");
+            ze_check_local(zeKernelSetArgumentValue(zk1, 3, sizeof(vocab_size), &vocab_size), "argmax_p1 vocab");
+            ze_check_local(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
+                           "argmax_p1 setGroupSize");
+            ze_group_count_t gc1{static_cast<uint32_t>(kArgmaxGroups), 1, 1};
+            ze_check_local(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
+                           "argmax_p1 append");
+            ze_check_local(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "argmax_p1 barrier");
+
+            ze_kernel_handle_t zk2 = entry2->ze_kernel;
+            ze_check_local(zeKernelSetArgumentValue(zk2, 0, sizeof(part_keys), &part_keys), "argmax_p2 pk");
+            ze_check_local(zeKernelSetArgumentValue(zk2, 1, sizeof(part_ids), &part_ids), "argmax_p2 pi");
+            ze_check_local(zeKernelSetArgumentValue(zk2, 2, sizeof(out_idx), &out_idx), "argmax_p2 out");
+            ze_check_local(zeKernelSetGroupSize(zk2, 1, 1, 1), "argmax_p2 setGroupSize");
+            ze_group_count_t gc2{1, 1, 1};
+            ze_check_local(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
+                           "argmax_p2 append");
+            ze_check_local(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "argmax_p2 barrier");
+
+            ze_check_local(zeCommandListAppendMemoryCopy(
+                               cmd_list, host_argmax_out, out_idx, sizeof(int32_t), nullptr, 0, nullptr),
+                           "argmax_d2h");
+        },
+        "esimd_argmax_d2h");
+    return true;
+#else
+    (void)ctx; (void)gb; (void)logits; (void)vocab_size; (void)host_argmax_out;
     return false;
 #endif
 }

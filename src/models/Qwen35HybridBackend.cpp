@@ -449,19 +449,37 @@ void Qwen35HybridBackend::ReleaseHostResources() noexcept {
 }
 
 void Qwen35HybridBackend::EmbedTokens(
-    Context& ctx, const int* token_ids_device, int count, Tensor& dst) {
+    Context& ctx, const int* token_ids_device, int count, Tensor& dst,
+    const int* host_token_ids) {
     if (!embed_host_.valid()) {
         ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
         return;
     }
     EnsureEmbedHostScratch(ctx, count);
-    // Blocking D2H drains the compute queue (and any previous async H2D on it),
-    // making embed_host_rows_ safe to overwrite.
-    ctx.memcpy_d2h(embed_host_ids_, token_ids_device, static_cast<size_t>(count) * sizeof(int));
+    const int* ids_src = embed_host_ids_;
+    int cached_id = 0;
+    if (host_token_ids != nullptr) {
+        if (embed_h2d_event_ != sycl::event{}) {
+            embed_h2d_event_.wait_and_throw();
+            embed_h2d_event_ = sycl::event{};
+        }
+        ids_src = host_token_ids;
+    } else if (count == 1 && ctx.consume_cached_device_token(token_ids_device, &cached_id)) {
+        if (embed_h2d_event_ != sycl::event{}) {
+            embed_h2d_event_.wait_and_throw();
+            embed_h2d_event_ = sycl::event{};
+        }
+        embed_host_ids_[0] = cached_id;
+    } else {
+        // Blocking D2H drains the compute queue (and any previous async H2D on it),
+        // making embed_host_rows_ safe to overwrite.
+        ctx.memcpy_d2h(embed_host_ids_, token_ids_device, static_cast<size_t>(count) * sizeof(int));
+        embed_h2d_event_ = sycl::event{};
+    }
     const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
     const int64_t vocab_rows = embed_host_.shape[0];
     for (int t = 0; t < count; ++t) {
-        const int id = embed_host_ids_[t];
+        const int id = ids_src[t];
         if (id < 0 || id >= vocab_rows) {
             throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(id) +
                                      " outside host embedding table");
@@ -582,18 +600,47 @@ Qwen35HybridBackend::Session::Session(
       boundedSnapshots_(boundedSnapshots), maxSnapshots_(maxSnapshots) {}
 
 void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
+    if (graphAurexCtx_) {
+        try { graphAurexCtx_->sync_all(); } catch (...) {}
+    }
     if (decodeGraph_ && context_) {
         try { context_->synchronize(); } catch (...) {}
     }
+#if defined(AILA_HAS_LEVEL_ZERO)
+    if (graphCtrlCmdList_) {
+        (void)zeCommandListDestroy(graphCtrlCmdList_);
+        graphCtrlCmdList_ = nullptr;
+    }
+    if (graphKvAllWritebackDone_) {
+        (void)zeEventDestroy(graphKvAllWritebackDone_);
+        graphKvAllWritebackDone_ = nullptr;
+    }
+    for (auto ev : graphKvPrefetchDone_) {
+        if (ev) (void)zeEventDestroy(ev);
+    }
+    graphKvPrefetchDone_.clear();
+    for (auto ev : graphKvWritten_) {
+        if (ev) (void)zeEventDestroy(ev);
+    }
+    graphKvWritten_.clear();
+    if (graphKvEventPool_) {
+        (void)zeEventPoolDestroy(graphKvEventPool_);
+        graphKvEventPool_ = nullptr;
+    }
+    graphUsesKvOffload_ = false;
+#endif
     decodeGraph_.reset();
     decodeGraphArena_.reset();
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
     graphHiddenDev_ = nullptr;
-    if (graphHostHidden_ && context_) {
-        context_->free_host(graphHostHidden_);
+    if (graphHostBlock_ && context_) {
+        context_->free_host(graphHostBlock_);
     }
+    graphHostBlock_ = nullptr;
     graphHostHidden_ = nullptr;
+    graphHasArgmax_ = false;
+    graphNeedsSyclSync_ = true;
     graphLogitsPtr_ = nullptr;
     if (graphTrackedDeviceBytes_ > 0 && context_) {
         context_->release_external_device_bytes(graphTrackedDeviceBytes_);
@@ -1862,9 +1909,19 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
     if (aila::env::read_int("AILA_ATTN_DECODE_WINDOW", 0) > 0) {
         return false;
     }
-    if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_ ||
-        kv_offload_enabled_) {
+    if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_) {
         return false;
+    }
+    if (kv_offload_enabled_) {
+#if defined(AILA_HAS_LEVEL_ZERO)
+        if (full_layer_indices_.empty() ||
+            !kv_stage_[0].k.valid() || !kv_stage_[0].v.valid() ||
+            !kv_stage_[1].k.valid() || !kv_stage_[1].v.valid()) {
+            return false;
+        }
+#else
+        return false;
+#endif
     }
     const bool has_embed = embed_host_.valid() ||
         (embed_weight_ && embed_weight_->valid() && embed_weight_->dtype() == aila::DType::bf16);
@@ -1936,8 +1993,11 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
                 return false;
             }
         } else {
-            if (!cache.k.valid() || !cache.v.valid() ||
-                cache.k.dtype() != aila::DType::bf16 || cache.v.dtype() != aila::DType::bf16 ||
+            const bool kv_ok = (kv_offload_enabled_ && cache.kv_on_host)
+                ? (cache.host_k_pinned != nullptr && cache.host_v_pinned != nullptr)
+                : (cache.k.valid() && cache.v.valid() &&
+                   cache.k.dtype() == aila::DType::bf16 && cache.v.dtype() == aila::DType::bf16);
+            if (!kv_ok ||
                 !layer.q_norm_weight || !layer.k_norm_weight ||
                 !proj_ok(layer.qkv_proj, layer.qkv_weight_jm) ||
                 !proj_ok(layer.o_proj, layer.o_weight_jm)) {
@@ -1946,6 +2006,10 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
         }
     }
     return true;
+}
+
+bool Qwen35HybridBackend::PrepareDecodeGraph(Context& ctx, Session& session) {
+    return CanUseDecodeGraph(session) && EnsureDecodeGraph(ctx, session);
 }
 
 bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
@@ -1961,6 +2025,18 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
     if (session.decodeGraph_) {
         session.InvalidateDecodeGraph();
     }
+
+#if defined(AILA_HAS_LEVEL_ZERO)
+    const bool use_kv_offload = kv_offload_enabled_;
+    if (use_kv_offload &&
+        (!aurex_ctx->device_info().has_dedicated_copy_engine ||
+         aurex_ctx->ze_copy_imm_list() == nullptr ||
+         full_layer_indices_.empty())) {
+        return false;
+    }
+#else
+    if (kv_offload_enabled_) return false;
+#endif
 
     try {
         const size_t max_inter = static_cast<size_t>(
@@ -2047,40 +2123,34 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
         };
 
+        Session::DecodeGraphHostBlock* host_block = nullptr;
         bf16* host_hidden = nullptr;
-        struct HostHiddenGuard {
+        struct HostBlockGuard {
             Context& ctx;
-            bf16*& ptr;
+            Session::DecodeGraphHostBlock*& ptr;
             bool active = true;
-            ~HostHiddenGuard() {
+            ~HostBlockGuard() {
                 if (active && ptr) {
                     ctx.free_host(ptr);
                     ptr = nullptr;
                 }
             }
-        } host_hidden_guard{ctx, host_hidden, true};
+        } host_block_guard{ctx, host_block, true};
+
+        const size_t header_bytes = (sizeof(Session::DecodeGraphHostBlock) + 63u) & ~size_t(63u);
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const size_t host_bytes = header_bytes + (embed_host_.valid() ? row_bytes : 0u);
+        host_block = static_cast<Session::DecodeGraphHostBlock*>(ctx.alloc_host(host_bytes));
+        new (host_block) Session::DecodeGraphHostBlock{};
+        if (embed_host_.valid()) {
+            host_hidden = reinterpret_cast<bf16*>(
+                reinterpret_cast<uint8_t*>(host_block) + header_bytes);
+        }
 
         aurex::TensorId tHidden;
         if (embed_host_.valid()) {
             tHidden = gb.bind_external(
                 aurex::TensorView::make_2d(hidden_dev, 1, H, aurex::DType::BF16));
-#if defined(AILA_HAS_LEVEL_ZERO)
-            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-            host_hidden = static_cast<bf16*>(ctx.alloc_host(row_bytes));
-            gb.custom_l0_node(
-                {}, {tHidden},
-                [host_hidden, row_bytes](
-                    ze_command_list_handle_t cmd_list,
-                    const std::vector<void*>&,
-                    const std::vector<void*>& outs) {
-                    const ze_result_t r = zeCommandListAppendMemoryCopy(
-                        cmd_list, outs[0], host_hidden, row_bytes, nullptr, 0, nullptr);
-                    if (r != ZE_RESULT_SUCCESS) {
-                        throw std::runtime_error("EnsureDecodeGraph: host_embed_h2d L0 memcpy failed");
-                    }
-                },
-                "host_embed_h2d");
-#endif
         } else {
             auto tTokenId = gb.bind_external(
                 aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
@@ -2090,6 +2160,60 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         }
         auto tNormed = gb.rmsnorm_bf16(tHidden, tInitNorm, cfg_.rms_norm_eps);
 
+#if defined(AILA_HAS_LEVEL_ZERO)
+        ze_event_pool_handle_t kv_event_pool = nullptr;
+        std::vector<ze_event_handle_t> kv_pref_done;
+        std::vector<ze_event_handle_t> kv_written;
+        ze_event_handle_t kv_all_wb_done = nullptr;
+        struct KvEventsGuard {
+            ze_event_pool_handle_t& pool;
+            std::vector<ze_event_handle_t>& pref;
+            std::vector<ze_event_handle_t>& written;
+            ze_event_handle_t& all_wb;
+            bool active = true;
+            ~KvEventsGuard() {
+                if (!active) return;
+                if (all_wb) { (void)zeEventDestroy(all_wb); all_wb = nullptr; }
+                for (auto e : pref) { if (e) (void)zeEventDestroy(e); }
+                pref.clear();
+                for (auto e : written) { if (e) (void)zeEventDestroy(e); }
+                written.clear();
+                if (pool) { (void)zeEventPoolDestroy(pool); pool = nullptr; }
+            }
+        } kv_events_guard{kv_event_pool, kv_pref_done, kv_written, kv_all_wb_done, true};
+
+        if (use_kv_offload) {
+            const size_t n_full = full_layer_indices_.size();
+            ze_device_handle_t ze_dev = aurex_ctx->ze_device();
+            ze_event_pool_desc_t ep_desc{
+                ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr,
+                ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
+                static_cast<uint32_t>(n_full * 2 + 1)};
+            if (zeEventPoolCreate(aurex_ctx->ze_context(), &ep_desc, 1, &ze_dev, &kv_event_pool) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: zeEventPoolCreate(kv_offload) failed");
+            }
+            auto make_ev = [&](uint32_t idx) -> ze_event_handle_t {
+                ze_event_desc_t ed{
+                    ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, idx,
+                    ZE_EVENT_SCOPE_FLAG_DEVICE | ZE_EVENT_SCOPE_FLAG_HOST,
+                    ZE_EVENT_SCOPE_FLAG_DEVICE | ZE_EVENT_SCOPE_FLAG_HOST};
+                ze_event_handle_t ev = nullptr;
+                if (zeEventCreate(kv_event_pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("EnsureDecodeGraph: zeEventCreate(kv_offload) failed");
+                }
+                return ev;
+            };
+            kv_pref_done.reserve(n_full);
+            kv_written.reserve(n_full);
+            for (size_t i = 0; i < n_full; ++i) {
+                kv_pref_done.push_back(make_ev(static_cast<uint32_t>(i)));
+                kv_written.push_back(make_ev(static_cast<uint32_t>(n_full + i)));
+            }
+            kv_all_wb_done = make_ev(static_cast<uint32_t>(n_full * 2));
+        }
+#endif
+
+        size_t full_ordinal = 0;
         for (const auto& plan : decoderPlan_->layers) {
             auto& layer = *plan.layer;
             auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
@@ -2121,16 +2245,36 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                     linear_q_heads_, linear_kv_heads_, cfg_.rms_norm_eps);
                 tMixerOut = record_proj(layer.linear_o_proj, layer.linear_o_weight_jm, tLinOut);
             } else {
+                const bool staged_kv = kv_offload_enabled_ && cache.kv_on_host;
+                const int slot = static_cast<int>(full_ordinal & 1u);
+                void* k_ptr = staged_kv ? kv_stage_[slot].k.data() : cache.k.data();
+                void* v_ptr = staged_kv ? kv_stage_[slot].v.data() : cache.v.data();
                 auto tKCache = gb.bind_external(aurex::TensorView::make_3d(
-                    cache.k.data(), full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
+                    k_ptr, full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
                 auto tVCache = gb.bind_external(aurex::TensorView::make_3d(
-                    cache.v.data(), full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
+                    v_ptr, full_kv_heads_, cap, full_head_dim_, aurex::DType::BF16));
                 auto tQNorm = gb.bind_external(aurex::TensorView::make_1d(
                     layer.q_norm_weight->data(), full_head_dim_, aurex::DType::BF16));
                 auto tKNorm = gb.bind_external(aurex::TensorView::make_1d(
                     layer.k_norm_weight->data(), full_head_dim_, aurex::DType::BF16));
 
                 auto tFullQkv = record_proj(layer.qkv_proj, layer.qkv_weight_jm, tNormed);
+#if defined(AILA_HAS_LEVEL_ZERO)
+                if (staged_kv) {
+                    ze_event_handle_t wait_ev = kv_pref_done[full_ordinal];
+                    gb.custom_l0_node(
+                        {tFullQkv}, {tKCache, tVCache},
+                        [wait_ev](ze_command_list_handle_t cmd_list,
+                                  const std::vector<void*>&,
+                                  const std::vector<void*>&) {
+                            ze_event_handle_t ev = wait_ev;
+                            if (zeCommandListAppendWaitOnEvents(cmd_list, 1, &ev) != ZE_RESULT_SUCCESS) {
+                                throw std::runtime_error("EnsureDecodeGraph: WaitOnEvents(kv_prefetch) failed");
+                            }
+                        },
+                        "kv_offload_wait_prefetch");
+                }
+#endif
                 auto tGate = gb.alloc_virtual_2d(1, full_q_dim_, aurex::DType::BF16);
                 auto tQ = gb.decode_prepare_qgkv_partial_bf16_ctrl(
                     tFullQkv, tQNorm, tKNorm, tKCache, tVCache, tGate,
@@ -2138,8 +2282,24 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                     cfg_.rope.rope_theta, cfg_.rms_norm_eps);
                 auto tAttn = gb.sdpa_decode_bf16_ctrl(
                     tQ, tKCache, tVCache, full_q_heads_, full_kv_heads_, cap, 0.0f);
+#if defined(AILA_HAS_LEVEL_ZERO)
+                if (staged_kv) {
+                    ze_event_handle_t sig_ev = kv_written[full_ordinal];
+                    gb.custom_l0_node(
+                        {tAttn}, {tKCache, tVCache},
+                        [sig_ev](ze_command_list_handle_t cmd_list,
+                                 const std::vector<void*>&,
+                                 const std::vector<void*>&) {
+                            if (zeCommandListAppendSignalEvent(cmd_list, sig_ev) != ZE_RESULT_SUCCESS) {
+                                throw std::runtime_error("EnsureDecodeGraph: SignalEvent(kv_written) failed");
+                            }
+                        },
+                        "kv_offload_signal_written");
+                }
+#endif
                 auto tGated = gb.sigmoid_mul_bf16(tAttn, tGate, tAttn);
                 tMixerOut = record_proj(layer.o_proj, layer.o_weight_jm, tGated);
+                ++full_ordinal;
             }
 
             tNormed = gb.fused_add_rmsnorm_bf16(
@@ -2202,11 +2362,61 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             gb.gemv_bf16(tLmW, tNormed, tLogits);
         }
 
+        const bool has_argmax = ops::record_esimd_argmax_l0(
+            ctx, gb, tLogits, cfg_.vocab_size, &host_block->argmax_out);
+
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+
+#if defined(AILA_HAS_LEVEL_ZERO)
+        ze_command_list_handle_t ctrl_cl = nullptr;
+        struct CtrlClGuard {
+            ze_command_list_handle_t& cl;
+            bool active = true;
+            ~CtrlClGuard() {
+                if (active && cl) {
+                    (void)zeCommandListDestroy(cl);
+                    cl = nullptr;
+                }
+            }
+        } ctrl_cl_guard{ctrl_cl, true};
+
+        if (exec.device_control_ptr() != nullptr) {
+            ze_command_list_desc_t cl_desc{
+                ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, aurex_ctx->compute_ordinal(), 0};
+            if (zeCommandListCreate(aurex_ctx->ze_context(), aurex_ctx->ze_device(),
+                                    &cl_desc, &ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: zeCommandListCreate(ctrl) failed");
+            }
+            if (zeCommandListAppendMemoryCopy(ctrl_cl, exec.device_control_ptr(), &host_block->ctrl,
+                                              sizeof(aurex::GraphControl), nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: ctrl H2D append failed");
+            }
+            if (embed_host_.valid()) {
+                if (zeCommandListAppendMemoryCopy(ctrl_cl, hidden_dev, host_hidden,
+                                                  row_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("EnsureDecodeGraph: host_embed H2D append failed");
+                }
+            } else if (token_id_dev != nullptr) {
+                if (zeCommandListAppendMemoryCopy(ctrl_cl, token_id_dev, &host_block->token_id,
+                                                  sizeof(int32_t), nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("EnsureDecodeGraph: token_id H2D append failed");
+                }
+            }
+            if (zeCommandListAppendBarrier(ctrl_cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: ctrl barrier append failed");
+            }
+            if (zeCommandListClose(ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: zeCommandListClose(ctrl) failed");
+            }
+        }
+#endif
+
         const auto& st = exec.stats();
-        AILA_LOG_INFO("[Qwen3.5] Compiled Aurex decode graph (%s%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
+        AILA_LOG_INFO("[Qwen3.5] Compiled Aurex decode graph (%s%s%s%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
                       is_nf4_ ? "nf4" : "bf16",
                       lm_head_q8_enabled_ ? "+q8head" : "",
+                      kv_offload_enabled_ ? "+kvoffload" : "",
+                      has_argmax ? "+argmax" : "",
                       st.recorded_ops, st.lowered_kernels,
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
@@ -2214,11 +2424,24 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         session.decodeGraphArena_ = std::move(arena);
         session.graphTokenIdDev_ = token_id_dev;
         session.graphHiddenDev_ = hidden_dev;
+        session.graphHostBlock_ = host_block;
         session.graphHostHidden_ = host_hidden;
+        session.graphHasArgmax_ = has_argmax;
+        session.graphNeedsSyclSync_ = true;
         session.graphLogitsPtr_ = buf_.decode_logits.data();
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+#if defined(AILA_HAS_LEVEL_ZERO)
+        session.graphCtrlCmdList_ = ctrl_cl;
+        ctrl_cl_guard.active = false;
+        session.graphUsesKvOffload_ = use_kv_offload;
+        session.graphKvEventPool_ = kv_event_pool;
+        session.graphKvPrefetchDone_ = std::move(kv_pref_done);
+        session.graphKvWritten_ = std::move(kv_written);
+        session.graphKvAllWritebackDone_ = kv_all_wb_done;
+        kv_events_guard.active = false;
+#endif
         session.graphTrackedDeviceBytes_ = tracked_bytes;
-        host_hidden_guard.active = false;
+        host_block_guard.active = false;
         budget_guard.active = false;
         return true;
     } catch (const std::exception& e) {
@@ -2880,17 +3103,20 @@ Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, 
 }
 
 Tensor& Qwen35HybridBackend::Forward(
-    Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, true);
+    Context& ctx, Session& session, const int* token_ids_device, int seq_len,
+    const int* host_token_ids) {
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, host_token_ids);
 }
 
 Tensor& Qwen35HybridBackend::ForwardLegacyLogits(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, false);
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, false, nullptr);
 }
 
 Tensor& Qwen35HybridBackend::ForwardImpl(
-    Context& ctx, Session& session, const int* token_ids_device, int seq_len, bool lastTokenOnly) {
+    Context& ctx, Session& session, const int* token_ids_device, int seq_len, bool lastTokenOnly,
+    const int* host_token_ids) {
+    ctx.clear_precomputed_argmax();
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -2917,7 +3143,8 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             Tensor* result = nullptr;
             for (int off = 0; off < seq_len; off += max_slice) {
                 const int step = std::min(max_slice, seq_len - off);
-                result = &ForwardImpl(ctx, session, token_ids_device + off, step, lastTokenOnly);
+                result = &ForwardImpl(ctx, session, token_ids_device + off, step, lastTokenOnly,
+                                      host_token_ids ? (host_token_ids + off) : nullptr);
             }
             return *result;
         }
@@ -2936,34 +3163,173 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         ctrl.step = start_pos;
         ctrl.seq_len = cached_len;
         ctrl.slots[0] = conv_head;
-        if (embed_host_.valid() && session.graphHostHidden_ != nullptr) {
-            // Drain any pending SYCL work (e.g. previous step's device argmax) while
-            // reading the 4-byte token id, stage the 10 KB embedding row into pinned
-            // host USM, and let the L0 Decode Graph DMA it directly without a SYCL sync.
+#if defined(AILA_HAS_LEVEL_ZERO)
+        if (session.graphCtrlCmdList_ != nullptr && session.graphHostBlock_ != nullptr) {
             int token_id = 0;
-            ctx.memcpy_d2h(&token_id, token_ids_device, sizeof(int));
-            const int64_t vocab_rows = embed_host_.shape[0];
-            if (token_id < 0 || token_id >= vocab_rows) {
-                throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(token_id) +
-                                         " outside host embedding table");
+            bool drained_sycl = false;
+            if (host_token_ids != nullptr) {
+                token_id = host_token_ids[0];
+                ctx.clear_cached_device_token();
+            } else if (!ctx.consume_cached_device_token(token_ids_device, &token_id)) {
+                ctx.memcpy_d2h(&token_id, token_ids_device, sizeof(int));
+                drained_sycl = true;
             }
-            const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
-            std::memcpy(session.graphHostHidden_,
-                        embed_host_.ptr + static_cast<size_t>(token_id) * row_bytes,
-                        row_bytes);
-            session.decodeGraph_->update_control(ctrl);
-            session.decodeGraph_->replay(/*sync=*/true);
-        } else {
+            if (session.graphNeedsSyclSync_) {
+                if (!drained_sycl) {
+                    ctx.synchronize();
+                }
+                if (kv_offload_enabled_) {
+                    WaitKvWritebacks();
+                }
+            }
+            if (embed_host_.valid()) {
+                const int64_t vocab_rows = embed_host_.shape[0];
+                if (token_id < 0 || token_id >= vocab_rows) {
+                    throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(token_id) +
+                                             " outside host embedding table");
+                }
+                const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+                std::memcpy(session.graphHostHidden_,
+                            embed_host_.ptr + static_cast<size_t>(token_id) * row_bytes,
+                            row_bytes);
+            } else {
+                if (token_id < 0 || token_id >= cfg_.vocab_size) {
+                    throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(token_id) +
+                                             " outside vocabulary");
+                }
+                session.graphHostBlock_->token_id = token_id;
+            }
+            session.graphHostBlock_->ctrl = ctrl;
+
+            ze_command_list_handle_t cls[2] = {
+                session.graphCtrlCmdList_,
+                session.decodeGraph_->native_command_list()
+            };
+            if (session.graphUsesKvOffload_) {
+                const size_t n_full = full_layer_indices_.size();
+                ze_command_list_handle_t copy_cl = session.graphAurexCtx_->ze_copy_imm_list();
+                auto ze_ok = [](ze_result_t r, const char* what) {
+                    if (r != ZE_RESULT_SUCCESS) {
+                        throw std::runtime_error(std::string("Qwen35HybridBackend: L0 kv_offload ") + what + " failed");
+                    }
+                };
+                for (size_t i = 0; i < n_full; ++i) {
+                    ze_ok(zeEventHostReset(session.graphKvPrefetchDone_[i]), "reset pref");
+                    ze_ok(zeEventHostReset(session.graphKvWritten_[i]), "reset written");
+                }
+                ze_ok(zeEventHostReset(session.graphKvAllWritebackDone_), "reset all_wb");
+
+                const size_t head_stride =
+                    static_cast<size_t>(session.Capacity()) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+                const size_t pref_bytes =
+                    static_cast<size_t>(start_pos) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+                const size_t wb_off = pref_bytes;
+                const size_t wb_bytes = static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+
+                auto enqueue_prefetch = [&](size_t fi) {
+                    const int slot = static_cast<int>(fi & 1u);
+                    const auto& plan = decoderPlan_->layers[static_cast<size_t>(full_layer_indices_[fi])];
+                    const auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                    if (pref_bytes > 0) {
+                        auto* dst_k = static_cast<uint8_t*>(kv_stage_[slot].k.data());
+                        auto* dst_v = static_cast<uint8_t*>(kv_stage_[slot].v.data());
+                        const auto* src_k = static_cast<const uint8_t*>(cache.host_k_pinned);
+                        const auto* src_v = static_cast<const uint8_t*>(cache.host_v_pinned);
+                        for (int h = 0; h < full_kv_heads_; ++h) {
+                            const size_t off = static_cast<size_t>(h) * head_stride;
+                            ze_ok(zeCommandListAppendMemoryCopy(
+                                      copy_cl, dst_k + off, src_k + off, pref_bytes, nullptr, 0, nullptr),
+                                  "prefetch K");
+                            ze_ok(zeCommandListAppendMemoryCopy(
+                                      copy_cl, dst_v + off, src_v + off, pref_bytes, nullptr, 0, nullptr),
+                                  "prefetch V");
+                        }
+                    }
+                    ze_ok(zeCommandListAppendBarrier(
+                              copy_cl, session.graphKvPrefetchDone_[fi], 0, nullptr),
+                          "prefetch signal");
+                };
+
+                // Prime both ping-pong KV slots on Main Copy Engine before kicking Compute Engine.
+                enqueue_prefetch(0);
+                if (n_full > 1) {
+                    enqueue_prefetch(1);
+                }
+
+                ze_ok(zeCommandQueueExecuteCommandLists(
+                          session.graphAurexCtx_->ze_compute_queue(), 2, cls, nullptr),
+                      "compute execute");
+
+                // Pipeline writeback of slot (fi&1) + prefetch of layer (fi+2) on Main Copy Engine.
+                for (size_t fi = 0; fi < n_full; ++fi) {
+                    const int slot = static_cast<int>(fi & 1u);
+                    const auto& plan = decoderPlan_->layers[static_cast<size_t>(full_layer_indices_[fi])];
+                    const auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                    ze_event_handle_t wait_written = session.graphKvWritten_[fi];
+                    ze_ok(zeCommandListAppendBarrier(copy_cl, nullptr, 1, &wait_written), "wait written");
+                    const auto* src_k = static_cast<const uint8_t*>(kv_stage_[slot].k.data());
+                    const auto* src_v = static_cast<const uint8_t*>(kv_stage_[slot].v.data());
+                    auto* dst_k = static_cast<uint8_t*>(cache.host_k_pinned);
+                    auto* dst_v = static_cast<uint8_t*>(cache.host_v_pinned);
+                    for (int h = 0; h < full_kv_heads_; ++h) {
+                        const size_t off = static_cast<size_t>(h) * head_stride + wb_off;
+                        ze_ok(zeCommandListAppendMemoryCopy(
+                                  copy_cl, dst_k + off, src_k + off, wb_bytes, nullptr, 0, nullptr),
+                              "writeback K");
+                        ze_ok(zeCommandListAppendMemoryCopy(
+                                  copy_cl, dst_v + off, src_v + off, wb_bytes, nullptr, 0, nullptr),
+                              "writeback V");
+                    }
+                    if (fi + 2 < n_full) {
+                        ze_ok(zeCommandListAppendBarrier(copy_cl, nullptr, 0, nullptr), "wb->pref barrier");
+                        enqueue_prefetch(fi + 2);
+                    }
+                    if (fi + 1 == n_full) {
+                        ze_ok(zeCommandListAppendBarrier(
+                                  copy_cl, session.graphKvAllWritebackDone_, 0, nullptr),
+                              "all_wb signal");
+                    }
+                }
+
+                ze_ok(zeCommandQueueSynchronize(session.graphAurexCtx_->ze_compute_queue(), UINT64_MAX),
+                      "compute sync");
+                ze_ok(zeEventHostSynchronize(session.graphKvAllWritebackDone_, UINT64_MAX),
+                      "all_wb sync");
+            } else {
+                const ze_result_t r_exec = zeCommandQueueExecuteCommandLists(
+                    session.graphAurexCtx_->ze_compute_queue(), 2, cls, nullptr);
+                if (r_exec != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("Qwen35HybridBackend: L0 decode graph execute failed");
+                }
+                const ze_result_t r_sync = zeCommandQueueSynchronize(
+                    session.graphAurexCtx_->ze_compute_queue(), UINT64_MAX);
+                if (r_sync != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("Qwen35HybridBackend: L0 decode graph sync failed");
+                }
+            }
+            session.graphNeedsSyclSync_ = false;
+            if (session.graphHasArgmax_) {
+                ctx.set_precomputed_argmax(
+                    buf_.decode_logits.data(), cfg_.vocab_size, session.graphHostBlock_->argmax_out);
+            }
+        } else
+#endif
+        {
             if (embed_host_.valid()) {
                 Tensor graphHiddenView = Tensor::view(
                     ctx, session.graphHiddenDev_, {1, static_cast<int64_t>(hidden_size_)}, aila::DType::bf16);
-                EmbedTokens(ctx, token_ids_device, 1, graphHiddenView);
+                EmbedTokens(ctx, token_ids_device, 1, graphHiddenView, host_token_ids);
             } else {
                 ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
             }
             ctx.synchronize();
             session.decodeGraph_->update_control(ctrl);
             session.decodeGraph_->replay(/*sync=*/true);
+            session.graphNeedsSyclSync_ = false;
+            if (session.graphHasArgmax_ && session.graphHostBlock_ != nullptr) {
+                ctx.set_precomputed_argmax(
+                    buf_.decode_logits.data(), cfg_.vocab_size, session.graphHostBlock_->argmax_out);
+            }
         }
 
         const int next_conv_head = (conv_head + 1) % (linear_conv_kernel_dim_ - 1);
@@ -2983,6 +3349,11 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             return lastTokenLogits_;
         }
         return buf_.decode_logits;
+    }
+
+    session.graphNeedsSyclSync_ = true;
+    if (seq_len != 1) {
+        ctx.clear_cached_device_token();
     }
 
     const bool s_profile_decode = policy_.q35_profile_decode;
@@ -3009,7 +3380,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
 
     time_stage(ProfileStage::EmbedNorm, [&] {
-        EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden);
+        EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden, host_token_ids);
         if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ == hidden_size_) {
             bf16* hidden_ptr = static_cast<bf16*>(buf_.hidden.data());
             for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
@@ -3105,9 +3476,6 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             ++full_ordinal;
         }
     }
-    if (kv_offload_enabled_) {
-        WaitKvWritebacks();
-    }
 
     int output_rows = 1;
     time_stage(ProfileStage::LmHead, [&] {
@@ -3131,6 +3499,11 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             ForwardLmHead(ctx, buf_.normed, buf_.logits, 1);
         }
     });
+    // Wait for the final layer's KV writeback after queuing lm_head so the
+    // copy overlaps with lm_head execution instead of introducing a GPU bubble.
+    if (kv_offload_enabled_) {
+        WaitKvWritebacks();
+    }
 
     if (profile_enabled) {
         StageProfileTotals& totals = profile_decode ? profile_->decode : profile_->prefill;
@@ -3241,37 +3614,67 @@ void Qwen35HybridBackend::CaptureSnapshot(
     // is introduced into normal execution.
     ctx.synchronize();
     auto& snapshots = session.snapshots_;
+    StateSnapshot recycled{};
+    bool has_recycled = false;
     if (session.boundedSnapshots_ && snapshots.find(nextLength) == snapshots.end() &&
         snapshots.size() >= session.maxSnapshots_) {
         const auto oldest = std::min_element(
             snapshots.begin(), snapshots.end(),
             [](const auto& left, const auto& right) { return left.first < right.first; });
+        recycled = std::move(oldest->second);
+        has_recycled = true;
         snapshots.erase(oldest);
     }
     // Evict before copying so snapshot payload never briefly exceeds its quota.
     auto& snapshot = snapshots[nextLength];
+    if (has_recycled) {
+        snapshot = std::move(recycled);
+    }
     try {
         snapshot.layers.resize(session.layerCaches_.size());
+        bool any_d2h = false;
         for (const auto& plan : decoderPlan_->layers) {
             if (plan.kind != LayerKind::DeltaNet) continue;
             const auto index = static_cast<size_t>(plan.cacheIndex);
             auto& cache = session.layerCaches_[index];
             if (cache.device_state_dirty) {
                 if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
-                    ctx.memcpy_d2h(cache.host_linear_state.data(), cache.linear_state.data(),
-                                   cache.host_linear_state.size() * sizeof(float));
+                    ctx.memcpy_d2h_async(cache.host_linear_state.data(), cache.linear_state.data(),
+                                         cache.host_linear_state.size() * sizeof(float));
+                    any_d2h = true;
                 }
                 if (!cache.host_linear_conv_state.empty() && cache.linear_conv_state.valid()) {
-                    ctx.memcpy_d2h(cache.host_linear_conv_state.data(), cache.linear_conv_state.data(),
-                                   cache.host_linear_conv_state.size() * sizeof(float));
+                    ctx.memcpy_d2h_async(cache.host_linear_conv_state.data(), cache.linear_conv_state.data(),
+                                         cache.host_linear_conv_state.size() * sizeof(float));
+                    any_d2h = true;
                 }
-                cache.device_state_dirty = false;
             }
-            snapshot.layers[index].linear_state_host = cache.host_linear_state;
-            snapshot.layers[index].linear_conv_state_host = cache.host_linear_conv_state;
+        }
+        if (any_d2h) {
+            ctx.synchronize();
+        }
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind != LayerKind::DeltaNet) continue;
+            const auto index = static_cast<size_t>(plan.cacheIndex);
+            auto& cache = session.layerCaches_[index];
+            cache.device_state_dirty = false;
+            auto& dst_state = snapshot.layers[index].linear_state_host;
+            dst_state.resize(cache.host_linear_state.size());
+            if (!cache.host_linear_state.empty()) {
+                std::memcpy(dst_state.data(), cache.host_linear_state.data(),
+                            cache.host_linear_state.size() * sizeof(float));
+            }
+            auto& dst_conv = snapshot.layers[index].linear_conv_state_host;
+            dst_conv.resize(cache.host_linear_conv_state.size());
+            if (!cache.host_linear_conv_state.empty()) {
+                std::memcpy(dst_conv.data(), cache.host_linear_conv_state.data(),
+                            cache.host_linear_conv_state.size() * sizeof(float));
+            }
             snapshot.layers[index].linear_conv_head = cache.linear_conv_head;
         }
     } catch (...) {
+        // Ensure any in-flight D2H into Session host mirrors has drained before unwinding.
+        try { ctx.synchronize(); } catch (...) {}
         // A partial snapshot must never become a valid rollback checkpoint.
         snapshots.erase(nextLength);
         throw;
@@ -3321,6 +3724,7 @@ void Qwen35HybridBackend::Reset(Session& session) {
         cache.device_state_dirty = false;
         cache.linear_conv_head = 0;
     }
+    session.graphNeedsSyclSync_ = true;
     session.currentLength_ = 0;
 }
 

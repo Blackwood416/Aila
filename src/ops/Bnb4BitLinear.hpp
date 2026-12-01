@@ -175,6 +175,12 @@ public:
                                                   Tensor& output,
                                                   int ff_dim,
                                                   int rows = 1);
+    static bool try_forward_prefill_gate_up_swiglu(Context& ctx,
+                                                   Bnb4BitLinear& fused_gate_up,
+                                                   Tensor& input,
+                                                   Tensor& output,
+                                                   int ff_dim,
+                                                   int rows);
 
     int in_features() const { return in_features_; }
     int out_features() const { return out_features_; }

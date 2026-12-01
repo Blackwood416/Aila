@@ -166,6 +166,11 @@ public:
 
     void free_device(void* ptr) {
         if (!ptr) return;
+        if (precomputed_argmax_.valid && precomputed_argmax_.logits_ptr == ptr) {
+            precomputed_argmax_.valid = false;
+        }
+        // Any device free could release a backing buffer containing cached_device_token_.dev_ptr.
+        cached_device_token_.valid = false;
         auto it = alloc_bytes_.find(ptr);
         aila::diagnostics::ExecutionFields fields;
         AllocationKind kind = AllocationKind::Device;
@@ -265,12 +270,56 @@ public:
     // workspace; surviving models rebind shared scratch before their next use.
     void release_execution_resources() {
         TraceScope stage(trace_, TraceStage::WorkspaceRelease);
+        clear_precomputed_argmax();
+        clear_cached_device_token();
         workspaces_.clear();
         aurex_ctx_.reset();
         free_device(scratchpad_);
         scratchpad_ = nullptr;
         scratchpad_capacity_ = 0;
         stage.Complete();
+    }
+
+    // Zero-allocation 1-shot handoff between native L0 Decode Graph in-graph argmax
+    // and downstream ops::argmax / next-step forward. Pure host scalars (0 bytes USM).
+    void set_precomputed_argmax(const void* logits_ptr, int vocab_size, int token_id) noexcept {
+        precomputed_argmax_ = {logits_ptr, vocab_size, token_id, logits_ptr != nullptr && vocab_size > 0};
+    }
+
+    bool consume_precomputed_argmax(const void* logits_ptr, int vocab_size, int* out_token_id) noexcept {
+        if (!precomputed_argmax_.valid ||
+            precomputed_argmax_.logits_ptr != logits_ptr ||
+            precomputed_argmax_.vocab_size != vocab_size) {
+            return false;
+        }
+        precomputed_argmax_.valid = false;
+        if (out_token_id) {
+            *out_token_id = precomputed_argmax_.token_id;
+        }
+        return true;
+    }
+
+    void clear_precomputed_argmax() noexcept {
+        precomputed_argmax_.valid = false;
+    }
+
+    void set_cached_device_token(const void* dev_ptr, int token_id) noexcept {
+        cached_device_token_ = {dev_ptr, token_id, dev_ptr != nullptr};
+    }
+
+    bool consume_cached_device_token(const void* dev_ptr, int* out_token_id) noexcept {
+        if (!cached_device_token_.valid || cached_device_token_.dev_ptr != dev_ptr) {
+            return false;
+        }
+        cached_device_token_.valid = false;
+        if (out_token_id) {
+            *out_token_id = cached_device_token_.token_id;
+        }
+        return true;
+    }
+
+    void clear_cached_device_token() noexcept {
+        cached_device_token_.valid = false;
     }
 
     // Decode has a dedicated primitive. Bound additional shape specializations
@@ -286,9 +335,13 @@ public:
 
     // Host -> Device copy (blocking, for synchronous operations)
     void memcpy_h2d(void* dst, const void* src, size_t bytes) {
+        clear_cached_device_token();
         TraceScope stage(trace_, TraceStage::CopyH2DWait);
         queue().memcpy(dst, src, bytes).wait_and_throw();
         async_errors_->Rethrow();
+        if (bytes == sizeof(int) && dst && src) {
+            set_cached_device_token(dst, *static_cast<const int*>(src));
+        }
         stage.Complete();
         CheckTrace();
     }
@@ -304,6 +357,7 @@ public:
 
     // Async Host -> Device copy (non-blocking, for pipeline)
     sycl::event memcpy_h2d_async(void* dst, const void* src, size_t bytes) {
+        clear_cached_device_token();
         return queue().memcpy(dst, src, bytes);  // No wait!
     }
 
@@ -392,6 +446,19 @@ private:
     std::shared_ptr<aurex::Context> aurex_ctx_;
     void* scratchpad_ = nullptr;
     size_t scratchpad_capacity_ = 0;
+    struct PrecomputedArgmax {
+        const void* logits_ptr = nullptr;
+        int vocab_size = 0;
+        int token_id = 0;
+        bool valid = false;
+    };
+    struct CachedDeviceToken {
+        const void* dev_ptr = nullptr;
+        int token_id = 0;
+        bool valid = false;
+    };
+    PrecomputedArgmax precomputed_argmax_{};
+    CachedDeviceToken cached_device_token_{};
 
     void* allocate(size_t bytes, bool host) {
         async_errors_->Rethrow();

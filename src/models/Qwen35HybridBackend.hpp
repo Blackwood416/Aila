@@ -94,12 +94,28 @@ public:
         // Zero-rebuild native Level Zero single-token decode graph (Aurex).
         // graphAurexCtx_ is declared before decodeGraphArena_ and decodeGraph_
         // so aurex::Context outlives both even if Context::release_execution_resources() runs first.
+        struct alignas(64) DecodeGraphHostBlock {
+            aurex::GraphControl ctrl{};
+            alignas(64) int32_t argmax_out = 0;
+            alignas(64) int32_t token_id = 0;
+        };
         std::shared_ptr<aurex::Context> graphAurexCtx_;
         std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
+#if defined(AILA_HAS_LEVEL_ZERO)
+        ze_command_list_handle_t graphCtrlCmdList_ = nullptr;
+        bool graphUsesKvOffload_ = false;
+        ze_event_pool_handle_t graphKvEventPool_ = nullptr;
+        std::vector<ze_event_handle_t> graphKvPrefetchDone_;
+        std::vector<ze_event_handle_t> graphKvWritten_;
+        ze_event_handle_t graphKvAllWritebackDone_ = nullptr;
+#endif
         int32_t* graphTokenIdDev_ = nullptr;
         bf16* graphHiddenDev_ = nullptr;
-        bf16* graphHostHidden_ = nullptr;
+        DecodeGraphHostBlock* graphHostBlock_ = nullptr;
+        bf16* graphHostHidden_ = nullptr; // offset inside graphHostBlock_ allocation when embed_host_.valid()
+        bool graphHasArgmax_ = false;
+        bool graphNeedsSyclSync_ = true;
         const void* graphLogitsPtr_ = nullptr;
         std::size_t graphTrackedDeviceBytes_ = 0;
         std::shared_ptr<sycl::queue> kvCopyQueue_;
@@ -131,7 +147,10 @@ public:
     // (which falls back to AILA_KV_QUANT) and the DeltaNet path.
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
     // Borrowed last-token row, consumed before another operation on the slot.
-    Tensor& Forward(Context& ctx, Session& session, const int* tokenIdsDevice, int count);
+    Tensor& Forward(Context& ctx, Session& session, const int* tokenIdsDevice, int count,
+                    const int* hostTokenIds = nullptr);
+    bool CanUseDecodeGraph(const Session& session) const;
+    bool PrepareDecodeGraph(Context& ctx, Session& session);
     bool SupportsDecodeBatch() const noexcept;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* tokenIdsDevice);
@@ -249,11 +268,10 @@ private:
     struct ProfileState;
 
     void BuildDecoderPlan();
-    bool CanUseDecodeGraph(const Session& session) const;
     bool EnsureDecodeGraph(Context& ctx, Session& session);
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
-                        int count, bool lastTokenOnly);
+                        int count, bool lastTokenOnly, const int* hostTokenIds = nullptr);
     std::unique_ptr<Session> CreateSessionImpl(Context& ctx, bool quantizedKv,
                                               bool boundedSnapshots, std::size_t maxSnapshots);
     Session& DefaultSession(Context& ctx);
@@ -266,7 +284,8 @@ private:
     void ensure_gdn_chunk_scratch(Context& ctx, int seq_len);
     void EnsureEmbedHostScratch(Context& ctx, int count);
     void ReleaseHostResources() noexcept;
-    void EmbedTokens(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
+    void EmbedTokens(Context& ctx, const int* token_ids_device, int count, Tensor& dst,
+                     const int* host_token_ids = nullptr);
     void ForwardLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
     void PrefetchFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int length);
     void WritebackFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int start_pos, int count);
