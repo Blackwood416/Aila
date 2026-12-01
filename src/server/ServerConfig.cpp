@@ -210,7 +210,11 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                 if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
                 return std::string("qwen3_nf4");
             }
-            if (detail) *detail = "Qwen3 dense BF16 has no shared-model server backend yet";
+            if (!spec.is_quantized()) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", bf16";
+                return std::string("qwen3_bf16");
+            }
+            if (detail) *detail = "unsupported quantized Qwen3 dense checkpoint";
             return std::nullopt;
         case ModelFamily::Qwen35Hybrid: {
             const bool nf4 = spec.is_bitsandbytes_4bit();
@@ -256,9 +260,9 @@ bool IsValidHost(std::string_view value) noexcept {
 }
 
 bool IsValidBackend(std::string_view value) noexcept {
-    return value == "qwen3_nf4" || value == "qwen35_nf4" || value == "qwen35_bf16" ||
-           value == "qwen4exp_nf4" || value == "qwen3_asr" || value == "qwen3_forced_aligner" ||
-           value == "qwen3_tts" || value == "yolo26";
+    return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
+           value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "qwen3_asr" ||
+           value == "qwen3_forced_aligner" || value == "qwen3_tts" || value == "yolo26";
 }
 
 bool IsValidKvType(std::string_view value) noexcept {
@@ -417,7 +421,7 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be qwen3_nf4, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                     "backend must be qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");

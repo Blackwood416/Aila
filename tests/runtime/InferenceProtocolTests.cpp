@@ -359,17 +359,21 @@ void TestModelCapabilities() {
     current.emplace_back("qwen4exp_nf4_bf16_kv");
     current.emplace_back("qwen4exp_nf4_int8_kv");
     current.emplace_back("vision_chat_v1");
+    current.emplace_back("qwen3_bf16_bf16_kv");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
+           wire::model_capability("qwen3_bf16", "bf16") == "qwen3_bf16_bf16_kv" &&
            wire::model_capability("qwen35_nf4", "bf16") == "qwen35_nf4_bf16_kv" &&
            wire::model_capability("qwen35_bf16", "bf16") == "qwen35_bf16_bf16_kv" &&
            wire::model_capability("qwen4exp_nf4", "bf16") == "qwen4exp_nf4_bf16_kv" &&
            wire::model_capability("qwen4exp_nf4", "int8") == "qwen4exp_nf4_int8_kv",
            "Backend capability mapping was incorrect");
-    Expect(wire::model_capability("qwen35_nf4", "fp8").empty() &&
+    Expect(wire::model_capability("qwen3_bf16", "fp8").empty() &&
+           wire::model_capability("qwen35_nf4", "fp8").empty() &&
            wire::model_capability("qwen35_bf16", "fp8").empty() &&
            wire::model_capability("qwen4exp_nf4", "fp8").empty() &&
            wire::model_capability("qwen3_nf4", "int8").empty() &&
+           wire::model_capability("qwen3_bf16", "int8").empty() &&
            wire::model_capability("qwen35_nf4", "int8").empty() &&
            wire::model_capability("qwen35_bf16", "int8").empty() &&
            wire::model_capability("qwen3_nf4", "BF16").empty() &&
@@ -388,7 +392,10 @@ void TestModelCapabilities() {
     Expect(!wire::negotiate({}, {"qwen4exp_nf4_bf16_kv"}, {}, withoutQwen4Exp, selected, error) &&
            error.code == wire::ErrorCode::UnsupportedCapability, "Worker without Qwen4Exp accepted a Qwen4Exp requirement");
     Success(wire::negotiate({}, {"qwen4exp_nf4_bf16_kv"}, {}, current, selected, error), error);
-    for (const char* backend : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+    Success(wire::negotiate({}, {"qwen3_bf16_bf16_kv"}, {}, current, selected, error), error);
+    Expect(!wire::negotiate({}, {"qwen3_bf16_bf16_kv"}, {}, nf4Only, selected, error) &&
+           error.code == wire::ErrorCode::UnsupportedCapability, "NF4 Worker accepted Qwen3 BF16 weights");
+    for (const char* backend : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
         auto command = Command(wire::Method::ModelLoad);
         command.backend = backend;
         Frame sent = Make(command);
@@ -750,7 +757,7 @@ void TestResponsesAndHandshake() {
     busy.session.contextLength = 10;
     Expect(!wire::make_response(busy, frame, error), "Busy session reported an exact length");
 
-    for (const char* backend : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+    for (const char* backend : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
         auto result = Result(wire::Method::ModelLoad);
         result.model.capabilities = {std::string(wire::model_capability(backend))};
         Success(wire::make_response(result, frame, error), error);

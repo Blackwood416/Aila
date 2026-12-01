@@ -99,7 +99,7 @@ std::unique_ptr<LegacyTextSession> LegacyTextSession::TryCreate(
     if ((!hybrid && spec.family != ModelFamily::Qwen3Dense) || spec.vision.enabled || spec.audio_token_id >= 0)
         return {};
     const bool nf4 = spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4";
-    if ((!nf4 && (!hybrid || spec.is_quantized())) ||
+    if ((!nf4 && spec.is_quantized()) ||
         (hybrid && !Flag(L"AILA_Q35_LINEAR_DELTA", true))) return {};
     const auto scopedKv = Environment(L"AILA_VLM_KV_QUANT");
     if (hybrid && scopedKv ? std::atoi(scopedKv->c_str()) != 0 : Flag(L"AILA_KV_QUANT")) return {};
@@ -112,7 +112,7 @@ std::unique_ptr<LegacyTextSession> LegacyTextSession::TryCreate(
         if (configured && std::atoi(configured->c_str()) > 0) chunk = static_cast<uint32_t>(std::atoi(configured->c_str()));
         if (Flag(L"AILA_Q35_PREFILL_TOKENWISE")) chunk = 1;
     }
-    const uint32_t backend = !hybrid ? AILA_INFERENCE_QWEN3_NF4
+    const uint32_t backend = !hybrid ? (nf4 ? AILA_INFERENCE_QWEN3_NF4 : AILA_INFERENCE_QWEN3_BF16)
         : nf4 ? AILA_INFERENCE_QWEN35_NF4 : AILA_INFERENCE_QWEN35_BF16;
     auto session = CreateLegacyTokenSession(runtimeDirectory, apiDirectory, modelDirectory, backend, static_cast<uint32_t>(capacity), source);
     logging::enqueue(source, 1, "[Inference] Legacy text ABI uses shared Model/Session/Request over IPC v2");

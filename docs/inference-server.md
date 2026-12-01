@@ -1,8 +1,8 @@
 # C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
-`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
+`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`。Worker 加载一份 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4 权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
-服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
+服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
 
 ## 构建与运行
 
@@ -53,7 +53,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
+| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
@@ -74,7 +74,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--mtp-max-context` | 32768 | MTP 追踪的最大上下文长度 |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
-| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
+| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
@@ -90,7 +90,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 可用 `--memory-sample-ms 100` 开启独立的运行时USM采样，默认0关闭，允许100–60000ms。启用后 `/health` 增加带状态、年龄和停止标记的 `runtime_memory` 缓存；HTTP线程不作内存RPC。busy/未初始化不表示零占用，查询失败停止采样并保留错误。字段和限制见 [运行时分配快照](runtime-memory.md)。
 
-`--decode-batch-size 2..4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。`qwen3_nf4`、`qwen35_nf4` 与 `qwen35_bf16` 在 `B=2..4` 下使用多行权重复用；`qwen4exp_nf4` 不支持原生连续合批，但配置合法的较大批上限不会在协议层被自动拒绝，调度器会逐行推进（`tools/server/start-qwen38.ps1` 默认选用 `--sessions 1 --decode-batch-size 1`）。Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；强制单行请配置 `--decode-batch-size 1`。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA 与分页 KV 不由本开关启用。
+`--decode-batch-size 2..4` 在启动时要求 Worker 的 `continuous_batching_v1` 能力；不支持、数值越界或未精确回显时启动失败。默认 `1` 保持旧配置帧，不要求该能力。`/health`、ready 消息和最终 report 的 `max_decode_batch_size` 回显配置上限，不表示实际批次大小。prefill 仍独立分块轮转，取消、输出背压、请求槽和资源额度保持各请求的边界。`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4` 与 `qwen35_bf16` 在 `B=2..4` 下使用多行权重复用；`qwen4exp_nf4` 不支持原生连续合批，但配置合法的较大批上限不会在协议层被自动拒绝，调度器会逐行推进（`tools/server/start-qwen38.ps1` 默认选用 `--sessions 1 --decode-batch-size 1`）。Qwen3 的 `AILA_PROFILE_Q3_DECODE=1`、Hybrid 的旧单序列诊断及 legacy linear 模式回退为单请求执行；强制单行请配置 `--decode-batch-size 1`。该选项属于服务配置，不是 HTTP 请求 JSON 字段；多 LoRA 与分页 KV 不由本开关启用。
 
 ## HTTP 接口
 

@@ -324,7 +324,8 @@ public:
         chat.maxNewTokens = this->options.maxNewTokens;
         chat.maxOutputBytes = this->options.maxOutputBytes;
         chat.defaultTemperature = this->options.defaultTemperature;
-        chat.family = this->options.backend == "qwen3_nf4" ? ModelFamily::Qwen3Dense
+        chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
+            ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp : ModelFamily::Qwen35Hybrid;
         persistentLoaded = this->options.persistentConfigLoaded;
         if (this->options.hasInitialSavedConfig) {
@@ -2572,6 +2573,7 @@ int RunHttpServer(const ServerOptions& options,
 
                     std::shared_ptr<host::InferenceModel> loadedModel;
                     if (options.backend == "qwen3_nf4") loadedModel = loadedClient->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
+                    else if (options.backend == "qwen3_bf16") loadedModel = loadedClient->LoadQwen3Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
                     else if (options.backend == "qwen35_nf4") loadedModel = loadedClient->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
                     else if (options.backend == "qwen35_bf16") loadedModel = loadedClient->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
                     else if (options.backend == "qwen4exp_nf4") loadedModel = loadedClient->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);

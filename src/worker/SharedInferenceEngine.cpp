@@ -34,6 +34,10 @@ public:
         const std::string& directory, InferenceModelOptions options) override {
         return Load(directory, options, inference::LoadedModel::LoadQwen3Nf4);
     }
+    std::shared_ptr<InferenceModel> LoadQwen3Bf16(
+        const std::string& directory, InferenceModelOptions options) override {
+        return Load(directory, options, inference::LoadedModel::LoadQwen3Bf16);
+    }
     std::shared_ptr<InferenceModel> LoadQwen35(
         const std::string& directory, InferenceModelOptions options) override {
         return Load(directory, options, inference::LoadedModel::LoadQwen35Nf4);

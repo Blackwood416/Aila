@@ -176,6 +176,10 @@ public:
     std::shared_ptr<InferenceModel> LoadQwen3(
         const std::string& modelDirectory, InferenceModelOptions options = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Explicit BF16 weights for Qwen3 dense; LoadQwen3 retains the NF4 default.
+    std::shared_ptr<InferenceModel> LoadQwen3Bf16(
+        const std::string& modelDirectory, InferenceModelOptions options = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Hybrid token sessions retain independent recurrent state and host
     // mirrors. The remote API has no rollback operation, so snapshots are off.
     std::shared_ptr<InferenceModel> LoadQwen35(

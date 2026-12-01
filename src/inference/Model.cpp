@@ -979,6 +979,13 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadQwen3Nf4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::Qwen3Dense);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadQwen3Bf16(
+    std::shared_ptr<DeviceRuntime> runtime,
+    const std::string& modelDirectory,
+    ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::Qwen3Dense, true);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::LoadQwen35Nf4(
     std::shared_ptr<DeviceRuntime> runtime,
     const std::string& modelDirectory,
@@ -1039,7 +1046,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     if (spec.family != family || (denseWeights ? spec.is_quantized() :
         (!spec.is_bitsandbytes_4bit() || spec.quantization.bnb_4bit_quant_type != "nf4"))) {
         throw Error(ErrorCode::UnsupportedModel,
-                    denseWeights ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                    denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                                           : "This shared-model loader requires unquantized Qwen3 BF16")
                     : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4"
                     : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4"
                            : "This shared-model loader requires Qwen3 NF4");
@@ -1121,8 +1129,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 if (textWeight && tensor.ndim() >= 2 && tensor.dtype() != aila::DType::bf16)
                     throw Error(ErrorCode::UnsupportedModel, "Shared dense text projections require BF16 weights: " + name);
             }
-            loaded->backend = std::make_unique<Qwen35HybridBackend>();
-        } else if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBackend>();
+        }
+        if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBackend>();
         else if (qwen4exp) loaded->backend = std::make_unique<Qwen4ExpBnb4Backend>();
         else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
@@ -1336,7 +1344,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 std::chrono::steady_clock::now() - warmup_start).count();
             if (failure.empty()) {
                 AILA_LOG_INFO("[Model Warmup] family=%s prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
-                              hybrid ? (denseWeights ? "qwen35_bf16" : "qwen35_nf4") : "qwen3_nf4",
+                              hybrid ? (denseWeights ? "qwen35_bf16" : "qwen35_nf4")
+                                     : (denseWeights ? "qwen3_bf16" : "qwen3_nf4"),
                               prefill_ms, decode_ms, total_ms);
             } else {
                 AILA_LOG_WARN("[Model Warmup] failed after %.1f ms: %s", total_ms, failure.c_str());
@@ -1349,7 +1358,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
 
 std::shared_ptr<SessionState> LoadedModel::CreateSession() {
     aila::ScopedLogDeferral deferLogs;
-    if (state->denseWeights || state->spec.family == ModelFamily::Qwen35Hybrid) {
+    if (state->spec.family == ModelFamily::Qwen35Hybrid) {
         auto backend = std::make_unique<detail::ModelSessionBackend<Qwen35HybridBackend>>(state);
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));

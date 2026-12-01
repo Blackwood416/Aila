@@ -134,13 +134,27 @@ void TestServerConfigAndEnv() {
     const auto catalog = EnvCatalogToJson();
     Expect(catalog.isArray() && catalog.size() >= 70, "EnvCatalog must contain full catalog");
     bool foundSycl = false;
+    bool foundQ3Graph = false;
+    bool foundQ35Graph = false;
+    bool foundDead = false;
     for (const auto& item : catalog) {
-        if (item["key"].asString() == "SYCL_CACHE_PERSISTENT") {
+        const std::string key = item["key"].asString();
+        if (key == "SYCL_CACHE_PERSISTENT") {
             Expect(item["scrubbed"].asBool(), "SYCL_CACHE_PERSISTENT must be marked scrubbed");
             foundSycl = true;
         }
+        if (key == "AILA_Q3_DECODE_GRAPH") foundQ3Graph = true;
+        if (key == "AILA_Q35_DECODE_GRAPH") foundQ35Graph = true;
+        if (key == "AILA_DIFFUSION_STEPS" || key == "AILA_DG_MOE_GPU" ||
+            key == "AILA_LORA_DIR" || key == "AILA_TTS_STREAM_BATCH" ||
+            key == "AILA_DECODE_CHUNK_SIZE" || key == "AILA_CHAT_TEMPLATE" ||
+            key == "AILA_DEBUG_PROMPT_TEXT") {
+            foundDead = true;
+        }
     }
     Expect(foundSycl, "SYCL_CACHE_PERSISTENT missing from EnvCatalog");
+    Expect(foundQ3Graph && foundQ35Graph, "Decode graph toggles missing from EnvCatalog");
+    Expect(!foundDead, "Dead/CLI-only or unsupported-backend keys must not remain in EnvCatalog");
 
     // Precedence & passthrough test using unique test variable names.
     _wputenv_s(L"AILA_TEST_V4_OS", L"from_os");
@@ -429,6 +443,14 @@ void TestModelSpecBackendInference() {
     })");
     Expect(InferServerBackendFromModelDir(q3Nf4) == std::optional<std::string>("qwen3_nf4"),
            "Qwen3 NF4 should infer qwen3_nf4");
+
+    const auto q3Bf16 = writeJson("q3_bf16", "config.json", R"({
+        "model_type": "qwen3",
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(InferServerBackendFromModelDir(q3Bf16) == std::optional<std::string>("qwen3_bf16"),
+           "Qwen3 BF16 should infer qwen3_bf16");
+    Expect(IsValidBackend("qwen3_bf16"), "qwen3_bf16 must be a valid server backend");
 
     const auto asr = writeJson("asr", "config.json", R"({"model_type": "qwen3_asr"})");
     Expect(InferServerBackendFromModelDir(asr) == std::optional<std::string>("qwen3_asr"),

@@ -1,6 +1,6 @@
 # 异步 token C ABI
 
-`include/aila_inference.h` 提供独立的 `AilaInference.dll` 接口。它通过已有 IPC v2 Client 启动隔离的 Worker，支持 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 的 Model、Session 和异步 Request。旧 `aila_api.h` / `AilaShared.dll` 保持原有入口，并可显式启用 [共享文本适配层](legacy-text-adapter.md)。
+`include/aila_inference.h` 提供独立的 `AilaInference.dll` 接口。它通过已有 IPC v2 Client 启动隔离的 Worker，支持 Qwen3 NF4/BF16（`AILA_INFERENCE_QWEN3_NF4` / `AILA_INFERENCE_QWEN3_BF16`）、Qwen3.5 Hybrid NF4/BF16（`AILA_INFERENCE_QWEN35_NF4` / `AILA_INFERENCE_QWEN35_BF16`）与 Qwen4Exp NF4（`AILA_INFERENCE_QWEN4EXP_NF4`）的 Model、Session 和异步 Request。旧 `aila_api.h` / `AilaShared.dll` 保持原有入口，并可显式启用 [共享文本适配层](legacy-text-adapter.md)。
 
 新 DLL 使用普通 C++ 编译，不链接 AilaLib、SYCL 或 oneDNN。宿主只依赖 Windows 与 C++ runtime。公开头文件可由 C99/C++17 使用；Windows x64 的布局和未修饰 C 符号已由独立 C 翻译单元与 Python ctypes 验证。
 

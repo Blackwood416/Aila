@@ -1227,6 +1227,11 @@ std::shared_ptr<InferenceModel> InferenceClient::LoadQwen3(
     return LoadModel("qwen3_nf4", directory, options, timeout);
 }
 
+std::shared_ptr<InferenceModel> InferenceClient::LoadQwen3Bf16(
+    const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
+    return LoadModel("qwen3_bf16", directory, options, timeout);
+}
+
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen35(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
     return LoadModel("qwen35_nf4", directory, options, timeout);

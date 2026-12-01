@@ -175,7 +175,7 @@ public:
                  std::string fixtureDirectory = {})
         : backend(std::move(selectedBackend)), limits(options.limits),
           modelDirectory(fixtureDirectory.empty() ?
-              (backend == "qwen3_nf4" ? "fake-pipe-model" : "fake-pipe-hybrid-model") : std::move(fixtureDirectory)) {
+              ((backend == "qwen3_nf4" || backend == "qwen3_bf16") ? "fake-pipe-model" : "fake-pipe-hybrid-model") : std::move(fixtureDirectory)) {
         const fs::path executable = fs::absolute(fs::path(AILA_FAKE_INFERENCE_WORKER_PATH)).lexically_normal();
         Expect(fs::is_regular_file(executable), "Fake inference Worker executable is missing");
         client = host::InferenceClient::Start(executable.parent_path(), executable, AILA_BUILD_ID, std::move(options));
@@ -185,7 +185,7 @@ public:
         Expect(model->Epoch() == client->Snapshot().epoch && wire::valid_epoch(model->Epoch()),
                "Model was not bound to the negotiated epoch");
         const auto& capabilities = model->Info().capabilities;
-        for (const char* candidate : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+        for (const char* candidate : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
             const bool advertised = std::find(capabilities.begin(), capabilities.end(), wire::model_capability(candidate)) != capabilities.end();
             Expect(advertised == (backend == candidate), "Loaded model capabilities do not match the selected backend");
         }
@@ -201,6 +201,7 @@ public:
         options.maxSessions = limits.maxSessions;
         options.maxSessionCacheBytes = limits.maxSessionCacheBytes;
         if (backend == "qwen3_nf4") return client->LoadQwen3(modelDirectory, options, 3s);
+        if (backend == "qwen3_bf16") return client->LoadQwen3Bf16(modelDirectory, options, 3s);
         if (backend == "qwen35_nf4") return client->LoadQwen35(modelDirectory, options, 3s);
         if (backend == "qwen35_bf16") return client->LoadQwen35Bf16(modelDirectory, options, 3s);
         return client->LoadQwen4Exp(modelDirectory, options, 3s);
@@ -298,7 +299,7 @@ void ExpectCompleted(const Captured& captured, const std::vector<int32_t>& expec
 }
 
 void TestPrefillOnlyReplay() {
-    for (const std::string backend : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+    for (const std::string backend : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
         Run run(ClientOptions(), backend);
         const auto a = run.model->CreateSession();
         const auto b = run.model->CreateSession();
@@ -356,7 +357,7 @@ void ConcurrentSessions(const std::string& backend) {
 }
 
 void TestSessionContext() {
-    for (const char* backend : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+    for (const char* backend : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
         Run run(ClientOptions(), backend);
         auto session = run.model->CreateSession(), reference = run.model->CreateSession();
         const std::vector<int32_t> prompt{21, 22, 23};

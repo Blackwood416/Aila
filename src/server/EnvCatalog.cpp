@@ -54,22 +54,10 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Init warmup: 0=skip, 1=force, -1=auto.", ""},
         {"AILA_INIT_WARMUP_ROWS", "General & Logging", "int", "16",
          "Row count of Qwen4Exp load-time warmup chunk.", ""},
-        {"AILA_DECODE_CHUNK_SIZE", "General & Logging", "int", "12",
-         "Non-streaming greedy decode chunk size (tokens per host sync).", ""},
-        {"AILA_STREAM_CHUNK_SIZE", "General & Logging", "int", "4",
-         "Streaming greedy decode chunk size.", ""},
-        {"AILA_THINKING_BUDGET", "General & Logging", "int", "-1",
-         "Thinking budget: -1=disabled, 0=no-think, >0=max reasoning tokens.", ""},
+        {"AILA_INIT_WARMUP_BATCH", "General & Logging", "int", "1",
+         "Decode batch size warmed up at model load (1..4).", ""},
         {"AILA_DEVICE_SAMPLING", "General & Logging", "bool", "1",
          "Allow GPU device-side sampling (0=force host fallback, 1=GPU).", ""},
-        {"AILA_CHAT_TEMPLATE", "General & Logging", "string", "",
-         "Raw Jinja chat template override.", ""},
-        {"AILA_CHAT_TEMPLATE_PATH", "General & Logging", "path", "",
-         "Path to a Jinja chat template override file.", ""},
-        {"AILA_MODEL_DIR", "General & Logging", "path", "",
-         "Default model directory fallback.", ""},
-        {"AILA_LORA_DIR", "General & Logging", "path", "",
-         "Default LoRA adapter directory fallback.", ""},
 
         // 2. KV Quantization
         {"AILA_KV_QUANT", "KV Quantization", "bool", "0",
@@ -90,6 +78,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Minimum sequence length M to route dense NF4 projections to dequant+Aurex GEMM.", ""},
 
         // 4. Decode Attention
+        {"AILA_Q3_DECODE_GRAPH", "Decode Attention", "bool", "1",
+         "Enable native Level Zero Aurex decode graph for single-row Qwen3 NF4/BF16 decode.", ""},
         {"AILA_ATTN_DECODE_ROWS", "Decode Attention", "int", "1",
          "Merge eligible decode rows into batched attention launch (1=on, 0=per-row).", ""},
         {"AILA_ATTN_DECODE_WG", "Decode Attention", "int", "512",
@@ -103,6 +93,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Prefix sink tokens kept with decode window (-1=auto).", ""},
 
         // 5. Qwen3.5 Hybrid & Vision
+        {"AILA_Q35_DECODE_GRAPH", "Qwen3.5 Hybrid & Vision", "bool", "1",
+         "Enable native Level Zero Aurex decode graph for single-row Qwen3.5 Hybrid text decode.", ""},
         {"AILA_Q35_LINEAR_DELTA", "Qwen3.5 Hybrid & Vision", "bool", "1",
          "Use GPU DeltaNet recurrent path for Qwen3.5 linear attention.", ""},
         {"AILA_Q35_PREFILL_CHUNK", "Qwen3.5 Hybrid & Vision", "int", "512",
@@ -123,8 +115,6 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Override minimum vision pixels.", ""},
         {"AILA_Q35_VISION_MAX_PIXELS", "Qwen3.5 Hybrid & Vision", "int", "",
          "Override maximum vision pixels.", ""},
-        {"AILA_NO_MROPE", "Qwen3.5 Hybrid & Vision", "bool", "0",
-         "Disable multimodal rotary position IDs (debug/compatibility).", ""},
 
         // 6. Qwen3.8-Flash-Next
         {"AILA_Q4E_EXPERT_CACHE_MB", "Qwen3.8-Flash-Next", "int", "0",
@@ -171,7 +161,7 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         {"AILA_Q4E_MTP_MAX_CONTEXT", "Qwen3.8-Flash-Next", "int", "32768",
          "Max context length tracked by MTP before T1 fallback.", ""},
         {"AILA_Q4E_GDN_CHUNK_MODE", "Qwen3.8-Flash-Next", "int", "1",
-         "GDN prefill mode: 0=recurrent, 1=fused FP32 chunk_scan, 2=BF16 XMX.", ""},
+         "GDN prefill mode: 0=recurrent, 1=fused FP32 chunk_scan.", ""},
         {"AILA_Q4E_HOST_EMBED", "Qwen3.8-Flash-Next", "bool", "1",
          "Gather input embeddings from host RAM instead of 1.3 GB VRAM.", ""},
         {"AILA_Q4E_EMBED_LARGE_PAGES", "Qwen3.8-Flash-Next", "bool", "0",
@@ -180,23 +170,13 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Experimental whole-token SYCL command-graph capture for decode.",
          "Experimental flag; keep off unless benchmarking command graphs."},
 
-        // 7. ASR / TTS / YOLO / DiffusionGemma
-        {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
-         "Native bf16 GEMV kernel for TTS decode (0=oneDNN fallback).", ""},
-        {"AILA_TTS_STREAM_BATCH", "ASR / TTS / YOLO / DiffusionGemma", "int", "4",
-         "Audio frames per streaming TTS callback chunk.", ""},
-        {"AILA_REF_CACHE_DIR", "ASR / TTS / YOLO / DiffusionGemma", "path", "",
-         "Directory for persistent TTS speaker embedding cache (.ref.bin).", ""},
-        {"AILA_YOLO_DUMP_DIR", "ASR / TTS / YOLO / DiffusionGemma", "path", "",
+        // 7. ASR / TTS / YOLO
+        {"AILA_BF16_GEMV", "ASR / TTS / YOLO", "int", "1",
+         "Native BF16 GEMV kernel for BF16 linear decode & TTS (0=fallback).", ""},
+        {"AILA_YOLO_DUMP_DIR", "ASR / TTS / YOLO", "path", "",
          "Directory to dump YOLO debug visualizations and predictions.", ""},
-        {"AILA_DIFFUSION_STEPS", "ASR / TTS / YOLO / DiffusionGemma", "int", "25",
-         "Override DiffusionGemma denoising steps.", ""},
-        {"AILA_DG_RELEASE_VISION", "ASR / TTS / YOLO / DiffusionGemma", "bool", "0",
-         "Free DiffusionGemma vision tower weights after image encoding.", ""},
-        {"AILA_DG_MOE_BATCHED", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
-         "DiffusionGemma batched MoE transfer path.", ""},
-        {"AILA_DG_MOE_GPU", "ASR / TTS / YOLO / DiffusionGemma", "bool", "0",
-         "GPU-resident MoE output accumulation for DiffusionGemma.", ""},
+        {"AILA_NO_MROPE", "ASR / TTS / YOLO", "bool", "0",
+         "Disable multimodal rotary position IDs in ASR/Align media workers (debug/compatibility).", ""},
 
         // 8. Device & Runtime Passthrough
         {"ONEAPI_DEVICE_SELECTOR", "Device & Runtime Passthrough", "string", "",
@@ -225,13 +205,6 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "DANGEROUS: Setting 1 crashes bundled oneAPI runtime unless runtime bug is fixed (issue #4)."},
 
         // 9. Profiling & Debug
-        {"AILA_DEBUG_PROMPT_TEXT", "Profiling & Debug", "bool", "0",
-         "Log fully rendered prompt text before prefill.",
-         "May log sensitive prompt content; debug only."},
-        {"AILA_DEBUG_CHAT_TEMPLATE", "Profiling & Debug", "bool", "0",
-         "Log selected chat template source/version.", ""},
-        {"AILA_DEBUG_TOKEN_IDS", "Profiling & Debug", "bool", "0",
-         "Log token IDs during generation.", ""},
         {"AILA_SERVER_TOOL_DIAGNOSTICS", "Profiling & Debug", "bool", "0",
          "Log invalid tool-call blocks at WARN in AilaServer.", ""},
         {"AILA_SERVER_PREFIX_DIAG", "Profiling & Debug", "bool", "0",

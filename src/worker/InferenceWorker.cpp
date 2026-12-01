@@ -567,6 +567,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 try {
                     self->RequireReady();
                     if (backend == "qwen3_nf4") record->model = self->factory->LoadQwen3(directory, options);
+                    else if (backend == "qwen3_bf16") record->model = self->factory->LoadQwen3Bf16(directory, options);
                     else if (backend == "qwen35_nf4") record->model = self->factory->LoadQwen35(directory, options);
                     else if (backend == "qwen35_bf16") record->model = self->factory->LoadQwen35Bf16(directory, options);
                     else if (backend == "qwen4exp_nf4") record->model = self->factory->LoadQwen4Exp(directory, options);

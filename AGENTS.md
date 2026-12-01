@@ -102,7 +102,7 @@ Artifacts produced in `build-refactor-server/`:
 - 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
 
 ### Continuous Decode Batching & Aurex Decode Graphs
-- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
+- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
 - **Aurex Level Zero Decode Graphs**: Single-row text decode on `Qwen3Backend` (`AILA_Q3_DECODE_GRAPH=1`) and `Qwen35HybridBackend` (`AILA_Q35_DECODE_GRAPH=1`) captures the full layer stack into a closed native Level Zero Regular Command List (`aurex::ExecutableGraph`) with fixed-address `GraphControl` indirect replay and dedicated fixed-address `decode_logits`, automatically guarded against unsupported modes (quantized KV, decode window/sink, LoRA, multimodal/MRoPE).
 - **Multi-Row Decode Projections & LM Head**:
   - NF4: `Bnb4BitLinear::ForwardDecodeRows` routes standard packed NF4 projections through Aurex NF4 GEMV (`Aurex::aurex`) when packed weight / blocksize / K alignment checks pass, and uses Aila's `packed_nf4_decode_rows_bf16<2..4>` weight-reuse path for Qwen4Exp verification windows; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.

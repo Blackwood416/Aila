@@ -30,7 +30,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-MODEL_IDS = {"qwen3_nf4": "qwen3", "qwen35_nf4": "qwen3.5", "qwen35_bf16": "qwen3.5",
+MODEL_IDS = {"qwen3_nf4": "qwen3", "qwen3_bf16": "qwen3", "qwen35_nf4": "qwen3.5", "qwen35_bf16": "qwen3.5",
              "qwen4exp_nf4": "qwen4exp"}
 COMMON_CASES = (
     "health_models_parameters", "incremental_utf8_json_sse", "concurrent_1_2_4_fixed_seed",
@@ -181,7 +181,7 @@ def write_fake_tokenizer(directory, backend, tools=False):
         },
     })
     write_json(directory / "config.json", {
-        "model_type": "qwen3" if backend == "qwen3_nf4" else "qwen3_5", "vocab_size": 2048,
+        "model_type": "qwen3" if backend in ("qwen3_nf4", "qwen3_bf16") else "qwen3_5", "vocab_size": 2048,
     })
     manifest = {
         "kind": "AilaFakeInferenceWorker HTTP tool fixture" if tools else "AilaFakeInferenceWorker byte-BPE HTTP fixture",

@@ -335,7 +335,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_PLE_PREFETCH_MIN` | int | `1` | Minimum token count at which `Qwen4ExpPle::prefetch_gather_pages` issues batched Win32 `PrefetchVirtualMemory` calls over per-head PLE NF4 weight/absmax ranges. |
 | `AILA_Q4E_XMX_BUCKET_ROUTE` | bool | `true` | Bucket `(token, rank)` by expert once per layer in `O(count * top_k)` instead of rescanning routes per chunk. |
 | `AILA_Q4E_XMX_SINGLE_PLAN_COPY` | bool | `true` | Pack each XMX chunk's `bases + tokens + ranks + slots` into a disjoint slice of pinned host USM and upload in a single `memcpy`. |
-| `AILA_Q4E_GDN_CHUNK_MODE` | int | `1` | GDN prefill mode: `0` = recurrent, `1` = fused FP32 `chunk_scan` (`T = 16`), `2` = BF16 XMX products. |
+| `AILA_Q4E_GDN_CHUNK_MODE` | int | `1` | GDN prefill mode: `0` = recurrent, `1` = fused FP32 `chunk_scan` (`T = 16`). |
 | `AILA_QSA_HEADS_PER_WG` | int | `25` | QSA prefill attention kernel mode (`25` = 4 Q heads in registers + `vec4` KV loads + 1 barrier per 4-token block; `2` = 2-head fallback). |
 | `AILA_QSA_FAST_BLOCK_SCORES` | bool | `true` | Use 8-block sub-group shuffle kernel for QSA compressed-K block scoring. |
 | `AILA_QSA_SKIP_DENSE_SCORES` | bool | `true` | Skip QSA block scoring on wholly dense query tiles (`tile_max_blocks <= block_topk`). |

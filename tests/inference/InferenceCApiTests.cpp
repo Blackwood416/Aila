@@ -221,8 +221,10 @@ Reference CaptureReference(const Parameters& parameters) {
     settings.allocationLimits = wire::AllocationLimits{8ULL << 30, 16ULL << 20, 256ULL << 20};
     std::shared_ptr<host::InferenceModel> model;
     if (parameters.backend == AILA_INFERENCE_QWEN3_NF4) model = client->LoadQwen3(parameters.model, settings, 120s);
+    else if (parameters.backend == AILA_INFERENCE_QWEN3_BF16) model = client->LoadQwen3Bf16(parameters.model, settings, 120s);
     else if (parameters.backend == AILA_INFERENCE_QWEN35_NF4) model = client->LoadQwen35(parameters.model, settings, 120s);
-    else model = client->LoadQwen35Bf16(parameters.model, settings, 120s);
+    else if (parameters.backend == AILA_INFERENCE_QWEN35_BF16) model = client->LoadQwen35Bf16(parameters.model, settings, 120s);
+    else model = client->LoadQwen4Exp(parameters.model, settings, 120s);
     Reference reference;
     for (size_t index = 0; index < 4; ++index) {
         const auto session = model->CreateSession();
@@ -394,8 +396,10 @@ int main(int argc, char** argv) {
             else if (argument == "--backend") {
                 const std::string backend = argv[++i];
                 if (backend == "qwen3_nf4") parameters.backend = AILA_INFERENCE_QWEN3_NF4;
+                else if (backend == "qwen3_bf16") parameters.backend = AILA_INFERENCE_QWEN3_BF16;
                 else if (backend == "qwen35_nf4") parameters.backend = AILA_INFERENCE_QWEN35_NF4;
                 else if (backend == "qwen35_bf16") parameters.backend = AILA_INFERENCE_QWEN35_BF16;
+                else if (backend == "qwen4exp_nf4") parameters.backend = AILA_INFERENCE_QWEN4EXP_NF4;
                 else throw std::invalid_argument("Unknown backend");
             } else throw std::invalid_argument("Unknown argument");
         }

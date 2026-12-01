@@ -30,6 +30,11 @@ _Static_assert(sizeof(AilaInferenceSessionInfo) == 88, "Session info layout");
 _Static_assert(sizeof(AilaInferenceRequestInfo) == 1160, "Request info layout");
 _Static_assert(offsetof(AilaInferenceRequestOptions, stop_token_ids) == 80, "Pointer alignment");
 _Static_assert(offsetof(AilaInferenceEvent, progress) == 48, "Embedded progress offset");
+_Static_assert(AILA_INFERENCE_QWEN3_NF4 == 1, "Qwen3 NF4 backend value");
+_Static_assert(AILA_INFERENCE_QWEN35_NF4 == 2, "Qwen3.5 NF4 backend value");
+_Static_assert(AILA_INFERENCE_QWEN35_BF16 == 3, "Qwen3.5 BF16 backend value");
+_Static_assert(AILA_INFERENCE_QWEN4EXP_NF4 == 4, "Qwen4Exp NF4 backend value");
+_Static_assert(AILA_INFERENCE_QWEN3_BF16 == 5, "Qwen3 BF16 backend value");
 
 int aila_inference_c_header_checks(void) {
     struct ExtendedClient {

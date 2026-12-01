@@ -84,7 +84,9 @@ enum AilaInferenceRemoteError {
 enum AilaInferenceBackend {
     AILA_INFERENCE_QWEN3_NF4 = 1,
     AILA_INFERENCE_QWEN35_NF4 = 2,
-    AILA_INFERENCE_QWEN35_BF16 = 3
+    AILA_INFERENCE_QWEN35_BF16 = 3,
+    AILA_INFERENCE_QWEN4EXP_NF4 = 4,
+    AILA_INFERENCE_QWEN3_BF16 = 5
 };
 enum AilaInferenceRequestStatus {
     AILA_INFERENCE_QUEUED = 0,

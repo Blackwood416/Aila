@@ -25,7 +25,7 @@ Worker 在创建 GPU 资源前发送唯一 `kind=handshake, method=worker.hello,
 | --- | --- |
 | `epoch` | OS 生成的 128 位随机值，32 个小写十六进制字符；每次 Worker 启动重新生成 |
 | `supportedProtocols` | 首片为 `[2]`；表示当前启动模式支持的协议 |
-| `capabilities` | 实际可用的字符串集合；当前包含 `token_requests_v1`、`qwen3_nf4_bf16_kv`、`qwen35_nf4_bf16_kv`、`qwen35_bf16_bf16_kv`、`qwen4exp_nf4_bf16_kv`、`qwen4exp_nf4_int8_kv`、`session_lifecycle_v1`、`multi_inflight_v1`、`cumulative_ack_v1`、`domain_epoch_v1`、`allocation_limits_v1`、`thinking_budget_v1`、`session_context_v1`、`prefill_only_v1`、`thinking_budget_close_once_v1`、`host_sampling_v1`、`legacy_prefill_logits_v1`、`extended_generation_v1`、`extended_context_v1`、`worker_log_control_v1`、`runtime_memory_v1`、`continuous_batching_v1` |
+| `capabilities` | 实际可用的字符串集合；当前包含 `token_requests_v1`、`qwen3_nf4_bf16_kv`、`qwen3_bf16_bf16_kv`、`qwen35_nf4_bf16_kv`、`qwen35_bf16_bf16_kv`、`qwen4exp_nf4_bf16_kv`、`qwen4exp_nf4_int8_kv`、`session_lifecycle_v1`、`multi_inflight_v1`、`cumulative_ack_v1`、`domain_epoch_v1`、`allocation_limits_v1`、`thinking_budget_v1`、`session_context_v1`、`prefill_only_v1`、`thinking_budget_close_once_v1`、`host_sampling_v1`、`legacy_prefill_logits_v1`、`extended_generation_v1`、`extended_context_v1`、`worker_log_control_v1`、`runtime_memory_v1`、`continuous_batching_v1`、`vision_chat_v1` |
 | `hardLimits` | 本文准入表的上限；包含帧、对象、调度及传输限制 |
 
 宿主先保留原身份校验，再发送 `worker.configure`，携带 `epoch`、`requiredCapabilities` 和不超过 hardLimits 的 `limits`。Worker 返回选定的完整 limits 和 capabilities；宿主确认能力齐全、数值合法后进入 Ready。未知必需能力返回 `UnsupportedCapability`，超上限参数返回 `InvalidArgument`，不能悄悄改变请求中的限制。未配置时只允许 configure、worker.query 和 shutdown；configure 成功后不能再次修改域的限额。
@@ -45,7 +45,7 @@ Worker 在创建 GPU 资源前发送唯一 `kind=handshake, method=worker.hello,
 
 可选 `continuous_batching_v1` 只扩展 configure payload，不向 `Limits` 或 hello 的 hardLimits 增加字段。`max_decode_batch_size` 是可选 u32，缺省为 1；合法值为 1..4 且不超过配置的 `maxActiveRequests`。普通 Client 的默认 `maxDecodeBatchSize=1` 省略该字段，不要求新能力；显式大于 1 时自动加入 requiredCapabilities。缺能力的旧 peer 在发送 configure 前被拒绝，Worker 也拒绝没有对应 required capability 的扩展配置。成功响应必须精确回显批上限，省略解析为 1；宿主拒绝静默降级、提高或未请求的上限。配置在本 Worker 生命周期内固定，活动/在途请求、Session、cache、token 和传输额度不随之扩大。能力表示调度接口可用，不表示所有模型/诊断模式都具备原生合批路径；执行边界见 [连续 decode 合批](continuous-batching.md)。
 
-握手读取先使用现有有界 bootstrap 帧限制；configure 后按 v2 的较小限制读取。默认宿主必需能力保留原 Qwen3 集合，Hybrid、BF16 与 Qwen4Exp 是可选扩展：`LoadQwen35` / `LoadQwen35Bf16` / `LoadQwen4Exp` 分别检查 configure 结果含 `qwen35_nf4_bf16_kv` / `qwen35_bf16_bf16_kv` / `qwen4exp_nf4_bf16_kv`（或 `qwen4exp_nf4_int8_kv`），缺少时局部拒绝，不发送加载命令。当前仅 `qwen4exp_nf4` 支持 `kvType: "int8"`。configure 不能返回 hello 未声明的能力，model.load 的成功结果必须含所请求后端能力。能力协商不放宽 build ID 校验。当前不发布 FP8 KV、运行中 LoRA 替换、文本解码或 HTTP wire 能力；聊天与 HTTP 由宿主层完成。
+握手读取先使用现有有界 bootstrap 帧限制；configure 后按 v2 的较小限制读取。默认宿主必需能力保留原 Qwen3 NF4 集合，Qwen3 BF16、Hybrid 与 Qwen4Exp 是可选扩展：`LoadQwen3Bf16` / `LoadQwen35` / `LoadQwen35Bf16` / `LoadQwen4Exp` 分别检查 configure 结果含 `qwen3_bf16_bf16_kv` / `qwen35_nf4_bf16_kv` / `qwen35_bf16_bf16_kv` / `qwen4exp_nf4_bf16_kv`（或 `qwen4exp_nf4_int8_kv`），缺少时局部拒绝，不发送加载命令。当前仅 `qwen4exp_nf4` 支持 `kvType: "int8"`。configure 不能返回 hello 未声明的能力，model.load 的成功结果必须含所请求后端能力。能力协商不放宽 build ID 校验。当前不发布 FP8 KV、运行中 LoRA 替换、文本解码或 HTTP wire 能力；聊天与 HTTP 由宿主层完成。
 
 ## 3. 帧、关联与句柄标识
 
@@ -109,7 +109,7 @@ Scheduler 的 `Read(terminal)` 会归还其调度额度。IPC sender 读到 term
 | `worker.query` | 无 | `domainStatus`, Scheduler 的 accepting/stopping/faulted 和各额度计数，传输计数；不遍历所有请求输出 |
 | `worker.set_log_level` | `level: u32`，仅 0/1/2/3；需 `worker_log_control_v1` | `level`，精确回显已应用的 Worker 级别 |
 | `worker.memory_query` | 无；需 `runtime_memory_v1` | `state: "uninitialized" / "busy" / "ready"`，`memory: object/null`；仅ready时有本次账本 |
-| `model.load` | `backend: "qwen3_nf4" / "qwen35_nf4" / "qwen35_bf16" / "qwen4exp_nf4"`, `modelDirectory: string`, `kvType: "bf16" / "int8"`（仅 `qwen4exp_nf4` 支持 `"int8"`）, `maxSequenceLength: u32`, `maxSessions: u32`, `maxSessionCacheBytes: u64`；可选（需 `allocation_limits_v1`）：`allocationLimits: { maxDeviceBytes: u64, maxPinnedHostBytes: u64, maxSessionHostBytes: u64 }` | `modelId`, `vocabSize`, `maxSequenceLength`, `sessionReservationBytes`, 所加载后端的实际能力；携带 `allocationLimits` 时返回 `memory: { limits: { maxDeviceBytes, maxPinnedHostBytes, maxSessionHostBytes }, residentDeviceBytes: u64, sessionHostReservationBytes: u64 }` |
+| `model.load` | `backend: "qwen3_nf4" / "qwen3_bf16" / "qwen35_nf4" / "qwen35_bf16" / "qwen4exp_nf4"`, `modelDirectory: string`, `kvType: "bf16" / "int8"`（仅 `qwen4exp_nf4` 支持 `"int8"`）, `maxSequenceLength: u32`, `maxSessions: u32`, `maxSessionCacheBytes: u64`；可选（需 `allocation_limits_v1`）：`allocationLimits: { maxDeviceBytes: u64, maxPinnedHostBytes: u64, maxSessionHostBytes: u64 }` | `modelId`, `vocabSize`, `maxSequenceLength`, `sessionReservationBytes`, 所加载后端的实际能力；携带 `allocationLimits` 时返回 `memory: { limits: { maxDeviceBytes, maxPinnedHostBytes, maxSessionHostBytes }, residentDeviceBytes: u64, sessionHostReservationBytes: u64 }` |
 | `session.create` | `modelId` | `sessionId`, `modelId`, `capacity`, `cacheBytes`, `contextLength: 0` |
 | `session.query` | `sessionId` | `modelId`, `capacity`, `cacheBytes`, `busy`, `contextLength: u32/null`；Busy 时长度为 null，不能假称得到精确缓存前缀 |
 | `session.reset` | `sessionId`；需 `session_context_v1` | `sessionId`, `modelId`, `capacity`, `cacheBytes`, `busy: false`, `contextLength: 0` |

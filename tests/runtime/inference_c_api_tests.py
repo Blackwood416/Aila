@@ -231,7 +231,7 @@ class Run:
             if allocation:
                 model.allocation_limits_enabled = 1
                 model.max_device_bytes, model.max_pinned_host_bytes, model.max_session_host_bytes = 111111, 222222, 333333
-            directory = "E:/ABI-中文路径/" + (fixture or ("fake-pipe-model" if backend == 1 else "fake-pipe-hybrid-model"))
+            directory = "E:/ABI-中文路径/" + (fixture or ("fake-pipe-model" if backend in (1, 5) else "fake-pipe-hybrid-model"))
             api.call("model_load", self.client, backend, directory.encode("utf-8"), c.byref(model), 0, c.byref(handle))
             self.model = self.own("model", handle.value)
         except BaseException:
@@ -393,7 +393,7 @@ class CApiTests(unittest.TestCase):
         options.reserved[0], options.abi_version = 0, 99
         self.api.call("client_start_with_batching", runtime, executable, c.byref(options),
                       2, c.byref(handle), expect=ARG)
-        for backend, size in ((1, 1), (1, 2), (1, 4), (2, 2), (3, 4)):
+        for backend, size in ((1, 1), (1, 2), (1, 4), (2, 2), (3, 4), (4, 1), (5, 2)):
             with self.subTest(backend=backend, batch_size=size):
                     with Run(self.api, self.worker, backend=backend, batch_size=size) as run:
                         sessions = [run.session() for _ in range(4)]
@@ -467,7 +467,7 @@ class CApiTests(unittest.TestCase):
             self.assertEqual((first.peak_device_bytes, first.peak_pinned_host_bytes), (4096, 128))
 
     def test_02_three_backends_concurrent_continuation(self):
-        for backend in (1, 2, 3):
+        for backend in (1, 2, 3, 4, 5):
             with self.subTest(backend=backend), Run(self.api, self.worker, backend, allocation=True) as run:
                 info = output(ModelInfo)
                 self.api.call("model_info", run.model, c.byref(info))

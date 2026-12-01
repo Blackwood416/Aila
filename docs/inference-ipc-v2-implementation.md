@@ -1,10 +1,10 @@
 # IPC v2：共享推理的独立 Worker
 
-当前实现覆盖 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 与 Qwen4Exp NF4 的隔离 Worker token 推理。协议字段与生命周期契约见 [inference-ipc-v2.md](inference-ipc-v2.md)，HTTP/SSE 服务端说明见 [inference-server.md](inference-server.md)。
+当前实现覆盖 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16 与 Qwen4Exp NF4 的隔离 Worker token 推理。协议字段与生命周期契约见 [inference-ipc-v2.md](inference-ipc-v2.md)，HTTP/SSE 服务端说明见 [inference-server.md](inference-server.md)。
 
 ## 接入范围
 
-`--ffi-worker-v2` 启动模式与 `src/runtime/InferenceClient.hpp` 内部 C++ API 使用一个设备域、一个 Scheduler 和最多一个 Qwen3 NF4、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4（`qwen4exp_nf4`）模型，共享模型权重，最多创建四个独立 Session（Qwen3/Qwen3.5 为 BF16 KV，Qwen4Exp 支持 BF16/INT8 KV）。Hybrid 与 Qwen4Exp 各自持有 DeltaNet 递归矩阵、卷积历史及 host mirror；输入输出均为 token ID。各入口覆盖范围：C++ `InferenceClient` 与 `AilaServer.exe` 已接入全部 4 个后端；异步 C ABI（[async-c-api.md](async-c-api.md)）暴露 `qwen3_nf4`、`qwen35_nf4`、`qwen35_bf16`。
+`--ffi-worker-v2` 启动模式与 `src/runtime/InferenceClient.hpp` 内部 C++ API 使用一个设备域、一个 Scheduler 和最多一个 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16 或 Qwen4Exp NF4（`qwen4exp_nf4`）模型，共享模型权重，最多创建四个独立 Session（Qwen3/Qwen3.5 为 BF16 KV，Qwen4Exp 支持 BF16/INT8 KV）。Hybrid 与 Qwen4Exp 各自持有 DeltaNet 递归矩阵、卷积历史及 host mirror；输入输出均为 token ID（Qwen3.5 视觉会话额外通过 `session.vision_encode`/`session.vision_apply` 注入图像 embedding 与 3D MRoPE）。各入口覆盖范围：C++ `InferenceClient`、`AilaServer.exe` 与异步 C ABI（[async-c-api.md](async-c-api.md)）均已接入全部 5 个后端（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`）。
 
 旧 `--ffi-worker`、`WorkerProcess` 和公共 C ABI 默认继续使用 protocol 1；显式启用 `AILA_LEGACY_TEXT_V2=1` 后，[旧文本适配器](legacy-text-adapter.md) 通过独立异步 C ABI 接入 v2。v2 的 protocol 为 2，ABI 仍为 1。聊天模板、reasoning 和工具解析由宿主处理；IPC 仍仅传 token。请求级 [thinking budget](thinking-budget.md) 通过可选能力传递可信标记元数据；音视频和运行中 adapter 替换尚未迁移。
 
@@ -61,6 +61,7 @@ client->Shutdown();
 | 宿主入口 | `backend` | 权重 / KV | 模型能力 |
 | --- | --- | --- | --- |
 | `LoadQwen3` | `qwen3_nf4` | NF4 / BF16 | `qwen3_nf4_bf16_kv` |
+| `LoadQwen3Bf16` | `qwen3_bf16` | BF16 / BF16 | `qwen3_bf16_bf16_kv` |
 | `LoadQwen35` | `qwen35_nf4` | NF4 / BF16 | `qwen35_nf4_bf16_kv` |
 | `LoadQwen35Bf16` | `qwen35_bf16` | BF16 / BF16 | `qwen35_bf16_bf16_kv` |
 | `LoadQwen4Exp` | `qwen4exp_nf4` | NF4 / BF16 或 INT8 | `qwen4exp_nf4_bf16_kv` / `qwen4exp_nf4_int8_kv`（唯一支持 INT8 KV 的共享后端） |

@@ -312,6 +312,10 @@ public:
                                                    worker::InferenceModelOptions options) override {
         return Load(directory, options, false);
     }
+    std::shared_ptr<worker::InferenceModel> LoadQwen3Bf16(const std::string& directory,
+                                                       worker::InferenceModelOptions options) override {
+        return Load(directory, options, false);
+    }
     std::shared_ptr<worker::InferenceModel> LoadQwen35(const std::string& directory,
                                                     worker::InferenceModelOptions options) override {
         return Load(directory, options, true);

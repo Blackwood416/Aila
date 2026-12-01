@@ -53,7 +53,7 @@ struct Counters {
     Gate memory;
     std::atomic<bool> memoryInitialized{false}, memoryBusy{false};
     std::atomic<int> models{0}, sessions{0};
-    std::atomic<int> qwen3Loads{0}, qwen35Loads{0}, qwen35Bf16Loads{0}, qwen4ExpLoads{0};
+    std::atomic<int> qwen3Loads{0}, qwen3Bf16Loads{0}, qwen35Loads{0}, qwen35Bf16Loads{0}, qwen4ExpLoads{0};
     std::atomic<bool> failSession{false};
     std::atomic<bool> faultSession{false};
     std::atomic<bool> faultContext{false};
@@ -138,6 +138,11 @@ public:
     std::shared_ptr<aila::worker::InferenceModel> LoadQwen3(const std::string& directory,
                                                         aila::worker::InferenceModelOptions options) override {
         ++counters->qwen3Loads;
+        return Load(directory, options);
+    }
+    std::shared_ptr<aila::worker::InferenceModel> LoadQwen3Bf16(const std::string& directory,
+                                                            aila::worker::InferenceModelOptions options) override {
+        ++counters->qwen3Bf16Loads;
         return Load(directory, options);
     }
     std::shared_ptr<aila::worker::InferenceModel> LoadQwen35(const std::string& directory,
@@ -511,8 +516,8 @@ void TestBackendValidationAndLoadRecovery(const std::string& backend) {
         Expect(rejected.kind == wire::ResponseKind::Error &&
                rejected.errorCode == (invalidBackend ? wire::ErrorCode::UnsupportedModel : wire::ErrorCode::InvalidArgument),
                "unsupported backend or KV type was not rejected locally");
-        Expect(h.Query().accepting && h.counters->qwen3Loads == 0 && h.counters->qwen35Loads == 0 &&
-               h.counters->qwen35Bf16Loads == 0 && h.counters->qwen4ExpLoads == 0,
+        Expect(h.Query().accepting && h.counters->qwen3Loads == 0 && h.counters->qwen3Bf16Loads == 0 &&
+               h.counters->qwen35Loads == 0 && h.counters->qwen35Bf16Loads == 0 && h.counters->qwen4ExpLoads == 0,
                "invalid model options reached the factory or poisoned the Worker");
     }
     load.modelDirectory = "bad-model";
@@ -520,6 +525,7 @@ void TestBackendValidationAndLoadRecovery(const std::string& backend) {
     Expect(h.Query().accepting, "model configuration failure stopped the Worker");
     const auto model = h.Load();
     Expect(h.counters->qwen3Loads == (backend == "qwen3_nf4" ? 2 : 0) &&
+           h.counters->qwen3Bf16Loads == (backend == "qwen3_bf16" ? 2 : 0) &&
            h.counters->qwen35Loads == (backend == "qwen35_nf4" ? 2 : 0) &&
            h.counters->qwen35Bf16Loads == (backend == "qwen35_bf16" ? 2 : 0) &&
            h.counters->qwen4ExpLoads == (backend == "qwen4exp_nf4" ? 2 : 0),
@@ -901,7 +907,7 @@ void TestUnknownCommandAndLogLimitReduction() {
 
 int main() {
     try {
-        for (const char* backend : {"qwen3_nf4", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
+        for (const char* backend : {"qwen3_nf4", "qwen3_bf16", "qwen35_nf4", "qwen35_bf16", "qwen4exp_nf4"}) {
             TestConcurrentControlAndParentLifetime(backend);
             TestBackpressureAndRetainedReservations(backend);
             TestAdmissionRollbackAndStaleEpoch(backend);
