@@ -88,11 +88,17 @@ struct DiffusionChatParams {
     double presencePenalty = 0.0;
     double frequencyPenalty = 0.0;
     bool doSample = true;
+    uint64_t samplingSeed = 0;
+    bool useFixedSeed = false;
 };
 
 struct DiffusionChatResult {
     bool cancelled = false;
     uint64_t emittedChunks = 0;
+    bool hasStats = false;
+    uint32_t promptTokens = 0;
+    uint32_t generatedTokens = 0;
+    std::string finishReason;
 };
 
 // Pure-host audio / vision / base64 helpers (also covered by CPU unit tests).

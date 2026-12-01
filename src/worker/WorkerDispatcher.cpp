@@ -628,6 +628,39 @@ ipc::Frame WorkerDispatcher::dispatch_stream(
                 if (!parse_legacy_config(config_object, generation.config)) {
                     return error(request, AILA_ERR_INVALID_ARGUMENT, "streaming config is malformed");
                 }
+                if (method == TextGenerationMethod::GenerateMessagesStream) {
+                    simdjson::dom::element seed_el;
+                    simdjson::dom::element use_seed_el;
+                    const bool has_seed = config_object.at_key("sampling_seed").get(seed_el) == simdjson::SUCCESS;
+                    const bool has_use_seed = config_object.at_key("use_fixed_seed").get(use_seed_el) == simdjson::SUCCESS;
+                    if (has_seed || has_use_seed) {
+                        uint64_t seed_val = 0;
+                        int use_seed_val = 0;
+                        if (has_seed && seed_el.get_uint64().get(seed_val) != simdjson::SUCCESS) {
+                            return error(request, AILA_ERR_INVALID_ARGUMENT, "streaming sampling_seed is malformed");
+                        }
+                        if (has_use_seed && (!object_integer(config_object, "use_fixed_seed", use_seed_val) ||
+                                             (use_seed_val != 0 && use_seed_val != 1))) {
+                            return error(request, AILA_ERR_INVALID_ARGUMENT, "streaming use_fixed_seed is malformed");
+                        }
+                        generation.has_v2_config = true;
+                        generation.config_v2 = {};
+                        generation.config_v2.struct_size = sizeof(AilaGenConfigV2);
+                        generation.config_v2.max_new_tokens = generation.config.max_new_tokens;
+                        generation.config_v2.temperature = generation.config.temperature;
+                        generation.config_v2.top_k = generation.config.top_k;
+                        generation.config_v2.top_p = generation.config.top_p;
+                        generation.config_v2.repetition_penalty = generation.config.repetition_penalty;
+                        generation.config_v2.presence_penalty = generation.config.presence_penalty;
+                        generation.config_v2.frequency_penalty = generation.config.frequency_penalty;
+                        generation.config_v2.do_sample = generation.config.do_sample;
+                        generation.config_v2.decode_chunk_size = generation.config.decode_chunk_size;
+                        generation.config_v2.stream_chunk_size = generation.config.stream_chunk_size;
+                        generation.config_v2.thinking_budget_tokens = -1;
+                        generation.config_v2.sampling_seed = seed_val;
+                        generation.config_v2.use_fixed_seed = has_use_seed ? use_seed_val : 1;
+                    }
+                }
             }
         }
 
@@ -701,9 +734,19 @@ ipc::Frame WorkerDispatcher::dispatch_stream(
             if (message.empty()) message = "streaming generation failed";
             return error(request, code, message);
         }
-        return result(request, std::string("{\"status\":") +
-                                  std::to_string(cancelled.load() ? 1 : status) +
-                                  ",\"eventCount\":" + std::to_string(event_count + 1) + "}");
+        std::string payload_json = std::string("{\"status\":") +
+                                   std::to_string(cancelled.load() ? 1 : status) +
+                                   ",\"eventCount\":" + std::to_string(event_count + 1);
+        const GenerationStats stats = engine_->last_generation_stats();
+        if (stats.valid &&
+            require_c_string_safe(stats.finish_reason) &&
+            simdjson::validate_utf8(stats.finish_reason)) {
+            payload_json += ",\"promptTokens\":" + std::to_string(stats.prompt_tokens) +
+                            ",\"generatedTokens\":" + std::to_string(stats.generated_tokens) +
+                            ",\"finishReason\":" + json_string(stats.finish_reason);
+        }
+        payload_json += "}";
+        return result(request, std::move(payload_json));
     } catch (const std::exception& exception) {
         return error(request, AILA_ERR_RUNTIME, exception.what());
     } catch (...) {

@@ -1677,6 +1677,54 @@ int run_esimd_argmax_l0_test() {
     return 0;
 }
 
+int run_scratch_need_input_capacity_regression_test() {
+    Context ctx;
+    // Regression for P2-01: skipping input allocation via need_input=false must
+    // never advance input_seq_capacity and leave input_bf16 undersized on a
+    // subsequent need_input=true call at the larger seq_len.
+    {
+        Bnb4BitLinearScratch scratch;
+        scratch.ensure(ctx, 64, 5120, 1024, false, true);
+        if (!scratch.input_bf16.valid() || scratch.input_bf16.shape(0) < 64 ||
+            scratch.input_bf16.shape(1) < 5120) {
+            std::cerr << "FAIL scratch_need_input step1 allocation\n";
+            return 1;
+        }
+        scratch.ensure(ctx, 128, 5120, 1024, false, false);
+        if (!scratch.output_bf16.valid() || scratch.output_bf16.shape(0) < 128) {
+            std::cerr << "FAIL scratch_need_input step2 output growth\n";
+            return 1;
+        }
+        scratch.ensure(ctx, 128, 5120, 1024, false, true);
+        if (!scratch.input_bf16.valid() || scratch.input_bf16.shape(0) < 128 ||
+            scratch.input_bf16.shape(1) < 5120 ||
+            scratch.input_bf16.numel() < static_cast<int64_t>(128) * 5120) {
+            std::cerr << "FAIL scratch_need_input step3 undersized input_bf16: rows="
+                      << (scratch.input_bf16.valid() ? scratch.input_bf16.shape(0) : 0)
+                      << " cols=" << (scratch.input_bf16.valid() ? scratch.input_bf16.shape(1) : 0)
+                      << "\n";
+            return 1;
+        }
+    }
+    // Cold start with need_input=false followed by need_input=true at same/smaller seq_len.
+    {
+        Bnb4BitLinearScratch scratch;
+        scratch.ensure(ctx, 128, 2048, 1024, false, false);
+        if (scratch.input_bf16.valid()) {
+            std::cerr << "FAIL scratch_need_input cold-start unexpectedly allocated input_bf16\n";
+            return 1;
+        }
+        scratch.ensure(ctx, 64, 2048, 1024, false, true);
+        if (!scratch.input_bf16.valid() || scratch.input_bf16.shape(0) < 64 ||
+            scratch.input_bf16.shape(1) < 2048) {
+            std::cerr << "FAIL scratch_need_input cold-start deferred input allocation\n";
+            return 1;
+        }
+    }
+    std::cout << "[PASS] scratch_need_input_capacity_regression\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1705,7 +1753,8 @@ int main() {
                        run_standard_nf4_qmap_recognition_test() |
                        run_esimd_nf4_prefill_gemm_test() |
                        run_esimd_nf4_prefill_swiglu_test() |
-                       run_esimd_argmax_l0_test();
+                       run_esimd_argmax_l0_test() |
+                       run_scratch_need_input_capacity_regression_test();
     if (failed != 0) {
         std::cout << "AilaBnb4BitLinearKernelTests: failed\n";
         return failed;

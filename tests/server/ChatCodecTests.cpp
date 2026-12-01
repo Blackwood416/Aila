@@ -1856,6 +1856,81 @@ void DiffusionChatPrepareAndMessagesJson() {
                !chunkFrames.empty() && completion.json.find("Two men near a bus.") != std::string::npos,
            "ChatOutput failed to finalize DiffusionGemma workerTokenized response");
 
+    // Worker-tokenized DiffusionGemma completion must preserve worker-reported
+    // prompt_tokens, generated_tokens, and finish_reason (stop/length) in both
+    // nonstream JSON and SSE usage chunks.
+    {
+        auto idSettings = settings;
+        idSettings.modelId = Identity().model;
+        auto seededBody = Request();
+        seededBody["model"] = Identity().model;
+        seededBody["seed"] = Json::UInt64(9876543210123ULL);
+        seededBody["max_tokens"] = 16;
+        seededBody["stream"] = true;
+        seededBody["stream_options"]["include_usage"] = true;
+        const auto seededPrepared = PrepareDiffusionChat(Serialize(seededBody), idSettings);
+        Expect(seededPrepared.options.generation.useFixedSeed &&
+                   seededPrepared.options.generation.samplingSeed == 9876543210123ULL,
+               "PrepareDiffusionChat lost fixed seed");
+
+        ChatOutput dgOut(Identity(), seededPrepared, 65536);
+        auto frames = dgOut.Begin();
+        Append(frames, dgOut.PushText("truncated output"));
+        wire::Summary lenSummary;
+        lenSummary.status = wire::RequestStatus::Completed;
+        lenSummary.endReason = wire::EndReason::Length;
+        lenSummary.promptTokensProcessed = 42;
+        lenSummary.generatedTokens = 16;
+        lenSummary.eventCount = 17;
+        const auto lenDone = dgOut.Finish(lenSummary, false);
+        Append(frames, lenDone.sseFrames);
+        Expect(!lenDone.failed && lenDone.httpStatus == 200,
+               "ChatOutput rejected non-zero worker-tokenized promptTokensProcessed");
+        const auto parsed = Parse(lenDone.json);
+        Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                   parsed["usage"]["prompt_tokens"].asUInt64() == 42 &&
+                   parsed["usage"]["completion_tokens"].asUInt64() == 16 &&
+                   parsed["usage"]["total_tokens"].asUInt64() == 58,
+               "DiffusionGemma nonstream JSON lost real prompt_tokens or length finish_reason");
+        const auto view = Inspect(frames, true);
+        Expect(view.finishReason == "length" && view.usage == parsed["usage"] &&
+                   view.usageChunks == 1 && view.done == 1 && view.errors == 0,
+               "DiffusionGemma SSE stream lost real prompt_tokens or length finish_reason");
+    }
+
+    // Unsupported tool calling & thinking budget fields must be rejected with 400
+    // before entering the DiffusionGemma worker.
+    {
+        auto withTools = ToolRequest();
+        withTools["model"] = "diffusion-gemma";
+        ExpectError([&] { (void)PrepareDiffusionChat(Serialize(withTools), settings); },
+                    400, "unsupported_parameter", "tools");
+
+        auto withChoice = Request();
+        withChoice["model"] = "diffusion-gemma";
+        withChoice["tool_choice"] = "none";
+        ExpectError([&] { (void)PrepareDiffusionChat(Serialize(withChoice), settings); },
+                    400, "unsupported_parameter", "tool_choice");
+
+        auto withParallel = Request();
+        withParallel["model"] = "diffusion-gemma";
+        withParallel["parallel_tool_calls"] = false;
+        ExpectError([&] { (void)PrepareDiffusionChat(Serialize(withParallel), settings); },
+                    400, "unsupported_parameter", "parallel_tool_calls");
+
+        auto withToolHistory = ToolHistory();
+        withToolHistory["model"] = "diffusion-gemma";
+        withToolHistory["tools"] = Json::arrayValue;
+        ExpectError([&] { (void)PrepareDiffusionChat(Serialize(withToolHistory), settings); },
+                    400, "unsupported_parameter", "messages");
+
+        auto withBudget = Request();
+        withBudget["model"] = "diffusion-gemma";
+        withBudget["thinking_budget"] = 32;
+        ExpectError([&] { (void)PrepareDiffusionChat(Serialize(withBudget), settings); },
+                    400, "unsupported_parameter", "thinking_budget");
+    }
+
     // SSRF rejection must still apply to DiffusionGemma VL requests.
     body["messages"][0]["content"][0]["image_url"]["url"] = "http://127.0.0.1/secret.png";
     ExpectError([&] { (void)PrepareDiffusionChat(Serialize(body), settings); },

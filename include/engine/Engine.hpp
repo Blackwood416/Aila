@@ -346,6 +346,9 @@ public:
 
     EngineErrorCode last_error_code() const { return last_error_code_; }
     const std::string& last_error_message() const { return last_error_message_; }
+    int last_generation_prompt_tokens() const { return last_generation_prompt_tokens_; }
+    int last_generation_generated_tokens() const { return last_generation_generated_tokens_; }
+    const std::string& last_generation_finish_reason() const { return last_generation_finish_reason_; }
     double last_transcribe_duration_s() const { return last_transcribe_duration_s_; }
     double last_transcribe_latency_ms() const { return last_transcribe_latency_ms_; }
     int last_transcribe_tokens() const { return last_transcribe_tokens_; }
@@ -451,6 +454,8 @@ private:
     EngineErrorCode last_error_code_ = EngineErrorCode::Ok;
     std::string last_error_message_;
     std::string last_generation_finish_reason_ = "stop";
+    int last_generation_prompt_tokens_ = 0;
+    int last_generation_generated_tokens_ = 0;
     std::string last_generation_template_name_;
     bool last_generation_forced_think_close_ = false;
     bool last_generation_think_close_truncated_ = false;

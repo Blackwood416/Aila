@@ -342,6 +342,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                   const aila::chat::ChatRequest* structured_request) {
         clear_error();
         last_generation_finish_reason_ = "stop";
+        last_generation_prompt_tokens_ = 0;
+        last_generation_generated_tokens_ = 0;
         last_generation_forced_think_close_ = false;
         last_generation_think_close_truncated_ = false;
         last_generation_template_name_.clear();
@@ -778,6 +780,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
         int max_ctx = backend_->max_seq_len();
         int total_prompt_len = static_cast<int>(full_ids.size());
+        last_generation_prompt_tokens_ = total_prompt_len;
         bool debug_token_ids = aila::env::read_flag("AILA_DEBUG_TOKEN_IDS", false);
         if (debug_token_ids) {
             int show_n = std::min<int>(static_cast<int>(full_ids.size()), 64);
@@ -863,6 +866,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             for (int token : generated_ids) {
                 output_text += tokenizer_.decode(token);
             }
+            last_generation_generated_tokens_ = static_cast<int>(generated_ids.size());
             last_generation_finish_reason_ =
                 (generated_ids.size() >= static_cast<size_t>(max_new_tokens))
                     ? "length"
@@ -1315,6 +1319,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         bool hit_length = !hit_eos && !hit_loop_guard &&
                           (generated_count >= max_new_tokens ||
                            last_generation_think_close_truncated_);
+        last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
         last_generation_finish_reason_ =
             aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
 

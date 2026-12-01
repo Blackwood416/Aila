@@ -904,7 +904,9 @@ DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
         << ",\"frequency_penalty\":" << JsonFloat(params.frequencyPenalty)
         << ",\"do_sample\":" << (params.doSample ? 1 : 0)
         << ",\"decode_chunk_size\":12"
-        << ",\"stream_chunk_size\":4}";
+        << ",\"stream_chunk_size\":4"
+        << ",\"sampling_seed\":" << params.samplingSeed
+        << ",\"use_fixed_seed\":" << (params.useFixedSeed ? 1 : 0) << "}";
 
     ipc::Frame req;
     req.header.protocol = ipc::kProtocolVersion;
@@ -962,6 +964,28 @@ DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
     }
     if (resp.header.kind != "result" || resp.header.method != "generate.messages_stream") {
         throw MediaWorkerError(500, "worker_protocol_error", "Malformed DiffusionGemma stream result from worker");
+    }
+    {
+        simdjson::dom::parser resultParser;
+        simdjson::dom::element root;
+        if (resultParser.parse(resp.header.payload_json).get(root) == simdjson::SUCCESS) {
+            uint64_t promptTokens = 0;
+            uint64_t generatedTokens = 0;
+            std::string_view finishReason;
+            const bool hasPrompt = root["promptTokens"].get_uint64().get(promptTokens) == simdjson::SUCCESS;
+            const bool hasGen = root["generatedTokens"].get_uint64().get(generatedTokens) == simdjson::SUCCESS;
+            const bool hasReason = root["finishReason"].get_string().get(finishReason) == simdjson::SUCCESS;
+            if (hasPrompt && hasGen &&
+                promptTokens <= (std::numeric_limits<uint32_t>::max)() &&
+                generatedTokens <= (std::numeric_limits<uint32_t>::max)()) {
+                result.hasStats = true;
+                result.promptTokens = static_cast<uint32_t>(promptTokens);
+                result.generatedTokens = static_cast<uint32_t>(generatedTokens);
+            }
+            if (hasReason) {
+                result.finishReason.assign(finishReason.data(), finishReason.size());
+            }
+        }
     }
     return result;
 }

@@ -127,6 +127,7 @@ struct EngineState {
     int init_result = AILA_OK;
     int last_error_code = AILA_OK;
     std::string last_error_message;
+    aila::worker::GenerationStats generation_stats{};
     std::string model;
     int max_seq_len = 0;
     int log_level = -1;
@@ -181,6 +182,7 @@ public:
 
     int last_error_code() const override { return state_.last_error_code; }
     std::string last_error_message() const override { return state_.last_error_message; }
+    aila::worker::GenerationStats last_generation_stats() const override { return state_.generation_stats; }
     void set_log_level(int level) override { state_.log_level = level; }
 
     bool generate_text(
@@ -1222,6 +1224,49 @@ void test_detection_wire_methods_use_attachments_and_bounded_json() {
            name, "mismatched attachment length was accepted");
 }
 
+void test_messages_stream_forwards_seed_and_returns_stats() {
+    constexpr const char* name = "messages stream forwards fixed seed and terminal stats";
+    EngineState state;
+    state.generation_stats.valid = true;
+    state.generation_stats.prompt_tokens = 42;
+    state.generation_stats.generated_tokens = 16;
+    state.generation_stats.finish_reason = "length";
+    int destructions = 0;
+    WorkerDispatcher dispatcher(fake_engine(state, destructions));
+    initialize(dispatcher, name);
+    std::atomic_bool cancelled = false;
+
+    const Frame seeded = request(
+        600,
+        "generate.messages_stream",
+        R"({"input":"[{\"role\":\"user\",\"content\":\"hi\"}]","config":{"max_new_tokens":16,"temperature":0.6,"top_k":20,"top_p":0.95,"repetition_penalty":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,"do_sample":1,"decode_chunk_size":12,"stream_chunk_size":4,"sampling_seed":12345678901234567,"use_fixed_seed":1}})");
+    std::vector<Frame> events;
+    const Frame response = dispatcher.dispatch_stream(
+        seeded,
+        [&](const Frame& event) { events.push_back(event); return true; },
+        cancelled);
+    expect(response.header.kind == "result", name, "seeded messages_stream failed");
+    expect(state.generation_request.has_v2_config, name, "seed fields did not promote messages_stream to V2 config");
+    expect(state.generation_request.config_v2.use_fixed_seed == 1 &&
+               state.generation_request.config_v2.sampling_seed == 12345678901234567ULL &&
+               state.generation_request.config_v2.max_new_tokens == 16,
+           name, "seed fields were not preserved in V2 config");
+    expect(payload_integer(response, "promptTokens", name) == 42 &&
+               payload_integer(response, "generatedTokens", name) == 16 &&
+               payload_string(response, "finishReason", name) == "length",
+           name, "terminal stats were not serialized in stream result");
+
+    const Frame bad_seed = request(
+        601,
+        "generate.messages_stream",
+        R"({"input":"[]","config":{"max_new_tokens":16,"temperature":0.6,"top_k":20,"top_p":0.95,"repetition_penalty":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,"do_sample":1,"decode_chunk_size":12,"stream_chunk_size":4,"sampling_seed":-5,"use_fixed_seed":1}})");
+    const Frame bad_resp = dispatcher.dispatch_stream(
+        bad_seed, [](const Frame&) { return true; }, cancelled);
+    expect(bad_resp.header.kind == "error" &&
+               payload_integer(bad_resp, "code", name) == AILA_ERR_INVALID_ARGUMENT,
+           name, "malformed sampling_seed was not rejected");
+}
+
 } // namespace
 
 int main() {
@@ -1246,6 +1291,7 @@ int main() {
         test_tts_stream_emits_typed_audio_chunks();
         test_alignment_wire_methods_validate_and_preserve_inputs();
         test_detection_wire_methods_use_attachments_and_bounded_json();
+        test_messages_stream_forwards_seed_and_returns_stats();
         test_log_level_command_validates_and_applies_level();
         std::cout << "AilaWorkerDispatcherTests passed\n";
         return 0;

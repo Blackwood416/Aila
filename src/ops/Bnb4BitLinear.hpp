@@ -47,6 +47,8 @@ struct Bnb4BitLinearScratch {
     Tensor weight_bf16;
 
     int seq_capacity = 0;
+    int input_seq_capacity = 0;
+    int output_seq_capacity = 0;
     int input_dim_capacity = 0;
     int output_dim_capacity = 0;
     int weight_in_capacity = 0;

@@ -1,4 +1,5 @@
 #include "worker/CApiWorkerEngine.hpp"
+#include "api/aila_internal.hpp"
 #include "audio/AudioPreprocessor.hpp"
 
 #include <atomic>
@@ -41,6 +42,22 @@ std::string CApiWorkerEngine::last_error_message() const {
     if (local_error_code_ != AILA_OK) return local_error_message_;
     const char* message = aila_last_error_message(engine_);
     return message == nullptr ? std::string{} : std::string(message);
+}
+
+aila::worker::GenerationStats CApiWorkerEngine::last_generation_stats() const {
+    aila::worker::GenerationStats stats;
+    int prompt_tokens = 0;
+    int generated_tokens = 0;
+    std::string finish_reason;
+    aila_internal_last_generation_stats(engine_, &prompt_tokens, &generated_tokens, &finish_reason);
+    if (prompt_tokens < 0 || generated_tokens < 0 || finish_reason.empty()) {
+        return stats;
+    }
+    stats.valid = true;
+    stats.prompt_tokens = static_cast<uint32_t>(prompt_tokens);
+    stats.generated_tokens = static_cast<uint32_t>(generated_tokens);
+    stats.finish_reason = std::move(finish_reason);
+    return stats;
 }
 
 void CApiWorkerEngine::set_log_level(int level) { aila_set_log_level(level); }
@@ -125,6 +142,12 @@ int CApiWorkerEngine::generate_stream(
                 request.has_config ? &request.config : nullptr,
                 token_adapter, &token_context);
         case aila::worker::TextGenerationMethod::GenerateMessagesStream:
+            if (request.has_v2_config) {
+                return aila_internal_generate_messages_stream_v2(
+                    engine_, request.input.c_str(),
+                    &request.config_v2,
+                    token_adapter, &token_context);
+            }
             return aila_generate_messages_stream(
                 engine_, request.input.c_str(),
                 request.has_config ? &request.config : nullptr,

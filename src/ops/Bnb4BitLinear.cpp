@@ -564,14 +564,20 @@ void packed_nf4_decode_rows_bf16(Context& ctx,
 void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
                                   int out_features, bool need_weight, bool need_input) {
     const bool need_io = seq_len > 0;
-    const bool grow_seq = need_io && (seq_len > seq_capacity);
-    const bool grow_input = need_io && need_input && (in_features > input_dim_capacity);
-    const bool grow_output = need_io && (out_features > output_dim_capacity);
+    const bool grow_input_seq = need_io && need_input && (!input_bf16.valid() || seq_len > input_seq_capacity);
+    const bool grow_input_dim = need_io && need_input && (in_features > input_dim_capacity);
+    const bool grow_output_seq = need_io && (!output_bf16.valid() || seq_len > output_seq_capacity);
+    const bool grow_output_dim = need_io && (out_features > output_dim_capacity);
     const int64_t needed_weight_elems = static_cast<int64_t>(in_features) * static_cast<int64_t>(out_features);
     const int64_t curr_weight_elems = weight_bf16.valid() ? weight_bf16.numel() : 0;
     const bool grow_weight = need_weight && (needed_weight_elems > curr_weight_elems);
 
-    const int new_seq_cap = need_io ? (grow_seq ? round_up_seq(seq_len, 64) : seq_capacity) : seq_capacity;
+    const int new_input_seq_cap = (need_io && need_input)
+        ? (grow_input_seq ? round_up_seq(seq_len, 64) : input_seq_capacity)
+        : input_seq_capacity;
+    const int new_output_seq_cap = need_io
+        ? (grow_output_seq ? round_up_seq(seq_len, 64) : output_seq_capacity)
+        : output_seq_capacity;
     const int new_input_dim_cap = (need_io && need_input)
         ? std::max(input_dim_capacity, in_features) : input_dim_capacity;
     const int new_output_dim_cap = need_io ? std::max(output_dim_capacity, out_features) : output_dim_capacity;
@@ -579,8 +585,10 @@ void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
     // Tensor move-assignment frees the old USM allocation immediately.  Make
     // sure an earlier in-order kernel is no longer using a buffer before a
     // growth operation replaces it.
-    const bool realloc_input = need_input && (grow_seq || grow_input) && new_input_dim_cap > 0;
-    const bool realloc_output = (grow_seq || grow_output) && new_output_dim_cap > 0;
+    const bool realloc_input = need_io && need_input && (grow_input_seq || grow_input_dim) &&
+                               new_input_seq_cap > 0 && new_input_dim_cap > 0;
+    const bool realloc_output = need_io && (grow_output_seq || grow_output_dim) &&
+                                new_output_seq_cap > 0 && new_output_dim_cap > 0;
     if ((realloc_input && input_bf16.valid()) ||
         (realloc_output && output_bf16.valid()) ||
         (grow_weight && weight_bf16.valid())) {
@@ -589,13 +597,13 @@ void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
 
     if (realloc_input) {
         input_bf16 = Tensor::allocate(ctx,
-                                     {(int64_t)new_seq_cap, (int64_t)new_input_dim_cap},
+                                     {(int64_t)new_input_seq_cap, (int64_t)new_input_dim_cap},
                                      aila::DType::bf16);
     }
 
     if (realloc_output) {
         output_bf16 = Tensor::allocate(ctx,
-                                      {(int64_t)new_seq_cap, (int64_t)new_output_dim_cap},
+                                      {(int64_t)new_output_seq_cap, (int64_t)new_output_dim_cap},
                                       aila::DType::bf16);
     }
 
@@ -607,7 +615,9 @@ void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
         weight_out_capacity = out_features;
     }
 
-    seq_capacity = new_seq_cap;
+    input_seq_capacity = new_input_seq_cap;
+    output_seq_capacity = new_output_seq_cap;
+    seq_capacity = std::max(input_seq_capacity, output_seq_capacity);
     input_dim_capacity = new_input_dim_cap;
     output_dim_capacity = new_output_dim_cap;
 }

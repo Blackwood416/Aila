@@ -31,6 +31,8 @@
 #include "ops/Ops.hpp"
 #include "utils/EnvUtils.hpp"
 
+#include <aurex/aurex.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -617,14 +619,18 @@ void run_head(Context& ctx, int samples, int warm, bool run_q8,
             std::cout << "[MISC] head_q8 supported=0\n";
             return;
         }
-        Tensor q8 = Tensor::allocate(ctx, {kVocab, kHidden}, DataType::u8);
+        Tensor raw_vh = Tensor::allocate(ctx, {kVocab, kHidden}, DataType::bf16);
+        fill_bf16(ctx, raw_vh, 0.01f);
+        Tensor q8 = Tensor::allocate(ctx, {kVocab, kHidden}, DataType::s8);
         Tensor scales = Tensor::allocate(ctx, {kVocab, kHidden / kBlock}, DataType::f32);
-        ops::quantize_bf16_weights_q8_64(ctx, weight, q8, scales).wait_and_throw();
-        Tensor xq = Tensor::allocate(ctx, {kHidden}, DataType::u8);
-        Tensor xs = Tensor::allocate(ctx, {kHidden / kBlock}, DataType::f32);
+        ops::quantize_bf16_weights_q8_64(ctx, raw_vh, q8, scales).wait_and_throw();
         Tensor q8_logits = Tensor::allocate(ctx, {kVocab}, DataType::bf16);
+        const auto w_v = aurex::TensorView::make_2d(q8.data(), kVocab, kHidden, aurex::DType::I8);
+        const auto s_v = aurex::TensorView::make_2d(scales.data(), kVocab, kHidden / kBlock, aurex::DType::F32);
+        const auto x_v = aurex::TensorView::make_2d(x.data(), 1, kHidden, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(q8_logits.data(), 1, kVocab, aurex::DType::BF16);
         const Sample q8_sample = measure(ctx, warm, samples, [] {}, [&] {
-            ops::bf16_q8_head_forward(ctx, q8, scales, x, q8_logits, xq, xs, 1, kHidden, kVocab);
+            aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, kBlock);
         });
         const double q8_bytes = double(kVocab) * kHidden + double(kVocab) * (kHidden / kBlock) * 4;
         print_sample("head_q8", q8_sample, 2, q8_bytes);

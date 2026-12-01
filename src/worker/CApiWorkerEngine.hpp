@@ -29,6 +29,8 @@ public:
 
     std::string last_error_message() const override;
 
+    GenerationStats last_generation_stats() const override;
+
     void set_log_level(int level) override;
 
     bool generate_text(

@@ -3409,6 +3409,12 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             if (start_pos > 0 && kv_stage_[slot_idx].prefetch_done != sycl::event{}) {
                 ctx.queue().ext_oneapi_submit_barrier(
                     std::vector<sycl::event>{kv_stage_[slot_idx].prefetch_done});
+            } else if (kv_stage_[slot_idx].writeback_done != sycl::event{}) {
+                // On initial prefill (start_pos == 0) no prefetch is issued, so
+                // wait for any prior async writeback from this slot before the
+                // compute queue overwrites it for a later full-attention layer.
+                ctx.queue().ext_oneapi_submit_barrier(
+                    std::vector<sycl::event>{kv_stage_[slot_idx].writeback_done});
             }
             if (start_pos > 0 && full_ordinal + 1 < full_layer_indices_.size()) {
                 const auto& next_plan =

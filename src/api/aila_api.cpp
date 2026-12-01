@@ -1,4 +1,5 @@
 #include "aila_api.h"
+#include "api/aila_internal.hpp"
 #include "engine/Engine.hpp"
 #include "chat/ChatJson.hpp"
 #include "profile/Profiling.hpp"
@@ -517,6 +518,39 @@ AILA_API int aila_generate_messages_stream(AilaEngine* engine, const char* messa
                 }
             });
     });
+}
+
+int aila_internal_generate_messages_stream_v2(AilaEngine* engine, const char* messages_json,
+                                              const AilaGenConfigV2* config,
+                                              AilaTokenCallback callback, void* user_data) {
+    if (!engine || !messages_json || !callback) return -1;
+    if (config && config->struct_size == 0) return -1;
+
+    GenerationConfig cfg = to_cpp_config_v2(config);
+    return run_streaming_call(engine, callback, user_data, [&](bool& aborted) {
+        engine->engine.generate_messages_json(std::string(messages_json), cfg,
+            [&](const std::string& token_text) {
+                if (!aborted) {
+                    int ret = callback(token_text.c_str(), user_data);
+                    if (ret != 0) aborted = true;
+                }
+            });
+    });
+}
+
+void aila_internal_last_generation_stats(AilaEngine* engine,
+                                         int* prompt_tokens,
+                                         int* generated_tokens,
+                                         std::string* finish_reason) {
+    if (!engine) {
+        if (prompt_tokens) *prompt_tokens = 0;
+        if (generated_tokens) *generated_tokens = 0;
+        if (finish_reason) finish_reason->clear();
+        return;
+    }
+    if (prompt_tokens) *prompt_tokens = engine->engine.last_generation_prompt_tokens();
+    if (generated_tokens) *generated_tokens = engine->engine.last_generation_generated_tokens();
+    if (finish_reason) *finish_reason = engine->engine.last_generation_finish_reason();
 }
 
 AILA_API int aila_generate_stream(AilaEngine* engine, const char* prompt,

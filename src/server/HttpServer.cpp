@@ -1396,6 +1396,8 @@ void RequestRun::Execute() noexcept {
             dgParams.presencePenalty = prepared.options.generation.presencePenalty;
             dgParams.frequencyPenalty = prepared.options.generation.frequencyPenalty;
             dgParams.doSample = prepared.options.generation.doSample;
+            dgParams.samplingSeed = prepared.options.generation.samplingSeed;
+            dgParams.useFixedSeed = prepared.options.generation.useFixedSeed;
             const auto runBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
             const auto dgRes = service->diffusionWorker->GenerateMessagesStream(
                 messagesJson,
@@ -1415,13 +1417,18 @@ void RequestRun::Execute() noexcept {
                 summary.endReason = wire::EndReason::Cancelled;
             } else {
                 summary.status = wire::RequestStatus::Completed;
-                summary.endReason = wire::EndReason::StopToken;
+                summary.endReason = (dgRes.finishReason == "length")
+                    ? wire::EndReason::Length
+                    : wire::EndReason::StopToken;
             }
-            summary.promptTokensProcessed = 0;
-            summary.generatedTokens = std::min<uint32_t>(
-                dgRes.emittedChunks, prepared.options.generation.maxNewTokens);
+            summary.promptTokensProcessed = dgRes.hasStats ? dgRes.promptTokens : 0;
+            const uint64_t reportedGenerated = dgRes.hasStats
+                ? static_cast<uint64_t>(dgRes.generatedTokens)
+                : dgRes.emittedChunks;
+            summary.generatedTokens = static_cast<uint32_t>(std::min<uint64_t>(
+                reportedGenerated, prepared.options.generation.maxNewTokens));
             summary.eventCount = static_cast<uint64_t>(summary.generatedTokens) + 1;
-            generated = dgRes.emittedChunks;
+            generated = summary.generatedTokens;
             finishReason = std::string(wire::to_string(summary.endReason));
             auto completion = output->Finish(summary, false);
             outcome = completion.failed ? "failed" : "completed";

@@ -634,6 +634,9 @@ struct ParsedChatCore {
     std::string sentinelPrefix;
     std::optional<uint32_t> thinkingBudget;
     const char* budgetField = nullptr;
+    bool hasTools = false;
+    bool hasToolChoice = false;
+    bool hasParallelToolCalls = false;
 };
 
 ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settings) {
@@ -681,6 +684,9 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         throw ApiError(413, "request_too_large", "Chat request body exceeds the configured byte limit");
     }
     ValidateTools(root);
+    core.hasTools = root.isMember("tools") && root["tools"].isArray() && !root["tools"].empty();
+    core.hasToolChoice = root.isMember("tool_choice") && !root["tool_choice"].isNull();
+    core.hasParallelToolCalls = root.isMember("parallel_tool_calls") && !root["parallel_tool_calls"].isNull();
     auto& prepared = core.prepared;
     if (root.isMember("parallel_tool_calls")) prepared.parallelToolCalls = Boolean(root["parallel_tool_calls"], "parallel_tool_calls");
     if (root.isMember("stream")) prepared.stream = Boolean(root["stream"], "stream");
@@ -789,6 +795,30 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
 
 PreparedChat PrepareDiffusionChat(std::string_view body, const ChatSettings& settings) {
     auto core = PrepareChatCore(body, settings);
+    if (core.hasTools || !core.prepared.chatRequest.tools.empty()) {
+        throw ApiError(400, "unsupported_parameter",
+                       "DiffusionGemma does not support tool definitions", "tools");
+    }
+    if (core.hasToolChoice) {
+        throw ApiError(400, "unsupported_parameter",
+                       "DiffusionGemma does not support tool_choice", "tool_choice");
+    }
+    if (core.hasParallelToolCalls) {
+        throw ApiError(400, "unsupported_parameter",
+                       "DiffusionGemma does not support parallel_tool_calls", "parallel_tool_calls");
+    }
+    if (core.thinkingBudget.has_value()) {
+        throw ApiError(400, "unsupported_parameter",
+                       "DiffusionGemma does not support thinking budget limits",
+                       core.budgetField ? core.budgetField : "thinking_budget");
+    }
+    for (const auto& msg : core.prepared.chatRequest.messages) {
+        if (msg.role == chat::ChatRole::Tool || !msg.tool_calls.empty() || !msg.tool_call_id.empty()) {
+            throw ApiError(400, "unsupported_parameter",
+                           "DiffusionGemma does not support tool messages or tool_calls history",
+                           "messages");
+        }
+    }
     core.prepared.images = std::move(core.extracted.images);
     core.prepared.visionSentinelPrefix = std::move(core.sentinelPrefix);
     core.prepared.workerTokenized = true;
@@ -1008,6 +1038,7 @@ struct ChatOutput::State {
     bool stream;
     bool includeUsage;
     bool startsInReasoning;
+    bool workerTokenized;
     uint64_t promptTokens;
     uint64_t cachedPromptTokens;
     uint32_t maxGenerated;
@@ -1034,7 +1065,8 @@ struct ChatOutput::State {
 
     State(ChatIdentity value, const PreparedChat& prepared, size_t limit)
         : identity(std::move(value)), stream(prepared.stream), includeUsage(prepared.includeUsage),
-          startsInReasoning(prepared.startsInReasoning), promptTokens(prepared.promptIds.size()),
+          startsInReasoning(prepared.startsInReasoning), workerTokenized(prepared.workerTokenized),
+          promptTokens(prepared.promptIds.size()),
           cachedPromptTokens(prepared.cachedPromptTokens),
           maxGenerated(prepared.options.generation.maxNewTokens), maximum(limit), normalLimit(limit - kErrorReserveBytes),
           extractTools(!prepared.chatRequest.tools.empty() && prepared.chatRequest.tool_choice != chat::ToolChoice::None),
@@ -1239,11 +1271,23 @@ struct ChatOutput::State {
         // A long-context request exceeds the default/hello wire bounds, so the
         // summary is validated against the prepared prompt and generation
         // capacities instead of the legacy 4096/1024 defaults.
+        const uint64_t effectivePromptTokens =
+            workerTokenized ? static_cast<uint64_t>(summary.promptTokensProcessed) : promptTokens;
         wire::Limits summaryLimits;
-        summaryLimits.maxPromptTokens = static_cast<uint32_t>(std::min<uint64_t>(promptTokens,
-            (std::numeric_limits<uint32_t>::max)()));
+        if (workerTokenized) {
+            const auto absolute = wire::absolute_limits();
+            if (effectivePromptTokens > absolute.maxPromptTokens) {
+                return Fail(ApiError(502, "invalid_completion_summary", "Worker completion counts or status do not match the request"));
+            }
+            summaryLimits.maxPromptTokens = static_cast<uint32_t>(std::max<uint64_t>(1, effectivePromptTokens));
+        } else {
+            summaryLimits.maxPromptTokens = static_cast<uint32_t>(std::min<uint64_t>(promptTokens,
+                (std::numeric_limits<uint32_t>::max)()));
+        }
         summaryLimits.maxGeneratedTokens = maxGenerated;
-        if (!wire::validate_summary(summary, validation, summaryLimits) || summary.promptTokensProcessed != promptTokens || summary.generatedTokens > maxGenerated) {
+        if (!wire::validate_summary(summary, validation, summaryLimits) ||
+            (!workerTokenized && summary.promptTokensProcessed != promptTokens) ||
+            summary.generatedTokens > maxGenerated) {
             return Fail(ApiError(502, "invalid_completion_summary", "Worker completion counts or status do not match the request"));
         }
         if (!pendingUtf8.empty() && summary.endReason != wire::EndReason::Length) {
@@ -1287,7 +1331,7 @@ struct ChatOutput::State {
             choice["message"] = std::move(message);
             choice["finish_reason"] = reason;
             value["choices"].append(std::move(choice));
-            value["usage"] = Usage(promptTokens, summary.generatedTokens, cachedPromptTokens);
+            value["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens);
             ChatCompletion result;
             result.json = JsonText(value);
             if (result.json.size() > normalLimit) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
@@ -1295,7 +1339,7 @@ struct ChatOutput::State {
                 AddDelta(Json::Value(Json::objectValue), frames, reason);
                 if (includeUsage) {
                     auto usageChunk = Envelope(true);
-                    usageChunk["usage"] = Usage(promptTokens, summary.generatedTokens, cachedPromptTokens);
+                    usageChunk["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens);
                     AddFrame(usageChunk, frames);
                 }
                 const size_t doneBytes = std::char_traits<char>::length(kDoneFrame);

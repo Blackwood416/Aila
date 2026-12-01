@@ -144,6 +144,13 @@ struct TextGenerationRequest {
     AilaGenConfigV2 config_v2{};
 };
 
+struct GenerationStats {
+    bool valid = false;
+    uint32_t prompt_tokens = 0;
+    uint32_t generated_tokens = 0;
+    std::string finish_reason;
+};
+
 class WorkerEngineApi {
 public:
     virtual ~WorkerEngineApi() = default;
@@ -153,6 +160,7 @@ public:
     virtual int context_length() const = 0;
     virtual int last_error_code() const = 0;
     virtual std::string last_error_message() const = 0;
+    virtual GenerationStats last_generation_stats() const { return {}; }
     virtual void set_log_level(int level) = 0;
     virtual bool generate_text(
         const TextGenerationRequest& request,
