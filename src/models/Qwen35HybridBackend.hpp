@@ -7,6 +7,7 @@
 #include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
 #include "../ops/Projection.hpp"
+#include "../utils/SafeTensors.hpp"
 #include "engine/Types.hpp"
 #include <aurex/graph.hpp>
 #include <aurex/memory.hpp>
@@ -24,6 +25,10 @@ class Qwen35HybridBackend : public IModelBackend {
     struct LayerCache {
         Tensor k;
         Tensor v;
+        void* host_k_pinned = nullptr;
+        void* host_v_pinned = nullptr;
+        std::size_t host_kv_bytes = 0;
+        bool kv_on_host = false;
         Tensor linear_state;       // f32 [value_heads, key_dim, value_dim]
         Tensor linear_conv_state;  // f32 [kernel - 1, conv_channels]
         std::vector<float> host_linear_state;
@@ -95,6 +100,7 @@ public:
         int32_t* graphTokenIdDev_ = nullptr;
         const void* graphLogitsPtr_ = nullptr;
         std::size_t graphTrackedDeviceBytes_ = 0;
+        std::shared_ptr<sycl::queue> kvCopyQueue_;
     };
 
     Qwen35HybridBackend();
@@ -147,6 +153,9 @@ public:
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+    bool HasHostEmbedding() const noexcept { return embed_host_.valid(); }
+    bool LmHeadQ8Enabled() const noexcept { return lm_head_q8_enabled_; }
+    bool KvOffloadEnabled() const noexcept { return kv_offload_enabled_; }
 
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
@@ -253,6 +262,13 @@ private:
     void ensure_prefill_scores(Context& ctx, int seq_len);
     void ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len);
     void ensure_gdn_chunk_scratch(Context& ctx, int seq_len);
+    void EnsureEmbedHostScratch(Context& ctx, int count);
+    void ReleaseHostResources() noexcept;
+    void EmbedTokens(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
+    void ForwardLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    void PrefetchFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int length);
+    void WritebackFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int start_pos, int count);
+    void WaitKvWritebacks();
 
     void run_linear_delta_decode_gpu(Context& ctx, Layer& layer, LayerCache& cache,
                                      Tensor& qkv_src, Tensor& z_src,
@@ -305,9 +321,29 @@ private:
     Qwen35TextConfig cfg_{};
     bool is_nf4_ = false;
     Tensor* embed_weight_ = nullptr;
+    HostTensorView embed_host_{};
+    int* embed_host_ids_ = nullptr;
+    uint8_t* embed_host_rows_ = nullptr;
+    int embed_host_cap_ = 0;
+    sycl::event embed_h2d_event_{};
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
+    bool lm_head_q8_enabled_ = false;
+    Tensor lm_head_q8_weight_;
+    Tensor lm_head_q8_scale_;
     Tensor batchLogits_, batchLogitsView_;
+
+    struct KvStageSlot {
+        Tensor k;
+        Tensor v;
+        sycl::event prefetch_done;
+        sycl::event compute_done;
+        sycl::event writeback_done;
+    };
+    bool kv_offload_enabled_ = false;
+    std::shared_ptr<sycl::queue> kv_copy_queue_;
+    KvStageSlot kv_stage_[2];
+    std::vector<int> full_layer_indices_;
 
     std::vector<Layer> layers_;
     std::vector<Tensor> fused_weights_;

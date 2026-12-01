@@ -173,6 +173,9 @@ Tensor* Qwen35VisionEncoder::get_tensor(ModelWeights& weights,
                                         std::string* error_message,
                                         bool required) {
     if (!weights.has(name)) {
+        if (weights.has_host(name)) {
+            return &weights.upload(name);
+        }
         if (required) {
             set_error(error_message, "Missing tensor: " + name);
         }

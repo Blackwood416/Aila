@@ -219,7 +219,7 @@ private:
     std::unordered_map<std::string, HostTensorEntry> host_index_;
     Context* ctx_ = nullptr;
 
-    friend ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx);
+    friend ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bool include_visual);
     std::unique_ptr<MemoryMappedFile> mmap_file_;
 };
 
@@ -235,8 +235,8 @@ ModelWeights LoadSafetensors(const std::string& path, Context& ctx);
 // 2) 否则使用 model.safetensors.index.json + 分片 safetensors
 ModelWeights LoadModelWeightsFromDir(const std::string& model_dir, Context& ctx);
 
-ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx = nullptr);
-ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context& ctx);
+ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx = nullptr, bool include_visual = false);
+ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context& ctx, bool include_visual = false);
 
 bool parse_bnb_4bit_quant_state_json(const std::string& json_text,
                                      Bnb4BitQuantState& out,

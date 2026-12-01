@@ -136,6 +136,7 @@ void TestServerConfigAndEnv() {
     bool foundSycl = false;
     bool foundQ3Graph = false;
     bool foundQ35Graph = false;
+    bool foundQ35Offload = false;
     bool foundDgSteps = false;
     bool foundDead = false;
     for (const auto& item : catalog) {
@@ -146,6 +147,7 @@ void TestServerConfigAndEnv() {
         }
         if (key == "AILA_Q3_DECODE_GRAPH") foundQ3Graph = true;
         if (key == "AILA_Q35_DECODE_GRAPH") foundQ35Graph = true;
+        if (key == "AILA_Q35_KV_OFFLOAD") foundQ35Offload = true;
         if (key == "AILA_DIFFUSION_STEPS") foundDgSteps = true;
         if (key == "AILA_LORA_DIR" || key == "AILA_TTS_STREAM_BATCH" ||
             key == "AILA_DECODE_CHUNK_SIZE" || key == "AILA_CHAT_TEMPLATE" ||
@@ -154,7 +156,7 @@ void TestServerConfigAndEnv() {
         }
     }
     Expect(foundSycl, "SYCL_CACHE_PERSISTENT missing from EnvCatalog");
-    Expect(foundQ3Graph && foundQ35Graph, "Decode graph toggles missing from EnvCatalog");
+    Expect(foundQ3Graph && foundQ35Graph && foundQ35Offload, "Qwen3/3.5 toggles missing from EnvCatalog");
     Expect(foundDgSteps, "AILA_DIFFUSION_STEPS missing from EnvCatalog");
     Expect(!foundDead, "Dead/CLI-only keys must not remain in EnvCatalog");
 

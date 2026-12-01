@@ -1116,17 +1116,27 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     auto& context = loaded->device->context;
     ExecutionScope stage(loaded->device->trace.get(), ExecutionStage::ModelLoad, {loaded->traceModelId});
     detail::RunDeviceLifecycle<sycl::exception, aurex::AurexException>(loaded->device->fault, [&] {
-        // Q4E keeps MoE/PLE tables in the mmap; its backend uploads static
-        // projections and populates the bounded expert cache on demand.
-        loaded->weights = std::make_unique<ModelWeights>(qwen4exp
-            ? LoadModelWeightsLazy(modelDirectory, context)
+        // Q4E and Qwen3.5 Hybrid load via mmap lazy index so unused tensors
+        // (e.g. mtp.*, optional visual.*, or host-resident embed_tokens) never touch VRAM.
+        const bool skipQ35Vision = hybrid && aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+        const bool includeVisual = hybrid && spec.vision.enabled && !skipQ35Vision;
+        loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid)
+            ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
         if (denseWeights) {
+            auto isTextWeight = [](const std::string& name) {
+                return name.rfind("model.language_model.", 0) == 0 ||
+                       name.rfind("model.layers.", 0) == 0 ||
+                       name == "model.embed_tokens.weight" ||
+                       name == "lm_head.weight";
+            };
             for (const auto& name : loaded->weights->names()) {
                 const auto& tensor = loaded->weights->get(name);
-                const bool textWeight = name.rfind("model.language_model.", 0) == 0 ||
-                    name.rfind("model.layers.", 0) == 0 || name == "model.embed_tokens.weight" || name == "lm_head.weight";
-                if (textWeight && tensor.ndim() >= 2 && tensor.dtype() != aila::DType::bf16)
+                if (isTextWeight(name) && tensor.ndim() >= 2 && tensor.dtype() != aila::DType::bf16)
+                    throw Error(ErrorCode::UnsupportedModel, "Shared dense text projections require BF16 weights: " + name);
+            }
+            for (const auto& [name, entry] : loaded->weights->host_index()) {
+                if (isTextWeight(name) && entry.meta.shape.ndims >= 2 && entry.meta.dtype != DT_BF16)
                     throw Error(ErrorCode::UnsupportedModel, "Shared dense text projections require BF16 weights: " + name);
             }
         }
@@ -1136,7 +1146,15 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
         }
-        if (hybrid && spec.vision.enabled) {
+        if (hybrid) {
+            const auto& q35 = static_cast<const Qwen35HybridBackend&>(*loaded->backend);
+            auto updatedRes = aila::memory::qwen35_session_memory(
+                spec.qwen35_text, options.maxSequenceLength, options.maxRecurrentSnapshots,
+                q35.KvOffloadEnabled());
+            loaded->sessionReservationBytes = updatedRes.deviceBytes;
+            loaded->sessionHostReservationBytes = updatedRes.hostBytes;
+        }
+        if (hybrid && spec.vision.enabled && !skipQ35Vision) {
             auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
             std::string visionErr;
             try {
@@ -1150,6 +1168,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 } else {
                     AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder unavailable, continuing text-only: %s",
                                   visionErr.empty() ? "invalid vision config" : visionErr.c_str());
+                    context.synchronize();
+                    loaded->weights->erase_with_prefix("model.visual.");
+                    loaded->weights->erase_with_prefix("visual.");
                 }
             } catch (const sycl::exception&) {
                 throw;
@@ -1158,6 +1179,23 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             } catch (const std::exception& visionEx) {
                 AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder load failed, continuing text-only: %s",
                               visionEx.what());
+                context.synchronize();
+                loaded->weights->erase_with_prefix("model.visual.");
+                loaded->weights->erase_with_prefix("visual.");
+            }
+        } else if (hybrid && skipQ35Vision) {
+            AILA_LOG_INFO("[LoadedModel] Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1");
+        }
+        if (hybrid && loaded->weights) {
+            const auto& q35 = static_cast<const Qwen35HybridBackend&>(*loaded->backend);
+            std::vector<std::string> keep_prefixes;
+            if (q35.HasHostEmbedding()) {
+                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+            }
+            const size_t released_shards = loaded->weights->release_unused_shards(keep_prefixes);
+            if (released_shards > 0) {
+                AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
+                              released_shards);
             }
         }
         if (qwen4exp) {

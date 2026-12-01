@@ -45,7 +45,7 @@ inline SessionMemoryReservation qwen3_session_memory(const Qwen3Config& config, 
 }
 
 inline SessionMemoryReservation qwen35_session_memory(
-    const Qwen35TextConfig& config, int capacity, size_t maxSnapshots) {
+    const Qwen35TextConfig& config, int capacity, size_t maxSnapshots, bool kvOffloadEnabled = false) {
     const size_t layers = positive_memory_dimension(config.num_hidden_layers);
     positive_memory_dimension(capacity);
     if (config.layer_types.size() > layers) {
@@ -80,8 +80,13 @@ inline SessionMemoryReservation qwen35_session_memory(
     const auto recurrentElements = checked_memory_sum(stateElements, checked_memory_product(convRows, convChannels));
     const auto recurrentBytes = checked_memory_product(
         checked_memory_product(recurrentElements, sizeof(float)), linearLayers);
+    const size_t recurrentHostBytes =
+        checked_memory_product(recurrentBytes, checked_memory_sum(1, maxSnapshots));
+    if (kvOffloadEnabled) {
+        return {recurrentBytes, checked_memory_sum(fullBytes, recurrentHostBytes)};
+    }
     return {checked_memory_sum(fullBytes, recurrentBytes),
-            checked_memory_product(recurrentBytes, checked_memory_sum(1, maxSnapshots))};
+            recurrentHostBytes};
 }
 
 // Qwen4Exp (Qwen3.8-Flash-Next) is a fixed 48-layer architecture with a

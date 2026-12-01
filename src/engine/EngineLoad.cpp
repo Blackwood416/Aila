@@ -94,7 +94,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return false;
             }
             const bool allow_bf16_compute =
-                (spec.family == ModelFamily::DiffusionGemma || spec.family == ModelFamily::Qwen4Exp) &&
+                (spec.family == ModelFamily::DiffusionGemma || spec.family == ModelFamily::Qwen4Exp ||
+                 spec.family == ModelFamily::Qwen35Hybrid) &&
                 quant.bnb_4bit_compute_dtype == "bfloat16";
             if (quant.bnb_4bit_compute_dtype != "float16" &&
                 !allow_bf16_compute) {
@@ -272,8 +273,15 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 4. Load model weights
         AILA_LOG_INFO("[4/4] Loading model weights...");
+        const bool skip_q35_vision = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+        const bool q35_use_lazy =
+            model_spec_.family == ModelFamily::Qwen35Hybrid &&
+            (model_spec_.is_bitsandbytes_4bit() || lora_dir_.empty());
         if (model_spec_.family == ModelFamily::Qwen4Exp) {
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_));
+        } else if (q35_use_lazy) {
+            const bool include_visual = model_spec_.vision.enabled && !skip_q35_vision;
+            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
         } else {
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsFromDir(model_dir, *ctx_));
         }
@@ -405,7 +413,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         vision_backend_enabled_ = false;
         vision_encoder_.reset();
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid && model_spec_.vision.enabled) {
+        if (model_spec_.family == ModelFamily::Qwen35Hybrid && model_spec_.vision.enabled && !skip_q35_vision) {
             vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
             std::string vision_error;
             if (vision_encoder_->load(*ctx_, *weights_, model_spec_, model_dir_, &vision_error)) {
@@ -417,7 +425,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               vision_error.c_str());
                 vision_encoder_.reset();
                 vision_backend_enabled_ = false;
+                if (weights_) {
+                    ctx_->synchronize();
+                    weights_->erase_with_prefix("model.visual.");
+                    weights_->erase_with_prefix("visual.");
+                }
             }
+        } else if (model_spec_.family == ModelFamily::Qwen35Hybrid && skip_q35_vision) {
+            AILA_LOG_INFO("[Vision] Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1");
         } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
             vision_encoder_ = std::make_unique<aila::vision::Gemma4VisionEncoder>();
             std::string vision_error;
@@ -430,6 +445,19 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               vision_error.c_str());
                 vision_encoder_.reset();
                 vision_backend_enabled_ = false;
+            }
+        }
+
+        if (q35_use_lazy && weights_) {
+            auto* q35_backend = dynamic_cast<Qwen35HybridBackend*>(backend_.get());
+            std::vector<std::string> keep_prefixes;
+            if (q35_backend && q35_backend->HasHostEmbedding()) {
+                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+            }
+            const size_t released_shards = weights_->release_unused_shards(keep_prefixes);
+            if (released_shards > 0) {
+                AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
+                              released_shards);
             }
         }
 

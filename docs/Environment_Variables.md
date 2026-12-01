@@ -197,11 +197,16 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 | `AILA_Q35_EXPERIMENTAL_GROUPED_LINEAR_GPU` | bool | `false` | Run grouped linear attention on GPU (experimental) |
 | `AILA_Q35_FORCE_HOST_GROUPED_LINEAR` | bool | `false` | Force host-side grouped linear attention fallback |
 
-### LM Head
+### LM Head & Large-Model Memory Management
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_Q35_DIRECT_TIED_LM_HEAD` | bool | `false` | Force direct tied LM head (use embed weight directly instead of transposed copy) |
+| `AILA_Q35_HOST_EMBED` | bool | auto | Keep `model.language_model.embed_tokens.weight` on host mmap and gather rows via pinned async H2D instead of VRAM (`auto`: enabled when `hidden_size >= 4096` or `num_hidden_layers >= 48`, e.g. Qwen3.8-27B saves 2425 MB VRAM) |
+| `AILA_Q35_LM_HEAD_Q8` | bool | auto | Stream-quantize standalone BF16 `lm_head.weight` to block-64 INT8 (4096-row staging) and execute via Aurex `w8a16` (`auto`: enabled when `hidden_size >= 4096` or `num_hidden_layers >= 48`, cutting 27B head VRAM from 2425 MB to 1288 MB) |
+| `AILA_Q35_KV_OFFLOAD` | bool | auto | Offload full-attention KV caches to pinned host memory with a 2-slot double-buffered async prefetch/writeback copy queue (`auto`: enabled when full-GPU KV + runtime scratch + `AILA_Q35_VRAM_RESERVE_MB` exceeds available DXGI/device VRAM) |
+| `AILA_Q35_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved by the Qwen3.5 auto KV offload budget decision |
+| `AILA_Q35_SKIP_VISION` | bool | `false` | Skip indexing and loading `model.visual.*` weights on Qwen3.5 Hybrid models (~234 MB VRAM saved for text-only serving) |
 
 ### Vision
 

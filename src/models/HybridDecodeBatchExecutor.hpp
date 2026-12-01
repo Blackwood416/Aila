@@ -26,7 +26,8 @@ struct HybridDecodeBatchExecutor {
         const bool stats = model.policy_.q35_debug_layer_stats;
         const int detail = model.policy_.q35_debug_layer_detail;
         const bool compare = model.policy_.q35_debug_linear_compare;
-        return model.decoderPlan_ && !profile && !stats && detail < 0 && !compare &&
+        return model.decoderPlan_ && !model.kv_offload_enabled_ &&
+            !profile && !stats && detail < 0 && !compare &&
             std::none_of(model.decoderPlan_->layers.begin(), model.decoderPlan_->layers.end(),
                          [](const auto& plan) { return plan.kind == HybridLayerKind::LegacyLinearAttention; });
     }
@@ -77,7 +78,7 @@ struct HybridDecodeBatchExecutor {
             ops::fused_add_rms_norm_decode_rows(ctx, input, residual, weight, model.cfg_.rms_norm_eps,
                                                 output, count, model.hidden_size_);
         };
-        ops::embedding_lookup(ctx, *model.embed_weight_, tokenIdsDevice, count, buf.hidden, model.hidden_size_);
+        model.EmbedTokens(ctx, tokenIdsDevice, count, buf.hidden);
         for (int r = 0; r < count; ++r) {
             auto& session = *sessions[static_cast<size_t>(r)];
             if (session.embeddingOverrideHiddenSize_ != model.hidden_size_) continue;
@@ -469,7 +470,7 @@ struct HybridDecodeBatchExecutor {
         }
         // Batched LM head reads the vocabulary matrix once across all sequences
         // while keeping every row's single-row GEMV reduction order.
-        model.lm_head_.ForwardDecodeRows(ctx, buf.normed, model.batchLogits_, count);
+        model.ForwardLmHead(ctx, buf.normed, model.batchLogits_, count);
         for (auto* session : sessions) model.CaptureSnapshot(ctx, *session, session->currentLength_ + 1, 1);
         for (auto* session : sessions) ++session->currentLength_;
         return model.batchLogitsView_;

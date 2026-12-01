@@ -6,6 +6,7 @@
 #include "memory/SessionMemory.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #include "profile/Profiling.hpp"
+#include "utils/DxgiMemory.hpp"
 #include "utils/EnvUtils.hpp"
 #include <algorithm>
 #include <array>
@@ -391,6 +392,169 @@ void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_rows(
     }
 }
 
+void Qwen35HybridBackend::EnsureEmbedHostScratch(Context& ctx, int count) {
+    if (count <= embed_host_cap_) return;
+    if (embed_h2d_event_ != sycl::event{}) {
+        embed_h2d_event_.wait_and_throw();
+        embed_h2d_event_ = sycl::event{};
+    }
+    if (embed_host_ids_) {
+        ctx.free_host(embed_host_ids_);
+        embed_host_ids_ = nullptr;
+    }
+    if (embed_host_rows_) {
+        ctx.free_host(embed_host_rows_);
+        embed_host_rows_ = nullptr;
+    }
+    const int new_cap = std::max(count, std::min(max_seq_len_, round_up_seq(count, 64)));
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+    embed_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(new_cap) * sizeof(int)));
+    embed_host_rows_ = static_cast<uint8_t*>(ctx.alloc_host(static_cast<size_t>(new_cap) * row_bytes));
+    embed_host_cap_ = new_cap;
+}
+
+void Qwen35HybridBackend::ReleaseHostResources() noexcept {
+    if (kv_copy_queue_) {
+        try { kv_copy_queue_->wait_and_throw(); } catch (...) {}
+    }
+    if (embed_h2d_event_ != sycl::event{}) {
+        try { embed_h2d_event_.wait_and_throw(); } catch (...) {}
+        embed_h2d_event_ = sycl::event{};
+    }
+    if (context_) {
+        if (embed_host_ids_) {
+            try { context_->free_host(embed_host_ids_); } catch (...) {}
+            embed_host_ids_ = nullptr;
+        }
+        if (embed_host_rows_) {
+            try { context_->free_host(embed_host_rows_); } catch (...) {}
+            embed_host_rows_ = nullptr;
+        }
+    }
+    embed_host_cap_ = 0;
+    embed_host_ = HostTensorView{};
+    for (int s = 0; s < 2; ++s) {
+        kv_stage_[s] = KvStageSlot{};
+    }
+    kv_copy_queue_.reset();
+    kv_offload_enabled_ = false;
+    full_layer_indices_.clear();
+    lm_head_q8_weight_ = Tensor{};
+    lm_head_q8_scale_ = Tensor{};
+    lm_head_q8_enabled_ = false;
+}
+
+void Qwen35HybridBackend::EmbedTokens(
+    Context& ctx, const int* token_ids_device, int count, Tensor& dst) {
+    if (!embed_host_.valid()) {
+        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
+        return;
+    }
+    EnsureEmbedHostScratch(ctx, count);
+    // Blocking D2H drains the compute queue (and any previous async H2D on it),
+    // making embed_host_rows_ safe to overwrite.
+    ctx.memcpy_d2h(embed_host_ids_, token_ids_device, static_cast<size_t>(count) * sizeof(int));
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+    const int64_t vocab_rows = embed_host_.shape[0];
+    for (int t = 0; t < count; ++t) {
+        const int id = embed_host_ids_[t];
+        if (id < 0 || id >= vocab_rows) {
+            throw std::runtime_error("Qwen35HybridBackend: token id " + std::to_string(id) +
+                                     " outside host embedding table");
+        }
+        std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
+                    embed_host_.ptr + static_cast<size_t>(id) * row_bytes,
+                    row_bytes);
+    }
+    embed_h2d_event_ = ctx.memcpy_h2d_async(dst.data(), embed_host_rows_,
+                                            static_cast<size_t>(count) * row_bytes);
+}
+
+void Qwen35HybridBackend::ForwardLmHead(
+    Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lm_head_q8_enabled_) {
+        const auto w_v = aurex::TensorView::make_2d(
+            lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
+        const auto s_v = aurex::TensorView::make_2d(
+            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64, aurex::DType::F32);
+        const auto x_v = aurex::TensorView::make_2d(
+            input.data(), rows, hidden_size_, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(
+            output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+        if (rows <= 4) {
+            aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+        } else {
+            aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+        }
+        return;
+    }
+    if (rows > 1 && rows <= 4) {
+        lm_head_.ForwardDecodeRows(ctx, input, output, rows);
+    } else {
+        lm_head_.forward(ctx, input, output, rows);
+    }
+}
+
+void Qwen35HybridBackend::PrefetchFullKvSlot(
+    const LayerCache& cache, int slot_idx, int capacity, int length) {
+    if (!kv_copy_queue_ || !cache.kv_on_host || length <= 0) return;
+    auto& slot = kv_stage_[slot_idx];
+    std::vector<sycl::event> deps;
+    if (slot.compute_done != sycl::event{}) deps.push_back(slot.compute_done);
+    if (slot.writeback_done != sycl::event{}) deps.push_back(slot.writeback_done);
+    if (!deps.empty()) {
+        kv_copy_queue_->ext_oneapi_submit_barrier(deps);
+    }
+    const size_t head_stride = static_cast<size_t>(capacity) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+    const size_t slice_bytes = static_cast<size_t>(length) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+    auto* dst_k = static_cast<uint8_t*>(slot.k.data());
+    auto* dst_v = static_cast<uint8_t*>(slot.v.data());
+    const auto* src_k = static_cast<const uint8_t*>(cache.host_k_pinned);
+    const auto* src_v = static_cast<const uint8_t*>(cache.host_v_pinned);
+    sycl::event last_ev{};
+    for (int h = 0; h < full_kv_heads_; ++h) {
+        const size_t off = static_cast<size_t>(h) * head_stride;
+        kv_copy_queue_->memcpy(dst_k + off, src_k + off, slice_bytes);
+        last_ev = kv_copy_queue_->memcpy(dst_v + off, src_v + off, slice_bytes);
+    }
+    slot.prefetch_done = last_ev;
+}
+
+void Qwen35HybridBackend::WritebackFullKvSlot(
+    const LayerCache& cache, int slot_idx, int capacity, int start_pos, int count) {
+    if (!kv_copy_queue_ || !cache.kv_on_host || count <= 0) return;
+    auto& slot = kv_stage_[slot_idx];
+    if (slot.compute_done != sycl::event{}) {
+        kv_copy_queue_->ext_oneapi_submit_barrier(std::vector<sycl::event>{slot.compute_done});
+    }
+    const size_t head_stride = static_cast<size_t>(capacity) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+    const size_t pos_offset = static_cast<size_t>(start_pos) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+    const size_t slice_bytes = static_cast<size_t>(count) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+    const auto* src_k = static_cast<const uint8_t*>(slot.k.data());
+    const auto* src_v = static_cast<const uint8_t*>(slot.v.data());
+    auto* dst_k = static_cast<uint8_t*>(cache.host_k_pinned);
+    auto* dst_v = static_cast<uint8_t*>(cache.host_v_pinned);
+    sycl::event last_ev{};
+    for (int h = 0; h < full_kv_heads_; ++h) {
+        const size_t off = static_cast<size_t>(h) * head_stride + pos_offset;
+        kv_copy_queue_->memcpy(dst_k + off, src_k + off, slice_bytes);
+        last_ev = kv_copy_queue_->memcpy(dst_v + off, src_v + off, slice_bytes);
+    }
+    slot.writeback_done = last_ev;
+}
+
+void Qwen35HybridBackend::WaitKvWritebacks() {
+    if (!kv_copy_queue_) return;
+    for (int s = 0; s < 2; ++s) {
+        if (kv_stage_[s].writeback_done != sycl::event{}) {
+            kv_stage_[s].writeback_done.wait_and_throw();
+            kv_stage_[s].writeback_done = sycl::event{};
+        }
+        kv_stage_[s].prefetch_done = sycl::event{};
+        kv_stage_[s].compute_done = sycl::event{};
+    }
+}
+
 Qwen35HybridBackend::Qwen35HybridBackend()
     : profile_(std::make_unique<ProfileState>()) {}
 
@@ -400,7 +564,11 @@ Qwen35HybridBackend::~Qwen35HybridBackend() {
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
+    if (kv_copy_queue_) {
+        try { kv_copy_queue_->wait_and_throw(); } catch (...) {}
+    }
     defaultSession_.reset();
+    ReleaseHostResources();
 }
 
 Qwen35HybridBackend::Session::Session(
@@ -428,8 +596,23 @@ Qwen35HybridBackend::Session::~Session() {
     // Covers asynchronous forward/reset as well as partially allocated sessions.
     // Context must outlive the Session, including when construction fails.
     InvalidateDecodeGraph();
+    if (kvCopyQueue_) {
+        try { kvCopyQueue_->wait_and_throw(); } catch (...) {}
+    }
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
+        for (auto& cache : layerCaches_) {
+            if (cache.host_k_pinned) {
+                try { context_->free_host(cache.host_k_pinned); } catch (...) {}
+                cache.host_k_pinned = nullptr;
+            }
+            if (cache.host_v_pinned) {
+                try { context_->free_host(cache.host_v_pinned); } catch (...) {}
+                cache.host_v_pinned = nullptr;
+            }
+            cache.host_kv_bytes = 0;
+            cache.kv_on_host = false;
+        }
     }
 }
 
@@ -444,8 +627,9 @@ Qwen35HybridBackend::CreateSessionImpl(
             "Qwen35HybridBackend::CreateSession: context does not match the loaded model");
     }
 
+    const bool useHostKv = kv_offload_enabled_ && !quantizedKv;
     const auto reservation = aila::memory::qwen35_session_memory(
-        cfg_, max_seq_len_, boundedSnapshots ? maxSnapshots : 0);
+        cfg_, max_seq_len_, boundedSnapshots ? maxSnapshots : 0, useHostKv);
     // The shared helper checked these dimensions and products before any
     // allocation; use the same reservation as model-level admission.
     const size_t recurrentElements = static_cast<size_t>(linear_kv_heads_) *
@@ -458,6 +642,7 @@ Qwen35HybridBackend::CreateSessionImpl(
     // queued initialization writes if a later allocation fails.
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, boundedSnapshots, maxSnapshots));
+    session->kvCopyQueue_ = kv_copy_queue_;
     session->layerCaches_.resize(layers_.size());
     const auto kvType = quantizedKv
         ? aila::DType::f8_e4m3 : aila::DType::bf16;
@@ -488,19 +673,31 @@ Qwen35HybridBackend::CreateSessionImpl(
             const int valueHeads = legacyLinear ? linear_kv_heads_ : full_kv_heads_;
             const int keyDim = legacyLinear ? linear_head_dim_ : full_head_dim_;
             const int valueDim = legacyLinear ? cfg_.linear_value_head_dim : full_head_dim_;
-            cache.k = Tensor::allocate(
-                ctx, {static_cast<int64_t>(keyHeads), static_cast<int64_t>(max_seq_len_),
-                      static_cast<int64_t>(keyDim)}, kvType);
-            cache.v = Tensor::allocate(
-                ctx, {static_cast<int64_t>(valueHeads), static_cast<int64_t>(max_seq_len_),
-                      static_cast<int64_t>(valueDim)}, kvType);
+            if (!legacyLinear && useHostKv) {
+                const size_t kvBytes = static_cast<size_t>(keyHeads) *
+                    static_cast<size_t>(max_seq_len_) * static_cast<size_t>(keyDim) * sizeof(bf16);
+                cache.host_k_pinned = ctx.alloc_host(kvBytes);
+                cache.host_v_pinned = ctx.alloc_host(kvBytes);
+                cache.host_kv_bytes = kvBytes;
+                cache.kv_on_host = true;
+                std::memset(cache.host_k_pinned, 0, kvBytes);
+                std::memset(cache.host_v_pinned, 0, kvBytes);
+            } else {
+                cache.k = Tensor::allocate(
+                    ctx, {static_cast<int64_t>(keyHeads), static_cast<int64_t>(max_seq_len_),
+                          static_cast<int64_t>(keyDim)}, kvType);
+                cache.v = Tensor::allocate(
+                    ctx, {static_cast<int64_t>(valueHeads), static_cast<int64_t>(max_seq_len_),
+                          static_cast<int64_t>(valueDim)}, kvType);
+            }
         }
         for (const auto* tensor : {&cache.k, &cache.v, &cache.linear_state, &cache.linear_conv_state}) {
             actualCacheBytes = aila::memory::checked_memory_sum(actualCacheBytes, tensor->size_bytes());
         }
     }
     session->cacheBytes_ = actualCacheBytes;
-    session->hostReservationBytes_ = decoderPlan_->hasRecurrentLayers ? reservation.hostBytes : 0;
+    session->hostReservationBytes_ =
+        (decoderPlan_->hasRecurrentLayers || useHostKv) ? reservation.hostBytes : 0;
     return session;
 }
 
@@ -747,11 +944,13 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     if (context_) context_->synchronize();
     defaultSession_.reset();
+    ReleaseHostResources();
     decoderPlan_.reset();
     sessionOwner_.reset();
     buf_ = Buffers();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
+    embed_weight_ = nullptr;
     context_ = &ctx;
     profile_->decode.reset();
     profile_->prefill.reset();
@@ -825,8 +1024,14 @@ bool Qwen35HybridBackend::load(Context& ctx,
     max_qkv_dim_ = std::max(full_q_proj_dim_, linear_qkv_dim_);
     max_attn_dim_ = std::max(full_q_dim_, linear_kv_dim_);
 
+    auto ensure_weight = [&](const std::string& name) -> Tensor& {
+        if (!weights.has(name) && weights.has_host(name)) {
+            return weights.upload(name, ctx);
+        }
+        return weights.get(name);
+    };
     auto transpose_weight = [&](const std::string& name) -> Tensor* {
-        Tensor& src = weights.get(name);
+        Tensor& src = ensure_weight(name);
         int64_t out_f = src.shape(0);
         int64_t in_f = src.shape(1);
         Tensor dst = Tensor::allocate(ctx, {in_f, out_f}, src.dtype());
@@ -836,7 +1041,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return &weights.get(name);
     };
     auto plus_one_norm_weight = [&](const std::string& name) -> Tensor* {
-        Tensor& src = weights.get(name);
+        Tensor& src = ensure_weight(name);
         if (src.dtype() != aila::DType::bf16) {
             return &src;
         }
@@ -852,7 +1057,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return &weights.get(name);
     };
     auto ensure_f32_weight = [&](const std::string& name) -> Tensor* {
-        Tensor& src = weights.get(name);
+        Tensor& src = ensure_weight(name);
         if (src.dtype() == aila::DType::f32) {
             return &src;
         }
@@ -879,15 +1084,38 @@ bool Qwen35HybridBackend::load(Context& ctx,
             weights.erase(name);
         }
     };
-    auto erase_bnb_weight = [&](const std::string& name) {
-        erase_language_weight(name);
+    auto erase_bnb_aux_only = [&](const std::string& name) {
         erase_language_weight(name + ".quant_state.bitsandbytes__nf4");
+        erase_language_weight(name + ".absmax");
+        erase_language_weight(name + ".nested_absmax");
+        erase_language_weight(name + ".nested_quant_map");
         erase_language_weight(name + ".absmax.bitsandbytes__nf4");
         erase_language_weight(name + ".nested_absmax.bitsandbytes__nf4");
         erase_language_weight(name + ".nested_quant_map.bitsandbytes__nf4");
+    };
+    auto erase_bnb_weight = [&](const std::string& name) {
+        erase_language_weight(name);
+        erase_bnb_aux_only(name);
         // NOTE: quant_map is NOT erased — fused linears still reference it.
     };
+    auto upload_bnb_weight = [&](const std::string& name) {
+        const std::string suffixes[] = {
+            "",
+            ".absmax",
+            ".quant_map",
+            ".nested_absmax",
+            ".nested_quant_map",
+            ".quant_state.bitsandbytes__nf4",
+        };
+        for (const auto& suffix : suffixes) {
+            const std::string full = name + suffix;
+            if (!weights.has(full) && weights.has_host(full)) {
+                weights.upload(full, ctx);
+            }
+        }
+    };
     auto init_nf4_proj = [&](const std::string& name, Projection& proj) -> bool {
+        upload_bnb_weight(name);
         Bnb4BitWeightRef ref;
         std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
@@ -941,8 +1169,8 @@ bool Qwen35HybridBackend::load(Context& ctx,
     auto populate_host_linear_params = [&](Layer& layer, const std::string& prefix) -> bool {
         layer.linear_norm_weight = ensure_f32_weight(prefix + "linear_attn.norm.weight");
         layer.linear_A_log = ensure_f32_weight(prefix + "linear_attn.A_log");
-        layer.linear_dt_bias = &weights.get(prefix + "linear_attn.dt_bias");
-        layer.linear_conv1d_weight = &weights.get(prefix + "linear_attn.conv1d.weight");
+        layer.linear_dt_bias = &ensure_weight(prefix + "linear_attn.dt_bias");
+        layer.linear_conv1d_weight = &ensure_weight(prefix + "linear_attn.conv1d.weight");
         if (!layer.linear_norm_weight || !layer.linear_A_log) {
             return false;
         }
@@ -987,7 +1215,26 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return true;
     };
 
-    embed_weight_ = &weights.get("model.language_model.embed_tokens.weight");
+    const std::string embed_name = "model.language_model.embed_tokens.weight";
+    const bool large_hybrid_model = (hidden_size_ >= 4096 || cfg_.num_hidden_layers >= 48);
+    bool want_host_embed = large_hybrid_model;
+    aila::env::read_flag_if_present("AILA_Q35_HOST_EMBED", &want_host_embed);
+    if (want_host_embed && weights.has_host(embed_name)) {
+        const HostTensorView host_view = weights.host_view(embed_name);
+        if (host_view.valid() && host_view.dtype == DT_BF16 &&
+            host_view.shape.size() == 2 && host_view.shape[1] == hidden_size_) {
+            embed_host_ = host_view;
+            embed_weight_ = nullptr;
+            if (weights.has(embed_name)) {
+                weights.erase(embed_name);
+            }
+            AILA_LOG_INFO("[Qwen3.5] embed_tokens kept on host mmap (%.1f MB VRAM saved)",
+                          static_cast<double>(host_view.bytes) / (1024.0 * 1024.0));
+        }
+    }
+    if (!embed_host_.valid()) {
+        embed_weight_ = &ensure_weight(embed_name);
+    }
 
     layers_.clear();
     fused_weights_.clear();
@@ -1003,6 +1250,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
         auto& layer = layers_[i];
         std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
         std::vector<std::string> weights_to_erase;
+        std::vector<std::string> bnb_aux_to_erase;
 
         // Qwen3.5 RMSNorm uses (1 + weight) instead of direct weight multiply.
         layer.input_ln_weight = plus_one_norm_weight(prefix + "input_layernorm.weight");
@@ -1021,6 +1269,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 if (!init_nf4_proj(prefix + "linear_attn.out_proj.weight", layer.linear_o_proj)) {
                     return false;
                 }
+                bnb_aux_to_erase.push_back(prefix + "linear_attn.out_proj.weight");
                 Projection linear_qkv_proj;
                 Projection linear_z_proj;
                 Projection linear_a_proj;
@@ -1053,6 +1302,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 if (!init_nf4_proj(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
                     return false;
                 }
+                bnb_aux_to_erase.push_back(prefix + "self_attn.o_proj.weight");
                 Projection q_proj;
                 Projection k_proj;
                 Projection v_proj;
@@ -1097,6 +1347,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
             }
             weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
             weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+            bnb_aux_to_erase.push_back(prefix + "mlp.down_proj.weight");
         } else {
             if (is_linear) {
                 Tensor* o_w = transpose_weight(prefix + "linear_attn.out_proj.weight");
@@ -1210,11 +1461,14 @@ bool Qwen35HybridBackend::load(Context& ctx,
             }
         }
 
-        if (!weights_to_erase.empty()) {
+        if (!weights_to_erase.empty() || !bnb_aux_to_erase.empty()) {
             ctx.synchronize();
             for (const auto& name : weights_to_erase) {
                 if (is_nf4_) erase_bnb_weight(name);
                 else erase_language_weight(name);
+            }
+            for (const auto& name : bnb_aux_to_erase) {
+                erase_bnb_aux_only(name);
             }
         }
     }
@@ -1222,15 +1476,78 @@ bool Qwen35HybridBackend::load(Context& ctx,
     final_norm_weight_ = plus_one_norm_weight("model.language_model.norm.weight");
 
     bool lm_head_loaded = false;
-    if (weights.has("lm_head.weight") &&
-        (!is_nf4_ ||
-         (!weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
-          weights.get("lm_head.weight").dtype() != aila::DType::u8))) {
-        Tensor* lm_w = transpose_weight("lm_head.weight");
-        lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
-        lm_head_loaded = true;
-        AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone%s)", is_nf4_ ? " dense" : "");
+    const bool has_standalone_lm_head =
+        weights.has("lm_head.weight") || weights.has_host("lm_head.weight");
+    const bool lm_head_is_nf4 =
+        weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") ||
+        weights.has_host("lm_head.weight.quant_state.bitsandbytes__nf4") ||
+        (weights.has("lm_head.weight") && weights.get("lm_head.weight").dtype() == aila::DType::u8) ||
+        (weights.has_host("lm_head.weight") && weights.host_view("lm_head.weight").dtype == DT_U8);
+    if (has_standalone_lm_head && (!is_nf4_ || !lm_head_is_nf4)) {
+        bool want_q8_head = large_hybrid_model;
+        aila::env::read_flag_if_present("AILA_Q35_LM_HEAD_Q8", &want_q8_head);
+        const bool can_q8_head =
+            want_q8_head && ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
+        const HostTensorView lm_host =
+            weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
+        if (can_q8_head &&
+            ((lm_host.valid() && lm_host.dtype == DT_BF16 && lm_host.shape.size() == 2 &&
+              lm_host.shape[0] == cfg_.vocab_size && lm_host.shape[1] == hidden_size_) ||
+             (weights.has("lm_head.weight") &&
+              weights.get("lm_head.weight").dtype() == aila::DType::bf16 &&
+              weights.get("lm_head.weight").ndim() == 2 &&
+              weights.get("lm_head.weight").shape(0) == cfg_.vocab_size &&
+              weights.get("lm_head.weight").shape(1) == hidden_size_))) {
+            lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::s8);
+            lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
+            if (!weights.has("lm_head.weight") && lm_host.valid()) {
+                // Stream-quantize in 4096-row chunks (~40 MB staging) to avoid a 2.4 GB BF16 peak.
+                constexpr int kChunkRows = 4096;
+                const int stage_rows = std::min(kChunkRows, cfg_.vocab_size);
+                Tensor stage_bf16 = Tensor::allocate(ctx, {stage_rows, hidden_size_}, aila::DType::bf16);
+                const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+                const int scales_per_row = hidden_size_ / 64;
+                for (int row0 = 0; row0 < cfg_.vocab_size; row0 += stage_rows) {
+                    const int rows = std::min(stage_rows, cfg_.vocab_size - row0);
+                    ctx.memcpy_h2d(stage_bf16.data(),
+                                   lm_host.ptr + static_cast<size_t>(row0) * row_bytes,
+                                   static_cast<size_t>(rows) * row_bytes);
+                    Tensor raw_slice = Tensor::view(ctx, stage_bf16.data(), {rows, hidden_size_}, aila::DType::bf16);
+                    Tensor q8_slice = Tensor::view(
+                        ctx,
+                        lm_head_q8_weight_.data_as<int8_t>() + static_cast<size_t>(row0) * static_cast<size_t>(hidden_size_),
+                        {rows, hidden_size_}, aila::DType::s8);
+                    Tensor sc_slice = Tensor::view(
+                        ctx,
+                        lm_head_q8_scale_.data_as<float>() + static_cast<size_t>(row0) * static_cast<size_t>(scales_per_row),
+                        {rows, scales_per_row}, aila::DType::f32);
+                    ops::quantize_bf16_weights_q8_64(ctx, raw_slice, q8_slice, sc_slice);
+                    ctx.synchronize();
+                }
+            } else {
+                Tensor& raw_lm = weights.get("lm_head.weight");
+                ops::quantize_bf16_weights_q8_64(ctx, raw_lm, lm_head_q8_weight_, lm_head_q8_scale_);
+                ctx.synchronize();
+                weights.erase("lm_head.weight");
+            }
+            lm_head_q8_enabled_ = true;
+            lm_head_loaded = true;
+            const double raw_mb = static_cast<double>(size_t(cfg_.vocab_size) * size_t(hidden_size_) * sizeof(bf16)) / (1024.0 * 1024.0);
+            const double q8_mb = static_cast<double>(lm_head_q8_weight_.size_bytes() + lm_head_q8_scale_.size_bytes()) / (1024.0 * 1024.0);
+            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone Q8 block64: %.1f MB vs %.1f MB BF16)",
+                          q8_mb, raw_mb);
+        } else {
+            // Keep raw [vocab, hidden] row-major layout directly (preprocessed=false) so Linear uses
+            // Aurex gemv_bf16 / gemm_bf16_nt without allocating a duplicate 2.4 GB transpose copy.
+            Tensor& raw_lm = ensure_weight("lm_head.weight");
+            lm_head_.init(ctx, raw_lm, hidden_size_, cfg_.vocab_size, /*preprocessed=*/false, /*prepare_gemv=*/false);
+            lm_head_loaded = true;
+            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone%s direct row-major)", is_nf4_ ? " dense" : "");
+        }
     } else if (!is_nf4_ || cfg_.tie_word_embeddings) {
+        if (!embed_weight_) {
+            embed_weight_ = &ensure_weight(embed_name);
+        }
         bool tied_lm_head_ready = false;
         bool prefer_preprocessed_tied_lm_head = is_exact_q35_0p8b_spec && !force_direct_tied_lm_head;
         if (prefer_preprocessed_tied_lm_head) {
@@ -1268,6 +1585,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
     if (!lm_head_loaded) {
         // tie_word_embeddings=false with quantized lm_head — dequantize on GPU
+        upload_bnb_weight("lm_head.weight");
         Bnb4BitWeightRef lm_ref;
         if (!LoadBnb4BitWeightRef(ctx, weights, "lm_head.weight", lm_ref, nullptr)) {
             throw std::runtime_error("Qwen3.5 BNB: tie_word_embeddings=false but failed to load lm_head.weight ref");
@@ -1385,6 +1703,78 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
     AILA_LOG_INFO("%s KV Cache config: quantized=%s", tag, legacyQuantizedKv_ ? "true" : "false");
     BuildDecoderPlan();
+    full_layer_indices_.clear();
+    for (int idx = 0; idx < static_cast<int>(decoderPlan_->layers.size()); ++idx) {
+        if (decoderPlan_->layers[static_cast<size_t>(idx)].kind == LayerKind::FullAttention) {
+            full_layer_indices_.push_back(idx);
+        }
+    }
+
+    // Decide whether to offload full-attention KV caches to pinned host memory
+    // with 2-slot double-buffered async prefetch over a dedicated copy queue.
+    kv_offload_enabled_ = false;
+    if (!legacyQuantizedKv_ && full_layer_indices_.size() > 2) {
+        bool explicit_kv_offload = false;
+        if (aila::env::read_flag_if_present("AILA_Q35_KV_OFFLOAD", &explicit_kv_offload)) {
+            kv_offload_enabled_ = explicit_kv_offload;
+        } else {
+            const auto gpu_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, false);
+            const auto offload_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, true);
+            const size_t full_kv_bytes = gpu_res.deviceBytes > offload_res.deviceBytes
+                ? (gpu_res.deviceBytes - offload_res.deviceBytes) : 0;
+            const size_t stage_bytes = size_t(2) * size_t(2) * static_cast<size_t>(full_kv_heads_) *
+                static_cast<size_t>(max_seq_len_) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+            size_t avail_vram = 0;
+            const auto dxgi = aila::QueryDxgiLocalVram();
+            if (dxgi.valid) {
+                avail_vram = static_cast<size_t>(dxgi.availableBytes);
+            }
+            size_t sycl_total = ctx.queue().get_device().get_info<sycl::info::device::global_mem_size>();
+            if (ctx.device_allocation_limit() > 0) {
+                sycl_total = std::min(sycl_total, ctx.device_allocation_limit());
+            }
+            const size_t sycl_used = ctx.current_allocated_bytes();
+            const size_t sycl_avail = sycl_total > sycl_used ? (sycl_total - sycl_used) : 0;
+            if (avail_vram == 0 || (sycl_avail > 0 && sycl_avail < avail_vram)) {
+                avail_vram = sycl_avail;
+            }
+            const size_t reserve_mb = static_cast<size_t>(
+                std::max(0, aila::env::read_int("AILA_Q35_VRAM_RESERVE_MB", 1400)));
+            const size_t runtime_scratch_est = large_hybrid_model ? (320ULL << 20) : (128ULL << 20);
+            const size_t needed_for_gpu_kv =
+                gpu_res.deviceBytes + runtime_scratch_est + (reserve_mb << 20);
+            if (full_kv_bytes > stage_bytes && needed_for_gpu_kv > avail_vram) {
+                kv_offload_enabled_ = true;
+            }
+        }
+        if (kv_offload_enabled_) {
+            kv_copy_queue_ = std::make_shared<sycl::queue>(
+                ctx.queue().get_context(),
+                ctx.queue().get_device(),
+                sycl::property_list{sycl::property::queue::in_order()});
+            for (int s = 0; s < 2; ++s) {
+                kv_stage_[s].k = Tensor::allocate(
+                    ctx, {static_cast<int64_t>(full_kv_heads_),
+                          static_cast<int64_t>(max_seq_len_),
+                          static_cast<int64_t>(full_head_dim_)},
+                    aila::DType::bf16);
+                kv_stage_[s].v = Tensor::allocate(
+                    ctx, {static_cast<int64_t>(full_kv_heads_),
+                          static_cast<int64_t>(max_seq_len_),
+                          static_cast<int64_t>(full_head_dim_)},
+                    aila::DType::bf16);
+                kv_stage_[s].prefetch_done = sycl::event{};
+                kv_stage_[s].compute_done = sycl::event{};
+                kv_stage_[s].writeback_done = sycl::event{};
+            }
+            const double stage_mb = static_cast<double>(
+                kv_stage_[0].k.size_bytes() * 4) / (1024.0 * 1024.0);
+            const double full_mb = static_cast<double>(
+                full_layer_indices_.size() * kv_stage_[0].k.size_bytes() * 2) / (1024.0 * 1024.0);
+            AILA_LOG_INFO("%s Host KV Offload: enabled=1 full_layers=%zu max_seq=%d stage_vram_mb=%.1f host_kv_per_session_mb=%.1f",
+                          tag, full_layer_indices_.size(), max_seq_len_, stage_mb, full_mb);
+        }
+    }
     for (auto& layer : layers_) {
         layer.qkv_proj.ApplyPolicy(policy_);
         layer.o_proj.ApplyPolicy(policy_);
@@ -1441,7 +1831,8 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
     if (aila::env::read_int("AILA_ATTN_DECODE_WINDOW", 0) > 0) {
         return false;
     }
-    if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_) {
+    if (!decoderPlan_ || !use_delta_linear_ || !cfg_.attn_output_gate || legacyQuantizedKv_ ||
+        embed_host_.valid() || lm_head_q8_enabled_ || kv_offload_enabled_) {
         return false;
     }
     if (!embed_weight_ || !embed_weight_->valid() || embed_weight_->dtype() != aila::DType::bf16 ||
@@ -2449,7 +2840,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
 
     time_stage(ProfileStage::EmbedNorm, [&] {
-        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, seq_len, buf_.hidden, hidden_size_);
+        EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden);
         if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ == hidden_size_) {
             bf16* hidden_ptr = static_cast<bf16*>(buf_.hidden.data());
             for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
@@ -2486,9 +2877,48 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
 
     // A one-token prompt still uses the existing decode kernel fast path.
     const auto phase = seq_len == 1 ? ExecutionPhase::Decode : ExecutionPhase::Prefill;
+    if (kv_offload_enabled_ && start_pos > 0 && !full_layer_indices_.empty()) {
+        const auto& first_plan = decoderPlan_->layers[static_cast<size_t>(full_layer_indices_[0])];
+        PrefetchFullKvSlot(session.layerCaches_[static_cast<size_t>(first_plan.cacheIndex)],
+                           /*slot_idx=*/0, session.Capacity(), start_pos);
+    }
+    size_t full_ordinal = 0;
     for (const auto& plan : decoderPlan_->layers) {
+        auto& layer_cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+        const bool staged_full_kv =
+            kv_offload_enabled_ && plan.kind == LayerKind::FullAttention && layer_cache.kv_on_host;
+        int slot_idx = 0;
+        if (staged_full_kv) {
+            slot_idx = static_cast<int>(full_ordinal & 1u);
+            if (start_pos > 0 && kv_stage_[slot_idx].prefetch_done != sycl::event{}) {
+                ctx.queue().ext_oneapi_submit_barrier(
+                    std::vector<sycl::event>{kv_stage_[slot_idx].prefetch_done});
+            }
+            if (start_pos > 0 && full_ordinal + 1 < full_layer_indices_.size()) {
+                const auto& next_plan =
+                    decoderPlan_->layers[static_cast<size_t>(full_layer_indices_[full_ordinal + 1])];
+                PrefetchFullKvSlot(session.layerCaches_[static_cast<size_t>(next_plan.cacheIndex)],
+                                   static_cast<int>((full_ordinal + 1) & 1u),
+                                   session.Capacity(), start_pos);
+            }
+            layer_cache.k = Tensor::view(ctx, kv_stage_[slot_idx].k.data(),
+                                         kv_stage_[slot_idx].k.shape(), kv_stage_[slot_idx].k.dtype());
+            layer_cache.v = Tensor::view(ctx, kv_stage_[slot_idx].v.data(),
+                                         kv_stage_[slot_idx].v.shape(), kv_stage_[slot_idx].v.dtype());
+        }
+        struct StageViewGuard {
+            LayerCache& cache;
+            bool active;
+            ~StageViewGuard() {
+                if (active) {
+                    cache.k = Tensor{};
+                    cache.v = Tensor{};
+                }
+            }
+        } stage_guard{layer_cache, staged_full_kv};
+
         const LayerExecution execution{
-            ctx, buf_, session.layerCaches_[static_cast<size_t>(plan.cacheIndex)],
+            ctx, buf_, layer_cache,
             phase, start_pos, seq_len, cached_len, session.Capacity(), full_rotary_dim,
             static_cast<const int*>(session.mropePosT_.data()),
             static_cast<const int*>(session.mropePosH_.data()),
@@ -2499,6 +2929,15 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             {linear_scratch_}
         };
         ExecuteLayer(plan, execution);
+
+        if (staged_full_kv) {
+            kv_stage_[slot_idx].compute_done = ctx.queue().ext_oneapi_submit_barrier();
+            WritebackFullKvSlot(layer_cache, slot_idx, session.Capacity(), start_pos, seq_len);
+            ++full_ordinal;
+        }
+    }
+    if (kv_offload_enabled_) {
+        WaitKvWritebacks();
     }
 
     int output_rows = 1;
@@ -2510,17 +2949,17 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
                     if (buf_.logits.valid()) ctx.synchronize();
                     buf_.logits = Tensor::allocate(ctx, {seq_len, (int64_t)cfg_.vocab_size});
                 }
-                lm_head_.forward(ctx, buf_.normed, buf_.logits, seq_len);
+                ForwardLmHead(ctx, buf_.normed, buf_.logits, seq_len);
             } else {
                 bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + (seq_len - 1) * hidden_size_;
                 Tensor last_hidden = Tensor::view(ctx, last_token_ptr, {1, (int64_t)hidden_size_});
-                lm_head_.forward(ctx, last_hidden, buf_.logits, 1);
+                ForwardLmHead(ctx, last_hidden, buf_.logits, 1);
             }
         } else {
             if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
                 buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
             }
-            lm_head_.forward(ctx, buf_.normed, buf_.logits, 1);
+            ForwardLmHead(ctx, buf_.normed, buf_.logits, 1);
         }
     });
 
@@ -2687,6 +3126,7 @@ bool Qwen35HybridBackend::truncate_kv_cache(int new_len) {
 
 void Qwen35HybridBackend::Reset(Session& session) {
     ValidateSession(session);
+    WaitKvWritebacks();
     session.context_->synchronize();
     session.InvalidateDecodeGraph();
     session.embeddingOverridePositions_.clear();
@@ -2744,6 +3184,7 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
     }
 
     // Host mirrors may be borrowed by earlier asynchronous operations.
+    WaitKvWritebacks();
     session.context_->synchronize();
     const auto& snapshot = session.snapshots_.at(bestCheckpoint);
     for (const auto& plan : decoderPlan_->layers) {

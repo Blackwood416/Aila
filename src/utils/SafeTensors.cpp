@@ -900,7 +900,7 @@ ModelWeights LoadModelWeightsFromDir(const std::string& model_dir, Context& ctx)
 }
 
 
-ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx) {
+ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bool include_visual) {
     namespace fs = std::filesystem;
     fs::path dir(model_dir);
     fs::path single = dir / "model.safetensors";
@@ -928,7 +928,7 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx) {
         auto layer_names = ParseHeader(json_str, metadata);
 
         for (const auto& name : layer_names) {
-            if (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0) {
+            if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0)) {
                 continue;
             }
             const auto& meta = metadata[name];
@@ -980,6 +980,6 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx) {
     return weights;
 }
 
-ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context& ctx) {
-    return LoadModelWeightsLazy(model_dir, &ctx);
+ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context& ctx, bool include_visual) {
+    return LoadModelWeightsLazy(model_dir, &ctx, include_visual);
 }

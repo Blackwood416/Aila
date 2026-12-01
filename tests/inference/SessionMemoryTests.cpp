@@ -48,6 +48,29 @@ void TestKnownModelShapes() {
     const auto grouped = aila::memory::qwen35_session_memory(hybrid, 512, 4);
     Expect(grouped.deviceBytes == 69468160 && grouped.hostBytes == 263454720,
            "Grouped DeltaNet heads must size state by value heads and convolution by Q/K/V channels");
+
+    // Qwen3.8-27B (64 layers: 16 full + 48 linear, 4 kv_heads, 256 head_dim, 16:48 linear heads).
+    Qwen35TextConfig q27b;
+    q27b.hidden_size = 5120;
+    q27b.num_attention_heads = 24;
+    q27b.num_key_value_heads = 4;
+    q27b.head_dim = 256;
+    q27b.num_hidden_layers = 64;
+    q27b.intermediate_size = 17408;
+    q27b.linear_num_key_heads = 16;
+    q27b.linear_num_value_heads = 48;
+    q27b.linear_key_head_dim = 128;
+    q27b.linear_value_head_dim = 128;
+    q27b.linear_conv_kernel_dim = 4;
+    Expect(is_exact_qwen35_hybrid_27b_spec(q27b) && is_supported_qwen35_hybrid_text_spec(q27b),
+           "Qwen3.8-27B text config must be recognized as supported Qwen3.5 Hybrid spec");
+    const auto q27bGpu = aila::memory::qwen35_session_memory(q27b, 8192, 0, false);
+    const auto q27bOffload = aila::memory::qwen35_session_memory(q27b, 8192, 0, true);
+    const size_t q27b8kFullKv = size_t{16} * 4 * 8192 * 256 * 4; // 512 MiB
+    Expect(q27bGpu.deviceBytes == q27bOffload.deviceBytes + q27b8kFullKv,
+           "Host KV offload must move full-attention KV bytes out of per-session device reservation");
+    Expect(q27bOffload.hostBytes == q27bGpu.hostBytes + q27b8kFullKv,
+           "Host KV offload must add full-attention KV bytes into per-session host reservation");
 }
 
 void TestLayerTypesAndConvolution() {
