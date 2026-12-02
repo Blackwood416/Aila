@@ -1,6 +1,7 @@
 #include "Qwen3ASRBackend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include <aurex/aurex.hpp>
 #include <string>
 #include <cassert>
 #include <cmath>
@@ -311,28 +312,21 @@ bool Qwen3ASRBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         int64_t rows = a.shape(0), ac = a.shape(1), bc = b.shape(1), cc = c.shape(1);
         int64_t tc = ac + bc + cc;
         Tensor out = Tensor::allocate(ctx, {rows, tc}, a.dtype());
-        bf16 *ap = a.data_as<bf16>(), *bp = b.data_as<bf16>(), *cp = c.data_as<bf16>();
-        bf16 *op = out.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(rows * tc), [=](sycl::id<1> id) {
-            int64_t i = id[0], r = i / tc, ci = i % tc;
-            int64_t oi = r * tc + ci;
-            if (ci < ac) op[oi] = ap[r * ac + ci];
-            else if (ci < ac + bc) op[oi] = bp[r * bc + ci - ac];
-            else op[oi] = cp[r * cc + ci - ac - bc];
-        });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, ac, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, bc, aurex::DType::BF16);
+        const auto cv = aurex::TensorView::make_2d(c.data(), rows, cc, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, tc, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv, cv}, ov, 1);
         return out;
     };
 
     auto fuse_two_cols = [&](Tensor& a, Tensor& b) {
         int64_t rows = a.shape(0), ac = a.shape(1), bc = b.shape(1), tc = ac + bc;
         Tensor out = Tensor::allocate(ctx, {rows, tc}, a.dtype());
-        bf16 *ap = a.data_as<bf16>(), *bp = b.data_as<bf16>(), *op = out.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(rows * tc), [=](sycl::id<1> id) {
-            int64_t i = id[0], r = i / tc, ci = i % tc;
-            int64_t oi = r * tc + ci;
-            if (ci < ac) op[oi] = ap[r * ac + ci];
-            else op[oi] = bp[r * bc + ci - ac];
-        });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, ac, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, bc, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, tc, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv}, ov, 1);
         return out;
     };
 

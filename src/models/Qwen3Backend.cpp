@@ -1,9 +1,7 @@
 #include "Qwen3Backend.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
-#include <aurex/graph.hpp>
-#include <aurex/memory.hpp>
-#include <aurex/ops.hpp>
+#include <aurex/aurex.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -448,22 +446,10 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         const int64_t total_cols = a_cols + b_cols;
 
         Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
-        bf16* a_ptr = static_cast<bf16*>(a.data());
-        bf16* b_ptr = static_cast<bf16*>(b.data());
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                const int r = static_cast<int>(idx[0]);
-                const int cidx = static_cast<int>(idx[1]);
-                const int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
-                if (cidx < a_cols) {
-                    o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
-                } else {
-                    const int bc = cidx - static_cast<int>(a_cols);
-                    o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
-                }
-            });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, a_cols, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, b_cols, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, total_cols, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv}, ov, 1);
         return out;
     };
 
@@ -475,26 +461,11 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         const int64_t total_cols = a_cols + b_cols + c_cols;
 
         Tensor out = Tensor::allocate(ctx, {rows, total_cols}, a.dtype());
-        bf16* a_ptr = static_cast<bf16*>(a.data());
-        bf16* b_ptr = static_cast<bf16*>(b.data());
-        bf16* c_ptr = static_cast<bf16*>(c.data());
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                const int r = static_cast<int>(idx[0]);
-                const int cidx = static_cast<int>(idx[1]);
-                const int64_t out_idx = static_cast<int64_t>(r) * total_cols + cidx;
-                if (cidx < a_cols) {
-                    o_ptr[out_idx] = a_ptr[static_cast<int64_t>(r) * a_cols + cidx];
-                } else if (cidx < a_cols + b_cols) {
-                    const int bc = cidx - static_cast<int>(a_cols);
-                    o_ptr[out_idx] = b_ptr[static_cast<int64_t>(r) * b_cols + bc];
-                } else {
-                    const int cc = cidx - static_cast<int>(a_cols + b_cols);
-                    o_ptr[out_idx] = c_ptr[static_cast<int64_t>(r) * c_cols + cc];
-                }
-            });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, a_cols, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, b_cols, aurex::DType::BF16);
+        const auto cv = aurex::TensorView::make_2d(c.data(), rows, c_cols, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, total_cols, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv, cv}, ov, 1);
         return out;
     };
 

@@ -3,6 +3,7 @@
 #include "profile/Profiling.hpp"
 #include "utils/MemoryMappedFile.hpp"
 #include "simdjson.h"
+#include <aurex/aurex.hpp>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -269,35 +270,14 @@ int LoraLoader::merge_into_weights(Context& ctx, const LoraAdapter& adapter,
         Tensor delta_tensor = Tensor::allocate(ctx, delta_shape, weight.dtype());
         ctx.memcpy_h2d(delta_tensor.data(), delta_bf16.data(), numel * sizeof(bf16));
 
-        // GPU elementwise addition: weight += delta (vec8 optimized)
-        {
-            using vec8 = sycl::vec<bf16, 8>;
-            bf16* w_ptr = static_cast<bf16*>(weight.data());
-            bf16* d_ptr = static_cast<bf16*>(delta_tensor.data());
-
-            if (numel % 8 == 0) {
-                vec8* w_v = reinterpret_cast<vec8*>(w_ptr);
-                vec8* d_v = reinterpret_cast<vec8*>(d_ptr);
-                int n8 = static_cast<int>(numel / 8);
-                ctx.queue().parallel_for(sycl::range<1>(n8),
-                    [=](sycl::id<1> idx) {
-                        vec8 wv = w_v[idx];
-                        vec8 dv = d_v[idx];
-                        vec8 ov;
-                        for (int k = 0; k < 8; ++k) {
-                            ov[k] = bf16(static_cast<float>(wv[k]) + static_cast<float>(dv[k]));
-                        }
-                        w_v[idx] = ov;
-                    });
-            } else {
-                ctx.queue().parallel_for(sycl::range<1>(numel),
-                    [=](sycl::id<1> idx) {
-                        int i = idx[0];
-                        w_ptr[i] = bf16(static_cast<float>(w_ptr[i]) + static_cast<float>(d_ptr[i]));
-                    });
-            }
+        // GPU elementwise addition: weight += delta (delegated to Aurex)
+        if (numel > 0) {
+            const auto w_v = aurex::TensorView::make_1d(
+                weight.data(), static_cast<int64_t>(numel), aurex::DType::BF16);
+            const auto d_v = aurex::TensorView::make_1d(
+                delta_tensor.data(), static_cast<int64_t>(numel), aurex::DType::BF16);
+            aurex::residual_add_bf16(ctx.aurex(), w_v, d_v, w_v);
         }
-
         merged++;
     }
 

@@ -4,8 +4,7 @@
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
-#include <aurex/ops_conv_pool.hpp>
-#include <aurex/ops_fp16.hpp>
+#include <aurex/aurex.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -106,14 +105,12 @@ void add_tensor(Context& ctx, const Tensor& left, const Tensor& right, Tensor& o
     if (left.numel() != right.numel() || left.numel() != output.numel()) {
         throw std::runtime_error("YOLO26 add tensor mismatch");
     }
-    const f16* a = static_cast<const f16*>(left.data());
-    const f16* b = static_cast<const f16*>(right.data());
-    f16* out = output.data_as<f16>();
-    const size_t count = static_cast<size_t>(output.numel());
-    ctx.queue().parallel_for(sycl::range<1>(count), [=](sycl::id<1> index) {
-        const size_t i = index[0];
-        out[i] = f16(static_cast<float>(a[i]) + static_cast<float>(b[i]));
-    });
+    const int64_t count = output.numel();
+    if (count <= 0) return;
+    const auto lv = aurex::TensorView::make_1d(const_cast<void*>(left.data()), count, aurex::DType::F16);
+    const auto rv = aurex::TensorView::make_1d(const_cast<void*>(right.data()), count, aurex::DType::F16);
+    const auto ov = aurex::TensorView::make_1d(output.data(), count, aurex::DType::F16);
+    aurex::residual_add_f16(ctx.aurex(), lv, rv, ov);
 }
 
 void concat_channels(Context& ctx, const std::vector<const Tensor*>& inputs, Tensor& output) {
@@ -307,6 +304,7 @@ public:
         q_packed_ = Tensor::allocate(ctx, {heads_, tokens_, key_dim_}, aila::DType::f16);
         k_packed_ = Tensor::allocate(ctx, {heads_, key_dim_, tokens_}, aila::DType::f16);
         scores_ = Tensor::allocate(ctx, {heads_, tokens_, tokens_}, aila::DType::f32);
+        scores_f16_ = Tensor::allocate(ctx, {heads_, tokens_, tokens_}, aila::DType::f16);
         context_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         v_packed_ = Tensor::allocate(ctx, input.shape(), aila::DType::f16);
         pe_.init(ctx, weights, prefix + ".pe", v_packed_, channels_, 3, 1,
@@ -320,7 +318,6 @@ public:
         f16* packed_q = q_packed_.data_as<f16>();
         f16* packed_k = k_packed_.data_as<f16>();
         f16* packed_v = v_packed_.data_as<f16>();
-        float* scores = scores_.data_as<float>();
         const int heads = heads_, kd = key_dim_, hd = head_dim_, n = tokens_;
         const int span = kd * 2 + hd;
         const float scale = 1.0f / std::sqrt(static_cast<float>(kd));
@@ -353,36 +350,26 @@ public:
                 scores_.data(), heads_, tokens_, tokens_, aurex::DType::F32);
             aurex::bmm_f16(ctx.aurex(), q_v, k_v, s_v, false, false);
         }
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(heads) * n),
-            [=](sycl::id<1> index) {
-                const size_t row = index[0];
-                float* values = scores + row * n;
-                float maximum = -3.402823466e+38F;
-                for (int i = 0; i < n; ++i) {
-                    values[i] *= scale;
-                    maximum = sycl::fmax(maximum, values[i]);
-                }
-                float total = 0.0f;
-                for (int i = 0; i < n; ++i) { values[i] = sycl::exp(values[i] - maximum); total += values[i]; }
-                const float inverse = 1.0f / total;
-                for (int i = 0; i < n; ++i) values[i] *= inverse;
-            });
-        f16* context = context_.data_as<f16>();
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(heads) * hd * n),
-            [=](sycl::id<1> index) {
-                const size_t linear = index[0];
-                const int query = static_cast<int>(linear % n);
-                const int d = static_cast<int>((linear / n) % hd);
-                const int head = static_cast<int>(linear / (static_cast<size_t>(n) * hd));
-                const int qkv_channel = head * span + 2 * kd + d;
-                const int out_channel = head * hd + d;
-                float value = 0.0f;
-                for (int key = 0; key < n; ++key) {
-                    value += static_cast<float>(qkv[qkv_channel * n + key]) *
-                             scores[(static_cast<size_t>(head) * n + query) * n + key];
-                }
-                context[out_channel * n + query] = f16(value);
-            });
+        {
+            const int64_t total_scores = static_cast<int64_t>(heads_) * tokens_ * tokens_;
+            const auto s_flat = aurex::TensorView::make_1d(
+                scores_.data(), total_scores, aurex::DType::F32);
+            aurex::scale_f32(ctx.aurex(), s_flat, scale, 0.0f, s_flat);
+            const auto s_2d = aurex::TensorView::make_2d(
+                scores_.data(), static_cast<int64_t>(heads_) * tokens_, tokens_, aurex::DType::F32);
+            aurex::softmax_f32(ctx.aurex(), s_2d, s_2d);
+            const auto s_f16_flat = aurex::TensorView::make_1d(
+                scores_f16_.data(), total_scores, aurex::DType::F16);
+            aurex::cast_tensor(ctx.aurex(), s_flat, s_f16_flat);
+            // context[h, d, q] = sum_k v_packed[h, d, k] * scores_f16[h, q, k]
+            const auto v_v = aurex::TensorView::make_3d(
+                v_packed_.data(), heads_, head_dim_, tokens_, aurex::DType::F16);
+            const auto s_f16_v = aurex::TensorView::make_3d(
+                scores_f16_.data(), heads_, tokens_, tokens_, aurex::DType::F16);
+            const auto ctx_v = aurex::TensorView::make_3d(
+                context_.data(), heads_, head_dim_, tokens_, aurex::DType::F16);
+            aurex::bmm_f16(ctx.aurex(), v_v, s_f16_v, ctx_v, /*trans_b=*/true, /*broadcast_b=*/false);
+        }
         pe_.forward(ctx);
         add_tensor(ctx, context_, pe_.output(), sum_);
         proj_.forward(ctx);
@@ -393,7 +380,7 @@ private:
     int channels_ = 0, height_ = 0, width_ = 0, tokens_ = 0;
     int heads_ = 0, head_dim_ = 0, key_dim_ = 0;
     ConvLayer qkv_, pe_, proj_;
-    Tensor q_packed_, k_packed_, scores_, context_, sum_, v_packed_;
+    Tensor q_packed_, k_packed_, scores_, scores_f16_, context_, sum_, v_packed_;
 };
 
 class PSABlock {

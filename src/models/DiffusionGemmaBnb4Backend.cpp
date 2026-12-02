@@ -5,6 +5,7 @@
 #include "core/Context.hpp"
 #include "profile/Profiling.hpp"
 
+#include <aurex/aurex.hpp>
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <chrono>
@@ -810,21 +811,16 @@ Tensor& DiffusionGemmaBnb4Backend::diffusion_decode_canvas(
     } else {
         const int64_t n =
             static_cast<int64_t>(canvas_len) * tc.vocab_size;
-        bf16* src = static_cast<bf16*>(buf_.logits_bf16.data());
-        float* dst = static_cast<float*>(buf_.logits_f32.data());
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)),
-            [=](sycl::id<1> idx) {
-                dst[idx[0]] = static_cast<float>(src[idx[0]]);
-            });
+        const auto src_v = aurex::TensorView::make_1d(
+            buf_.logits_bf16.data(), n, aurex::DType::BF16);
+        const auto dst_v = aurex::TensorView::make_1d(
+            buf_.logits_f32.data(), n, aurex::DType::F32);
+        aurex::cast_tensor(ctx.aurex(), src_v, dst_v);
         ops::logit_softcap_inplace(
             ctx, buf_.logits_f32, tc.final_logit_softcapping,
             canvas_len * tc.vocab_size);
         if (temperature != 1.0f) {
-            float* logits_ptr = static_cast<float*>(buf_.logits_f32.data());
-            ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)),
-                [=](sycl::id<1> idx) {
-                    logits_ptr[idx[0]] = logits_ptr[idx[0]] / temperature;
-                });
+            aurex::scale_f32(ctx.aurex(), dst_v, 1.0f / temperature, 0.0f, dst_v);
         }
     }
     if (profile) {

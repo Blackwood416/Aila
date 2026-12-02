@@ -6,7 +6,6 @@
 #include "../ops/Qwen4ExpAttentionPair.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
-#include "Qwen4ExpDecodeFusion.hpp"
 #include "../utils/EnvUtils.hpp"
 #include "../utils/DxgiMemory.hpp"
 #include "../profile/Profiling.hpp"

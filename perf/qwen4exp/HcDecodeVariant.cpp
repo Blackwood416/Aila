@@ -1,4 +1,4 @@
-#include "ops/HcDecodeVariant.hpp"
+#include "HcDecodeVariant.hpp"
 
 #include <stdexcept>
 

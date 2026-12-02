@@ -319,7 +319,6 @@ set(MODEL_QWEN4EXP_SOURCES
     src/models/Qwen4ExpMoeDispatch.cpp
     src/models/Qwen4ExpForward.cpp
     src/models/Qwen4ExpL0Decode.cpp
-    src/models/Qwen4ExpDecodeFusion.cpp
     src/models/Qwen4ExpMtpDraft.cpp
     src/models/Qwen4ExpMtpRuntime.cpp
     src/models/Qwen4ExpPrefill.cpp
@@ -1114,7 +1113,7 @@ target_link_libraries(AilaQwen4ExpMoeBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpGdnBench
     perf/qwen4exp/q4e_gdn_bench.cpp
-    src/ops/GdnPrefillVariant.cpp
+    perf/qwen4exp/GdnPrefillVariant.cpp
     src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpGdnBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1127,7 +1126,7 @@ target_link_libraries(AilaQwen4ExpGdnBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpDecodeMoeBench
     perf/qwen4exp/q4e_decode_moe_bench.cpp
-    src/ops/MoeDecodeVariant.cpp
+    perf/qwen4exp/MoeDecodeVariant.cpp
     src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpDecodeMoeBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1150,7 +1149,7 @@ target_link_libraries(AilaQwen4ExpPrefillBlockBench PRIVATE AilaCoreOps)
 
 add_executable(AilaQwen4ExpDecodeMiscBench
     perf/qwen4exp/q4e_decode_misc_bench.cpp
-    src/ops/HcDecodeVariant.cpp
+    perf/qwen4exp/HcDecodeVariant.cpp
 )
 target_compile_definitions(AilaQwen4ExpDecodeMiscBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpDecodeMiscBench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)

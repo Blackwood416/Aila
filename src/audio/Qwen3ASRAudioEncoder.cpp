@@ -368,17 +368,6 @@ bool Qwen3ASRAudioEncoder::encode(Context& ctx,
                                len, heads, hd);
         }
 
-        if (audio_seq_len > aftercnn_len) {
-            bf16* out_ptr = enc_attn_out_.data_as<bf16>();
-            int rem_start = aftercnn_len;
-            int rem_end = audio_seq_len;
-
-            ctx.queue().parallel_for(sycl::range<1>((rem_end - rem_start) * d), [=](sycl::id<1> idx) {
-                int i = static_cast<int>(idx[0]);
-                out_ptr[rem_start * d + i] = (bf16)0.0f;
-            });
-        }
-
         if (i == 0 && dump_logits) {
             dump_tensor_f32(ctx, enc_attn_out_, "debug_cpp_l0_attn_out.bin");
         }

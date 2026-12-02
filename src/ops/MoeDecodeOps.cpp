@@ -936,26 +936,6 @@ sycl::event moe_resident_classify_device(Context& ctx, const int* ids,
         });
 }
 
-sycl::event moe_resident_gate_up(Context& ctx, const MoeExpertSlotDev* descriptors,
-    const int* selected, const bf16* x, bf16* h, int top_k, int hidden, int intermediate, bool nested,
-    bool nested_fixed256) {
-    if (top_k < 1 || top_k > 16 || hidden % 64 || intermediate % 16)
-        throw std::invalid_argument("Resident gate/up shape");
-    if (nested) return nested_fixed256 ? launch_moe_decode_gate_up_swiglu_grouped_dev<true,true,true>(ctx,descriptors,nullptr,nullptr,x,h,top_k,hidden,intermediate,64,nullptr,selected)
-        : launch_moe_decode_gate_up_swiglu_grouped_dev<true,true,false>(ctx,descriptors,nullptr,nullptr,x,h,top_k,hidden,intermediate,64,nullptr,selected);
-    return launch_moe_decode_gate_up_swiglu_grouped_dev<false,true>(ctx,descriptors,nullptr,nullptr,x,h,top_k,hidden,intermediate,64,nullptr,selected);
-}
-
-sycl::event moe_resident_down(Context& ctx, const MoeExpertSlotDev* descriptors,
-    const int* selected, const bf16* h, float* down, int top_k, int hidden, int intermediate, bool nested,
-    bool nested_fixed256) {
-    if (top_k < 1 || top_k > 16 || hidden % 16 || intermediate % 64)
-        throw std::invalid_argument("Resident down shape");
-    if (nested) return nested_fixed256 ? launch_moe_decode_down_to_rank_f32_dev<true,true,true>(ctx,descriptors,nullptr,nullptr,h,down,top_k,top_k,intermediate,hidden,64,nullptr,nullptr,selected)
-        : launch_moe_decode_down_to_rank_f32_dev<true,true,false>(ctx,descriptors,nullptr,nullptr,h,down,top_k,top_k,intermediate,hidden,64,nullptr,nullptr,selected);
-    return launch_moe_decode_down_to_rank_f32_dev<false,true>(ctx,descriptors,nullptr,nullptr,h,down,top_k,top_k,intermediate,hidden,64,nullptr,nullptr,selected);
-}
-
 sycl::event quantize_moe_input_q8_64(Context& ctx, const bf16* x,
     int8_t* xq, float* xs, int hidden) {
     if (hidden <= 0 || hidden % 64 || !x || !xq || !xs)

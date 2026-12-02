@@ -461,18 +461,7 @@ bool Gemma4VisionEncoder::encode_rgb(int width,
         layer.up_proj.forward(*ctx_, buf_.linear_scratch, buf_.normed, buf_.up, num_patches);
 
         // GELU tanh activation + elementwise mul
-        bf16* gate_p = static_cast<bf16*>(buf_.gate.data());
-        const bf16* up_p = static_cast<const bf16*>(buf_.up.data());
-        ctx_->queue().parallel_for(
-            sycl::range<1>(static_cast<size_t>(num_patches) * intermediate_size_),
-            [=](sycl::id<1> idx) {
-                size_t i = idx[0];
-                float g = float(gate_p[i]);
-                constexpr float k0 = 0.7978845608028654f;
-                constexpr float k1 = 0.044715f;
-                float act = 0.5f * g * (1.0f + sycl::tanh(k0 * (g + k1 * g * g * g)));
-                gate_p[i] = bf16(act * float(up_p[i]));
-            });
+        ops::gelu_tanh_gate_mul(*ctx_, buf_.gate, buf_.up, buf_.gate, num_patches * intermediate_size_);
 
         // Down proj
         layer.down_proj.forward(*ctx_, buf_.linear_scratch, buf_.gate, buf_.ffn_out, num_patches);

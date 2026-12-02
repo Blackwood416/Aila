@@ -508,10 +508,9 @@ private:
         void Materialize();
         void ConsumeNorm(const float* normWeight, float eps,
             sycl::ext::oneapi::bfloat16* normalized);
-        // F1 fused HC path (AILA_Q4E_DECODE_FUSED_HC=1): the pending residual
-        // was consumed by the fused (inject-add + norm) + down submission; its
-        // in-place update runs in the following up kernel, so no norm may be
-        // re-submitted on unwind. Mirrors ConsumeNorm's clear-after-submit.
+        // Marks a deferred MLP residual as consumed by a fused inject-add+norm
+        // submission (e.g. aurex::hc_inject_add_grouped_rms_norm_bf16) so no
+        // norm is re-submitted on unwind. Mirrors ConsumeNorm's clear-after-submit.
         void MarkConsumed();
     };
     Tensor& ForwardImpl(Context& ctx, Session& session,

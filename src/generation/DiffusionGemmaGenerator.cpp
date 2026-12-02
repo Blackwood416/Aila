@@ -4,6 +4,7 @@
 #include "../utils/EnvUtils.hpp"
 #include "profile/Profiling.hpp"
 
+#include <aurex/aurex.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -261,11 +262,9 @@ bool DiffusionGemmaGenerator::generate(
                     aila::env::read_flag("AILA_DG_FUSED_POST_LOGITS", true);
 
                 if (!fused_post_logits) {
-                    ctx.queue().parallel_for(
-                        sycl::range<1>(static_cast<size_t>(canvas_len) * vocab),
-                        [=](sycl::id<1> idx) {
-                            logits_ptr[idx[0]] = logits_ptr[idx[0]] / temperature;
-                        });
+                    const auto lv = aurex::TensorView::make_1d(
+                        logits_ptr, static_cast<int64_t>(canvas_len) * vocab, aurex::DType::F32);
+                    aurex::scale_f32(ctx.aurex(), lv, 1.0f / temperature, 0.0f, lv);
                     ops::diffusion_argmax_device(
                         ctx, logits_ptr, d_argmax, canvas_len, vocab);
                     d_argmax_ptr = d_argmax;

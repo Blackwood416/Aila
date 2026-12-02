@@ -954,16 +954,8 @@ void residual_add(Context& ctx, Tensor& a, Tensor& b, int n) {
 // ============================================================
 
 void copy_tensor(Context& ctx, Tensor& src, Tensor& dst, int n) {
-    using vec8 = sycl::vec<bf16, 8>;
-    vec8* s_ptr = reinterpret_cast<vec8*>(src.data());
-    vec8* d_ptr = reinterpret_cast<vec8*>(dst.data());
-    
-    int n8 = n / 8;
-
-    ctx.queue().parallel_for(sycl::range<1>(n8),
-        [=](sycl::id<1> i) {
-            d_ptr[i] = s_ptr[i];
-        });
+    if (n <= 0) return;
+    ctx.queue().memcpy(dst.data(), src.data(), static_cast<size_t>(n) * sizeof(bf16));
 }
 
 void split_qkv(Context& ctx, Tensor& qkv, Tensor& q, Tensor& k, Tensor& v,
@@ -1180,39 +1172,11 @@ void apply_rope(Context& ctx, Tensor& q, Tensor& k,
 }
 
 void sigmoid_mul(Context& ctx, Tensor& input, Tensor& gate, Tensor& output, int n) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* g_ptr = static_cast<bf16*>(gate.data());
-    bf16* o_ptr = static_cast<bf16*>(output.data());
-
-    if ((n & 7) == 0) {
-        using vec8 = sycl::vec<bf16, 8>;
-        vec8* in8_ptr = reinterpret_cast<vec8*>(input.data());
-        vec8* g8_ptr = reinterpret_cast<vec8*>(gate.data());
-        vec8* o8_ptr = reinterpret_cast<vec8*>(output.data());
-        int n8 = n / 8;
-
-        ctx.queue().parallel_for(sycl::range<1>(n8), [=](sycl::id<1> idx) {
-            vec8 in_vec = in8_ptr[idx];
-            vec8 g_vec = g8_ptr[idx];
-            vec8 o_vec;
-            for (int k = 0; k < 8; ++k) {
-                float in_v = static_cast<float>(in_vec[k]);
-                float g_v = static_cast<float>(g_vec[k]);
-                float s = 1.0f / (1.0f + sycl::native::exp(-g_v));
-                o_vec[k] = bf16(in_v * s);
-            }
-            o8_ptr[idx] = o_vec;
-        });
-        return;
-    }
-
-    ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
-        int i = idx[0];
-        float in_v = static_cast<float>(in_ptr[i]);
-        float g_v = static_cast<float>(g_ptr[i]);
-        float s = 1.0f / (1.0f + sycl::native::exp(-g_v));
-        o_ptr[i] = bf16(in_v * s);
-    });
+    if (n <= 0) return;
+    const auto in_v = aurex::TensorView::make_1d(input.data(), n, aurex::DType::BF16);
+    const auto g_v = aurex::TensorView::make_1d(gate.data(), n, aurex::DType::BF16);
+    const auto o_v = aurex::TensorView::make_1d(output.data(), n, aurex::DType::BF16);
+    aurex::sigmoid_mul_bf16(ctx.aurex(), in_v, g_v, o_v);
 }
 
 template <bool Quantized>

@@ -1,6 +1,7 @@
 #include "Qwen4ExpMtpDraft.hpp"
 
 #include "../ops/QsaIndexerOps.hpp"
+#include <aurex/aurex.hpp>
 
 #include <algorithm>
 #include <array>
@@ -512,14 +513,14 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                                        b.hc_inject_f32.data_as<float>());
     const bool use_cpu_cold = target_.expert_executor_.cpu_overlap_enabled() &&
                               target_.expert_executor_.x_host_ptr() != nullptr;
-    ops::bf16_moe_front_fused(ctx_, layer_.router_w->data_as<bf16>(),
-                              layer_.shared_expert_gate_w->data_as<bf16>(), b.x.data_as<bf16>(),
-                              b.router_scores.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
-                              nullptr, nullptr, 2560, 512,
-                              use_cpu_cold ? target_.expert_executor_.x_host_ptr() : nullptr);
-    auto route = ops::router_softmax_topk_device(ctx_, b.router_scores.data_as<bf16>(), nullptr,
-                                                 target_.router_host_ids_, target_.router_host_weights_, 1, 512,
-                                                 10, true);
+    aurex::moe_front_fused_bf16(ctx_.aurex(), layer_.router_w->data_as<bf16>(),
+                                layer_.shared_expert_gate_w->data_as<bf16>(), b.x.data_as<bf16>(),
+                                b.router_scores.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
+                                use_cpu_cold ? target_.expert_executor_.x_host_ptr() : nullptr,
+                                2560, 512, 1);
+    auto route = aurex::router_softmax_topk512_bf16(
+        ctx_.aurex(), b.router_scores.data_as<bf16>(),
+        target_.router_host_ids_, target_.router_host_weights_, 1, 10, true);
     try { (void)route.get_info<sycl::info::event::command_execution_status>(); } catch (...) {}
     if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx_, layer_.shared_gate_up_proj, b.x,
                                                           b.shared_inter_buf, 640)) {

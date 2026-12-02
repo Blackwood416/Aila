@@ -26,7 +26,7 @@
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
-#include "ops/HcDecodeVariant.hpp"
+#include "HcDecodeVariant.hpp"
 #include "ops/HyperConnectionOps.hpp"
 #include "ops/Ops.hpp"
 #include "utils/EnvUtils.hpp"

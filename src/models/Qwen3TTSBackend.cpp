@@ -2,6 +2,7 @@
 #include "../ops/ConvOps.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include <aurex/aurex.hpp>
 #include <string>
 #include <cassert>
 #include <cmath>
@@ -16,6 +17,14 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
 int round_up_seq(int v, int g) { return ((v + g - 1) / g) * g; }
+
+inline void add_bf16_vec(Context& ctx, const bf16* a, const bf16* b, bf16* out, int64_t n) {
+    if (n <= 0) return;
+    const auto av = aurex::TensorView::make_1d(const_cast<bf16*>(a), n, aurex::DType::BF16);
+    const auto bv = aurex::TensorView::make_1d(const_cast<bf16*>(b), n, aurex::DType::BF16);
+    const auto ov = aurex::TensorView::make_1d(out, n, aurex::DType::BF16);
+    aurex::residual_add_bf16(ctx.aurex(), av, bv, ov);
+}
 
 void print_gpu_tensor(Context& ctx, const std::string& name, Tensor& tensor, int offset = 0) {
     std::cout << name << " = [";
@@ -143,28 +152,21 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
         int64_t rows = a.shape(0), ac = a.shape(1), bc = b.shape(1), cc = c.shape(1);
         int64_t tc = ac + bc + cc;
         Tensor out = Tensor::allocate(ctx, {rows, tc}, a.dtype());
-        bf16 *ap = a.data_as<bf16>(), *bp = b.data_as<bf16>(), *cp = c.data_as<bf16>();
-        bf16 *op = out.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(rows * tc), [=](sycl::id<1> id) {
-            int64_t i = id[0], r = i / tc, ci = i % tc;
-            int64_t oi = r * tc + ci;
-            if (ci < ac) op[oi] = ap[r * ac + ci];
-            else if (ci < ac + bc) op[oi] = bp[r * bc + ci - ac];
-            else op[oi] = cp[r * cc + ci - ac - bc];
-        });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, ac, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, bc, aurex::DType::BF16);
+        const auto cv = aurex::TensorView::make_2d(c.data(), rows, cc, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, tc, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv, cv}, ov, 1);
         return out;
     };
 
     auto fuse_two_cols = [&](Tensor& a, Tensor& b) {
         int64_t rows = a.shape(0), ac = a.shape(1), bc = b.shape(1), tc = ac + bc;
         Tensor out = Tensor::allocate(ctx, {rows, tc}, a.dtype());
-        bf16 *ap = a.data_as<bf16>(), *bp = b.data_as<bf16>(), *op = out.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(rows * tc), [=](sycl::id<1> id) {
-            int64_t i = id[0], r = i / tc, ci = i % tc;
-            int64_t oi = r * tc + ci;
-            if (ci < ac) op[oi] = ap[r * ac + ci];
-            else op[oi] = bp[r * bc + ci - ac];
-        });
+        const auto av = aurex::TensorView::make_2d(a.data(), rows, ac, aurex::DType::BF16);
+        const auto bv = aurex::TensorView::make_2d(b.data(), rows, bc, aurex::DType::BF16);
+        const auto ov = aurex::TensorView::make_2d(out.data(), rows, tc, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), {av, bv}, ov, 1);
         return out;
     };
 
@@ -690,9 +692,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         bf16* p_bos = tts_bos_embed.data_as<bf16>();
 
         for (int i = 0; i < codec_prefill_count; ++i) {
-            ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                dst[(3 + i) * H_talker + h] = c_embs[i * H_talker + h] + p_pad[h];
-            });
+            add_bf16_vec(ctx, c_embs + i * H_talker, p_pad, dst + (3 + i) * H_talker, H_talker);
         }
         ctx.queue().wait();
 
@@ -706,43 +706,28 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                     spk_bf16[h] = bf16(speaker_embedding[h]);
                 }
                 ctx.memcpy_h2d(spk_emb_dev.data(), spk_bf16.data(), H_talker * sizeof(bf16));
-                bf16* s_emb = spk_emb_dev.data_as<bf16>();
-                ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                    dst[spk_idx * H_talker + h] = s_emb[h] + p_pad[h];
-                });
+                add_bf16_vec(ctx, spk_emb_dev.data_as<bf16>(), p_pad, dst + spk_idx * H_talker, H_talker);
             } else {
                 // CustomVoice: direct codec_embed(spk_id) token lookup
                 Tensor spk_codec = get_talker_codec_embed(speaker_id);
-                bf16* s_emb = spk_codec.data_as<bf16>();
-                ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                    dst[spk_idx * H_talker + h] = s_emb[h] + p_pad[h];
-                });
+                add_bf16_vec(ctx, spk_codec.data_as<bf16>(), p_pad, dst + spk_idx * H_talker, H_talker);
             }
             ctx.queue().wait();
         }
 
         // 4. codec_pad + tts_bos_embed — 帧 8
-        bf16* c_pad = embed_codec_pad.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-            dst[pad_bos_idx * H_talker + h] = c_pad[h] + p_bos[h];
-        });
+        add_bf16_vec(ctx, embed_codec_pad.data_as<bf16>(), p_bos, dst + pad_bos_idx * H_talker, H_talker);
         ctx.queue().wait();
 
         if (!is_icl) {
             // 5. 非 ICL 最后一帧 (帧 9): 首个正文 token + codec_bos
             if (proj_L > 0) {
-                bf16* first_text = projected_text.data_as<bf16>();
-                bf16* c_bos = embed_codec_bos.data_as<bf16>();
-                ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                    dst[first_text_idx * H_talker + h] = first_text[h] + c_bos[h];
-                });
+                add_bf16_vec(ctx, projected_text.data_as<bf16>(), embed_codec_bos.data_as<bf16>(),
+                             dst + first_text_idx * H_talker, H_talker);
             } else {
                 // 无正文 token 的退化情况：用 tts_eos_embed + codec_bos
-                bf16* p_eos = tts_eos_embed.data_as<bf16>();
-                bf16* c_bos = embed_codec_bos.data_as<bf16>();
-                ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                    dst[first_text_idx * H_talker + h] = p_eos[h] + c_bos[h];
-                });
+                add_bf16_vec(ctx, tts_eos_embed.data_as<bf16>(), embed_codec_bos.data_as<bf16>(),
+                             dst + first_text_idx * H_talker, H_talker);
             }
             ctx.queue().wait();
         }
@@ -805,10 +790,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                     int cc = ref_codes_vec[r * 16 + c];
                     ctx.memcpy_h2d(frame_tokens_dev.data(), &cc, sizeof(int));
                     ops::embedding_lookup(ctx, *predictor_embed_weights_[c - 1], frame_tokens_dev.data_as<int>(), 1, single_emb, H_talker);
-                    bf16* s_ptr = single_emb.data_as<bf16>();
-                    ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                        dst_r[h] = dst_r[h] + s_ptr[h];
-                    });
+                    add_bf16_vec(ctx, dst_r, single_emb.data_as<bf16>(), dst_r, H_talker);
                     ctx.queue().wait();
                 }
             }
@@ -829,13 +811,11 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
             for (int t = 0; t < T2_frames; ++t) {
                 if (t < T1) {
-                    ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                        dst_prefill[t * H_talker + h] = t_embed[t * H_talker + h] + c_embed[t * H_talker + h];
-                    });
+                    add_bf16_vec(ctx, t_embed + t * H_talker, c_embed + t * H_talker,
+                                 dst_prefill + t * H_talker, H_talker);
                 } else {
-                    ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> h) {
-                        dst_prefill[t * H_talker + h] = p_pad[h] + c_embed[t * H_talker + h];
-                    });
+                    add_bf16_vec(ctx, p_pad, c_embed + t * H_talker,
+                                 dst_prefill + t * H_talker, H_talker);
                 }
             }
             ctx.queue().wait();
@@ -1203,11 +1183,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ops::embedding_lookup(ctx, *predictor_embed_weights_[i], ci_dev.data_as<int>(), 1, single_emb, H_talker);
             
             // 累加：sum_emb += single_emb
-            bf16* sum_ptr = sum_emb.data_as<bf16>();
-            bf16* sgl_ptr = single_emb.data_as<bf16>();
-            ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> idx) {
-                sum_ptr[idx[0]] = sum_ptr[idx[0]] + sgl_ptr[idx[0]];
-            });
+            add_bf16_vec(ctx, sum_emb.data_as<bf16>(), single_emb.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
             ctx.queue().wait();
         }
 
@@ -1223,11 +1199,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ctx.queue().memcpy(add_vec.data(), tts_pad_embed.data(), H_talker * sizeof(bf16)).wait();
         }
 
-        bf16* sum_ptr = sum_emb.data_as<bf16>();
-        bf16* add_ptr = add_vec.data_as<bf16>();
-        ctx.queue().parallel_for(sycl::range<1>(H_talker), [=](sycl::id<1> idx) {
-            sum_ptr[idx[0]] = sum_ptr[idx[0]] + add_ptr[idx[0]];
-        });
+        add_bf16_vec(ctx, sum_emb.data_as<bf16>(), add_vec.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
         ctx.queue().wait();
 
         // 运行 Talker Decode Step (seq_len = 1)
@@ -1460,18 +1432,11 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         if (t.dtype() == aila::DType::f32) {
             int64_t total = t.numel();
             Tensor t_bf16 = Tensor::allocate(ctx, t.shape(), aila::DType::bf16);
-            
-            float* src_ptr = t.data_as<float>();
-            bf16* dst_ptr = t_bf16.data_as<bf16>();
-
-            ctx.queue().submit([&](sycl::handler& cgh) {
-                cgh.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
-                    int64_t i = idx[0];
-                    if (i < total) {
-                        dst_ptr[i] = bf16(src_ptr[i]);
-                    }
-                });
-            });
+            if (total > 0) {
+                const auto src_v = aurex::TensorView::make_1d(t.data(), total, aurex::DType::F32);
+                const auto dst_v = aurex::TensorView::make_1d(t_bf16.data(), total, aurex::DType::BF16);
+                aurex::cast_tensor(ctx.aurex(), src_v, dst_v);
+            }
             ctx.queue().wait();
             
             mimi_weights_.replace(name, std::move(t_bf16));
@@ -1807,17 +1772,11 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
     out_samples.resize(L);
     float* host_ptr = out_samples.data();
     auto* dev_ptr = dec6_out.data_as<bf16>();
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::range<1>(L), [=](sycl::id<1> idx) {
-            int i = static_cast<int>(idx[0]);
-            float val = static_cast<float>(dev_ptr[i]);
-            // PyTorch clamp(min=-1, max=1)
-            if (val < -1.0f) val = -1.0f;
-            else if (val > 1.0f) val = 1.0f;
-            dev_ptr[i] = bf16(val);
-        });
-    }).wait();
+    if (L > 0) {
+        const auto v = aurex::TensorView::make_1d(dev_ptr, L, aurex::DType::BF16);
+        aurex::clamp_bf16(ctx.aurex(), v, -1.0f, 1.0f, v);
+        ctx.queue().wait();
+    }
 
     // Now copy back as bf16 and convert to float on Host
     std::vector<bf16> cpu_bf16(L);

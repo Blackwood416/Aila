@@ -20,7 +20,7 @@
 //         projection is printed by the coordinator, not by this tool.
 
 #include "core/Context.hpp"
-#include "ops/MoeDecodeVariant.hpp"
+#include "MoeDecodeVariant.hpp"
 #include "ops/MoeExpertOps.hpp"
 
 #include <algorithm>

@@ -5,6 +5,7 @@
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include "simdjson.h"
+#include <aurex/aurex.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -201,13 +202,12 @@ Tensor* Qwen35VisionEncoder::ensure_bf16_weight(Context& ctx,
 
     owned_weights_.emplace_back(Tensor::allocate(ctx, src->shape(), aila::DType::bf16));
     Tensor& dst = owned_weights_.back();
-    const float* src_ptr = static_cast<const float*>(src->data());
-    bf16* dst_ptr = static_cast<bf16*>(dst.data());
-    const size_t n = static_cast<size_t>(src->numel());
-    ctx.queue().parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
-        const size_t i = idx[0];
-        dst_ptr[i] = bf16(src_ptr[i]);
-    });
+    const int64_t n = src->numel();
+    if (n > 0) {
+        const auto src_v = aurex::TensorView::make_1d(src->data(), n, aurex::DType::F32);
+        const auto dst_v = aurex::TensorView::make_1d(dst.data(), n, aurex::DType::BF16);
+        aurex::cast_tensor(ctx.aurex(), src_v, dst_v);
+    }
     return &dst;
 }
 

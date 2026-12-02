@@ -130,7 +130,7 @@ The following decode and experimental subsystems are actively maintained and cov
 - **Single-Queue Native Level Zero Per-Layer Decode Replay (`Qwen4ExpL0Decode`, `AILA_Q4E_L0_DECODE=1`)**: Pre-records closed Level Zero Regular Command Lists per layer (`embed_cl`, `layer_cl`, `acc_cl`, `head_cl`, plus lazily recorded `hot_cl[L][hit_count]`) on `actx.ze_compute_queue()` with `GraphControl` indirect replay and per-layer `ev_route` host-CPU cold-expert overlap during the dense-KV single-token decode phase (`cached_len <= 2051`).
 - **Multi-Token Prediction (`Qwen4ExpMtpDraft`, `Qwen4ExpMtpRuntime`)**: Speculative draft head (`mtp.layers.0`) with a self-contained 64-slot GPU expert LRU cache and multi-row verification alignment (`AILA_Q4E_MTP_DRAFT`).
 - **CPU Heterogeneous Cold Expert Execution (`Qwen4ExpExpertExecutor`, `Qwen4ExpCpuExpertOps`)**: Bounded TBB/AVX2 worker executing cold experts directly from `Qwen4ExpHostArena` in parallel with GPU hotset execution (`StartArenaCold*`, `RunGraphColdPacket`, `StartArenaVerifyRows`).
-- **Kernel Variants (`src/ops/MoeExpertXmx.cpp`, `src/models/Qwen4ExpDecodeFusion.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
+- **Kernel Variants (`src/ops/MoeExpertXmx.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
 
 ---
 

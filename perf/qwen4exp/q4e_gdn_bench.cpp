@@ -22,7 +22,7 @@
 // projected e2e >= 5% TTFT on the 14K fixture).
 #include "core/Context.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
-#include "ops/GdnPrefillVariant.hpp"
+#include "GdnPrefillVariant.hpp"
 #include "utils/EnvUtils.hpp"
 
 #include <algorithm>

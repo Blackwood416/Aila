@@ -44,104 +44,6 @@ using ops::linear_delta_gqa_group_size;
 using ops::supports_default_grouped_linear_delta_fastpath;
 using ops::supports_linear_delta_gqa_fastpath;
 
-template <int ReuseRows, int SgSize, int FfDim, int Hidden>
-void run_decode_ffn_gate_up_swiglu_rows_impl(Context& ctx,
-                                             const bf16* input_base,
-                                             const bf16* weight_ptr,
-                                             bf16* output_base) {
-    using vec8 = sycl::vec<bf16, 8>;
-    constexpr int wg_size = 256;
-    constexpr int rows_per_group = wg_size / SgSize;
-    constexpr int vec_width = 8;
-    constexpr int vec_chunks = Hidden / vec_width;
-    constexpr int tail_start = vec_chunks * vec_width;
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-    const size_t num_groups =
-        (static_cast<size_t>(FfDim) + rows_per_group - 1) / rows_per_group;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size),
-                              sycl::range<1>(wg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SgSize)]] {
-                auto sg = item.get_sub_group();
-                const int sg_id = static_cast<int>(sg.get_group_linear_id());
-                const int lane = static_cast<int>(sg.get_local_linear_id());
-                const int row = static_cast<int>(item.get_group(0)) * rows_per_group + sg_id;
-                float gate_acc[ReuseRows] = {};
-                float up_acc[ReuseRows] = {};
-
-                if (row < FfDim) {
-                    const vec8* gate_row = weight_vec + static_cast<size_t>(row) * vec_chunks;
-                    const vec8* up_row = weight_vec + static_cast<size_t>(FfDim + row) * vec_chunks;
-                    for (int chunk = lane; chunk < vec_chunks; chunk += SgSize) {
-                        if (chunk + SgSize < vec_chunks) {
-                            sycl::ext::oneapi::experimental::prefetch(gate_row + chunk + SgSize);
-                            sycl::ext::oneapi::experimental::prefetch(up_row + chunk + SgSize);
-                        }
-                        const vec8 gate_v = gate_row[chunk];
-                        float gf[vec_width];
-                        #pragma unroll
-                        for (int i = 0; i < vec_width; ++i) {
-                            gf[i] = static_cast<float>(gate_v[i]);
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const vec8 in_v = *reinterpret_cast<const vec8*>(
-                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
-                            #pragma unroll
-                            for (int i = 0; i < vec_width; ++i) {
-                                gate_acc[r] = sycl::fma(static_cast<float>(in_v[i]), gf[i], gate_acc[r]);
-                            }
-                        }
-                        const vec8 up_v = up_row[chunk];
-                        float uf[vec_width];
-                        #pragma unroll
-                        for (int i = 0; i < vec_width; ++i) {
-                            uf[i] = static_cast<float>(up_v[i]);
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const vec8 in_v = *reinterpret_cast<const vec8*>(
-                                input_base + static_cast<size_t>(r) * Hidden + chunk * vec_width);
-                            #pragma unroll
-                            for (int i = 0; i < vec_width; ++i) {
-                                up_acc[r] = sycl::fma(static_cast<float>(in_v[i]), uf[i], up_acc[r]);
-                            }
-                        }
-                    }
-
-                    for (int k = tail_start + lane; k < Hidden; k += SgSize) {
-                        const float gw = static_cast<float>(weight_ptr[static_cast<size_t>(row) * Hidden + k]);
-                        const float uw = static_cast<float>(weight_ptr[static_cast<size_t>(FfDim + row) * Hidden + k]);
-                        #pragma unroll
-                        for (int r = 0; r < ReuseRows; ++r) {
-                            const float in_v = static_cast<float>(input_base[static_cast<size_t>(r) * Hidden + k]);
-                            gate_acc[r] = sycl::fma(in_v, gw, gate_acc[r]);
-                            up_acc[r] = sycl::fma(in_v, uw, up_acc[r]);
-                        }
-                    }
-                }
-
-                float gate_sum[ReuseRows];
-                float up_sum[ReuseRows];
-                #pragma unroll
-                for (int r = 0; r < ReuseRows; ++r) {
-                    gate_sum[r] = sycl::reduce_over_group(sg, gate_acc[r], sycl::plus<float>());
-                    up_sum[r] = sycl::reduce_over_group(sg, up_acc[r], sycl::plus<float>());
-                }
-
-                if (lane == 0 && row < FfDim) {
-                    #pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        const float silu_gate = gate_sum[r] / (1.0f + sycl::native::exp(-gate_sum[r]));
-                        output_base[static_cast<size_t>(r) * FfDim + row] = bf16(silu_gate * up_sum[r]);
-                    }
-                }
-            });
-    });
-}
-
 } // namespace
 
 struct Qwen35HybridBackend::ProfileState {
@@ -281,57 +183,7 @@ bool Qwen35HybridBackend::use_decode_jm_custom_path(int seq_len) const {
 
 void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_custom(
     Context& ctx, const Layer& layer, Tensor& input, Tensor& output) {
-    using vec8 = sycl::vec<bf16, 8>;
-    const bf16* input_ptr = static_cast<const bf16*>(input.data());
-    const bf16* weight_ptr = static_cast<const bf16*>(layer.gate_up_weight_jm->data());
-    bf16* output_ptr = static_cast<bf16*>(output.data());
-
-    constexpr int sg_size = kDecodeFfnSubgroup;
-    constexpr int ff_dim = kDecodeFfnIntermediate;
-    constexpr int hidden = kDecodeFfnHidden;
-    constexpr int vec_width = 8;
-    const int vec_chunks = hidden / vec_width;
-    const int tail_start = vec_chunks * vec_width;
-    const vec8* input_vec = reinterpret_cast<const vec8*>(input_ptr);
-    const vec8* weight_vec = reinterpret_cast<const vec8*>(weight_ptr);
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(ff_dim * sg_size), sycl::range<1>(sg_size)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
-                auto sg = item.get_sub_group();
-                const int row = static_cast<int>(item.get_group(0));
-                const int lane = static_cast<int>(item.get_local_id(0));
-                const vec8* gate_row = weight_vec + row * vec_chunks;
-                const vec8* up_row = weight_vec + (ff_dim + row) * vec_chunks;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-
-                for (int chunk = lane; chunk < vec_chunks; chunk += sg_size) {
-                    vec8 in_v = input_vec[chunk];
-                    vec8 gate_v = gate_row[chunk];
-                    vec8 up_v = up_row[chunk];
-                    for (int i = 0; i < vec_width; ++i) {
-                        gate_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(gate_v[i]), gate_acc);
-                        up_acc = sycl::fma(static_cast<float>(in_v[i]), static_cast<float>(up_v[i]), up_acc);
-                    }
-                }
-
-                for (int k = tail_start + lane; k < hidden; k += sg_size) {
-                    const float in_v = static_cast<float>(input_ptr[k]);
-                    gate_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[row * hidden + k]), gate_acc);
-                    up_acc = sycl::fma(in_v, static_cast<float>(weight_ptr[(ff_dim + row) * hidden + k]), up_acc);
-                }
-
-                gate_acc = sycl::reduce_over_group(sg, gate_acc, sycl::plus<float>());
-                up_acc = sycl::reduce_over_group(sg, up_acc, sycl::plus<float>());
-
-                if (lane == 0) {
-                    const float silu_gate = gate_acc / (1.0f + sycl::native::exp(-gate_acc));
-                    output_ptr[row] = bf16(silu_gate * up_acc);
-                }
-            });
-    });
+    run_decode_ffn_gate_up_swiglu_rows(ctx, layer, input, output, 1);
 }
 
 void Qwen35HybridBackend::run_decode_ffn_down_custom(
@@ -376,23 +228,17 @@ void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_rows(
     if (rows < 1 || rows > 4) {
         throw std::invalid_argument("run_decode_ffn_gate_up_swiglu_rows: rows must be in [1, 4]");
     }
-    if (rows == 1) {
-        run_decode_ffn_gate_up_swiglu_custom(ctx, layer, input, output);
-        return;
-    }
-    const bf16* input_base = static_cast<const bf16*>(input.data());
-    const bf16* weight_ptr = static_cast<const bf16*>(layer.gate_up_weight_jm->data());
-    bf16* output_base = static_cast<bf16*>(output.data());
-    if (rows == 2) {
-        run_decode_ffn_gate_up_swiglu_rows_impl<2, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
-            ctx, input_base, weight_ptr, output_base);
-    } else if (rows == 3) {
-        run_decode_ffn_gate_up_swiglu_rows_impl<3, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
-            ctx, input_base, weight_ptr, output_base);
-    } else {
-        run_decode_ffn_gate_up_swiglu_rows_impl<4, kDecodeFfnSubgroup, kDecodeFfnIntermediate, kDecodeFfnHidden>(
-            ctx, input_base, weight_ptr, output_base);
-    }
+    const auto w_view = aurex::TensorView::make_2d(
+        const_cast<void*>(layer.gate_up_weight_jm->data()),
+        2 * kDecodeFfnIntermediate, kDecodeFfnHidden,
+        aurex::DType::BF16, aurex::BLayout::ColMajorNT);
+    const auto x_view = (rows == 1)
+        ? aurex::TensorView::make_1d(input.data(), kDecodeFfnHidden, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(input.data(), rows, kDecodeFfnHidden, aurex::DType::BF16);
+    const auto y_view = (rows == 1)
+        ? aurex::TensorView::make_1d(output.data(), kDecodeFfnIntermediate, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(output.data(), rows, kDecodeFfnIntermediate, aurex::DType::BF16);
+    aurex::gemv_bf16_gate_up_swiglu(ctx.aurex(), w_view, x_view, y_view);
 }
 
 void Qwen35HybridBackend::EnsureEmbedHostScratch(Context& ctx, int count) {
@@ -1184,40 +1030,26 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return true;
     };
 
-    struct ColPart {
-        const bf16* ptr = nullptr;
-        int64_t cols = 0;
-    };
     auto fuse_cols = [&](std::initializer_list<Tensor*> parts_list) {
-        std::array<ColPart, 4> parts{};
-        int count = 0;
+        std::vector<aurex::TensorView> views;
+        views.reserve(parts_list.size());
         int64_t rows = 0;
         int64_t total_cols = 0;
         aila::DType dtype = aila::DType::bf16;
         for (Tensor* t : parts_list) {
-            if (count == 0) {
+            if (views.empty()) {
                 rows = t->shape(0);
                 dtype = t->dtype();
             }
-            parts[count++] = {static_cast<const bf16*>(t->data()), t->shape(1)};
+            views.push_back(aurex::TensorView::make_2d(
+                t->data(), rows, t->shape(1), aurex::DType::BF16));
             total_cols += t->shape(1);
         }
 
         Tensor out = Tensor::allocate(ctx, {rows, total_cols}, dtype);
-        bf16* o_ptr = static_cast<bf16*>(out.data());
-        ctx.queue().parallel_for(sycl::range<2>(rows, total_cols),
-            [=](sycl::id<2> idx) {
-                const int64_t r = static_cast<int64_t>(idx[0]);
-                int64_t cidx = static_cast<int64_t>(idx[1]);
-                const int64_t out_idx = r * total_cols + cidx;
-                for (int p = 0; p < count; ++p) {
-                    if (cidx < parts[p].cols) {
-                        o_ptr[out_idx] = parts[p].ptr[r * parts[p].cols + cidx];
-                        return;
-                    }
-                    cidx -= parts[p].cols;
-                }
-            });
+        const auto ov = aurex::TensorView::make_2d(
+            out.data(), rows, total_cols, aurex::DType::BF16);
+        aurex::concat(ctx.aurex(), views, ov, 1);
         return out;
     };
 

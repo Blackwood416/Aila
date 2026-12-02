@@ -1,5 +1,6 @@
 #include "Ops.hpp"
 #include "utils/EnvUtils.hpp"
+#include <aurex/aurex.hpp>
 #include <sycl/sycl.hpp>
 #include <vector>
 #include <numeric>
@@ -462,12 +463,24 @@ void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result) {
         return;
     }
     ctx.clear_cached_device_token();
+    if (vocab_size > 0 && d_result) {
+        const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
+        const auto out_v = aurex::TensorView::make_1d(d_result, 1, aurex::DType::I32);
+        aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
+        return;
+    }
     argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
 }
 
 void argmax_rows(Context& ctx, Tensor& logits, int vocab_size, int rows, int* d_results) {
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
+    if (rows == 1 && vocab_size > 0 && d_results) {
+        const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
+        const auto out_v = aurex::TensorView::make_1d(d_results, 1, aurex::DType::I32);
+        aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
+        return;
+    }
     argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, rows, d_results);
 }
 
@@ -479,7 +492,13 @@ int argmax(Context& ctx, Tensor& logits, int vocab_size) {
     int* d_result = static_cast<int*>(ctx.alloc_device(sizeof(int)));
     int h_result = 0;
     try {
-        argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
+        if (vocab_size > 0) {
+            const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
+            const auto out_v = aurex::TensorView::make_1d(d_result, 1, aurex::DType::I32);
+            aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
+        } else {
+            argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
+        }
         ctx.memcpy_d2h(&h_result, d_result, sizeof(int));
     } catch (...) {
         try { ctx.synchronize(); } catch (...) {}
