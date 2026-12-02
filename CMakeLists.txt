@@ -318,11 +318,11 @@ set(MODEL_QWEN4EXP_SOURCES
     src/models/Qwen4ExpSession.cpp
     src/models/Qwen4ExpMoeDispatch.cpp
     src/models/Qwen4ExpForward.cpp
+    src/models/Qwen4ExpL0Decode.cpp
     src/models/Qwen4ExpDecodeFusion.cpp
     src/models/Qwen4ExpMtpDraft.cpp
     src/models/Qwen4ExpMtpRuntime.cpp
     src/models/Qwen4ExpPrefill.cpp
-    src/models/Qwen4ExpWholeTokenGraph.cpp
 )
 
 set(MODEL_AUDIO_SOURCES

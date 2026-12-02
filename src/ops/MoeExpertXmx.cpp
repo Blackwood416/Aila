@@ -99,7 +99,7 @@ sycl::event submit_dequant(Context& ctx, const MoeExpertXmxScratch& s,
                         -1.f, -.6961928009986877f, -.5250730514526367f, -.39491748809814453f,
                         -.28444138169288635f, -.18477343022823334f, -.09105003625154495f, 0.f,
                         .07958029955625534f, .16093020141124725f, .24611230194568634f, .33791524171829224f,
-                        .4407079219818115f, .5626170039176941f, .7229568362236023f, 1.f};
+                        .44070982933044434f, .5626170039176941f, .7229568362236023f, 1.f};
                     const size_t lid = item.get_local_id(1);
                     if (lid < 16) qm_slm[lid] = qm[lid];
                     item.barrier(sycl::access::fence_space::local_space);

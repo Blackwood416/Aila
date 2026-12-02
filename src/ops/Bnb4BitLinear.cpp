@@ -1402,13 +1402,26 @@ void Bnb4BitLinear::forward(Context& ctx,
         ? input_bytes <= output_address - input_address
         : output_bytes <= input_address - output_address;
 
+    const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
+
     // Small-M prefill is memory-bandwidth bound: dispatching specialized
     // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
     // beats XMX GEMM for M <= 8; for M >= 9, fused ESIMD XMX NF4 GEMM takes over.
     constexpr int max_gemv_m = 8;
-    if (seq_len >= 2 && seq_len <= max_gemv_m && disjoint &&
+    if (seq_len >= 2 && seq_len <= max_gemv_m &&
         can_use_packed_decode_fastpath(weight_, 1) &&
         weight_.quant_map && weight_.quant_map->valid()) {
+        if (direct_io) {
+            g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bf16* in_base = static_cast<const bf16*>(input.data());
+        bf16* out_base = static_cast<bf16*>(output.data());
+        if (!disjoint) {
+            scratch.ensure(ctx, seq_len, in_features_, out_features_, false);
+            ctx.queue().memcpy(scratch.input_bf16.data(), input.data(), input_bytes);
+            in_base = static_cast<const bf16*>(scratch.input_bf16.data());
+            out_base = static_cast<bf16*>(scratch.output_bf16.data());
+        }
         const auto w_view = aurex::TensorView::make_2d(
             weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
         const auto s_view = aurex::TensorView::make_2d(
@@ -1417,8 +1430,6 @@ void Bnb4BitLinear::forward(Context& ctx,
             has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32);
         const auto qmap_view = aurex::TensorView::make_1d(
             weight_.quant_map->data(), 16, aurex::DType::F32);
-        const auto* in_base = static_cast<const bf16*>(input.data());
-        auto* out_base = static_cast<bf16*>(output.data());
         for (int r0 = 0; r0 < seq_len; r0 += 4) {
             const int step = std::min(4, seq_len - r0);
             const bf16* x_slice = in_base + static_cast<size_t>(r0) * in_features_;
@@ -1431,13 +1442,21 @@ void Bnb4BitLinear::forward(Context& ctx,
                                  weight_.quant_state.blocksize,
                                  is_standard_nf4_qmap_ ? nullptr : &qmap_view);
         }
+        if (!disjoint) {
+            ctx.queue().memcpy(output.data(), scratch.output_bf16.data(), output_bytes);
+        }
         if (!lora_attachments_.empty()) {
-            apply_lora_prefill(ctx, input, output, seq_len);
+            if (!disjoint) {
+                Tensor staged_in = Tensor::view(
+                    ctx, scratch.input_bf16.data(),
+                    {seq_len, static_cast<int64_t>(in_features_)}, aila::DType::bf16);
+                apply_lora_prefill(ctx, staged_in, output, seq_len);
+            } else {
+                apply_lora_prefill(ctx, input, output, seq_len);
+            }
         }
         return;
     }
-
-    const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
 
     const int blocksize = weight_.quant_state.blocksize;
     const int fused_prefill_mode = fused_prefill_mode_;
@@ -1463,7 +1482,9 @@ void Bnb4BitLinear::forward(Context& ctx,
                 output.data(), seq_len, out_features_, aurex::DType::BF16);
             aurex::gemm_nf4_bf16(ctx.aurex(), a_view, w_view, s_view, c_view, blocksize, nullptr);
             g_prefill_dispatch_stats.fused_gemm.fetch_add(1, std::memory_order_relaxed);
-            g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+            if (direct_io) {
+                g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
+            }
             if (!lora_attachments_.empty()) {
                 apply_lora_prefill(ctx, input, output, seq_len);
             }

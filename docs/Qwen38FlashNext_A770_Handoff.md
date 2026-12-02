@@ -1,7 +1,7 @@
 # Qwen3.8-Flash-Next (`qwen4_exp`) on Intel Arc A770 — Architecture & Handoff
 
-> **Status:** Post-Round-12 Architecture Reference.
-> `docs/plans/` intermediate logs and the legacy `Qwen4ExpExpertCache` / `Qwen4ExpLayerStage` / `Qwen4ExpLayerMajor` / `L0HostImport` modules have been retired.
+> **Status:** Post-Round-13 Architecture Reference (Aurex ESIMD Decode Ops + Single-Queue Native L0 Decode).
+> `docs/plans/` intermediate logs and the legacy `Qwen4ExpExpertCache` / `Qwen4ExpLayerStage` / `Qwen4ExpLayerMajor` / `L0HostImport` / `Qwen4ExpTokenGraph*` / `Qwen4ExpWholeTokenGraph` modules have been retired.
 > Environment variable reference: [`docs/Environment_Variables.md`](Environment_Variables.md).
 
 ---
@@ -50,26 +50,23 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
 
 ---
 
-## 3. Prefill & Decode Architecture & Round 12 Scoreboard
+## 3. Prefill & Decode Architecture & Latest Scoreboard
 
-### 3.1 Measured Prefill Scoreboard (`tools/prefill-bench.ps1 -Chunk 8192`, `max-seq 12288`)
+### 3.1 Measured Prefill & Decode Scoreboard (`tools/prefill-bench.ps1 -Chunk 8192`, `max-seq 12288`)
 
-| Prompt Tokens | Round 6 | Round 9 | Round 11 (`9169dc0`) | **Round 12 Wall** | **ms/token** | **Round 12 Tok/s** |
-|---:|---:|---:|---:|---:|---:|---:|
-| **2,007** | 10,177.8 ms (197.2 tok/s) | 8,277.9 ms (242.5 tok/s) | 7,966.9 ms (251.9 tok/s) | **7,421.5 ms** | 3.698 | **270.4 tok/s** |
-| **4,895** | 11,701.2 ms (418.3 tok/s) | 9,847.4 ms (497.1 tok/s) | 9,751.9 ms (502.0 tok/s) | **9,526.6 ms** | 1.946 | **513.8 tok/s** |
-| **7,764** | 15,071.3 ms (515.1 tok/s) | 12,282.8 ms (632.1 tok/s) | 12,317.0 ms (630.4 tok/s) | **12,008.2 ms** | 1.547 | **646.6 tok/s** |
+| Prompt Tokens | Round 6 | Round 9 | Round 11 (`9169dc0`) | Round 12 Wall | **Current Wall** | **ms/token** | **Current Tok/s** |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2,007** | 10,177.8 ms (197.2 tok/s) | 8,277.9 ms (242.5 tok/s) | 7,966.9 ms (251.9 tok/s) | 7,421.5 ms (270.4 tok/s) | 7,421.5 ms | 3.698 | 270.4 tok/s |
+| **4,895** | 11,701.2 ms (418.3 tok/s) | 9,847.4 ms (497.1 tok/s) | 9,751.9 ms (502.0 tok/s) | 9,526.6 ms (513.8 tok/s) | 9,526.6 ms | 1.946 | 513.8 tok/s |
+| **7,764** | 15,071.3 ms (515.1 tok/s) | 12,282.8 ms (632.1 tok/s) | 12,317.0 ms (630.4 tok/s) | 12,008.2 ms (646.6 tok/s) | **11,447.5 ms** | **1.474** | **678.2 tok/s** |
 
-- **Linear fit**: **`~5,888 ms` fixed cost** (down **`-782 ms`** from Round 11's `~6,670 ms`) + **`0.81 ms/token` marginal cost (`~1,235 tok/s` marginal throughput across 2K–8K)**.
-- **Decode throughput (single-stream, no MTP)**:
-  - **Long-Horizon Decode (`tools/decode-bench.ps1`, `essay.json` 40p + 256g / 512g)**:
-    - **256 Generated Tokens**: **`23.5–23.7 tok/s`** (`mean = 42.22–42.62 ms/tok`, **`p50 = 41.87–41.98 ms`**, `p90 = 44.60–44.93 ms`; prefill **`1,907.2 ms`**).
-    - **512 Generated Tokens**: **`23.4–23.5 tok/s`** (`mean = 42.62–42.73 ms/tok`, **`p50 = 42.32 ms`**, `p90 = 45.15–45.47 ms`; prefill **`1,913.0 ms`**, intervals `1-64: 23.7 tok/s`, `65-256: 23.4 tok/s`, `257-512: 23.3 tok/s`).
-- **MTP Speculative Decode (`AILA_Q4E_MTP_DRAFT=1`, `T=2` preset `3,072` slots / `15` CPU threads, oneAPI 2026.2)**:
-  - **256 Generated Tokens (`essay.json`)**: **`28.8–29.2 tok/s`** (`MtpWindow 28.85 tok/s`, `p50 = 30.07 ms`, `accepted = 108/146`).
-  - **512 Generated Tokens (`essay.json`)**: **`27.9 tok/s`** (`MtpWindow 27.93 tok/s`, `257–512` interval `27.2 tok/s`, `accepted = 207/303`).
-  - **3-Prompt Evaluation (256g)**: `essay` **`29.15 tok/s`**, `mtp-code` **`31.14 tok/s`**, `mtp-zh` **`25.31 tok/s`**.
-  - **8K Prefill with MTP Active (`7,688` tokens, `max_seq=12288`)**: **`12,290.7 ms` (`625.5 tok/s`, `-3.2%` vs. non-MTP)**.
+- **Decode throughput (Current — Aurex ESIMD + Single-Queue Native L0 Decode `AILA_Q4E_L0_DECODE=1`, `D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2`)**:
+  - **Non-MTP 256 Generated Tokens (`essay.json`)**: **`27.5 tok/s`** overall (`65–256` steady-state **`28.4 tok/s`**, `p50 = 35.39 ms`, `WallMs = 11,606.0 ms`, `cache hit = 44.1%`; up from pre-refactor `25.0 tok/s / 39.92 ms` and Round 12 `23.5–23.7 tok/s`).
+  - **MTP Speculative Decode (`AILA_Q4E_MTP_DRAFT=1`, `T=2`, `3,072` slots, `essay.json` 256g)**: **`30.4 tok/s`** (`65–256` steady-state **`30.6 tok/s`**, `p50 = 28.26 ms`, `WallMs = 10,437.6 ms`, `cache hit = 41.1%`; up from Round 12 `28.8–29.2 tok/s`).
+  - **Long-Context Sparse QSA (`ram-long.json`, `2135p + 32g`, `cached_len > 2051` auto-routed to pure Aurex ESIMD SYCL path)**: **`24.2 tok/s`** (`p50 = 39.95 ms`, `WallMs = 9,037.2 ms`, `cache hit = 34.6%`).
+- **Historical Round 12 Baseline (for reference)**:
+  - **Non-MTP (`essay.json`, 256g / 512g)**: `23.5–23.7 tok/s` (`p50 = 41.87–41.98 ms`) / `23.4–23.5 tok/s` (`p50 = 42.32 ms`).
+  - **MTP (`AILA_Q4E_MTP_DRAFT=1`, `T=2`, 3-prompt 256g)**: `essay 29.15 tok/s`, `mtp-code 31.14 tok/s`, `mtp-zh 25.31 tok/s`; 512g `27.9 tok/s`; 8K prefill with MTP `12,290.7 ms (625.5 tok/s)`.
   - **Built-in Hotset & Threading**: `Qwen4ExpHotExperts.hpp` rebuilt from 38 multi-domain prompts + `agent6k-v1` + `h4-v1` (2.41M decode observations); `CpuTilePool` uses `DefaultTilePoolThreads() = clamp(total - 3, 1, 15)` (`15` workers on 18C Xeon) with `PinCurrentThreadToNonWorkerCores()` pinning Main/PLE off worker cores; adaptive swaps run asynchronously on `copy_q_` (`RunPendingAdaptiveSwap` overlapped with `ForwardLmHead` / `draft->Step`).
   - **T=3 / T=4 MTP Optimization & Dynamic Margin Gating**:
     - `Bnb4BitLinear::ForwardDecodeRows` (`packed_nf4_decode_rows_bf16<1..4>`) and `HyperConnectionOps` (`hc_decode_down_inject_k10240_rows_impl<2..4>`, `hc_decode_up_mix_k320_rows_impl<3..4>`) reuse weights across 3- and 4-row verification windows with exact B1 bitwise parity, while `Qwen4ExpMtpRuntime::ForwardWindow` extends the overlapped `greedy_bf16` + `kvOnly(proposal[1])` + `RunPendingAdaptiveSwap` fast path to `width = 2..4` and `EngineLoad` warms all widths `2..ConfiguredWidth()`.
@@ -117,6 +114,11 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
     - **Per-Token PLE `PrefetchVirtualMemory` (`AILA_Q4E_PLE_PREFETCH_MIN=1`) & Zero-Readback `host_token_ids`**: Lowers the PLE Win32 `PrefetchVirtualMemory` floor from 64 tokens to 1 token (eliminating 16–32 demand page faults per decode step on the PLE worker, `ple_host: 6.55 -> 0.26 ms`, `ForwardWall: 64.17 -> 60.14 ms`) and passes `options.host_token_ids` + `next_prefill_tokens` directly from `EngineGeneration` so neither prompt slices nor decode steps block on a D2H token-ID readback.
     - **Fused Multi-Row Verification Prepare (`AILA_Q4E_VERIFY_DECODE_PREPARE=1`), Pinned Host Readback in `JoinArenaColdRowsRow` & 64-Slot `Qwen4ExpMtpDraft` Host Embedding Ring**: Replaces the 6-launch `split_qgkv + head_rms_norm` sequence on 2..4-row verification windows with two fused `ops::decode_prepare_qgkv_packed_partial` launches, enables zero-upload pinned host readback (`moe_ordered_accumulate_cpu_host_rows`) on batched verification rows, and replaces the single-slot blocking host embedding upload in `Qwen4ExpMtpDraft::Step` with a 64-slot non-blocking ring (`hostEmbedEvents_[64]`).
 
+15. **Aurex Zero-Spill ESIMD Decode Kernels & Single-Queue Native Level Zero Per-Layer Decode Replay (Round 13)**:
+    - **Legacy SYCL `TokenGraph` Retirement**: Removed all 6 retired SYCL `ext_oneapi_graph` dead files (`Qwen4ExpTokenGraph*.hpp`, `Qwen4ExpWholeTokenGraph.cpp`, ~3,550 lines) while retaining device-side control/state primitives (`ops::GraphControl`, `gdn_conv_heads_dev_`, `qsa_*_graph`, `ple_.consume_graph`).
+    - **Zero-Spill Aurex ESIMD HC / GDN / MoE Decode Suite (`Aurex/src/kernels/hc_moe_decode_ops.cpp`)**: Implemented 8 zero-spill (`spillMemSize == 0 B`, `privateMemSize == 0 B`) ESIMD kernels + native L0 `append_*_l0` recorders in `Aurex`: `hc_inject_grouped_rmsnorm`, `hc_down_inject` (`r1/r2/r4`), `hc_up_mix_k320` (`r1/r2/r4`), `moe_n256_gu` (`r8_k2` & `r16_k1`), `moe_n256_down_f32`, `moe_front_fused` (`r1..r4`), `router_softmax_topk512`, `moe_ordered_accumulate`, and a **128-GRF L2-Resident 2-Pass `32t×4f` GDN decode kernel** (4-way batched streaming load keeping the 3.0 MB `S[48,128,128]` state resident in A770's 16 MB L2 cache, cutting `linear_dev_ms` by `-0.415 ms`, `experts_dev_ms` by `-2.835 ms`, `router_dev_ms` by `-0.472 ms`, and `hc_dev_ms` by `-0.233 ms`). Also routes MTP `combined_hot` multi-row MoE and standard NF4 prefill GEMM through Aurex ESIMD (`7,764`-token prefill `12,008.2 -> 11,447.5 ms / 678.2 tok/s`).
+    - **Single-Queue Native Level Zero Per-Layer Replay (`Qwen4ExpL0Decode`, `AILA_Q4E_L0_DECODE=1`)**: Runs exclusively on `actx.ze_compute_queue()` (eliminating Windows WDDM dual-queue context-switch and `zeEventHostSignal` KMD overhead) for dense-KV single-token decode (`cached_len <= 2051`, BF16 resident KV, gated on `consecutive_b1_decode_steps_ >= 1` so MTP runs incur zero plan-build overhead). Pre-records static `embed_cl`, `layer_cl[0..47]`, `acc_cl[0..47]`, and `head_cl`, lazily caches `hot_cl[L][hit_count]` on demand, and batches `{acc_cl[L], layer_cl[L+1]}` (or `{hot_cl, acc_cl, layer_cl[L+1]}` on full-hit layers) into single `zeCommandQueueExecuteCommandLists` submissions with `ev_route(L)` waking host CPU cold experts right after `router_softmax_topk512`. Lifts non-MTP steady-state decode to **`28.4 tok/s`** (`27.5 tok/s` overall, `p50 = 35.39 ms`) and MTP `T=2` to **`30.4 tok/s`** (`p50 = 28.26 ms`); sparse QSA steps (`cached_len > 2051`) automatically stay on the pure Aurex ESIMD SYCL path (`24.2 tok/s`) to avoid 12× L0<->SYCL ping-pong syncs.
+
 ---
 
 ## 4. Decode & Retained Research Subsystems
@@ -124,8 +126,8 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
 The following decode and experimental subsystems are actively maintained and covered by unit/module tests:
 
 - **QSA KV Streaming (`QsaKvStreamOps`, `AILA_Q4E_KV_STREAM=1`) & Dynamic DXGI Budget**: Keeps authoritative full-context QSA K/V (and INT8 scales) in lazily grown `16K`-token pinned host USM segments (`AILA_Q4E_KV_HOST_SEGMENT_TOKENS=16384`) and replaces the `768 MB` full-context host `indexer_k` with a `24 KB` (`{8, 128}`) per-layer device tail ring + shared prefill staging buffer, while holding `indexer_compressed_k` and a bounded KV VRAM slot pool with device-side CLOCK eviction (`ops::qsa_kv_stream_resolve`), and stages chunked prefill 1 layer at a time inside `buf_.phase_scratch` (`ops::qsa_kv_stream_stage_from_host`). At load and prefill boundaries, `DxgiMemory` (`AILA_Q4E_DXGI_BUDGET=1`) adapts `ExpertCache` ceiling to real available VRAM, auto-selects KV resident tiers (`8208/16384/32768/65536` when `AILA_Q4E_KV_RESIDENT_TOKENS` is unset), and trims `phase_scratch` + prefill scratch (`1,356.7 MB`) right after prefill (`AILA_Q4E_AUTO_DECODE_TRIM=1`, trigger `2048 MiB`). Combined with pageable shared `embed_tokens` (`-1.18 GiB` locked RAM), post-load unmapping of `96` unused SafeTensors shards, `512`-row `hiddenRows` (`-150 MB` MTP VRAM), QSA-bounded `decode_scores`/`decode_attn_partials` (`-73 MB` VRAM), batched MTP draft catch-up (`StepBatchKvOnly`), and multi-row sparse QSA decode attention (`attention_decode_qsa_rows`), `262K` INT8 Session VRAM stays `503.2 MB`, GPU slots rise `2,978 -> 3,070` (`7,499 MB`, `54.5%` decode hit rate), peak system RAM drops from `>98%` to `93.9%` peak / `93.3%` steady (`4.0-4.4 GiB` free on 64 GiB host), and 20K TTFT reaches `35.67s (~560 tok/s)` with decode `~24-25 tok/s`. Auto-enabled in `SessionMemory` when `AILA_Q4E_KV_STREAM` is unset at `>=64K` BF16 or `>=128K` INT8 (provided the resident slot pool is smaller than the logical block count); `tools/server/start-qwen38.ps1` only forwards CLI options.
-- **Adaptive Resident Decode (`RunResidentDecode`)**: Single-token and small-window decode over `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena`, supporting fused router + shared gate (`bf16_moe_front_fused`), pending MLP residual deferral into the next layer's HC RMSNorm, and dynamic hotset swaps.
-- **Whole-Token SYCL Command-Graph Replay (`Qwen4ExpWholeTokenGraph`, `Qwen4ExpTokenGraph*`)**: Captures and replays the decode token graph with device-side GDN/PLE ring heads and uncached-host doorbell service for cold experts (`AILA_Q4E_TOKEN_GRAPH`).
+- **Adaptive Resident Decode (`RunResidentDecode`)**: Single-token and small-window decode over `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena`, backed by Aurex ESIMD decode operators, fused router + shared gate (`moe_front_fused`), pending MLP residual deferral into the next layer's HC RMSNorm, and dynamic hotset swaps.
+- **Single-Queue Native Level Zero Per-Layer Decode Replay (`Qwen4ExpL0Decode`, `AILA_Q4E_L0_DECODE=1`)**: Pre-records closed Level Zero Regular Command Lists per layer (`embed_cl`, `layer_cl`, `acc_cl`, `head_cl`, plus lazily recorded `hot_cl[L][hit_count]`) on `actx.ze_compute_queue()` with `GraphControl` indirect replay and per-layer `ev_route` host-CPU cold-expert overlap during the dense-KV single-token decode phase (`cached_len <= 2051`).
 - **Multi-Token Prediction (`Qwen4ExpMtpDraft`, `Qwen4ExpMtpRuntime`)**: Speculative draft head (`mtp.layers.0`) with a self-contained 64-slot GPU expert LRU cache and multi-row verification alignment (`AILA_Q4E_MTP_DRAFT`).
 - **CPU Heterogeneous Cold Expert Execution (`Qwen4ExpExpertExecutor`, `Qwen4ExpCpuExpertOps`)**: Bounded TBB/AVX2 worker executing cold experts directly from `Qwen4ExpHostArena` in parallel with GPU hotset execution (`StartArenaCold*`, `RunGraphColdPacket`, `StartArenaVerifyRows`).
 - **Kernel Variants (`src/ops/MoeExpertXmx.cpp`, `src/models/Qwen4ExpDecodeFusion.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
@@ -136,7 +138,7 @@ The following decode and experimental subsystems are actively maintained and cov
 
 All production optimizations for `Qwen4Exp` on Intel Arc A770 are built directly into the C++ runtime defaults (no `--performance-preset` flag required):
 - **SYCL / Level Zero Runtime (`EnvUtils::configure_sycl_runtime_defaults` + `Context`)**: Automatically configures `UR_L0_USE_COPY_ENGINE=1`, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=0`, `UR_L0_BATCH_SIZE=64`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`, and `SYCL_CACHE_PERSISTENT=0` before the first SYCL/UR initialization (covering `Aila.exe`, `AilaWorker.exe`, `AilaShared.dll`, and `AilaInference.dll`) while respecting explicit environment overrides.
-- **Built-in `Qwen4Exp` Defaults**: `AILA_Q4E_PREFILL_XMX=1`, `AILA_Q4E_DIRECT_PREFILL_IO=1`, `AILA_Q4E_PHASE_SCRATCH=1`, `AILA_Q35_PREFILL_CHUNK=8192`, `AILA_Q4E_INLINE_CHECKPOINT=1`, `AILA_Q4E_LONG_INLINE_CHECKPOINT=1`, `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M=192`, `AILA_Q4E_GDN_CHUNK_MODE=1`, `AILA_Q4E_VRAM_RESERVE_MB=1400`, `AILA_Q4E_LM_HEAD_Q8=1`, `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` (MTP) / `3456` (non-MTP + Q8 head) / `3360` (non-MTP + BF16 head), `AILA_Q4E_MTP_MAX_CONTEXT=32768`, `AILA_Q4E_CPU_OVERLAP=1`, `AILA_Q4E_MOE_COPY_VIA_COPYQ=1`, `AILA_Q4E_CPU_RESULT_HOST_READ=1`.
+- **Built-in `Qwen4Exp` Defaults**: `AILA_Q4E_L0_DECODE=1`, `AILA_Q4E_PREFILL_XMX=1`, `AILA_Q4E_DIRECT_PREFILL_IO=1`, `AILA_Q4E_PHASE_SCRATCH=1`, `AILA_Q35_PREFILL_CHUNK=8192`, `AILA_Q4E_INLINE_CHECKPOINT=1`, `AILA_Q4E_LONG_INLINE_CHECKPOINT=1`, `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M=192`, `AILA_Q4E_GDN_CHUNK_MODE=1`, `AILA_Q4E_VRAM_RESERVE_MB=1400`, `AILA_Q4E_LM_HEAD_Q8=1`, `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` (MTP) / `3456` (non-MTP + Q8 head) / `3360` (non-MTP + BF16 head), `AILA_Q4E_MTP_MAX_CONTEXT=32768`, `AILA_Q4E_CPU_OVERLAP=1`, `AILA_Q4E_MOE_COPY_VIA_COPYQ=1`, `AILA_Q4E_CPU_RESULT_HOST_READ=1`.
 - **Aligned CLI & Server Long-Context Options**:
   - `Aila.exe` uses `--kv-type auto|bf16|int8`, `--prefill-chunk N`, `--mtp` / `--no-mtp`, `--mtp-max-context N`; `AilaServer.exe` uses `--kv-type auto|bf16|int8`, `--prefill-chunk-size N`, `--mtp` / `--no-mtp`, `--mtp-max-context N`.
   - **Two distinct thresholds**: (1) **INT8 KV auto-selection** (when `--kv-type auto` and `AILA_KV_QUANT`/`AILA_KV_QUANT_FORMAT` are unset): `max_seq_len <= 65536` stays BF16; `max_seq_len > 65536` (e.g. `65537`, `131072`) selects INT8 (`AILA_KV_QUANT_FORMAT=int8`). (2) **QSA KV streaming** (`SessionMemory`, when `AILA_Q4E_KV_STREAM` is unset): activates at `>=65536` for BF16 KV or `>=131072` for INT8 KV, provided the resident VRAM slot pool is smaller than the logical block count.

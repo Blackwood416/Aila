@@ -14,11 +14,9 @@
 #include "Qwen4ExpHostArena.hpp"
 #include "Qwen4ExpAdaptiveCache.hpp"
 #include "Qwen4ExpPle.hpp"
-#include "Qwen4ExpTokenGraph.hpp"
-#include "Qwen4ExpTokenGraphRuntime.hpp"
-#include "Qwen4ExpTokenGraphService.hpp"
 #include "Qwen4ExpHotsetPolicy.hpp"
 #include "engine/Types.hpp"
+#include <aurex/ops_hc_moe.hpp>
 
 #include <cstddef>
 #include <array>
@@ -28,6 +26,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+struct Qwen4ExpL0DecodePlan;
 
 struct Qwen4ExpHyperConnectionLayer {
     Tensor* hc_norm_weight = nullptr; // f32, preprocessed for grouped_rms_norm (1+w)
@@ -250,37 +250,6 @@ class Qwen4ExpBnb4Backend : public IModelBackend {
         std::vector<LayerStateSnapshot> layers;
         Qwen4ExpPleSnapshot ple_snapshot;
     };
-    struct QsaLayerGraphState {
-        using Executable = sycl::ext::oneapi::experimental::command_graph<
-            sycl::ext::oneapi::experimental::graph_state::executable>;
-        std::unique_ptr<Executable> executable;
-        Tensor control;
-        std::array<int, ops::graph_control::words> control_host{};
-        std::size_t node_count = 0;
-    };
-    struct WholeTokenGraphState {
-        using Executable = sycl::ext::oneapi::experimental::command_graph<
-            sycl::ext::oneapi::experimental::graph_state::executable>;
-        std::unique_ptr<Executable> executable;
-        // Per-layer command graphs for AILA_Q4E_TG_SUBGRAPHS=1: one prologue,
-        // one per layer, one epilogue. Replaying them in sequence submits each
-        // layer's nodes as a single WDDM command list, so that layer's doorbell
-        // reaches the device as soon as that graph is submitted instead of at a
-        // batch boundary.
-        std::vector<std::unique_ptr<Executable>> subgraphs;
-        Tensor control;
-        Tensor device_epoch;
-        Tensor packet_dev;
-        Tensor route_ids;
-        Tensor route_weights;
-        Tensor selected;
-        Tensor resident_descriptors;
-        std::array<int, ops::graph_control::words> control_host{};
-        Qwen4ExpPleGraphView ple_view;
-        bool ple_view_valid = false;
-        std::size_t node_count = 0;
-        aila::Qwen4ExpTokenGraphService service;
-    };
 
 public:
     class Session {
@@ -296,42 +265,16 @@ public:
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
         uint64_t ple_ticket_epoch() const { return ple_ticket_epoch_; }
-        uint64_t token_graph_generation() const { return token_graph_generation_; }
-        bool token_graph_poisoned() const { return token_graph_poisoned_; }
-        // Every host-side mutation that is visible to a captured graph must
-        // invalidate this generation. A failed capture after
-        // Qwen4ExpPle::create_graph_view() must call PoisonTokenGraph() because
-        // ordinary PLE consume is permanently fail-closed for that session.
-        void InvalidateTokenGraphState() noexcept {
-            ++token_graph_generation_;
-            // Host state is about to change under any captured addresses.
-            // Abort is not a wait: callers with work in flight must drain it
-            // before releasing graph resources.
-            if (token_graph_runtime_ &&
-                token_graph_runtime_->phase() !=
-                    aila::TokenGraphPhase::Empty) {
-                (void)token_graph_runtime_->Abort();
-            }
-        }
-        void PoisonTokenGraph() noexcept {
-            if (token_graph_runtime_) {
-                (void)token_graph_runtime_->Poison();
-            }
-            token_graph_poisoned_ = true;
-            InvalidateTokenGraphState();
-        }
         void bump_generation() {
             ++generation_;
             InvalidatePleTickets();
-            InvalidateTokenGraphState();
         }
         void InvalidatePleTickets() noexcept { ++ple_ticket_epoch_; }
         // MTP rollback changes device/host history without creating a new
-        // session identity. Invalidate speculative PLE tickets and any graph
-        // key, but leave generation() reserved for Reset/Truncate semantics.
+        // session identity. Invalidate speculative PLE tickets, leaving
+        // generation() reserved for Reset/Truncate semantics.
         void InvalidateMtpRestoreState() noexcept {
             InvalidatePleTickets();
-            InvalidateTokenGraphState();
         }
         // Exact device payload of the tensors this Session owns (Full K/V,
         // QSA indexer keys, DeltaNet state/conv history, PLE conv state).
@@ -360,14 +303,10 @@ public:
         Session(Context& ctx, int capacity,
                 std::shared_ptr<const SessionOwner> owner,
                 std::size_t maxSnapshots, uint64_t instanceId,
-                aila::TokenGraphRuntime* tokenGraphRuntime,
                 int kvStreamResidentTokens = 0);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
-        // Session and backend have the same ownership lifetime: the backend
-        // owns the Context already referenced here as a raw pointer.
-        aila::TokenGraphRuntime* token_graph_runtime_ = nullptr;
         uint64_t session_instance_id_ = 0;
         int currentLength_ = 0;
         int capacity_ = 0;
@@ -376,8 +315,6 @@ public:
         std::size_t cacheBytes_ = 0;
         uint64_t generation_ = 1;
         uint64_t ple_ticket_epoch_ = 1;
-        uint64_t token_graph_generation_ = 1;
-        bool token_graph_poisoned_ = false;
         int consecutive_no_miss_layers_ = 0;
 
         std::vector<Qwen4ExpLayerCache> layerCaches_;
@@ -422,15 +359,6 @@ public:
         return adaptive_cache_.DescriptorGeneration();
     }
     uint64_t topology_generation() const noexcept { return topology_generation_; }
-    const aila::TokenGraphRuntime& token_graph_runtime() const noexcept {
-        return token_graph_runtime_;
-    }
-    aila::TokenGraphLease token_graph_lease() const noexcept {
-        return token_graph_runtime_.Snapshot();
-    }
-    std::size_t qsa_layer_graph_node_count() const noexcept {
-        return qsa_layer_graph_.node_count;
-    }
     int ResolvedKvResidentTokens() const noexcept {
         return resolved_kv_resident_tokens_;
     }
@@ -438,33 +366,6 @@ public:
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
-    // All token-graph submissions must pass through this host wrapper.
-    // Host-only authority/dirty writes executed while recording do not run on
-    // replay, so mark the GDN state immediately after successful submission.
-    // If a later event-status check observes an abort, poison the session;
-    // checkpoint capture rejects poisoned state because rollback is partial.
-    template <typename Launch>
-    auto SubmitTokenGraph(Session& session, Launch&& launch)
-        -> decltype(std::forward<Launch>(launch)()) {
-        ValidateTokenGraphLaunch(session);
-        auto result = std::forward<Launch>(launch)();
-        MarkGdnGraphStateDirty(session);
-        return result;
-    }
-
-    // Minimal lifecycle surface. Graph body capture/executable ownership stays
-    // with the caller until ForwardTokenGraph is implemented.
-    bool BeginCapture(Session& session, aila::TokenGraphBody body,
-                      aila::TokenGraphAttention attention,
-                      uint64_t topology_flags);
-    bool MarkReady() noexcept;
-    bool Launch(Session& session, uint32_t sequence, sycl::event event);
-    bool Complete(uint32_t sequence, bool gate_valid) noexcept;
-    // Abort does not wait for the in-flight event. The orchestration caller must
-    // drain it before Poison/resources release; direct paths continue on the
-    // same in-order queue and invalidate their host-visible state below.
-    bool AbortTokenGraph() noexcept;
-    bool AbortAndPoisonTokenGraph(Session& session) noexcept;
     // Qwen4Exp has no cross-session decode batch path; the Model session
     // backend also excludes ForwardDecodeBatch at compile time.
     bool SupportsDecodeBatch() const noexcept { return false; }
@@ -509,7 +410,6 @@ public:
     void clear_mrope_positions() override;
 
     void set_prefill_xmx(bool enabled) {
-        (void)AbortTokenGraph();
         ++topology_generation_;
         for (auto& layer : layers_) {
             if (layer.is_linear) {
@@ -527,7 +427,6 @@ public:
     }
 
     void set_direct_prefill_io(bool enabled) {
-        (void)AbortTokenGraph();
         ++topology_generation_;
         for (auto& layer : layers_) {
             if (layer.is_linear) {
@@ -636,68 +535,15 @@ private:
     Session& DefaultSession(Context& ctx);
     void ValidateSession(const Session& session) const;
     void CaptureSnapshot(Context& ctx, Session& session, int nextLength,
-                         int tokenCount, bool force = false,
-                         bool preserve_token_graph = false);
+                         int tokenCount, bool force = false);
     StateSnapshot& ReserveSnapshot(Session& session, int nextLength);
     void ValidateGdnHeadPath(const Session& session, int count) const;
     bool PleTicketEpochMatches(const Session& session, const PleTicket& ticket) const noexcept;
     static bool GdnDeviceHeadReadable(const Qwen4ExpLayerCache& cache) noexcept;
-    void SynchronizeGdnDeviceHeadsToHost(
-        Context& ctx, Session& session, bool preserve_token_graph = false);
+    void SynchronizeGdnDeviceHeadsToHost(Context& ctx, Session& session);
     void PublishGdnHostHeadsToDevice(Context& ctx, Session& session);
     void PrepareGdnGraphState(Context& ctx, Session& session);
-    // Whole-token graph replay must call this after every launch: authority and
-    // dirty-bit writes executed during capture do not run again on replay.
     void MarkGdnGraphStateDirty(Session& session);
-    void ValidateTokenGraphLaunch(Session& session);
-    aila::TokenGraphKey MakeTokenGraphKey(
-        const Session& session, aila::TokenGraphBody body,
-        aila::TokenGraphAttention attention,
-        uint64_t topology_flags) const;
-    bool QsaLayerGraphEligible(
-        Context& ctx, const Session& session, const Tensor& input,
-        const Tensor& output, int count, int start_pos, bool allowQ8) const;
-    static bool QsaLayerBlockStateEligible(
-        int current_blocks, int target_blocks) noexcept;
-    aila::TokenGraphKey MakeQsaLayerGraphKey(const Session& session) const;
-    std::size_t RecordQsaLayerGraphBody(
-        Context& ctx, Session& session, int layer, int layer_ordinal,
-        Tensor& input, Tensor& output, int* control);
-    // Single-layer recording entry for a future whole-token body. The caller
-    // owns capture/replay; this method records nodes only.
-    std::size_t RecordSingleFullAttentionLayerGraphBody(
-        Context& ctx, Session& session, int layer, int layer_ordinal,
-        Tensor& input, Tensor& output, int* control);
-    bool ForwardQsaLayerGraph(Context& ctx, Session& session, Tensor& input,
-                              Tensor& output, int start_pos);
-    bool WholeTokenGraphEligible(
-        Context& ctx, Session& session, int count,
-        const ForwardOptions& options);
-    static bool WholeTokenGraphEnabled();
-    Tensor& ForwardWholeTokenGraph(
-        Context& ctx, Session& session, const int* tokenIdsDevice,
-        int count, const ForwardOptions& options);
-    std::size_t RecordWholeTokenGraphBody(
-        Context& ctx, Session& session, int* control);
-    // Sub-graph pieces for AILA_Q4E_TG_SUBGRAPHS=1. They mirror the three
-    // regions of RecordWholeTokenGraphBody (pre-loop, one layer, publish_done)
-    // so each can be recorded into its own command graph. The single-graph path
-    // above is left untouched on purpose while this is an experiment.
-    std::size_t RecordWholeTokenGraphPrologue(
-        Context& ctx, Session& session);
-    std::size_t RecordWholeTokenGraphLayer(
-        Context& ctx, Session& session, int layer_index, int full_ordinal,
-        int* control);
-    std::size_t RecordWholeTokenGraphEpilogue(
-        Context& ctx, Session& session);
-    bool ServiceWholeTokenGraphReplay(
-        Context& ctx, Session& session, sycl::event& event,
-        uint32_t token_sequence, uint32_t& gate_done_sequence);
-    bool ReleaseWholeTokenGraph(
-        Context* ctx, Session* session, bool idle_confirmed) noexcept;
-    // The only path that may destroy the P10 executable. idle_confirmed is
-    // true only after the caller has drained the in-order queue.
-    bool ReleaseQsaLayerGraph(Context* ctx, bool idle_confirmed) noexcept;
     bool CanCaptureInteriorCheckpoint(const Session& session, int count, int checkpointAfter) const;
     friend struct Qwen4ExpGenerationTestAccess;
     friend struct Qwen4ExpMtpProbe;
@@ -794,10 +640,6 @@ private:
     std::shared_ptr<const SessionOwner> sessionOwner_;
     // CreateSession() and graph orchestration share the backend thread.
     uint64_t next_session_instance_id_ = 1;
-    // Declared before defaultSession_ so it outlives Session teardown.
-    aila::TokenGraphRuntime token_graph_runtime_;
-    QsaLayerGraphState qsa_layer_graph_;
-    WholeTokenGraphState whole_token_graph_;
     std::unique_ptr<Session> defaultSession_;
 
     std::vector<Qwen4ExpLayer> layers_;
@@ -839,6 +681,13 @@ private:
     void (*resident_probe_)(void*,Qwen4ExpBnb4Backend&,int) = nullptr;
     sycl::event RunResidentDecode(Context& ctx, int layer, bool fuse_shared, int count,
                                   bool verify_rows = false);
+    bool BuildL0DecodePlan(Context& ctx, Session& session);
+    bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
+                            const ForwardOptions& options);
+
+    std::unique_ptr<Qwen4ExpL0DecodePlan> l0_decode_plan_;
+    bool last_forward_was_l0_ = false;
+    int consecutive_b1_decode_steps_ = 0;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the
@@ -866,6 +715,12 @@ private:
     // Pinned host [runtime_seq_capacity_, top_k] router outputs written directly by the top-k kernel.
     int* router_host_ids_ = nullptr;
     float* router_host_weights_ = nullptr;
+    // Per-layer pinned host descriptors for Aurex ESIMD Nested256 MoE decode (48 layers x 2 banks hot/cold).
+    aurex::MoeNf4NestedSlotDesc* esimd_moe_slots_host_ = nullptr;
+    int* esimd_moe_ranks_host_ = nullptr;
+    int* esimd_moe_tokens_host_ = nullptr;
+    int* esimd_moe_r2r_host_ = nullptr;
+    float* esimd_moe_weights_host_ = nullptr;
     // S1 Batched prefill MoE slot descriptors and weights (host pinned buffers and device mirrors).
     ops::MoeExpertSlotDev* batch_slots_host_ = nullptr;
     ops::MoeExpertSlotDev* batch_slots_dev_ = nullptr;

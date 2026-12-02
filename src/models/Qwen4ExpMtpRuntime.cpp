@@ -261,11 +261,6 @@ void Qwen4ExpMtpRuntime::SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs
 }
 
 void Qwen4ExpMtpRuntime::Capture(Qwen4ExpBnb4Backend::Session& s) {
-    if (s.token_graph_poisoned()) {
-        throw std::logic_error(
-            "MTP cannot checkpoint a poisoned token-graph session");
-    }
-    s.InvalidateTokenGraphState();
     length = s.currentLength_; noMiss = s.consecutive_no_miss_layers_;
     pleTokens = s.ple_state_.prev_tokens; pleHead = s.ple_state_.conv_head;
     if (s.ple_state_.conv_head_dev.valid()) {

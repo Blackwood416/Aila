@@ -176,9 +176,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Gather input embeddings from host RAM instead of 1.3 GB VRAM.", ""},
         {"AILA_Q4E_EMBED_LARGE_PAGES", "Qwen3.8-Flash-Next", "bool", "0",
          "Lock host embed_tokens in MEM_LARGE_PAGES.", ""},
-        {"AILA_Q4E_TOKEN_GRAPH", "Qwen3.8-Flash-Next", "bool", "0",
-         "Experimental whole-token SYCL command-graph capture for decode.",
-         "Experimental flag; keep off unless benchmarking command graphs."},
+        {"AILA_Q4E_L0_DECODE", "Qwen3.8-Flash-Next", "bool", "1",
+         "Enable single-queue native Level Zero per-layer decode replay on Qwen4Exp (dense KV phase).", ""},
 
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",

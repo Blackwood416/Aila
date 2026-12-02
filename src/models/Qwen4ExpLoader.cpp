@@ -1,10 +1,10 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "Qwen4ExpL0Decode.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
-#include "Qwen4ExpTokenGraphStageProf.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
 #include "Qwen4ExpDecodeFusion.hpp"
@@ -54,18 +54,8 @@ Qwen4ExpBnb4Backend::Qwen4ExpBnb4Backend()
     : sessionOwner_(std::make_shared<SessionOwner>()) {}
 
 Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
-    (void)token_graph_runtime_.wait_drained_noexcept();
-    const bool idle_confirmed =
-        context_ && context_->drain_noexcept();
-    if (!ReleaseWholeTokenGraph(
-            context_, defaultSession_.get(), idle_confirmed)) {
-        AILA_LOG_ERROR(
-            "[Q4E Graph] whole-token executable drain failed during teardown");
-    }
-    if (!ReleaseQsaLayerGraph(context_, idle_confirmed)) {
-        AILA_LOG_ERROR(
-            "[Q4E Graph] QSA layer executable drain failed during backend teardown");
-    }
+    if (context_) (void)context_->drain_noexcept();
+    l0_decode_plan_.reset();
     if (context_ && xmx_scratch_.impl) ops::moe_expert_xmx_scratch_destroy(*context_, xmx_scratch_);
     if (context_) {
         for (int b = 0; b < 2; ++b) {
@@ -139,6 +129,16 @@ void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {
     if (router_host_weights_) context_->free_host(router_host_weights_);
     router_host_ids_ = nullptr;
     router_host_weights_ = nullptr;
+    if (esimd_moe_slots_host_) context_->free_host(esimd_moe_slots_host_);
+    if (esimd_moe_ranks_host_) context_->free_host(esimd_moe_ranks_host_);
+    if (esimd_moe_tokens_host_) context_->free_host(esimd_moe_tokens_host_);
+    if (esimd_moe_r2r_host_) context_->free_host(esimd_moe_r2r_host_);
+    if (esimd_moe_weights_host_) context_->free_host(esimd_moe_weights_host_);
+    esimd_moe_slots_host_ = nullptr;
+    esimd_moe_ranks_host_ = nullptr;
+    esimd_moe_tokens_host_ = nullptr;
+    esimd_moe_r2r_host_ = nullptr;
+    esimd_moe_weights_host_ = nullptr;
     if (embed_host_ids_) context_->free_host(embed_host_ids_);
     if (embed_host_rows_) context_->free_host(embed_host_rows_);
     embed_host_ids_ = nullptr;
@@ -1181,6 +1181,13 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     free_pinned_host_buffers();
     router_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(int)));
     router_host_weights_ = static_cast<float*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(float)));
+    const size_t n_layers = std::max<size_t>(1, static_cast<size_t>(cfg_.num_hidden_layers));
+    esimd_moe_slots_host_ = static_cast<aurex::MoeNf4NestedSlotDesc*>(
+        ctx.alloc_host(n_layers * 8 * 16 * sizeof(aurex::MoeNf4NestedSlotDesc)));
+    esimd_moe_ranks_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 8 * 16 * sizeof(int)));
+    esimd_moe_tokens_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 8 * 16 * sizeof(int)));
+    esimd_moe_r2r_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 16 * sizeof(int)));
+    esimd_moe_weights_host_ = static_cast<float*>(ctx.alloc_host(n_layers * 16 * sizeof(float)));
     embed_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * sizeof(int)));
     if (embed_host_.valid()) {
         embed_host_rows_ = static_cast<uint8_t*>(ctx.alloc_host(static_cast<size_t>(cap) * hidden_size_ * sizeof(bf16)));

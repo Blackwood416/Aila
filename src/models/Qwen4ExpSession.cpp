@@ -4,7 +4,6 @@
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
-#include "Qwen4ExpTokenGraphStageProf.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
 #include "Qwen4ExpDecodeFusion.hpp"
@@ -42,10 +41,8 @@ Qwen4ExpBnb4Backend::Session::Session(
     Context& ctx, int capacity,
     std::shared_ptr<const SessionOwner> owner,
     std::size_t maxSnapshots, uint64_t instanceId,
-    aila::TokenGraphRuntime* tokenGraphRuntime,
     int kvStreamResidentTokens)
     : context_(&ctx), owner_(std::move(owner)),
-      token_graph_runtime_(tokenGraphRuntime),
       session_instance_id_(instanceId),
       capacity_(capacity), snapshots_(maxSnapshots) {
     // INT8 KV is opt-in and default-off; both switches must be present.
@@ -55,10 +52,8 @@ Qwen4ExpBnb4Backend::Session::Session(
         AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=%s",
                       int8_kv ? "int8" : "fp8(ignored: Qwen4Exp keeps bf16 KV)");
     }
-    const bool token_graph_requested =
-        aila::env::read_flag("AILA_Q4E_TOKEN_GRAPH", false);
     graph_gdn_state_enabled_ = aila::env::read_flag(
-        "AILA_Q4E_GRAPH_GDN_STATE", token_graph_requested);
+        "AILA_Q4E_GRAPH_GDN_STATE", false);
     if (graph_gdn_state_enabled_) {
         gdn_conv_heads_dev_ = Tensor::allocate(
             ctx, {48, ops::delta_net_conv_head_device_slots},
@@ -169,9 +164,6 @@ void Qwen4ExpBnb4Backend::Session::EnsureKvHostCapacity(Context& ctx, int requir
 }
 
 Qwen4ExpBnb4Backend::Session::~Session() {
-    if (token_graph_runtime_) {
-        (void)token_graph_runtime_->RetireSession(this);
-    }
     if (context_) {
         (void)context_->drain_noexcept();
     }
@@ -213,12 +205,8 @@ void Qwen4ExpBnb4Backend::ValidateGdnHeadPath(
 }
 
 void Qwen4ExpBnb4Backend::SynchronizeGdnDeviceHeadsToHost(
-    Context& ctx, Session& session, bool preserve_token_graph) {
+    Context& ctx, Session& session) {
     if (!session.gdn_conv_heads_dev_.valid()) return;
-    if (!preserve_token_graph) {
-        (void)AbortTokenGraph();
-        session.InvalidateTokenGraphState();
-    }
     sycl::event last_d2h{};
     bool have_last_d2h = false;
     for (size_t i = 0; i < session.layerCaches_.size(); ++i) {
@@ -252,8 +240,6 @@ void Qwen4ExpBnb4Backend::SynchronizeGdnDeviceHeadsToHost(
 void Qwen4ExpBnb4Backend::PublishGdnHostHeadsToDevice(
     Context& ctx, Session& session) {
     if (!session.gdn_conv_heads_dev_.valid()) return;
-    (void)AbortTokenGraph();
-    session.InvalidateTokenGraphState();
     std::fill(session.gdn_conv_heads_host_.begin(),
               session.gdn_conv_heads_host_.end(), 0);
     for (size_t i = 0; i < session.layerCaches_.size(); ++i) {
@@ -283,7 +269,6 @@ void Qwen4ExpBnb4Backend::PrepareGdnGraphState(
         throw std::invalid_argument(
             "Qwen4Exp graph GDN state was not enabled for this session");
     }
-    (void)AbortTokenGraph();
     for (const auto& cache : session.layerCaches_) {
         if (cache.linear_conv_head_device_authority) {
             throw std::invalid_argument(
@@ -341,19 +326,14 @@ Qwen4ExpBnb4Backend::StateSnapshot& Qwen4ExpBnb4Backend::ReserveSnapshot(Session
 
 void Qwen4ExpBnb4Backend::CaptureSnapshot(
     Context& ctx, Session& session, int nextLength, int tokenCount,
-    bool force, bool preserve_token_graph) {
-    if (session.token_graph_poisoned()) {
-        throw std::logic_error(
-            "Qwen4Exp cannot checkpoint a poisoned token-graph session");
-    }
+    bool force) {
     if (session.snapshots_.empty()) return;
     int step = aila::env::read_int("AILA_Q4E_PREFILL_STEP", 64);
     if (step <= 0) step = 64;
     if (!force && tokenCount <= 1 && nextLength % step != 0) return;
 
     ctx.synchronize();
-    SynchronizeGdnDeviceHeadsToHost(
-        ctx, session, preserve_token_graph);
+    SynchronizeGdnDeviceHeadsToHost(ctx, session);
     auto& snapshot = ReserveSnapshot(session, nextLength);
     try {
         sycl::event last_d2h_event{};
@@ -409,9 +389,8 @@ void Qwen4ExpBnb4Backend::CaptureSnapshot(
 
 int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
     ValidateSession(session);
-    // Abort before touching graph-visible state. The synchronize below is the
-    // caller-side drain; AbortTokenGraph() itself never waits.
-    (void)AbortTokenGraph();
+    last_forward_was_l0_ = false;
+    consecutive_b1_decode_steps_ = 0;
     if (newLength < 0 || newLength > session.currentLength_) {
         return session.currentLength_;
     }
@@ -484,8 +463,8 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
 
 void Qwen4ExpBnb4Backend::Reset(Session& session) {
     ValidateSession(session);
-    // Abort first, then drain before mutating model-visible cache state.
-    (void)AbortTokenGraph();
+    last_forward_was_l0_ = false;
+    consecutive_b1_decode_steps_ = 0;
     session.context_->synchronize();
     session.consecutive_no_miss_layers_ = 0;
     for (auto& snapshot : session.snapshots_) snapshot.length = -1;
@@ -541,7 +520,7 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
     const uint64_t instanceId = next_session_instance_id_++;
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
-                    &token_graph_runtime_, resolved_kv_resident_tokens_));
+                    resolved_kv_resident_tokens_));
     ple_.init_state(ctx, session->ple_state_);
     // Exact device payload of the tensors this Session owns, matching
     // qwen4exp_session_memory's device reservation. Model weights, expert
@@ -628,152 +607,12 @@ bool Qwen4ExpBnb4Backend::PleTicketEpochMatches(
         ticket.ticket_epoch == session.ple_ticket_epoch();
 }
 
-void Qwen4ExpBnb4Backend::ValidateTokenGraphLaunch(Session& session) {
-    ValidateSession(session);
-    const auto& key = token_graph_runtime_.key();
-    if (key.body != aila::TokenGraphBody::WholeToken) {
-        ValidateGdnHeadPath(session, 1);
-        if (!session.graph_gdn_state_enabled_) return;
-    } else if (!session.graph_gdn_state_enabled_) {
-        throw std::invalid_argument(
-            "Qwen4Exp whole-token graph requires device GDN state");
-    }
-    for (const auto& cache : session.layerCaches_) {
-        if (cache.linear_state.valid() && !GdnDeviceHeadReadable(cache)) {
-            throw std::invalid_argument(
-                "Qwen4Exp token graph cannot launch before the host "
-                "GDN heads are published to the device");
-        }
-    }
-}
-
-bool Qwen4ExpBnb4Backend::ReleaseQsaLayerGraph(
-    Context* ctx, bool idle_confirmed) noexcept {
-    if (!qsa_layer_graph_.executable) {
-        qsa_layer_graph_.node_count = 0;
-        return true;
-    }
-
-    bool safe = idle_confirmed ||
-        token_graph_runtime_.event_status() ==
-            aila::TokenGraphEventStatus::Done;
-    if (!safe && ctx) {
-        safe = ctx->drain_noexcept();
-    }
-    if (!safe) return false;
-
-    qsa_layer_graph_.executable.reset();
-    qsa_layer_graph_.node_count = 0;
-    return true;
-}
-
-bool Qwen4ExpBnb4Backend::BeginCapture(
-    Session& session, aila::TokenGraphBody body,
-    aila::TokenGraphAttention attention, uint64_t topology_flags) {
-    const auto key =
-        MakeTokenGraphKey(session, body, attention, topology_flags);
-    return token_graph_runtime_.BeginCapture(key);
-}
-
-bool Qwen4ExpBnb4Backend::MarkReady() noexcept {
-    return token_graph_runtime_.MarkExecutableReady();
-}
-
-bool Qwen4ExpBnb4Backend::Launch(
-    Session& session, uint32_t sequence, sycl::event event) {
-    if (token_graph_runtime_.phase() != aila::TokenGraphPhase::Ready) {
-        return false;
-    }
-    const auto& key = token_graph_runtime_.key();
-    if (key.session != &session ||
-        key.session_instance_id != session.session_instance_id()) {
-        return false;
-    }
-    if (key.body == aila::TokenGraphBody::QsaLayerProof) {
-        ValidateSession(session);
-    } else {
-        ValidateTokenGraphLaunch(session);
-    }
-    if (!token_graph_runtime_.Launch(sequence, std::move(event))) {
-        return false;
-    }
-    if (key.body != aila::TokenGraphBody::QsaLayerProof) {
-        MarkGdnGraphStateDirty(session);
-    }
-    return true;
-}
-
-bool Qwen4ExpBnb4Backend::Complete(
-    uint32_t sequence, bool gate_valid) noexcept {
-    return token_graph_runtime_.Complete(sequence, gate_valid);
-}
-
-bool Qwen4ExpBnb4Backend::AbortTokenGraph() noexcept {
-    // Empty is the default direct-only state. Never turn it into Aborting.
-    if (token_graph_runtime_.phase() == aila::TokenGraphPhase::Empty) {
-        return false;
-    }
-    return token_graph_runtime_.Abort();
-}
-
-bool Qwen4ExpBnb4Backend::AbortAndPoisonTokenGraph(
-    Session& session) noexcept {
-    if (session.owner_ != sessionOwner_) return false;
-    const bool changed = token_graph_runtime_.Poison();
-    session.PoisonTokenGraph();
-    return changed;
-}
-
-aila::TokenGraphKey Qwen4ExpBnb4Backend::MakeTokenGraphKey(
-    const Session& session, aila::TokenGraphBody body,
-    aila::TokenGraphAttention attention, uint64_t topology_flags) const {
-    ValidateSession(session);
-    if (session.token_graph_poisoned()) {
-        throw std::logic_error(
-            "Qwen4Exp token graph is poisoned; recreate the session");
-    }
-    if (body != aila::TokenGraphBody::WholeToken) {
-        ValidateGdnHeadPath(session, 1);
-    }
-    if (session.mropePosT_.valid() || session.mropePosH_.valid() ||
-        session.mropePosW_.valid() || session.mropePromptLength_ > 0 ||
-        session.mropeTextPositionDelta_ != 0) {
-        throw std::logic_error(
-            "Qwen4Exp token graph key rejects mRoPE position state");
-    }
-    if (!session.embeddingOverridePositions_.empty() ||
-        !session.embeddingOverrideValues_.empty() ||
-        session.embeddingOverrideHiddenSize_ != 0) {
-        throw std::logic_error(
-            "Qwen4Exp token graph key rejects embedding overrides");
-    }
-    aila::TokenGraphKey key{};
-    key.backend = this;
-    key.session = &session;
-    key.session_instance_id = session.session_instance_id();
-    key.session_generation = session.generation();
-    key.session_state_generation = session.token_graph_generation();
-    key.runtime_generation = runtime_generation_;
-    key.runtime_capacity = runtime_seq_capacity_;
-    key.residency_generation = adaptive_cache_.ResidencyGeneration();
-    key.descriptor_generation = adaptive_cache_.DescriptorGeneration();
-    key.ple_workspace_generation = ple_.workspace_generation();
-    key.ple_graph_view_generation = session.ple_state_.graph_view_generation;
-    key.topology_generation = topology_generation_;
-    key.topology_flags = topology_flags;
-    key.body = body;
-    key.attention = attention;
-    return key;
-}
-
 void Qwen4ExpBnb4Backend::set_embedding_overrides(
     const std::vector<int>& positions,
     const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
     int hidden_size) {
     if (!defaultSession_) return;
     auto& session = *defaultSession_;
-    (void)AbortTokenGraph();
-    session.InvalidateTokenGraphState();
     session.embeddingOverridePositions_ = positions;
     session.embeddingOverrideValues_ = embeddings;
     session.embeddingOverrideHiddenSize_ = hidden_size;
@@ -782,8 +621,6 @@ void Qwen4ExpBnb4Backend::set_embedding_overrides(
 void Qwen4ExpBnb4Backend::clear_embedding_overrides() {
     if (!defaultSession_) return;
     auto& session = *defaultSession_;
-    (void)AbortTokenGraph();
-    session.InvalidateTokenGraphState();
     session.embeddingOverridePositions_.clear();
     session.embeddingOverrideValues_.clear();
     session.embeddingOverrideHiddenSize_ = 0;
@@ -801,8 +638,6 @@ void Qwen4ExpBnb4Backend::set_mrope_positions(
         clear_mrope_positions();
         return;
     }
-    (void)AbortTokenGraph();
-    session.InvalidateTokenGraphState();
     session.mropePosT_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, aila::DType::s32);
     session.mropePosH_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, aila::DType::s32);
     session.mropePosW_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_w.size())}, aila::DType::s32);
@@ -816,8 +651,6 @@ void Qwen4ExpBnb4Backend::set_mrope_positions(
 void Qwen4ExpBnb4Backend::clear_mrope_positions() {
     if (!defaultSession_) return;
     auto& session = *defaultSession_;
-    (void)AbortTokenGraph();
-    session.InvalidateTokenGraphState();
     session.mropePosT_ = Tensor();
     session.mropePosH_ = Tensor();
     session.mropePosW_ = Tensor();

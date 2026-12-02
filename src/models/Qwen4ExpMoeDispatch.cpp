@@ -5,7 +5,6 @@
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
-#include "Qwen4ExpTokenGraphStageProf.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
 #include "Qwen4ExpDecodeFusion.hpp"
@@ -376,16 +375,39 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                 for (int i = 0; i < hit_count; ++i) {
                     hot[i] = adaptive_cache_.GetResidentSlotDev(hit_slots[i], &nested_meta);
                 }
-                last = ops::moe_decode_gate_up_swiglu_grouped(
-                    ctx, hot.data(), nullptr,
-                    x_t, h_base, hit_count,
-                    hidden_size_, intermediate, 64, adaptive_cache_.ResidentReady(), nullptr, nested,
-                    nested_fixed256);
+                const bool use_esimd_moe = nested && nested_fixed256 &&
+                    !decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
+                    esimd_moe_slots_host_ != nullptr && esimd_moe_ranks_host_ != nullptr &&
+                    (hidden_size_ % 256 == 0) && (intermediate % 128 == 0) &&
+                    layer >= 0 && layer < cfg_.num_hidden_layers;
+                if (use_esimd_moe) {
+                    static_assert(sizeof(aurex::MoeNf4NestedSlotDesc) == sizeof(ops::MoeExpertSlotDev),
+                                  "MoeNf4NestedSlotDesc layout mismatch");
+                    const size_t bank = static_cast<size_t>((layer * 2) * 4 + (t & 3)) * 16;
+                    auto* dst_slots = esimd_moe_slots_host_ + bank;
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    std::memcpy(dst_slots, hot.data(), static_cast<size_t>(hit_count) * sizeof(aurex::MoeNf4NestedSlotDesc));
+                    std::memcpy(dst_ranks, hit_ranks.data(), static_cast<size_t>(hit_count) * sizeof(int));
+                    last = aurex::moe_nf4_nested256_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, nullptr,
+                        hot[0].gate_up_nested.nested_quant_map, x_t, h_base,
+                        hit_count, hidden_size_, intermediate, adaptive_cache_.ResidentReady());
+                    last = aurex::moe_nf4_nested256_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, nullptr,
+                        hot[0].down_nested.nested_quant_map, h_base, row_down,
+                        hit_count, top_k, intermediate, hidden_size_, &last);
+                } else {
+                    last = ops::moe_decode_gate_up_swiglu_grouped(
+                        ctx, hot.data(), nullptr,
+                        x_t, h_base, hit_count,
+                        hidden_size_, intermediate, 64, adaptive_cache_.ResidentReady(), nullptr, nested,
+                        nested_fixed256);
 
-                last = ops::moe_decode_down_to_rank_f32(
-                    ctx, hot.data(), hit_ranks.data(), h_base,
-                    row_down, hit_count, top_k, intermediate, hidden_size_, 64,
-                    nullptr, nullptr, &last, nested, nested_fixed256);
+                    last = ops::moe_decode_down_to_rank_f32(
+                        ctx, hot.data(), hit_ranks.data(), h_base,
+                        row_down, hit_count, top_k, intermediate, hidden_size_, 64,
+                        nullptr, nullptr, &last, nested, nested_fixed256);
+                }
                 adaptive_cache_.RecordResidentConsumer(last);
             }
 
@@ -397,17 +419,37 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                     cold[i] = adaptive_cache_.GetStagingSlotDev(staging.ping_pong_index, staging.staging_slots[i], &nested_meta);
                 }
                 auto* cold_h = h_base + size_t(hit_count) * intermediate;
+                const bool use_esimd_moe = nested && nested_fixed256 &&
+                    !decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
+                    esimd_moe_slots_host_ != nullptr && esimd_moe_ranks_host_ != nullptr &&
+                    (hidden_size_ % 256 == 0) && (intermediate % 128 == 0) &&
+                    layer >= 0 && layer < cfg_.num_hidden_layers;
+                if (use_esimd_moe) {
+                    const size_t bank = static_cast<size_t>((layer * 2 + 1) * 4 + (t & 3)) * 16;
+                    auto* dst_slots = esimd_moe_slots_host_ + bank;
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    std::memcpy(dst_slots, cold.data(), static_cast<size_t>(staging.count) * sizeof(aurex::MoeNf4NestedSlotDesc));
+                    std::memcpy(dst_ranks, miss_ranks.data() + cpu_count, static_cast<size_t>(staging.count) * sizeof(int));
+                    last = aurex::moe_nf4_nested256_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, nullptr,
+                        cold[0].gate_up_nested.nested_quant_map, x_t, cold_h,
+                        staging.count, hidden_size_, intermediate, &staging.ready_event);
+                    last = aurex::moe_nf4_nested256_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, nullptr,
+                        cold[0].down_nested.nested_quant_map, cold_h, row_down,
+                        staging.count, top_k, intermediate, hidden_size_, &last);
+                } else {
+                    last = ops::moe_decode_gate_up_swiglu_grouped(
+                        ctx, cold.data(), nullptr,
+                        x_t, cold_h, staging.count,
+                        hidden_size_, intermediate, 64, &staging.ready_event, nullptr, nested,
+                        nested_fixed256);
 
-                last = ops::moe_decode_gate_up_swiglu_grouped(
-                    ctx, cold.data(), nullptr,
-                    x_t, cold_h, staging.count,
-                    hidden_size_, intermediate, 64, &staging.ready_event, nullptr, nested,
-                    nested_fixed256);
-
-                last = ops::moe_decode_down_to_rank_f32(
-                    ctx, cold.data(), miss_ranks.data()+cpu_count, cold_h,
-                    row_down, staging.count, top_k, intermediate, hidden_size_, 64,
-                    nullptr, nullptr, &last, nested, nested_fixed256);
+                    last = ops::moe_decode_down_to_rank_f32(
+                        ctx, cold.data(), miss_ranks.data()+cpu_count, cold_h,
+                        row_down, staging.count, top_k, intermediate, hidden_size_, 64,
+                        nullptr, nullptr, &last, nested, nested_fixed256);
+                }
 
                 adaptive_cache_.RecordStagingConsumer(staging.ping_pong_index,last);
             }
@@ -490,15 +532,43 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
 
         if (batch_split_gpu_join) {
             if (combined_hot_count > 0) {
-                last = ops::moe_decode_gate_up_swiglu_grouped(
-                    ctx, combined_hot.data(), nullptr,
-                    x_base, h_base, combined_hot_count,
-                    hidden_size_, intermediate, 64, adaptive_cache_.ResidentReady(),
-                    combined_tokens.data(), nested, nested_fixed256);
-                last = ops::moe_decode_down_to_rank_f32(
-                    ctx, combined_hot.data(), combined_ranks.data(), h_base,
-                    verify_down_.data_as<float>(), combined_hot_count, top_k, intermediate, hidden_size_, 64,
-                    combined_tokens.data(), nullptr, &last, nested, nested_fixed256);
+                const bool use_esimd_combined = nested && nested_fixed256 &&
+                    !decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
+                    esimd_moe_slots_host_ != nullptr && esimd_moe_ranks_host_ != nullptr &&
+                    esimd_moe_tokens_host_ != nullptr &&
+                    (hidden_size_ % 256 == 0) && (intermediate % 128 == 0) &&
+                    layer >= 0 && layer < cfg_.num_hidden_layers;
+                if (use_esimd_combined) {
+                    const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
+                    auto* dst_slots = esimd_moe_slots_host_ + bank;
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    auto* dst_tokens = esimd_moe_tokens_host_ + bank;
+                    std::memcpy(dst_slots, combined_hot.data(),
+                                static_cast<size_t>(combined_hot_count) * sizeof(aurex::MoeNf4NestedSlotDesc));
+                    std::memcpy(dst_ranks, combined_ranks.data(),
+                                static_cast<size_t>(combined_hot_count) * sizeof(int));
+                    std::memcpy(dst_tokens, combined_tokens.data(),
+                                static_cast<size_t>(combined_hot_count) * sizeof(int));
+                    last = aurex::moe_nf4_nested256_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, dst_tokens,
+                        combined_hot[0].gate_up_nested.nested_quant_map, x_base, h_base,
+                        combined_hot_count, hidden_size_, intermediate, adaptive_cache_.ResidentReady());
+                    last = aurex::moe_nf4_nested256_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, dst_tokens,
+                        combined_hot[0].down_nested.nested_quant_map, h_base,
+                        verify_down_.data_as<float>(), combined_hot_count, top_k,
+                        intermediate, hidden_size_, &last);
+                } else {
+                    last = ops::moe_decode_gate_up_swiglu_grouped(
+                        ctx, combined_hot.data(), nullptr,
+                        x_base, h_base, combined_hot_count,
+                        hidden_size_, intermediate, 64, adaptive_cache_.ResidentReady(),
+                        combined_tokens.data(), nested, nested_fixed256);
+                    last = ops::moe_decode_down_to_rank_f32(
+                        ctx, combined_hot.data(), combined_ranks.data(), h_base,
+                        verify_down_.data_as<float>(), combined_hot_count, top_k, intermediate, hidden_size_, 64,
+                        combined_tokens.data(), nullptr, &last, nested, nested_fixed256);
+                }
                 adaptive_cache_.RecordResidentConsumer(last);
                 batch_any_device_live = true;
                 for (int t = 0; t < count; ++t) {

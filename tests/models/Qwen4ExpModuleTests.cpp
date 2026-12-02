@@ -45,30 +45,6 @@ struct Qwen4ExpGenerationTestAccess {
                                 Qwen4ExpBnb4Backend::Session& session) {
         backend.PublishGdnHostHeadsToDevice(ctx, session);
     }
-    static aila::TokenGraphKey MakeTokenGraphKey(
-        const Qwen4ExpBnb4Backend& backend,
-        const Qwen4ExpBnb4Backend::Session& session) {
-        return backend.MakeTokenGraphKey(
-            session, aila::TokenGraphBody::QsaLayerProof,
-            aila::TokenGraphAttention::QsaSparse512BlockNative, 0);
-    }
-    static aila::TokenGraphKey MakeQsaLayerGraphKey(
-        const Qwen4ExpBnb4Backend& backend,
-        const Qwen4ExpBnb4Backend::Session& session) {
-        return backend.MakeQsaLayerGraphKey(session);
-    }
-    static bool QsaLayerGraphEligible(
-        const Qwen4ExpBnb4Backend& backend, Context& ctx,
-        const Qwen4ExpBnb4Backend::Session& session,
-        const Tensor& input, const Tensor& output, int count, int start_pos) {
-        return backend.QsaLayerGraphEligible(
-            ctx, session, input, output, count, start_pos, false);
-    }
-    static bool QsaLayerBlockStateEligible(
-        int current_blocks, int target_blocks) {
-        return Qwen4ExpBnb4Backend::QsaLayerBlockStateEligible(
-            current_blocks, target_blocks);
-    }
     static uint64_t PleWorkspaceGeneration(const Qwen4ExpBnb4Backend& backend) {
         return backend.ple_.workspace_generation();
     }
@@ -847,54 +823,8 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
     backend.init_for_testing(ctx, 4); // 4 layers: 0, 1, 2 linear, 3 attention
     auto session = backend.CreateSession(ctx, /*maxSnapshots=*/3);
     expect(session != nullptr, "CreateSession failed");
-    const auto initial_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    expect(initial_graph_key.backend == &backend &&
-               initial_graph_key.session == session.get() &&
-               initial_graph_key.session_instance_id ==
-                   session->session_instance_id() &&
-               initial_graph_key.session_instance_id != 0 &&
-               !session->token_graph_poisoned(),
-           "initial token graph key identity is invalid");
-    expect(initial_graph_key.ple_workspace_generation ==
-               Qwen4ExpGenerationTestAccess::PleWorkspaceGeneration(backend),
-           "token graph key must snapshot the PLE workspace generation");
-    const auto l3_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeQsaLayerGraphKey(backend, *session);
-    expect(l3_graph_key.session_instance_id ==
-               initial_graph_key.session_instance_id &&
-               l3_graph_key.session_generation ==
-                   initial_graph_key.session_generation &&
-               l3_graph_key.runtime_generation ==
-                   initial_graph_key.runtime_generation &&
-               l3_graph_key.runtime_capacity ==
-                   initial_graph_key.runtime_capacity &&
-               l3_graph_key.topology_generation ==
-                   initial_graph_key.topology_generation,
-           "L3 graph key must retain identity and layout generations");
-    expect(l3_graph_key.session_state_generation == 0 &&
-               l3_graph_key.residency_generation == 0 &&
-               l3_graph_key.descriptor_generation == 0 &&
-               l3_graph_key.ple_workspace_generation == 0 &&
-               l3_graph_key.ple_graph_view_generation == 0 &&
-               l3_graph_key.body == aila::TokenGraphBody::QsaLayerProof &&
-               l3_graph_key.attention ==
-                   aila::TokenGraphAttention::QsaSparse512BlockNative,
-           "L3 graph key must exclude unrelated mutable generations");
-    const Tensor empty_input;
-    const Tensor empty_output;
-    expect(!Qwen4ExpGenerationTestAccess::QsaLayerGraphEligible(
-               backend, ctx, *session, empty_input, empty_output, 1, 2052),
-           "incomplete L3 fixtures must fail closed to the direct path");
-    expect(!Qwen4ExpGenerationTestAccess::QsaLayerBlockStateEligible(
-               512, 514) &&
-               Qwen4ExpGenerationTestAccess::QsaLayerBlockStateEligible(
-                   513, 514) &&
-               Qwen4ExpGenerationTestAccess::QsaLayerBlockStateEligible(
-                   514, 514) &&
-               !Qwen4ExpGenerationTestAccess::QsaLayerBlockStateEligible(
-                   515, 514),
-           "L3 graph must accept exactly the pending-one compressed block");
+    const uint64_t initial_session_instance_id = session->session_instance_id();
+    expect(initial_session_instance_id != 0, "initial session instance id must be non-zero");
 
     PleTicket speculative_ticket;
     speculative_ticket.session_ptr = session.get();
@@ -907,59 +837,19 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
                backend, *session, speculative_ticket),
            "current PLE ticket fixture must match its session epoch");
     const uint64_t generation_before_mtp_restore = session->generation();
-    const uint64_t graph_generation_before_mtp_restore =
-        session->token_graph_generation();
     Qwen4ExpGenerationTestAccess::InvalidateMtpRestoreState(*session);
     expect(!Qwen4ExpGenerationTestAccess::PleTicketEpochMatches(
                backend, *session, speculative_ticket),
            "MTP restore must reject pre-restore PLE tickets");
     expect(session->generation() == generation_before_mtp_restore,
            "MTP restore must not bump the broader session generation");
-    expect(session->token_graph_generation() >
-               graph_generation_before_mtp_restore,
-           "MTP restore must still invalidate the token graph key");
 
+    const uint64_t initial_ple_workspace_gen =
+        Qwen4ExpGenerationTestAccess::PleWorkspaceGeneration(backend);
     Qwen4ExpGenerationTestAccess::EnsurePleWorkspace(backend, ctx, 1);
-    const auto grown_workspace_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    expect(grown_workspace_key.ple_workspace_generation >
-               initial_graph_key.ple_workspace_generation &&
-               grown_workspace_key.ple_workspace_generation ==
-                   Qwen4ExpGenerationTestAccess::PleWorkspaceGeneration(backend),
-           "PLE workspace growth must invalidate the token graph key");
-
-    auto& ple_state = session->ple_state_for_testing();
-    const uint64_t previous_view_generation = ple_state.graph_view_generation;
-    ++ple_state.graph_view_generation;
-    const auto graph_view_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    expect(graph_view_key.ple_graph_view_generation ==
-               previous_view_generation + 1 &&
-               graph_view_key.ple_graph_view_generation !=
-                   grown_workspace_key.ple_graph_view_generation,
-           "PLE graph view generation must participate in the token graph key");
-
-    bool unsafe_key_rejected = false;
-    Qwen4ExpGenerationTestAccess::SetEmbeddingOverrideState(*session, true);
-    try {
-        (void)Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    } catch (const std::logic_error&) {
-        unsafe_key_rejected = true;
-    }
-    expect(unsafe_key_rejected,
-           "token graph key must reject embedding override state");
-    Qwen4ExpGenerationTestAccess::SetEmbeddingOverrideState(*session, false);
-
-    unsafe_key_rejected = false;
-    Qwen4ExpGenerationTestAccess::SetMropeState(*session, true);
-    try {
-        (void)Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    } catch (const std::logic_error&) {
-        unsafe_key_rejected = true;
-    }
-    expect(unsafe_key_rejected,
-           "token graph key must reject mRoPE position state");
-    Qwen4ExpGenerationTestAccess::SetMropeState(*session, false);
+    expect(Qwen4ExpGenerationTestAccess::PleWorkspaceGeneration(backend) >
+               initial_ple_workspace_gen,
+           "PLE workspace growth must advance the workspace generation");
 
     auto& caches = session->layer_caches_for_testing();
     expect(caches.size() == 48, "expected 48 layer caches allocated in session");
@@ -1011,19 +901,13 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
     caches[1].linear_conv_head = 0;
 
     // 3. Truncate to length 10 -> must restore snapshot 10
-    const auto before_truncate_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
+    const uint64_t before_truncate_generation = session->generation();
     const uint64_t before_truncate_ple_epoch =
         Qwen4ExpGenerationTestAccess::PleTicketEpoch(*session);
     int restored = backend.Truncate(*session, 10);
     expect(restored == 10, "Truncate must restore length 10");
-    const auto after_truncate_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    expect(after_truncate_graph_key.session_generation >
-               before_truncate_graph_key.session_generation &&
-               after_truncate_graph_key.session_state_generation >
-                    before_truncate_graph_key.session_state_generation,
-            "Truncate must invalidate token graph state generation");
+    expect(session->generation() > before_truncate_generation,
+           "Truncate must advance session generation");
     expect(Qwen4ExpGenerationTestAccess::PleTicketEpoch(*session) >
                before_truncate_ple_epoch,
            "Truncate must invalidate pre-rollback PLE tickets");
@@ -1079,18 +963,12 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
     backend.capture_snapshot_for_testing(ctx, *session, 13, 1, true);
     expect(session->snapshot_for_testing(13) != nullptr, "Explicit single-token anchor must be captured");
     expect(backend.Truncate(*session, 13) == 13, "Single-token anchor must be restorable");
-    const auto before_reset_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
+    const uint64_t before_reset_generation = session->generation();
     const uint64_t before_reset_ple_epoch =
         Qwen4ExpGenerationTestAccess::PleTicketEpoch(*session);
     backend.Reset(*session);
-    const auto after_reset_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    expect(after_reset_graph_key.session_generation >
-               before_reset_graph_key.session_generation &&
-               after_reset_graph_key.session_state_generation >
-                    before_reset_graph_key.session_state_generation,
-            "Reset must invalidate token graph state generation");
+    expect(session->generation() > before_reset_generation,
+           "Reset must advance session generation");
     expect(Qwen4ExpGenerationTestAccess::PleTicketEpoch(*session) >
                before_reset_ple_epoch,
            "Reset must invalidate pre-reset PLE tickets");
@@ -1098,30 +976,10 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
     for (const auto& slot : session->snapshot_slots_for_testing()) {
         expect(slot.length == -1, "Reset must invalidate every snapshot");
     }
-    const auto before_poison_graph_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    session->PoisonTokenGraph();
-    expect(session->token_graph_poisoned() &&
-               session->token_graph_generation() >
-                   before_poison_graph_key.session_state_generation,
-           "poison must permanently invalidate token graph state");
-    bool poisoned_key_rejected = false;
-    try {
-        (void)Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    } catch (const std::logic_error&) {
-        poisoned_key_rejected = true;
-    }
-    expect(poisoned_key_rejected,
-           "poisoned session must reject token graph key creation");
     session.reset();
     auto no_snapshots = backend.CreateSession(ctx, 0);
-    const auto replacement_session_key =
-        Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *no_snapshots);
     expect(no_snapshots->session_instance_id() != 0 &&
-               no_snapshots->session_instance_id() !=
-                   initial_graph_key.session_instance_id &&
-               replacement_session_key.session_instance_id !=
-                   initial_graph_key.session_instance_id,
+               no_snapshots->session_instance_id() != initial_session_instance_id,
            "backend must monotonically identify recreated Session instances");
     backend.capture_snapshot_for_testing(ctx, *no_snapshots, 13, 1, true);
     expect(no_snapshots->snapshot_slots_for_testing().empty(), "Zero snapshot budget must remain empty");
@@ -1150,21 +1008,6 @@ void test_graph_gdn_device_head_state(Context& ctx) {
     expect(caches[0].linear_conv_head_dev != caches[1].linear_conv_head_dev,
            "linear layers must use distinct device-head rows");
 
-    bool rejected = false;
-    std::string rejection;
-    caches[0].linear_conv_head_device_authority = true;
-    caches[1].linear_conv_head_device_authority = false;
-    try {
-        (void)Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, *session);
-    } catch (const std::logic_error& e) {
-        rejected = true;
-        rejection = e.what();
-    }
-    expect(rejected &&
-               rejection.find("mixed host/device authority") != std::string::npos,
-           "token graph key must reject mixed GDN authority");
-    caches[0].linear_conv_head_device_authority = false;
-
     caches[0].linear_conv_head = 2;
     caches[1].linear_conv_head = 1;
     Qwen4ExpGenerationTestAccess::PublishGdnHeads(backend, ctx, *session);
@@ -1172,36 +1015,17 @@ void test_graph_gdn_device_head_state(Context& ctx) {
            caches[1].linear_conv_head_device_synced,
            "host heads must publish as synchronized");
 
-    caches[0].linear_conv_head_device_synced = false;
-    caches[1].linear_conv_head_device_synced = false;
-    bool launch_ran = false;
-    rejected = false;
-    try {
-        backend.SubmitTokenGraph(*session, [&] {
-            launch_ran = true;
-            return 0;
-        });
-    } catch (const std::invalid_argument& e) {
-        rejected = true;
-        rejection = e.what();
-    }
-    expect(rejected && !launch_ran &&
-               rejection.find("published to the device") !=
-                   std::string::npos,
-           "graph submission must reject stale unpublished host heads");
-    Qwen4ExpGenerationTestAccess::PublishGdnHeads(backend, ctx, *session);
-
-    const int launch_receipt = backend.SubmitTokenGraph(*session, [] { return 7; });
-    expect(launch_receipt == 7,
-           "token graph wrapper must preserve the launch return value");
+    Qwen4ExpGenerationTestAccess::MarkGdnGraphDirty(backend, *session);
     expect(caches[0].linear_conv_head_device_authority &&
            caches[1].linear_conv_head_device_authority,
            "graph replay must transfer authority to device heads");
     expect(caches[0].device_state_dirty && caches[1].device_state_dirty,
-           "graph submission wrapper must dirty the checkpoint state");
+           "MarkGdnGraphDirty must dirty the checkpoint state");
     expect(Qwen4ExpGenerationTestAccess::GdnDeviceHeadReadable(backend, caches[0]),
            "device-authority head with a stale host mirror must remain readable");
 
+    bool rejected = false;
+    std::string rejection;
     caches[1].linear_conv_head_device_authority = false;
     caches[1].linear_conv_head_device_synced = true;
     try {
@@ -1254,7 +1078,7 @@ void test_graph_gdn_device_head_state(Context& ctx) {
                    sizeof(replayed_heads[0]));
     ctx.memcpy_h2d(caches[1].linear_conv_head_dev, &replayed_heads[1],
                    sizeof(replayed_heads[1]));
-    backend.SubmitTokenGraph(*session, [] { return true; });
+    Qwen4ExpGenerationTestAccess::MarkGdnGraphDirty(backend, *session);
     session->current_length_for_testing() = 9;
     expect(backend.Truncate(*session, 7) == 7,
            "checkpoint rollback after graph replay must succeed");
@@ -1279,174 +1103,9 @@ void test_graph_gdn_device_head_state(Context& ctx) {
            !caches[1].linear_conv_head_device_authority,
            "Reset must restore host authority");
 
-    session->PoisonTokenGraph();
-    rejected = false;
-    try {
-        backend.capture_snapshot_for_testing(ctx, *session, 8, 1, true);
-    } catch (const std::logic_error& e) {
-        rejected = true;
-        rejection = e.what();
-    }
-    expect(rejected &&
-               rejection.find("cannot checkpoint a poisoned") !=
-                   std::string::npos,
-           "poisoned graph session must reject checkpoint capture");
-
     _putenv("AILA_Q4E_GRAPH_GDN_STATE=");
     _putenv("AILA_Q4E_GDN_HISTORY_FUSED=");
     std::cout << "[PASS] Graph GDN device-head ownership verified.\n";
-}
-
-void test_token_graph_runtime_lifecycle(Context& ctx) {
-    std::cout << "[Test] Token graph backend lifecycle and direct-path abort...\n";
-    _putenv("AILA_Q4E_GRAPH_GDN_STATE=");
-
-    const auto make_ready = [](Qwen4ExpBnb4Backend& backend,
-                               Qwen4ExpBnb4Backend::Session& session) {
-        const auto key =
-            Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(backend, session);
-        expect(backend.BeginCapture(session, key.body, key.attention,
-                                    key.topology_flags),
-               "backend BeginCapture failed");
-        expect(backend.MarkReady(), "backend MarkReady failed");
-    };
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Empty,
-               "default direct backend must start with an Empty graph runtime");
-
-        const auto allocations = ctx.device_allocation_count();
-        (void)backend.Forward(ctx, *session, nullptr, 0);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Empty,
-               "default direct forward must leave the graph runtime Empty");
-        expect(ctx.device_allocation_count() == allocations,
-               "default direct forward must not allocate graph resources");
-
-        make_ready(backend, *session);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Ready,
-               "captured graph did not become Ready");
-        (void)backend.Forward(ctx, *session, nullptr, 0);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Aborting,
-               "direct forward must abort a Ready token graph");
-    }
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        make_ready(backend, *session);
-        expect(backend.Launch(*session, 1, sycl::event{}),
-               "first token graph launch must succeed");
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::InFlight,
-               "launch did not enter InFlight");
-        expect(!backend.Launch(*session, 2, sycl::event{}),
-               "second in-flight token graph launch must be rejected");
-        expect(backend.Complete(1, true),
-               "matching graph completion must succeed");
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Ready,
-               "successful completion must return to Ready");
-
-        backend.Reset(*session);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Aborting,
-               "Reset must abort a Ready token graph before mutation");
-    }
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        make_ready(backend, *session);
-        session->current_length_for_testing() = 2;
-        expect(backend.Truncate(*session, 0) == 0,
-               "Truncate-to-zero fixture failed");
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Aborting,
-               "Truncate must abort a Ready token graph before mutation");
-    }
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        make_ready(backend, *session);
-        session.reset();
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Aborting,
-               "Session destruction must abort its retained token graph key");
-        expect(backend.token_graph_runtime().key().session == nullptr,
-               "Token graph key retained a destroyed Session pointer");
-    }
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        make_ready(backend, *session);
-        Qwen4ExpGenerationTestAccess::InvalidateMtpRestoreState(*session);
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Aborting,
-               "MTP restore-state invalidation must abort the graph runtime");
-    }
-
-    {
-        Qwen4ExpBnb4Backend backend;
-        backend.init_for_testing(ctx, 4);
-        auto session = backend.CreateSession(ctx, 0);
-        make_ready(backend, *session);
-        expect(backend.AbortAndPoisonTokenGraph(*session),
-               "AbortAndPoison must transition an active runtime");
-        expect(backend.token_graph_runtime().phase() ==
-                   aila::TokenGraphPhase::Poisoned &&
-                   session->token_graph_poisoned(),
-               "AbortAndPoison must poison both runtime and Session");
-        expect(!backend.AbortTokenGraph() &&
-                   !backend.MarkReady() &&
-                   !backend.Launch(*session, 1, sycl::event{}) &&
-                   !backend.Complete(1, true),
-               "Poisoned graph runtime must reject every transition");
-        expect(!backend.AbortAndPoisonTokenGraph(*session),
-               "second AbortAndPoison must be a no-op");
-
-        bool forward_rejected = false;
-        try {
-            (void)backend.Forward(ctx, *session, nullptr, 0);
-        } catch (const std::logic_error&) {
-            forward_rejected = true;
-        }
-        expect(forward_rejected,
-               "Poisoned Session must reject subsequent forward execution");
-
-        bool key_rejected = false;
-        try {
-            (void)Qwen4ExpGenerationTestAccess::MakeTokenGraphKey(
-                backend, *session);
-        } catch (const std::logic_error&) {
-            key_rejected = true;
-        }
-        expect(key_rejected,
-               "Poisoned Session must continue rejecting graph keys");
-
-        bool checkpoint_rejected = false;
-        try {
-            backend.capture_snapshot_for_testing(ctx, *session, 1, 1, true);
-        } catch (const std::logic_error&) {
-            checkpoint_rejected = true;
-        }
-        expect(checkpoint_rejected,
-               "Poisoned Session must continue rejecting checkpoints");
-    }
-
-    std::cout << "[PASS] Token graph backend lifecycle verified.\n";
 }
 
 void test_supports_interior_checkpoint_whitelist(Context& ctx) {
@@ -3289,16 +2948,6 @@ int main(int argc, char** argv) {
             std::cout << "AilaQwen4ExpModuleTests: GDN GRAPH STATE PASSED\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--token-graph-key-only") {
-            test_snapshot_capture_and_truncate(ctx);
-            std::cout << "AilaQwen4ExpModuleTests: TOKEN GRAPH KEY PASSED\n";
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--token-graph-runtime-only") {
-            test_token_graph_runtime_lifecycle(ctx);
-            std::cout << "AilaQwen4ExpModuleTests: TOKEN GRAPH RUNTIME PASSED\n";
-            return 0;
-        }
         if (argc == 2 && std::string(argv[1]) == "--ple-only") {
             test_real_model_ple_and_cache_if_present(ctx, true);
             shared_real_model_weights_slot().reset();
@@ -3318,7 +2967,6 @@ int main(int argc, char** argv) {
         test_fused_resident_router_bitwise(ctx);
         test_snapshot_capture_and_truncate(ctx);
         test_graph_gdn_device_head_state(ctx);
-        test_token_graph_runtime_lifecycle(ctx);
         test_supports_interior_checkpoint_whitelist(ctx);
         test_ple_ngram_ids_calculation();
         test_ple_lookup_and_dequant(ctx);

@@ -5,7 +5,6 @@
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
-#include "Qwen4ExpTokenGraphStageProf.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
 #include "Qwen4ExpDecodeFusion.hpp"
@@ -407,6 +406,54 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         }
     }
 
+    static const bool s_small_rows_hc = aila::env::read_flag("AILA_Q4E_SMALL_ROWS_HC", false);
+    static const int s_hc_down_wg = [] {
+        const int value = aila::env::read_int_raw("AILA_Q4E_HC_DECODE_DOWN_WG", 256);
+        return value == 64 || value == 128 ? value : 256;
+    }();
+    static const bool s_hc_up_streams = aila::env::read_flag("AILA_Q4E_HC_DECODE_UP_STREAMS", false);
+    const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
+    const bool hc_up_streams = !decodeHcReferenceForTest_ && s_hc_up_streams;
+    const bool decode_hc_shape_ok =
+        (count == 1 || ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
+        s_fused_hc && hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w);
+
+    if (!decodeHcReferenceForTest_ && decode_hc_shape_ok &&
+        hidden_size_ == 2560 && lowrank == 320 && hc_down_wg == 256 && !hc_up_streams) {
+        if (pending_mlp && pending_mlp->pending) {
+            aurex::hc_inject_add_grouped_rms_norm_bf16(
+                ctx.aurex(), pending_mlp->hidden, pending_mlp->y, pending_mlp->inject,
+                hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
+                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+            pending_mlp->MarkConsumed();
+        } else if (pending_y && pending_inj) {
+            aurex::hc_inject_add_grouped_rms_norm_bf16(
+                ctx.aurex(), static_cast<bf16*>(buf_.hidden4.data()), pending_y, pending_inj,
+                hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
+                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+        } else {
+            aurex::hc_inject_add_grouped_rms_norm_bf16(
+                ctx.aurex(), static_cast<bf16*>(buf_.hidden4.data()), nullptr, nullptr,
+                hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
+                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+        }
+        aurex::hc_decode_down_inject_bf16(
+            ctx.aurex(), static_cast<const bf16*>(buf_.hc_N.data()),
+            hc.mix_down_w->data_as<bf16>(),
+            with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+            static_cast<bf16*>(buf_.hc_mix_down.data()),
+            with_inject ? static_cast<float*>(buf_.hc_inject_f32.data()) : nullptr,
+            lowrank, hidden_size_, 4, count);
+        auto hc_up_ev = aurex::hc_decode_up_mix_bf16(
+            ctx.aurex(), static_cast<const bf16*>(buf_.hc_mix_down.data()),
+            hc.mix_up_w->data_as<bf16>(),
+            static_cast<const bf16*>(buf_.hc_N.data()),
+            static_cast<bf16*>(buf_.x.data()),
+            lowrank, hidden_size_, 4, count);
+        if (count == 1) return hc_up_ev;
+        return std::nullopt;
+    }
+
     if (pending_mlp && pending_mlp->pending) {
         pending_mlp->ConsumeNorm(hc.hc_norm_weight->data_as<float>(), cfg_.rms_norm_eps,
             buf_.hc_N.data_as<bf16>());
@@ -437,17 +484,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
             cfg_.rms_norm_eps, static_cast<bf16*>(buf_.hc_N.data()),
             count, 4, hidden_size_, true);
     }
-    aila::token_graph_stage_prof::mark(
-        aila::token_graph_stage_prof::kHcNorm);
 
-    static const bool s_small_rows_hc = aila::env::read_flag("AILA_Q4E_SMALL_ROWS_HC", false);
-    static const int s_hc_down_wg = [] {
-        const int value = aila::env::read_int_raw("AILA_Q4E_HC_DECODE_DOWN_WG", 256);
-        return value == 64 || value == 128 ? value : 256;
-    }();
-    static const bool s_hc_up_streams = aila::env::read_flag("AILA_Q4E_HC_DECODE_UP_STREAMS", false);
-    const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
-    const bool hc_up_streams = !decodeHcReferenceForTest_ && s_hc_up_streams;
     if ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && s_fused_hc &&
         count >= 2 && count <= 4 &&
         hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w)) {
@@ -466,8 +503,6 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                                    static_cast<bf16*>(buf_.hc_mix_down.data()),
                                    static_cast<float*>(buf_.hc_inject_f32.data()),
                                    lowrank, hidden_size_, 4, hc_down_wg);
-        aila::token_graph_stage_prof::mark(
-            aila::token_graph_stage_prof::kHcDown);
         // The up-mix is the last submission and writes buf_.x (the activation
         // the decode CPU complement copies out); hand its event back so the
         // copy queue can depend on the kernel directly instead of a barrier.
@@ -477,8 +512,6 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                                      static_cast<const bf16*>(buf_.hc_N.data()),
                                      static_cast<bf16*>(buf_.x.data()),
                                      lowrank, hidden_size_, 4, hc_up_streams);
-        aila::token_graph_stage_prof::mark(
-            aila::token_graph_stage_prof::kHcUp);
         return hc_up_event;
     }
 
@@ -517,22 +550,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     const int* tokenIdsDevice, int count, bool lastTokenOnly,
     const ForwardOptions& options) {
     ValidateSession(session);
-    if (session.token_graph_poisoned()) {
-        throw std::logic_error(
-            "Qwen4Exp token graph session is poisoned; recreate the session");
-    }
-    // Direct execution must stop sharing the backend with a retained graph.
-    // Empty is the default path: one branch, no allocation, no generation bump.
-    // The opt-in L3 graph spans only layer 3's attention tile and is launched
-    // synchronously below. Keep its reusable executable alive across ordinary
-    // count==1 forwards; every state/layout mutation still aborts it.
-    static const bool s_qsa_layer_graph =
-        !WholeTokenGraphEnabled() &&
-        aila::env::read_flag("AILA_Q4E_QSA_LAYER_GRAPH", false);
-    const bool preserve_l3_graph = s_qsa_layer_graph && count == 1;
-    if (!preserve_l3_graph) (void)AbortTokenGraph();
     if (count <= 0) return buf_.logits;
-    if (!preserve_l3_graph) session.InvalidateTokenGraphState();
     session.EnsureKvHostCapacity(ctx, session.CurrentLength() + count);
     ValidateGdnHeadPath(session, count);
     if (count == 1 && session.graph_gdn_state_enabled_) {
@@ -580,6 +598,16 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     if (checkpoint_after < 0 || (checkpoint_after > 0 &&
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
+    }
+    if (count == 1 && lastTokenOnly && TryForwardL0Decode(ctx, session, tokenIdsDevice, options)) {
+        ++consecutive_b1_decode_steps_;
+        return lastTokenLogits_;
+    }
+    last_forward_was_l0_ = false;
+    if (count == 1 && !options.decode_verification && options.prefill_remaining < 0 && options.need_logits) {
+        ++consecutive_b1_decode_steps_;
+    } else {
+        consecutive_b1_decode_steps_ = 0;
     }
     ensure_runtime_buffers(ctx, count);
     if (moe_compact_tile_ && count > 4) ctx.queue().memset(buf_.moe_compact_invalid.data(),0,sizeof(int));
@@ -1045,11 +1073,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         dev_mark(kDevPreRouter);
         const auto t_moe_front = hsplit_begin();
         if (moe_front_fused) {
-            ops::bf16_moe_front_fused(ctx, layer.router_w->data_as<bf16>(), layer.shared_expert_gate_w->data_as<bf16>(),
+            aurex::moe_front_fused_bf16(
+                ctx.aurex(), layer.router_w->data_as<bf16>(), layer.shared_expert_gate_w->data_as<bf16>(),
                 buf_.x.data_as<bf16>(), buf_.router_scores.data_as<bf16>(), buf_.shared_gate_buf.data_as<bf16>(),
-                nullptr, nullptr, hidden_size_, cfg_.num_experts,
                 fused_x_stagein ? expert_executor_.x_host_ptr() : nullptr,
-                count);
+                hidden_size_, cfg_.num_experts, count);
             if (!moeFrontFusedLogged_) {
                 AILA_LOG_DEBUG("[Q4E MoE Front Fused] actual_enabled=1 hidden=%d experts=%d shared_gate=1 q8_input=0 launches_saved_per_layer=1",
                     hidden_size_, cfg_.num_experts);
@@ -1072,10 +1100,16 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         const auto t_topk = hsplit_begin();
         std::chrono::steady_clock::time_point t_route_split{};
         if (s_profile && L == 0) t_route_split = std::chrono::steady_clock::now();
-        sycl::event actual_route_event = ops::router_softmax_topk_device(
-            ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
-            router_host_ids_, router_host_weights_,
-            count, cfg_.num_experts, top_k, true);
+        sycl::event actual_route_event =
+            (!decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
+             cfg_.num_experts == 512 && top_k >= 1 && top_k <= 16)
+            ? aurex::router_softmax_topk512_bf16(
+                  ctx.aurex(), static_cast<const bf16*>(buf_.router_scores.data()),
+                  router_host_ids_, router_host_weights_, count, top_k, true)
+            : ops::router_softmax_topk_device(
+                  ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
+                  router_host_ids_, router_host_weights_,
+                  count, cfg_.num_experts, top_k, true);
         if (s_profile && L == 0) {
             const auto t_after_topk = std::chrono::steady_clock::now();
             AILA_LOG_DEBUG(
@@ -1600,26 +1634,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 Tensor& Qwen4ExpBnb4Backend::Forward(
     Context& ctx, Session& session, const int* tokenIdsDevice, int count,
     const ForwardOptions& options) {
-    if (WholeTokenGraphEnabled() &&
-        WholeTokenGraphEligible(ctx, session, count, options)) {
-        return ForwardWholeTokenGraph(
-            ctx, session, tokenIdsDevice, count, options);
-    }
-    if (whole_token_graph_.executable &&
-        !ReleaseWholeTokenGraph(&ctx, &session, false)) {
-        throw std::runtime_error(
-            "Qwen4Exp whole-token graph could not drain before direct path");
-    }
     return ForwardImpl(ctx, session, tokenIdsDevice, count, true, options);
 }
 
 Tensor& Qwen4ExpBnb4Backend::ForwardLegacyLogits(
     Context& ctx, Session& session, const int* tokenIdsDevice, int count) {
-    if (whole_token_graph_.executable &&
-        !ReleaseWholeTokenGraph(&ctx, &session, false)) {
-        throw std::runtime_error(
-            "Qwen4Exp whole-token graph could not drain before legacy path");
-    }
     return ForwardImpl(ctx, session, tokenIdsDevice, count, false, {});
 }
 
