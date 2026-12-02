@@ -228,7 +228,7 @@ if ($Tier -in @("decode", "all")) {
         throw "Decode tier requires model directory at '$Model'"
     }
     $results += Invoke-Step "Real-Model Decode Benchmark (256 / 512 tokens, greedy)" {
-        pwsh -NoProfile -File "$RepoRoot\tools\decode-bench.ps1" -Model $Model -Exe "$BuildDir\Aila.exe" -MaxTokens @(256, 512)
+        pwsh -NoProfile -File "$RepoRoot\tools\decode-bench.ps1" -Model $Model -Exe "$BuildDir\Aila.exe" -MaxTokens "256,512"
     }
 }
 
