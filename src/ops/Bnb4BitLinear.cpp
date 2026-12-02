@@ -233,125 +233,6 @@ void packed_nf4_decode_q8_64(Context& ctx, const uint8_t* packed,
     });
 }
 
-void packed_nf4_gemv_commit_history_bf16(Context& ctx,
-                                         const Bnb4BitWeightRef& weight,
-                                         Tensor& absmax_f32,
-                                         Tensor& input,
-                                         Tensor& output,
-                                         int in_features,
-                                         int out_features,
-                                         const bf16* history_input,
-                                         float* history,
-                                         int history_channels,
-                                         int history_row) {
-    const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight.packed_weight->data());
-    const float* quant_map_ptr = static_cast<const float*>(weight.quant_map->data());
-    const float* absmax_ptr = static_cast<const float*>(absmax_f32.data());
-    const bf16* input_ptr = static_cast<const bf16*>(input.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-
-    const int blocksize = weight.quant_state.blocksize;
-    const int packed_bytes_per_row = in_features / 2;
-    const int packed_bytes_per_block = blocksize / 2;
-    const int blocks_per_row = in_features / blocksize;
-
-    constexpr size_t wg_size = 256;
-    const size_t sub_group_size = 16;
-    const size_t num_sub_groups = wg_size / sub_group_size;
-    const size_t rows_per_group = num_sub_groups;
-    const size_t num_groups = (static_cast<size_t>(out_features) + rows_per_group - 1) / rows_per_group;
-    const size_t history_groups = (static_cast<size_t>(history_channels) + wg_size - 1) / wg_size;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> quant_map_cache(sycl::range<1>(16), cgh);
-        cgh.parallel_for(sycl::nd_range<1>((num_groups + history_groups) * wg_size, wg_size),
-                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-            const int lid = static_cast<int>(item.get_local_id(0));
-            // Uniform across the entire workgroup, before any barrier.
-            // Projection groups preserve the original reduction order.
-            if (item.get_group(0) >= num_groups) {
-                const size_t channel = (item.get_group(0) - num_groups) * wg_size + lid;
-                if (channel < static_cast<size_t>(history_channels))
-                    history[static_cast<size_t>(history_row) * history_channels + channel] =
-                        static_cast<float>(history_input[channel]);
-                return;
-            }
-            const int sg_id = lid / sub_group_size;
-            const int sg_lane = lid % sub_group_size;
-            const int group_row_base = static_cast<int>(item.get_group(0)) * static_cast<int>(rows_per_group);
-            const int row = group_row_base + sg_id;
-
-            if (lid < 16) {
-                quant_map_cache[lid] = quant_map_ptr[lid];
-            }
-            item.barrier(sycl::access::fence_space::local_space);
-
-            float partial = 0.0f;
-            if (row < out_features) {
-                using vec8 = sycl::vec<bf16, 8>;
-                const int row_byte_base = row * packed_bytes_per_row;
-                const int row_block_base = row * blocks_per_row;
-                int byte_offset = sg_lane * 4;
-                const int stride = static_cast<int>(sub_group_size) * 4;
-                for (; byte_offset + 3 < packed_bytes_per_row;
-                     byte_offset += stride) {
-                    if (byte_offset + stride + 3 < packed_bytes_per_row) {
-                        sycl::ext::oneapi::experimental::prefetch(
-                            packed_ptr + row_byte_base + byte_offset + stride);
-                    }
-                    const uint32_t p4 = *reinterpret_cast<const uint32_t*>(
-                        packed_ptr + row_byte_base + byte_offset);
-                    const int blk_off = (packed_bytes_per_block == 32)
-                        ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
-                    const float am = absmax_ptr[row_block_base + blk_off];
-                    const int ib = byte_offset * 2;
-                    const uint8_t b0 = static_cast<uint8_t>(p4);
-                    const uint8_t b1 = static_cast<uint8_t>(p4 >> 8);
-                    const uint8_t b2 = static_cast<uint8_t>(p4 >> 16);
-                    const uint8_t b3 = static_cast<uint8_t>(p4 >> 24);
-                    const vec8 in_v = *reinterpret_cast<const vec8*>(input_ptr + ib);
-                    // Inline dequant into FMA: eliminates 8 float temporaries,
-                    // giving the compiler freedom to schedule and reuse registers.
-                    partial = sycl::fma(static_cast<float>(in_v[0]),
-                        static_cast<float>(bf16(quant_map_cache[b0 >> 4] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[1]),
-                        static_cast<float>(bf16(quant_map_cache[b0 & 0xF] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[2]),
-                        static_cast<float>(bf16(quant_map_cache[b1 >> 4] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[3]),
-                        static_cast<float>(bf16(quant_map_cache[b1 & 0xF] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[4]),
-                        static_cast<float>(bf16(quant_map_cache[b2 >> 4] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[5]),
-                        static_cast<float>(bf16(quant_map_cache[b2 & 0xF] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[6]),
-                        static_cast<float>(bf16(quant_map_cache[b3 >> 4] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(in_v[7]),
-                        static_cast<float>(bf16(quant_map_cache[b3 & 0xF] * am)), partial);
-                }
-                for (; byte_offset < packed_bytes_per_row;
-                     byte_offset += static_cast<int>(sub_group_size)) {
-                    const uint8_t pb = packed_ptr[row_byte_base + byte_offset];
-                    const float am = absmax_ptr[row_block_base +
-                        (byte_offset / packed_bytes_per_block)];
-                    const int ii = byte_offset * 2;
-                    partial = sycl::fma(static_cast<float>(input_ptr[ii]),
-                        static_cast<float>(bf16(
-                            quant_map_cache[(pb >> 4) & 0xF] * am)), partial);
-                    partial = sycl::fma(static_cast<float>(input_ptr[ii + 1]),
-                        static_cast<float>(bf16(
-                            quant_map_cache[pb & 0xF] * am)), partial);
-                }
-            }
-
-            float sum = sycl::reduce_over_group(item.get_sub_group(), partial, sycl::plus<>());
-            if (sg_lane == 0 && row < out_features) {
-                out_ptr[row] = bf16(sum);
-            }
-        });
-    });
-}
-
 // Each sequence owns its own padded output-row grid. Keeping one SG16 per
 // output and the original vec8/FMA reduction order makes B2..4 decode match
 // B1, without dequantizing a whole weight matrix for a prefill GEMM.
@@ -838,11 +719,10 @@ bool Bnb4BitLinear::compact_absmax_to_bf16(Context& ctx) {
     const int64_t n = absmax_f32_.numel();
     if (n <= 0) return false;
     Tensor compact = Tensor::allocate(ctx, {n}, aila::DType::bf16);
-    const float* src = absmax_f32_.data_as<float>();
-    bf16* dst = compact.data_as<bf16>();
-    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> idx) {
-        dst[idx[0]] = bf16(src[idx[0]]);
-    });
+    aurex::cast_tensor(
+        ctx.aurex(),
+        aurex::TensorView::make_1d(absmax_f32_.data(), n, aurex::DType::F32),
+        aurex::TensorView::make_1d(compact.data(), n, aurex::DType::BF16));
     ctx.synchronize();
     absmax_bf16_ = std::move(compact);
     absmax_f32_ = Tensor();
@@ -1201,8 +1081,25 @@ bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, T
         input.numel() < static_cast<int64_t>(rows) * in_features_ ||
         output.numel() < static_cast<int64_t>(rows) * out_features_) return false;
     if (rows == 1 && saveFirstRowOut == nullptr) {
-        packed_nf4_gemv_commit_history_bf16(ctx, weight_, absmax_f32_, input, output,
-            in_features_, out_features_, historyInput, history, channels, ringRow);
+        const auto w_view = aurex::TensorView::make_2d(
+            weight_.packed_weight->data(), out_features_, in_features_ / 2, aurex::DType::U8);
+        const auto s_view = aurex::TensorView::make_2d(
+            const_cast<void*>(active_absmax_data()),
+            out_features_, in_features_ / weight_.quant_state.blocksize,
+            has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto qmap_view = aurex::TensorView::make_1d(
+            weight_.quant_map->data(), 16, aurex::DType::F32);
+        const auto x_view = aurex::TensorView::make_1d(
+            input.data(), in_features_, aurex::DType::BF16);
+        const auto y_view = aurex::TensorView::make_1d(
+            output.data(), out_features_, aurex::DType::BF16);
+        aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
+                             weight_.quant_state.blocksize,
+                             is_standard_nf4_qmap_ ? nullptr : &qmap_view);
+        aurex::cast_tensor(
+            ctx.aurex(),
+            aurex::TensorView::make_1d(const_cast<bf16*>(historyInput), channels, aurex::DType::BF16),
+            aurex::TensorView::make_1d(history + static_cast<size_t>(ringRow) * channels, channels, aurex::DType::F32));
         return true;
     }
     const int eff_stride = inputStride > 0 ? inputStride : channels;
@@ -1559,65 +1456,6 @@ void Bnb4BitLinear::forward(Context& ctx,
 namespace ops {
 
 namespace {
-// Keep these two helpers identical to the Q8 helpers in MoeExpertOps.cpp.
-// They are copied because that implementation has translation-unit scope.
-inline bool moe_front_q8_isfinite(float value) {
-    return (sycl::bit_cast<uint32_t>(value) & 0x7f800000u) != 0x7f800000u;
-}
-
-inline int8_t quantize_moe_front_q8_value(float value, float maximum, bool fast_rte) {
-    if (!moe_front_q8_isfinite(value) || !(maximum > 0.0f) || !moe_front_q8_isfinite(maximum)) return 0;
-    if (fast_rte && maximum > 0x1p-110f && maximum <= 0x1p120f) {
-        // Approximate reciprocal supplies a candidate integer. BF16 values
-        // times these small integers are exact in f32; scaled half-thresholds
-        // repair the candidate and preserve the exact rational RTE decision.
-        // The range keeps reciprocal/threshold arithmetic away from FTZ and
-        // overflow; extreme blocks retain the correctly rounded division.
-        int magnitude = static_cast<int>(sycl::rint(sycl::clamp(sycl::fabs(value) * (127.0f / maximum), 0.0f, 127.0f)));
-        const float numerator = sycl::fma(sycl::fabs(value), 254.0f / 256.0f, 0.0f);
-        const float lower = sycl::fma(maximum, static_cast<float>(2 * magnitude - 1) / 256.0f, 0.0f);
-        const float upper = sycl::fma(maximum, static_cast<float>(2 * magnitude + 1) / 256.0f, 0.0f);
-        if (numerator > upper || (numerator == upper && (magnitude & 1))) ++magnitude;
-        else if (numerator < lower || (numerator == lower && (magnitude & 1))) --magnitude;
-        return static_cast<int8_t>(value < 0.0f ? -magnitude : magnitude);
-    }
-    // BF16 * 127 is exact in f32. Preserve correctly rounded division and
-    // the original power-of-two scaling for very large finite BF16 values.
-    const float ratio = maximum > 0x1p120f
-        ? sycl::ext::intel::math::fdiv_rn(sycl::fma(value, 127.0f / 256.0f, 0.0f), maximum / 256.0f)
-        : sycl::ext::intel::math::fdiv_rn(value * 127.0f, maximum);
-    const float rounded = sycl::rint(sycl::clamp(ratio, -127.0f, 127.0f));
-    return static_cast<int8_t>(rounded);
-}
-
-sycl::event quantize_bf16_head_blocks(Context& ctx, const bf16* input,
-    int8_t* quantized, float* scales, size_t blocks) {
-    constexpr int wg = 128, sg_size = 16, blocks_per_group = wg / sg_size;
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::nd_range<1>((blocks + blocks_per_group - 1) / blocks_per_group * wg, wg),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t block = item.get_global_linear_id() / sg_size;
-                const int lane = static_cast<int>(item.get_local_linear_id() % sg_size);
-                if (block >= blocks) return; // Uniform subgroup exit; no WG barrier.
-                sycl::vec<float, 4> values;
-                float maximum = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint16_t bits = reinterpret_cast<const uint16_t*>(input)[block * 64 + lane * 4 + j];
-                    if ((bits & 0x7f80u) == 0x7f80u) bits = 0;
-                    values[j] = static_cast<float>(sycl::bit_cast<bf16>(bits));
-                    maximum = sycl::max(maximum, sycl::fabs(values[j]));
-                }
-                maximum = sycl::reduce_over_group(item.get_sub_group(), maximum, sycl::maximum<float>());
-                if (lane == 0) scales[block] = maximum / 127.0f;
-                sycl::vec<int8_t, 4> codes;
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    codes[j] = quantize_moe_front_q8_value(values[j], maximum, true);
-                *reinterpret_cast<sycl::vec<int8_t, 4>*>(quantized + block * 64 + lane * 4) = codes;
-            });
-    });
-}
 
 bool bf16_head_tensor_matches(Context& ctx, const Tensor& tensor,
     aila::DType dtype, int64_t elements) {
@@ -1663,8 +1501,9 @@ sycl::event quantize_bf16_weights_q8_64(Context& ctx, Tensor& raw,
         !bf16_head_tensor_matches(ctx, scales, aila::DType::f32, raw.numel() / 64) ||
         bf16_head_tensors_overlap(raw, q8) || bf16_head_tensors_overlap(raw, scales) || bf16_head_tensors_overlap(q8, scales))
         throw std::invalid_argument("quantize_bf16_weights_q8_64: unsupported Context, shape or tensors");
-    return quantize_bf16_head_blocks(ctx, raw.data_as<bf16>(), q8.data_as<int8_t>(),
-                                    scales.data_as<float>(), static_cast<size_t>(raw.numel() / 64));
+    return aurex::quantize_q8_64_bf16(
+        ctx.aurex(), raw.data_as<bf16>(), q8.data_as<int8_t>(),
+        scales.data_as<float>(), static_cast<size_t>(raw.numel() / 64));
 }
 
 void bf16_moe_front_fused(Context& ctx, const bf16* router_weight,
@@ -1676,151 +1515,14 @@ void bf16_moe_front_fused(Context& ctx, const bf16* router_weight,
         bool(optional_xq) != bool(optional_xs) || (rows > 1 && optional_xq != nullptr)) {
         throw std::invalid_argument("bf16_moe_front_fused: unsupported decode shape or buffers");
     }
-    using vec8 = sycl::vec<bf16, 8>;
-    constexpr int SG = 16;
-    constexpr int WG = 256;
-    const int K = hidden;
-    const int K8 = K / 8;
-    const int rows_per_group = WG / SG;
-    const int projection_groups = (experts + 1 + rows_per_group - 1) / rows_per_group;
-    const int quantization_groups = optional_xq ? hidden / 64 : 0;
-    static const bool s_fast_rte = aila::env::read_flag("AILA_Q4E_GPU_Q8_FAST_RTE", false);
-    const bool fast_rte = s_fast_rte;
-
-    if (rows == 1) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<1>(static_cast<size_t>(projection_groups + quantization_groups) * WG, WG),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                    const int group = static_cast<int>(item.get_group(0));
-                    if (group >= projection_groups) {
-                        const int block = group - projection_groups;
-                        const int lid = static_cast<int>(item.get_local_id(0));
-                        const size_t index = static_cast<size_t>(block) * 64 + lid;
-                        uint16_t bits = lid < 64 ? reinterpret_cast<const uint16_t*>(input)[index] : 0;
-                        if ((bits & 0x7f80u) == 0x7f80u) bits = 0;
-                        const float value = static_cast<float>(sycl::bit_cast<bf16>(bits));
-                        const float magnitude = sycl::fabs(value);
-                        const float maximum = sycl::reduce_over_group(item.get_group(), magnitude, sycl::maximum<float>());
-                        const float scale = maximum / 127.0f;
-                        if (lid == 0) optional_xs[block] = scale;
-                        if (lid < 64) optional_xq[index] = quantize_moe_front_q8_value(value, maximum, fast_rte);
-                        return;
-                    }
-
-                    auto sg = item.get_sub_group();
-                    int sg_id = sg.get_group_linear_id();
-                    int lane = sg.get_local_linear_id();
-                    int row = group * rows_per_group + sg_id;
-                    float acc = 0.0f;
-                    if (row <= experts) {
-                        const bf16* w_row = row < experts ? router_weight + row * K : shared_gate_weight;
-                        for (int k8 = lane; k8 < K8; k8 += SG) {
-                            int k = k8 * 8;
-                            const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
-                            const vec8 x_vec = *reinterpret_cast<const vec8*>(input + k);
-#pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc += static_cast<float>(w_vec[v]) *
-                                       static_cast<float>(x_vec[v]);
-                            }
-                        }
-                        int tail_start = K8 * 8;
-                        for (int k = tail_start + lane; k < K; k += SG) {
-                            acc += static_cast<float>(w_row[k]) *
-                                   static_cast<float>(input[k]);
-                        }
-                    }
-                    float total = sycl::reduce_over_group(sg, acc, sycl::plus<>());
-                    if (lane == 0 && row < experts) router_scores[row] = bf16(total);
-                    if (lane == 0 && row == experts) shared_gate[0] = bf16(total);
-                    if (optional_x_host && group == projection_groups - 1) {
-                        const int lid = static_cast<int>(item.get_local_id(0));
-                        for (int k8 = lid; k8 < K8; k8 += WG) {
-                            *reinterpret_cast<vec8*>(optional_x_host + k8 * 8) =
-                                *reinterpret_cast<const vec8*>(input + k8 * 8);
-                        }
-                    }
-                });
-        });
-        return;
+    aurex::moe_front_fused_bf16(
+        ctx.aurex(), router_weight, shared_gate_weight, input,
+        router_scores, shared_gate, optional_x_host, hidden, experts, rows);
+    if (optional_xq != nullptr) {
+        (void)aurex::quantize_q8_64_bf16(
+            ctx.aurex(), input, optional_xq, optional_xs,
+            static_cast<size_t>(hidden / 64));
     }
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(projection_groups) * WG, WG),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
-                const int group = static_cast<int>(item.get_group(0));
-                auto sg = item.get_sub_group();
-                int sg_id = sg.get_group_linear_id();
-                int lane = sg.get_local_linear_id();
-                int row = group * rows_per_group + sg_id;
-                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-                if (row <= experts) {
-                    const bf16* w_row = row < experts ? router_weight + row * K : shared_gate_weight;
-                    for (int k8 = lane; k8 < K8; k8 += SG) {
-                        int k = k8 * 8;
-                        const vec8 w_vec = *reinterpret_cast<const vec8*>(w_row + k);
-                        const vec8 x0 = *reinterpret_cast<const vec8*>(input + k);
-                        const vec8 x1 = *reinterpret_cast<const vec8*>(input + K + k);
-#pragma unroll
-                        for (int v = 0; v < 8; v++) {
-                            const float wf = static_cast<float>(w_vec[v]);
-                            acc0 += wf * static_cast<float>(x0[v]);
-                            acc1 += wf * static_cast<float>(x1[v]);
-                        }
-                        if (rows >= 3) {
-                            const vec8 x2 = *reinterpret_cast<const vec8*>(input + 2 * K + k);
-#pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc2 += static_cast<float>(w_vec[v]) * static_cast<float>(x2[v]);
-                            }
-                        }
-                        if (rows >= 4) {
-                            const vec8 x3 = *reinterpret_cast<const vec8*>(input + 3 * K + k);
-#pragma unroll
-                            for (int v = 0; v < 8; v++) {
-                                acc3 += static_cast<float>(w_vec[v]) * static_cast<float>(x3[v]);
-                            }
-                        }
-                    }
-                    int tail_start = K8 * 8;
-                    for (int k = tail_start + lane; k < K; k += SG) {
-                        const float wf = static_cast<float>(w_row[k]);
-                        acc0 += wf * static_cast<float>(input[k]);
-                        acc1 += wf * static_cast<float>(input[K + k]);
-                        if (rows >= 3) acc2 += wf * static_cast<float>(input[2 * K + k]);
-                        if (rows >= 4) acc3 += wf * static_cast<float>(input[3 * K + k]);
-                    }
-                }
-                float total0 = sycl::reduce_over_group(sg, acc0, sycl::plus<>());
-                float total1 = sycl::reduce_over_group(sg, acc1, sycl::plus<>());
-                float total2 = rows >= 3 ? sycl::reduce_over_group(sg, acc2, sycl::plus<>()) : 0.0f;
-                float total3 = rows >= 4 ? sycl::reduce_over_group(sg, acc3, sycl::plus<>()) : 0.0f;
-                if (lane == 0 && row < experts) {
-                    router_scores[row] = bf16(total0);
-                    router_scores[experts + row] = bf16(total1);
-                    if (rows >= 3) router_scores[2 * experts + row] = bf16(total2);
-                    if (rows >= 4) router_scores[3 * experts + row] = bf16(total3);
-                }
-                if (lane == 0 && row == experts) {
-                    shared_gate[0] = bf16(total0);
-                    shared_gate[1] = bf16(total1);
-                    if (rows >= 3) shared_gate[2] = bf16(total2);
-                    if (rows >= 4) shared_gate[3] = bf16(total3);
-                }
-                if (optional_x_host && group >= projection_groups - rows) {
-                    const int r = group - (projection_groups - rows);
-                    const int lid = static_cast<int>(item.get_local_id(0));
-                    const bf16* src = input + static_cast<size_t>(r) * K;
-                    bf16* dst = optional_x_host + static_cast<size_t>(r) * K;
-                    for (int k8 = lid; k8 < K8; k8 += WG) {
-                        *reinterpret_cast<vec8*>(dst + k8 * 8) =
-                            *reinterpret_cast<const vec8*>(src + k8 * 8);
-                    }
-                }
-            });
-    });
 }
 
 void bf16_gemv_bf16(Context& ctx,
@@ -1952,31 +1654,30 @@ void Bnb4GroupedMoE::dequant_subset(Context& ctx, const ExpertWeightSet& set,
                                     Tensor& out) {
     const Bnb4BitWeightRef& ref = set.ref;
     const int64_t in_features = ref.logical_in_features();
-    const int64_t packed_per_row = in_features / 2;
     const int blocksize = ref.quant_state.blocksize;
-    const int64_t blocks_per_row = in_features / blocksize;
     const int64_t row_start = static_cast<int64_t>(expert) * rows_per_expert;
+    if (!ref.quant_state.nested) {
+        aurex::dequant_nf4_bf16(
+            ctx.aurex(),
+            static_cast<const uint8_t*>(ref.packed_weight->data()),
+            ref.absmax->data(), aurex::DType::F32,
+            static_cast<bf16*>(out.data()),
+            static_cast<int>(row_start), rows_per_expert,
+            static_cast<int>(in_features), blocksize, true,
+            static_cast<const float*>(ref.quant_map->data()));
+        return;
+    }
+    const int64_t packed_per_row = in_features / 2;
+    const int64_t blocks_per_row = in_features / blocksize;
     const uint8_t* packed =
         static_cast<const uint8_t*>(ref.packed_weight->data()) +
         row_start * packed_per_row;
     const float* qmap = static_cast<const float*>(ref.quant_map->data());
-    const uint8_t* absmax_codes = nullptr;
-    const float* absmax_f32 = nullptr;
-    const float* nested_absmax = nullptr;
-    const float* nested_qmap = nullptr;
-    int nested_blocksize = 1;
-    float nested_offset = 0.0f;
-    if (ref.quant_state.nested) {
-        absmax_codes = static_cast<const uint8_t*>(ref.absmax->data());
-        nested_absmax =
-            static_cast<const float*>(ref.nested_absmax->data());
-        nested_qmap =
-            static_cast<const float*>(ref.nested_quant_map->data());
-        nested_blocksize = ref.quant_state.nested_blocksize;
-        nested_offset = ref.quant_state.nested_offset;
-    } else {
-        absmax_f32 = static_cast<const float*>(ref.absmax->data());
-    }
+    const uint8_t* absmax_codes = static_cast<const uint8_t*>(ref.absmax->data());
+    const float* nested_absmax = static_cast<const float*>(ref.nested_absmax->data());
+    const float* nested_qmap = static_cast<const float*>(ref.nested_quant_map->data());
+    const int nested_blocksize = ref.quant_state.nested_blocksize;
+    const float nested_offset = ref.quant_state.nested_offset;
     bf16* out_ptr = static_cast<bf16*>(out.data());
     const int64_t packed_bytes =
         static_cast<int64_t>(rows_per_expert) * packed_per_row;
@@ -1984,25 +1685,16 @@ void Bnb4GroupedMoE::dequant_subset(Context& ctx, const ExpertWeightSet& set,
     ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(packed_bytes)),
         [=](sycl::id<1> idx) {
             const int64_t byte_index = static_cast<int64_t>(idx[0]);
-            // Map consecutive work-items to consecutive expert rows so the
-            // two bf16 stores per byte (out[k*rows + n]) are fully coalesced.
-            // The packed reads become strided (row stride K/2 bytes), which is
-            // cheaper than striding 4x the bytes of bf16 stores.
             const int64_t row = byte_index % rows_per_expert;
             const int64_t byte_in_row = byte_index / rows_per_expert;
             const uint8_t packed_byte =
                 packed[row * packed_per_row + byte_in_row];
             const int64_t block = (row_start + row) * blocks_per_row +
                                   byte_in_row / (blocksize / 2);
-            float am = 0.0f;
-            if (absmax_f32 != nullptr) {
-                am = absmax_f32[block];
-            } else {
-                const uint8_t code = absmax_codes[block];
-                am = nested_qmap[code] *
-                         nested_absmax[block / nested_blocksize] +
-                     nested_offset;
-            }
+            const uint8_t code = absmax_codes[block];
+            const float am = nested_qmap[code] *
+                             nested_absmax[block / nested_blocksize] +
+                             nested_offset;
             const int64_t col = byte_in_row * 2;
             out_ptr[col * rows_per_expert + row] =
                 bf16(qmap[(packed_byte >> 4) & 0x0F] * am);

@@ -120,9 +120,6 @@ void router_topk_ids_host(
 sycl::event moe_resident_classify(Context& ctx, const int* ids, const float* weights,
     const int* table, int* selected, int* host_ids, float* host_weights, int* host_selected,
     int top_k, int experts);
-// Graph-safe classification: no host mirrors and no host reads.
-sycl::event moe_resident_classify_device(Context& ctx, const int* ids,
-    const int* table, int* selected, int top_k, int experts);
 
 // Experimental resident NF4/Q8 decode. Packed NF4 descriptors retain their
 // original row-major format and block-64 nested scales. Only activations and

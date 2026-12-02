@@ -272,26 +272,10 @@ sycl::event submit_gather(Context& ctx, const MoeExpertXmxScratch& s,
 template <typename out_t>
 sycl::event submit_swiglu_f32(Context& ctx, const float* gate_up, out_t* out,
                               int total_rows, int intermediate) {
-    const size_t total_elements =
-        static_cast<size_t>(total_rows) * static_cast<size_t>(intermediate);
-    constexpr size_t wg = 256;
-    const size_t num_wgs = (total_elements + wg - 1) / wg;
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_wgs * wg), sycl::range<1>(wg)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t idx = item.get_global_id(0);
-                if (idx < total_elements) {
-                    const size_t t = idx / intermediate;
-                    const size_t i = idx % intermediate;
-                    const size_t row_stride = static_cast<size_t>(2) * intermediate;
-                    const float g_f = gate_up[t * row_stride + i];
-                    const float u_f = gate_up[t * row_stride + intermediate + i];
-                    const float silu_g = g_f / (1.0f + sycl::native::exp(-g_f));
-                    out[idx] = out_t(silu_g * u_f);
-                }
-            });
-    });
+    constexpr aurex::DType dt = std::is_same_v<out_t, sycl::half>
+        ? aurex::DType::F16 : aurex::DType::BF16;
+    return aurex::fused_gate_up_swiglu_f32_to_16(
+        ctx.aurex(), gate_up, out, dt, total_rows, intermediate);
 }
 
 // Row b * M + m -> down_acc[(token * top_k + rank) * hidden]; padding rows are

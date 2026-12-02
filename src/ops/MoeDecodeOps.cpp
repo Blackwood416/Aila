@@ -1,8 +1,14 @@
 #include "MoeExpertOps.hpp"
 #include "MoeExpertOpsInternal.hpp"
+#include <aurex/ops_hc_moe.hpp>
+#include <aurex/ops_llm_ext.hpp>
 #include <sycl/ext/intel/math.hpp>
+#include <cstddef>
 #include <type_traits>
 #include "utils/EnvUtils.hpp"
+
+static_assert(sizeof(ops::MoeExpertSlotDev) == sizeof(aurex::MoeNf4NestedSlotDesc),
+              "MoeExpertSlotDev must remain binary-compatible with aurex::MoeNf4NestedSlotDesc");
 
 namespace ops {
 
@@ -85,30 +91,14 @@ size_t moe_q8_max_work_group_size(Context& ctx) {
     return cached_max;
 }
 
-// A complete work-group owns one rank/block; masked ranks exit uniformly
-// before any work-group collective. This is also the non-WG1024 fallback.
+// Delegate block-64 BF16->Q8 quantization to Aurex 0-spill ESIMD kernel.
 sycl::event launch_moe_quantize_q8_64(Context& ctx, const bf16* input,
     int8_t* quantized, float* scales, int ranks, int features, const int* selected) {
-    constexpr int wg = 64;
     const int blocks = features / 64;
-    const bool fast_rte = moe_q8_fast_rte_enabled();
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(size_t(ranks) * blocks * wg, wg),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t block = item.get_group(0);
-                const int rank = static_cast<int>(block / blocks);
-                if (selected && selected[rank] < 0) return;
-                const size_t index = block * 64 + item.get_local_id(0);
-                uint16_t bits = reinterpret_cast<const uint16_t*>(input)[index];
-                if ((bits & 0x7f80u) == 0x7f80u) bits = 0;
-                const float value = static_cast<float>(sycl::bit_cast<bf16>(bits));
-                const float magnitude = sycl::fabs(value);
-                const float maximum = sycl::reduce_over_group(item.get_group(), magnitude, sycl::maximum<float>());
-                const float scale = maximum / 127.0f;
-                if (item.get_local_id(0) == 0) scales[block] = scale;
-                quantized[index] = quantize_moe_q8_value(value, maximum, fast_rte);
-            });
-    });
+    return aurex::quantize_q8_64_bf16(
+        ctx.aurex(), input, quantized, scales,
+        static_cast<size_t>(ranks) * static_cast<size_t>(blocks),
+        selected, blocks);
 }
 
 // Shared by the retired resident path and the adaptive decode path. With
@@ -918,24 +908,6 @@ sycl::event moe_resident_classify(Context& ctx, const int* ids, const float* wei
     });
 }
 
-sycl::event moe_resident_classify_device(Context& ctx, const int* ids,
-    const int* table, int* selected, int top_k, int experts) {
-    if (top_k < 1 || top_k > 16)
-        throw std::invalid_argument("Resident top-k bound");
-    return ctx.queue().parallel_for(
-        sycl::range<1>(16),
-        [=](sycl::id<1> index) [[sycl::reqd_sub_group_size(16)]] {
-            const int rank = static_cast<int>(index[0]);
-            if (rank < top_k) {
-                const int expert = ids[rank];
-                selected[rank] =
-                    expert >= 0 && expert < experts
-                        ? table[expert]
-                        : -1;
-            }
-        });
-}
-
 sycl::event quantize_moe_input_q8_64(Context& ctx, const bf16* x,
     int8_t* xq, float* xs, int hidden) {
     if (hidden <= 0 || hidden % 64 || !x || !xq || !xs)
@@ -1175,6 +1147,15 @@ sycl::event moe_decode_gate_up_swiglu_grouped(
     }
 
     if (is_nested) {
+        if (nested_fixed256 && blocksize == 64 && quant_map == nullptr &&
+            (in_features & 255) == 0 &&
+            (reinterpret_cast<uintptr_t>(x) & 63u) == 0) {
+            return aurex::moe_nf4_nested256_gate_up_swiglu_bf16(
+                ctx.aurex(),
+                reinterpret_cast<const aurex::MoeNf4NestedSlotDesc*>(slots),
+                nullptr, token_ids, nullptr, x, h,
+                num_active_experts, in_features, intermediate_size, dep_event);
+        }
         if (nested_fixed256) return launch_moe_decode_gate_up_swiglu_grouped_dev<true, false, true>(
             ctx, slots, token_ids, quant_map, x, h, num_active_experts,
             in_features, intermediate_size, blocksize, dep_event);
@@ -1282,6 +1263,15 @@ sycl::event moe_decode_down_to_rank_f32(
     }
 
     if (is_nested) {
+        if (nested_fixed256 && blocksize == 64 && quant_map == nullptr &&
+            (in_features & 127) == 0 &&
+            (reinterpret_cast<uintptr_t>(h) & 63u) == 0) {
+            return aurex::moe_nf4_nested256_down_to_rank_f32(
+                ctx.aurex(),
+                reinterpret_cast<const aurex::MoeNf4NestedSlotDesc*>(slots),
+                nullptr, ranks, token_ids, nullptr, h, down_acc,
+                num_active_experts, top_k, in_features, out_features, dep_event);
+        }
         if (nested_fixed256) return launch_moe_decode_down_to_rank_f32_dev<true, false, true>(
             ctx, slots, ranks, token_ids, h, down_acc,
             num_active_experts, top_k, in_features, out_features, blocksize,
@@ -1313,97 +1303,11 @@ sycl::event moe_ordered_accumulate_down_rows(
         throw std::invalid_argument("CPU result packet requires one token and at most 16 ranks");
     }
     if (tokens <= 0 || out_features <= 0) return {};
-    if (cpu_result_packet == nullptr && (out_features % 4 == 0)) {
-        const size_t vecs_per_row = static_cast<size_t>(out_features) / 4;
-        constexpr size_t wg_col = 64;
-        const size_t padded_cols = ((vecs_per_row + wg_col - 1) / wg_col) * wg_col;
-        return ctx.queue().submit([&](sycl::handler& cgh) {
-            if (dep_event && *dep_event != sycl::event{}) {
-                cgh.depends_on(*dep_event);
-            }
-            cgh.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(tokens), padded_cols),
-                                  sycl::range<2>(1, wg_col)),
-                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const int token = static_cast<int>(item.get_global_id(0));
-                    const size_t c4 = item.get_global_id(1);
-                    if (c4 >= vecs_per_row) return;
-                    const size_t row0 = c4 * 4;
-                    const size_t token_base = static_cast<size_t>(token) * top_k;
-                    sycl::vec<float, 4> total_val(0.0f);
-                    for (int k = 0; k < top_k; ++k) {
-                        const float w_exp = weights[token_base + k];
-                        const sycl::vec<float, 4> v =
-                            *reinterpret_cast<const sycl::vec<float, 4>*>(
-                                down_acc + (token_base + k) * static_cast<size_t>(out_features) + row0);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            total_val[j] += w_exp * v[j];
-                        }
-                    }
-                    const size_t y_off = static_cast<size_t>(token) * static_cast<size_t>(out_features) + row0;
-                    sycl::vec<bf16, 4> out4;
-                    if (shared_out && shared_gate) {
-                        const float gate = static_cast<float>(shared_gate[token]);
-                        const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                        const sycl::vec<bf16, 4> sh4 =
-                            *reinterpret_cast<const sycl::vec<bf16, 4>*>(shared_out + y_off);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const bf16 routed = bf16(total_val[j]);
-                            out4[j] = bf16(static_cast<float>(routed) +
-                                           gate_act * static_cast<float>(sh4[j]));
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            out4[j] = bf16(total_val[j]);
-                        }
-                    }
-                    *reinterpret_cast<sycl::vec<bf16, 4>*>(y + y_off) = out4;
-                });
-        });
-    }
-    constexpr size_t wg_size = 256;
-    const size_t total_elements = static_cast<size_t>(tokens) * out_features;
-    const size_t num_wgs = (total_elements + wg_size - 1) / wg_size;
     const auto* cpu_ranks = static_cast<const int*>(cpu_result_packet);
     const auto* cpu_down = cpu_ranks ? reinterpret_cast<const float*>(cpu_ranks + 16) : nullptr;
-
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        if (dep_event && *dep_event != sycl::event{}) {
-            cgh.depends_on(*dep_event);
-        }
-        cgh.parallel_for(
-            sycl::nd_range<1>(num_wgs * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                const size_t gid = item.get_global_id(0);
-                if (gid < total_elements) {
-                    const int token = static_cast<int>(gid / out_features);
-                    const int row = static_cast<int>(gid % out_features);
-
-                    float total_val = 0.0f;
-                    const size_t token_base = static_cast<size_t>(token) * top_k;
-                    for (int k = 0; k < top_k; ++k) {
-                        const float w_exp = weights[token_base + k];
-                        const int cpu_row = cpu_ranks ? cpu_ranks[k] : -1;
-                        const float val = cpu_row >= 0 ? cpu_down[size_t(cpu_row) * out_features + row]
-                                                       : down_acc[(token_base + k) * out_features + row];
-                        total_val += w_exp * val;
-                    }
-
-                    const bf16 routed = bf16(total_val);
-                    if (shared_out && shared_gate) {
-                        const float gate = static_cast<float>(shared_gate[token]);
-                        const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                        y[gid] = bf16(static_cast<float>(routed) +
-                                      gate_act * static_cast<float>(shared_out[gid]));
-                    } else {
-                        y[gid] = routed;
-                    }
-                }
-            });
-    });
+    return aurex::moe_ordered_accumulate_rows_bf16(
+        ctx.aurex(), down_acc, weights, y, tokens, top_k, out_features,
+        shared_out, shared_gate, nullptr, cpu_down, cpu_ranks, dep_event);
 }
 
 sycl::event moe_ordered_accumulate_cpu_host_rows(
@@ -1418,88 +1322,17 @@ sycl::event moe_ordered_accumulate_cpu_host_rows(
     for (int k = 0; k < top_k; ++k)
         if (cpu_host_rows.rank_to_row[k] < -1 || cpu_host_rows.rank_to_row[k] >= cpu_host_rows.rows)
             throw std::invalid_argument("CPU host row mapping is out of range");
-    const MoeCpuHostDownRows host_rows = cpu_host_rows;
-    const bool vec4_aligned = (out_features % 4 == 0) &&
-        (reinterpret_cast<uintptr_t>(host_rows.values) % 16 == 0) &&
-        (reinterpret_cast<uintptr_t>(down_acc) % 16 == 0) &&
-        (reinterpret_cast<uintptr_t>(y) % 8 == 0) &&
-        (shared_out == nullptr || reinterpret_cast<uintptr_t>(shared_out) % 8 == 0);
-    if (vec4_aligned) {
-        const size_t vecs_per_row = static_cast<size_t>(out_features) / 4;
-        constexpr size_t wg_col = 64;
-        const size_t padded_cols = ((vecs_per_row + wg_col - 1) / wg_col) * wg_col;
-        return ctx.queue().submit([&](sycl::handler& cgh) {
-            if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
-            cgh.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(1, padded_cols),
-                                  sycl::range<2>(1, wg_col)),
-                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const size_t c4 = item.get_global_id(1);
-                    if (c4 >= vecs_per_row) return;
-                    const size_t row0 = c4 * 4;
-                    sycl::vec<float, 4> total_val(0.0f);
-                    for (int k = 0; k < top_k; ++k) {
-                        const float w_exp = host_rows.has_host_weights
-                            ? host_rows.host_weights[k] : weights[k];
-                        const int cpu_row = host_rows.rank_to_row[k];
-                        const float* src = cpu_row >= 0
-                            ? host_rows.values + size_t(cpu_row) * out_features + row0
-                            : down_acc + size_t(k) * out_features + row0;
-                        const sycl::vec<float, 4> v =
-                            *reinterpret_cast<const sycl::vec<float, 4>*>(src);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            total_val[j] += w_exp * v[j];
-                        }
-                    }
-                    sycl::vec<bf16, 4> out4;
-                    if (shared_out && shared_gate) {
-                        const float gate = static_cast<float>(shared_gate[0]);
-                        const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                        const sycl::vec<bf16, 4> sh4 =
-                            *reinterpret_cast<const sycl::vec<bf16, 4>*>(shared_out + row0);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const bf16 routed = bf16(total_val[j]);
-                            out4[j] = bf16(static_cast<float>(routed) +
-                                           gate_act * static_cast<float>(sh4[j]));
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            out4[j] = bf16(total_val[j]);
-                        }
-                    }
-                    *reinterpret_cast<sycl::vec<bf16, 4>*>(y + row0) = out4;
-                });
-        });
+    aurex::MoeCpuHostRowsDesc desc{};
+    desc.values = cpu_host_rows.values;
+    desc.rows = cpu_host_rows.rows;
+    desc.has_host_weights = cpu_host_rows.has_host_weights ? 1 : 0;
+    for (int k = 0; k < 16; ++k) {
+        desc.rank_to_row[k] = cpu_host_rows.rank_to_row[k];
+        desc.host_weights[k] = cpu_host_rows.host_weights[k];
     }
-    constexpr size_t wg_size = 256;
-    const size_t num_wgs = (static_cast<size_t>(out_features) + wg_size - 1) / wg_size;
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
-        cgh.parallel_for(sycl::nd_range<1>(num_wgs * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t row = item.get_global_id(0);
-                if (row >= static_cast<size_t>(out_features)) return;
-                float total_val = 0.0f;
-                for (int k = 0; k < top_k; ++k) {
-                    const float w_exp = host_rows.has_host_weights
-                        ? host_rows.host_weights[k] : weights[k];
-                    const int cpu_row = host_rows.rank_to_row[k];
-                    const float val = cpu_row >= 0 ? host_rows.values[size_t(cpu_row) * out_features + row]
-                                                   : down_acc[size_t(k) * out_features + row];
-                    total_val += w_exp * val;
-                }
-                const bf16 routed = bf16(total_val);
-                if (shared_out && shared_gate) {
-                    const float gate = static_cast<float>(shared_gate[0]);
-                    const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                    y[row] = bf16(static_cast<float>(routed) +
-                                  gate_act * static_cast<float>(shared_out[row]));
-                } else y[row] = routed;
-            });
-    });
+    return aurex::moe_ordered_accumulate_rows_bf16(
+        ctx.aurex(), down_acc, weights, y, 1, top_k, out_features,
+        shared_out, shared_gate, &desc, nullptr, nullptr, dep_event);
 }
 
 sycl::event moe_ordered_accumulate_cpu_host_rows_batch(
@@ -1513,11 +1346,7 @@ sycl::event moe_ordered_accumulate_cpu_host_rows_batch(
             ctx, down_acc, nullptr, y, 1, top_k, out_features, cpu_host_rows[0],
             shared_out, shared_gate, dep_event);
     }
-    std::array<MoeCpuHostDownRows, 4> rows_pack{};
-    bool vec4_aligned = (out_features % 4 == 0) &&
-        (reinterpret_cast<uintptr_t>(down_acc) % 16 == 0) &&
-        (reinterpret_cast<uintptr_t>(y) % 8 == 0) &&
-        (shared_out == nullptr || reinterpret_cast<uintptr_t>(shared_out) % 8 == 0);
+    aurex::MoeCpuHostRowsDesc descs[4]{};
     for (int t = 0; t < tokens; ++t) {
         const auto& hr = cpu_host_rows[t];
         if (!hr.values || hr.rows <= 0 || hr.rows > 16 || !hr.has_host_weights)
@@ -1525,93 +1354,17 @@ sycl::event moe_ordered_accumulate_cpu_host_rows_batch(
         for (int k = 0; k < top_k; ++k)
             if (hr.rank_to_row[k] < -1 || hr.rank_to_row[k] >= hr.rows)
                 throw std::invalid_argument("CPU host row mapping is out of range");
-        rows_pack[static_cast<size_t>(t)] = hr;
-        vec4_aligned = vec4_aligned && (reinterpret_cast<uintptr_t>(hr.values) % 16 == 0);
+        descs[t].values = hr.values;
+        descs[t].rows = hr.rows;
+        descs[t].has_host_weights = 1;
+        for (int k = 0; k < 16; ++k) {
+            descs[t].rank_to_row[k] = hr.rank_to_row[k];
+            descs[t].host_weights[k] = hr.host_weights[k];
+        }
     }
-    if (vec4_aligned) {
-        const size_t vecs_per_row = static_cast<size_t>(out_features) / 4;
-        constexpr size_t wg_col = 64;
-        const size_t padded_cols = ((vecs_per_row + wg_col - 1) / wg_col) * wg_col;
-        return ctx.queue().submit([&](sycl::handler& cgh) {
-            if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
-            cgh.parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(tokens), padded_cols),
-                                  sycl::range<2>(1, wg_col)),
-                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const size_t t = item.get_global_id(0);
-                    const size_t c4 = item.get_global_id(1);
-                    if (t >= static_cast<size_t>(tokens) || c4 >= vecs_per_row) return;
-                    const auto& host_rows = rows_pack[t];
-                    const float* row_down = down_acc + t * static_cast<size_t>(top_k) * out_features;
-                    bf16* y_t = y + t * static_cast<size_t>(out_features);
-                    const size_t row0 = c4 * 4;
-                    sycl::vec<float, 4> total_val(0.0f);
-                    for (int k = 0; k < top_k; ++k) {
-                        const float w_exp = host_rows.host_weights[k];
-                        const int cpu_row = host_rows.rank_to_row[k];
-                        const float* src = cpu_row >= 0
-                            ? host_rows.values + size_t(cpu_row) * out_features + row0
-                            : row_down + size_t(k) * out_features + row0;
-                        const sycl::vec<float, 4> v =
-                            *reinterpret_cast<const sycl::vec<float, 4>*>(src);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            total_val[j] += w_exp * v[j];
-                        }
-                    }
-                    sycl::vec<bf16, 4> out4;
-                    if (shared_out && shared_gate) {
-                        const float gate = static_cast<float>(shared_gate[t]);
-                        const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                        const sycl::vec<bf16, 4> sh4 =
-                            *reinterpret_cast<const sycl::vec<bf16, 4>*>(
-                                shared_out + t * static_cast<size_t>(out_features) + row0);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const bf16 routed = bf16(total_val[j]);
-                            out4[j] = bf16(static_cast<float>(routed) +
-                                           gate_act * static_cast<float>(sh4[j]));
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            out4[j] = bf16(total_val[j]);
-                        }
-                    }
-                    *reinterpret_cast<sycl::vec<bf16, 4>*>(y_t + row0) = out4;
-                });
-        });
-    }
-    constexpr size_t wg_size = 256;
-    const size_t num_wgs = (static_cast<size_t>(out_features) + wg_size - 1) / wg_size;
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
-        cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(tokens), num_wgs * wg_size),
-                                           sycl::range<2>(1, wg_size)),
-            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t t = item.get_global_id(0);
-                const size_t row = item.get_global_id(1);
-                if (t >= static_cast<size_t>(tokens) || row >= static_cast<size_t>(out_features)) return;
-                const auto& host_rows = rows_pack[t];
-                const float* row_down = down_acc + t * static_cast<size_t>(top_k) * out_features;
-                bf16* y_t = y + t * static_cast<size_t>(out_features);
-                float total_val = 0.0f;
-                for (int k = 0; k < top_k; ++k) {
-                    const float w_exp = host_rows.host_weights[k];
-                    const int cpu_row = host_rows.rank_to_row[k];
-                    const float val = cpu_row >= 0 ? host_rows.values[size_t(cpu_row) * out_features + row]
-                                                   : row_down[size_t(k) * out_features + row];
-                    total_val += w_exp * val;
-                }
-                const bf16 routed = bf16(total_val);
-                if (shared_out && shared_gate) {
-                    const float gate = static_cast<float>(shared_gate[t]);
-                    const float gate_act = 1.0f / (1.0f + sycl::native::exp(-gate));
-                    y_t[row] = bf16(static_cast<float>(routed) +
-                                    gate_act * static_cast<float>(shared_out[t * static_cast<size_t>(out_features) + row]));
-                } else y_t[row] = routed;
-            });
-    });
+    return aurex::moe_ordered_accumulate_rows_bf16(
+        ctx.aurex(), down_acc, nullptr, y, tokens, top_k, out_features,
+        shared_out, shared_gate, descs, nullptr, nullptr, dep_event);
 }
 
 } // namespace ops

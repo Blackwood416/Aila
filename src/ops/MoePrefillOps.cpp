@@ -1,5 +1,7 @@
 #include "MoeExpertOps.hpp"
 #include "MoeExpertOpsInternal.hpp"
+#include <aurex/ops_hc_moe.hpp>
+#include <aurex/ops_llm_ext.hpp>
 #include <sycl/ext/intel/math.hpp>
 #include <type_traits>
 #include "utils/EnvUtils.hpp"
@@ -2601,57 +2603,12 @@ void moe_silu_gate_up_mul_flat(
     bf16* out,
     int total_tokens,
     int intermediate_size) {
-    const size_t total_elements = static_cast<size_t>(total_tokens) * intermediate_size;
-    constexpr size_t wg = 256;
-    if ((intermediate_size % 8) == 0) {
-        const size_t vecs_per_row = static_cast<size_t>(intermediate_size / 8);
-        const size_t total_vecs = static_cast<size_t>(total_tokens) * vecs_per_row;
-        const size_t num_wgs = (total_vecs + wg - 1) / wg;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(num_wgs * wg), sycl::range<1>(wg)),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const size_t v_idx = item.get_global_id(0);
-                    if (v_idx < total_vecs) {
-                        const size_t t = v_idx / vecs_per_row;
-                        const size_t c8 = (v_idx - t * vecs_per_row) * 8;
-                        const size_t row_base = t * static_cast<size_t>(2 * intermediate_size);
-                        const auto g8 = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_up + row_base + c8);
-                        const auto u8 = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_up + row_base + intermediate_size + c8);
-                        sycl::vec<bf16, 8> res;
-                        #pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            const float g_f = static_cast<float>(g8[k]);
-                            const float u_f = static_cast<float>(u8[k]);
-                            const float silu_g = g_f / (1.0f + sycl::native::exp(-g_f));
-                            res[k] = bf16(silu_g * u_f);
-                        }
-                        *reinterpret_cast<sycl::vec<bf16, 8>*>(out + v_idx * 8) = res;
-                    }
-                });
-        });
-        return;
-    }
-    const size_t num_wgs = (total_elements + wg - 1) / wg;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_wgs * wg), sycl::range<1>(wg)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const size_t idx = item.get_global_id(0);
-                if (idx < total_elements) {
-                    const size_t t = idx / intermediate_size;
-                    const size_t i = idx % intermediate_size;
-                    const size_t row_stride = static_cast<size_t>(2) * intermediate_size;
-                    const bf16 g_val = gate_up[t * row_stride + i];
-                    const bf16 u_val = gate_up[t * row_stride + intermediate_size + i];
-                    const float g_f = static_cast<float>(g_val);
-                    const float u_f = static_cast<float>(u_val);
-                    const float silu_g = g_f / (1.0f + sycl::native::exp(-g_f));
-                    out[idx] = bf16(silu_g * u_f);
-                }
-            });
-    });
+    if (total_tokens <= 0 || intermediate_size <= 0) return;
+    aurex::fused_gate_up_swiglu_bf16(
+        ctx.aurex(),
+        aurex::TensorView::make_2d(const_cast<bf16*>(gate_up), total_tokens,
+                                   2 * intermediate_size, aurex::DType::BF16),
+        aurex::TensorView::make_2d(out, total_tokens, intermediate_size, aurex::DType::BF16));
 }
 
 sycl::event moe_expert_major_prefill_gate_up_2token(
@@ -3451,42 +3408,12 @@ sycl::event moe_expert_major_prefill_down(
 sycl::event moe_merge_compact_down(Context& ctx, const float* down, const int* tokens,
     const int* inverse, const float* weights, int64_t* sum, int* invalid, int first, int acts,
     int top_k, int H, const sycl::event* dep) {
-    if(acts<=0)return {};
-    if(first<0 || H<=0 || H%4 || top_k<1 || top_k>16)
+    if (acts <= 0) return {};
+    if (first < 0 || H <= 0 || H % 4 || top_k < 1 || top_k > 16)
         throw std::invalid_argument("Invalid compact MoE merge shape");
-    // Each token is owned by its first activation in this tile. No float atomics
-    // or races when several experts in the tile contribute to the same token.
-    return ctx.queue().submit([&](sycl::handler& cgh) {
-        if(dep && *dep!=sycl::event{})cgh.depends_on(*dep);
-        cgh.parallel_for(sycl::nd_range<2>({size_t(acts),128},{1,128}),
-            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                int a=int(item.get_group(0)), t=tokens[first+a], owner=first+acts;
-                for(int k=0;k<top_k;++k){int p=inverse[t*top_k+k];if(p>=first && p<first+acts)owner=sycl::min(owner,p);}
-                if(first+a!=owner)return;
-                using V=sycl::vec<float,4>;
-                using S=sycl::vec<int64_t,4>;
-                for(int j=int(item.get_local_id(1))*4;j<H;j+=128*4){
-                    S acc=*reinterpret_cast<S*>(sum+size_t(t)*H+j);
-                    for(int k=0;k<top_k;++k){
-                        int p=inverse[t*top_k+k];
-                        if(p>=first && p<first+acts) {
-                            const V v=weights[t*top_k+k] * *reinterpret_cast<const V*>(down+size_t(p-first)*H+j);
-                            for(int lane=0;lane<4;++lane) {
-                                // Q36: <=2^-37 absolute rounding per contribution.
-                                // |term|<=2^20 and top_k<=16 keep |sum|<=2^60.
-                                // Inspect bits: -ffast-math may remove isfinite checks.
-                                const uint32_t magnitude=sycl::bit_cast<uint32_t>(float(v[lane]))&0x7fffffffU;
-                                if(magnitude>0x49800000U) {
-                                    sycl::atomic_ref<int,sycl::memory_order::relaxed,sycl::memory_scope::device,
-                                        sycl::access::address_space::global_space>(*invalid).store(1);
-                                } else acc[lane]+=int64_t(sycl::rint(v[lane]*68719476736.f));
-                            }
-                        }
-                    }
-                    *reinterpret_cast<S*>(sum+size_t(t)*H+j)=acc;
-                }
-            });
-    });
+    return aurex::moe_merge_compact_down_q36_f32(
+        ctx.aurex(), down, tokens, inverse, weights, sum, invalid,
+        first, acts, top_k, H, dep);
 }
 
 } // namespace ops
