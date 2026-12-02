@@ -1504,29 +1504,18 @@ bool Qwen35HybridBackend::load(Context& ctx,
         int lm_blocksize = lm_ref.quant_state.blocksize;
 
         Tensor lm_bf16 = Tensor::allocate(ctx, {lm_in, lm_out}, aila::DType::bf16);
-        const uint8_t* p_ptr = static_cast<const uint8_t*>(lm_ref.packed_weight->data());
-        const float* qm_ptr = static_cast<const float*>(lm_ref.quant_map->data());
-        const float* am_ptr = static_cast<const float*>(lm_ref.absmax->data());
-        bf16* out_ptr = static_cast<bf16*>(lm_bf16.data());
-        int64_t total_vals = lm_in * lm_out;
-        int64_t packed_bytes = lm_ref.packed_num_bytes();
-
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(packed_bytes)), [=](sycl::id<1> idx) {
-            int64_t bi = static_cast<int64_t>(idx[0]);
-            uint8_t p = p_ptr[bi];
-            uint8_t hi = static_cast<uint8_t>((p >> 4) & 0x0F);
-            uint8_t lo = static_cast<uint8_t>(p & 0x0F);
-            int64_t f0 = bi * 2;
-            if (f0 < total_vals) {
-                int64_t r = f0 / lm_in, c = f0 % lm_in;
-                out_ptr[c * lm_out + r] = bf16(qm_ptr[hi] * am_ptr[f0 / lm_blocksize]);
-            }
-            int64_t f1 = f0 + 1;
-            if (f1 < total_vals) {
-                int64_t r = f1 / lm_in, c = f1 % lm_in;
-                out_ptr[c * lm_out + r] = bf16(qm_ptr[lo] * am_ptr[f1 / lm_blocksize]);
-            }
-        });
+        aurex::dequant_nf4_bf16(
+            ctx.aurex(),
+            static_cast<const uint8_t*>(lm_ref.packed_weight->data()),
+            lm_ref.absmax->data(),
+            aurex::DType::F32,
+            static_cast<bf16*>(lm_bf16.data()),
+            /*row_offset=*/0,
+            static_cast<int>(lm_out),
+            static_cast<int>(lm_in),
+            lm_blocksize,
+            /*transpose_out=*/true,
+            static_cast<const float*>(lm_ref.quant_map->data()));
         ctx.synchronize();
 
         weights.put("model.language_model.lm_head.weight_dequantized", std::move(lm_bf16));

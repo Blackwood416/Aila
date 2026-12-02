@@ -292,165 +292,8 @@ float next_sampling_uniform() {
 }
 
 // ============================================================
-// SYCL Kernel: Argmax (GPU Side, 64-WG vectorized 2-pass for large vocab)
+// Argmax (delegated to Aurex ESIMD argmax_bf16 / argmax_rows_bf16)
 // ============================================================
-
-namespace {
-
-void argmax_rows_impl(Context& ctx, const bf16* l_base, int vocab_size, int rows, int* d_results) {
-    if (rows <= 0 || vocab_size <= 0) return;
-
-    constexpr int wg_size = 256;
-    if (vocab_size < 4096) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> local_max(sycl::range<1>(wg_size), cgh);
-            sycl::local_accessor<int, 1> local_idx(sycl::range<1>(wg_size), cgh);
-
-            cgh.parallel_for(
-                sycl::nd_range<1>(static_cast<size_t>(rows) * wg_size, wg_size),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const int row = static_cast<int>(item.get_group(0));
-                    const int lid = static_cast<int>(item.get_local_id(0));
-                    const bf16* l_ptr = l_base + static_cast<size_t>(row) * vocab_size;
-                    float max_val = -std::numeric_limits<float>::infinity();
-                    int max_idx = 0;
-
-                    for (int i = lid; i < vocab_size; i += wg_size) {
-                        const float v = static_cast<float>(l_ptr[i]);
-                        if (v > max_val || (v == max_val && i < max_idx)) {
-                            max_val = v;
-                            max_idx = i;
-                        }
-                    }
-                    local_max[lid] = max_val;
-                    local_idx[lid] = max_idx;
-                    sycl::group_barrier(item.get_group());
-
-                    for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
-                        if (lid < stride) {
-                            const float ov = local_max[lid + stride];
-                            const int oi = local_idx[lid + stride];
-                            if (ov > local_max[lid] || (ov == local_max[lid] && oi < local_idx[lid])) {
-                                local_max[lid] = ov;
-                                local_idx[lid] = oi;
-                            }
-                        }
-                        sycl::group_barrier(item.get_group());
-                    }
-
-                    if (lid == 0) d_results[row] = local_idx[0];
-                });
-        });
-        return;
-    }
-
-    constexpr int kGroups = 64;
-    auto& ws = ctx.workspace<DeviceSamplingWorkspace>();
-    ws.ensure(ctx, static_cast<size_t>(rows) * kGroups);
-    float* partial_vals = ws.partial_logits;
-    int* partial_ids = ws.partial_ids;
-    const bool vec8_ok = ((reinterpret_cast<uintptr_t>(l_base) & 15u) == 0u) && ((vocab_size & 7) == 0);
-
-    // Pass 1: 64 WGs per row scan logits in parallel (vec8 when 16B aligned).
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> local_max(sycl::range<1>(wg_size), cgh);
-        sycl::local_accessor<int, 1> local_idx(sycl::range<1>(wg_size), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(rows) * kGroups * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int gid = static_cast<int>(item.get_group(0));
-                const int row = gid / kGroups;
-                const int grp = gid % kGroups;
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const bf16* l_ptr = l_base + static_cast<size_t>(row) * vocab_size;
-                float max_val = -std::numeric_limits<float>::infinity();
-                int max_idx = std::numeric_limits<int>::max();
-
-                if (vec8_ok) {
-                    const int nvec = vocab_size >> 3;
-                    const auto* lv = reinterpret_cast<const sycl::vec<bf16, 8>*>(l_ptr);
-                    for (int vi = grp * wg_size + lid; vi < nvec; vi += kGroups * wg_size) {
-                        const sycl::vec<bf16, 8> v8 = lv[vi];
-                        const int base_i = vi << 3;
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            const float v = static_cast<float>(v8[k]);
-                            const int idx = base_i + k;
-                            if (v > max_val || (v == max_val && idx < max_idx)) {
-                                max_val = v;
-                                max_idx = idx;
-                            }
-                        }
-                    }
-                } else {
-                    for (int i = grp * wg_size + lid; i < vocab_size; i += kGroups * wg_size) {
-                        const float v = static_cast<float>(l_ptr[i]);
-                        if (v > max_val || (v == max_val && i < max_idx)) {
-                            max_val = v;
-                            max_idx = i;
-                        }
-                    }
-                }
-
-                local_max[lid] = max_val;
-                local_idx[lid] = max_idx;
-                sycl::group_barrier(item.get_group());
-
-                for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
-                    if (lid < stride) {
-                        const float ov = local_max[lid + stride];
-                        const int oi = local_idx[lid + stride];
-                        if (ov > local_max[lid] || (ov == local_max[lid] && oi < local_idx[lid])) {
-                            local_max[lid] = ov;
-                            local_idx[lid] = oi;
-                        }
-                    }
-                    sycl::group_barrier(item.get_group());
-                }
-
-                if (lid == 0) {
-                    partial_vals[gid] = local_max[0];
-                    partial_ids[gid] = local_idx[0];
-                }
-            });
-    });
-
-    // Pass 2: 1 WG of 64 threads per row reduces the 64 partial winners.
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> local_max(sycl::range<1>(kGroups), cgh);
-        sycl::local_accessor<int, 1> local_idx(sycl::range<1>(kGroups), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(rows) * kGroups, kGroups),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int row = static_cast<int>(item.get_group(0));
-                const int lid = static_cast<int>(item.get_local_id(0));
-                const int off = row * kGroups + lid;
-                local_max[lid] = partial_vals[off];
-                local_idx[lid] = partial_ids[off];
-                sycl::group_barrier(item.get_group());
-
-                for (int stride = kGroups / 2; stride > 0; stride >>= 1) {
-                    if (lid < stride) {
-                        const float ov = local_max[lid + stride];
-                        const int oi = local_idx[lid + stride];
-                        if (ov > local_max[lid] || (ov == local_max[lid] && oi < local_idx[lid])) {
-                            local_max[lid] = ov;
-                            local_idx[lid] = oi;
-                        }
-                    }
-                    sycl::group_barrier(item.get_group());
-                }
-
-                if (lid == 0) {
-                    d_results[row] = (local_idx[0] == std::numeric_limits<int>::max()) ? 0 : local_idx[0];
-                }
-            });
-    });
-}
-
-} // namespace
 
 void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result) {
     int cached_id = 0;
@@ -467,21 +310,15 @@ void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result) {
         const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
         const auto out_v = aurex::TensorView::make_1d(d_result, 1, aurex::DType::I32);
         aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
-        return;
     }
-    argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
 }
 
 void argmax_rows(Context& ctx, Tensor& logits, int vocab_size, int rows, int* d_results) {
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
-    if (rows == 1 && vocab_size > 0 && d_results) {
-        const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
-        const auto out_v = aurex::TensorView::make_1d(d_results, 1, aurex::DType::I32);
-        aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
-        return;
-    }
-    argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, rows, d_results);
+    if (rows <= 0 || vocab_size <= 0 || !d_results) return;
+    const auto logits_v = aurex::TensorView::make_2d(logits.data(), rows, vocab_size, aurex::DType::BF16);
+    aurex::argmax_rows_bf16(ctx.aurex(), logits_v, d_results, rows, vocab_size);
 }
 
 int argmax(Context& ctx, Tensor& logits, int vocab_size) {
@@ -489,16 +326,13 @@ int argmax(Context& ctx, Tensor& logits, int vocab_size) {
     if (ctx.consume_precomputed_argmax(logits.data(), vocab_size, &cached_id)) {
         return cached_id;
     }
+    if (vocab_size <= 0) return 0;
     int* d_result = static_cast<int*>(ctx.alloc_device(sizeof(int)));
     int h_result = 0;
     try {
-        if (vocab_size > 0) {
-            const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
-            const auto out_v = aurex::TensorView::make_1d(d_result, 1, aurex::DType::I32);
-            aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
-        } else {
-            argmax_rows_impl(ctx, static_cast<const bf16*>(logits.data()), vocab_size, 1, d_result);
-        }
+        const auto logits_v = aurex::TensorView::make_1d(logits.data(), vocab_size, aurex::DType::BF16);
+        const auto out_v = aurex::TensorView::make_1d(d_result, 1, aurex::DType::I32);
+        aurex::argmax_bf16(ctx.aurex(), logits_v, out_v);
         ctx.memcpy_d2h(&h_result, d_result, sizeof(int));
     } catch (...) {
         try { ctx.synchronize(); } catch (...) {}
@@ -512,7 +346,6 @@ int argmax(Context& ctx, Tensor& logits, int vocab_size) {
 // ============================================================
 // Top-k Sampling (CPU 端)
 // ============================================================
-
 int topk_sample(Context& ctx, Tensor& logits, int vocab_size,
                  float temperature, int top_k) {
     auto& host_ws = ctx.workspace<HostSamplingWorkspace>();

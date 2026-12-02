@@ -139,16 +139,11 @@ void upsample_nearest(Context& ctx, const Tensor& input, Tensor& output) {
     if (out_h != in_h * 2 || out_w != in_w * 2 || output.shape(1) != input.shape(1)) {
         throw std::runtime_error("YOLO26 nearest upsample shape mismatch");
     }
-    const f16* src = static_cast<const f16*>(input.data());
-    f16* dst = output.data_as<f16>();
-    const size_t total = static_cast<size_t>(channels) * out_h * out_w;
-    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> index) {
-        const size_t i = index[0];
-        const int x = static_cast<int>(i % out_w);
-        const int y = static_cast<int>((i / out_w) % out_h);
-        const int c = static_cast<int>(i / (static_cast<size_t>(out_w) * out_h));
-        dst[i] = src[(static_cast<size_t>(c) * in_h + y / 2) * in_w + x / 2];
-    });
+    const auto in_v = aurex::TensorView::make_4d(
+        const_cast<void*>(input.data()), 1, channels, in_h, in_w, aurex::DType::F16);
+    const auto out_v = aurex::TensorView::make_4d(
+        output.data(), 1, channels, out_h, out_w, aurex::DType::F16);
+    aurex::resample2d_f16(ctx.aurex(), in_v, out_v, aurex::ResampleMode::Nearest, false);
 }
 
 class ConvLayer {

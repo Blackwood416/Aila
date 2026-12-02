@@ -855,155 +855,26 @@ void Bnb4BitLinear::dequantize_weight(Context& ctx, Tensor& weight_bf16_view) {
 
 namespace {
 
-template <typename ScaleT>
-void dequantize_weight_rows_typed(Context& ctx,
-                                  const uint8_t* packed_ptr,
-                                  const float* quant_map_ptr,
-                                  const ScaleT* absmax_ptr,
-                                  bf16* out_ptr,
-                                  int64_t total_values,
-                                  int64_t in_features,
-                                  int blocksize,
-                                  int row_offset,
-                                  int row_count) {
-    const int64_t row_bytes = in_features / 2;
-    const int64_t start_byte = static_cast<int64_t>(row_offset) * row_bytes;
-    const int64_t tile_bytes = static_cast<int64_t>(row_count) * row_bytes;
-    const int64_t base_flat = static_cast<int64_t>(row_offset) * in_features;
-    const int64_t out_stride = static_cast<int64_t>(row_count);
-
-    // Coalesced 16(N) x 32(K) SLM-transpose NF4 dequantization:
-    //   - Phase 1: 16 lanes read 16 contiguous packed bytes (32 K elems) per row (100% coalesced load)
-    //   - Phase 2: 16 lanes write 16 contiguous BF16 outputs along N per K row (100% coalesced store)
-    if ((row_count % 16 == 0) && (in_features % 32 == 0) &&
-        (blocksize >= 32) && (blocksize % 32 == 0)) {
-        const size_t tiles_n = static_cast<size_t>(row_count / 16);
-        const size_t tiles_k = static_cast<size_t>(in_features / 32);
-        const size_t total_tiles = tiles_n * tiles_k;
-        const size_t wg = 256;
-        const size_t global = total_tiles * wg;
-        const uint8_t* tile_packed_base = packed_ptr + start_byte;
-        const int64_t blocks_per_row = in_features / blocksize;
-        const ScaleT* tile_absmax_base = absmax_ptr + static_cast<int64_t>(row_offset) * blocks_per_row;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
-            // [32][17] padded transpose buffer avoids 16-way SLM bank conflicts.
-            sycl::local_accessor<bf16, 1> tile_slm(sycl::range<1>(32 * 17), cgh);
-            cgh.parallel_for(
-                sycl::nd_range<1>(global, wg),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const size_t lid = item.get_local_id(0);
-                    if (lid < 16) qmap_slm[lid] = quant_map_ptr[lid];
-                    sycl::group_barrier(item.get_group());
-
-                    const size_t tile_id = item.get_group(0);
-                    const size_t tn_idx = tile_id / tiles_k;
-                    const size_t tk_idx = tile_id % tiles_k;
-                    const int64_t n_base = static_cast<int64_t>(tn_idx) * 16;
-                    const int64_t k_base = static_cast<int64_t>(tk_idx) * 32;
-
-                    const int64_t ty = static_cast<int64_t>(lid >> 4); // 0..15
-                    const int64_t tx = static_cast<int64_t>(lid & 15); // 0..15
-
-                    const uint8_t packed =
-                        tile_packed_base[(n_base + ty) * row_bytes + (k_base >> 1) + tx];
-                    const float am = static_cast<float>(
-                        tile_absmax_base[(n_base + ty) * blocks_per_row + (k_base / blocksize)]);
-                    tile_slm[(2 * tx) * 17 + ty] = bf16(qmap_slm[(packed >> 4) & 0x0Fu] * am);
-                    tile_slm[(2 * tx + 1) * 17 + ty] = bf16(qmap_slm[packed & 0x0Fu] * am);
-
-                    sycl::group_barrier(item.get_group());
-
-                    out_ptr[(k_base + ty) * out_stride + (n_base + tx)] =
-                        tile_slm[ty * 17 + tx];
-                    out_ptr[(k_base + 16 + ty) * out_stride + (n_base + tx)] =
-                        tile_slm[(16 + ty) * 17 + tx];
-                });
-        });
-        return;
-    }
-
-    if ((in_features % 8 == 0) && (tile_bytes % 4 == 0) &&
-        (blocksize >= 8) && (blocksize % 8 == 0)) {
-        const size_t words = static_cast<size_t>(tile_bytes / 4);
-        const uint32_t* tile_packed_u32 = reinterpret_cast<const uint32_t*>(packed_ptr + start_byte);
-        const size_t wg = 256;
-        const size_t global = ((words + wg - 1) / wg) * wg;
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> qmap_slm(sycl::range<1>(16), cgh);
-            cgh.parallel_for(
-                sycl::nd_range<1>(global, wg),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    const size_t lid = item.get_local_id(0);
-                    if (lid < 16) qmap_slm[lid] = quant_map_ptr[lid];
-                    sycl::group_barrier(item.get_group());
-                    const size_t w = item.get_global_id(0);
-                    if (w >= words) return;
-                    const uint32_t u = tile_packed_u32[w];
-                    const int64_t local_flat0 = static_cast<int64_t>(w) * 8;
-                    const int64_t local_row = local_flat0 / in_features;
-                    const int64_t col0 = local_flat0 % in_features;
-                    const float am = static_cast<float>(absmax_ptr[(base_flat + local_flat0) / blocksize]);
-                    int64_t out_idx = col0 * out_stride + local_row;
-                    #pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint8_t byte = static_cast<uint8_t>((u >> (b * 8)) & 0xFFu);
-                        out_ptr[out_idx] = bf16(qmap_slm[(byte >> 4) & 0x0Fu] * am);
-                        out_idx += out_stride;
-                        out_ptr[out_idx] = bf16(qmap_slm[byte & 0x0Fu] * am);
-                        out_idx += out_stride;
-                    }
-                });
-        });
-        return;
-    }
-
-    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(tile_bytes)), [=](sycl::id<1> idx) {
-        const int64_t byte_index = start_byte + static_cast<int64_t>(idx[0]);
-        const uint8_t packed = packed_ptr[byte_index];
-        const uint8_t hi = static_cast<uint8_t>((packed >> 4) & 0x0F);
-        const uint8_t lo = static_cast<uint8_t>(packed & 0x0F);
-
-        const int64_t flat0 = byte_index * 2;
-        if (flat0 < total_values) {
-            const int64_t row = flat0 / in_features - row_offset;
-            const int64_t col = flat0 % in_features;
-            const int64_t out_index = col * out_stride + row;
-            out_ptr[out_index] = bf16(quant_map_ptr[hi] * static_cast<float>(absmax_ptr[flat0 / blocksize]));
-        }
-
-        const int64_t flat1 = flat0 + 1;
-        if (flat1 < total_values) {
-            const int64_t row = flat1 / in_features - row_offset;
-            const int64_t col = flat1 % in_features;
-            const int64_t out_index = col * out_stride + row;
-            out_ptr[out_index] = bf16(quant_map_ptr[lo] * static_cast<float>(absmax_ptr[flat1 / blocksize]));
-        }
-    });
-}
-
 } // namespace
 
 void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_view,
                                            int row_offset, int row_count) {
     if (row_count <= 0) return;
     const uint8_t* packed_ptr = static_cast<const uint8_t*>(weight_.packed_weight->data());
-    const float* quant_map_ptr = static_cast<const float*>(weight_.quant_map->data());
+    const float* quant_map_ptr = is_standard_nf4_qmap_
+        ? nullptr
+        : static_cast<const float*>(weight_.quant_map->data());
     bf16* out_ptr = static_cast<bf16*>(weight_bf16_view.data());
-    const int64_t total_values = weight_.logical_numel();
-    const int64_t in_features = weight_.logical_in_features();
+    const int in_features = static_cast<int>(weight_.logical_in_features());
     const int blocksize = weight_.quant_state.blocksize;
-    if (absmax_bf16_.valid()) {
-        dequantize_weight_rows_typed<bf16>(
-            ctx, packed_ptr, quant_map_ptr, absmax_bf16_.data_as<bf16>(), out_ptr,
-            total_values, in_features, blocksize, row_offset, row_count);
-    } else {
-        dequantize_weight_rows_typed<float>(
-            ctx, packed_ptr, quant_map_ptr, absmax_f32_.data_as<float>(), out_ptr,
-            total_values, in_features, blocksize, row_offset, row_count);
-    }
+    const bool use_bf16 = absmax_bf16_.valid();
+    aurex::dequant_nf4_bf16(
+        ctx.aurex(), packed_ptr,
+        use_bf16 ? absmax_bf16_.data() : absmax_f32_.data(),
+        use_bf16 ? aurex::DType::BF16 : aurex::DType::F32,
+        out_ptr, row_offset, row_count, in_features, blocksize,
+        /*transpose_out=*/true, quant_map_ptr);
 }
-
 bool Bnb4BitLinear::SupportsDecodeQ8() const {
     if (in_features_ <= 0 || in_features_ % 64 || out_features_ <= 0 || out_features_ % 16 ||
         weight_.quant_state.blocksize != 64 || weight_.quant_state.quant_type != "nf4" ||

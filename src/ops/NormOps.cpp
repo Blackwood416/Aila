@@ -32,58 +32,10 @@ void rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& weight,
 
 void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
                          Tensor& output, int seq_len, int hidden_size) {
-    bf16* in_ptr = static_cast<bf16*>(input.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-
-    constexpr int wg_size = 256;
-    if (seq_len == 1) {
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(wg_size, wg_size),
-                [=](sycl::nd_item<1> item) {
-                    const int lid = item.get_local_id(0);
-                    float local_sum_sq = 0.0f;
-                    for (int h = lid; h < hidden_size; h += wg_size) {
-                        const float val = static_cast<float>(in_ptr[h]);
-                        local_sum_sq += val * val;
-                    }
-                    const float group_sum = sycl::reduce_over_group(
-                        item.get_group(), local_sum_sq, sycl::plus<float>());
-                    const float inv_rms =
-                        sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-                    for (int h = lid; h < hidden_size; h += wg_size) {
-                        out_ptr[h] = bf16(static_cast<float>(in_ptr[h]) * inv_rms);
-                    }
-                });
-        });
-        return;
-    }
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> row_cache(sycl::range<1>(hidden_size), cgh);
-        cgh.parallel_for(sycl::nd_range<1>(seq_len * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                const int row = item.get_group(0);
-                const int lid = item.get_local_id(0);
-                const int wg = item.get_local_range(0);
-
-                float local_sum_sq = 0.0f;
-                for (int h = lid; h < hidden_size; h += wg) {
-                    const float val = static_cast<float>(in_ptr[row * hidden_size + h]);
-                    row_cache[h] = val;
-                    local_sum_sq += val * val;
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                const float group_sum = sycl::reduce_over_group(
-                    item.get_group(), local_sum_sq, sycl::plus<float>());
-                const float inv_rms =
-                    sycl::rsqrt(group_sum / static_cast<float>(hidden_size) + eps);
-
-                for (int h = lid; h < hidden_size; h += wg) {
-                    out_ptr[row * hidden_size + h] = bf16(row_cache[h] * inv_rms);
-                }
-            });
-    });
+    if (seq_len <= 0 || hidden_size <= 0) return;
+    const auto xv = aurex::TensorView::make_2d(input.data(), seq_len, hidden_size, aurex::DType::BF16);
+    const auto ov = aurex::TensorView::make_2d(output.data(), seq_len, hidden_size, aurex::DType::BF16);
+    aurex::rms_norm_unweighted_bf16(ctx.aurex(), xv, ov, eps);
 }
 
 void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
@@ -199,48 +151,13 @@ void fused_add_rms_norm_decode_rows(Context& ctx, Tensor& input, Tensor& residua
 
 void head_rms_norm(Context& ctx, Tensor& x, Tensor& weight,
                     float eps, int seq_len, int num_heads, int head_dim) {
-    bf16* x_ptr = static_cast<bf16*>(x.data());
-    bf16* w_bf16_ptr = nullptr;
-    float* w_f32_ptr = nullptr;
-    if (weight.dtype() == aila::DType::f32) {
-        w_f32_ptr = static_cast<float*>(weight.data());
-    } else {
-        w_bf16_ptr = static_cast<bf16*>(weight.data());
-    }
-
-    int wg_size = (head_dim > 128 ? 256 : 128);
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> local_sum(sycl::range<1>(wg_size), cgh);
-
-        cgh.parallel_for(sycl::nd_range<1>(seq_len * num_heads * wg_size, wg_size),
-            [=](sycl::nd_item<1> item) {
-                int group_idx = item.get_group(0);
-                int lid = item.get_local_id(0);
-                int base = group_idx * head_dim;
-
-                float sum_sq = 0.0f;
-                for (int d = lid; d < head_dim; d += wg_size) {
-                    float val = static_cast<float>(x_ptr[base + d]);
-                    sum_sq += val * val;
-                }
-                local_sum[lid] = sum_sq;
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
-                    if (lid < stride) local_sum[lid] += local_sum[lid + stride];
-                    item.barrier(sycl::access::fence_space::local_space);
-                }
-
-                float rms = sycl::sqrt(local_sum[0] / static_cast<float>(head_dim) + eps);
-
-                for (int d = lid; d < head_dim; d += wg_size) {
-                    float val = static_cast<float>(x_ptr[base + d]);
-                    float w = w_f32_ptr ? w_f32_ptr[d] : static_cast<float>(w_bf16_ptr[d]);
-                    x_ptr[base + d] = bf16(val / rms * w);
-                }
-            });
-    });
+    if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    const int total_heads = seq_len * num_heads;
+    const auto xv = aurex::TensorView::make_2d(x.data(), total_heads, head_dim, aurex::DType::BF16);
+    const auto wv = aurex::TensorView::make_1d(
+        weight.data(), head_dim,
+        weight.dtype() == aila::DType::f32 ? aurex::DType::F32 : aurex::DType::BF16);
+    aurex::head_rms_norm_bf16(ctx.aurex(), xv, wv, eps, total_heads, head_dim);
 }
 
 void fused_head_rms_norm_rope_qkv(

@@ -1,5 +1,6 @@
 #include "GatedDeltaNetOps.hpp"
 #include "utils/EnvUtils.hpp"
+#include <aurex/aurex.hpp>
 
 namespace ops {
 
@@ -515,12 +516,6 @@ void run_linear_delta_decode_gpu(
 
 namespace {
 
-struct DeltaNetRowStateArgs {
-    float* state_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-    float* conv_state_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-    int conv_head[4] = {0, 0, 0, 0};
-};
-
 template <GateActivation Act>
 void run_linear_delta_decode_rows_gpu_impl(
     Context& ctx,
@@ -557,202 +552,21 @@ void run_linear_delta_decode_rows_gpu_impl(
     if (row_count > 1 && row_count <= 4 && !any_device_head &&
         supports_linear_delta_gqa_fastpath(q_heads, num_heads, head_k_dim, head_v_dim, kernel, conv_rows,
                                            allow_grouped_fastpath)) {
-        constexpr int head_dim = 128;
-        constexpr int head_wg = 128;
-        const bool grouped_heads = num_heads > q_heads;
-        const bf16* conv_w_ptr = weights.conv_weight;
-        const float* norm_w_ptr = weights.norm_weight;
-        const float* a_log_ptr = weights.a_log;
-        const bf16* dt_bias_ptr = weights.dt_bias;
-
-        DeltaNetRowStateArgs row_args{};
+        aurex::GdnDecodeRowState row_states[4]{};
         for (int r = 0; r < row_count; ++r) {
-            row_args.state_ptr[r] = states[r]->state;
-            row_args.conv_state_ptr[r] = states[r]->conv_state;
-            row_args.conv_head[r] = (conv_rows > 0) ? (states[r]->conv_head % conv_rows) : 0;
+            row_states[r].state = states[r]->state;
+            row_states[r].conv_state = states[r]->conv_state;
+            row_states[r].conv_head = (conv_rows > 0) ? (states[r]->conv_head % conv_rows) : 0;
         }
-
-        ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> q_local(sycl::range<1>(head_dim), cgh);
-            sycl::local_accessor<float, 1> k_local(sycl::range<1>(head_dim), cgh);
-            sycl::local_accessor<float, 1> out_local(sycl::range<1>(head_dim), cgh);
-            sycl::local_accessor<float, 1> head_params(sycl::range<1>(2), cgh);
-
-            cgh.parallel_for(
-                sycl::nd_range<1>(
-                    sycl::range<1>(static_cast<size_t>(row_count) * num_heads * head_wg),
-                    sycl::range<1>(head_wg)),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                    auto softplus_dev = [](float x) {
-                        if (x > 20.0f) return x;
-                        if (x < -20.0f) return sycl::native::exp(x);
-                        return sycl::log1p(sycl::native::exp(x));
-                    };
-                    auto silu_dev = [](float x) {
-                        return x / (1.0f + sycl::native::exp(-x));
-                    };
-                    auto sigmoid_dev = [](float x) {
-                        return 1.0f / (1.0f + sycl::native::exp(-x));
-                    };
-
-                    const int group = static_cast<int>(item.get_group(0));
-                    const int seq = group / num_heads;
-                    const int hv = group % num_heads;
-                    const int hk = linear_delta_key_head_for_value_head(hv, q_heads, num_heads);
-                    const bool write_shared_qk = linear_delta_is_group_leader(hv, q_heads, num_heads);
-                    const int lid = static_cast<int>(item.get_local_id(0));
-
-                    const bf16* fused = fused_linear_all_ptr + static_cast<size_t>(seq) * all_dim;
-                    const bf16* qkv_ptr = fused;
-                    const bf16* z_ptr = fused + qkv_dim;
-                    const bf16* a_ptr = z_ptr + z_dim;
-                    const bf16* b_ptr = a_ptr + num_heads;
-                    bf16* out_ptr = out_base_ptr + static_cast<size_t>(seq) * kv_dim;
-                    float* state_ptr = row_args.state_ptr[seq];
-                    float* conv_state_ptr = row_args.conv_state_ptr[seq];
-                    const int local_conv_head = row_args.conv_head[seq];
-
-                    const int row0 = local_conv_head;
-                    const int row1 = (local_conv_head + 1) % conv_rows;
-                    const int row2 = (local_conv_head + 2) % conv_rows;
-                    const int q_base = hk * head_dim;
-                    const int k_base = q_dim + hk * head_dim;
-                    const int v_base = q_dim + q_dim + hv * head_dim;
-                    const int z_base = hv * head_dim;
-                    float* S = state_ptr + static_cast<size_t>(hv) * head_dim * head_dim;
-                    float v_reg = 0.0f;
-                    float z_reg = 0.0f;
-
-                    if (lid < head_dim) {
-                        auto conv_channel = [&](int channel) {
-                            const size_t state0 = static_cast<size_t>(row0) * qkv_dim + channel;
-                            const size_t state1 = static_cast<size_t>(row1) * qkv_dim + channel;
-                            const size_t state2 = static_cast<size_t>(row2) * qkv_dim + channel;
-                            const bf16* w = conv_w_ptr + static_cast<size_t>(channel) * kernel;
-                            float v = conv_state_ptr[state0] * static_cast<float>(w[0]) +
-                                      conv_state_ptr[state1] * static_cast<float>(w[1]) +
-                                      conv_state_ptr[state2] * static_cast<float>(w[2]) +
-                                      static_cast<float>(qkv_ptr[channel]) * static_cast<float>(w[3]);
-                            return silu_dev(v);
-                        };
-
-                        q_local[lid] = conv_channel(q_base + lid);
-                        k_local[lid] = conv_channel(k_base + lid);
-                        v_reg = conv_channel(v_base + lid);
-                        z_reg = static_cast<float>(z_ptr[z_base + lid]);
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    if (!grouped_heads && lid < head_dim) {
-                        size_t dst = static_cast<size_t>(local_conv_head) * qkv_dim;
-                        if (write_shared_qk) {
-                            conv_state_ptr[dst + q_base + lid] = static_cast<float>(qkv_ptr[q_base + lid]);
-                            conv_state_ptr[dst + k_base + lid] = static_cast<float>(qkv_ptr[k_base + lid]);
-                        }
-                        conv_state_ptr[dst + v_base + lid] = static_cast<float>(qkv_ptr[v_base + lid]);
-                    }
-
-                    float q_sq = (lid < head_dim) ? (q_local[lid] * q_local[lid]) : 0.0f;
-                    float k_sq = (lid < head_dim) ? (k_local[lid] * k_local[lid]) : 0.0f;
-                    q_sq = sycl::reduce_over_group(item.get_group(), q_sq, sycl::plus<float>());
-                    k_sq = sycl::reduce_over_group(item.get_group(), k_sq, sycl::plus<float>());
-                    float q_scale = 1.0f / sycl::sqrt(q_sq + eps);
-                    float k_scale = 1.0f / sycl::sqrt(k_sq + eps);
-
-                    if (lid < head_dim) {
-                        q_local[lid] *= q_scale;
-                        k_local[lid] *= k_scale;
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    if (lid == 0) {
-                        float beta = 1.0f / (1.0f + sycl::native::exp(-static_cast<float>(b_ptr[hv])));
-                        float alpha = static_cast<float>(a_ptr[hv]);
-                        float g_pre = softplus_dev(alpha + static_cast<float>(dt_bias_ptr[hv]))
-                                    * (-sycl::native::exp(a_log_ptr[hv]));
-                        head_params[0] = beta;
-                        head_params[1] = sycl::native::exp(g_pre);
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    float beta = head_params[0];
-                    float decay = head_params[1];
-
-                    if (lid < head_dim) {
-                        const int dv = lid;
-                        // Re-read S from L1/L2 in pass 2 instead of holding a
-                        // 128-float private array per lane (which spills heavily
-                        // to scratch memory when 4*32=128 WGs run concurrently).
-                        float acc = 0.0f;
-                        for (int j = 0; j < head_dim; j += 8) {
-                            const size_t b = static_cast<size_t>(j) * head_dim + dv;
-                            acc += S[b + 0 * head_dim] * decay * k_local[j + 0] +
-                                   S[b + 1 * head_dim] * decay * k_local[j + 1] +
-                                   S[b + 2 * head_dim] * decay * k_local[j + 2] +
-                                   S[b + 3 * head_dim] * decay * k_local[j + 3] +
-                                   S[b + 4 * head_dim] * decay * k_local[j + 4] +
-                                   S[b + 5 * head_dim] * decay * k_local[j + 5] +
-                                   S[b + 6 * head_dim] * decay * k_local[j + 6] +
-                                   S[b + 7 * head_dim] * decay * k_local[j + 7];
-                        }
-
-                        float dval = (v_reg - acc) * beta;
-                        float out = 0.0f;
-                        for (int j = 0; j < head_dim; j += 8) {
-                            const size_t b = static_cast<size_t>(j) * head_dim + dv;
-                            float sv0 = S[b + 0 * head_dim] * decay + k_local[j + 0] * dval;
-                            float sv1 = S[b + 1 * head_dim] * decay + k_local[j + 1] * dval;
-                            float sv2 = S[b + 2 * head_dim] * decay + k_local[j + 2] * dval;
-                            float sv3 = S[b + 3 * head_dim] * decay + k_local[j + 3] * dval;
-                            float sv4 = S[b + 4 * head_dim] * decay + k_local[j + 4] * dval;
-                            float sv5 = S[b + 5 * head_dim] * decay + k_local[j + 5] * dval;
-                            float sv6 = S[b + 6 * head_dim] * decay + k_local[j + 6] * dval;
-                            float sv7 = S[b + 7 * head_dim] * decay + k_local[j + 7] * dval;
-                            S[b + 0 * head_dim] = sv0;
-                            S[b + 1 * head_dim] = sv1;
-                            S[b + 2 * head_dim] = sv2;
-                            S[b + 3 * head_dim] = sv3;
-                            S[b + 4 * head_dim] = sv4;
-                            S[b + 5 * head_dim] = sv5;
-                            S[b + 6 * head_dim] = sv6;
-                            S[b + 7 * head_dim] = sv7;
-                            out += sv0 * q_local[j + 0] + sv1 * q_local[j + 1] +
-                                   sv2 * q_local[j + 2] + sv3 * q_local[j + 3] +
-                                   sv4 * q_local[j + 4] + sv5 * q_local[j + 5] +
-                                   sv6 * q_local[j + 6] + sv7 * q_local[j + 7];
-                        }
-                        out_local[dv] = out * scale;
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    float out_sq = (lid < head_dim) ? (out_local[lid] * out_local[lid]) : 0.0f;
-                    out_sq = sycl::reduce_over_group(item.get_group(), out_sq, sycl::plus<float>());
-                    float out_scale = 1.0f / sycl::sqrt(out_sq / static_cast<float>(head_dim) + eps);
-
-                    if (lid < head_dim) {
-                        float n = out_local[lid] * out_scale * norm_w_ptr[lid];
-                        float gate_val = (Act == GateActivation::Silu) ? silu_dev(z_reg) : sigmoid_dev(z_reg);
-                        out_ptr[hv * head_dim + lid] = bf16(n * gate_val);
-                    }
-                });
-        });
-
-        if (grouped_heads) {
-            ctx.queue().parallel_for(
-                sycl::range<1>(static_cast<size_t>(row_count) * static_cast<size_t>(qkv_dim)),
-                [=](sycl::id<1> index) {
-                    const int seq = static_cast<int>(index[0] / static_cast<size_t>(qkv_dim));
-                    const size_t channel = index[0] % static_cast<size_t>(qkv_dim);
-                    const int row = row_args.conv_head[seq];
-                    const bf16* src = fused_linear_all_ptr + static_cast<size_t>(seq) * all_dim;
-                    row_args.conv_state_ptr[seq][static_cast<size_t>(row) * qkv_dim + channel] =
-                        static_cast<float>(src[channel]);
-                });
-        }
+        aurex::gdn_decode_rows_esimd_bf16(
+            ctx.aurex(), fused_linear_all_ptr,
+            weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+            row_states, out_base_ptr, row_count, q_heads, num_heads, eps, scale,
+            Act == GateActivation::Sigmoid, /*commit_history=*/true);
         for (int r = 0; r < row_count; ++r) {
             states[r]->device_state_dirty = true;
             if (conv_rows > 0) {
-                states[r]->conv_head = (row_args.conv_head[r] + 1) % conv_rows;
+                states[r]->conv_head = (row_states[r].conv_head + 1) % conv_rows;
             }
         }
         return;
