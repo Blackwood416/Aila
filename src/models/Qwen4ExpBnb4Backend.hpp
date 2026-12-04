@@ -293,6 +293,11 @@ public:
         int& consecutive_no_miss_layers_for_testing() { return consecutive_no_miss_layers_; }
         Qwen4ExpPleState& ple_state_for_testing() { return ple_state_; }
         int consecutive_no_miss_layers() const { return consecutive_no_miss_layers_; }
+        bool HasVisionOrMrope() const noexcept {
+            return !embeddingOverridePositions_.empty() ||
+                   mropePosT_.valid() || mropePosH_.valid() || mropePosW_.valid() ||
+                   mropeTextPositionDelta_ != 0;
+        }
         void EnsureKvHostCapacity(Context& ctx, int requiredTokens);
 
     private:
@@ -402,6 +407,18 @@ public:
     int qsa_query_tile() const { return qsa_query_tile_; }
 
     bool supports_vision_embedding_override() const override { return true; }
+    void SetEmbeddingOverrides(Session& session,
+                               const std::vector<int>& positions,
+                               const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
+                               int hidden_size);
+    void ClearEmbeddingOverrides(Session& session);
+    void SetMropePositions(Context& ctx,
+                           Session& session,
+                           const std::vector<int>& pos_t,
+                           const std::vector<int>& pos_h,
+                           const std::vector<int>& pos_w,
+                           int text_pos_delta);
+    void ClearMropePositions(Session& session);
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
                                  int hidden_size) override;
@@ -568,10 +585,13 @@ private:
     sycl::event RunGroupedExpertsXmx(Context& ctx, int layer, int count,
         int firstUnique, int numUnique, int& actStart, const sycl::event& ready,
         sycl::event* staging_consumer_out = nullptr);
-    // Writes count embedding rows into buf_.x, from VRAM or gathered from the host mmap.
+    // Writes count embedding rows into buf_.x, from VRAM or gathered from the host mmap,
+    // applying any vision embedding overrides falling in [start_pos, start_pos + count).
     void EmbedTokens(
         Context& ctx, const int* tokenIdsDevice, int count,
-        const int* tokenIdsHost = nullptr);
+        const int* tokenIdsHost = nullptr,
+        const Session* session = nullptr,
+        int start_pos = 0);
     // bf16 Linear with raw [out, in] weight: native GEMV for one row, oneDNN otherwise.
     void DenseLinear(Context& ctx, Linear& linear, Tensor* raw_weight,
                      Tensor& input, Tensor& output, int count, int out_features, int in_features);

@@ -280,6 +280,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 |----------|------|---------|-------------|
 | `AILA_Q4E_EXPERT_CACHE_MB` | int | `0` (auto) | GPU expert slot pool budget. Auto = device memory minus static weights, session KV/recurrent state for `max_seq_len`, and `AILA_Q4E_VRAM_RESERVE_MB` (floored at 1024 MB). |
 | `AILA_Q4E_VRAM_RESERVE_MB` | int | `1400` | Headroom kept free by the auto cache size for runtime buffers, scratchpad, and display (~1.2–1.4 GB free VRAM at peak 8K prefill). |
+| `AILA_Q4E_SKIP_VISION` | bool | `false` | Skip indexing and loading `model.visual.*` weights on Qwen4Exp models (~230 MB VRAM saved for text-only serving). |
 | `AILA_Q4E_MAX_GPU_SLOTS` | int | `3456` (non-MTP + Q8 head) / `3360` (non-MTP + BF16 head) / `3072` (MTP) | Upper bound on resident GPU expert slots (`num_gpu_slots = min(max_gpu_slots, floor(expert_cache_bytes / 2534400) - 2 * staging_slots)`). |
 | `AILA_Q4E_HOST_ARENA_PINNED` | bool | `0` (false) | Allocate `Qwen4ExpHostArena` via pinned host memory instead of Windows `MEM_LARGE_PAGES`. |
 | `AILA_Q4E_LM_HEAD_Q8` | bool | `1` | Quantize the `[248320, 2560]` LM head to block-64 INT8 at load, saving 568.4 MiB of static VRAM and halving decode LM-head memory traffic. |

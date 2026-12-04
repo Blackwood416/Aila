@@ -202,7 +202,13 @@ void dump_hidden_row(Context& ctx, const std::string& path, const Tensor& hidden
 
 void Qwen4ExpBnb4Backend::EmbedTokens(
     Context& ctx, const int* tokenIdsDevice, int count,
-    const int* tokenIdsHost) {
+    const int* tokenIdsHost, const Session* session, int start_pos) {
+    const bool has_overrides =
+        session != nullptr &&
+        !session->embeddingOverridePositions_.empty() &&
+        session->embeddingOverrideHiddenSize_ == hidden_size_;
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+
     if (!embed_host_.valid()) {
         if (tokenIdsHost) {
             // The resident lookup kernel still reads packed device ids, so a
@@ -216,6 +222,31 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
                 static_cast<size_t>(count) * sizeof(int));
         }
         ops::embedding_lookup(ctx, *embed_weight_, tokenIdsDevice, count, buf_.x, hidden_size_);
+        if (has_overrides) {
+            bf16* hidden_ptr = static_cast<bf16*>(buf_.x.data());
+            const auto& positions = session->embeddingOverridePositions_;
+            const auto& values = session->embeddingOverrideValues_;
+            size_t i = 0;
+            while (i < positions.size()) {
+                const int pos = positions[i];
+                if (pos < start_pos || pos >= start_pos + count) {
+                    ++i;
+                    continue;
+                }
+                size_t run_end = i + 1;
+                while (run_end < positions.size() &&
+                       positions[run_end] == positions[run_end - 1] + 1 &&
+                       positions[run_end] < start_pos + count) {
+                    ++run_end;
+                }
+                const int local_row = pos - start_pos;
+                const size_t run_rows = run_end - i;
+                const bf16* src = values.data() + i * static_cast<size_t>(hidden_size_);
+                bf16* dst = hidden_ptr + static_cast<size_t>(local_row) * static_cast<size_t>(hidden_size_);
+                ctx.memcpy_h2d(dst, src, run_rows * row_bytes);
+                i = run_end;
+            }
+        }
         return;
     }
     if (tokenIdsHost) {
@@ -231,7 +262,6 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
             embed_host_ids_, tokenIdsDevice,
             static_cast<size_t>(count) * sizeof(int));
     }
-    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
     const int64_t rows = embed_host_.shape[0];
     for (int t = 0; t < count; ++t) {
         const int id = embed_host_ids_[t];
@@ -240,6 +270,18 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
         }
         std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
                     embed_host_.ptr + static_cast<size_t>(id) * row_bytes, row_bytes);
+    }
+    if (has_overrides) {
+        const auto& positions = session->embeddingOverridePositions_;
+        const auto& values = session->embeddingOverrideValues_;
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const int pos = positions[i];
+            if (pos < start_pos || pos >= start_pos + count) continue;
+            const int local_row = pos - start_pos;
+            const bf16* src = values.data() + i * static_cast<size_t>(hidden_size_);
+            std::memcpy(embed_host_rows_ + static_cast<size_t>(local_row) * row_bytes,
+                        src, row_bytes);
+        }
     }
     embed_h2d_event_ = ctx.memcpy_h2d_async(buf_.x.data(), embed_host_rows_,
                                             static_cast<size_t>(count) * row_bytes);
@@ -577,7 +619,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     }
 
     // 1. Embedding lookup + optional vision embedding override
-    EmbedTokens(ctx, tokenIdsDevice, count, options.host_token_ids);
+    EmbedTokens(ctx, tokenIdsDevice, count, options.host_token_ids, &session, start_pos);
 
     // P0: Early PLE prepare pipeline (pure prepare + async DMA to double-buffered staging)
     const int* ple_ids_ptr = embed_host_ids_;
@@ -614,18 +656,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             session.ple_ticket_epoch());
     }
 
-    if (!session.embeddingOverridePositions_.empty() &&
-        session.embeddingOverrideHiddenSize_ == hidden_size_) {
-        bf16* hidden_ptr = static_cast<bf16*>(buf_.x.data());
-        for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
-            int pos = session.embeddingOverridePositions_[i];
-            if (pos < start_pos || pos >= start_pos + count) continue;
-            int local_row = pos - start_pos;
-            const bf16* src = session.embeddingOverrideValues_.data() + i * static_cast<size_t>(hidden_size_);
-            bf16* dst = hidden_ptr + static_cast<size_t>(local_row) * static_cast<size_t>(hidden_size_);
-            ctx.queue().memcpy(dst, src, static_cast<size_t>(hidden_size_) * sizeof(bf16));
-        }
-    }
+    // Vision embedding overrides (if any) were already merged into buf_.x inside EmbedTokens.
 
     // Repeat embedding 4x into hidden4: [count, 4 * hidden_size_]
     const bf16* embed_ptr = static_cast<const bf16*>(buf_.x.data());

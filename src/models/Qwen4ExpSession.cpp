@@ -469,6 +469,14 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
     consecutive_b1_decode_steps_ = 0;
     session.context_->synchronize();
     session.consecutive_no_miss_layers_ = 0;
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
     for (auto& snapshot : session.snapshots_) snapshot.length = -1;
     for (size_t i = 0; i < layers_.size(); ++i) {
         auto& cache = session.layerCaches_[i];
@@ -612,23 +620,87 @@ bool Qwen4ExpBnb4Backend::PleTicketEpochMatches(
         ticket.ticket_epoch == session.ple_ticket_epoch();
 }
 
-void Qwen4ExpBnb4Backend::set_embedding_overrides(
+void Qwen4ExpBnb4Backend::SetEmbeddingOverrides(
+    Session& session,
     const std::vector<int>& positions,
     const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
     int hidden_size) {
-    if (!defaultSession_) return;
-    auto& session = *defaultSession_;
+    ValidateSession(session);
+    if (positions.empty() || hidden_size <= 0 ||
+        embeddings.size() != positions.size() * static_cast<size_t>(hidden_size)) {
+        ClearEmbeddingOverrides(session);
+        return;
+    }
+    if (!session.embeddingOverrideValues_.empty()) {
+        session.context_->synchronize();
+    }
     session.embeddingOverridePositions_ = positions;
     session.embeddingOverrideValues_ = embeddings;
     session.embeddingOverrideHiddenSize_ = hidden_size;
 }
 
-void Qwen4ExpBnb4Backend::clear_embedding_overrides() {
-    if (!defaultSession_) return;
-    auto& session = *defaultSession_;
+void Qwen4ExpBnb4Backend::ClearEmbeddingOverrides(Session& session) {
+    ValidateSession(session);
+    if (!session.embeddingOverrideValues_.empty()) {
+        session.context_->synchronize();
+    }
     session.embeddingOverridePositions_.clear();
     session.embeddingOverrideValues_.clear();
     session.embeddingOverrideHiddenSize_ = 0;
+}
+
+void Qwen4ExpBnb4Backend::SetMropePositions(
+    Context& ctx,
+    Session& session,
+    const std::vector<int>& pos_t,
+    const std::vector<int>& pos_h,
+    const std::vector<int>& pos_w,
+    int text_pos_delta) {
+    ValidateSession(session);
+    if (pos_t.empty() || pos_h.empty() || pos_w.empty() ||
+        pos_t.size() != pos_h.size() || pos_t.size() != pos_w.size()) {
+        ClearMropePositions(session);
+        return;
+    }
+    Tensor newT = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, aila::DType::s32);
+    Tensor newH = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, aila::DType::s32);
+    Tensor newW = Tensor::allocate(ctx, {static_cast<int64_t>(pos_w.size())}, aila::DType::s32);
+    ctx.memcpy_h2d(newT.data(), pos_t.data(), pos_t.size() * sizeof(int));
+    ctx.memcpy_h2d(newH.data(), pos_h.data(), pos_h.size() * sizeof(int));
+    ctx.memcpy_h2d(newW.data(), pos_w.data(), pos_w.size() * sizeof(int));
+    session.mropePosT_ = std::move(newT);
+    session.mropePosH_ = std::move(newH);
+    session.mropePosW_ = std::move(newW);
+    session.mropePromptLength_ = static_cast<int>(pos_t.size());
+    session.mropeTextPositionDelta_ = text_pos_delta;
+}
+
+void Qwen4ExpBnb4Backend::ClearMropePositions(Session& session) {
+    ValidateSession(session);
+    if (session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
+        session.context_->synchronize();
+    }
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
+}
+
+void Qwen4ExpBnb4Backend::set_embedding_overrides(
+    const std::vector<int>& positions,
+    const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
+    int hidden_size) {
+    if (!defaultSession_) {
+        if (!context_) return;
+        DefaultSession(*context_);
+    }
+    SetEmbeddingOverrides(*defaultSession_, positions, embeddings, hidden_size);
+}
+
+void Qwen4ExpBnb4Backend::clear_embedding_overrides() {
+    if (!defaultSession_) return;
+    ClearEmbeddingOverrides(*defaultSession_);
 }
 
 void Qwen4ExpBnb4Backend::set_mrope_positions(
@@ -637,28 +709,10 @@ void Qwen4ExpBnb4Backend::set_mrope_positions(
     const std::vector<int>& pos_h,
     const std::vector<int>& pos_w,
     int text_pos_delta) {
-    auto& session = DefaultSession(ctx);
-    if (pos_t.empty() || pos_h.empty() || pos_w.empty() ||
-        pos_t.size() != pos_h.size() || pos_t.size() != pos_w.size()) {
-        clear_mrope_positions();
-        return;
-    }
-    session.mropePosT_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_t.size())}, aila::DType::s32);
-    session.mropePosH_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_h.size())}, aila::DType::s32);
-    session.mropePosW_ = Tensor::allocate(ctx, {static_cast<int64_t>(pos_w.size())}, aila::DType::s32);
-    ctx.memcpy_h2d(session.mropePosT_.data(), pos_t.data(), pos_t.size() * sizeof(int));
-    ctx.memcpy_h2d(session.mropePosH_.data(), pos_h.data(), pos_h.size() * sizeof(int));
-    ctx.memcpy_h2d(session.mropePosW_.data(), pos_w.data(), pos_w.size() * sizeof(int));
-    session.mropePromptLength_ = static_cast<int>(pos_t.size());
-    session.mropeTextPositionDelta_ = text_pos_delta;
+    SetMropePositions(ctx, DefaultSession(ctx), pos_t, pos_h, pos_w, text_pos_delta);
 }
 
 void Qwen4ExpBnb4Backend::clear_mrope_positions() {
     if (!defaultSession_) return;
-    auto& session = *defaultSession_;
-    session.mropePosT_ = Tensor();
-    session.mropePosH_ = Tensor();
-    session.mropePosW_ = Tensor();
-    session.mropePromptLength_ = 0;
-    session.mropeTextPositionDelta_ = 0;
+    ClearMropePositions(*defaultSession_);
 }

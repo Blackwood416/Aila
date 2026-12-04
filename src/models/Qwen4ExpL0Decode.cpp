@@ -455,7 +455,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         !options.need_logits || options.checkpoint_after > 0 ||
         decodeHcReferenceForTest_ || gpuNf4Q8ReferenceForTest_ ||
         component_profile_active_for_test_ || resident_probe_ != nullptr ||
-        !session.embeddingOverridePositions_.empty() || session.mropePosT_.valid() ||
+        session.HasVisionOrMrope() ||
         session.graph_gdn_state_enabled_ || !adaptive_cache_.IsAllocated() ||
         host_arena_.NumLayers() <= 0 || !lmHeadQ8Enabled_ || !embed_host_.valid()) {
         return false;

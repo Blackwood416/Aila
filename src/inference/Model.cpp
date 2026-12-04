@@ -235,6 +235,7 @@ public:
             std::lock_guard<std::mutex> lock(device.mutex);
             device.CheckUsable();
             if (!model->mtp || !mtpState->valid || mtpState->length != cache->CurrentLength() ||
+                cache->HasVisionOrMrope() ||
                 cache->CurrentLength() < 1 || cache->CurrentLength() + 2 > model->mtp->Capacity()) return std::nullopt;
             try {
                 const int effWidth = maxWidth > 0
@@ -270,7 +271,8 @@ public:
     }
 
     VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
-        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend> &&
+                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             (void)imagePaths;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
@@ -339,7 +341,8 @@ public:
     }
 
     void ApplyVisionPrompt(const std::vector<int>& promptIds) override {
-        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend> &&
+                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             (void)promptIds;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
@@ -433,6 +436,9 @@ public:
                 ModelBackend().SetEmbeddingOverrides(*cache, imagePositions,
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
                 ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    if (mtpState) mtpState->valid = false;
+                }
             } catch (const aila::memory::AllocationLimitExceeded& error) {
                 ModelBackend().ClearEmbeddingOverrides(*cache);
                 ModelBackend().ClearMropePositions(*cache);
@@ -1138,10 +1144,48 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         // Q4E and Qwen3.5 Hybrid load via mmap lazy index so unused tensors
         // (e.g. mtp.*, optional visual.*, or host-resident embed_tokens) never touch VRAM.
         const bool skipQ35Vision = hybrid && aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
-        const bool includeVisual = hybrid && spec.vision.enabled && !skipQ35Vision;
+        const bool skipQ4eVision = qwen4exp && aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+        const bool includeVisual =
+            (hybrid && spec.vision.enabled && !skipQ35Vision) ||
+            (qwen4exp && spec.vision.enabled && !skipQ4eVision);
         loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid)
             ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
+        // For Qwen4Exp, load the vision encoder before backend->load() so its
+        // static NF4 weights (~230 MB) are included in current_allocated_bytes()
+        // when Qwen4ExpLoader computes the expert cache budget.
+        if (qwen4exp && spec.vision.enabled && !skipQ4eVision) {
+            auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+            std::string visionErr;
+            try {
+                if (visionEnc->load(context, *loaded->weights, spec, modelDirectory, &visionErr) &&
+                    visionEnc->ready() && spec.vision.image_token_id >= 0) {
+                    loaded->visionEncoder = std::move(visionEnc);
+                    loaded->visionEnabled = true;
+                    loaded->visionImageTokenId = spec.vision.image_token_id;
+                    AILA_LOG_INFO("[LoadedModel] Qwen4Exp vision encoder ready (out_hidden=%d image_token_id=%d)",
+                                  loaded->visionEncoder->out_hidden_size(), loaded->visionImageTokenId);
+                } else {
+                    AILA_LOG_WARN("[LoadedModel] Qwen4Exp vision encoder unavailable, continuing text-only: %s",
+                                  visionErr.empty() ? "invalid vision config" : visionErr.c_str());
+                    context.synchronize();
+                    loaded->weights->erase_with_prefix("model.visual.");
+                    loaded->weights->erase_with_prefix("visual.");
+                }
+            } catch (const sycl::exception&) {
+                throw;
+            } catch (const aurex::AurexException&) {
+                throw;
+            } catch (const std::exception& visionEx) {
+                AILA_LOG_WARN("[LoadedModel] Qwen4Exp vision encoder load failed, continuing text-only: %s",
+                              visionEx.what());
+                context.synchronize();
+                loaded->weights->erase_with_prefix("model.visual.");
+                loaded->weights->erase_with_prefix("visual.");
+            }
+        } else if (qwen4exp && skipQ4eVision) {
+            AILA_LOG_INFO("[LoadedModel] Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1");
+        }
         if (denseWeights) {
             auto isTextWeight = [](const std::string& name) {
                 return name.rfind("model.language_model.", 0) == 0 ||

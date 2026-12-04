@@ -632,6 +632,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                    static_cast<int>(full_ids.size()));
         }
 
+        if ((total_vision_tokens > 0 || total_audio_tokens > 0) &&
+            backend_ && backend_->get_current_context_len() > 0) {
+            // Reset before injecting multimodal overrides/MRoPE so the subsequent
+            // truncate_kv_cache(0) does not wipe the newly staged overrides on turn 2+.
+            backend_->reset();
+            cached_ids_.clear();
+        }
+
         if (total_vision_tokens > 0) {
             if (!backend_->supports_vision_embedding_override()) {
                 set_error(EngineErrorCode::RuntimeError,
@@ -938,6 +946,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             AILA_LOG_INFO("[GenerateMessages] Full prefill: %d tokens", total_prompt_len);
         }
 
+        if (mtp_state_ && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
+            mtp_state_->valid = false;
+        }
+
         auto t_start = std::chrono::high_resolution_clock::now();
         Tensor* logits_ptr = nullptr;
         bool tokenwise_prefill = (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) &&
@@ -1051,7 +1063,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         int generated_count = 0;
         bool hit_eos = false;
         bool hit_loop_guard = false;
-        auto* q4e_mtp_backend = (model_spec_.family == ModelFamily::Qwen4Exp && mtp_ && mtp_state_)
+        auto* q4e_mtp_backend =
+            (model_spec_.family == ModelFamily::Qwen4Exp && mtp_ && mtp_state_ &&
+             total_vision_tokens == 0 && total_audio_tokens == 0)
             ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())
             : nullptr;
         if (use_chunked_fast_decode && q4e_mtp_backend && !tuned_cfg.do_sample) {

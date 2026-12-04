@@ -274,11 +274,13 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 4. Load model weights
         AILA_LOG_INFO("[4/4] Loading model weights...");
         const bool skip_q35_vision = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+        const bool skip_q4e_vision = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
         const bool q35_use_lazy =
             model_spec_.family == ModelFamily::Qwen35Hybrid &&
             (model_spec_.is_bitsandbytes_4bit() || lora_dir_.empty());
         if (model_spec_.family == ModelFamily::Qwen4Exp) {
-            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_));
+            const bool include_visual = model_spec_.vision.enabled && !skip_q4e_vision;
+            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
         } else if (q35_use_lazy) {
             const bool include_visual = model_spec_.vision.enabled && !skip_q35_vision;
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
@@ -323,6 +325,33 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             } else {
                 has_nf4_lora = true;
             }
+        }
+
+        // For Qwen4Exp, load the vision encoder BEFORE backend_->load() so its
+        // static VRAM footprint (~230 MB NF4) is already counted in
+        // ctx_->current_allocated_bytes() when Qwen4ExpLoader sizes the expert cache.
+        vision_backend_enabled_ = false;
+        vision_encoder_.reset();
+        if (model_spec_.family == ModelFamily::Qwen4Exp && model_spec_.vision.enabled && !skip_q4e_vision) {
+            vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+            std::string vision_error;
+            if (vision_encoder_->load(*ctx_, *weights_, model_spec_, model_dir_, &vision_error)) {
+                vision_backend_enabled_ = true;
+                AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder loaded (out_hidden=%d)",
+                              vision_encoder_->out_hidden_size());
+            } else {
+                AILA_LOG_WARN("[Vision] Qwen4Exp vision encoder init failed, falling back to text-only: %s",
+                              vision_error.c_str());
+                vision_encoder_.reset();
+                vision_backend_enabled_ = false;
+                if (weights_) {
+                    ctx_->synchronize();
+                    weights_->erase_with_prefix("model.visual.");
+                    weights_->erase_with_prefix("visual.");
+                }
+            }
+        } else if (model_spec_.family == ModelFamily::Qwen4Exp && skip_q4e_vision) {
+            AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1");
         }
 
         // 5. Initialize backend
@@ -411,8 +440,6 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
         }
 
-        vision_backend_enabled_ = false;
-        vision_encoder_.reset();
         if (model_spec_.family == ModelFamily::Qwen35Hybrid && model_spec_.vision.enabled && !skip_q35_vision) {
             vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
             std::string vision_error;

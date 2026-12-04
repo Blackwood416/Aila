@@ -378,8 +378,9 @@ bool Qwen35VisionEncoder::load(Context& ctx,
     merger_fc2_ = VisionLinear{};
     ctx_ = &ctx;
 
-    if (spec.family != ModelFamily::Qwen35Hybrid || !spec.vision.enabled) {
-        set_error(error_message, "Qwen35VisionEncoder requires qwen3_5 vision config");
+    if ((spec.family != ModelFamily::Qwen35Hybrid && spec.family != ModelFamily::Qwen4Exp) ||
+        !spec.vision.enabled) {
+        set_error(error_message, "Qwen35VisionEncoder requires Qwen3.5 or Qwen4Exp vision config");
         return false;
     }
 
@@ -389,6 +390,8 @@ bool Qwen35VisionEncoder::load(Context& ctx,
     out_hidden_size_ = spec.vision.out_hidden_size;
     num_heads_ = spec.vision.num_heads;
     head_dim_ = 0;
+    release_transient_buffers_ =
+        (out_hidden_size_ >= 4096) || (spec.family == ModelFamily::Qwen4Exp);
 
     patch_size_ = std::max(1, spec.vision.patch_size);
     merge_size_ = std::max(1, spec.vision.spatial_merge_size);
@@ -637,7 +640,8 @@ bool Qwen35VisionEncoder::load(Context& ctx,
         }
     }
     if (nf4_vision_layers > 0 || merger_fc1_.is_nf4 || merger_fc2_.is_nf4) {
-        AILA_LOG_INFO("[Vision] Qwen3.5 NF4 vision weights enabled (nf4_blocks=%d/%d merger_nf4=%d)",
+        AILA_LOG_INFO("[Vision] %s NF4 vision weights enabled (nf4_blocks=%d/%d merger_nf4=%d)",
+                      spec.family == ModelFamily::Qwen4Exp ? "Qwen4Exp" : "Qwen3.5",
                       nf4_vision_layers, depth_, (merger_fc1_.is_nf4 || merger_fc2_.is_nf4) ? 1 : 0);
     }
     loaded_ = true;
@@ -1284,10 +1288,10 @@ bool Qwen35VisionEncoder::encode_rgb_image(const std::string& uri,
     ctx_->memcpy_d2h(out.embeddings.data(), merger_out.data(), out.embeddings.size() * sizeof(bf16));
     const double merger_ms = stage_ms(stage_start);
 
-    // On 27B-class models (out_hidden >= 4096), releasing transient vision
+    // On 27B-class Qwen3.5 and Qwen4Exp models, releasing transient vision
     // activations (~150-200 MB) immediately after synchronous D2H keeps full
     // VRAM headroom available for the subsequent LLM prefill on 16 GB GPUs.
-    if (out_hidden_size_ >= 4096) {
+    if (release_transient_buffers_) {
         release_runtime_buffers();
     }
 

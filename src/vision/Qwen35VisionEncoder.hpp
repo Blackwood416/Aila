@@ -127,6 +127,7 @@ private:
     };
 
     bool loaded_ = false;
+    bool release_transient_buffers_ = false;
     Context* ctx_ = nullptr;
 
     int depth_ = 0;
