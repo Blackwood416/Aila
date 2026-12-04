@@ -40,7 +40,10 @@ Qwen4ExpBnb4Backend::Session::Session(
     Context& ctx, int capacity,
     std::shared_ptr<const SessionOwner> owner,
     std::size_t maxSnapshots, uint64_t instanceId,
-    int kvStreamResidentTokens)
+    int kvStreamResidentTokens,
+    int numLayers,
+    int linearValueHeads,
+    int linearConvChannels)
     : context_(&ctx), owner_(std::move(owner)),
       session_instance_id_(instanceId),
       capacity_(capacity), snapshots_(maxSnapshots) {
@@ -55,24 +58,24 @@ Qwen4ExpBnb4Backend::Session::Session(
         "AILA_Q4E_GRAPH_GDN_STATE", false);
     if (graph_gdn_state_enabled_) {
         gdn_conv_heads_dev_ = Tensor::allocate(
-            ctx, {48, ops::delta_net_conv_head_device_slots},
+            ctx, {numLayers, ops::delta_net_conv_head_device_slots},
             aila::DType::s32);
-        gdn_conv_heads_host_.assign(48 * ops::delta_net_conv_head_device_slots, 0);
+        gdn_conv_heads_host_.assign(static_cast<size_t>(numLayers) * ops::delta_net_conv_head_device_slots, 0);
         ctx.queue().memset(gdn_conv_heads_dev_.data(), 0,
                            gdn_conv_heads_dev_.size_bytes());
     }
-    layerCaches_.resize(48);
-    for (int i = 0; i < 48; ++i) {
+    layerCaches_.resize(static_cast<size_t>(numLayers));
+    for (int i = 0; i < numLayers; ++i) {
         bool is_linear = ((i + 1) % 4 != 0);
         auto& cache = layerCaches_[i];
         if (is_linear) {
-            cache.linear_state = Tensor::allocate(ctx, {48, 128, 128}, aila::DType::f32);
+            cache.linear_state = Tensor::allocate(ctx, {linearValueHeads, 128, 128}, aila::DType::f32);
             ctx.queue().memset(cache.linear_state.data(), 0, cache.linear_state.size_bytes());
-            cache.host_linear_state.assign(48 * 128 * 128, 0.0f);
+            cache.host_linear_state.assign(static_cast<size_t>(linearValueHeads) * 128 * 128, 0.0f);
 
-            cache.linear_conv_state = Tensor::allocate(ctx, {3, 10240}, aila::DType::f32);
+            cache.linear_conv_state = Tensor::allocate(ctx, {3, linearConvChannels}, aila::DType::f32);
             ctx.queue().memset(cache.linear_conv_state.data(), 0, cache.linear_conv_state.size_bytes());
-            cache.host_linear_conv_state.assign(3 * 10240, 0.0f);
+            cache.host_linear_conv_state.assign(static_cast<size_t>(3) * linearConvChannels, 0.0f);
             cache.linear_conv_head = 0;
             cache.device_state_dirty = false;
             if (graph_gdn_state_enabled_) {
@@ -519,7 +522,8 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
     const uint64_t instanceId = next_session_instance_id_++;
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
-                    resolved_kv_resident_tokens_));
+                    resolved_kv_resident_tokens_,
+                    cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_));
     ple_.init_state(ctx, session->ple_state_);
     // Exact device payload of the tensors this Session owns, matching
     // qwen4exp_session_memory's device reservation. Model weights, expert
@@ -551,6 +555,8 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         session->cacheBytes_, session->ple_state_.conv_head_dev.size_bytes());
     for (auto& snapshot : session->snapshots_) {
         snapshot.layers.resize(layers_.size());
+        snapshot.ple_snapshot.conv_state.assign(
+            static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) * static_cast<size_t>(ple_.hc_hidden_size()), 0.0f);
         for (size_t i = 0; i < layers_.size(); ++i) {
             if (!layers_[i].is_linear) continue;
             const auto& cache = session->layerCaches_[i];

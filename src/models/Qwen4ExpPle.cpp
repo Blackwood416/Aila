@@ -37,6 +37,11 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
     max_tokens_ = other.max_tokens_;
     compute_capacity_ = other.compute_capacity_;
     eps_ = other.eps_;
+    embed_dim_ = other.embed_dim_;
+    head_dim_ = other.head_dim_;
+    hc_hidden_size_ = other.hc_hidden_size_;
+    row_packed_bytes_ = other.row_packed_bytes_;
+    row_scales_count_ = other.row_scales_count_;
 
     layer_multipliers_ = other.layer_multipliers_;
     ngram_heads_vocab_sizes_ = other.ngram_heads_vocab_sizes_;
@@ -152,22 +157,22 @@ bool upload_and_load_bnb(Context& ctx, ModelWeights& weights, const std::string&
     return LoadBnb4BitWeightRef(ctx, weights, name, ref, err, in_hint);
 }
 
-void load_norm_as_f32(Context& ctx, ModelWeights& weights, const std::string& name, Tensor& out_tensor) {
-    out_tensor = Tensor::allocate(ctx, {Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::f32);
+void load_norm_as_f32(Context& ctx, ModelWeights& weights, const std::string& name, Tensor& out_tensor, int hc_hidden_size) {
+    out_tensor = Tensor::allocate(ctx, {hc_hidden_size}, aila::DType::f32);
     if (weights.has_host(name)) {
         auto view = weights.host_view(name);
         const bf16* src = reinterpret_cast<const bf16*>(view.ptr);
-        std::vector<float> f32_vals(Qwen4ExpPle::HC_HIDDEN_SIZE);
-        for (int i = 0; i < Qwen4ExpPle::HC_HIDDEN_SIZE; ++i) {
+        std::vector<float> f32_vals(static_cast<size_t>(hc_hidden_size));
+        for (int i = 0; i < hc_hidden_size; ++i) {
             f32_vals[i] = static_cast<float>(src[i]);
         }
         ctx.memcpy_h2d(out_tensor.data(), f32_vals.data(), f32_vals.size() * sizeof(float));
     } else if (weights.has(name)) {
         Tensor& t = weights.get(name);
-        std::vector<bf16> src(Qwen4ExpPle::HC_HIDDEN_SIZE);
+        std::vector<bf16> src(static_cast<size_t>(hc_hidden_size));
         ctx.memcpy_d2h(src.data(), t.data(), src.size() * sizeof(bf16));
-        std::vector<float> f32_vals(Qwen4ExpPle::HC_HIDDEN_SIZE);
-        for (int i = 0; i < Qwen4ExpPle::HC_HIDDEN_SIZE; ++i) {
+        std::vector<float> f32_vals(static_cast<size_t>(hc_hidden_size));
+        for (int i = 0; i < hc_hidden_size; ++i) {
             f32_vals[i] = static_cast<float>(src[i]);
         }
         ctx.memcpy_h2d(out_tensor.data(), f32_vals.data(), f32_vals.size() * sizeof(float));
@@ -183,13 +188,27 @@ bool Qwen4ExpPle::init(Context& ctx,
                        int ple_layer_id,
                        int max_tokens,
                        float eps,
-                       std::string* error_message) {
+                       std::string* error_message,
+                       int embed_dim) {
     cleanup();
+
+    const int eff_embed_dim = embed_dim > 0 ? embed_dim : EMBED_DIM;
+    if ((eff_embed_dim % NUM_HEADS) != 0 || ((eff_embed_dim / NUM_HEADS) % 32) != 0) {
+        if (error_message) {
+            *error_message = "Qwen4ExpPle: invalid embed_dim=" + std::to_string(eff_embed_dim);
+        }
+        return false;
+    }
 
     ctx_ = &ctx;
     ple_layer_id_ = ple_layer_id;
     max_tokens_ = max_tokens > 0 ? max_tokens : 2048;
     eps_ = eps;
+    embed_dim_ = eff_embed_dim;
+    head_dim_ = embed_dim_ / NUM_HEADS;
+    hc_hidden_size_ = HC_COUNT * embed_dim_;
+    row_packed_bytes_ = head_dim_ / 2;
+    row_scales_count_ = head_dim_ / 32;
 
     const std::string prefix = "model.language_model.layers." + std::to_string(ple_layer_id_) + ".ple.";
 
@@ -248,7 +267,7 @@ bool Qwen4ExpPle::init(Context& ctx,
         ref.packed_weight = w_view.ptr;
         ref.absmax = reinterpret_cast<const float*>(a_view.ptr);
         ref.quant_map = reinterpret_cast<const float*>(q_view.ptr);
-        ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / 80) : 0;
+        ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / row_packed_bytes_) : 0;
         shards_.push_back(ref);
     }
     if (!shards_.empty()) {
@@ -266,7 +285,7 @@ bool Qwen4ExpPle::init(Context& ctx,
     std::string val_name = prefix + "value_proj.weight";
     if (weights.has_host(key_name) || weights.has(key_name)) {
         Bnb4BitWeightRef key_ref;
-        if (!upload_and_load_bnb(ctx, weights, key_name, key_ref, error_message, EMBED_DIM)) {
+        if (!upload_and_load_bnb(ctx, weights, key_name, key_ref, error_message, embed_dim_)) {
             return false;
         }
         if (!key_proj_.init(ctx, key_ref, error_message)) {
@@ -282,7 +301,7 @@ bool Qwen4ExpPle::init(Context& ctx,
     }
     if (weights.has_host(val_name) || weights.has(val_name)) {
         Bnb4BitWeightRef val_ref;
-        if (!upload_and_load_bnb(ctx, weights, val_name, val_ref, error_message, EMBED_DIM)) {
+        if (!upload_and_load_bnb(ctx, weights, val_name, val_ref, error_message, embed_dim_)) {
             return false;
         }
         if (!value_proj_.init(ctx, val_ref, error_message)) {
@@ -298,11 +317,11 @@ bool Qwen4ExpPle::init(Context& ctx,
     }
 
     // 6. Layer norms
-    load_norm_as_f32(ctx, weights, prefix + "norm_key.weight", norm_key_w_);
-    load_norm_as_f32(ctx, weights, prefix + "norm_query.weight", norm_query_w_);
-    load_norm_as_f32(ctx, weights, prefix + "norm_conv.weight", norm_conv_w_);
+    load_norm_as_f32(ctx, weights, prefix + "norm_key.weight", norm_key_w_, hc_hidden_size_);
+    load_norm_as_f32(ctx, weights, prefix + "norm_query.weight", norm_query_w_, hc_hidden_size_);
+    load_norm_as_f32(ctx, weights, prefix + "norm_conv.weight", norm_conv_w_, hc_hidden_size_);
 
-    // 7. Conv1d weight [10240, 1, 4] bf16
+    // 7. Conv1d weight [hc_hidden_size, 1, 4] bf16
     std::string conv_name = prefix + "conv1d.weight";
     if (weights.has_host(conv_name)) {
         weights.upload(conv_name, ctx);
@@ -310,24 +329,24 @@ bool Qwen4ExpPle::init(Context& ctx,
     if (weights.has(conv_name)) {
         conv1d_w_ptr_ = static_cast<const bf16*>(weights.get(conv_name).data());
     } else {
-        owned_conv1d_w_ = Tensor::allocate(ctx, {HC_HIDDEN_SIZE, CONV_KERNEL_SIZE}, aila::DType::bf16);
+        owned_conv1d_w_ = Tensor::allocate(ctx, {hc_hidden_size_, CONV_KERNEL_SIZE}, aila::DType::bf16);
         ctx.queue().memset(owned_conv1d_w_.data(), 0, owned_conv1d_w_.size_bytes()).wait_and_throw();
         conv1d_w_ptr_ = static_cast<const bf16*>(owned_conv1d_w_.data());
     }
 
     // 8. Staging host buffers (double-buffered) and device tensors for DDR3 -> PCIe DMA
-    staging_embed_bytes_ = static_cast<size_t>(max_tokens_) * EMBED_DIM * sizeof(bf16);
+    staging_embed_bytes_ = static_cast<size_t>(max_tokens_) * embed_dim_ * sizeof(bf16);
     try {
         for (int s = 0; s < kNumStagingSlots; ++s) {
             pinned_staging_embed_slots_[s] = ctx.alloc_host(staging_embed_bytes_);
-            dev_embed_slots_[s] = Tensor::allocate(ctx, {max_tokens_, EMBED_DIM}, aila::DType::bf16);
+            dev_embed_slots_[s] = Tensor::allocate(ctx, {max_tokens_, embed_dim_}, aila::DType::bf16);
             slot_ngram_ids_[s].resize(static_cast<size_t>(max_tokens_) * NUM_HEADS);
             slot_input_ids_[s].resize(static_cast<size_t>(max_tokens_));
             slot_history_[s].resize(static_cast<size_t>(max_tokens_) + Qwen4ExpPleState::NGRAM_CONTEXT_LEN);
             slot_h2d_events_[s] = sycl::event{};
         }
         pinned_staging_embed_ = pinned_staging_embed_slots_[0];
-        dev_embed_ = Tensor::view(ctx, dev_embed_slots_[0].data(), {max_tokens_, EMBED_DIM});
+        dev_embed_ = Tensor::view(ctx, dev_embed_slots_[0].data(), {max_tokens_, embed_dim_});
     } catch (const std::exception& e) {
         if (error_message) *error_message = std::string("Qwen4ExpPle pinned staging alloc failed: ") + e.what();
         cleanup();
@@ -489,12 +508,12 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
     bf16* staging = static_cast<bf16*>(pinned_staging_embed_slots_[slot]);
 
     for (int t = 0; t < num_tokens; ++t) {
-        bf16* tok_embed = staging + t * EMBED_DIM;
+        bf16* tok_embed = staging + t * embed_dim_;
         const int64_t* head_ids = ids + t * NUM_HEADS;
 
         for (int h = 0; h < NUM_HEADS; ++h) {
             int64_t id = head_ids[h];
-            bf16* h_out = tok_embed + h * HEAD_DIM;
+            bf16* h_out = tok_embed + h * head_dim_;
 
             int shard_idx = 0;
             int64_t row_in_shard = 0;
@@ -507,16 +526,16 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
             }
 
             if (shards_.empty() || !shards_[shard_idx].packed_weight) {
-                std::fill(h_out, h_out + HEAD_DIM, bf16(0.0f));
+                std::fill(h_out, h_out + head_dim_, bf16(0.0f));
                 continue;
             }
 
             const auto& shard = shards_[shard_idx];
-            const uint8_t* packed_row = shard.packed_weight + row_in_shard * 80;
-            const float* absmax_row = shard.absmax + row_in_shard * 5;
+            const uint8_t* packed_row = shard.packed_weight + row_in_shard * row_packed_bytes_;
+            const float* absmax_row = shard.absmax + row_in_shard * row_scales_count_;
             const float* qmap = shard.quant_map ? shard.quant_map : kDefaultNf4QuantMap;
 
-            for (int b = 0; b < 80; ++b) {
+            for (int b = 0; b < row_packed_bytes_; ++b) {
                 uint8_t byte = packed_row[b];
                 uint8_t hi = (byte >> 4) & 0x0F;
                 uint8_t lo = byte & 0x0F;
@@ -558,10 +577,11 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
                 shard_idx = static_cast<int>(shards_.size()) - 1;
             const auto& shard = shards_[shard_idx];
             if (!shard.packed_weight) continue;
-            ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * 80, 80});
+            ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * row_packed_bytes_,
+                              static_cast<SIZE_T>(row_packed_bytes_)});
             if (shard.absmax)
-                ranges.push_back({const_cast<float*>(shard.absmax) + row_in_shard * 5,
-                                  5 * sizeof(float)});
+                ranges.push_back({const_cast<float*>(shard.absmax) + row_in_shard * row_scales_count_,
+                                  static_cast<SIZE_T>(row_scales_count_) * sizeof(float)});
         }
     }
     const HANDLE process = GetCurrentProcess();
@@ -598,7 +618,7 @@ void Qwen4ExpPle::execute_prepare_slot(int slot, int num_tokens, const std::arra
     prefetch_gather_pages(slot_ngram_ids_[slot].data(), num_tokens);
     dequant_to_staging(slot_ngram_ids_[slot].data(), num_tokens, slot);
 
-    const size_t bytes = static_cast<size_t>(num_tokens) * EMBED_DIM * sizeof(bf16);
+    const size_t bytes = static_cast<size_t>(num_tokens) * embed_dim_ * sizeof(bf16);
     sycl::event evt = copy_q_
         ? copy_q_->memcpy(dev_embed_slots_[slot].data(), pinned_staging_embed_slots_[slot], bytes)
         : ctx_->memcpy_h2d_async(dev_embed_slots_[slot].data(), pinned_staging_embed_slots_[slot], bytes);
@@ -645,16 +665,16 @@ void Qwen4ExpPle::ensure_compute_capacity(Context& ctx, int rows) {
     // These tensors are read only by the compute queue. The background
     // gather/DMA worker owns separate staging banks which never move here.
     ctx.synchronize();
-    key_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
-    value_buf_ = Tensor::allocate(ctx, {rows, EMBED_DIM}, aila::DType::bf16);
-    key_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
-    query_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
-    gv_buf_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
-    gv_normed_ = Tensor::allocate(ctx, {rows, HC_HIDDEN_SIZE}, aila::DType::bf16);
+    key_buf_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
+    value_buf_ = Tensor::allocate(ctx, {rows, embed_dim_}, aila::DType::bf16);
+    key_normed_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
+    query_normed_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
+    gv_buf_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
+    gv_normed_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
     static const bool s_direct_prefill_io =
         aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-    scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : rows, EMBED_DIM, HC_HIDDEN_SIZE, false);
-    scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : rows, EMBED_DIM, EMBED_DIM, false);
+    scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, hc_hidden_size_, false);
+    scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, embed_dim_, false);
     compute_capacity_ = rows;
 }
 
@@ -673,7 +693,7 @@ void Qwen4ExpPle::lookup_and_dequant(
     bf16* out_embed_dev) {
     if (num_tokens <= 0) return;
     dequant_to_staging(ids, num_tokens, 0);
-    ctx.memcpy_h2d_async(out_embed_dev, pinned_staging_embed_slots_[0], static_cast<size_t>(num_tokens) * EMBED_DIM * sizeof(bf16));
+    ctx.memcpy_h2d_async(out_embed_dev, pinned_staging_embed_slots_[0], static_cast<size_t>(num_tokens) * embed_dim_ * sizeof(bf16));
 }
 
 PleTicket Qwen4ExpPle::prepare(
@@ -850,8 +870,8 @@ void Qwen4ExpPle::consume(
     }
 
     const int num_tokens = ticket.num_tokens;
-    const size_t h_bytes = (static_cast<size_t>(num_tokens) * HC_HIDDEN_SIZE * sizeof(bf16) + 255u) & ~size_t(255u);
-    const size_t v_bytes = (static_cast<size_t>(num_tokens) * EMBED_DIM * sizeof(bf16) + 255u) & ~size_t(255u);
+    const size_t h_bytes = (static_cast<size_t>(num_tokens) * hc_hidden_size_ * sizeof(bf16) + 255u) & ~size_t(255u);
+    const size_t v_bytes = (static_cast<size_t>(num_tokens) * embed_dim_ * sizeof(bf16) + 255u) & ~size_t(255u);
     const size_t need_ext_bytes = 5 * h_bytes + v_bytes;
     const bool use_ext = (external_scratch != nullptr) && (num_tokens > compute_capacity_) &&
                          (external_scratch_bytes >= need_ext_bytes);
@@ -860,28 +880,28 @@ void Qwen4ExpPle::consume(
     } else {
         static const bool s_direct_prefill_io =
             aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-        scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, EMBED_DIM, HC_HIDDEN_SIZE, false);
-        scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, EMBED_DIM, EMBED_DIM, false);
+        scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, hc_hidden_size_, false);
+        scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, embed_dim_, false);
     }
     uint8_t* ext_base = static_cast<uint8_t*>(external_scratch);
     Tensor key_buf = use_ext
-        ? Tensor::view(ctx, ext_base, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
-        : Tensor::view(ctx, key_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base, {num_tokens, hc_hidden_size_}, aila::DType::bf16)
+        : Tensor::view(ctx, key_buf_.data(), {num_tokens, hc_hidden_size_}, aila::DType::bf16);
     Tensor value_buf = use_ext
-        ? Tensor::view(ctx, ext_base + h_bytes, {num_tokens, EMBED_DIM}, aila::DType::bf16)
-        : Tensor::view(ctx, value_buf_.data(), {num_tokens, EMBED_DIM}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base + h_bytes, {num_tokens, embed_dim_}, aila::DType::bf16)
+        : Tensor::view(ctx, value_buf_.data(), {num_tokens, embed_dim_}, aila::DType::bf16);
     Tensor key_normed = use_ext
-        ? Tensor::view(ctx, ext_base + h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
-        : Tensor::view(ctx, key_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base + h_bytes + v_bytes, {num_tokens, hc_hidden_size_}, aila::DType::bf16)
+        : Tensor::view(ctx, key_normed_.data(), {num_tokens, hc_hidden_size_}, aila::DType::bf16);
     Tensor query_normed = use_ext
-        ? Tensor::view(ctx, ext_base + 2 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
-        : Tensor::view(ctx, query_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base + 2 * h_bytes + v_bytes, {num_tokens, hc_hidden_size_}, aila::DType::bf16)
+        : Tensor::view(ctx, query_normed_.data(), {num_tokens, hc_hidden_size_}, aila::DType::bf16);
     Tensor gv_buf = use_ext
-        ? Tensor::view(ctx, ext_base + 3 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
-        : Tensor::view(ctx, gv_buf_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base + 3 * h_bytes + v_bytes, {num_tokens, hc_hidden_size_}, aila::DType::bf16)
+        : Tensor::view(ctx, gv_buf_.data(), {num_tokens, hc_hidden_size_}, aila::DType::bf16);
     Tensor gv_normed = use_ext
-        ? Tensor::view(ctx, ext_base + 4 * h_bytes + v_bytes, {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16)
-        : Tensor::view(ctx, gv_normed_.data(), {num_tokens, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ? Tensor::view(ctx, ext_base + 4 * h_bytes + v_bytes, {num_tokens, hc_hidden_size_}, aila::DType::bf16)
+        : Tensor::view(ctx, gv_normed_.data(), {num_tokens, hc_hidden_size_}, aila::DType::bf16);
     Tensor& dev_embed = dev_embed_slots_[ticket.staging_slot];
 
     // 3. Projections
@@ -897,40 +917,40 @@ void Qwen4ExpPle::consume(
     ops::grouped_rms_norm(ctx, static_cast<const bf16*>(key_buf.data()),
                           static_cast<const float*>(norm_key_w_.data()), eps_,
                           static_cast<bf16*>(key_normed.data()),
-                          num_tokens, HC_COUNT, EMBED_DIM, true);
+                          num_tokens, HC_COUNT, embed_dim_, true);
 
     ops::grouped_rms_norm(ctx, hidden_states,
                           static_cast<const float*>(norm_query_w_.data()), eps_,
                           static_cast<bf16*>(query_normed.data()),
-                          num_tokens, HC_COUNT, EMBED_DIM, true);
+                          num_tokens, HC_COUNT, embed_dim_, true);
 
     // 5. PLE gate-value computation
     ops::ple_gate_value(ctx, static_cast<const bf16*>(key_normed.data()),
                         static_cast<const bf16*>(query_normed.data()),
                         static_cast<const bf16*>(value_buf.data()),
                         static_cast<bf16*>(gv_buf.data()),
-                        num_tokens, HC_COUNT, EMBED_DIM);
+                        num_tokens, HC_COUNT, embed_dim_);
 
     // 6. Norm conv
     ops::grouped_rms_norm(ctx, static_cast<const bf16*>(gv_buf.data()),
                           static_cast<const float*>(norm_conv_w_.data()), eps_,
                           static_cast<bf16*>(gv_normed.data()),
-                          num_tokens, HC_COUNT, EMBED_DIM, true);
+                          num_tokens, HC_COUNT, embed_dim_, true);
 
     // 7. Dilated Conv1D + SiLU + Residual Add
     if (checkpoint_after > 0) {
         ops::ple_dilated_conv_silu_add(ctx, gv_normed.data_as<bf16>(), gv_buf.data_as<bf16>(),
                                       state.conv_state.data_as<float>(), state.conv_head, conv1d_w_ptr_, out,
-                                      checkpoint_after, HC_HIDDEN_SIZE, CONV_KERNEL_SIZE, CONV_DILATION, residual);
+                                      checkpoint_after, hc_hidden_size_, CONV_KERNEL_SIZE, CONV_DILATION, residual);
         capture_snapshot(ctx, state, *checkpoint);
         const auto& ids = slot_input_ids_[ticket.staging_slot];
         checkpoint->prev_tokens = {checkpoint_after == 1 ? ticket.prev_tokens_in[1] : ids[checkpoint_after - 2],
                                    ids[checkpoint_after - 1]};
-        const size_t offset = static_cast<size_t>(checkpoint_after) * HC_HIDDEN_SIZE;
+        const size_t offset = static_cast<size_t>(checkpoint_after) * hc_hidden_size_;
         ops::ple_dilated_conv_silu_add(ctx, gv_normed.data_as<bf16>() + offset, gv_buf.data_as<bf16>() + offset,
                                       state.conv_state.data_as<float>(), state.conv_head, conv1d_w_ptr_,
                                       out ? out + offset : nullptr, num_tokens - checkpoint_after,
-                                      HC_HIDDEN_SIZE, CONV_KERNEL_SIZE, CONV_DILATION,
+                                      hc_hidden_size_, CONV_KERNEL_SIZE, CONV_DILATION,
                                       residual ? residual + offset : nullptr);
         return;
     }
@@ -940,7 +960,7 @@ void Qwen4ExpPle::consume(
                                   state.conv_head,
                                   conv1d_w_ptr_,
                                   out,
-                                  num_tokens, HC_HIDDEN_SIZE, CONV_KERNEL_SIZE, CONV_DILATION,
+                                  num_tokens, hc_hidden_size_, CONV_KERNEL_SIZE, CONV_DILATION,
                                   residual);
 }
 
@@ -1028,26 +1048,26 @@ void Qwen4ExpPle::consume_graph(Context& ctx, const Qwen4ExpPleGraphView& view) 
     }
 
     Tensor dev_embed = Tensor::view(
-        ctx, view.dev_embed, {1, EMBED_DIM}, aila::DType::bf16);
+        ctx, view.dev_embed, {1, embed_dim_}, aila::DType::bf16);
     Tensor key_buf = Tensor::view(
-        ctx, view.key_buf, {1, HC_HIDDEN_SIZE}, aila::DType::bf16);
+        ctx, view.key_buf, {1, hc_hidden_size_}, aila::DType::bf16);
     Tensor value_buf = Tensor::view(
-        ctx, view.value_buf, {1, EMBED_DIM}, aila::DType::bf16);
+        ctx, view.value_buf, {1, embed_dim_}, aila::DType::bf16);
 
     key_proj_.ForwardDecodeRows(ctx, scratch_key_, dev_embed, key_buf, 1);
     value_proj_.ForwardDecodeRows(ctx, scratch_val_, dev_embed, value_buf, 1);
 
     ops::grouped_rms_norm(ctx, view.key_buf, view.norm_key_weight, eps_,
-                          view.key_normed, 1, HC_COUNT, EMBED_DIM, true);
+                          view.key_normed, 1, HC_COUNT, embed_dim_, true);
     ops::grouped_rms_norm(ctx, view.hidden_states, view.norm_query_weight, eps_,
-                          view.query_normed, 1, HC_COUNT, EMBED_DIM, true);
+                          view.query_normed, 1, HC_COUNT, embed_dim_, true);
     ops::ple_gate_value(ctx, view.key_normed, view.query_normed, view.value_buf,
-                        view.gv_buf, 1, HC_COUNT, EMBED_DIM);
+                        view.gv_buf, 1, HC_COUNT, embed_dim_);
     ops::grouped_rms_norm(ctx, view.gv_buf, view.norm_conv_weight, eps_,
-                          view.gv_normed, 1, HC_COUNT, EMBED_DIM, true);
+                          view.gv_normed, 1, HC_COUNT, embed_dim_, true);
     ops::ple_dilated_conv_silu_add_device_head(
         ctx, view.gv_normed, view.gv_buf, view.conv_state, view.conv_head_dev,
-        view.conv_weight, view.out, 1, HC_HIDDEN_SIZE, CONV_KERNEL_SIZE,
+        view.conv_weight, view.out, 1, hc_hidden_size_, CONV_KERNEL_SIZE,
         CONV_DILATION, view.residual);
 }
 
@@ -1075,8 +1095,8 @@ void Qwen4ExpPle::forward(
 void Qwen4ExpPle::init_state(Context& ctx, Qwen4ExpPleState& state) const {
     state.prev_tokens = {EOS_TOKEN_ID, EOS_TOKEN_ID};
     state.conv_head = 0;
-    if (!state.conv_state.valid()) {
-        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, aila::DType::f32);
+    if (!state.conv_state.valid() || state.conv_state.numel() != static_cast<int64_t>(CONV_STATE_LEN) * hc_hidden_size_) {
+        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, hc_hidden_size_}, aila::DType::f32);
     }
     ctx.queue().memset(state.conv_state.data(), 0, state.conv_state.size_bytes()).wait_and_throw();
     if (state.conv_head_dev.valid()) {
@@ -1085,8 +1105,13 @@ void Qwen4ExpPle::init_state(Context& ctx, Qwen4ExpPleState& state) const {
 }
 
 void Qwen4ExpPle::capture_snapshot(Context& ctx, const Qwen4ExpPleState& state, Qwen4ExpPleSnapshot& snapshot) const {
-    if (snapshot.conv_state.size() != CONV_STATE_LEN * HC_HIDDEN_SIZE) {
-        throw std::invalid_argument("Qwen4ExpPle: snapshot storage is not initialized");
+    const size_t expected = static_cast<size_t>(CONV_STATE_LEN) * static_cast<size_t>(hc_hidden_size_);
+    if (snapshot.conv_state.size() != expected) {
+        if (snapshot.conv_state.size() == static_cast<size_t>(CONV_STATE_LEN) * static_cast<size_t>(HC_HIDDEN_SIZE)) {
+            snapshot.conv_state.resize(expected, 0.0f);
+        } else {
+            throw std::invalid_argument("Qwen4ExpPle: snapshot storage is not initialized");
+        }
     }
     snapshot.prev_tokens = state.prev_tokens;
     if (state.conv_head_dev.valid()) {
@@ -1095,7 +1120,7 @@ void Qwen4ExpPle::capture_snapshot(Context& ctx, const Qwen4ExpPleState& state, 
         snapshot.conv_head = state.conv_head;
     }
     if (state.conv_state.valid()) {
-        ctx.memcpy_d2h(snapshot.conv_state.data(), state.conv_state.data(), snapshot.conv_state.size() * sizeof(float));
+        ctx.memcpy_d2h(snapshot.conv_state.data(), state.conv_state.data(), expected * sizeof(float));
     } else {
         std::fill(snapshot.conv_state.begin(), snapshot.conv_state.end(), 0.0f);
     }
@@ -1104,11 +1129,13 @@ void Qwen4ExpPle::capture_snapshot(Context& ctx, const Qwen4ExpPleState& state, 
 void Qwen4ExpPle::restore_snapshot(Context& ctx, Qwen4ExpPleState& state, const Qwen4ExpPleSnapshot& snapshot) const {
     state.prev_tokens = snapshot.prev_tokens;
     state.conv_head = snapshot.conv_head;
-    if (!state.conv_state.valid()) {
-        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, HC_HIDDEN_SIZE}, aila::DType::f32);
+    const size_t expected = static_cast<size_t>(CONV_STATE_LEN) * static_cast<size_t>(hc_hidden_size_);
+    if (!state.conv_state.valid() || state.conv_state.numel() != static_cast<int64_t>(expected)) {
+        state.conv_state = Tensor::allocate(ctx, {CONV_STATE_LEN, hc_hidden_size_}, aila::DType::f32);
     }
     if (!snapshot.conv_state.empty()) {
-        ctx.memcpy_h2d(state.conv_state.data(), snapshot.conv_state.data(), snapshot.conv_state.size() * sizeof(float));
+        const size_t copy_elems = std::min(expected, snapshot.conv_state.size());
+        ctx.memcpy_h2d(state.conv_state.data(), snapshot.conv_state.data(), copy_elems * sizeof(float));
     } else {
         ctx.queue().memset(state.conv_state.data(), 0, state.conv_state.size_bytes()).wait_and_throw();
     }

@@ -339,7 +339,7 @@ bool Qwen4ExpBnb4Backend::load(
 
     static const bool s_lm_head_q8 = aila::env::read_flag("AILA_Q4E_LM_HEAD_Q8", true);
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
-    const bool use_q8_head = s_lm_head_q8 && hidden_size_ == 2560 && cfg_.vocab_size == 248320 &&
+    const bool use_q8_head = s_lm_head_q8 && (hidden_size_ % 64) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
         lm_head_host.shape[0] == cfg_.vocab_size && lm_head_host.shape[1] == hidden_size_ &&
         ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
@@ -347,7 +347,7 @@ bool Qwen4ExpBnb4Backend::load(
     if (use_q8_head) {
         if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
             raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
-            throw std::runtime_error("Qwen4Exp Q8 head requires raw BF16 [248320,2560] in model Context");
+            throw std::runtime_error("Qwen4Exp Q8 head requires raw BF16 [vocab,hidden] in model Context");
         lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::s8);
         lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
         ops::quantize_bf16_weights_q8_64(ctx, raw_lm_head, lm_head_q8_weight_, lm_head_q8_scale_);
@@ -371,16 +371,18 @@ bool Qwen4ExpBnb4Backend::load(
 
     // Hyper-Connection Mixer
     AILA_LOG_INFO("[Qwen4Exp] Loading hyper_connection_mixer...");
+    const int hc_hidden = 4 * hidden_size_;
+    const int hc_lowrank = cfg_.hc_lowrank > 0 ? cfg_.hc_lowrank : (hidden_size_ / 8);
     auto load_hc = [&](const std::string& hc_prefix, Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
         weights.upload(hc_prefix + "hc_norm.weight", ctx);
         hc.hc_norm_weight = ensure_f32(hc_prefix + "hc_norm.weight");
         hc.mix_down_w = &weights.upload(hc_prefix + "input_mix_weight_down.weight", ctx);
-        hc.input_mix_weight_down.init(ctx, *hc.mix_down_w, 10240, 320, false);
+        hc.input_mix_weight_down.init(ctx, *hc.mix_down_w, hc_hidden, hc_lowrank, false);
         hc.mix_up_w = &weights.upload(hc_prefix + "input_mix_weight_up.weight", ctx);
-        hc.input_mix_weight_up.init(ctx, *hc.mix_up_w, 320, 10240, false);
+        hc.input_mix_weight_up.init(ctx, *hc.mix_up_w, hc_lowrank, hc_hidden, false);
         if (with_inject) {
             hc.inject_w = &weights.upload(hc_prefix + "block_inject_weight.weight", ctx);
-            hc.block_inject_weight.init(ctx, *hc.inject_w, 10240, 4, false);
+            hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
         }
     };
     load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
@@ -504,8 +506,9 @@ bool Qwen4ExpBnb4Backend::load(
     const int ple_chunk_cap = std::min(
         max_seq_len_,
         std::max(8192, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-    AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, staging_cap=%d)...", ple_chunk_cap);
-    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message)) {
+    const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
+    AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
+    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim)) {
         return false;
     }
 
@@ -555,7 +558,8 @@ bool Qwen4ExpBnb4Backend::load(
             : (kv_stream_plan.enabled ? 0u : indexer_k_bytes);
         const size_t host_indexer_k_bytes = (kv_stream_plan.enabled && !tail_only_indexer_k) ? indexer_k_bytes : 0u;
         const size_t indexer_compressed_k_bytes = full_layers * (static_cast<size_t>(max_seq_len_) / 4) * cfg_.indexer_head_dim * sizeof(bf16);
-        const size_t recurrent_bytes = linear_layers * (48 * 128 * 128 + 3 * 10240) * sizeof(float);
+        const size_t recurrent_bytes = linear_layers *
+            (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) * sizeof(float);
         const size_t non_kv_session_state = device_indexer_k_bytes + indexer_compressed_k_bytes + recurrent_bytes;
         const size_t total_session_state = kv_bytes + kv_scale_bytes + kv_stream_map_bytes + non_kv_session_state;
         const size_t max_reserve =
@@ -563,10 +567,6 @@ bool Qwen4ExpBnb4Backend::load(
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
             std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-        // Account for the full MTP footprint (705 MiB draft weights/slots/checkpoint +
-        // chunk-capped hiddenRows + MTP KV/session tensors) and prefill runtime buffers
-        // allocated lazily on the first prefill chunk so AILA_Q4E_VRAM_RESERVE_MB
-        // represents actual free WDDM headroom rather than getting eaten by workspace.
         size_t mtp_reserve = 0;
         if (mtp_enabled) {
             const int mtp_cap = std::clamp(
@@ -575,20 +575,23 @@ bool Qwen4ExpBnb4Backend::load(
                 std::max(2, max_seq_len_));
             const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
             const size_t mtp_hidden_rows_bytes =
-                static_cast<size_t>(mtp_hidden_rows_cap) * 10240u * sizeof(bf16);
+                static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
             const size_t mtp_session_bytes =
                 static_cast<size_t>(mtp_cap) * 2304u +
                 static_cast<size_t>(std::max(1, mtp_cap / 4)) * 256u +
-                10240u * sizeof(bf16);
-            // Include Qwen4ExpMtpRuntime persistent device tensors:
-            // checkpoint (118,038,528 B) + linearInputs (48*4*16480*2 B) +
-            // logits (4*vocab*2 B) + verify scratch (~2 MiB).
+                static_cast<size_t>(hc_hidden) * sizeof(bf16);
+            const size_t mtp_checkpoint_bytes =
+                (linear_layers * (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) +
+                 9u * static_cast<size_t>(hc_hidden)) * sizeof(float);
             const size_t mtp_runtime_bytes =
-                size_t{118038528u} +
-                size_t{48u} * 4u * 16480u * sizeof(bf16) +
+                mtp_checkpoint_bytes +
+                static_cast<size_t>(cfg_.num_hidden_layers) * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
                 size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16) +
                 (static_cast<size_t>(2) << 20);
-            mtp_reserve = (static_cast<size_t>(705) << 20) + mtp_hidden_rows_bytes +
+            const size_t mtp_draft_base = (cfg_.num_experts == 512)
+                ? (static_cast<size_t>(705) << 20)
+                : (static_cast<size_t>(420) << 20);
+            mtp_reserve = mtp_draft_base + mtp_hidden_rows_bytes +
                 mtp_session_bytes + mtp_runtime_bytes;
         }
         // Estimate peak workspace allocated by ensure_runtime_buffers(prefill_chunk_cap)
@@ -624,7 +627,7 @@ bool Qwen4ExpBnb4Backend::load(
             ws_qsa_base + ws_qsa_tail,
             ws_stage_peak,
             ws_gdn_peak,
-            size_t(prefill_chunk_cap) * (20480u + 320u) * sizeof(bf16),
+            size_t(prefill_chunk_cap) * (2u * static_cast<size_t>(hc_hidden) + static_cast<size_t>(hc_lowrank)) * sizeof(bf16),
             size_t(prefill_chunk_cap) * size_t(cfg_.num_experts_per_tok) * size_t(hidden_size_) * sizeof(float)});
         const bool ws_prefill_expert_xmx =
             aila::env::read_flag("AILA_Q4E_PREFILL_EXPERT_XMX", true);
@@ -648,7 +651,7 @@ bool Qwen4ExpBnb4Backend::load(
             ? std::max(68, (ws_decode_scores_cap + 127) / 128)
             : ((max_seq_len_ + 127) / 128);
         const size_t ws_persistent_bufs =
-            size_t(prefill_chunk_cap) * (10240u + 2u * size_t(hidden_size_)) * sizeof(bf16) +
+            size_t(prefill_chunk_cap) * (static_cast<size_t>(hc_hidden) + 2u * size_t(hidden_size_)) * sizeof(bf16) +
             size_t(ws_attn_cap) * size_t(full_q_dim_) * sizeof(bf16) +
             size_t(full_q_heads_) * size_t(ws_decode_scores_cap) * sizeof(float) +
             size_t(full_q_heads_) * size_t(ws_decode_tiles) * size_t(full_head_dim_ == 256 ? 272 : 144) * sizeof(float) +
@@ -753,11 +756,16 @@ bool Qwen4ExpBnb4Backend::load(
     // 3,456 = 72 slots/layer * 48 layers, so the auto VRAM budget (not the
     // guard) decides residency; the slot count still clamps to
     // expert_cache_bytes/slot_bytes minus the staging banks below.
-    const int default_max_gpu_slots = mtp_enabled ? 3072 : (lmHeadQ8Enabled_ ? 3456 : 3360);
+    const int total_model_experts = cfg_.num_hidden_layers * cfg_.num_experts;
+    const int default_max_gpu_slots = (cfg_.num_hidden_layers == 48 && cfg_.num_experts == 512)
+        ? (mtp_enabled ? 3072 : (lmHeadQ8Enabled_ ? 3456 : 3360))
+        : total_model_experts;
     const int max_gpu_slots = aila::env::read_int("AILA_Q4E_MAX_GPU_SLOTS", default_max_gpu_slots);
     // Reserve the staging banks by their configured depth (2 buffers).
     const int staging_reserve_slots = 2 * cache_cfg.staging_slots_per_buffer;
-    cache_cfg.num_gpu_slots=std::min(max_gpu_slots,int(expert_cache_bytes/slot_bytes)-staging_reserve_slots);
+    cache_cfg.num_gpu_slots=std::min(
+        total_model_experts,
+        std::min(max_gpu_slots, int(expert_cache_bytes/slot_bytes)-staging_reserve_slots));
     if (cache_cfg.num_gpu_slots<=0) {
         if (error_message) *error_message="Qwen4Exp resident cache exceeds the admitted VRAM budget";
         return false;
@@ -919,7 +927,8 @@ bool Qwen4ExpBnb4Backend::load(
     AILA_LOG_INFO("[Qwen4Exp] Prefill Dense Linear: %s (direct_io=%s)",
                   s_dense_xmx ? "XMX Joint Matrix" : "oneDNN on-demand",
                   s_direct_io ? "enabled" : "disabled");
-    AILA_LOG_INFO("[Qwen4Exp] Backend successfully loaded (48 layers, max_seq_len=%d)", max_seq_len_);
+    AILA_LOG_INFO("[Qwen4Exp] Backend successfully loaded (%d layers, hidden=%d, experts=%d, top_k=%d, max_seq_len=%d)",
+                  cfg_.num_hidden_layers, hidden_size_, cfg_.num_experts, cfg_.num_experts_per_tok, max_seq_len_);
     AILA_LOG_DEBUG("[Q4E ExecutionConfig] chunk=%d native_ram_mib=%.1f slots=%d dense_xmx=%d direct_io=%d phase_scratch=%d staging_experts=%d checkpoint=%s attn_tile=%d compact_acts=%d",
         aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192),
         (host_arena_.TotalAllocatedBytes() + (resident_embedding_ ? aila::memory::LargePageAllocationSize(embed_host_.bytes) : 0)) / double(1ULL<<20), adaptive_cache_.NumGpuSlots(),
@@ -965,15 +974,20 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     } else { buf_.moe_window_sum=Tensor{};buf_.moe_inverse_map=Tensor{}; }
     const auto align256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
     const bool alias_prefill_phases = s_phase_scratch && cap > 64;
-    const size_t hc_n_bytes = align256(size_t(cap) * 10240u * sizeof(bf16));
-    const size_t hc_down_bytes = align256(size_t(cap) * 320u * sizeof(bf16));
-    const size_t hc_up_bytes = align256(size_t(cap) * 10240u * sizeof(bf16));
+    const int hc_hidden = 4 * hidden_size_;
+    const int hc_lowrank = cfg_.hc_lowrank > 0 ? cfg_.hc_lowrank : (hidden_size_ / 8);
+    const int shared_inter = cfg_.shared_expert_intermediate_size > 0
+        ? cfg_.shared_expert_intermediate_size
+        : cfg_.moe_intermediate_size;
+    const size_t hc_n_bytes = align256(size_t(cap) * size_t(hc_hidden) * sizeof(bf16));
+    const size_t hc_down_bytes = align256(size_t(cap) * size_t(hc_lowrank) * sizeof(bf16));
+    const size_t hc_up_bytes = align256(size_t(cap) * size_t(hc_hidden) * sizeof(bf16));
     const size_t hc_phase_bytes = hc_n_bytes + hc_down_bytes + hc_up_bytes;
     const size_t moe_down_bytes = align256(size_t(down_rows) * size_t(hidden_size_) * sizeof(float));
-    const size_t moe_router_bytes = align256(size_t(cap) * 512u * sizeof(bf16));
+    const size_t moe_router_bytes = align256(size_t(cap) * size_t(cfg_.num_experts) * sizeof(bf16));
     const size_t moe_h_bytes = align256(size_t(cap) * size_t(cfg_.num_experts_per_tok) * size_t(cfg_.moe_intermediate_size) * sizeof(bf16));
-    const size_t moe_sh_gu_bytes = align256(size_t(cap) * 1280u * sizeof(bf16));
-    const size_t moe_sh_in_bytes = align256(size_t(cap) * 640u * sizeof(bf16));
+    const size_t moe_sh_gu_bytes = align256(size_t(cap) * size_t(2 * shared_inter) * sizeof(bf16));
+    const size_t moe_sh_in_bytes = align256(size_t(cap) * size_t(shared_inter) * sizeof(bf16));
     const size_t moe_sh_out_bytes = align256(size_t(cap) * size_t(hidden_size_) * sizeof(bf16));
     const size_t moe_phase_bytes = moe_down_bytes +
         (alias_prefill_phases ? (moe_router_bytes + moe_h_bytes + moe_sh_gu_bytes + moe_sh_in_bytes + moe_sh_out_bytes) : 0u);
@@ -1050,10 +1064,10 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
             : Tensor::allocate(ctx, shape, type);
     };
 
-    buf_.hidden4 = Tensor::allocate(ctx, {cap, 10240}, aila::DType::bf16);
-    buf_.hc_N = phase_at(0, {cap, 10240}, aila::DType::bf16);
-    buf_.hc_mix_down = phase_at(hc_n_bytes, {cap, 320}, aila::DType::bf16);
-    buf_.hc_mix_up = phase_at(hc_n_bytes + hc_down_bytes, {cap, 10240}, aila::DType::bf16);
+    buf_.hidden4 = Tensor::allocate(ctx, {cap, hc_hidden}, aila::DType::bf16);
+    buf_.hc_N = phase_at(0, {cap, hc_hidden}, aila::DType::bf16);
+    buf_.hc_mix_down = phase_at(hc_n_bytes, {cap, hc_lowrank}, aila::DType::bf16);
+    buf_.hc_mix_up = phase_at(hc_n_bytes + hc_down_bytes, {cap, hc_hidden}, aila::DType::bf16);
     buf_.hc_inject_buf = Tensor::allocate(ctx, {cap, 4}, aila::DType::bf16);
     buf_.hc_inject_f32 = Tensor::allocate(ctx, {cap, 4}, aila::DType::f32);
     buf_.hc_inject_prev_f32 = Tensor::allocate(ctx, {cap, 4}, aila::DType::f32);
@@ -1176,7 +1190,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const size_t off_sh_gu = off_moe_h + moe_h_bytes;
     const size_t off_sh_in = off_sh_gu + moe_sh_gu_bytes;
     const size_t off_sh_out = off_sh_in + moe_sh_in_bytes;
-    buf_.router_scores = phase_at(off_router, {cap, 512}, aila::DType::bf16);
+    buf_.router_scores = phase_at(off_router, {cap, cfg_.num_experts}, aila::DType::bf16);
     free_pinned_host_buffers();
     router_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(int)));
     router_host_weights_ = static_cast<float*>(ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(float)));
@@ -1206,7 +1220,9 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     buf_.moe_h = phase_at(off_moe_h, {cap, cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, aila::DType::bf16);
     static const bool s_gpu_nf4_q8 = aila::env::read_flag("AILA_Q4E_GPU_NF4_Q8", false);
     moeFrontFusedGpu_ = ctx.queue().get_device().is_gpu();
-    gpuNf4Q8Supported_ = s_gpu_nf4_q8 && hidden_size_ == 2560 && cfg_.moe_intermediate_size == 640 &&
+    gpuNf4Q8Supported_ = s_gpu_nf4_q8 &&
+        ((hidden_size_ == 2560 && cfg_.moe_intermediate_size == 640) ||
+         (hidden_size_ == 2048 && cfg_.moe_intermediate_size == 512)) &&
         cfg_.num_experts_per_tok >= 1 && cfg_.num_experts_per_tok <= 16 &&
         ctx.queue().get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024;
     if (gpuNf4Q8Supported_ && !buf_.moe_x_q8.valid()) {
@@ -1218,8 +1234,8 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         buf_.moe_h_q8_scale = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size / 64}, aila::DType::f32);
     }
     buf_.shared_gate_buf = Tensor::allocate(ctx, {cap, 1}, aila::DType::bf16);
-    buf_.shared_gate_up_buf = phase_at(off_sh_gu, {cap, 1280}, aila::DType::bf16);
-    buf_.shared_inter_buf = phase_at(off_sh_in, {cap, 640}, aila::DType::bf16);
+    buf_.shared_gate_up_buf = phase_at(off_sh_gu, {cap, 2 * shared_inter}, aila::DType::bf16);
+    buf_.shared_inter_buf = phase_at(off_sh_in, {cap, shared_inter}, aila::DType::bf16);
     buf_.shared_out_buf = phase_at(off_sh_out, {cap, hidden_size_}, aila::DType::bf16);
 
     if (s_expert_major) {

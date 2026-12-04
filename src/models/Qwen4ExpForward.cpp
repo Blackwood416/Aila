@@ -369,8 +369,11 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         (count == 1 || ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
         s_fused_hc && hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w);
 
+    const bool hc_esimd_dims_ok =
+        (hidden_size_ == 2560 && lowrank == 320) ||
+        (hidden_size_ == 2048 && lowrank == 256);
     if (!decodeHcReferenceForTest_ && decode_hc_shape_ok &&
-        hidden_size_ == 2560 && lowrank == 320 && hc_down_wg == 256 && !hc_up_streams) {
+        hc_esimd_dims_ok && hc_down_wg == 256 && !hc_up_streams) {
         if (pending_mlp && pending_mlp->pending) {
             aurex::hc_inject_add_grouped_rms_norm_bf16(
                 ctx.aurex(), pending_mlp->hidden, pending_mlp->y, pending_mlp->inject,
@@ -624,10 +627,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
 
-    // Repeat embedding 4x into hidden4: [count, 10240]
+    // Repeat embedding 4x into hidden4: [count, 4 * hidden_size_]
     const bf16* embed_ptr = static_cast<const bf16*>(buf_.x.data());
     bf16* hidden4_ptr = static_cast<bf16*>(buf_.hidden4.data());
     const int h_size = hidden_size_;
+    const size_t hc_hidden_stride = static_cast<size_t>(4) * static_cast<size_t>(h_size);
 
     if (count == 1 && (h_size % 8 == 0)) {
         using vec8 = sycl::vec<bf16, 8>;
@@ -659,7 +663,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                     const size_t t = item.get_group(0);
                     const int lid = static_cast<int>(item.get_local_id(1));
                     const size_t t_embed_base = t * h_size;
-                    const size_t t_hidden_base = t * 10240;
+                    const size_t t_hidden_base = t * hc_hidden_stride;
                     for (int i = lid; i < dim8; i += wg) {
                         const vec8 val = *reinterpret_cast<const vec8*>(embed_ptr + t_embed_base + i * 8);
 #pragma unroll
@@ -676,7 +680,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                 size_t d = idx[0] % h_size;
                 bf16 val = embed_ptr[idx[0]];
                 for (int s = 0; s < 4; ++s) {
-                    hidden4_ptr[t * 10240 + s * h_size + d] = val;
+                    hidden4_ptr[t * hc_hidden_stride + s * h_size + d] = val;
                 }
             });
         });
@@ -941,8 +945,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             count <= verification_stage_rows_for_test_) {
             pending_mlp.Materialize();
             ctx.queue().memcpy(
-                verification_hidden_in_for_test_ + size_t(L) * verification_stage_rows_for_test_ * 10240,
-                buf_.hidden4.data(), size_t(count) * 10240 * sizeof(bf16));
+                verification_hidden_in_for_test_ + size_t(L) * verification_stage_rows_for_test_ * hc_hidden_stride,
+                buf_.hidden4.data(), size_t(count) * hc_hidden_stride * sizeof(bf16));
         }
         if (pending_mlp.pending)
             RunHyperConnectionCombined(ctx, layer.attn_hc, count, true, nullptr, nullptr, &pending_mlp);
@@ -960,8 +964,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         RunAttentionWindow(ctx, session, L, count, start_pos, interior, checkpoint_after, !is_prefill);
         if (verification_attn_raw_for_test_ && count <= verification_stage_rows_for_test_) {
             ctx.queue().memcpy(
-                verification_attn_raw_for_test_ + size_t(L) * verification_stage_rows_for_test_ * 6144,
-                buf_.attn_out.data(), size_t(count) * 6144 * sizeof(bf16));
+                verification_attn_raw_for_test_ + size_t(L) * verification_stage_rows_for_test_ * static_cast<size_t>(full_q_dim_),
+                buf_.attn_out.data(), size_t(count) * static_cast<size_t>(full_q_dim_) * sizeof(bf16));
         }
         if (verification_attn_out_for_test_ && count <= verification_stage_rows_for_test_) {
             ctx.queue().memcpy(
@@ -992,10 +996,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         const bool moe_front_fused = s_moe_front_fused && s_front_native_gemv && moeFrontFusedGpu_ &&
             !decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
             (count == 1 || (options.decode_verification && count >= 2 && count <= 4)) && !is_prefill &&
-            hidden_size_ == 2560 && cfg_.num_experts == 512 && layer.router_w && layer.shared_expert_gate_w &&
+            (hidden_size_ % 64) == 0 && (cfg_.num_experts == 512 || cfg_.num_experts == 256) &&
+            layer.router_w && layer.shared_expert_gate_w &&
             layer.router_w->dtype() == aila::DType::bf16 &&
             layer.shared_expert_gate_w->dtype() == aila::DType::bf16 &&
-            layer.router_w->numel() == int64_t(512) * hidden_size_ && layer.shared_expert_gate_w->numel() == hidden_size_;
+            layer.router_w->numel() == int64_t(cfg_.num_experts) * hidden_size_ && layer.shared_expert_gate_w->numel() == hidden_size_;
         const bool fused_x_stagein = moe_front_fused && expert_executor_.cpu_overlap_enabled() &&
             expert_executor_.x_host_ptr() != nullptr && count <= expert_executor_.max_cpu_tokens();
         const bool stagein_hoisted = !fused_x_stagein && s_stagein_hoist &&
@@ -1012,14 +1017,18 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             AILA_LOG_DEBUG("[Q4E StageInAfterRoute] enabled=1 count=1 copy_q_gate=1");
             stagein_after_route_logged = true;
         }
-        if (stagein_hoisted)
+        if (stagein_hoisted) {
+            complete_deferred_cpu_join();
             expert_executor_.StageResidentInput(buf_.x.data_as<bf16>(), count,
                 mlp_hc_ev ? &*mlp_hc_ev : nullptr);
+        }
 
         // 2.5. MoE Computation
-        if (!fused_x_stagein && !stagein_after_route && !stagein_hoisted && count == 1 && expert_executor_.cpu_overlap_enabled())
+        if (!fused_x_stagein && !stagein_after_route && !stagein_hoisted && count == 1 && expert_executor_.cpu_overlap_enabled()) {
+            complete_deferred_cpu_join();
             expert_executor_.StageResidentInput(buf_.x.data_as<bf16>(), count,
                 mlp_hc_ev ? &*mlp_hc_ev : nullptr);
+        }
         dev_mark(kDevStageIn);
         dev_mark(kDevPreRouter);
         const auto t_moe_front = hsplit_begin();
@@ -1057,10 +1066,15 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             ? aurex::router_softmax_topk512_bf16(
                   ctx.aurex(), static_cast<const bf16*>(buf_.router_scores.data()),
                   router_host_ids_, router_host_weights_, count, top_k, true)
-            : ops::router_softmax_topk_device(
-                  ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
-                  router_host_ids_, router_host_weights_,
-                  count, cfg_.num_experts, top_k, true);
+            : ((!decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
+                cfg_.num_experts == 256 && top_k >= 1 && top_k <= 16)
+               ? aurex::router_softmax_topk256_bf16(
+                     ctx.aurex(), static_cast<const bf16*>(buf_.router_scores.data()),
+                     router_host_ids_, router_host_weights_, count, top_k, true)
+               : ops::router_softmax_topk_device(
+                     ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
+                     router_host_ids_, router_host_weights_,
+                     count, cfg_.num_experts, top_k, true));
         if (s_profile && L == 0) {
             const auto t_after_topk = std::chrono::steady_clock::now();
             AILA_LOG_DEBUG(
@@ -1241,7 +1255,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
         if (!s_dump_dir.empty()) {
             std::string dump_path = s_dump_dir + "/layer_" + std::to_string(L) + ".bin";
-            dump_hidden_row(ctx, dump_path, buf_.hidden4, count - 1, 10240);
+            dump_hidden_row(ctx, dump_path, buf_.hidden4, count - 1, 4 * hidden_size_);
         }
     }
 
@@ -1321,7 +1335,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
         if (!s_dump_dir.empty()) {
             std::string mixer_path = s_dump_dir + "/mixer.bin";
-            dump_hidden_row(ctx, mixer_path, buf_.x, count - 1, 2560);
+            dump_hidden_row(ctx, mixer_path, buf_.x, count - 1, hidden_size_);
         }
 
         // 4. LM Head (Compute for last token)

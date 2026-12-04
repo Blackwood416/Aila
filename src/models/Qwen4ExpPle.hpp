@@ -120,7 +120,8 @@ public:
               int ple_layer_id = 1,
               int max_tokens = 2048,
               float eps = 1e-6f,
-              std::string* error_message = nullptr);
+              std::string* error_message = nullptr,
+              int embed_dim = EMBED_DIM);
 
     // Compute n-gram IDs from token history.
     // token_history: full sequence including initial context tokens [prev_tokens, input_ids]
@@ -254,6 +255,9 @@ public:
 
     bool is_initialized() const { return initialized_; }
     uint64_t workspace_generation() const noexcept { return workspace_generation_; }
+    int embed_dim() const noexcept { return embed_dim_; }
+    int head_dim() const noexcept { return head_dim_; }
+    int hc_hidden_size() const noexcept { return hc_hidden_size_; }
 
     const std::array<int64_t, 3>& layer_multipliers() const { return layer_multipliers_; }
     const std::array<int64_t, 16>& ngram_heads_vocab_sizes() const { return ngram_heads_vocab_sizes_; }
@@ -296,6 +300,11 @@ private:
     int compute_capacity_ = 0;
     float eps_ = 1e-6f;
     bool rows_decode_ = false;
+    int embed_dim_ = EMBED_DIM;
+    int head_dim_ = HEAD_DIM;
+    int hc_hidden_size_ = HC_HIDDEN_SIZE;
+    int row_packed_bytes_ = HEAD_DIM / 2;
+    int row_scales_count_ = HEAD_DIM / 32;
 
     std::array<int64_t, 3> layer_multipliers_{};
     std::array<int64_t, 16> ngram_heads_vocab_sizes_{};

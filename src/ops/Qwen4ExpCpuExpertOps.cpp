@@ -613,7 +613,7 @@ static inline __attribute__((always_inline)) float nf4_q8_dot_activation64(const
     return hsum256_ps(accumulator);
 }
 
-template <A64ScaleMode Mode>
+template <int HiddenDim, int IntermediateDim, A64ScaleMode Mode>
 static void nf4_q8_activation64_gate_tile(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values, const float* scales, __m128i lut,
     float lut_scale, bool nf4_scale_shift, bf16* h) {
@@ -621,10 +621,10 @@ static void nf4_q8_activation64_gate_tile(const MoeExpertSlotHost& slot,
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
     for (int row = begin; row < begin + 16; ++row) {
-        const float gate = nf4_q8_dot_activation64<kHiddenDim, Mode>(slot.gate_up_packed,
+        const float gate = nf4_q8_dot_activation64<HiddenDim, Mode>(slot.gate_up_packed,
             slot.gate_up_absmax, slot.gate_up_nested, row, values, scales, lut, lut_scale, nf4_scale_shift);
-        const float up = nf4_q8_dot_activation64<kHiddenDim, Mode>(slot.gate_up_packed,
-            slot.gate_up_absmax, slot.gate_up_nested, row + kIntermediateDim,
+        const float up = nf4_q8_dot_activation64<HiddenDim, Mode>(slot.gate_up_packed,
+            slot.gate_up_absmax, slot.gate_up_nested, row + IntermediateDim,
             values, scales, lut, lut_scale, nf4_scale_shift);
         const float denominator = 1.0f + std::exp(-gate);
         const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
@@ -632,12 +632,12 @@ static void nf4_q8_activation64_gate_tile(const MoeExpertSlotHost& slot,
     }
 }
 
-template <A64ScaleMode Mode>
+template <int IntermediateDim, A64ScaleMode Mode>
 static void nf4_q8_activation64_down_tile(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values, const float* scales, __m128i lut,
     float lut_scale, bool nf4_scale_shift, float* out) {
     for (int row = begin; row < begin + 32; ++row)
-        out[row] = nf4_q8_dot_activation64<kIntermediateDim, Mode>(slot.down_packed,
+        out[row] = nf4_q8_dot_activation64<IntermediateDim, Mode>(slot.down_packed,
             slot.down_absmax, slot.down_nested, row, values, scales, lut, lut_scale, nf4_scale_shift);
 }
 
@@ -908,7 +908,7 @@ inline void mark_a64_row2_enabled() {
         AILA_LOG_DEBUG("[Q4E A64Row2Enabled] rows=2");
 }
 
-template <A64ScaleMode Mode>
+template <int HiddenDim, int IntermediateDim, A64ScaleMode Mode>
 static void dispatch_a64_gate_tile_pair(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values_a, const float* scales_a,
     const int8_t* values_b, const float* scales_b,
@@ -918,9 +918,9 @@ static void dispatch_a64_gate_tile_pair(const MoeExpertSlotHost& slot,
 #endif
     for (int row = begin; row < begin + tile_rows; ++row) {
         float dots_a[2], dots_b[2];
-        nf4_q8_dot_activation64_rows2_pair<kHiddenDim, Mode>(slot.gate_up_packed,
+        nf4_q8_dot_activation64_rows2_pair<HiddenDim, Mode>(slot.gate_up_packed,
             slot.gate_up_absmax, slot.gate_up_nested,
-            row, row + kIntermediateDim,
+            row, row + IntermediateDim,
             values_a, scales_a, values_b, scales_b,
             lut, lut_scale, nf4_scale_shift, dots_a, dots_b);
         {
@@ -939,13 +939,13 @@ static void dispatch_a64_gate_tile_pair(const MoeExpertSlotHost& slot,
     mark_a64_row2_enabled();
 }
 
-template <A64ScaleMode Mode>
+template <int IntermediateDim, A64ScaleMode Mode>
 static void dispatch_a64_down_tile_pair(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values_a, const float* scales_a,
     const int8_t* values_b, const float* scales_b,
     __m128i lut, float lut_scale, bool nf4_scale_shift, float* out_a, float* out_b, int tile_rows = 32) {
     for (int row = begin; row < begin + tile_rows; row += 2) {
-        nf4_q8_dot_activation64_rows2_pair<kIntermediateDim, Mode>(slot.down_packed,
+        nf4_q8_dot_activation64_rows2_pair<IntermediateDim, Mode>(slot.down_packed,
             slot.down_absmax, slot.down_nested, row, row + 1,
             values_a, scales_a, values_b, scales_b,
             lut, lut_scale, nf4_scale_shift, out_a + row, out_b + row);
@@ -953,12 +953,12 @@ static void dispatch_a64_down_tile_pair(const MoeExpertSlotHost& slot,
     mark_a64_row2_enabled();
 }
 
-template <A64ScaleMode Mode>
+template <int HiddenDim, int IntermediateDim, A64ScaleMode Mode>
 static void dispatch_a64_gate_tile(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values, const float* scales, __m128i lut,
     float lut_scale, bool nf4_scale_shift, bf16* h, bool row2) {
     if (!row2) {
-        nf4_q8_activation64_gate_tile<Mode>(slot, begin, values, scales,
+        nf4_q8_activation64_gate_tile<HiddenDim, IntermediateDim, Mode>(slot, begin, values, scales,
             lut, lut_scale, nf4_scale_shift, h);
         return;
     }
@@ -967,10 +967,10 @@ static void dispatch_a64_gate_tile(const MoeExpertSlotHost& slot,
 #endif
     for (int row = begin; row < begin + 16; row += 2) {
         float dots[4];
-        nf4_q8_dot_activation64_rows4<kHiddenDim, Mode>(slot.gate_up_packed,
+        nf4_q8_dot_activation64_rows4<HiddenDim, Mode>(slot.gate_up_packed,
             slot.gate_up_absmax, slot.gate_up_nested,
-            row, row + kIntermediateDim,
-            row + 1, row + 1 + kIntermediateDim,
+            row, row + IntermediateDim,
+            row + 1, row + 1 + IntermediateDim,
             values, scales, lut, lut_scale, nf4_scale_shift, dots);
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
@@ -985,17 +985,17 @@ static void dispatch_a64_gate_tile(const MoeExpertSlotHost& slot,
     mark_a64_row2_enabled();
 }
 
-template <A64ScaleMode Mode>
+template <int IntermediateDim, A64ScaleMode Mode>
 static void dispatch_a64_down_tile(const MoeExpertSlotHost& slot,
     int begin, const int8_t* values, const float* scales, __m128i lut,
     float lut_scale, bool nf4_scale_shift, float* out, bool row2) {
     if (!row2) {
-        nf4_q8_activation64_down_tile<Mode>(slot, begin, values, scales,
+        nf4_q8_activation64_down_tile<IntermediateDim, Mode>(slot, begin, values, scales,
             lut, lut_scale, nf4_scale_shift, out);
         return;
     }
     for (int row = begin; row < begin + 32; row += 4)
-        nf4_q8_dot_activation64_rows4<kIntermediateDim, Mode>(slot.down_packed,
+        nf4_q8_dot_activation64_rows4<IntermediateDim, Mode>(slot.down_packed,
             slot.down_absmax, slot.down_nested,
             row, row + 1, row + 2, row + 3,
             values, scales, lut, lut_scale, nf4_scale_shift, out + row);
@@ -1084,13 +1084,14 @@ uint64_t nf4_q8_phase_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+template <int HiddenDim, int IntermediateDim>
 static void nf4_q8_activation64_dag_tiles(const CpuExpertTask* tasks, int count,
     const int8_t* input, const float* input_scales, bf16* h, float* out,
     int8_t* intermediate, float* intermediate_scales, __m128i lut, float lut_scale,
     bool nf4_scale_shift, bool a64_specialize, bool a64_row2,
     const CpuExpertDagTestHooks* test_hooks) {
     constexpr int GateTile = 16, DownTile = 32;
-    constexpr int GateTiles = kIntermediateDim / GateTile;
+    constexpr int GateTiles = IntermediateDim / GateTile;
     struct alignas(64) GateCountdown { std::atomic<int> remaining{GateTiles}; };
     GateCountdown remaining[kMaxExpertBatchTasks];
     struct ActiveTile {
@@ -1107,20 +1108,20 @@ static void nf4_q8_activation64_dag_tiles(const CpuExpertTask* tasks, int count,
         ActiveTile active(test_hooks ? test_hooks->active_tiles : nullptr);
         const auto& slot=tasks[c].slot;
         const auto mode=a64_specialize ? a64_scale_mode(slot.down_absmax,slot.down_nested,nf4_scale_shift) : A64ScaleMode::Generic;
-        const auto* values=intermediate+c*kIntermediateDim;
-        const auto* scales=intermediate_scales+c*(kIntermediateDim/64);
-        auto* output=out+c*kHiddenDim;
+        const auto* values=intermediate+c*IntermediateDim;
+        const auto* scales=intermediate_scales+c*(IntermediateDim/64);
+        auto* output=out+c*HiddenDim;
         switch(mode) {
         case A64ScaleMode::FlatF32:
-            dispatch_a64_down_tile<A64ScaleMode::FlatF32>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::FlatF32>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256:
-            dispatch_a64_down_tile<A64ScaleMode::Nested256>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256Register:
-            dispatch_a64_down_tile<A64ScaleMode::Nested256Register>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256Register>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256ByteShuffle:
-            dispatch_a64_down_tile<A64ScaleMode::Nested256ByteShuffle>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         default:
-            dispatch_a64_down_tile<A64ScaleMode::Generic>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Generic>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         }
         if(a64_specialize || a64_row2)mark_a64_specialize_enabled(mode);
     };
@@ -1130,36 +1131,36 @@ static void nf4_q8_activation64_dag_tiles(const CpuExpertTask* tasks, int count,
             throw std::runtime_error("Injected CPU expert DAG gate failure");
         const auto& slot=tasks[c].slot;
         const auto mode=a64_specialize ? a64_scale_mode(slot.gate_up_absmax,slot.gate_up_nested,nf4_scale_shift) : A64ScaleMode::Generic;
-        const auto* values=input+tasks[c].token*kHiddenDim;
-        const auto* scales=input_scales+tasks[c].token*(kHiddenDim/64);
-        auto* output=h+c*kIntermediateDim;
+        const auto* values=input+tasks[c].token*HiddenDim;
+        const auto* scales=input_scales+tasks[c].token*(HiddenDim/64);
+        auto* output=h+c*IntermediateDim;
         switch(mode) {
         case A64ScaleMode::FlatF32:
-            dispatch_a64_gate_tile<A64ScaleMode::FlatF32>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::FlatF32>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256:
-            dispatch_a64_gate_tile<A64ScaleMode::Nested256>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256Register:
-            dispatch_a64_gate_tile<A64ScaleMode::Nested256Register>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256Register>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         case A64ScaleMode::Nested256ByteShuffle:
-            dispatch_a64_gate_tile<A64ScaleMode::Nested256ByteShuffle>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         default:
-            dispatch_a64_gate_tile<A64ScaleMode::Generic>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
+            dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Generic>(slot,begin,values,scales,lut,lut_scale,nf4_scale_shift,output,a64_row2);break;
         }
         if(a64_specialize || a64_row2)mark_a64_specialize_enabled(mode);
         // Every gate tile releases its BF16 stores. The final acq_rel RMW
-        // acquires the complete expert h before quantization reads all 640 rows.
+        // acquires the complete expert h before quantization reads all rows.
         if(remaining[c].remaining.fetch_sub(1,std::memory_order_acq_rel)==1) {
-            quantize_bf16_q8_activation64(output,kIntermediateDim,
-                intermediate+c*kIntermediateDim,intermediate_scales+c*(kIntermediateDim/64));
+            quantize_bf16_q8_activation64(output,IntermediateDim,
+                intermediate+c*IntermediateDim,intermediate_scales+c*(IntermediateDim/64));
             // Publish complete quantization to independently scheduled row
             // tasks. Other experts' gate tiles need not reach a batch barrier.
-            for(int begin_down=0;begin_down<kHiddenDim;begin_down+=DownTile)
+            for(int begin_down=0;begin_down<HiddenDim;begin_down+=DownTile)
                 group.run([&,c,begin_down] {down_tile(c,begin_down);});
         }
     };
     try {
         // Keep row-level parallelism even when there is only one cold expert.
-        for(int c=0;c<count;++c)for(int begin=0;begin<kIntermediateDim;begin+=GateTile)
+        for(int c=0;c<count;++c)for(int begin=0;begin<IntermediateDim;begin+=GateTile)
             group.run([&,c,begin] {gate_tile(c,begin);});
         group.wait();
     } catch(...) {
@@ -1171,20 +1172,17 @@ static void nf4_q8_activation64_dag_tiles(const CpuExpertTask* tasks, int count,
     }
 }
 
-static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
+template <int HiddenDim, int IntermediateDim>
+static void nf4_q8_batch_forward_impl(const CpuExpertTask* tasks, int count,
     const bf16* x, int tokens, bf16* h, float* out, const float* qmap, bool row4,
     bool block64, bool activation64, CpuExpertPhaseTimings* timings, bool nf4_scale_shift,
     bool a64_specialize, bool a64_row2, bool per_expert_dag,
     const CpuExpertDagTestHooks* dag_test_hooks,
-    // Optional (AILA_Q4E_VERIFY_CPU_MERGE) grouped schedule: members of one
-    // group iterate the same tile body back to back, so the packed weights of
-    // that tile stay in L1/L2 across the group's tasks. Null keeps the exact
-    // ungrouped schedule. `groups` must be non-null when group_count > 0.
     const CpuExpertGroup* groups = nullptr, const int* members = nullptr, int group_count = 0) {
-    alignas(64) int8_t input[4 * kHiddenDim];
-    alignas(64) float input_scales[4 * kHiddenDim / 32];
-    alignas(64) int8_t intermediate[kMaxExpertBatchTasks * kIntermediateDim];
-    alignas(64) float intermediate_scales[kMaxExpertBatchTasks * kIntermediateDim / 32];
+    alignas(64) int8_t input[4 * HiddenDim];
+    alignas(64) float input_scales[4 * HiddenDim / 32];
+    alignas(64) int8_t intermediate[kMaxExpertBatchTasks * IntermediateDim];
+    alignas(64) float intermediate_scales[kMaxExpertBatchTasks * IntermediateDim / 32];
     alignas(16) int8_t table[16];
     float maximum = 0.0f;
     for (int i = 0; i < 16; ++i) maximum = std::max(maximum, std::abs(qmap[i]));
@@ -1198,10 +1196,10 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
     uint64_t phase_begin = timings ? nf4_q8_phase_ns() : 0;
     const int activation_block = activation64 ? 64 : 32;
     for (int t = 0; t < tokens; ++t) {
-        if (activation64) quantize_bf16_q8_activation64(x + t * kHiddenDim, kHiddenDim,
-            input + t * kHiddenDim, input_scales + t * (kHiddenDim / activation_block));
-        else quantize_bf16_q8(x + t * kHiddenDim, kHiddenDim, input + t * kHiddenDim,
-            input_scales + t * (kHiddenDim / activation_block));
+        if (activation64) quantize_bf16_q8_activation64(x + t * HiddenDim, HiddenDim,
+            input + t * HiddenDim, input_scales + t * (HiddenDim / activation_block));
+        else quantize_bf16_q8(x + t * HiddenDim, HiddenDim, input + t * HiddenDim,
+            input_scales + t * (HiddenDim / activation_block));
     }
     if (timings) {
         const uint64_t now = nf4_q8_phase_ns();
@@ -1210,86 +1208,76 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
     }
     if(per_expert_dag && activation64 && !timings && !currentTilePool) {
         if (group_count > 0) {
-            // The per-expert DAG schedules one task at a time and cannot carry
-            // the group map; both switches are opt-in, so keep the exact
-            // ungrouped DAG bytes instead of silently rescheduling.
-            nf4_q8_batch_forward(tasks, count, x, tokens, h, out, qmap, row4, block64, activation64, timings,
+            nf4_q8_batch_forward_impl<HiddenDim, IntermediateDim>(tasks, count, x, tokens, h, out, qmap, row4, block64, activation64, timings,
                 nf4_scale_shift, a64_specialize, a64_row2, per_expert_dag, dag_test_hooks);
             return;
         }
         static std::atomic<bool> reported{false};
         if(!reported.exchange(true,std::memory_order_relaxed))
             AILA_LOG_DEBUG("[Q4E CpuExpertDagEnabled] actual=1 gate_tile=16 down_tile=32 expert_dependency=1");
-        nf4_q8_activation64_dag_tiles(tasks,count,input,input_scales,h,out,
+        nf4_q8_activation64_dag_tiles<HiddenDim, IntermediateDim>(tasks,count,input,input_scales,h,out,
             intermediate,intermediate_scales,lut,lut_scale,nf4_scale_shift,a64_specialize,a64_row2,dag_test_hooks);
         return;
     }
     constexpr int gate_tile = 16, down_tile = 32;
-    const int gate_tile_cols = kIntermediateDim / gate_tile;
-    // Single (task, tile) body shared by the ungrouped loop and the grouped
-    // (AILA_Q4E_VERIFY_CPU_MERGE) loop below. `c` owns both the activation row
-    // and the output row, so every call is byte-identical to the ungrouped
-    // body; only the interleaving across independent tasks changes.
+    const int gate_tile_cols = IntermediateDim / gate_tile;
     auto nf4_q8_gate_tile_body = [&](int c, int begin) {
                 const auto& slot = tasks[c].slot;
-                const auto* values = input + tasks[c].token * kHiddenDim;
+                const auto* values = input + tasks[c].token * HiddenDim;
                 if (activation64 && (a64_specialize || a64_row2)) {
-                    const auto* scales64 = input_scales + tasks[c].token * (kHiddenDim / 64);
-                    auto* output = h + c * kIntermediateDim;
+                    const auto* scales64 = input_scales + tasks[c].token * (HiddenDim / 64);
+                    auto* output = h + c * IntermediateDim;
                     const auto mode = a64_specialize
                         ? a64_scale_mode(slot.gate_up_absmax, slot.gate_up_nested, nf4_scale_shift)
                         : A64ScaleMode::Generic;
                     switch (mode) {
                     case A64ScaleMode::FlatF32:
-                        dispatch_a64_gate_tile<A64ScaleMode::FlatF32>(slot, begin,
+                        dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::FlatF32>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256:
-                        dispatch_a64_gate_tile<A64ScaleMode::Nested256>(slot, begin,
+                        dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256Register:
-                        dispatch_a64_gate_tile<A64ScaleMode::Nested256Register>(slot, begin,
+                        dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256Register>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256ByteShuffle:
-                        dispatch_a64_gate_tile<A64ScaleMode::Nested256ByteShuffle>(slot, begin,
+                        dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     default:
-                        dispatch_a64_gate_tile<A64ScaleMode::Generic>(slot, begin,
+                        dispatch_a64_gate_tile<HiddenDim, IntermediateDim, A64ScaleMode::Generic>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     }
                     mark_a64_specialize_enabled(mode);
                     return;
                 }
-                const auto* scales = input_scales + tasks[c].token * (kHiddenDim / activation_block);
+                const auto* scales = input_scales + tasks[c].token * (HiddenDim / activation_block);
                 if (activation64) {
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
                     for (int row = begin; row < begin + gate_tile; ++row) {
-                        const float gate = nf4_q8_dot_activation64<kHiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
+                        const float gate = nf4_q8_dot_activation64<HiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
                             slot.gate_up_nested, row, values, scales, lut, lut_scale, nf4_scale_shift);
-                        const float up = nf4_q8_dot_activation64<kHiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
-                            slot.gate_up_nested, row + kIntermediateDim, values, scales, lut, lut_scale, nf4_scale_shift);
+                        const float up = nf4_q8_dot_activation64<HiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
+                            slot.gate_up_nested, row + IntermediateDim, values, scales, lut, lut_scale, nf4_scale_shift);
                         const float denominator = 1.0f + std::exp(-gate);
                         const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
-                        h[c * kIntermediateDim + row] = bf16(silu * up);
+                        h[c * IntermediateDim + row] = bf16(silu * up);
                     }
                 } else if (row4) {
                     for (int row = begin; row < begin + gate_tile; row += 2) {
                         float dots[4];
-                        nf4_q8_dot_rows4<kHiddenDim>(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested,
-                            row, row + kIntermediateDim, row + 1, row + 1 + kIntermediateDim,
+                        nf4_q8_dot_rows4<HiddenDim>(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested,
+                            row, row + IntermediateDim, row + 1, row + 1 + IntermediateDim,
                             values, scales, lut, lut_scale, dots, nf4_scale_shift);
 #if defined(__clang__)
-                        // Preserve H8's scalar expf. With fast-math, merging
-                        // these two rows selects SVML vector exp and can cross
-                        // a BF16 rounding boundary on real model weights.
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
                         for (int r = 0; r < 2; ++r) {
                             const float gate = dots[r * 2], up = dots[r * 2 + 1];
                             const float denominator = 1.0f + std::exp(-gate);
                             const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
-                            h[c * kIntermediateDim + row + r] = bf16(silu * up);
+                            h[c * IntermediateDim + row + r] = bf16(silu * up);
                         }
                     }
                 } else if (block64) {
@@ -1297,22 +1285,22 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
                     for (int row = begin; row < begin + gate_tile; ++row) {
-                        const float gate = nf4_q8_dot_block64<kHiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
+                        const float gate = nf4_q8_dot_block64<HiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
                             slot.gate_up_nested, row, values, scales, lut, lut_scale, nf4_scale_shift);
-                        const float up = nf4_q8_dot_block64<kHiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
-                            slot.gate_up_nested, row + kIntermediateDim, values, scales, lut, lut_scale, nf4_scale_shift);
+                        const float up = nf4_q8_dot_block64<HiddenDim>(slot.gate_up_packed, slot.gate_up_absmax,
+                            slot.gate_up_nested, row + IntermediateDim, values, scales, lut, lut_scale, nf4_scale_shift);
                         const float denominator = 1.0f + std::exp(-gate);
                         const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
-                        h[c * kIntermediateDim + row] = bf16(silu * up);
+                        h[c * IntermediateDim + row] = bf16(silu * up);
                     }
                 } else for (int row = begin; row < begin + gate_tile; ++row) {
                     const float gate = nf4_q8_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested,
-                        row, values, scales, kHiddenDim, lut, lut_scale, nf4_scale_shift);
+                        row, values, scales, HiddenDim, lut, lut_scale, nf4_scale_shift);
                     const float up = nf4_q8_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested,
-                        row + kIntermediateDim, values, scales, kHiddenDim, lut, lut_scale, nf4_scale_shift);
+                        row + IntermediateDim, values, scales, HiddenDim, lut, lut_scale, nf4_scale_shift);
                     const float denominator = 1.0f + std::exp(-gate);
                     const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
-                    h[c * kIntermediateDim + row] = bf16(silu * up);
+                    h[c * IntermediateDim + row] = bf16(silu * up);
                 }
     };
     auto nf4_q8_gate_tile_pair_body = [&](int c0, int c1, int begin, int tile_rows = 16) {
@@ -1322,59 +1310,59 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
             return;
         }
         const auto& slot = tasks[c0].slot;
-        const auto* values0 = input + tasks[c0].token * kHiddenDim;
-        const auto* scales0 = input_scales + tasks[c0].token * (kHiddenDim / 64);
-        auto* output0 = h + c0 * kIntermediateDim;
-        const auto* values1 = input + tasks[c1].token * kHiddenDim;
-        const auto* scales1 = input_scales + tasks[c1].token * (kHiddenDim / 64);
-        auto* output1 = h + c1 * kIntermediateDim;
+        const auto* values0 = input + tasks[c0].token * HiddenDim;
+        const auto* scales0 = input_scales + tasks[c0].token * (HiddenDim / 64);
+        auto* output0 = h + c0 * IntermediateDim;
+        const auto* values1 = input + tasks[c1].token * HiddenDim;
+        const auto* scales1 = input_scales + tasks[c1].token * (HiddenDim / 64);
+        auto* output1 = h + c1 * IntermediateDim;
         const auto mode = a64_specialize
             ? a64_scale_mode(slot.gate_up_absmax, slot.gate_up_nested, nf4_scale_shift)
             : A64ScaleMode::Generic;
         switch (mode) {
         case A64ScaleMode::FlatF32:
-            dispatch_a64_gate_tile_pair<A64ScaleMode::FlatF32>(slot, begin,
+            dispatch_a64_gate_tile_pair<HiddenDim, IntermediateDim, A64ScaleMode::FlatF32>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256:
-            dispatch_a64_gate_tile_pair<A64ScaleMode::Nested256>(slot, begin,
+            dispatch_a64_gate_tile_pair<HiddenDim, IntermediateDim, A64ScaleMode::Nested256>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256Register:
-            dispatch_a64_gate_tile_pair<A64ScaleMode::Nested256Register>(slot, begin,
+            dispatch_a64_gate_tile_pair<HiddenDim, IntermediateDim, A64ScaleMode::Nested256Register>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256ByteShuffle:
-            dispatch_a64_gate_tile_pair<A64ScaleMode::Nested256ByteShuffle>(slot, begin,
+            dispatch_a64_gate_tile_pair<HiddenDim, IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         default:
-            dispatch_a64_gate_tile_pair<A64ScaleMode::Generic>(slot, begin,
+            dispatch_a64_gate_tile_pair<HiddenDim, IntermediateDim, A64ScaleMode::Generic>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         }
         mark_a64_specialize_enabled(mode);
     };
-    const int down_tile_cols = kHiddenDim / down_tile;
+    const int down_tile_cols = HiddenDim / down_tile;
     auto nf4_q8_down_tile_body = [&](int c, int begin) {
                 const auto& slot = tasks[c].slot;
                 if (activation64 && (a64_specialize || a64_row2)) {
-                    const auto* values = intermediate + c * kIntermediateDim;
-                    const auto* scales64 = intermediate_scales + c * (kIntermediateDim / 64);
-                    auto* output = out + c * kHiddenDim;
+                    const auto* values = intermediate + c * IntermediateDim;
+                    const auto* scales64 = intermediate_scales + c * (IntermediateDim / 64);
+                    auto* output = out + c * HiddenDim;
                     const auto mode = a64_specialize
                         ? a64_scale_mode(slot.down_absmax, slot.down_nested, nf4_scale_shift)
                         : A64ScaleMode::Generic;
                     switch (mode) {
                     case A64ScaleMode::FlatF32:
-                        dispatch_a64_down_tile<A64ScaleMode::FlatF32>(slot, begin,
+                        dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::FlatF32>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256:
-                        dispatch_a64_down_tile<A64ScaleMode::Nested256>(slot, begin,
+                        dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256Register:
-                        dispatch_a64_down_tile<A64ScaleMode::Nested256Register>(slot, begin,
+                        dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256Register>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     case A64ScaleMode::Nested256ByteShuffle:
-                        dispatch_a64_down_tile<A64ScaleMode::Nested256ByteShuffle>(slot, begin,
+                        dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     default:
-                        dispatch_a64_down_tile<A64ScaleMode::Generic>(slot, begin,
+                        dispatch_a64_down_tile<IntermediateDim, A64ScaleMode::Generic>(slot, begin,
                             values, scales64, lut, lut_scale, nf4_scale_shift, output, a64_row2); break;
                     }
                     mark_a64_specialize_enabled(mode);
@@ -1382,24 +1370,24 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
                 }
                 if (activation64) {
                     for (int row = begin; row < begin + down_tile; ++row)
-                        out[c * kHiddenDim + row] = nf4_q8_dot_activation64<kIntermediateDim>(slot.down_packed,
-                            slot.down_absmax, slot.down_nested, row, intermediate + c * kIntermediateDim,
-                            intermediate_scales + c * (kIntermediateDim / activation_block), lut, lut_scale, nf4_scale_shift);
+                        out[c * HiddenDim + row] = nf4_q8_dot_activation64<IntermediateDim>(slot.down_packed,
+                            slot.down_absmax, slot.down_nested, row, intermediate + c * IntermediateDim,
+                            intermediate_scales + c * (IntermediateDim / activation_block), lut, lut_scale, nf4_scale_shift);
                 } else if (row4) {
                     for (int row = begin; row < begin + down_tile; row += 4)
-                        nf4_q8_dot_rows4<kIntermediateDim>(slot.down_packed, slot.down_absmax, slot.down_nested,
+                        nf4_q8_dot_rows4<IntermediateDim>(slot.down_packed, slot.down_absmax, slot.down_nested,
                             row, row + 1, row + 2, row + 3,
-                            intermediate + c * kIntermediateDim, intermediate_scales + c * (kIntermediateDim / 32),
-                            lut, lut_scale, out + c * kHiddenDim + row, nf4_scale_shift);
+                            intermediate + c * IntermediateDim, intermediate_scales + c * (IntermediateDim / 32),
+                            lut, lut_scale, out + c * HiddenDim + row, nf4_scale_shift);
                 } else if (block64) {
                     for (int row = begin; row < begin + down_tile; ++row)
-                        out[c * kHiddenDim + row] = nf4_q8_dot_block64<kIntermediateDim>(slot.down_packed,
-                            slot.down_absmax, slot.down_nested, row, intermediate + c * kIntermediateDim,
-                            intermediate_scales + c * (kIntermediateDim / 32), lut, lut_scale, nf4_scale_shift);
+                        out[c * HiddenDim + row] = nf4_q8_dot_block64<IntermediateDim>(slot.down_packed,
+                            slot.down_absmax, slot.down_nested, row, intermediate + c * IntermediateDim,
+                            intermediate_scales + c * (IntermediateDim / 32), lut, lut_scale, nf4_scale_shift);
                 } else for (int row = begin; row < begin + down_tile; ++row)
-                    out[c * kHiddenDim + row] = nf4_q8_dot(slot.down_packed, slot.down_absmax, slot.down_nested,
-                        row, intermediate + c * kIntermediateDim, intermediate_scales + c * (kIntermediateDim / 32),
-                        kIntermediateDim, lut, lut_scale, nf4_scale_shift);
+                    out[c * HiddenDim + row] = nf4_q8_dot(slot.down_packed, slot.down_absmax, slot.down_nested,
+                        row, intermediate + c * IntermediateDim, intermediate_scales + c * (IntermediateDim / 32),
+                        IntermediateDim, lut, lut_scale, nf4_scale_shift);
     };
     auto nf4_q8_down_tile_pair_body = [&](int c0, int c1, int begin, int tile_rows = 32) {
         if (!(activation64 && (a64_specialize || a64_row2) && a64_row2)) {
@@ -1408,30 +1396,30 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
             return;
         }
         const auto& slot = tasks[c0].slot;
-        const auto* values0 = intermediate + c0 * kIntermediateDim;
-        const auto* scales0 = intermediate_scales + c0 * (kIntermediateDim / 64);
-        auto* output0 = out + c0 * kHiddenDim;
-        const auto* values1 = intermediate + c1 * kIntermediateDim;
-        const auto* scales1 = intermediate_scales + c1 * (kIntermediateDim / 64);
-        auto* output1 = out + c1 * kHiddenDim;
+        const auto* values0 = intermediate + c0 * IntermediateDim;
+        const auto* scales0 = intermediate_scales + c0 * (IntermediateDim / 64);
+        auto* output0 = out + c0 * HiddenDim;
+        const auto* values1 = intermediate + c1 * IntermediateDim;
+        const auto* scales1 = intermediate_scales + c1 * (IntermediateDim / 64);
+        auto* output1 = out + c1 * HiddenDim;
         const auto mode = a64_specialize
             ? a64_scale_mode(slot.down_absmax, slot.down_nested, nf4_scale_shift)
             : A64ScaleMode::Generic;
         switch (mode) {
         case A64ScaleMode::FlatF32:
-            dispatch_a64_down_tile_pair<A64ScaleMode::FlatF32>(slot, begin,
+            dispatch_a64_down_tile_pair<IntermediateDim, A64ScaleMode::FlatF32>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256:
-            dispatch_a64_down_tile_pair<A64ScaleMode::Nested256>(slot, begin,
+            dispatch_a64_down_tile_pair<IntermediateDim, A64ScaleMode::Nested256>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256Register:
-            dispatch_a64_down_tile_pair<A64ScaleMode::Nested256Register>(slot, begin,
+            dispatch_a64_down_tile_pair<IntermediateDim, A64ScaleMode::Nested256Register>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         case A64ScaleMode::Nested256ByteShuffle:
-            dispatch_a64_down_tile_pair<A64ScaleMode::Nested256ByteShuffle>(slot, begin,
+            dispatch_a64_down_tile_pair<IntermediateDim, A64ScaleMode::Nested256ByteShuffle>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         default:
-            dispatch_a64_down_tile_pair<A64ScaleMode::Generic>(slot, begin,
+            dispatch_a64_down_tile_pair<IntermediateDim, A64ScaleMode::Generic>(slot, begin,
                 values0, scales0, values1, scales1, lut, lut_scale, nf4_scale_shift, output0, output1, tile_rows); break;
         }
         mark_a64_specialize_enabled(mode);
@@ -1472,9 +1460,9 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
     auto quantize_group_unit = [&](int unit) {
         if (group_count <= 0) {
             quantize_bf16_q8_activation64(
-                h + unit * kIntermediateDim, kIntermediateDim,
-                intermediate + unit * kIntermediateDim,
-                intermediate_scales + unit * (kIntermediateDim / 64));
+                h + unit * IntermediateDim, IntermediateDim,
+                intermediate + unit * IntermediateDim,
+                intermediate_scales + unit * (IntermediateDim / 64));
             return;
         }
         const int member_begin = groups[unit].member_begin;
@@ -1482,9 +1470,9 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
         for (int mi = 0; mi < member_count; ++mi) {
             const int c = members[member_begin + mi];
             quantize_bf16_q8_activation64(
-                h + c * kIntermediateDim, kIntermediateDim,
-                intermediate + c * kIntermediateDim,
-                intermediate_scales + c * (kIntermediateDim / 64));
+                h + c * IntermediateDim, IntermediateDim,
+                intermediate + c * IntermediateDim,
+                intermediate_scales + c * (IntermediateDim / 64));
         }
     };
     auto run_group_down_tile = [&](int unit, int begin) {
@@ -1550,14 +1538,12 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
         timings->gate_chunks = gate_chunks;
         phase_begin = now;
     }
-    // Gate tiles are 16 rows, while quantization scales span 32. Quantize only
-    // after the stage barrier when not already quantized per expert above.
     if (!inline_gate_quant) {
         for (int c = 0; c < count; ++c) {
-            if (activation64) quantize_bf16_q8_activation64(h + c * kIntermediateDim, kIntermediateDim,
-                intermediate + c * kIntermediateDim, intermediate_scales + c * (kIntermediateDim / activation_block));
-            else quantize_bf16_q8(h + c * kIntermediateDim, kIntermediateDim,
-                intermediate + c * kIntermediateDim, intermediate_scales + c * (kIntermediateDim / activation_block));
+            if (activation64) quantize_bf16_q8_activation64(h + c * IntermediateDim, IntermediateDim,
+                intermediate + c * IntermediateDim, intermediate_scales + c * (IntermediateDim / activation_block));
+            else quantize_bf16_q8(h + c * IntermediateDim, IntermediateDim,
+                intermediate + c * IntermediateDim, intermediate_scales + c * (IntermediateDim / activation_block));
         }
     }
     if (timings) {
@@ -1579,11 +1565,36 @@ static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
     }
 }
 
+static void nf4_q8_batch_forward(const CpuExpertTask* tasks, int count,
+    const bf16* x, int tokens, bf16* h, float* out, const float* qmap, bool row4,
+    bool block64, bool activation64, CpuExpertPhaseTimings* timings, bool nf4_scale_shift,
+    bool a64_specialize, bool a64_row2, bool per_expert_dag,
+    const CpuExpertDagTestHooks* dag_test_hooks,
+    const CpuExpertGroup* groups = nullptr, const int* members = nullptr, int group_count = 0,
+    int hidden_dim = kHiddenDim, int intermediate_dim = kIntermediateDim) {
+    if (hidden_dim == 2560 && intermediate_dim == 640) {
+        nf4_q8_batch_forward_impl<2560, 640>(tasks, count, x, tokens, h, out, qmap, row4, block64, activation64,
+            timings, nf4_scale_shift, a64_specialize, a64_row2, per_expert_dag, dag_test_hooks,
+            groups, members, group_count);
+    } else if (hidden_dim == 2048 && intermediate_dim == 512) {
+        nf4_q8_batch_forward_impl<2048, 512>(tasks, count, x, tokens, h, out, qmap, row4, block64, activation64,
+            timings, nf4_scale_shift, a64_specialize, a64_row2, per_expert_dag, dag_test_hooks,
+            groups, members, group_count);
+    } else {
+        throw std::invalid_argument("Unsupported NF4-Q8 CPU expert geometry");
+    }
+}
+
+static bool is_supported_cpu_dims(int hidden, int intermediate) {
+    return (hidden == 2560 && intermediate == 640) ||
+           (hidden == 2048 && intermediate == 512);
+}
+
 static void gpu_order_gate_up(const MoeExpertSlotHost& slot, const bf16* x, bf16* h,
                               int tokens, const float* quant_map, int in_features, int intermediate_size, int blocksize) {
     if (!slot.gate_up_packed || !x || !h || tokens <= 0) return;
-    if (tokens < 1 || tokens > 4 || in_features != kHiddenDim || intermediate_size != kIntermediateDim || blocksize != 64)
-        throw std::invalid_argument("GpuOrderAvx2 supports only H=2560 I=640 block=64 m=1..4");
+    if (tokens < 1 || tokens > 4 || !is_supported_cpu_dims(in_features, intermediate_size) || blocksize != 64)
+        throw std::invalid_argument("GpuOrderAvx2 supports only (H=2560,I=640) or (H=2048,I=512) block=64 m=1..4");
     alignas(64) float input[4 * kHiddenDim];
     convert_bf16_to_f32(x, input, tokens * in_features);
     const auto* qmap = resolve_quant_map(quant_map);
@@ -1608,8 +1619,8 @@ static void gpu_order_down(const MoeExpertSlotHost& slot, const bf16* h, float* 
                            const float* quant_map, float weight, bool accumulate,
                            int intermediate_size, int out_features, int blocksize) {
     if (!slot.down_packed || !h || !out || tokens <= 0) return;
-    if (tokens < 1 || tokens > 4 || out_features != kHiddenDim || intermediate_size != kIntermediateDim || blocksize != 64)
-        throw std::invalid_argument("GpuOrderAvx2 supports only H=2560 I=640 block=64 m=1..4");
+    if (tokens < 1 || tokens > 4 || !is_supported_cpu_dims(out_features, intermediate_size) || blocksize != 64)
+        throw std::invalid_argument("GpuOrderAvx2 supports only (H=2560,I=640) or (H=2048,I=512) block=64 m=1..4");
     if (weight == 0.0f) {
         if (!accumulate) std::memset(out, 0, static_cast<size_t>(tokens) * out_features * sizeof(float));
         return;
@@ -1835,7 +1846,7 @@ void cpu_expert_gate_up_swiglu_avx2(
 #if defined(__AVX2__)
     if (!slot.gate_up_packed || !x || !h) return;
     if (tokens <= 0 || in_features <= 0 || intermediate_size <= 0 || blocksize <= 0) return;
-    if (tokens > kMaxStackTokens || in_features != kHiddenDim || intermediate_size != kIntermediateDim || blocksize != kBlockSize) {
+    if (tokens > kMaxStackTokens || !is_supported_cpu_dims(in_features, intermediate_size) || blocksize != kBlockSize) {
         // Fallback to scalar for large batch sizes beyond stack allocation or non-standard dimensions
         cpu_expert_gate_up_swiglu_scalar(slot, x, h, tokens, quant_map, in_features, intermediate_size, blocksize);
         return;
@@ -1870,7 +1881,7 @@ void cpu_expert_down_avx2(
         std::memset(out, 0, static_cast<size_t>(tokens) * out_features * sizeof(float));
         return;
     }
-    if (tokens > kMaxStackTokens || intermediate_size != kIntermediateDim || out_features != kHiddenDim || blocksize != kBlockSize) {
+    if (tokens > kMaxStackTokens || !is_supported_cpu_dims(out_features, intermediate_size) || blocksize != kBlockSize) {
         cpu_expert_down_scalar(slot, h, out, tokens, quant_map, weight, accumulate,
                                intermediate_size, out_features, blocksize);
         return;
@@ -1938,7 +1949,7 @@ void cpu_expert_gate_up_swiglu_tbb_avx2(
 #if defined(__AVX2__)
     if (!slot.gate_up_packed || !x || !h) return;
     if (tokens <= 0 || in_features <= 0 || intermediate_size <= 0 || blocksize <= 0) return;
-    if (tokens > kMaxStackTokens || in_features != kHiddenDim || intermediate_size != kIntermediateDim || blocksize != kBlockSize) {
+    if (tokens > kMaxStackTokens || !is_supported_cpu_dims(in_features, intermediate_size) || blocksize != kBlockSize) {
         cpu_expert_gate_up_swiglu_scalar(slot, x, h, tokens, quant_map, in_features, intermediate_size, blocksize);
         return;
     }
@@ -1977,7 +1988,7 @@ void cpu_expert_down_tbb_avx2(
         std::memset(out, 0, static_cast<size_t>(tokens) * out_features * sizeof(float));
         return;
     }
-    if (tokens > kMaxStackTokens || intermediate_size != kIntermediateDim || out_features != kHiddenDim || blocksize != kBlockSize) {
+    if (tokens > kMaxStackTokens || !is_supported_cpu_dims(out_features, intermediate_size) || blocksize != kBlockSize) {
         cpu_expert_down_scalar(slot, h, out, tokens, quant_map, weight, accumulate,
                                intermediate_size, out_features, blocksize);
         return;
@@ -2042,12 +2053,15 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
     const bf16* x, int tokens, bf16* h, float* out, const float* quant_map, CpuKernelBackend backend,
     CpuExpertPhaseTimings* timings, bool nf4_scale_shift, std::optional<bool> a64_specialize_override,
     std::optional<bool> a64_row2_override, std::optional<bool> per_expert_dag_override,
-    const CpuExpertDagTestHooks* dag_test_hooks) {
+    const CpuExpertDagTestHooks* dag_test_hooks,
+    int hidden_dim, int intermediate_dim) {
     if (timings) *timings = {};
     if (count < 0 || count > kMaxExpertBatchTasks || tokens < 1 || tokens > 4)
         throw std::invalid_argument("CPU expert batch exceeds m=4/tasks=40 capacity");
     if (count == 0) return;
     if (!tasks || !x || !h || !out) throw std::invalid_argument("Null CPU expert batch buffer");
+    if (!is_supported_cpu_dims(hidden_dim, intermediate_dim))
+        throw std::invalid_argument("Unsupported CPU expert batch geometry");
     for (int c = 0; c < count; ++c)
         if (tasks[c].token < 0 || tasks[c].token >= tokens || !tasks[c].slot.gate_up_packed || !tasks[c].slot.down_packed)
             throw std::invalid_argument("Invalid CPU expert batch task");
@@ -2061,7 +2075,8 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
             backend == CpuKernelBackend::Nf4Q8Row4Avx2, backend == CpuKernelBackend::Nf4Q8Block64Avx2,
             backend == CpuKernelBackend::Nf4Q8Activation64Avx2, timings, nf4_scale_shift,
             a64_specialize_override.value_or(a64_specialize), a64_row2_override.value_or(a64_row2),
-            per_expert_dag_override.value_or(per_expert_dag), dag_test_hooks);
+            per_expert_dag_override.value_or(per_expert_dag), dag_test_hooks,
+            nullptr, nullptr, 0, hidden_dim, intermediate_dim);
         return;
     }
     alignas(64) float input[4 * kHiddenDim];
@@ -2069,55 +2084,55 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
     const bool prepared = backend == CpuKernelBackend::GpuOrderPreparedAvx2;
     if (prepared) {
         for (int t = 0; t < tokens; ++t)
-            for (int col = 0; col < kHiddenDim; ++col)
-                input[t * kHiddenDim + lane_input_index(col)] = static_cast<float>(x[t * kHiddenDim + col]);
-    } else convert_bf16_to_f32(x, input, tokens * kHiddenDim);
+            for (int col = 0; col < hidden_dim; ++col)
+                input[t * hidden_dim + lane_input_index(col)] = static_cast<float>(x[t * hidden_dim + col]);
+    } else convert_bf16_to_f32(x, input, tokens * hidden_dim);
     const float* qmap = resolve_quant_map(quant_map);
     const bool ordered = prepared || backend == CpuKernelBackend::GpuOrderAvx2;
     if (!ordered && backend != CpuKernelBackend::Avx2 && backend != CpuKernelBackend::TbbAvx2 && backend != CpuKernelBackend::Auto)
         throw std::invalid_argument("CPU batch supports AVX2 or GPU-order arithmetic");
     constexpr int gate_tile = 16, down_tile = 32;
-    tbb::parallel_for(tbb::blocked_range<int>(0, count * (kIntermediateDim / gate_tile), 1),
+    tbb::parallel_for(tbb::blocked_range<int>(0, count * (intermediate_dim / gate_tile), 1),
         [&](const tbb::blocked_range<int>& range) {
             for (int tile = range.begin(); tile < range.end(); ++tile) {
-                const int c = tile / (kIntermediateDim / gate_tile);
-                const int begin = tile % (kIntermediateDim / gate_tile) * gate_tile;
+                const int c = tile / (intermediate_dim / gate_tile);
+                const int begin = tile % (intermediate_dim / gate_tile) * gate_tile;
                 const auto& slot = tasks[c].slot;
-                const auto* values = input + tasks[c].token * kHiddenDim;
-                auto* result = h + c * kIntermediateDim;
+                const auto* values = input + tasks[c].token * hidden_dim;
+                auto* result = h + c * intermediate_dim;
                 if (!ordered) {
-                    cpu_expert_gate_up_swiglu_avx2_impl(slot, values, result, begin, begin + gate_tile, 1, qmap, kHiddenDim, kIntermediateDim, 64);
+                    cpu_expert_gate_up_swiglu_avx2_impl(slot, values, result, begin, begin + gate_tile, 1, qmap, hidden_dim, intermediate_dim, 64);
                 } else for (int row = begin; row < begin + gate_tile; ++row) {
                     const float gate = prepared
-                        ? gpu_order_dot_prepared(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row, values, kHiddenDim, qmap)
-                        : gpu_order_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row, values, kHiddenDim, qmap);
+                        ? gpu_order_dot_prepared(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row, values, hidden_dim, qmap)
+                        : gpu_order_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row, values, hidden_dim, qmap);
                     const float up = prepared
-                        ? gpu_order_dot_prepared(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row + kIntermediateDim, values, kHiddenDim, qmap)
-                        : gpu_order_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row + kIntermediateDim, values, kHiddenDim, qmap);
+                        ? gpu_order_dot_prepared(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row + intermediate_dim, values, hidden_dim, qmap)
+                        : gpu_order_dot(slot.gate_up_packed, slot.gate_up_absmax, slot.gate_up_nested, row + intermediate_dim, values, hidden_dim, qmap);
                     const float denominator = 1.0f + std::exp(-gate);
                     const float silu = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(gate), _mm_set_ss(denominator)));
                     result[row] = bf16(silu * up);
                 }
                 if (prepared) {
                     for (int row = begin; row < begin + gate_tile; ++row)
-                        inter[c * kIntermediateDim + lane_input_index(row)] = static_cast<float>(result[row]);
-                } else convert_bf16_to_f32(result + begin, inter + c * kIntermediateDim + begin, gate_tile);
+                        inter[c * intermediate_dim + lane_input_index(row)] = static_cast<float>(result[row]);
+                } else convert_bf16_to_f32(result + begin, inter + c * intermediate_dim + begin, gate_tile);
             }
         });
-    tbb::parallel_for(tbb::blocked_range<int>(0, count * (kHiddenDim / down_tile), 1),
+    tbb::parallel_for(tbb::blocked_range<int>(0, count * (hidden_dim / down_tile), 1),
         [&](const tbb::blocked_range<int>& range) {
             for (int tile = range.begin(); tile < range.end(); ++tile) {
-                const int c = tile / (kHiddenDim / down_tile);
-                const int begin = tile % (kHiddenDim / down_tile) * down_tile;
+                const int c = tile / (hidden_dim / down_tile);
+                const int begin = tile % (hidden_dim / down_tile) * down_tile;
                 const auto& slot = tasks[c].slot;
-                const auto* values = inter + c * kIntermediateDim;
-                auto* result = out + c * kHiddenDim;
+                const auto* values = inter + c * intermediate_dim;
+                auto* result = out + c * hidden_dim;
                 if (!ordered) {
-                    cpu_expert_down_avx2_impl(slot, values, result, begin, begin + down_tile, 1, qmap, 1.0f, false, kIntermediateDim, kHiddenDim, 64);
+                    cpu_expert_down_avx2_impl(slot, values, result, begin, begin + down_tile, 1, qmap, 1.0f, false, intermediate_dim, hidden_dim, 64);
                 } else for (int row = begin; row < begin + down_tile; ++row)
                     result[row] = prepared
-                        ? gpu_order_dot_prepared(slot.down_packed, slot.down_absmax, slot.down_nested, row, values, kIntermediateDim, qmap)
-                        : gpu_order_dot(slot.down_packed, slot.down_absmax, slot.down_nested, row, values, kIntermediateDim, qmap);
+                        ? gpu_order_dot_prepared(slot.down_packed, slot.down_absmax, slot.down_nested, row, values, intermediate_dim, qmap)
+                        : gpu_order_dot(slot.down_packed, slot.down_absmax, slot.down_nested, row, values, intermediate_dim, qmap);
             }
         });
 #else
@@ -2128,7 +2143,8 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
 void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_count,
     const int* members, const CpuExpertTask* tasks, int pair_count,
     const bf16* x, int tokens, bf16* h, float* out, const float* quant_map,
-    CpuKernelBackend backend, CpuExpertPhaseTimings* timings, bool nf4_scale_shift) {
+    CpuKernelBackend backend, CpuExpertPhaseTimings* timings, bool nf4_scale_shift,
+    int hidden_dim, int intermediate_dim) {
     if (timings) *timings = {};
     if (!groups || !members || !tasks || !x || !h || !out)
         throw std::invalid_argument("Null grouped CPU expert batch buffer");
@@ -2138,6 +2154,8 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
         throw std::invalid_argument("Grouped CPU expert pair count out of range");
     if (tokens < 1 || tokens > 4)
         throw std::invalid_argument("CPU expert batch exceeds m=4 capacity");
+    if (!is_supported_cpu_dims(hidden_dim, intermediate_dim))
+        throw std::invalid_argument("Unsupported grouped CPU expert batch geometry");
     alignas(64) std::array<int, kMaxExpertBatchTasks> seen{};
     int covered = 0;
     for (int g = 0; g < group_count; ++g) {
@@ -2165,7 +2183,8 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     if (!nf4_q8_family) {
         // Grouping is implemented for the NF4-Q8 family (the production cold
         // service). Every other backend keeps its exact ungrouped bytes.
-        cpu_expert_batch_forward(tasks, pair_count, x, tokens, h, out, quant_map, backend, timings, nf4_scale_shift);
+        cpu_expert_batch_forward(tasks, pair_count, x, tokens, h, out, quant_map, backend, timings, nf4_scale_shift,
+            std::nullopt, std::nullopt, std::nullopt, nullptr, hidden_dim, intermediate_dim);
         return;
     }
     static const bool a64_specialize = aila::env::read_flag("AILA_Q4E_CPU_A64_SPECIALIZE", true);
@@ -2174,7 +2193,8 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     nf4_q8_batch_forward(tasks, pair_count, x, tokens, h, out, resolve_quant_map(quant_map),
         backend == CpuKernelBackend::Nf4Q8Row4Avx2, backend == CpuKernelBackend::Nf4Q8Block64Avx2,
         backend == CpuKernelBackend::Nf4Q8Activation64Avx2, timings, nf4_scale_shift,
-        a64_specialize, a64_row2, per_expert_dag, nullptr, groups, members, group_count);
+        a64_specialize, a64_row2, per_expert_dag, nullptr, groups, members, group_count,
+        hidden_dim, intermediate_dim);
 #else
     throw std::runtime_error("CPU expert batch requires AVX2/FMA");
 #endif

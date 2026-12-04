@@ -193,9 +193,21 @@ std::unordered_map<std::string, uint8_t> Tokenizer::unicode_to_byte() {
 // ============================================================
 
 bool Tokenizer::load(const std::string& model_dir) {
-    const std::string vocab_path = model_dir + "/vocab.json";
-    const std::string merges_path = model_dir + "/merges.txt";
-    const std::string tokenizer_json_path = model_dir + "/tokenizer.json";
+    auto file_exists = [](const std::string& p) {
+        std::ifstream f(p, std::ios::binary);
+        return f.is_open();
+    };
+    std::string effective_dir = model_dir;
+    if (!file_exists(model_dir + "/vocab.json") && !file_exists(model_dir + "/tokenizer.json")) {
+        const std::string compat_dir = model_dir + "/tokenizer-compat";
+        if (file_exists(compat_dir + "/tokenizer.json") || file_exists(compat_dir + "/vocab.json")) {
+            effective_dir = compat_dir;
+            AILA_LOG_INFO("[Tokenizer] Using tokenizer-compat directory: %s", effective_dir.c_str());
+        }
+    }
+    const std::string vocab_path = effective_dir + "/vocab.json";
+    const std::string merges_path = effective_dir + "/merges.txt";
+    const std::string tokenizer_json_path = effective_dir + "/tokenizer.json";
 
     token_to_id_.clear();
     id_to_token_.clear();
@@ -268,7 +280,7 @@ bool Tokenizer::load(const std::string& model_dir) {
 
     auto load_added_tokens_from_tokenizer_config_json = [&]() {
         try {
-            const std::string tokenizer_config_path = model_dir + "/tokenizer_config.json";
+            const std::string tokenizer_config_path = effective_dir + "/tokenizer_config.json";
             std::ifstream tf(tokenizer_config_path, std::ios::binary);
             if (!tf.is_open()) {
                 return;
@@ -307,7 +319,7 @@ bool Tokenizer::load(const std::string& model_dir) {
             simdjson::dom::parser tc_parser;
             simdjson::dom::element tc_root = tc_parser.parse(tc_str);
 
-            // 1. 读取 chat_template
+            // 1. 读取 chat_template（若 tokenizer_config.json 未内嵌，尝试加载同目录 chat_template.jinja）
             simdjson::dom::element chat_template_val;
             if (tc_root.at_key("chat_template").get(chat_template_val) == simdjson::SUCCESS) {
                 std::string_view chat_template_sv;
@@ -315,6 +327,21 @@ bool Tokenizer::load(const std::string& model_dir) {
                     chat_template_ = std::string(chat_template_sv);
                     AILA_LOG_INFO("[Tokenizer] Loaded chat_template from tokenizer_config.json (length: %zu)",
                                   chat_template_.size());
+                }
+            }
+            if (chat_template_.empty()) {
+                for (const std::string& jinja_path : {effective_dir + "/chat_template.jinja",
+                                                      model_dir + "/chat_template.jinja"}) {
+                    std::ifstream jf(jinja_path, std::ios::binary);
+                    if (jf.is_open()) {
+                        chat_template_.assign((std::istreambuf_iterator<char>(jf)),
+                                              std::istreambuf_iterator<char>());
+                        if (!chat_template_.empty()) {
+                            AILA_LOG_INFO("[Tokenizer] Loaded chat_template from %s (length: %zu)",
+                                          jinja_path.c_str(), chat_template_.size());
+                            break;
+                        }
+                    }
                 }
             }
 

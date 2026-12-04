@@ -130,9 +130,12 @@ ze_command_list_handle_t create_regular_cl(aurex::Context& actx) {
 } // namespace
 
 bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session) {
-    if (cfg_.num_hidden_layers != Qwen4ExpL0DecodePlan::kMaxLayers ||
-        hidden_size_ != 2560 || cfg_.hc_lowrank != 320 ||
-        cfg_.num_experts != 512 || cfg_.num_experts_per_tok < 1 ||
+    const bool dims_ok =
+        (hidden_size_ == 2560 && cfg_.hc_lowrank == 320 && cfg_.num_experts == 512) ||
+        (hidden_size_ == 2048 && cfg_.hc_lowrank == 256 && cfg_.num_experts == 256);
+    if (cfg_.num_hidden_layers <= 0 ||
+        cfg_.num_hidden_layers > Qwen4ExpL0DecodePlan::kMaxLayers ||
+        !dims_ok || cfg_.num_experts_per_tok < 1 ||
         cfg_.num_experts_per_tok > 16 || !lmHeadQ8Enabled_ ||
         !lm_head_q8_weight_.valid() || !lm_head_q8_scale_.valid() ||
         !embed_host_.valid() || !embed_host_rows_ || !router_host_ids_ ||
@@ -260,11 +263,19 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session) {
             x_host_dst,
             hidden_size_, cfg_.num_experts, 1);
         l0_barrier(cl);
-        aurex::detail::append_router_softmax_topk512_bf16_l0(
-            actx, cl,
-            buf_.router_scores.data_as<bf16>(),
-            router_host_ids_, router_host_weights_,
-            1, top_k, true);
+        if (cfg_.num_experts == 512) {
+            aurex::detail::append_router_softmax_topk512_bf16_l0(
+                actx, cl,
+                buf_.router_scores.data_as<bf16>(),
+                router_host_ids_, router_host_weights_,
+                1, top_k, true);
+        } else {
+            aurex::detail::append_router_softmax_topk256_bf16_l0(
+                actx, cl,
+                buf_.router_scores.data_as<bf16>(),
+                router_host_ids_, router_host_weights_,
+                1, top_k, true);
+        }
         l0_barrier(cl, plan->ev_route(L));
         append_bnb4_gate_up_swiglu_l0(
             actx, cl, layer.shared_gate_up_proj,
@@ -413,8 +424,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session) {
 
     plan->compiled = true;
     l0_decode_plan_ = std::move(plan);
-    AILA_LOG_DEBUG("[Q4E L0Decode] compiled 48-layer single-queue native L0 decode plan (q8_head=1, capacity=%d)",
-                   session.Capacity());
+    AILA_LOG_DEBUG("[Q4E L0Decode] compiled %d-layer single-queue native L0 decode plan (hidden=%d, experts=%d, q8_head=1, capacity=%d)",
+                   cfg_.num_hidden_layers, hidden_size_, cfg_.num_experts, session.Capacity());
     return true;
 }
 
@@ -547,8 +558,11 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     *plan.h_ctrl = aurex::GraphControl{};
     plan.h_ctrl->step = start_pos;
     plan.h_ctrl->seq_len = cached_len;
-    for (int L = 0; L < 48; ++L) {
+    for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
         plan.h_conv_heads[L] = layers_[L].is_linear ? (session.layerCaches_[L].linear_conv_head % 3) : 0;
+    }
+    for (int L = cfg_.num_hidden_layers; L < Qwen4ExpL0DecodePlan::kMaxLayers; ++L) {
+        plan.h_conv_heads[L] = 0;
     }
 
     const int top_k = cfg_.num_experts_per_tok;

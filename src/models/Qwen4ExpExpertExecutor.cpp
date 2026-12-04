@@ -52,6 +52,10 @@ CpuProcessSample sample_cpu_process() {
 #endif
     return sample;
 }
+inline bool is_supported_cpu_geometry(int hidden, int intermediate) {
+    return (hidden == 2560 && intermediate == 640) ||
+           (hidden == 2048 && intermediate == 512);
+}
 void compute_expert(const ops::MoeExpertSlotHost& slot, const bf16* x, bf16* h, float* out, int hidden, int intermediate) {
     static const bool gpu_order = aila::env::read_flag("AILA_Q4E_CPU_GPU_ORDER", false);
     ops::cpu::cpu_expert_forward(slot, x, out, 1, h, nullptr, 1.0f, false, hidden, intermediate, hidden, 64,
@@ -305,8 +309,10 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     }
     void prepare_cached_scales(Job& current, Result& completed) {
         if (scale_cache_entries.empty() || !current.resident_prepared || current.count <= 0 ||
-            current.count > ops::cpu::kMaxExpertBatchTasks || current.hidden != ops::cpu::kHiddenDim ||
-            current.intermediate != ops::cpu::kIntermediateDim) return;
+            current.count > ops::cpu::kMaxExpertBatchTasks ||
+            !is_supported_cpu_geometry(current.hidden, current.intermediate)) return;
+        const size_t gate_scale_count = size_t(2) * size_t(current.intermediate) * size_t(current.hidden) / 64;
+        const size_t down_scale_count = size_t(current.hidden) * size_t(current.intermediate) / 64;
         completed.scale_cache_bytes = scale_cache_bytes();
         completed.scale_cache_begin_ns = steady_ns();
         if (++scale_cache_job == 0) {
@@ -320,7 +326,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
         for (int c = 0; c < current.count; ++c) {
             const auto& source = current.tasks[c].slot;
             eligible[c] = current.mapped_tasks[c] && source.gate_up_packed && source.down_packed &&
-                cacheable_nested(source.gate_up_nested, kGateScaleCount) && cacheable_nested(source.down_nested, kDownScaleCount);
+                cacheable_nested(source.gate_up_nested, gate_scale_count) && cacheable_nested(source.down_nested, down_scale_count);
             if (!eligible[c]) continue;
             indices[c] = find_scales(source);
             if (indices[c] >= 0) {
@@ -352,8 +358,8 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     if (index < 0) { ++completed.scale_cache_fallbacks; continue; }
                     auto& entry = scale_cache_entries[index];
                     float* data = scale_cache_data.data() + size_t(index) * kScaleCount;
-                    fill(data, source.gate_up_nested, kGateScaleCount);
-                    fill(data + kGateScaleCount, source.down_nested, kDownScaleCount);
+                    fill(data, source.gate_up_nested, gate_scale_count);
+                    fill(data + gate_scale_count, source.down_nested, down_scale_count);
                     entry.source = source; entry.valid = true;
                     const size_t bucket = scale_cache_bucket(source);
                     entry.next = scale_cache_buckets[bucket]; scale_cache_buckets[bucket] = index;
@@ -364,7 +370,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             entry.pinned_job = scale_cache_job; entry.referenced = true;
             auto& flat = current.tasks[c].slot;
             flat.gate_up_absmax = scale_cache_data.data() + size_t(index) * kScaleCount;
-            flat.down_absmax = flat.gate_up_absmax + kGateScaleCount;
+            flat.down_absmax = flat.gate_up_absmax + gate_scale_count;
             flat.gate_up_nested = {}; flat.down_nested = {};
         }
         completed.scale_cache_prepare_ns = steady_ns() - completed.scale_cache_begin_ns;
@@ -372,8 +378,8 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     void prepare_mapped_sources(const Job& current, Result& completed) {
 #ifdef _WIN32
         if ((!mmap_prefetch && !mmap_touch) || !current.resident_prepared || current.count <= 0 ||
-            current.count > ops::cpu::kMaxExpertBatchTasks || current.hidden != ops::cpu::kHiddenDim ||
-            current.intermediate != ops::cpu::kIntermediateDim) return;
+            current.count > ops::cpu::kMaxExpertBatchTasks ||
+            !is_supported_cpu_geometry(current.hidden, current.intermediate)) return;
         // Only this layer's admitted immutable sources. The worker can block in
         // the OS while the coordinator submits GPU work. Neither mode pins pages.
         WIN32_MEMORY_RANGE_ENTRY ranges[ops::cpu::kMaxExpertBatchTasks * 8];
@@ -454,7 +460,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             if (verify_a64 && !current.resident_prepared)
                 throw std::invalid_argument("CPU A64 verification requires resident Activation64 tasks");
             if (batched || current.resident_prepared) {
-                if (current.hidden != ops::cpu::kHiddenDim || current.intermediate != ops::cpu::kIntermediateDim)
+                if (!is_supported_cpu_geometry(current.hidden, current.intermediate))
                     throw std::invalid_argument("CPU batch requires real Q4E geometry");
                 static const bool gpu_order = aila::env::read_flag("AILA_Q4E_CPU_GPU_ORDER", false);
                 static const bool prepared = aila::env::read_flag("AILA_Q4E_CPU_PREPARED_INPUT", false);
@@ -484,10 +490,13 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     ops::cpu::cpu_expert_batch_forward_groups(current.groups.data(), current.group_count,
                         current.group_members.data(), current.tasks.data(), current.count,
                         current.x, current.tokens, current.h, current.out, nullptr, batch_backend,
-                        diagnostic ? &completed.phases : nullptr, nf4_scale_shift);
+                        diagnostic ? &completed.phases : nullptr, nf4_scale_shift,
+                        current.hidden, current.intermediate);
                 } else {
                     ops::cpu::cpu_expert_batch_forward(current.tasks.data(), current.count, current.x, current.tokens, current.h, current.out, nullptr,
-                        batch_backend, diagnostic ? &completed.phases : nullptr, nf4_scale_shift);
+                        batch_backend, diagnostic ? &completed.phases : nullptr, nf4_scale_shift,
+                        std::nullopt, std::nullopt, std::nullopt, nullptr,
+                        current.hidden, current.intermediate);
                 }
                 if (verify_q8 && current.resident_prepared && nf4_q8) {
                     ops::cpu::CpuTilePoolScope originalPool(nullptr);
@@ -495,7 +504,9 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                         original_tasks.data();
                     ops::cpu::cpu_expert_batch_forward(reference, current.count,
                         current.x, current.tokens, verify_h.data(), verify_out.data(), nullptr,
-                        ops::cpu::CpuKernelBackend::Nf4Q8Avx2);
+                        ops::cpu::CpuKernelBackend::Nf4Q8Avx2, nullptr, false,
+                        std::nullopt, std::nullopt, std::nullopt, nullptr,
+                        current.hidden, current.intermediate);
                     if (std::memcmp(current.h, verify_h.data(), current.count * current.intermediate * sizeof(bf16)) ||
                         std::memcmp(current.out, verify_out.data(), current.count * current.hidden * sizeof(float)))
                         throw std::runtime_error("CPU Q8 candidate differs bitwise from H8 on actual model activation");
@@ -506,7 +517,8 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     const auto* reference = current.reference_tasks ? current.reference_tasks : original_tasks.data();
                     ops::cpu::cpu_expert_batch_forward(reference, current.count,
                         current.x, current.tokens, verify_h.data(), verify_out.data(), nullptr,
-                        ops::cpu::CpuKernelBackend::Nf4Q8Activation64Avx2, nullptr, false, false, false, false);
+                        ops::cpu::CpuKernelBackend::Nf4Q8Activation64Avx2, nullptr, false, false, false, false, nullptr,
+                        current.hidden, current.intermediate);
                     if (std::memcmp(current.h, verify_h.data(), current.count * current.intermediate * sizeof(bf16)))
                         throw std::runtime_error("CPU A64 candidate differs bitwise from original A64 BF16 h on actual model activation");
                     if (std::memcmp(current.out, verify_out.data(), current.count * current.hidden * sizeof(float)))
@@ -917,8 +929,7 @@ sycl::event Qwen4ExpExpertExecutor::JoinResidentCold(float* output, const sycl::
 bool Qwen4ExpExpertExecutor::CanExecuteArenaColdRows(int rows) const {
     static const bool enabled = aila::env::read_flag("AILA_Q4E_VERIFY_CPU_BATCH", true);
     return enabled && initialized_ && cpu_worker_ && rows >= 2 && rows <= 4 &&
-        rows <= max_cpu_tokens_ && hidden_size_ == ops::cpu::kHiddenDim &&
-        intermediate_size_ == ops::cpu::kIntermediateDim &&
+        rows <= max_cpu_tokens_ && is_supported_cpu_geometry(hidden_size_, intermediate_size_) &&
         !cpu_result_packet_host_ &&
         !cold_count_ && !arena_verify_pending_ && !arena_cold_rows_pending_;
 }
@@ -1213,7 +1224,7 @@ bool Qwen4ExpExpertExecutor::CanExecuteArenaVerifyRows(const Qwen4ExpHostArena& 
     static const bool enabled = aila::env::read_flag("AILA_Q4E_ARENA_VERIFY_ROWS", false);
     return enabled && initialized_ && cpu_worker_ && rows >= 2 && rows <= 4 && rows <= max_cpu_tokens_ &&
         top_k == top_k_ && top_k <= 10 && rows * top_k <= ops::cpu::kMaxExpertBatchTasks &&
-        hidden_size_ == ops::cpu::kHiddenDim && intermediate_size_ == ops::cpu::kIntermediateDim &&
+        is_supported_cpu_geometry(hidden_size_, intermediate_size_) &&
         arena.IsAllocated() && arena.NumLayers() > 0 && arena.NumExpertsPerLayer() > 0 &&
         arena.NumExpertsPerLayer() <= 512 &&
         !cold_count_ && !arena_verify_pending_ &&

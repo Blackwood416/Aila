@@ -303,7 +303,10 @@ public:
         Session(Context& ctx, int capacity,
                 std::shared_ptr<const SessionOwner> owner,
                 std::size_t maxSnapshots, uint64_t instanceId,
-                int kvStreamResidentTokens = 0);
+                int kvStreamResidentTokens = 0,
+                int numLayers = 48,
+                int linearValueHeads = 48,
+                int linearConvChannels = 10240);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;

@@ -37,6 +37,18 @@ private:
     Qwen4ExpBnb4Backend& target;
     int capacity;
     int configuredWidth = 2;
+    int numLayers_ = 48;
+    int numLinearLayers_ = 36;
+    int hcHidden_ = 10240;
+    int linearAllDim_ = 16480;
+    int stateFloats_ = 48 * 128 * 128;
+    int convFloats_ = 3 * 10240;
+    int pleFloats_ = 9 * 10240;
+    int stateChunks_ = (48 * 128 * 128) / 4;
+    int convChunks_ = (3 * 10240) / 4;
+    int layerChunks_ = (48 * 128 * 128 + 3 * 10240) / 4;
+    int convRecurrentChunks_ = (36 * 3 * 10240 + 9 * 10240) / 4;
+    int recurrentChunks_ = (36 * (48 * 128 * 128 + 3 * 10240) + 9 * 10240) / 4;
     std::unique_ptr<Qwen4ExpMtpDraft> draft;
     Tensor hiddenRows, checkpoint, linearInputs, plePrefix, ids, greedyPartials, greedyResult;
     ops::GreedyResult* greedyResultHost = nullptr;

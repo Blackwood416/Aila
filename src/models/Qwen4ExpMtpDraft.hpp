@@ -41,14 +41,27 @@ public:
                          const int* tokens, int count, int startPosition);
 
 private:
-    static constexpr int kMtpExperts = 512;
+    static constexpr int kMaxMtpExperts = 512;
     static constexpr int kMtpExpertSlots = 64;
-    static constexpr int kMtpExpertsPerStep = 10;
-    static constexpr int kMtpHidden = 2560;
-    static constexpr int kMtpIntermediate = 640;
+    static constexpr int kMaxMtpExpertsPerStep = 16;
     static constexpr int kMtpBlocksize = 64;
     static constexpr int kMtpNestedBlocksize = 256;
-    static constexpr size_t kMtpExpertSlotBytes = 2534400;
+
+    int num_experts_ = 512;
+    int top_k_ = 10;
+    int hidden_ = 2560;
+    int hc_hidden_ = 10240;
+    int hc_lowrank_ = 320;
+    int intermediate_ = 640;
+    int shared_inter_ = 640;
+    int q_heads_ = 24;
+    int kv_heads_ = 2;
+    int head_dim_ = 256;
+    int q_dim_ = 6144;
+    int kv_dim_ = 512;
+    int q_proj_dim_ = 12288;
+    int fused_qkv_dim_ = 13312;
+    float eps_ = 1e-6f;
 
     struct SlotLayout {
         size_t gu_packed_bytes = 0;
@@ -128,14 +141,14 @@ private:
     float gu_nested_offset_ = 0.0f;
     float dn_nested_offset_ = 0.0f;
     std::array<SlotEntry, kMtpExpertSlots> slot_pool_{};
-    std::array<ops::MoeExpertSlotHost, kMtpExperts> host_slots_{};
-    std::array<sycl::event, kMtpExpertsPerStep> staging_copy_{};
-    std::array<bool, kMtpExpertsPerStep> staging_copy_valid_{};
+    std::array<ops::MoeExpertSlotHost, kMaxMtpExperts> host_slots_{};
+    std::array<sycl::event, kMaxMtpExpertsPerStep> staging_copy_{};
+    std::array<bool, kMaxMtpExpertsPerStep> staging_copy_valid_{};
     std::unique_ptr<sycl::queue> copy_q_;
     uint64_t tick_ = 0;
 
-    std::array<ops::MoeExpertSlotDev, kMtpExpertsPerStep> slots_{};
-    std::array<int, kMtpExpertsPerStep> slotIds_{};
+    std::array<ops::MoeExpertSlotDev, kMaxMtpExpertsPerStep> slots_{};
+    std::array<int, kMaxMtpExpertsPerStep> slotIds_{};
     sycl::event slot_ready_{};
     bool slot_ready_valid_ = false;
 };

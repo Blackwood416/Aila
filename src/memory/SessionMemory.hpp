@@ -213,13 +213,13 @@ inline SessionMemoryReservation qwen4exp_session_memory(
     constexpr int kIndexerHeadDim = 128;
     constexpr int kIndexerCompressRatio = 4;
     constexpr int kPleConvStateLen = 9;     // (kernel 4 - 1) * dilation 3
-    constexpr int kPleConvChannels = 10240; // hc_count 4 * hidden_size 2560
+    const int kPleConvChannels = config.hc_count * config.hidden_size;
     if (config.full_attention_interval != 4 ||
         config.indexer_kv_heads != 1 ||
         config.indexer_head_dim != kIndexerHeadDim ||
         config.indexer_compress_ratio != kIndexerCompressRatio ||
         config.linear_num_key_heads != 16 ||
-        config.linear_num_value_heads != 48 ||
+        (config.linear_num_value_heads != 48 && config.linear_num_value_heads != 32) ||
         config.linear_key_head_dim != 128 ||
         config.linear_value_head_dim != 128 ||
         config.linear_conv_kernel_dim != 4) {

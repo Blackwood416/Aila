@@ -830,7 +830,8 @@ bool load_from_dir(const std::string& model_dir,
             parse_qwen3_asr(root, spec);
         } else if (spec.model_type == "qwen3_tts") {
             parse_qwen3_tts(root, spec);
-        } else if (spec.model_type == "qwen4_exp" || spec.model_type == "qwen4_exp_text") {
+        } else if (spec.model_type == "qwen4_exp" || spec.model_type == "qwen4_exp_text" ||
+                   spec.model_type == "qwen4_moe" || spec.model_type == "qwen4_moe_text") {
             parse_qwen4exp(root, spec);
         } else if (spec.model_type == "qwen3_5" || spec.model_type == "qwen3_5_text") {
             parse_qwen35(root, spec);

@@ -10,38 +10,14 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
 
-// Recurrent checkpoint geometry, fixed by the Qwen4Exp layer shapes: every
-// DeltaNet layer owns a [48, 128, 128] f32 state and a [3, 10240] f32 conv
-// ring, and the PLE owns a [9, 10240] f32 conv ring. The checkpoint tensor is
-// sized from these numbers, so a geometry change fails the bind checks below
-// instead of silently truncating a rollback.
-constexpr int kMtpLinearLayers = 36;
-constexpr int kMtpStateFloats = 48 * 128 * 128;
-constexpr int kMtpConvFloats = 3 * 10240;
-constexpr int kMtpPleFloats = 9 * 10240;
-constexpr size_t kMtpLinearStateBytes = size_t(kMtpStateFloats) * sizeof(float);
-constexpr size_t kMtpLinearConvBytes = size_t(kMtpConvFloats) * sizeof(float);
-constexpr size_t kMtpPleCheckpointBytes = size_t(kMtpPleFloats) * sizeof(float);
-constexpr size_t kMtpRecurrentCheckpointBytes =
-    size_t(kMtpLinearLayers) * (kMtpLinearStateBytes + kMtpLinearConvBytes);
-// One work-item moves one 16-byte chunk, so the whole checkpoint is a single
-// kMtpRecurrentChunks-wide launch instead of 73 queue memcpys.
-constexpr int kMtpLayerChunks = (kMtpStateFloats + kMtpConvFloats) / 4;   // 204,288
-constexpr int kMtpStateChunks = kMtpStateFloats / 4;                      // 196,608
-constexpr int kMtpConvChunks = kMtpConvFloats / 4;                        // 7,680
-constexpr int kMtpConvRecurrentChunks =
-    (kMtpLinearLayers * kMtpConvFloats + kMtpPleFloats) / 4;              // 299,520
-constexpr int kMtpRecurrentChunks = static_cast<int>(
-    (kMtpRecurrentCheckpointBytes + kMtpPleCheckpointBytes) / (4 * sizeof(float)));
-static_assert(kMtpRecurrentCheckpointBytes + kMtpPleCheckpointBytes == 118038528,
-              "MTP recurrent checkpoint size must match the checkpoint tensor");
+constexpr int kMaxMtpLinearLayers = 36;
 
 }  // namespace
 
 struct Qwen4ExpMtpRuntime::RecurrentCheckpointPtrs {
-    float* linear_state[kMtpLinearLayers];
-    float* linear_conv[kMtpLinearLayers];
-    int conv_heads[kMtpLinearLayers];
+    float* linear_state[kMaxMtpLinearLayers];
+    float* linear_conv[kMaxMtpLinearLayers];
+    int conv_heads[kMaxMtpLinearLayers];
     float* ple_conv;
     int ple_head;
 };
@@ -51,16 +27,34 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
     try {
         if (cap < 2 || cap > target.max_seq_len())
             throw std::invalid_argument("MTP requires a draft window within the sequence budget");
+        numLayers_ = static_cast<int>(target.layers_.size());
+        numLinearLayers_ = static_cast<int>(
+            std::count_if(target.layers_.begin(), target.layers_.end(),
+                          [](const Qwen4ExpLayer& l) { return l.is_linear; }));
+        if (numLayers_ <= 0 || numLayers_ > 48 || numLinearLayers_ <= 0 || numLinearLayers_ > kMaxMtpLinearLayers)
+            throw std::invalid_argument("MTP unsupported layer layout");
+        hcHidden_ = 4 * target.hidden_size_;
+        linearAllDim_ = target.linear_all_dim_;
+        stateFloats_ = target.linear_kv_heads_ * 128 * 128;
+        convFloats_ = 3 * target.linear_qkv_dim_;
+        pleFloats_ = 9 * hcHidden_;
+        stateChunks_ = stateFloats_ / 4;
+        convChunks_ = convFloats_ / 4;
+        layerChunks_ = (stateFloats_ + convFloats_) / 4;
+        convRecurrentChunks_ = (numLinearLayers_ * convFloats_ + pleFloats_) / 4;
+        recurrentChunks_ = (numLinearLayers_ * (stateFloats_ + convFloats_) + pleFloats_) / 4;
+        const size_t checkpointBytes = static_cast<size_t>(recurrentChunks_) * 4u * sizeof(float);
+
         const int serverWidth = aila::env::read_int_raw("AILA_Q4E_SERVER_MTP_WIDTH", 0);
         const int widthDefault = (serverWidth >= 2 && serverWidth <= 4) ? serverWidth : 2;
         configuredWidth = std::clamp(aila::env::read_int_raw("AILA_Q4E_MTP_WIDTH", widthDefault), 2, 4);
         target.ensure_runtime_buffers(ctx, std::min(cap, 64));
         draft = std::make_unique<Qwen4ExpMtpDraft>(ctx, target, weights);
         const int hiddenRowsCap = std::min(cap, Qwen4ExpMtpDraft::kMtpBatchEmbedTile);
-        hiddenRows = Tensor::allocate(ctx, {hiddenRowsCap, 10240});
-        checkpoint = Tensor::allocate(ctx, {117669888 + 368640}, aila::DType::u8);
-        linearInputs = Tensor::allocate(ctx, {48, 4, 16480});
-        plePrefix = Tensor::allocate(ctx, {1, 10240}, aila::DType::f32);
+        hiddenRows = Tensor::allocate(ctx, {hiddenRowsCap, hcHidden_});
+        checkpoint = Tensor::allocate(ctx, {static_cast<int64_t>(checkpointBytes)}, aila::DType::u8);
+        linearInputs = Tensor::allocate(ctx, {numLayers_, 4, linearAllDim_});
+        plePrefix = Tensor::allocate(ctx, {1, hcHidden_}, aila::DType::f32);
         ids = Tensor::allocate(ctx, {4}, aila::DType::s32);
         greedyPartials = Tensor::allocate(ctx, {4 * ops::GreedyGroups * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
         greedyResult = Tensor::allocate(ctx, {4 * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
@@ -69,7 +63,8 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
             target.buf_.logits = Tensor::allocate(ctx, {4, target.vocab_size()});
         target.PrepareDecodeVerification(ctx);
         ctx.synchronize();
-        AILA_LOG_INFO("[Q4E MTP] enabled=1 width=%d capacity=%d draft_slots=64", configuredWidth, cap);
+        AILA_LOG_INFO("[Q4E MTP] enabled=1 width=%d capacity=%d layers=%d linear=%d hc_hidden=%d draft_slots=64",
+                      configuredWidth, cap, numLayers_, numLinearLayers_, hcHidden_);
     } catch (...) {
         try { ctx.synchronize(); } catch (...) {}
         if (greedyResultHost) { ctx.free_host(greedyResultHost); greedyResultHost = nullptr; }
@@ -99,19 +94,13 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
     auto state = std::make_unique<State>();
     try {
         state->draft = draft->CreateState(capacity);
-        state->lastHidden = Tensor::allocate(ctx, {1, 10240});
+        state->lastHidden = Tensor::allocate(ctx, {1, hcHidden_});
     } catch (...) { try { ctx.synchronize(); } catch (...) {} throw; }
     return state;
 }
 void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector<int>& tokens) {
     if (!state.valid || state.length != start) { state.valid = false; return; }
     const size_t count = tokens.size();
-    // Per-request enablement: a session (or one prefill chunk) reaching past
-    // the draft window silently falls back to T1. Invalidate before staging so
-    // the check also bounds hiddenRows: the copy below writes count rows and
-    // draft->Step writes position start+count-1, so count and position must
-    // both stay inside capacity. Invalidate, then keep length truthful so a
-    // later Truncate/Reset can restart catch-up.
     if (start < 0 || int64_t(start) + int64_t(count) > int64_t(capacity)) {
         state.valid = false;
         state.length = start + int(count);
@@ -119,30 +108,28 @@ void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector
     }
     static const bool s_batch_catchup = aila::env::read_flag("AILA_Q4E_MTP_BATCH_CATCHUP", true);
     const size_t capRows = static_cast<size_t>(std::max<int64_t>(1, hiddenRows.shape(0)));
+    const size_t hcStride = static_cast<size_t>(hcHidden_);
     if (start) draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), tokens.front(), start - 1, true);
     for (size_t base = 0; base < count; base += capRows) {
         const size_t slice = std::min(capRows, count - base);
         ctx.queue().memcpy(hiddenRows.data(),
-                           target.buf_.hidden4.data_as<bf16>() + base * 10240,
-                           slice * 10240 * sizeof(bf16));
+                           target.buf_.hidden4.data_as<bf16>() + base * hcStride,
+                           slice * hcStride * sizeof(bf16));
         const size_t stepEnd = std::min(slice, count - 1 - base);
-        // StepBatchKvOnly reuses target.buf_.hidden4[0 .. slice - 1], which has
-        // already been copied into hiddenRows; later rows of target.buf_.hidden4
-        // remain untouched, so every slice <= kMtpBatchEmbedTile can batch.
         if (s_batch_catchup && stepEnd > 1) {
             draft->StepBatchKvOnly(*state.draft, hiddenRows.data_as<bf16>(),
                                    tokens.data() + base + 1, static_cast<int>(stepEnd),
                                    start + static_cast<int>(base));
         } else {
             for (size_t r = 0; r < stepEnd; ++r) {
-                draft->Step(*state.draft, hiddenRows.data_as<bf16>() + r * 10240,
+                draft->Step(*state.draft, hiddenRows.data_as<bf16>() + r * hcStride,
                             tokens[base + r + 1], start + int(base + r), true);
             }
         }
         if (base + slice == count) {
             ctx.queue().memcpy(state.lastHidden.data(),
-                               hiddenRows.data_as<bf16>() + (slice - 1) * 10240,
-                               10240 * sizeof(bf16));
+                               hiddenRows.data_as<bf16>() + (slice - 1) * hcStride,
+                               hcStride * sizeof(bf16));
         }
     }
     state.length = start + int(count);
@@ -165,16 +152,19 @@ std::array<ops::GreedyResult, 4> Qwen4ExpMtpRuntime::Select(int rows) {
 }
 void Qwen4ExpMtpRuntime::BindRecurrentCheckpoint(Qwen4ExpBnb4Backend::Session& s,
                                                 RecurrentCheckpointPtrs& ptrs) {
-    if (s.layerCaches_.size() != convHeads.size())
+    if (static_cast<int>(s.layerCaches_.size()) != numLayers_)
         throw std::runtime_error("MTP recurrent checkpoint layer count changed");
+    const size_t stateBytes = static_cast<size_t>(stateFloats_) * sizeof(float);
+    const size_t convBytes = static_cast<size_t>(convFloats_) * sizeof(float);
+    const size_t pleBytes = static_cast<size_t>(pleFloats_) * sizeof(float);
     ptrs = RecurrentCheckpointPtrs{};
     int linear = 0;
     for (size_t l = 0; l < s.layerCaches_.size(); ++l) {
         auto& c = s.layerCaches_[l];
         if (!c.linear_state.valid()) continue;
-        if (linear >= kMtpLinearLayers || !c.linear_conv_state.valid() ||
-            c.linear_state.size_bytes() != kMtpLinearStateBytes ||
-            c.linear_conv_state.size_bytes() != kMtpLinearConvBytes) {
+        if (linear >= numLinearLayers_ || !c.linear_conv_state.valid() ||
+            c.linear_state.size_bytes() != stateBytes ||
+            c.linear_conv_state.size_bytes() != convBytes) {
             throw std::runtime_error("MTP recurrent checkpoint geometry changed");
         }
         ptrs.linear_state[linear] = c.linear_state.data_as<float>();
@@ -182,8 +172,8 @@ void Qwen4ExpMtpRuntime::BindRecurrentCheckpoint(Qwen4ExpBnb4Backend::Session& s
         ptrs.conv_heads[linear] = convHeads[l] % 3;
         ++linear;
     }
-    if (linear != kMtpLinearLayers ||
-        s.ple_state_.conv_state.size_bytes() != kMtpPleCheckpointBytes) {
+    if (linear != numLinearLayers_ ||
+        s.ple_state_.conv_state.size_bytes() != pleBytes) {
         throw std::runtime_error("MTP recurrent checkpoint geometry changed");
     }
     ptrs.ple_conv = s.ple_state_.conv_state.data_as<float>();
@@ -195,54 +185,61 @@ void Qwen4ExpMtpRuntime::SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs
                                                    bool skipLinearState) {
     using vec4 = sycl::vec<float, 4>;
     float* ckpt = checkpoint.data_as<float>();
+    const int n_linear = numLinearLayers_;
+    const int state_chunks = stateChunks_;
+    const int conv_chunks = convChunks_;
+    const int layer_chunks = layerChunks_;
+    const int hc_hidden = hcHidden_;
     if (!capture && skipLinearState) {
+        const int total_chunks = convRecurrentChunks_;
+        const size_t global_sz = static_cast<size_t>((total_chunks + 255) / 256) * 256u;
         ctx.queue().submit([&](sycl::handler& cgh) {
             cgh.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(kMtpConvRecurrentChunks)),
+                sycl::nd_range<1>(sycl::range<1>(global_sz),
                                   sycl::range<1>(256)),
                 [=](sycl::nd_item<1> item) {
                     const int idx = static_cast<int>(item.get_global_id(0));
-                    if (idx >= kMtpConvRecurrentChunks) return;
+                    if (idx >= total_chunks) return;
                     float* layer_ptr = nullptr;
                     const float* ckpt_ptr = nullptr;
-                    if (idx < kMtpLinearLayers * kMtpConvChunks) {
-                        const int l = idx / kMtpConvChunks;
-                        const int rem = idx - l * kMtpConvChunks;
+                    if (idx < n_linear * conv_chunks) {
+                        const int l = idx / conv_chunks;
+                        const int rem = idx - l * conv_chunks;
                         layer_ptr = ptrs.linear_conv[l] + static_cast<size_t>(rem) * 4;
-                        ckpt_ptr = ckpt + static_cast<size_t>(l * kMtpLayerChunks + kMtpStateChunks + rem) * 4;
+                        ckpt_ptr = ckpt + static_cast<size_t>(l * layer_chunks + state_chunks + rem) * 4;
                     } else {
-                        const int ple_rem = idx - kMtpLinearLayers * kMtpConvChunks;
-                        const int ple_row = (ple_rem * 4) / 10240;
+                        const int ple_rem = idx - n_linear * conv_chunks;
+                        const int ple_row = (ple_rem * 4) / hc_hidden;
                         const int rel_row = (ple_row - ptrs.ple_head + 9) % 9;
                         if (rel_row < keepPleRows) return;
                         layer_ptr = ptrs.ple_conv + static_cast<size_t>(ple_rem) * 4;
-                        ckpt_ptr = ckpt + static_cast<size_t>(kMtpLinearLayers * kMtpLayerChunks + ple_rem) * 4;
+                        ckpt_ptr = ckpt + static_cast<size_t>(n_linear * layer_chunks + ple_rem) * 4;
                     }
                     *reinterpret_cast<vec4*>(layer_ptr) = *reinterpret_cast<const vec4*>(ckpt_ptr);
                 });
         });
         return;
     }
-    // In-order queue: the launch is ordered after the work that produced the
-    // session state and before the next forward reads it.
+    const int total_chunks = recurrentChunks_;
+    const size_t global_sz = static_cast<size_t>((total_chunks + 255) / 256) * 256u;
     ctx.queue().submit([&](sycl::handler& cgh) {
         cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(kMtpRecurrentChunks)),
+            sycl::nd_range<1>(sycl::range<1>(global_sz),
                               sycl::range<1>(256)),
             [=](sycl::nd_item<1> item) {
                 const int idx = static_cast<int>(item.get_global_id(0));
-                if (idx >= kMtpRecurrentChunks) return;
+                if (idx >= total_chunks) return;
                 float* layer_ptr = nullptr;
-                if (idx < kMtpLinearLayers * kMtpLayerChunks) {
-                    const int l = idx / kMtpLayerChunks;
-                    const int rem = idx - l * kMtpLayerChunks;
-                    layer_ptr = rem < kMtpStateChunks
+                if (idx < n_linear * layer_chunks) {
+                    const int l = idx / layer_chunks;
+                    const int rem = idx - l * layer_chunks;
+                    layer_ptr = rem < state_chunks
                         ? ptrs.linear_state[l] + static_cast<size_t>(rem) * 4
-                        : ptrs.linear_conv[l] + static_cast<size_t>(rem - kMtpStateChunks) * 4;
+                        : ptrs.linear_conv[l] + static_cast<size_t>(rem - state_chunks) * 4;
                 } else {
-                    const int ple_rem = idx - kMtpLinearLayers * kMtpLayerChunks;
+                    const int ple_rem = idx - n_linear * layer_chunks;
                     if (!capture) {
-                        const int ple_row = (ple_rem * 4) / 10240;
+                        const int ple_row = (ple_rem * 4) / hc_hidden;
                         const int rel_row = (ple_row - ptrs.ple_head + 9) % 9;
                         if (rel_row < keepPleRows) return;
                     }
@@ -388,18 +385,16 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     const auto t_verify = s_work_summary ? Clock::now() : Clock::time_point{};
     std::array<ops::GreedyResult, 4> selected{};
     bool kvOnlyPreSubmitted = false;
+    const size_t hcStride = static_cast<size_t>(hcHidden_);
     if (width >= 2 && width <= 4 && greedyResultHost != nullptr) {
         ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
-                           size_t(width) * 10240 * sizeof(bf16));
+                           size_t(width) * hcStride * sizeof(bf16));
         sycl::event verifyGreedyEv = ops::greedy_bf16(
             ctx, target.buf_.logits.data_as<bf16>(), target.vocab_size(),
             greedyPartials.data_as<ops::GreedyResult>(), greedyResultHost, width);
         try {
             (void)verifyGreedyEv.get_info<sycl::info::event::command_execution_status>();
         } catch (...) {}
-        // The speculative draft steps above advanced the draft block counter to
-        // the last proposed position, so the pre-submitted kv-only step for
-        // j = 0 must start again from the step-1 checkpoint.
         state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
         draft->Step(*state.draft, hiddenRows.data_as<bf16>(), proposal[1], start, true);
         kvOnlyPreSubmitted = true;
@@ -428,20 +423,18 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     if (kvOnlyPreSubmitted) {
         ctx.queue().memcpy(state.lastHidden.data(),
-                           hiddenRows.data_as<bf16>() + size_t(emitted - 1) * 10240,
-                           10240 * sizeof(bf16));
+                           hiddenRows.data_as<bf16>() + size_t(emitted - 1) * hcStride,
+                           hcStride * sizeof(bf16));
         if (emitted == 1) {
-            // Nothing was accepted, so the pre-submitted block is overwritten by
-            // the next window: roll the draft counter back with the window.
             state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
         }
     } else {
         ctx.queue().memcpy(state.lastHidden.data(),
-                           target.buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * 10240,
-                           10240 * sizeof(bf16));
+                           target.buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * hcStride,
+                           hcStride * sizeof(bf16));
         if (emitted > 2) {
             ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
-                               size_t(emitted - 1) * 10240 * sizeof(bf16));
+                               size_t(emitted - 1) * hcStride * sizeof(bf16));
         }
         state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
     }
@@ -454,14 +447,14 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             auto& layer = target.layers_[l]; auto& c = s.layerCaches_[l];
             if (!layer.is_linear) continue;
             const float* ckpt_state = !verifyOrder
-                ? (ckpt_base + static_cast<size_t>(linear_idx) * kMtpLayerChunks * 4)
+                ? (ckpt_base + static_cast<size_t>(linear_idx) * static_cast<size_t>(layerChunks_) * 4)
                 : nullptr;
             ++linear_idx;
             ops::DeltaNetWeights weights{layer.linear_conv1d_weight->data_as<bf16>(), layer.linear_norm_weight->data_as<float>(),
                 layer.linear_A_log->data_as<float>(), layer.linear_dt_bias->data_as<bf16>()};
             ops::DeltaNetState stateView{c.linear_state.data_as<float>(), c.linear_conv_state.data_as<float>(), c.linear_conv_head, true};
             ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, weights, stateView,
-                linearInputs.data_as<bf16>() + l * 4 * 16480, target.buf_.attn_out.data_as<bf16>(),
+                linearInputs.data_as<bf16>() + l * 4 * static_cast<size_t>(linearAllDim_), target.buf_.attn_out.data_as<bf16>(),
                 emitted, verifyOrder, false, false, ckpt_state);
             c.linear_conv_head = stateView.conv_head; c.device_state_dirty = stateView.device_state_dirty;
             if (c.linear_conv_head_dev != nullptr) {
@@ -480,10 +473,8 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     target.CommitStreamedIndexerTail(ctx, s, start, start + emitted);
     if (kvOnlyPreSubmitted) {
-        // j = 0 was submitted before the verify barrier from the same staged
-        // rows, so only the rest of the accepted prefix is replayed here.
         for (int j = 1; j + 1 < emitted; ++j) {
-            draft->Step(*state.draft, hiddenRows.data_as<bf16>() + size_t(j) * 10240,
+            draft->Step(*state.draft, hiddenRows.data_as<bf16>() + size_t(j) * hcStride,
                         proposal[j + 1], start + j, true);
         }
     } else {
@@ -491,7 +482,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             ? target.buf_.hidden4.data_as<bf16>()
             : hiddenRows.data_as<bf16>();
         for (int j = 0; j + 1 < emitted; ++j) {
-            draft->Step(*state.draft, kvOnlyHiddenBase + size_t(j) * 10240,
+            draft->Step(*state.draft, kvOnlyHiddenBase + size_t(j) * hcStride,
                         proposal[j + 1], start + j, true);
         }
     }

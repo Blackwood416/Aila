@@ -69,7 +69,9 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
     std::optional<bool> a64_specialize_override = std::nullopt,
     std::optional<bool> a64_row2_override = std::nullopt,
     std::optional<bool> per_expert_dag_override = std::nullopt,
-    const CpuExpertDagTestHooks* dag_test_hooks = nullptr);
+    const CpuExpertDagTestHooks* dag_test_hooks = nullptr,
+    int hidden_dim = kHiddenDim,
+    int intermediate_dim = kIntermediateDim);
 
 // Grouped variant of cpu_expert_batch_forward for window-level reuse of packed
 // weights. `tasks` keeps the ungrouped per-(row, expert) layout: task index c
@@ -86,7 +88,9 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     const int* members, const CpuExpertTask* tasks, int pair_count,
     const bf16* x, int tokens, bf16* h, float* out, const float* quant_map = nullptr,
     CpuKernelBackend backend = CpuKernelBackend::GpuOrderAvx2,
-    CpuExpertPhaseTimings* timings = nullptr, bool nf4_scale_shift = false);
+    CpuExpertPhaseTimings* timings = nullptr, bool nf4_scale_shift = false,
+    int hidden_dim = kHiddenDim,
+    int intermediate_dim = kIntermediateDim);
 
 // Gate/Up SwiGLU:
 // Inputs:

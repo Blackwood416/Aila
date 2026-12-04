@@ -339,15 +339,27 @@ struct Qwen4ExpTextConfig {
 };
 
 inline bool is_exact_qwen4exp_text_spec(const Qwen4ExpTextConfig& cfg) {
-    return cfg.hidden_size == 2560 &&
-           cfg.num_attention_heads == 24 &&
-           cfg.num_key_value_heads == 2 &&
-           cfg.head_dim == 256 &&
-           cfg.num_hidden_layers == 48 &&
-           cfg.hc_count == 4 &&
-           cfg.hc_lowrank == 320 &&
-           cfg.num_experts == 512 &&
-           cfg.num_experts_per_tok == 10;
+    const bool is_80b =
+        cfg.hidden_size == 2560 &&
+        cfg.num_attention_heads == 24 &&
+        cfg.num_key_value_heads == 2 &&
+        cfg.head_dim == 256 &&
+        cfg.num_hidden_layers == 48 &&
+        cfg.hc_count == 4 &&
+        cfg.hc_lowrank == 320 &&
+        cfg.num_experts == 512 &&
+        cfg.num_experts_per_tok == 10;
+    const bool is_35b =
+        cfg.hidden_size == 2048 &&
+        cfg.num_attention_heads == 16 &&
+        cfg.num_key_value_heads == 2 &&
+        cfg.head_dim == 256 &&
+        cfg.num_hidden_layers == 40 &&
+        cfg.hc_count == 4 &&
+        cfg.hc_lowrank == 256 &&
+        cfg.num_experts == 256 &&
+        cfg.num_experts_per_tok == 8;
+    return is_80b || is_35b;
 }
 
 inline bool is_supported_qwen35_hybrid_0p8b_spec(const Qwen35TextConfig& cfg) {

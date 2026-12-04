@@ -16,12 +16,33 @@
 Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, ModelWeights& weights)
     : ctx_(ctx), target_(target), weights_(weights) {
     try {
+        hidden_ = target_.hidden_size_;
+        hc_hidden_ = 4 * hidden_;
+        hc_lowrank_ = target_.cfg_.hc_lowrank > 0 ? target_.cfg_.hc_lowrank : (hidden_ / 8);
+        num_experts_ = target_.cfg_.num_experts;
+        top_k_ = target_.cfg_.num_experts_per_tok;
+        intermediate_ = target_.cfg_.moe_intermediate_size;
+        shared_inter_ = target_.cfg_.shared_expert_intermediate_size > 0
+            ? target_.cfg_.shared_expert_intermediate_size
+            : intermediate_;
+        q_heads_ = target_.full_q_heads_;
+        kv_heads_ = target_.full_kv_heads_;
+        head_dim_ = target_.full_head_dim_;
+        q_dim_ = target_.full_q_dim_;
+        kv_dim_ = target_.full_kv_dim_;
+        q_proj_dim_ = target_.full_q_proj_dim_;
+        fused_qkv_dim_ = target_.full_fused_qkv_dim_;
+        eps_ = target_.cfg_.rms_norm_eps;
+        Require(num_experts_ > 0 && num_experts_ <= kMaxMtpExperts &&
+                top_k_ > 0 && top_k_ <= kMaxMtpExpertsPerStep,
+                "Unexpected MTP expert geometry");
+
         normEmbedding_ = Norm("mtp.pre_fc_norm_embedding.weight");
         normHidden_ = Norm("mtp.pre_fc_norm_hidden.weight");
         Quant("mtp.fc_embedding.weight", fcEmbedding_);
         Quant("mtp.fc_hidden.weight", fcHidden_);
-        Require(fcEmbedding_.in_features() == 2560 && fcEmbedding_.out_features() == 2560 &&
-                fcHidden_.in_features() == 2560 && fcHidden_.out_features() == 2560,
+        Require(fcEmbedding_.in_features() == hidden_ && fcEmbedding_.out_features() == hidden_ &&
+                fcHidden_.in_features() == hidden_ && fcHidden_.out_features() == hidden_,
                 "Unexpected MTP FC geometry");
         Hc("mtp.layers.0.attn_hyper_connection.", layer_.attn_hc, true);
         Hc("mtp.layers.0.mlp_hyper_connection.", layer_.mlp_hc, true);
@@ -38,9 +59,9 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         layer_.q_norm_weight = Norm("mtp.layers.0.self_attn.q_norm.weight", true);
         layer_.k_norm_weight = Norm("mtp.layers.0.self_attn.k_norm.weight", true);
         layer_.index_qk_weight = &weights_.upload("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", ctx_);
-        layer_.index_k_weight = Tensor::view(ctx_, layer_.index_qk_weight->data_as<bf16>() + 512 * 2560,
-                                             {128, 2560});
-        layer_.index_k_proj.init(ctx_, layer_.index_k_weight, 2560, 128, false);
+        layer_.index_k_weight = Tensor::view(ctx_, layer_.index_qk_weight->data_as<bf16>() + 512 * hidden_,
+                                             {128, hidden_});
+        layer_.index_k_proj.init(ctx_, layer_.index_k_weight, hidden_, 128, false);
         layer_.index_k_norm_weight = Norm("mtp.layers.0.self_attn.indexer.k_layernorm.weight", true);
         layer_.index_q_norm_weight = Norm("mtp.layers.0.self_attn.indexer.q_layernorm.weight", true);
         layer_.router_w = &weights_.upload("mtp.layers.0.mlp.gate.weight", ctx_);
@@ -52,14 +73,14 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         EraseFusedSource("mtp.layers.0.mlp.shared_expert.up_proj.weight");
         Quant("mtp.layers.0.mlp.shared_expert.down_proj.weight", layer_.shared_down_proj);
 
-        embed_ = Allocate(1, 2560);
-        embedNorm_ = Allocate(1, 2560);
-        embedFc_ = Allocate(1, 2560);
-        hiddenNorm_ = Allocate(4, 2560);
-        draftH_ = Allocate(kMtpExpertsPerStep, kMtpIntermediate);
-        draftDown_ = Allocate(kMtpExpertsPerStep, kMtpHidden, aila::DType::f32);
+        embed_ = Allocate(1, hidden_);
+        embedNorm_ = Allocate(1, hidden_);
+        embedFc_ = Allocate(1, hidden_);
+        hiddenNorm_ = Allocate(4, hidden_);
+        draftH_ = Allocate(top_k_, intermediate_);
+        draftDown_ = Allocate(top_k_, hidden_, aila::DType::f32);
         hostEmbed_ = static_cast<bf16*>(ctx_.alloc_host(
-            static_cast<size_t>(kMtpHostEmbedRing) * static_cast<size_t>(kMtpHidden) * sizeof(bf16)));
+            static_cast<size_t>(kMtpHostEmbedRing) * static_cast<size_t>(hidden_) * sizeof(bf16)));
         embeddingTable_ = (target_.embed_host_.valid() && target_.embed_host_.dtype == DT_BF16)
             ? target_.embed_host_
             : weights_.host_view("model.language_model.embed_tokens.weight");
@@ -154,20 +175,20 @@ void Qwen4ExpMtpDraft::EraseFusedSource(const std::string& name) {
 void Qwen4ExpMtpDraft::Hc(const std::string& prefix, Qwen4ExpHyperConnectionLayer& hc, bool inject) {
     hc.hc_norm_weight = Norm(prefix + "hc_norm.weight");
     hc.mix_down_w = &weights_.upload(prefix + "input_mix_weight_down.weight", ctx_);
-    hc.input_mix_weight_down.init(ctx_, *hc.mix_down_w, 10240, 320, false);
+    hc.input_mix_weight_down.init(ctx_, *hc.mix_down_w, hc_hidden_, hc_lowrank_, false);
     hc.mix_up_w = &weights_.upload(prefix + "input_mix_weight_up.weight", ctx_);
-    hc.input_mix_weight_up.init(ctx_, *hc.mix_up_w, 320, 10240, false);
+    hc.input_mix_weight_up.init(ctx_, *hc.mix_up_w, hc_lowrank_, hc_hidden_, false);
     if (inject) {
         hc.inject_w = &weights_.upload(prefix + "block_inject_weight.weight", ctx_);
-        hc.block_inject_weight.init(ctx_, *hc.inject_w, 10240, 4, false);
+        hc.block_inject_weight.init(ctx_, *hc.inject_w, hc_hidden_, 4, false);
     }
 }
 
 void Qwen4ExpMtpDraft::InitExpertCache() {
     std::string error;
-    Require(LoadBnb4BitHostRef(weights_, "mtp.layers.0.mlp.experts.gate_up_proj", gu_, &error, kMtpHidden),
+    Require(LoadBnb4BitHostRef(weights_, "mtp.layers.0.mlp.experts.gate_up_proj", gu_, &error, hidden_),
             error);
-    Require(LoadBnb4BitHostRef(weights_, "mtp.layers.0.mlp.experts.down_proj", dn_, &error, kMtpIntermediate),
+    Require(LoadBnb4BitHostRef(weights_, "mtp.layers.0.mlp.experts.down_proj", dn_, &error, intermediate_),
             error);
     Require(gu_.quant_state.blocksize == kMtpBlocksize && dn_.quant_state.blocksize == kMtpBlocksize,
             "MTP experts must be NF4 with blocksize 64");
@@ -178,18 +199,17 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
                 gu_.nested_quant_map.numel() == 256 && dn_.nested_quant_map.numel() == 256,
             "MTP expert nested scales are missing");
 
-    layout_.gu_packed_bytes = size_t(2 * kMtpIntermediate) * size_t(kMtpHidden / 2);
-    layout_.gu_absmax_bytes = size_t(2 * kMtpIntermediate) * size_t(kMtpHidden / kMtpBlocksize);
-    layout_.dn_packed_bytes = size_t(kMtpHidden) * size_t(kMtpIntermediate / 2);
-    layout_.dn_absmax_bytes = size_t(kMtpHidden) * size_t(kMtpIntermediate / kMtpBlocksize);
+    layout_.gu_packed_bytes = size_t(2 * intermediate_) * size_t(hidden_ / 2);
+    layout_.gu_absmax_bytes = size_t(2 * intermediate_) * size_t(hidden_ / kMtpBlocksize);
+    layout_.dn_packed_bytes = size_t(hidden_) * size_t(intermediate_ / 2);
+    layout_.dn_absmax_bytes = size_t(hidden_) * size_t(intermediate_ / kMtpBlocksize);
     layout_.gu_packed_offset = 0;
     layout_.gu_absmax_offset = layout_.gu_packed_bytes;
     layout_.dn_packed_offset = layout_.gu_absmax_offset + layout_.gu_absmax_bytes;
     layout_.dn_absmax_offset = layout_.dn_packed_offset + layout_.dn_packed_bytes;
     layout_.slot_bytes = layout_.dn_absmax_offset + layout_.dn_absmax_bytes;
-    Require(layout_.slot_bytes == kMtpExpertSlotBytes, "MTP expert slot geometry mismatch");
 
-    const size_t experts = size_t(kMtpExperts);
+    const size_t experts = size_t(num_experts_);
     Require(gu_.packed_weight.bytes == experts * layout_.gu_packed_bytes &&
                 dn_.packed_weight.bytes == experts * layout_.dn_packed_bytes,
             "MTP expert packed weight size mismatch");
@@ -203,7 +223,7 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
                 dn_.nested_absmax.bytes == size_t(dn_.nested_absmax.numel()) * sizeof(float) &&
                 gu_.nested_absmax.numel() >= int64_t(experts * gu_nested_per_expert_) &&
                 dn_.nested_absmax.numel() >= int64_t(experts * dn_nested_per_expert_),
-            "MTP expert nested_absmax does not cover 512 experts");
+            "MTP expert nested_absmax does not cover all experts");
     gu_nested_offset_ = gu_.quant_state.nested_offset;
     dn_nested_offset_ = dn_.quant_state.nested_offset;
 
@@ -213,7 +233,7 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
 
     slot_pool_dev_ = static_cast<uint8_t*>(ctx_.alloc_device(size_t(kMtpExpertSlots) * layout_.slot_bytes));
     slot_staging_host_ =
-        static_cast<uint8_t*>(ctx_.alloc_host(size_t(kMtpExpertsPerStep) * layout_.slot_bytes));
+        static_cast<uint8_t*>(ctx_.alloc_host(size_t(top_k_) * layout_.slot_bytes));
     gu_nested_absmax_dev_ =
         static_cast<float*>(ctx_.alloc_device(size_t(gu_.nested_absmax.numel()) * sizeof(float)));
     dn_nested_absmax_dev_ =
@@ -248,7 +268,7 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
     const float* dn_nested_absmax_host = reinterpret_cast<const float*>(dn_.nested_absmax.ptr);
     const float* gu_nested_qmap_host = reinterpret_cast<const float*>(gu_.nested_quant_map.ptr);
     const float* dn_nested_qmap_host = reinterpret_cast<const float*>(dn_.nested_quant_map.ptr);
-    for (int e = 0; e < kMtpExperts; ++e) {
+    for (int e = 0; e < num_experts_; ++e) {
         auto& hs = host_slots_[size_t(e)];
         hs = ops::MoeExpertSlotHost{};
         hs.gate_up_packed = gu_.packed_weight.ptr + size_t(e) * layout_.gu_packed_bytes;
@@ -266,9 +286,10 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
     }
 
     for (auto& s : slot_pool_) s = SlotEntry{};
-    for (int i = 0; i < kMtpExpertsPerStep; ++i) staging_copy_valid_[i] = false;
+    for (int i = 0; i < kMaxMtpExpertsPerStep; ++i) staging_copy_valid_[i] = false;
     tick_ = 0;
-    for (int s = 0; s < kMtpExpertSlots; ++s) {
+    const int init_slots = std::min(kMtpExpertSlots, num_experts_);
+    for (int s = 0; s < init_slots; ++s) {
         StageExpert(slot_staging_host_, s);
         ctx_.memcpy_h2d(slot_pool_dev_ + size_t(s) * layout_.slot_bytes,
                         slot_staging_host_, layout_.slot_bytes);
@@ -323,7 +344,7 @@ void Qwen4ExpMtpDraft::StageExpert(uint8_t* dst, int expert) const {
 
 void Qwen4ExpMtpDraft::BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev& out) const {
     out = ops::MoeExpertSlotDev{};
-    if (slot < 0 || slot >= kMtpExpertSlots || expert < 0 || expert >= kMtpExperts) return;
+    if (slot < 0 || slot >= kMtpExpertSlots || expert < 0 || expert >= num_experts_) return;
     const uint8_t* base = slot_pool_dev_ + size_t(slot) * layout_.slot_bytes;
     out.gate_up_packed = base + layout_.gu_packed_offset;
     out.down_packed = base + layout_.dn_packed_offset;
@@ -340,15 +361,15 @@ void Qwen4ExpMtpDraft::BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev&
 }
 
 sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, int* out_slots) {
-    Require(expert_ids != nullptr && out_slots != nullptr && count > 0 && count <= kMtpExpertsPerStep,
+    Require(expert_ids != nullptr && out_slots != nullptr && count > 0 && count <= top_k_,
             "MTP expert acquire bounds");
     Require(copy_q_ && slot_pool_dev_ && slot_staging_host_, "MTP expert cache is not initialized");
 
-    std::array<int, kMtpExpertsPerStep> requested{};
+    std::array<int, kMaxMtpExpertsPerStep> requested{};
     std::array<bool, kMtpExpertSlots> reserved{};
     for (int i = 0; i < count; ++i) {
         const int e = expert_ids[i];
-        Require(e >= 0 && e < kMtpExperts, "MTP expert id out of range");
+        Require(e >= 0 && e < num_experts_, "MTP expert id out of range");
         requested[i] = e;
         out_slots[i] = -1;
         for (int j = 0; j < i; ++j) {
@@ -444,36 +465,41 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
     // compute queue running, unlike the blocking ctx_.memcpy_h2d it replaces.
     const size_t ringSlot = static_cast<size_t>((hostEmbedTick_++) % kMtpHostEmbedRing);
     const size_t fenceSlot = ringSlot | 15u;
-    bf16* stagedRow = hostEmbed_ + ringSlot * static_cast<size_t>(kMtpHidden);
+    bf16* stagedRow = hostEmbed_ + ringSlot * static_cast<size_t>(hidden_);
     if (hostEmbedEvents_[fenceSlot] != sycl::event{}) {
         hostEmbedEvents_[fenceSlot].wait_and_throw();
         hostEmbedEvents_[fenceSlot] = sycl::event{};
     }
-    std::memcpy(stagedRow, embeddingTable_.ptr + size_t(token) * 2560 * sizeof(bf16),
-                2560 * sizeof(bf16));
-    ops::grouped_rms_norm(ctx_, stagedRow, normEmbedding_->data_as<float>(), 1e-6f,
-                          embedNorm_.data_as<bf16>(), 1, 1, 2560, true);
+    std::memcpy(stagedRow, embeddingTable_.ptr + size_t(token) * size_t(hidden_) * sizeof(bf16),
+                size_t(hidden_) * sizeof(bf16));
+    ops::grouped_rms_norm(ctx_, stagedRow, normEmbedding_->data_as<float>(), eps_,
+                          embedNorm_.data_as<bf16>(), 1, 1, hidden_, true);
     if ((ringSlot & 15u) == 15u)
         hostEmbedEvents_[ringSlot] = ctx_.queue().ext_oneapi_submit_barrier();
     fcEmbedding_.ForwardDecodeRows(ctx_, scratch, embedNorm_, embedFc_, 1);
-    ops::grouped_rms_norm(ctx_, hidden, normHidden_->data_as<float>(), 1e-6f,
-                          hiddenNorm_.data_as<bf16>(), 1, 1, 10240, true);
+    ops::grouped_rms_norm(ctx_, hidden, normHidden_->data_as<float>(), eps_,
+                          hiddenNorm_.data_as<bf16>(), 1, 1, hc_hidden_, true);
     fcHidden_.ForwardDecodeRows(ctx_, scratch, hiddenNorm_, b.hidden4, 4);
     auto* h = b.hidden4.data_as<bf16>();
     auto* e = embedFc_.data_as<bf16>();
-    ctx_.queue().parallel_for(sycl::range<1>(10240), [=](sycl::id<1> i) {
-        h[i] = bf16(float(h[i]) + float(e[i % 2560]));
+    const int h_dim = hidden_;
+    const int hc_dim = hc_hidden_;
+    ctx_.queue().parallel_for(sycl::range<1>(static_cast<size_t>(hc_dim)), [=](sycl::id<1> i) {
+        h[i] = bf16(float(h[i]) + float(e[i % h_dim]));
     });
     target_.RunHyperConnectionCombined(ctx_, layer_.attn_hc, 1, true, nullptr, nullptr);
     layer_.qkv_proj.ForwardDecodeRows(ctx_, scratch, b.x, b.full_qkv, 1);
     auto* p = b.full_qkv.data_as<bf16>();
-    auto q = Tensor::view(ctx_, p, {1, 12288});
-    auto k = Tensor::view(ctx_, p + 12288, {1, 512});
-    auto v = Tensor::view(ctx_, p + 12800, {1, 512});
+    auto q = Tensor::view(ctx_, p, {1, q_proj_dim_});
+    auto k = Tensor::view(ctx_, p + q_proj_dim_, {1, kv_dim_});
+    auto v = Tensor::view(ctx_, p + q_proj_dim_ + kv_dim_, {1, kv_dim_});
     ops::decode_prepare_qgkv_packed_partial(ctx_, q, k, v, b.q, b.z, *layer_.q_norm_weight,
-                                            *layer_.k_norm_weight, cache.k, cache.v, position, 24, 2, 256,
-                                            1e-6f, 64, 10000000.0f, true, nullptr, nullptr, nullptr, 0, 0, 11,
-                                            11, 10,
+                                            *layer_.k_norm_weight, cache.k, cache.v, position,
+                                            q_heads_, kv_heads_, head_dim_,
+                                            eps_, 64, target_.cfg_.rope.rope_theta, true, nullptr, nullptr, nullptr, 0, 0,
+                                            target_.cfg_.rope.mrope_section[0],
+                                            target_.cfg_.rope.mrope_section[1],
+                                            target_.cfg_.rope.mrope_section[2],
                                             cache.k_scale.valid() ? &cache.k_scale : nullptr,
                                             cache.v_scale.valid() ? &cache.v_scale : nullptr);
     const int* active_blocks = nullptr;
@@ -483,27 +509,34 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                             cache.indexer_compressed_k.valid();
     if (!sparse_qsa) {
         ops::bf16_gemv_bf16(ctx_, layer_.index_k_weight, b.x.data_as<bf16>(),
-                            cache.indexer_k.data_as<bf16>() + size_t(position) * 128, 128, 2560);
+                            cache.indexer_k.data_as<bf16>() + size_t(position) * 128, 128, hidden_);
         if ((position + 1) % 4 == 0) {
             ops::qsa_compress_key_blocks(ctx_, cache.indexer_k, *layer_.index_k_norm_weight,
-                                         cache.indexer_compressed_k, position / 4, 1, 10000000.0f, true, nullptr,
-                                         nullptr, nullptr, 0, 0, 11, 11, 10);
+                                         cache.indexer_compressed_k, position / 4, 1, target_.cfg_.rope.rope_theta,
+                                         true, nullptr, nullptr, nullptr, 0, 0,
+                                         target_.cfg_.rope.mrope_section[0],
+                                         target_.cfg_.rope.mrope_section[1],
+                                         target_.cfg_.rope.mrope_section[2]);
             cache.num_compressed_blocks = (position + 1) / 4;
         }
         if (kvOnly) return;
     } else {
         ops::bf16_gemv_bf16(ctx_, *layer_.index_qk_weight, b.x.data_as<bf16>(),
-                            b.indexer_qk.data_as<bf16>(), 640, 2560);
+                            b.indexer_qk.data_as<bf16>(), 640, hidden_);
         num_active_blocks = ops::qsa_prepare_causal_query_and_select_blocks(
             ctx_, b.indexer_qk, *layer_.index_q_norm_weight, *layer_.index_k_norm_weight,
             cache.indexer_k, b.indexer_q, b.indexer_block_scores, b.indexer_active_blocks,
-            position, 512, 4, 10000000.0f, true, nullptr, nullptr, nullptr, 0, 0, 11, 11, 10,
+            position, 512, 4, target_.cfg_.rope.rope_theta, true, nullptr, nullptr, nullptr, 0, 0,
+            target_.cfg_.rope.mrope_section[0],
+            target_.cfg_.rope.mrope_section[1],
+            target_.cfg_.rope.mrope_section[2],
             &cache.indexer_compressed_k, &cache.num_compressed_blocks);
         if (num_active_blocks > 0) {
             active_blocks = b.indexer_active_blocks.data_as<int>();
         }
     }
-    ops::attention_decode(ctx_, b.q, cache.k, cache.v, b.attn_out, b.decode_scores, 24, 2, 256, position + 1,
+    ops::attention_decode(ctx_, b.q, cache.k, cache.v, b.attn_out, b.decode_scores,
+                          q_heads_, kv_heads_, head_dim_, position + 1,
                           &b.decode_attn_partials, &b.z, nullptr, 0,
                           active_blocks, num_active_blocks,
                           cache.k_scale.valid() ? &cache.k_scale : nullptr,
@@ -517,29 +550,37 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                                 layer_.shared_expert_gate_w->data_as<bf16>(), b.x.data_as<bf16>(),
                                 b.router_scores.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
                                 use_cpu_cold ? target_.expert_executor_.x_host_ptr() : nullptr,
-                                2560, 512, 1);
-    auto route = aurex::router_softmax_topk512_bf16(
-        ctx_.aurex(), b.router_scores.data_as<bf16>(),
-        target_.router_host_ids_, target_.router_host_weights_, 1, 10, true);
+                                hidden_, num_experts_, 1);
+    auto route = (num_experts_ == 512)
+        ? aurex::router_softmax_topk512_bf16(
+              ctx_.aurex(), b.router_scores.data_as<bf16>(),
+              target_.router_host_ids_, target_.router_host_weights_, 1, top_k_, true)
+        : ((num_experts_ == 256)
+           ? aurex::router_softmax_topk256_bf16(
+                 ctx_.aurex(), b.router_scores.data_as<bf16>(),
+                 target_.router_host_ids_, target_.router_host_weights_, 1, top_k_, true)
+           : ops::router_softmax_topk_device(
+                 ctx_, b.router_scores.data_as<bf16>(), nullptr,
+                 target_.router_host_ids_, target_.router_host_weights_, 1, num_experts_, top_k_, true));
     try { (void)route.get_info<sycl::info::event::command_execution_status>(); } catch (...) {}
     if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx_, layer_.shared_gate_up_proj, b.x,
-                                                          b.shared_inter_buf, 640)) {
+                                                          b.shared_inter_buf, shared_inter_)) {
         layer_.shared_gate_up_proj.ForwardDecodeRows(ctx_, scratch, b.x, b.shared_gate_up_buf, 1);
         ops::moe_silu_gate_up_mul_flat(ctx_, b.shared_gate_up_buf.data_as<bf16>(),
-                                       b.shared_inter_buf.data_as<bf16>(), 1, 640);
+                                       b.shared_inter_buf.data_as<bf16>(), 1, shared_inter_);
     }
     layer_.shared_down_proj.ForwardDecodeRows(ctx_, scratch, b.shared_inter_buf, b.shared_out_buf, 1);
     route.wait_and_throw();
     if (use_cpu_cold) {
         target_.expert_executor_.MarkComputeQueueSyncedAfterRoute();
-        std::array<ops::MoeExpertSlotDev, kMtpExpertsPerStep> gpu_slots{};
-        std::array<int, kMtpExpertsPerStep> gpu_ranks{};
-        std::array<ops::MoeExpertSlotHost, kMtpExpertsPerStep> cpu_sources{};
-        std::array<int, kMtpExpertsPerStep> cpu_ids{}, cpu_ranks{};
+        std::array<ops::MoeExpertSlotDev, kMaxMtpExpertsPerStep> gpu_slots{};
+        std::array<int, kMaxMtpExpertsPerStep> gpu_ranks{};
+        std::array<ops::MoeExpertSlotHost, kMaxMtpExpertsPerStep> cpu_sources{};
+        std::array<int, kMaxMtpExpertsPerStep> cpu_ids{}, cpu_ranks{};
         int gpu_count = 0, cpu_count = 0;
-        for (int r = 0; r < kMtpExpertsPerStep; ++r) {
+        for (int r = 0; r < top_k_; ++r) {
             const int e = target_.router_host_ids_[r];
-            Require(e >= 0 && e < kMtpExperts, "MTP expert id out of range");
+            Require(e >= 0 && e < num_experts_, "MTP expert id out of range");
             int hit_slot = -1;
             for (int s = 0; s < kMtpExpertSlots; ++s) {
                 if (slot_pool_[size_t(s)].expert == e) {
@@ -564,11 +605,11 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
         if (gpu_count > 0) {
             last_gpu = ops::moe_decode_gate_up_swiglu_grouped(
                 ctx_, gpu_slots.data(), nullptr, b.x.data_as<bf16>(),
-                draftH_.data_as<bf16>(), gpu_count, 2560, 640, 64,
+                draftH_.data_as<bf16>(), gpu_count, hidden_, intermediate_, 64,
                 nullptr, nullptr, true, true);
             last_gpu = ops::moe_decode_down_to_rank_f32(
                 ctx_, gpu_slots.data(), gpu_ranks.data(), draftH_.data_as<bf16>(),
-                draftDown_.data_as<float>(), gpu_count, kMtpExpertsPerStep, 640, 2560, 64,
+                draftDown_.data_as<float>(), gpu_count, top_k_, intermediate_, hidden_, 64,
                 nullptr, nullptr, &last_gpu, true, true);
             gpu_live = true;
         }
@@ -584,12 +625,12 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                 cpu_sources.data(), cpu_ids.data(), cpu_ranks.data(), cpu_count);
             ops::MoeCpuHostDownRows rows_with_weights = *cpu_rows;
             rows_with_weights.has_host_weights = true;
-            for (int r = 0; r < kMtpExpertsPerStep; ++r) {
+            for (int r = 0; r < top_k_; ++r) {
                 rows_with_weights.host_weights[size_t(r)] = target_.router_host_weights_[r];
             }
             auto done = ops::moe_ordered_accumulate_cpu_host_rows(
                 ctx_, draftDown_.data_as<float>(), nullptr, b.y.data_as<bf16>(),
-                1, kMtpExpertsPerStep, 2560, rows_with_weights,
+                1, top_k_, hidden_, rows_with_weights,
                 b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
                 gpu_live ? &last_gpu : nullptr);
             target_.expert_executor_.RecordDraftMergeEvent(done);
@@ -599,26 +640,26 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
             empty_rows.rows = 1;
             empty_rows.rank_to_row.fill(-1);
             empty_rows.has_host_weights = true;
-            for (int r = 0; r < kMtpExpertsPerStep; ++r) {
+            for (int r = 0; r < top_k_; ++r) {
                 empty_rows.host_weights[size_t(r)] = target_.router_host_weights_[r];
             }
             (void)ops::moe_ordered_accumulate_cpu_host_rows(
                 ctx_, draftDown_.data_as<float>(), nullptr, b.y.data_as<bf16>(),
-                1, kMtpExpertsPerStep, 2560, empty_rows,
+                1, top_k_, hidden_, empty_rows,
                 b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
                 gpu_live ? &last_gpu : nullptr);
         }
     } else {
-        slot_ready_ = AcquireExperts(target_.router_host_ids_, kMtpExpertsPerStep, slotIds_.data());
+        slot_ready_ = AcquireExperts(target_.router_host_ids_, top_k_, slotIds_.data());
         slot_ready_valid_ = (slot_ready_ != sycl::event{});
         ops::moe_decode_gate_up_swiglu_grouped(ctx_, slots_.data(), nullptr, b.x.data_as<bf16>(),
-                                               b.moe_h.data_as<bf16>(), kMtpExpertsPerStep, 2560, 640, 64,
+                                               b.moe_h.data_as<bf16>(), top_k_, hidden_, intermediate_, 64,
                                                slot_ready_valid_ ? &slot_ready_ : nullptr);
         auto done = ops::moe_decode_down_weighted_accumulate(
             ctx_, slots_.data(), nullptr, target_.router_host_weights_, b.moe_h.data_as<bf16>(), nullptr,
-            b.y.data_as<bf16>(), kMtpExpertsPerStep, 640, 2560, 64, b.shared_out_buf.data_as<bf16>(),
+            b.y.data_as<bf16>(), top_k_, intermediate_, hidden_, 64, b.shared_out_buf.data_as<bf16>(),
             b.shared_gate_buf.data_as<bf16>());
-        RecordSlotReaders(slotIds_.data(), kMtpExpertsPerStep, done);
+        RecordSlotReaders(slotIds_.data(), top_k_, done);
     }
     target_.RunHyperConnectionCombined(ctx_, mixer_, 1, false,
                                        b.y.data_as<bf16>(), b.hc_inject_f32.data_as<float>());
@@ -628,9 +669,11 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
 void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                                        const int* tokens, int count, int startPosition) {
     if (count <= 0) return;
+    const size_t hc_stride = static_cast<size_t>(hc_hidden_);
+    const size_t h_stride = static_cast<size_t>(hidden_);
     if (count == 1 || target_.runtime_seq_capacity_ <= 1) {
         for (int i = 0; i < count; ++i) {
-            Step(state, hidden + size_t(i) * 10240, tokens[i], startPosition + i, true);
+            Step(state, hidden + size_t(i) * hc_stride, tokens[i], startPosition + i, true);
         }
         return;
     }
@@ -640,7 +683,7 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
             "MTP batched position outside draft capacity");
     if (!batchEmbedHost_) {
         batchEmbedHost_ = static_cast<bf16*>(ctx_.alloc_host(
-            static_cast<size_t>(kMtpBatchEmbedTile) * static_cast<size_t>(kMtpHidden) * sizeof(bf16)));
+            static_cast<size_t>(kMtpBatchEmbedTile) * h_stride * sizeof(bf16)));
     }
     const int vocabSize = target_.cfg_.vocab_size;
     const int maxTile = std::min(kMtpBatchEmbedTile, target_.runtime_seq_capacity_);
@@ -651,7 +694,7 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
         const int n = std::min(count - offset, maxTile);
         const int pos = startPosition + offset;
         if (n == 1) {
-            Step(state, hidden + size_t(offset) * 10240, tokens[offset], pos, true);
+            Step(state, hidden + size_t(offset) * hc_stride, tokens[offset], pos, true);
             offset += 1;
             continue;
         }
@@ -662,54 +705,58 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
         for (int r = 0; r < n; ++r) {
             const int tok = tokens[offset + r];
             Require(tok >= 0 && tok < vocabSize, "MTP token out of range");
-            std::memcpy(batchEmbedHost_ + size_t(r) * kMtpHidden,
-                        embeddingTable_.ptr + size_t(tok) * kMtpHidden * sizeof(bf16),
-                        size_t(kMtpHidden) * sizeof(bf16));
+            std::memcpy(batchEmbedHost_ + size_t(r) * h_stride,
+                        embeddingTable_.ptr + size_t(tok) * h_stride * sizeof(bf16),
+                        h_stride * sizeof(bf16));
         }
-        ctx_.queue().memcpy(b.x.data(), batchEmbedHost_, size_t(n) * kMtpHidden * sizeof(bf16));
+        ctx_.queue().memcpy(b.x.data(), batchEmbedHost_, size_t(n) * h_stride * sizeof(bf16));
         batchEmbedEvent_ = ctx_.queue().ext_oneapi_submit_barrier();
 
-        ops::grouped_rms_norm(ctx_, b.x.data_as<bf16>(), normEmbedding_->data_as<float>(), 1e-6f,
-                              b.y.data_as<bf16>(), n, 1, kMtpHidden, true);
-        auto fcEmbIn = Tensor::view(ctx_, b.y.data_as<bf16>(), {n, kMtpHidden});
-        auto fcEmbOut = Tensor::view(ctx_, b.attn_out.data_as<bf16>(), {n, kMtpHidden});
+        ops::grouped_rms_norm(ctx_, b.x.data_as<bf16>(), normEmbedding_->data_as<float>(), eps_,
+                              b.y.data_as<bf16>(), n, 1, hidden_, true);
+        auto fcEmbIn = Tensor::view(ctx_, b.y.data_as<bf16>(), {n, hidden_});
+        auto fcEmbOut = Tensor::view(ctx_, b.attn_out.data_as<bf16>(), {n, hidden_});
         fcEmbedding_.forward(ctx_, scratch, fcEmbIn, fcEmbOut, n);
 
-        auto hidNormOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {4 * n, kMtpHidden});
-        ops::grouped_rms_norm(ctx_, hidden + size_t(offset) * 10240, normHidden_->data_as<float>(), 1e-6f,
-                              hidNormOut.data_as<bf16>(), n, 4, kMtpHidden, true);
-        auto hidFcOut = Tensor::view(ctx_, b.hidden4.data_as<bf16>(), {4 * n, kMtpHidden});
+        auto hidNormOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {4 * n, hidden_});
+        ops::grouped_rms_norm(ctx_, hidden + size_t(offset) * hc_stride, normHidden_->data_as<float>(), eps_,
+                              hidNormOut.data_as<bf16>(), n, 4, hidden_, true);
+        auto hidFcOut = Tensor::view(ctx_, b.hidden4.data_as<bf16>(), {4 * n, hidden_});
         fcHidden_.forward(ctx_, scratch, hidNormOut, hidFcOut, 4 * n);
 
         auto* h = b.hidden4.data_as<bf16>();
         const auto* e = b.attn_out.data_as<bf16>();
-        const size_t total = static_cast<size_t>(n) * 10240u;
+        const size_t total = static_cast<size_t>(n) * hc_stride;
         ctx_.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
             const size_t i = idx[0];
-            const size_t row = i / 10240u;
-            const size_t col = i % 2560u;
-            h[i] = bf16(float(h[i]) + float(e[row * 2560u + col]));
+            const size_t row = i / hc_stride;
+            const size_t col = i % h_stride;
+            h[i] = bf16(float(h[i]) + float(e[row * h_stride + col]));
         });
 
         target_.RunHyperConnectionCombined(ctx_, layer_.attn_hc, n, true, nullptr, nullptr);
 
-        auto xIn = Tensor::view(ctx_, b.x.data_as<bf16>(), {n, kMtpHidden});
-        auto qkvOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {n, 13312});
+        auto xIn = Tensor::view(ctx_, b.x.data_as<bf16>(), {n, hidden_});
+        auto qkvOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {n, fused_qkv_dim_});
         layer_.qkv_proj.forward(ctx_, scratch, xIn, qkvOut, n);
 
-        auto qView = Tensor::view(ctx_, b.q.data_as<bf16>(), {n, 6144});
-        auto zView = Tensor::view(ctx_, b.z.data_as<bf16>(), {n, 6144});
-        auto kView = Tensor::view(ctx_, b.k.data_as<bf16>(), {n, 512});
-        auto vView = Tensor::view(ctx_, b.v.data_as<bf16>(), {n, 512});
-        ops::split_qgkv(ctx_, qkvOut, qView, zView, kView, vView, n, 24, 2, 256);
-        ops::head_rms_norm(ctx_, qView, *layer_.q_norm_weight, 1e-6f, n, 24, 256);
-        ops::head_rms_norm(ctx_, kView, *layer_.k_norm_weight, 1e-6f, n, 2, 256);
-        ops::apply_rope_partial(ctx_, qView, kView, n, pos, 24, 2, 256, 64, 10000000.0f, true,
-                                nullptr, nullptr, nullptr, 0, 0, 11, 11, 10);
+        auto qView = Tensor::view(ctx_, b.q.data_as<bf16>(), {n, q_dim_});
+        auto zView = Tensor::view(ctx_, b.z.data_as<bf16>(), {n, q_dim_});
+        auto kView = Tensor::view(ctx_, b.k.data_as<bf16>(), {n, kv_dim_});
+        auto vView = Tensor::view(ctx_, b.v.data_as<bf16>(), {n, kv_dim_});
+        ops::split_qgkv(ctx_, qkvOut, qView, zView, kView, vView, n, q_heads_, kv_heads_, head_dim_);
+        ops::head_rms_norm(ctx_, qView, *layer_.q_norm_weight, eps_, n, q_heads_, head_dim_);
+        ops::head_rms_norm(ctx_, kView, *layer_.k_norm_weight, eps_, n, kv_heads_, head_dim_);
+        ops::apply_rope_partial(ctx_, qView, kView, n, pos, q_heads_, kv_heads_, head_dim_, 64,
+                                target_.cfg_.rope.rope_theta, true,
+                                nullptr, nullptr, nullptr, 0, 0,
+                                target_.cfg_.rope.mrope_section[0],
+                                target_.cfg_.rope.mrope_section[1],
+                                target_.cfg_.rope.mrope_section[2]);
         const int kvStride = static_cast<int>(cache.k.shape(1));
-        ops::copy_to_cache(ctx_, kView, cache.k, n, pos, 2, 256, kvStride,
+        ops::copy_to_cache(ctx_, kView, cache.k, n, pos, kv_heads_, head_dim_, kvStride,
                            cache.k_scale.valid() ? &cache.k_scale : nullptr);
-        ops::copy_to_cache(ctx_, vView, cache.v, n, pos, 2, 256, kvStride,
+        ops::copy_to_cache(ctx_, vView, cache.v, n, pos, kv_heads_, head_dim_, kvStride,
                            cache.v_scale.valid() ? &cache.v_scale : nullptr);
 
         auto idxKOut = Tensor::view(ctx_, cache.indexer_k.data_as<bf16>() + size_t(pos) * 128, {n, 128});
@@ -720,8 +767,11 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
             const int blocks_to_compress = num_complete_blocks - cache.num_compressed_blocks;
             ops::qsa_compress_key_blocks(ctx_, cache.indexer_k, *layer_.index_k_norm_weight,
                                          cache.indexer_compressed_k, cache.num_compressed_blocks,
-                                         blocks_to_compress, 10000000.0f, true, nullptr, nullptr,
-                                         nullptr, 0, 0, 11, 11, 10);
+                                         blocks_to_compress, target_.cfg_.rope.rope_theta, true, nullptr, nullptr,
+                                         nullptr, 0, 0,
+                                         target_.cfg_.rope.mrope_section[0],
+                                         target_.cfg_.rope.mrope_section[1],
+                                         target_.cfg_.rope.mrope_section[2]);
             cache.num_compressed_blocks = num_complete_blocks;
         }
         offset += n;

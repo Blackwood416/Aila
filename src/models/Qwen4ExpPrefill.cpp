@@ -798,11 +798,11 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                 static const bool verify_attention_pair = aila::env::read_flag("AILA_Q4E_VERIFY_ATTN_PAIR", true);
                 static const int decode_window = aila::env::read_int_raw("AILA_ATTN_DECODE_WINDOW", 0);
                 static const int decode_sink = aila::env::read_int_raw("AILA_ATTN_DECODE_SINK", 0);
-                if (verify_decode_attention && verify_attention_pair && allowQ8 && count >= 2 && count <= 4 &&
+                if (verify_decode_attention && verify_attention_pair && allowQ8 && full_q_heads_ == 24 && count >= 2 && count <= 4 &&
                     start_pos + 1 >= 1 && !interior && decode_window <= 0 && decode_sink <= 0 &&
                     !cache.kv_stream_enabled &&
                     cache.k.dtype()==aila::DType::bf16 &&
-                    (start_pos + count - 1 < 1024 || buf_.incr_scores.numel()>=2*24*((session.Capacity()+127)/128)*272) &&
+                    (start_pos + count - 1 < 1024 || buf_.incr_scores.numel()>=2*full_q_heads_*((session.Capacity()+127)/128)*272) &&
                     !verify_rows_alignment_) {
                     static const bool logged=[] {
                         AILA_LOG_DEBUG("[Q4E VerifyAttentionPair] active=1 rows=2 bf16_kv_reuse=1 phase_scratch_reuse=1");
