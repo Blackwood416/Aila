@@ -34,7 +34,7 @@ struct ImmediateConfig {
 
 struct RestartRequiredConfig {
     std::string model;
-    std::string backend = "qwen3_nf4";
+    std::string backend = "auto";
     std::string kvType = "auto";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
@@ -114,11 +114,17 @@ struct ConfigPresence {
     bool env = false;
 };
 
+std::filesystem::path CurrentServerExecutablePath();
 std::filesystem::path DefaultConfigPath();
 std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem::path& modelDir,
                                                           std::string* detail = nullptr);
+std::string DefaultFallbackModelId(std::string_view backend);
+std::string SanitizeModelId(std::string_view raw);
+std::string DeriveDefaultModelId(const std::filesystem::path& modelDir,
+                                 std::string_view backend);
 bool IsValidModelId(std::string_view value) noexcept;
 bool IsValidHost(std::string_view value) noexcept;
+bool IsConcreteBackend(std::string_view value) noexcept;
 bool IsValidBackend(std::string_view value) noexcept;
 bool IsValidKvType(std::string_view value) noexcept;
 bool IsValidMtpMode(std::string_view value) noexcept;
@@ -156,6 +162,19 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);
 void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat);
+
+struct CliParseResult {
+    ConfigPresence cliProvided;
+    std::map<std::string, std::string> cliEnvOverrides;
+    std::filesystem::path cliConfigPath;
+    bool configProvided = false;
+    bool helpRequested = false;
+};
+
+std::string ServerCliUsage();
+CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOptions& options);
+CliParseResult ParseServerCliArgs(int argc, const char* const* argv, ServerOptions& options);
+void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& options);
 
 bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, ConfigPresence& cliProvided) noexcept;
 bool TryApplyValueCliFlag(std::string_view name, std::string_view value,

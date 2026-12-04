@@ -54,6 +54,7 @@
       authRequired: false,
       status: 'connecting',
       activeRequests: 0,
+      models: [],
       reasoningEffortSupported: false,
       reasoningEffortLevels: [],
       defaultReasoningEffort: '',
@@ -2253,11 +2254,31 @@
       const resp = await apiFetch('/v1/models', { skipAuthPrompt });
       if (!resp.ok) return;
       const data = await resp.json();
-      const first = data && Array.isArray(data.data) ? data.data[0] : null;
-      if (first) {
-        state.server.modelId = first.id || state.server.modelId;
-        state.server.contextLength = Number(first.context_length) || state.server.contextLength;
-        state.server.maxCompletionTokens = Number(first.max_completion_tokens) || state.server.maxCompletionTokens;
+      const list = data && Array.isArray(data.data) ? data.data : [];
+      state.server.models = list;
+      const primary = list.find((m) => m && m.modality === 'llm') || list[0] || null;
+      if (primary) {
+        if (primary.id) state.server.modelId = primary.id;
+        if (primary.backend) state.server.backend = primary.backend;
+        if (primary.context_length) {
+          state.server.contextLength = Number(primary.context_length) || state.server.contextLength;
+        }
+        if (primary.max_completion_tokens) {
+          state.server.maxCompletionTokens = Number(primary.max_completion_tokens) || state.server.maxCompletionTokens;
+        }
+        if (primary.modality === 'llm' && primary.vision !== undefined) {
+          state.modalities.vision = Boolean(primary.vision);
+        }
+        if (primary.reasoning_effort_supported !== undefined) {
+          state.server.reasoningEffortSupported = Boolean(primary.reasoning_effort_supported);
+        }
+        if (Array.isArray(primary.reasoning_effort_levels)) {
+          state.server.reasoningEffortLevels = primary.reasoning_effort_levels.map(String);
+        }
+        if (typeof primary.default_reasoning_effort === 'string') {
+          state.server.defaultReasoningEffort = primary.default_reasoning_effort;
+        }
+        syncReasoningEffortControl();
       }
     } catch { /* fallback defaults */ }
     updateModelUi();
@@ -2275,15 +2296,18 @@
     state.configData = cfg;
     const imm = cfg.active.immediate || {};
     const rr = cfg.active.restart_required || {};
+    const hasHealth = Boolean(state.lastHealth);
     if (imm.model_id) state.server.modelId = imm.model_id;
     if (imm.max_new_tokens) state.server.maxCompletionTokens = Number(imm.max_new_tokens) || state.server.maxCompletionTokens;
     if (imm.default_temperature !== undefined) state.server.defaultTemperature = Number(imm.default_temperature);
-    if (rr.backend) state.server.backend = rr.backend;
-    if (rr.context) state.server.contextLength = Number(rr.context) || state.server.contextLength;
-    if (rr.sessions) state.server.maxSessions = Number(rr.sessions) || state.server.maxSessions;
-    if (rr.decode_batch_size) state.server.maxDecodeBatchSize = Number(rr.decode_batch_size) || 1;
-    if (rr.reuse_sessions !== undefined) state.server.reuseSessions = Boolean(rr.reuse_sessions);
-    if (rr.prefill_chunk_size) state.server.prefillChunkSize = Number(rr.prefill_chunk_size) || state.server.prefillChunkSize;
+    if (!hasHealth) {
+      if (rr.backend && rr.backend !== 'auto') state.server.backend = rr.backend;
+      if (rr.context) state.server.contextLength = Number(rr.context) || state.server.contextLength;
+      if (rr.sessions) state.server.maxSessions = Number(rr.sessions) || state.server.maxSessions;
+      if (rr.decode_batch_size) state.server.maxDecodeBatchSize = Number(rr.decode_batch_size) || 1;
+      if (rr.reuse_sessions !== undefined) state.server.reuseSessions = Boolean(rr.reuse_sessions);
+      if (rr.prefill_chunk_size) state.server.prefillChunkSize = Number(rr.prefill_chunk_size) || state.server.prefillChunkSize;
+    }
     if (cfg.limits && cfg.limits.max_new_tokens_ceiling) {
       state.server.maxNewTokensCeiling = Number(cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling;
     }
@@ -2312,7 +2336,9 @@
   }
 
   function cfgInputField(section, key, type, labelKey, hintText, activeVal, savedVal, attrs = {}) {
-    const isPending = savedVal !== activeVal;
+    const isDiff = savedVal !== activeVal;
+    const isRestart = section === 'restart_required';
+    const isPending = isDiff && isRestart;
     const id = 'cfg-' + section + '-' + key;
     let control = '';
     if (type === 'bool') {
@@ -2333,13 +2359,16 @@
         (type === 'int' || type === 'float' ? 'number' : 'text') + '" value="' + esc(String(savedVal ?? '')) + '" ' + attrParts.join(' ') + '>';
     }
 
+    const diffTag = isPending
+      ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>'
+      : (isDiff ? '<span class="badge">' + esc(t('cfgImmediateDiffTag')) + '</span>' : '');
     return '<div class="config-field' + (isPending ? ' is-pending' : '') + '">' +
       '<div class="config-field-head"><span>' + esc(t(labelKey)) + '</span>' +
-      (isPending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
+      diffTag +
       '</div>' +
       control +
       '<div class="config-field-hint">' + esc(hintText) +
-      (isPending ? ' · <strong>' + esc(t('cfgActiveValFmt', { val: String(activeVal) })) + '</strong>' : '') +
+      (isDiff ? ' · <strong>' + esc(t('cfgActiveValFmt', { val: String(activeVal) })) + '</strong>' : '') +
       '</div></div>';
   }
 
@@ -2380,7 +2409,7 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['auto', 'qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
@@ -3454,7 +3483,14 @@
       });
     }
     $('reset-params-btn').addEventListener('click', () => {
-      state.settings = { ...DEFAULT_SETTINGS };
+      const defTemp = Number.isFinite(state.server.defaultTemperature) ? state.server.defaultTemperature : DEFAULT_SETTINGS.temperature;
+      const ctxCap = Math.max(1, (Number(state.server.contextLength) || 4096) - 128);
+      const srvMax = Math.max(1, Number(state.server.maxCompletionTokens) || DEFAULT_SETTINGS.maxTokens);
+      state.settings = {
+        ...DEFAULT_SETTINGS,
+        temperature: defTemp,
+        maxTokens: state.server.contextLength > 256 ? Math.min(srvMax, ctxCap) : srvMax,
+      };
       syncSettingsInputs();
       saveState();
       updateModelUi();
@@ -3683,6 +3719,13 @@
     await loadServerConfig(false, true);
     if (!state.initUi.active) {
       await loadModelInfo(true);
+    }
+    if (!savedSettings) {
+      const defTemp = Number.isFinite(state.server.defaultTemperature) ? state.server.defaultTemperature : DEFAULT_SETTINGS.temperature;
+      const ctxCap = Math.max(1, (Number(state.server.contextLength) || 4096) - 128);
+      const srvMax = Math.max(1, Number(state.server.maxCompletionTokens) || DEFAULT_SETTINGS.maxTokens);
+      state.settings.temperature = defTemp;
+      state.settings.maxTokens = state.server.contextLength > 256 ? Math.min(srvMax, ctxCap) : srvMax;
     }
     updateModelUi();
     scheduleHealthPoll();

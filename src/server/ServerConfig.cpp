@@ -11,8 +11,12 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -177,20 +181,27 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            env == other.env;
 }
 
-std::filesystem::path DefaultConfigPath() {
+std::filesystem::path CurrentServerExecutablePath() {
     std::vector<wchar_t> buffer(MAX_PATH);
     for (;;) {
         const DWORD copied = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (copied == 0) return std::filesystem::path(L"aila-server.json");
+        if (copied == 0) {
+            return {};
+        }
         if (copied < buffer.size()) {
-            const auto exeDir = std::filesystem::path(std::wstring(buffer.data(), copied)).parent_path();
-            return (exeDir / L"aila-server.json").lexically_normal();
+            return std::filesystem::path(std::wstring(buffer.data(), copied)).lexically_normal();
         }
         if (buffer.size() > (std::numeric_limits<DWORD>::max)() / 2) {
-            return std::filesystem::path(L"aila-server.json");
+            return {};
         }
         buffer.resize(buffer.size() * 2);
     }
+}
+
+std::filesystem::path DefaultConfigPath() {
+    const auto exePath = CurrentServerExecutablePath();
+    if (exePath.empty()) return std::filesystem::path(L"aila-server.json");
+    return (exePath.parent_path() / L"aila-server.json").lexically_normal();
 }
 
 std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem::path& modelDir,
@@ -217,17 +228,33 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             if (detail) *detail = "unsupported quantized Qwen3 dense checkpoint";
             return std::nullopt;
         case ModelFamily::Qwen35Hybrid: {
-            const bool nf4 = spec.is_bitsandbytes_4bit();
-            if (detail) {
-                *detail = "model_type=" + spec.model_type +
-                          (nf4 ? ", bnb_nf4" : ", bf16") +
-                          (spec.has_vision() ? ", vision" : "");
+            if (spec.is_bitsandbytes_4bit()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision" : "");
+                }
+                return std::string("qwen35_nf4");
             }
-            return std::string(nf4 ? "qwen35_nf4" : "qwen35_bf16");
+            if (!spec.is_quantized()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", bf16" +
+                              (spec.has_vision() ? ", vision" : "");
+                }
+                return std::string("qwen35_bf16");
+            }
+            if (detail) *detail = "unsupported quantized Qwen3.5 checkpoint";
+            return std::nullopt;
         }
         case ModelFamily::Qwen4Exp:
-            if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
-            return std::string("qwen4exp_nf4");
+            if (spec.is_bitsandbytes_4bit()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision" : "");
+                }
+                return std::string("qwen4exp_nf4");
+            }
+            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 weights";
+            return std::nullopt;
         case ModelFamily::DiffusionGemma:
             if (spec.is_bitsandbytes_4bit()) {
                 if (detail) {
@@ -256,6 +283,124 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
     }
 }
 
+namespace {
+
+std::string LowerAsciiCopy(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const unsigned char ch : value) {
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+bool ContainsAsciiInsensitive(std::string_view haystack, std::string_view needle) {
+    return LowerAsciiCopy(haystack).find(LowerAsciiCopy(needle)) != std::string::npos;
+}
+
+bool IsGenericDirectoryName(std::string_view lowerName) noexcept {
+    return lowerName.empty() || lowerName == "." || lowerName == ".." ||
+           lowerName == "model" || lowerName == "models" ||
+           lowerName == "checkpoint" || lowerName == "checkpoints" ||
+           lowerName == "weights" || lowerName == "hf" ||
+           lowerName == "export" || lowerName == "aila" ||
+           lowerName == "latest" || lowerName == "final" || lowerName == "current";
+}
+
+std::filesystem::path CleanDirectoryPathForName(const std::filesystem::path& dir) {
+    if (dir.empty()) return {};
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(dir, ec);
+    const auto norm = (ec ? dir : abs).lexically_normal();
+    auto native = norm.native();
+    while (native.size() > 1 && (native.back() == L'\\' || native.back() == L'/')) {
+        if (native.size() == 3 && native[1] == L':') break;
+        native.pop_back();
+    }
+    return std::filesystem::path(native);
+}
+
+void TrimModelIdEdges(std::string& value) {
+    while (!value.empty() && (value.front() == '-' || value.front() == '.' || value.front() == '_')) {
+        value.erase(value.begin());
+    }
+    while (!value.empty() && (value.back() == '-' || value.back() == '.' || value.back() == '_')) {
+        value.pop_back();
+    }
+}
+
+} // namespace
+
+std::string DefaultFallbackModelId(std::string_view backend) {
+    if (backend == "qwen3_nf4" || backend == "qwen3_bf16") return "qwen3";
+    if (backend == "qwen35_nf4" || backend == "qwen35_bf16") return "qwen3.5";
+    if (backend == "qwen4exp_nf4") return "qwen4exp";
+    if (backend == "diffusion_gemma_nf4") return "diffusion-gemma";
+    if (backend == "qwen3_asr") return "qwen3-asr";
+    if (backend == "qwen3_forced_aligner") return "qwen3-forced-aligner";
+    if (backend == "qwen3_tts") return "qwen3-tts";
+    if (backend == "yolo26") return "yolo26";
+    if (backend == "multimodal") return "aila-multimodal";
+    return "qwen3.5";
+}
+
+std::string SanitizeModelId(std::string_view raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 128));
+    bool lastDash = false;
+    for (const unsigned char ch : raw) {
+        const bool allowed =
+            (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+        if (allowed) {
+            out.push_back(static_cast<char>(ch));
+            lastDash = (ch == '-');
+        } else if (!lastDash && !out.empty()) {
+            out.push_back('-');
+            lastDash = true;
+        }
+    }
+    TrimModelIdEdges(out);
+    if (out.size() > 128) {
+        out.resize(128);
+        TrimModelIdEdges(out);
+    }
+    return out;
+}
+
+std::string DeriveDefaultModelId(const std::filesystem::path& modelDir,
+                                 std::string_view backend) {
+    if (modelDir.empty()) {
+        return DefaultFallbackModelId(backend);
+    }
+    const auto clean = CleanDirectoryPathForName(modelDir);
+    const std::string leafRaw = clean.filename().u8string();
+    const std::string parentRaw = clean.parent_path().filename().u8string();
+
+    std::string cand = SanitizeModelId(leafRaw);
+    if (cand.empty() || IsGenericDirectoryName(LowerAsciiCopy(cand))) {
+        std::string parentCand = SanitizeModelId(parentRaw);
+        if (!parentCand.empty() && !IsGenericDirectoryName(LowerAsciiCopy(parentCand))) {
+            cand = std::move(parentCand);
+        } else {
+            cand.clear();
+        }
+    }
+
+    if (backend == "yolo26" && !cand.empty() && !ContainsAsciiInsensitive(cand, "yolo")) {
+        cand = "yolo26-" + cand;
+        if (cand.size() > 128) {
+            cand.resize(128);
+            TrimModelIdEdges(cand);
+        }
+    }
+
+    if (IsValidModelId(cand)) {
+        return cand;
+    }
+    return DefaultFallbackModelId(backend);
+}
+
 bool IsValidModelId(std::string_view value) noexcept {
     if (value.empty() || value.size() > 128) return false;
     return value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-") == std::string_view::npos;
@@ -269,11 +414,15 @@ bool IsValidHost(std::string_view value) noexcept {
     return true;
 }
 
-bool IsValidBackend(std::string_view value) noexcept {
+bool IsConcreteBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
            value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "diffusion_gemma_nf4" ||
            value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" ||
            value == "yolo26";
+}
+
+bool IsValidBackend(std::string_view value) noexcept {
+    return value == "auto" || IsConcreteBackend(value);
 }
 
 bool IsValidKvType(std::string_view value) noexcept {
@@ -432,12 +581,12 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
     }
-    if (config.kvType == "int8" && config.backend != "qwen4exp_nf4") {
+    if (config.kvType == "int8" && config.backend != "qwen4exp_nf4" && config.backend != "auto") {
         InvalidParam("restart_required.kv_type", "kv_type int8 is only supported by qwen4exp_nf4");
     }
     if (!IsValidHost(config.host)) {
@@ -891,7 +1040,7 @@ ImmediateConfig ExtractImmediateConfig(const ServerOptions& options) {
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options) {
     RestartRequiredConfig config;
     config.model = options.modelDirectory.u8string();
-    config.backend = options.backend;
+    config.backend = options.configuredBackend;
     config.kvType = options.configuredKvType;
     config.host = options.host;
     config.port = options.port;
@@ -941,6 +1090,177 @@ void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& optio
 }
 
 namespace {
+
+std::filesystem::path DefaultWorkerExecutable() {
+    const auto exePath = CurrentServerExecutablePath();
+    if (exePath.empty()) {
+        return {};
+    }
+    const auto exeDir = exePath.parent_path();
+    const auto splitWorker = (exeDir / L"aila_runtime" / L"AilaWorker.exe").lexically_normal();
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(splitWorker, ec)) {
+        return splitWorker;
+    }
+    const auto siblingWorker = (exeDir / L"AilaWorker.exe").lexically_normal();
+    if (std::filesystem::is_regular_file(siblingWorker, ec)) {
+        return siblingWorker;
+    }
+    return {};
+}
+
+uint64_t ParseCliUnsigned(std::string_view text, uint64_t minimum, uint64_t maximum, std::string_view name) {
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        value < minimum || value > maximum) {
+        throw std::invalid_argument("Invalid " + std::string(name) + " (expected integer in " +
+                                    std::to_string(minimum) + ".." + std::to_string(maximum) + ")");
+    }
+    return value;
+}
+
+double ParseCliTemperature(std::string_view value) {
+    if (value.empty() ||
+        std::isspace(static_cast<unsigned char>(value.front())) ||
+        std::isspace(static_cast<unsigned char>(value.back()))) {
+        throw std::invalid_argument("Invalid --default-temperature");
+    }
+    const std::string copy(value);
+    char* end = nullptr;
+    const double parsed = std::strtod(copy.c_str(), &end);
+    if (!end || *end != '\0' || !IsValidTemperature(parsed)) {
+        throw std::invalid_argument("Invalid --default-temperature (expected finite number in 0..2)");
+    }
+    return parsed;
+}
+
+enum class CliArgKind { None, Required };
+
+struct CliOptionDef {
+    std::string_view flag;
+    std::string_view alias;
+    CliArgKind argKind;
+    std::string_view label;
+    std::string_view description;
+};
+
+constexpr CliOptionDef kCliOptions[] = {
+    {"--help", "-h", CliArgKind::None, "--help, -h",
+     "Show this help message and exit"},
+    {"--model", {}, CliArgKind::Required, "--model PATH",
+     "LLM (or single-modality) model directory"},
+    {"--worker", {}, CliArgKind::Required, "--worker PATH",
+     "Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe or sibling AilaWorker.exe)"},
+    {"--config", {}, CliArgKind::Required, "--config PATH",
+     "Persistent JSON config file (default: aila-server.json beside AilaServer.exe)"},
+    {"--backend", {}, CliArgKind::Required, "--backend NAME",
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
+    {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
+     "HTTP model name (default: sanitized model directory name; fallback per backend)"},
+    {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
+     "Co-host Qwen3-ASR model directory"},
+    {"--align-model", {}, CliArgKind::Required, "--align-model PATH",
+     "Co-host Qwen3-ForcedAligner model directory"},
+    {"--tts-model", {}, CliArgKind::Required, "--tts-model PATH",
+     "Co-host Qwen3-TTS model directory"},
+    {"--yolo-model", {}, CliArgKind::Required, "--yolo-model PATH",
+     "Co-host YOLO26 model directory"},
+    {"--asr-max-seq", {}, CliArgKind::Required, "--asr-max-seq N",
+     "Max sequence length for ASR worker, 32..262144 (4096)"},
+    {"--align-max-seq", {}, CliArgKind::Required, "--align-max-seq N",
+     "Max sequence length for ForcedAligner worker, 32..262144 (4096)"},
+    {"--tts-max-seq", {}, CliArgKind::Required, "--tts-max-seq N",
+     "Max sequence length for TTS worker, 32..262144 (4096)"},
+    {"--kv-type", {}, CliArgKind::Required, "--kv-type TYPE",
+     "auto (default), bf16, or int8 (qwen4exp_nf4 only)"},
+    {"--host", {}, CliArgKind::Required, "--host ADDR",
+     "Listen address (127.0.0.1)"},
+    {"--port", {}, CliArgKind::Required, "--port N",
+     "Listen port, 1..65535 (8080)"},
+    {"--cors-origin", {}, CliArgKind::Required, "--cors-origin VALUE",
+     "CORS Allow-Origin header (*, origin URL, or none/off) (*)"},
+    {"--api-key", {}, CliArgKind::Required, "--api-key VALUE",
+     "Optional Bearer API key (or AILA_SERVER_API_KEY env; pass \"\" to disable)"},
+    {"--log-level", {}, CliArgKind::Required, "--log-level LEVEL",
+     "verbose, debug, info (default), warning, error"},
+    {"--log-file", {}, CliArgKind::Required, "--log-file PATH",
+     "Optional UTF-8 server log file sink"},
+    {"--env", {}, CliArgKind::Required, "--env KEY=VALUE",
+     "Set worker/runtime environment variable (repeatable)"},
+    {"--no-webui", {}, CliArgKind::None, "--no-webui",
+     "Disable built-in WebUI routes and /api/{config,logs,restart}"},
+    {"--open", {}, CliArgKind::None, "--open",
+     "Open WebUI in default browser once HTTP listener is bound"},
+    {"--no-warmup", {}, CliArgKind::None, "--no-warmup",
+     "Skip worker init warmup during startup"},
+    {"--context", {}, CliArgKind::Required, "--context N",
+     "Session context capacity, 32..262144 (4096)"},
+    {"--prefill-chunk-size", {}, CliArgKind::Required, "--prefill-chunk-size N",
+     "Prefill tokens per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)"},
+    {"--mtp", "--no-mtp", CliArgKind::None, "--mtp / --no-mtp",
+     "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
+    {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
+     "Maximum context tracked by MTP, 2..262144 (32768)"},
+    {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
+     "Reuse exact completed token prefixes, 0/1 (1)"},
+    {"--sessions", {}, CliArgKind::Required, "--sessions N",
+     "Concurrent request slots, 1..4 (4)"},
+    {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
+     "Compatible decode rows, 1..4 and <= sessions (1)"},
+    {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
+     "Per-request generation limit, 1..32768 (1024)"},
+    {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
+     "Default temperature when omitted, 0..2 (0.6)"},
+    {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
+     "Request body & rendered prompt limit, 65536..4194304 (65536)"},
+    {"--max-output-bytes", {}, CliArgKind::Required, "--max-output-bytes N",
+     "Per-request serialized output limit, 4096..4194304 (262144)"},
+    {"--max-device-bytes", {}, CliArgKind::Required, "--max-device-bytes N",
+     "Worker explicit USM device ceiling (0=unlimited)"},
+    {"--max-pinned-host-bytes", {}, CliArgKind::Required, "--max-pinned-host-bytes N",
+     "Worker pinned host ceiling (0=unlimited)"},
+    {"--max-session-host-bytes", {}, CliArgKind::Required, "--max-session-host-bytes N",
+     "Total Session host mirror payload (0=unlimited)"},
+    {"--memory-sample-ms", {}, CliArgKind::Required, "--memory-sample-ms N",
+     "Runtime USM samples, 0=off or 100..60000 (0)"},
+    {"--stream-buffer-bytes", {}, CliArgKind::Required, "--stream-buffer-bytes N",
+     "Trantor pending output gate, 32768..1048576 (65536)"},
+    {"--stream-stall-ms", {}, CliArgKind::Required, "--stream-stall-ms N",
+     "Slow-client SSE stall timeout ms, 100..60000 (5000)"},
+    {"--request-timeout-ms", {}, CliArgKind::Required, "--request-timeout-ms N",
+     "Total request deadline ms, 1000..600000 (120000)"},
+    {"--shutdown-file", {}, CliArgKind::Required, "--shutdown-file PATH",
+     "Shut down when this file appears"},
+    {"--report", {}, CliArgKind::Required, "--report PATH",
+     "Write bounded final metrics as JSON"},
+};
+
+const CliOptionDef* FindCliOption(std::string_view name) noexcept {
+    for (const auto& def : kCliOptions) {
+        if (def.flag == name || (!def.alias.empty() && def.alias == name)) {
+            return &def;
+        }
+    }
+    return nullptr;
+}
+
+std::string NormalizeSavedPathField(bool presentInFile, const std::string& fileValue,
+                                    const std::filesystem::path& activeNormalized) {
+    if (!presentInFile) {
+        return activeNormalized.u8string();
+    }
+    if (fileValue.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto fileAbs = std::filesystem::absolute(std::filesystem::u8path(fileValue), ec);
+    const auto fileNorm = (ec ? std::filesystem::u8path(fileValue) : fileAbs).lexically_normal();
+    if (!activeNormalized.empty() && fileNorm == activeNormalized) {
+        return activeNormalized.u8string();
+    }
+    return fileValue;
+}
 
 std::wstring QuoteWin32CommandLineArg(const std::wstring& arg) {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
@@ -1000,6 +1320,610 @@ bool TryApplyValueCliFlag(std::string_view name, std::string_view value,
         return true;
     }
     return false;
+}
+
+std::string ServerCliUsage() {
+    std::string out =
+        "AilaServer --model <model_dir> [--worker <AilaWorker.exe>] [options]\n"
+        "  Value flags accept \"--<option> value\" and \"--<option>=value\"; multimodal-only mode uses --asr-model/--align-model/--tts-model/--yolo-model.\n";
+    constexpr size_t kLabelWidth = 28;
+    for (const auto& def : kCliOptions) {
+        out += "  ";
+        out += def.label;
+        if (def.label.size() < kLabelWidth) {
+            out.append(kLabelWidth - def.label.size(), ' ');
+        } else {
+            out.push_back(' ');
+        }
+        out += def.description;
+        out.push_back('\n');
+    }
+    out += "Ctrl+C stops admission, cancels requests, and shuts down Worker.\n";
+    return out;
+}
+
+CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOptions& options) {
+    CliParseResult result;
+    for (size_t index = 0; index < args.size(); ++index) {
+        const std::string_view arg(args[index]);
+        std::string_view name = arg;
+        std::string_view inlineValue;
+        bool hasInlineValue = false;
+        if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+            const size_t eq = arg.find('=');
+            if (eq != std::string_view::npos) {
+                name = arg.substr(0, eq);
+                inlineValue = arg.substr(eq + 1);
+                hasInlineValue = true;
+            }
+        }
+
+        const CliOptionDef* def = FindCliOption(name);
+        if (!def) {
+            throw std::invalid_argument("Unknown option " + std::string(name));
+        }
+
+        if (def->flag == "--help") {
+            if (hasInlineValue) {
+                throw std::invalid_argument("Option " + std::string(name) + " does not accept a value");
+            }
+            result.helpRequested = true;
+            return result;
+        }
+
+        if (def->argKind == CliArgKind::None) {
+            if (hasInlineValue) {
+                if (name == "--mtp") {
+                    if (!IsValidMtpMode(inlineValue)) {
+                        throw std::invalid_argument("Invalid --mtp (expected auto, on or off)");
+                    }
+                    options.mtp = std::string(inlineValue);
+                    result.cliProvided.mtp = true;
+                    continue;
+                }
+                throw std::invalid_argument("Option " + std::string(name) + " does not accept a value");
+            }
+            (void)TryApplyNoValueCliFlag(name, options, result.cliProvided);
+            continue;
+        }
+
+        std::string_view value;
+        if (hasInlineValue) {
+            value = inlineValue;
+        } else {
+            if (index + 1 >= args.size()) {
+                throw std::invalid_argument("Missing value for " + std::string(name));
+            }
+            value = args[++index];
+        }
+
+        if (TryApplyValueCliFlag(name, value, options, result.cliProvided)) continue;
+
+        if (name == "--worker") {
+            if (value.empty()) throw std::invalid_argument("Invalid --worker (path cannot be empty)");
+            options.workerExecutable = std::filesystem::u8path(std::string(value));
+        } else if (name == "--config") {
+            if (value.empty()) throw std::invalid_argument("Invalid --config");
+            result.cliConfigPath = std::filesystem::u8path(std::string(value));
+            result.configProvided = true;
+        } else if (name == "--model") {
+            options.modelDirectory = std::filesystem::u8path(std::string(value));
+            result.cliProvided.model = true;
+        } else if (name == "--asr-model") {
+            options.asrModelDirectory = std::filesystem::u8path(std::string(value));
+            result.cliProvided.asrModel = true;
+        } else if (name == "--align-model") {
+            options.alignModelDirectory = std::filesystem::u8path(std::string(value));
+            result.cliProvided.alignModel = true;
+        } else if (name == "--tts-model") {
+            options.ttsModelDirectory = std::filesystem::u8path(std::string(value));
+            result.cliProvided.ttsModel = true;
+        } else if (name == "--yolo-model") {
+            options.yoloModelDirectory = std::filesystem::u8path(std::string(value));
+            result.cliProvided.yoloModel = true;
+        } else if (name == "--asr-max-seq") {
+            options.asrMaxSeq = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            result.cliProvided.asrMaxSeq = true;
+        } else if (name == "--align-max-seq") {
+            options.alignMaxSeq = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            result.cliProvided.alignMaxSeq = true;
+        } else if (name == "--tts-max-seq") {
+            options.ttsMaxSeq = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            result.cliProvided.ttsMaxSeq = true;
+        } else if (name == "--log-level") {
+            const auto parsedLevel = TryParseLogLevel(value);
+            if (!parsedLevel) throw std::invalid_argument("Invalid --log-level: " + std::string(value));
+            options.logLevel = CanonicalLogLevelName(*parsedLevel);
+            result.cliProvided.logLevel = true;
+        } else if (name == "--log-file") {
+            options.logFile = std::filesystem::u8path(std::string(value));
+            result.cliProvided.logFile = true;
+        } else if (name == "--env") {
+            const auto eq = value.find('=');
+            if (eq == std::string_view::npos || eq == 0) {
+                throw std::invalid_argument("Invalid --env (expected KEY=VALUE): " + std::string(value));
+            }
+            const std::string envKey(value.substr(0, eq));
+            const std::string envVal(value.substr(eq + 1));
+            if (!IsValidEnvKey(envKey)) {
+                throw std::invalid_argument("Invalid --env key: " + envKey);
+            }
+            if (!IsValidEnvValue(envVal)) {
+                throw std::invalid_argument("Invalid --env value for: " + envKey);
+            }
+            result.cliEnvOverrides[envKey] = envVal;
+            result.cliProvided.env = true;
+        } else if (name == "--backend") {
+            options.configuredBackend = std::string(value);
+            result.cliProvided.backend = true;
+        } else if (name == "--kv-type") {
+            options.configuredKvType = std::string(value);
+            result.cliProvided.kvType = true;
+        } else if (name == "--model-id") {
+            if (!IsValidModelId(value)) {
+                throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
+            }
+            options.modelId = std::string(value);
+            result.cliProvided.modelId = true;
+        } else if (name == "--host") {
+            if (!IsValidHost(value)) throw std::invalid_argument("Invalid --host");
+            options.host = std::string(value);
+            result.cliProvided.host = true;
+        } else if (name == "--port") {
+            options.port = static_cast<uint16_t>(ParseCliUnsigned(value, 1, 65535, name));
+            result.cliProvided.port = true;
+        } else if (name == "--context") {
+            options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            result.cliProvided.context = true;
+        } else if (name == "--prefill-chunk-size") {
+            options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
+            result.cliProvided.prefillChunkSize = true;
+        } else if (name == "--mtp-max-context") {
+            options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
+            result.cliProvided.mtpMaxContext = true;
+        } else if (name == "--reuse-sessions") {
+            options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
+            result.cliProvided.reuseSessions = true;
+        } else if (name == "--sessions") {
+            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
+            result.cliProvided.sessions = true;
+        } else if (name == "--decode-batch-size") {
+            options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
+            result.cliProvided.decodeBatchSize = true;
+        } else if (name == "--max-new-tokens") {
+            options.maxNewTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 32768, name));
+            result.cliProvided.maxNewTokens = true;
+        } else if (name == "--default-temperature") {
+            options.defaultTemperature = ParseCliTemperature(value);
+            result.cliProvided.defaultTemperature = true;
+        } else if (name == "--max-body-bytes") {
+            options.maxBodyBytes = static_cast<size_t>(ParseCliUnsigned(value, kMinBodyBytes, kMaxBodyBytes, name));
+            result.cliProvided.maxBodyBytes = true;
+        } else if (name == "--max-output-bytes") {
+            options.maxOutputBytes = static_cast<size_t>(ParseCliUnsigned(value, kMinOutputBytes, kMaxOutputBytes, name));
+            result.cliProvided.maxOutputBytes = true;
+        } else if (name == "--max-device-bytes") {
+            options.maxDeviceBytes = ParseCliUnsigned(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
+            result.cliProvided.maxDeviceBytes = true;
+        } else if (name == "--max-pinned-host-bytes") {
+            options.maxPinnedHostBytes = ParseCliUnsigned(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
+            result.cliProvided.maxPinnedHostBytes = true;
+        } else if (name == "--max-session-host-bytes") {
+            options.maxSessionHostBytes = ParseCliUnsigned(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
+            result.cliProvided.maxSessionHostBytes = true;
+        } else if (name == "--memory-sample-ms") {
+            const uint64_t ms = ParseCliUnsigned(value, 0, 60000, name);
+            if (!IsValidMemorySampleMs(ms)) {
+                throw std::invalid_argument("Invalid --memory-sample-ms (expected 0 or 100..60000)");
+            }
+            options.memorySampleInterval = std::chrono::milliseconds(ms);
+            result.cliProvided.memorySampleMs = true;
+        } else if (name == "--stream-buffer-bytes") {
+            options.streamBufferBytes = static_cast<size_t>(
+                ParseCliUnsigned(value, kMinStreamBufferBytes, kMaxStreamBufferBytes, name));
+            result.cliProvided.streamBufferBytes = true;
+        } else if (name == "--stream-stall-ms") {
+            options.streamStallTimeout = std::chrono::milliseconds(
+                ParseCliUnsigned(value, kMinStreamStallMs, kMaxStreamStallMs, name));
+            result.cliProvided.streamStallMs = true;
+        } else if (name == "--request-timeout-ms") {
+            options.requestTimeout = std::chrono::milliseconds(
+                ParseCliUnsigned(value, kMinRequestTimeoutMs, kMaxRequestTimeoutMs, name));
+            result.cliProvided.requestTimeoutMs = true;
+        } else if (name == "--shutdown-file") {
+            if (value.empty()) throw std::invalid_argument("Invalid --shutdown-file");
+            options.shutdownFile = std::filesystem::u8path(std::string(value));
+        } else if (name == "--report") {
+            if (value.empty()) throw std::invalid_argument("Invalid --report");
+            options.reportFile = std::filesystem::u8path(std::string(value));
+        } else {
+            throw std::invalid_argument("Unknown option " + std::string(name));
+        }
+    }
+    return result;
+}
+
+CliParseResult ParseServerCliArgs(int argc, const char* const* argv, ServerOptions& options) {
+    std::vector<std::string> args;
+    if (argc > 1 && argv != nullptr) {
+        args.reserve(static_cast<size_t>(argc - 1));
+        for (int index = 1; index < argc; ++index) {
+            args.emplace_back(argv[index] ? argv[index] : "");
+        }
+    }
+    return ParseServerCliArgs(args, options);
+}
+
+void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& options) {
+    const ConfigPresence& cliProvided = parsed.cliProvided;
+
+    options.configFile = parsed.configProvided ? parsed.cliConfigPath : DefaultConfigPath();
+    options.configFile = std::filesystem::absolute(options.configFile).lexically_normal();
+
+    PersistentServerConfig fileConfig;
+    ConfigPresence filePresence;
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(options.configFile, ec)) {
+            if (ec || !std::filesystem::is_regular_file(options.configFile, ec)) {
+                throw std::invalid_argument("Config path exists but is not a regular file: " + options.configFile.u8string());
+            }
+            LoadConfigFile(options.configFile, fileConfig, filePresence);
+            options.persistentConfigLoaded = true;
+
+            if (!cliProvided.model && filePresence.model && !fileConfig.restartRequired.model.empty()) {
+                options.modelDirectory = std::filesystem::u8path(fileConfig.restartRequired.model);
+            }
+            if (!cliProvided.asrModel && filePresence.asrModel && !fileConfig.restartRequired.asrModel.empty()) {
+                options.asrModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.asrModel);
+            }
+            if (!cliProvided.alignModel && filePresence.alignModel && !fileConfig.restartRequired.alignModel.empty()) {
+                options.alignModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.alignModel);
+            }
+            if (!cliProvided.ttsModel && filePresence.ttsModel && !fileConfig.restartRequired.ttsModel.empty()) {
+                options.ttsModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.ttsModel);
+            }
+            if (!cliProvided.yoloModel && filePresence.yoloModel && !fileConfig.restartRequired.yoloModel.empty()) {
+                options.yoloModelDirectory = std::filesystem::u8path(fileConfig.restartRequired.yoloModel);
+            }
+            if (!cliProvided.asrMaxSeq && filePresence.asrMaxSeq) options.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+            if (!cliProvided.alignMaxSeq && filePresence.alignMaxSeq) options.alignMaxSeq = fileConfig.restartRequired.alignMaxSeq;
+            if (!cliProvided.ttsMaxSeq && filePresence.ttsMaxSeq) options.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
+            if (!cliProvided.logFile && filePresence.logFile && !fileConfig.restartRequired.logFile.empty()) {
+                options.logFile = std::filesystem::u8path(fileConfig.restartRequired.logFile);
+            }
+            if (!cliProvided.backend && filePresence.backend) options.configuredBackend = fileConfig.restartRequired.backend;
+            if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
+            if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
+            if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
+            if (!cliProvided.corsOrigin && filePresence.corsOrigin) options.corsOrigin = fileConfig.restartRequired.corsOrigin;
+            if (!cliProvided.apiKey && filePresence.apiKey) options.apiKey = fileConfig.restartRequired.apiKey;
+            if (!cliProvided.enableWebUi && filePresence.enableWebUi) options.enableWebUi = fileConfig.restartRequired.enableWebUi;
+            if (!cliProvided.context && filePresence.context) options.contextTokens = fileConfig.restartRequired.context;
+            if (!cliProvided.prefillChunkSize && filePresence.prefillChunkSize) options.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;
+            if (!cliProvided.sessions && filePresence.sessions) options.maxSessions = fileConfig.restartRequired.sessions;
+            if (!cliProvided.decodeBatchSize && filePresence.decodeBatchSize) options.maxDecodeBatchSize = fileConfig.restartRequired.decodeBatchSize;
+            if (!cliProvided.reuseSessions && filePresence.reuseSessions) options.reuseSessions = fileConfig.restartRequired.reuseSessions;
+            if (!cliProvided.mtp && filePresence.mtp) options.mtp = fileConfig.restartRequired.mtp;
+            if (!cliProvided.mtpMaxContext && filePresence.mtpMaxContext) options.mtpMaxContext = fileConfig.restartRequired.mtpMaxContext;
+            if (!cliProvided.warmup && filePresence.warmup) options.warmup = fileConfig.restartRequired.warmup;
+            if (!cliProvided.memorySampleMs && filePresence.memorySampleMs) options.memorySampleInterval = std::chrono::milliseconds(fileConfig.restartRequired.memorySampleMs);
+            if (!cliProvided.maxDeviceBytes && filePresence.maxDeviceBytes) options.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
+            if (!cliProvided.maxPinnedHostBytes && filePresence.maxPinnedHostBytes) options.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
+            if (!cliProvided.maxSessionHostBytes && filePresence.maxSessionHostBytes) options.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+
+            if (!cliProvided.modelId && filePresence.modelId) options.modelId = fileConfig.immediate.modelId;
+            if (!cliProvided.logLevel && filePresence.logLevel) options.logLevel = fileConfig.immediate.logLevel;
+            if (!cliProvided.defaultTemperature && filePresence.defaultTemperature) options.defaultTemperature = fileConfig.immediate.defaultTemperature;
+            if (!cliProvided.maxNewTokens && filePresence.maxNewTokens) options.maxNewTokens = fileConfig.immediate.maxNewTokens;
+            if (!cliProvided.maxBodyBytes && filePresence.maxBodyBytes) options.maxBodyBytes = static_cast<size_t>(fileConfig.immediate.maxBodyBytes);
+            if (!cliProvided.maxOutputBytes && filePresence.maxOutputBytes) options.maxOutputBytes = static_cast<size_t>(fileConfig.immediate.maxOutputBytes);
+            if (!cliProvided.requestTimeoutMs && filePresence.requestTimeoutMs) options.requestTimeout = std::chrono::milliseconds(fileConfig.immediate.requestTimeoutMs);
+            if (!cliProvided.streamStallMs && filePresence.streamStallMs) options.streamStallTimeout = std::chrono::milliseconds(fileConfig.immediate.streamStallMs);
+            if (!cliProvided.streamBufferBytes && filePresence.streamBufferBytes) options.streamBufferBytes = static_cast<size_t>(fileConfig.immediate.streamBufferBytes);
+        }
+    }
+
+    options.env = fileConfig.restartRequired.env;
+    for (const auto& [k, v] : parsed.cliEnvOverrides) {
+        options.env[k] = v;
+    }
+    if (options.env.size() > 256) {
+        throw std::invalid_argument("Too many --env / config env entries (max 256)");
+    }
+    options.appliedEnvCount = ApplyStartupEnvOverrides(fileConfig.restartRequired.env, parsed.cliEnvOverrides);
+
+    if (!cliProvided.logLevel && !filePresence.logLevel) {
+        if (const auto envLog = ReadProcessEnvUtf8("AILA_LOG_LEVEL"); envLog && !envLog->empty()) {
+            options.logLevel = CanonicalLogLevelName(aila::log_level_from_string(*envLog));
+        }
+    }
+    if (const auto parsedLevel = TryParseLogLevel(options.logLevel)) {
+        DefaultServerLog().SetLevel(*parsedLevel);
+    }
+    if (!cliProvided.apiKey && options.apiKey.empty()) {
+        if (const auto envKey = ReadProcessEnvUtf8("AILA_SERVER_API_KEY"); envKey && !envKey->empty()) {
+            if (!IsValidApiKey(*envKey)) {
+                throw std::invalid_argument("Invalid AILA_SERVER_API_KEY");
+            }
+            options.apiKey = *envKey;
+        }
+    }
+
+    if (!IsValidHost(options.host)) {
+        throw std::invalid_argument("Invalid --host");
+    }
+    if (options.port < 1) {
+        throw std::invalid_argument("--port must be in 1..65535");
+    }
+    if (!IsValidCorsOrigin(options.corsOrigin)) {
+        throw std::invalid_argument("Invalid --cors-origin");
+    }
+    if (!IsValidApiKey(options.apiKey)) {
+        throw std::invalid_argument("Invalid --api-key");
+    }
+    if (!IsValidTemperature(options.defaultTemperature)) {
+        throw std::invalid_argument("Invalid --default-temperature");
+    }
+    if (options.contextTokens < 32 || options.contextTokens > 262144) {
+        throw std::invalid_argument("--context must be in 32..262144");
+    }
+    if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
+        throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
+    }
+    if (options.maxSessions < 1 || options.maxSessions > 4) {
+        throw std::invalid_argument("--sessions must be in 1..4");
+    }
+    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 4 ||
+        options.maxDecodeBatchSize > options.maxSessions) {
+        throw std::invalid_argument("--decode-batch-size must be in 1..4 and <= --sessions");
+    }
+    if (!IsValidMtpMode(options.mtp)) {
+        throw std::invalid_argument("--mtp must be auto, on or off");
+    }
+    if (options.mtpMaxContext < 2 || options.mtpMaxContext > 262144) {
+        throw std::invalid_argument("--mtp-max-context must be in 2..262144");
+    }
+    if (!IsValidMemorySampleMs(static_cast<uint64_t>(options.memorySampleInterval.count()))) {
+        throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
+    }
+    if (!IsValidBackend(options.configuredBackend)) {
+        throw std::invalid_argument(
+            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+    }
+
+    if (options.workerExecutable.empty()) {
+        options.workerExecutable = DefaultWorkerExecutable();
+    }
+    if (options.modelDirectory.empty() && options.asrModelDirectory.empty() &&
+        options.alignModelDirectory.empty() && options.ttsModelDirectory.empty() &&
+        options.yoloModelDirectory.empty()) {
+        throw std::invalid_argument("--model is required (pass --model PATH or --asr-model / --align-model / --tts-model / --yolo-model; run --help for details)");
+    }
+    if (options.workerExecutable.empty()) {
+        throw std::invalid_argument(
+            "--worker is required (auto-lookup checked aila_runtime\\AilaWorker.exe and AilaWorker.exe beside AilaServer.exe)");
+    }
+
+    options.backend = options.configuredBackend;
+    if (options.backend == "auto") {
+        if (!options.modelDirectory.empty()) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(options.modelDirectory, ec)) {
+                throw std::invalid_argument("Model directory does not exist: " + options.modelDirectory.u8string());
+            }
+            std::string inferDetail;
+            const auto inferred = InferServerBackendFromModelDir(options.modelDirectory, &inferDetail);
+            if (!inferred) {
+                throw std::invalid_argument(
+                    "Cannot auto-detect --backend from " + options.modelDirectory.u8string() +
+                    (inferDetail.empty() ? "" : " (" + inferDetail + ")") +
+                    "; pass --backend explicitly");
+            }
+            options.backend = *inferred;
+            DefaultServerLog().Info("server",
+                "Auto-detected backend=" + options.backend + " from " + options.modelDirectory.u8string() +
+                (inferDetail.empty() ? "" : " (" + inferDetail + ")"));
+        } else {
+            const int mediaCount =
+                (!options.asrModelDirectory.empty() ? 1 : 0) +
+                (!options.alignModelDirectory.empty() ? 1 : 0) +
+                (!options.ttsModelDirectory.empty() ? 1 : 0) +
+                (!options.yoloModelDirectory.empty() ? 1 : 0);
+            if (mediaCount == 1) {
+                if (!options.asrModelDirectory.empty()) options.backend = "qwen3_asr";
+                else if (!options.alignModelDirectory.empty()) options.backend = "qwen3_forced_aligner";
+                else if (!options.ttsModelDirectory.empty()) options.backend = "qwen3_tts";
+                else if (!options.yoloModelDirectory.empty()) options.backend = "yolo26";
+            } else {
+                options.backend = "multimodal";
+            }
+        }
+    }
+
+    // Single-modality convenience: --backend qwen3_asr|qwen3_forced_aligner|qwen3_tts|yolo26 with --model PATH
+    if ((options.backend == "qwen3_asr" || options.backend == "qwen3_forced_aligner" ||
+         options.backend == "qwen3_tts" || options.backend == "yolo26") &&
+        !options.modelDirectory.empty()) {
+        auto assignSingleMedia = [&](std::filesystem::path& targetDir, const char* conflictFlag) {
+            if (!targetDir.empty()) {
+                throw std::invalid_argument(
+                    std::string("Cannot specify both --model (backend ") + options.backend + ") and " + conflictFlag);
+            }
+            targetDir = std::move(options.modelDirectory);
+            options.modelDirectory.clear();
+        };
+        if (options.backend == "qwen3_asr") assignSingleMedia(options.asrModelDirectory, "--asr-model");
+        else if (options.backend == "qwen3_forced_aligner") assignSingleMedia(options.alignModelDirectory, "--align-model");
+        else if (options.backend == "qwen3_tts") assignSingleMedia(options.ttsModelDirectory, "--tts-model");
+        else if (options.backend == "yolo26") assignSingleMedia(options.yoloModelDirectory, "--yolo-model");
+    }
+
+    if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && options.backend == "qwen4exp_nf4") {
+        options.prefillChunkSize = 8192;
+    }
+    if (!cliProvided.kvType && !filePresence.kvType) {
+        if (const auto envKv = ReadProcessEnvUtf8("AILA_SERVER_KV_TYPE"); envKv && !envKv->empty()) {
+            options.configuredKvType = *envKv;
+        }
+    }
+    if (!IsValidKvType(options.configuredKvType)) {
+        throw std::invalid_argument("--kv-type must be auto, bf16 or int8");
+    }
+    options.kvType = options.configuredKvType;
+    if (options.kvType == "auto") {
+        const auto envQuant = ReadProcessEnvUtf8("AILA_KV_QUANT");
+        const auto envFmt = ReadProcessEnvUtf8("AILA_KV_QUANT_FORMAT");
+        const bool envInt8 = envQuant && std::atoi(envQuant->c_str()) != 0 &&
+            envFmt && (*envFmt == "int8" || *envFmt == "INT8");
+        if (options.backend == "qwen4exp_nf4" && (options.contextTokens > 65536 || envInt8)) {
+            options.kvType = "int8";
+        } else {
+            options.kvType = "bf16";
+        }
+    }
+    if (options.kvType != "bf16" && options.kvType != "int8") {
+        throw std::invalid_argument("--kv-type must be auto, bf16 or int8");
+    }
+    if (options.kvType == "int8" && options.backend != "qwen4exp_nf4") {
+        throw std::invalid_argument("--kv-type int8 is only supported by qwen4exp_nf4");
+    }
+
+    if (options.mtp == "on") {
+        _putenv_s("AILA_Q4E_SERVER_MTP", "1");
+    } else if (options.mtp == "off") {
+        _putenv_s("AILA_Q4E_SERVER_MTP", "0");
+        _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
+    }
+    if (cliProvided.mtpMaxContext || filePresence.mtpMaxContext) {
+        _putenv_s("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(options.mtpMaxContext).c_str());
+    } else if (const auto envMtpCtx = ReadProcessEnvUtf8("AILA_Q4E_MTP_MAX_CONTEXT")) {
+        uint64_t parsedCtx = 0;
+        const std::string_view sv(*envMtpCtx);
+        const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsedCtx);
+        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 262144) {
+            options.mtpMaxContext = static_cast<uint32_t>(parsedCtx);
+        }
+    }
+    if (!options.warmup) {
+        _putenv_s("AILA_INIT_WARMUP", "0");
+    } else {
+        const auto existingWarmup = ReadProcessEnvUtf8("AILA_INIT_WARMUP");
+        if (!existingWarmup || existingWarmup->empty()) {
+            _putenv_s("AILA_INIT_WARMUP", "1");
+        }
+        if (options.maxDecodeBatchSize > 1) {
+            const auto existingBatch = ReadProcessEnvUtf8("AILA_INIT_WARMUP_BATCH");
+            if (!existingBatch || existingBatch->empty()) {
+                _putenv_s("AILA_INIT_WARMUP_BATCH", std::to_string(options.maxDecodeBatchSize).c_str());
+            }
+        }
+    }
+
+    options.workerExecutable = std::filesystem::absolute(options.workerExecutable).lexically_normal();
+    if (!options.modelDirectory.empty()) {
+        options.modelDirectory = std::filesystem::absolute(options.modelDirectory).lexically_normal();
+    }
+    if (!options.asrModelDirectory.empty()) {
+        options.asrModelDirectory = std::filesystem::absolute(options.asrModelDirectory).lexically_normal();
+    }
+    if (!options.alignModelDirectory.empty()) {
+        options.alignModelDirectory = std::filesystem::absolute(options.alignModelDirectory).lexically_normal();
+    }
+    if (!options.ttsModelDirectory.empty()) {
+        options.ttsModelDirectory = std::filesystem::absolute(options.ttsModelDirectory).lexically_normal();
+    }
+    if (!options.yoloModelDirectory.empty()) {
+        options.yoloModelDirectory = std::filesystem::absolute(options.yoloModelDirectory).lexically_normal();
+    }
+    if (!options.logFile.empty()) {
+        options.logFile = std::filesystem::absolute(options.logFile).lexically_normal();
+    }
+    if (!options.shutdownFile.empty()) {
+        options.shutdownFile = std::filesystem::absolute(options.shutdownFile).lexically_normal();
+    }
+    if (!options.reportFile.empty()) {
+        options.reportFile = std::filesystem::absolute(options.reportFile).lexically_normal();
+    }
+
+    if (!cliProvided.modelId && !filePresence.modelId) {
+        std::filesystem::path primaryDir = options.modelDirectory;
+        if (primaryDir.empty()) {
+            const int mediaCount =
+                (!options.asrModelDirectory.empty() ? 1 : 0) +
+                (!options.alignModelDirectory.empty() ? 1 : 0) +
+                (!options.ttsModelDirectory.empty() ? 1 : 0) +
+                (!options.yoloModelDirectory.empty() ? 1 : 0);
+            if (mediaCount == 1) {
+                if (!options.asrModelDirectory.empty()) primaryDir = options.asrModelDirectory;
+                else if (!options.alignModelDirectory.empty()) primaryDir = options.alignModelDirectory;
+                else if (!options.ttsModelDirectory.empty()) primaryDir = options.ttsModelDirectory;
+                else if (!options.yoloModelDirectory.empty()) primaryDir = options.yoloModelDirectory;
+            }
+        }
+        options.modelId = DeriveDefaultModelId(primaryDir, options.backend);
+    }
+    if (!IsValidModelId(options.modelId)) {
+        throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
+    }
+    if (options.maxNewTokens >= options.contextTokens) {
+        options.maxNewTokens = options.contextTokens - 1;
+    }
+
+    if (options.persistentConfigLoaded) {
+        PersistentServerConfig saved;
+        saved.immediate = ExtractImmediateConfig(options);
+        saved.restartRequired = ExtractRestartRequiredConfig(options);
+        if (filePresence.modelId) saved.immediate.modelId = fileConfig.immediate.modelId;
+        if (filePresence.logLevel) saved.immediate.logLevel = fileConfig.immediate.logLevel;
+        if (filePresence.defaultTemperature) saved.immediate.defaultTemperature = fileConfig.immediate.defaultTemperature;
+        if (filePresence.maxNewTokens) saved.immediate.maxNewTokens = fileConfig.immediate.maxNewTokens;
+        if (filePresence.maxBodyBytes) saved.immediate.maxBodyBytes = fileConfig.immediate.maxBodyBytes;
+        if (filePresence.maxOutputBytes) saved.immediate.maxOutputBytes = fileConfig.immediate.maxOutputBytes;
+        if (filePresence.requestTimeoutMs) saved.immediate.requestTimeoutMs = fileConfig.immediate.requestTimeoutMs;
+        if (filePresence.streamStallMs) saved.immediate.streamStallMs = fileConfig.immediate.streamStallMs;
+        if (filePresence.streamBufferBytes) saved.immediate.streamBufferBytes = fileConfig.immediate.streamBufferBytes;
+
+        saved.restartRequired.model = NormalizeSavedPathField(
+            filePresence.model, fileConfig.restartRequired.model, options.modelDirectory);
+        saved.restartRequired.asrModel = NormalizeSavedPathField(
+            filePresence.asrModel, fileConfig.restartRequired.asrModel, options.asrModelDirectory);
+        saved.restartRequired.alignModel = NormalizeSavedPathField(
+            filePresence.alignModel, fileConfig.restartRequired.alignModel, options.alignModelDirectory);
+        saved.restartRequired.ttsModel = NormalizeSavedPathField(
+            filePresence.ttsModel, fileConfig.restartRequired.ttsModel, options.ttsModelDirectory);
+        saved.restartRequired.yoloModel = NormalizeSavedPathField(
+            filePresence.yoloModel, fileConfig.restartRequired.yoloModel, options.yoloModelDirectory);
+        saved.restartRequired.logFile = NormalizeSavedPathField(
+            filePresence.logFile, fileConfig.restartRequired.logFile, options.logFile);
+
+        if (filePresence.asrMaxSeq) saved.restartRequired.asrMaxSeq = fileConfig.restartRequired.asrMaxSeq;
+        if (filePresence.alignMaxSeq) saved.restartRequired.alignMaxSeq = fileConfig.restartRequired.alignMaxSeq;
+        if (filePresence.ttsMaxSeq) saved.restartRequired.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
+        if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;
+        if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
+        if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
+        if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
+        if (filePresence.corsOrigin) saved.restartRequired.corsOrigin = fileConfig.restartRequired.corsOrigin;
+        if (filePresence.apiKey) saved.restartRequired.apiKey = fileConfig.restartRequired.apiKey;
+        if (filePresence.enableWebUi) saved.restartRequired.enableWebUi = fileConfig.restartRequired.enableWebUi;
+        if (filePresence.context) saved.restartRequired.context = fileConfig.restartRequired.context;
+        if (filePresence.prefillChunkSize) saved.restartRequired.prefillChunkSize = fileConfig.restartRequired.prefillChunkSize;
+        if (filePresence.sessions) saved.restartRequired.sessions = fileConfig.restartRequired.sessions;
+        if (filePresence.decodeBatchSize) saved.restartRequired.decodeBatchSize = fileConfig.restartRequired.decodeBatchSize;
+        if (filePresence.reuseSessions) saved.restartRequired.reuseSessions = fileConfig.restartRequired.reuseSessions;
+        if (filePresence.mtp) saved.restartRequired.mtp = fileConfig.restartRequired.mtp;
+        if (filePresence.mtpMaxContext) saved.restartRequired.mtpMaxContext = fileConfig.restartRequired.mtpMaxContext;
+        if (filePresence.warmup) saved.restartRequired.warmup = fileConfig.restartRequired.warmup;
+        if (filePresence.memorySampleMs) saved.restartRequired.memorySampleMs = fileConfig.restartRequired.memorySampleMs;
+        if (filePresence.maxDeviceBytes) saved.restartRequired.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
+        if (filePresence.maxPinnedHostBytes) saved.restartRequired.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
+        if (filePresence.maxSessionHostBytes) saved.restartRequired.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+        if (filePresence.env) saved.restartRequired.env = fileConfig.restartRequired.env;
+
+        options.initialSavedConfig = std::move(saved);
+        options.hasInitialSavedConfig = true;
+    }
 }
 
 std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port) {

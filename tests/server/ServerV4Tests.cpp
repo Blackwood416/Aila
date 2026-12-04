@@ -7,11 +7,13 @@
 #include <Windows.h>
 #include <json/json.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -494,6 +496,297 @@ void TestModelSpecBackendInference() {
     Expect(!InferServerBackendFromModelDir(emptyDir).has_value(),
            "Directory without config.json/manifest.json should return nullopt");
 
+    for (const char* q4Type : {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}) {
+        const auto q4Dir = writeJson(std::string("q4_") + q4Type, "config.json",
+            std::string(R"({"model_type":")") + q4Type + R"(","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+        Expect(InferServerBackendFromModelDir(q4Dir) == std::optional<std::string>("qwen4exp_nf4"),
+               std::string("Qwen4 variant should infer qwen4exp_nf4: ") + q4Type);
+    }
+
+    const auto q4Bf16 = writeJson("q4_bf16", "config.json",
+        R"({"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+    Expect(!InferServerBackendFromModelDir(q4Bf16).has_value(),
+           "Non-NF4 qwen4_moe must be rejected by server backend inference");
+
+    const auto q35OtherQuant = writeJson("q35_gptq", "config.json", R"({
+        "model_type": "qwen3_5",
+        "quantization_config": {"quant_method": "gptq"},
+        "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 248320}
+    })");
+    Expect(!InferServerBackendFromModelDir(q35OtherQuant).has_value(),
+           "Unsupported quantized qwen3_5 checkpoint must be rejected");
+
+    const auto tts = writeJson("tts", "config.json", R"({"model_type": "qwen3_tts"})");
+    Expect(InferServerBackendFromModelDir(tts) == std::optional<std::string>("qwen3_tts"),
+           "Qwen3-TTS should infer qwen3_tts");
+
+    std::filesystem::remove_all(base, ec);
+}
+
+void TestCliUsageAlignmentModelIdAndResolution() {
+    using namespace aila::server;
+
+    // 1. Every CLI flag listed in ServerCliUsage() must be recognized by ParseServerCliArgs.
+    const std::string usage = ServerCliUsage();
+    std::set<std::string> documentedFlags;
+    for (size_t i = 0; i < usage.size(); ++i) {
+        if (usage[i] == '-' && i + 1 < usage.size() && usage[i + 1] == '-') {
+            if (i > 0 && (std::isalnum(static_cast<unsigned char>(usage[i - 1])) || usage[i - 1] == '-')) {
+                continue;
+            }
+            size_t j = i + 2;
+            while (j < usage.size() &&
+                   (std::islower(static_cast<unsigned char>(usage[j])) ||
+                    std::isdigit(static_cast<unsigned char>(usage[j])) ||
+                    usage[j] == '-')) {
+                ++j;
+            }
+            if (j > i + 2) {
+                documentedFlags.insert(usage.substr(i, j - i));
+            }
+            i = j;
+        }
+    }
+    Expect(documentedFlags.count("--max-new-tokens") == 1 &&
+           documentedFlags.count("--backend") == 1 &&
+           documentedFlags.count("--model") == 1 &&
+           documentedFlags.count("--help") == 1,
+           "Usage must document core flags");
+
+    auto dummyValueForFlag = [](std::string_view flag) -> std::string {
+        if (flag == "--env") return "AILA_TEST_DUMMY=1";
+        if (flag == "--backend") return "auto";
+        if (flag == "--kv-type") return "auto";
+        if (flag == "--log-level") return "info";
+        if (flag == "--host" || flag == "--cors-origin") return "127.0.0.1";
+        if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
+        if (flag == "--default-temperature") return "0.6";
+        if (flag == "--max-body-bytes" || flag == "--max-output-bytes" || flag == "--stream-buffer-bytes") return "65536";
+        if (flag == "--stream-stall-ms" || flag == "--request-timeout-ms") return "1000";
+        if (flag == "--max-device-bytes" || flag == "--max-pinned-host-bytes" ||
+            flag == "--max-session-host-bytes") return "0";
+        if (flag == "--memory-sample-ms") return "100";
+        if (flag == "--asr-max-seq" || flag == "--align-max-seq" || flag == "--tts-max-seq" ||
+            flag == "--context" || flag == "--prefill-chunk-size" || flag == "--max-new-tokens" ||
+            flag == "--mtp-max-context") return "64";
+        return "value";
+    };
+
+    for (const auto& flag : documentedFlags) {
+        if (flag == "--help") {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--help"}, opts);
+            Expect(parsed.helpRequested, "--help must set helpRequested");
+            continue;
+        }
+        if (flag == "--mtp" || flag == "--no-mtp" || flag == "--no-webui" ||
+            flag == "--no-warmup" || flag == "--open") {
+            ServerOptions opts;
+            (void)ParseServerCliArgs(std::vector<std::string>{flag}, opts);
+            continue;
+        }
+        {
+            ServerOptions opts;
+            const std::string val = dummyValueForFlag(flag);
+            (void)ParseServerCliArgs(std::vector<std::string>{flag, val}, opts);
+        }
+        {
+            ServerOptions opts;
+            const std::string val = dummyValueForFlag(flag);
+            (void)ParseServerCliArgs(std::vector<std::string>{flag + "=" + val}, opts);
+        }
+    }
+
+    // 2. Test --flag=value, error reporting distinction, and strict temperature validation.
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--max-new-tokens=2048", "--backend=auto", "--mtp=off", "--env=FOO=bar=baz", "--cors-origin=none"
+        }, opts);
+        Expect(parsed.cliProvided.maxNewTokens && opts.maxNewTokens == 2048, "--max-new-tokens=2048 failed");
+        Expect(parsed.cliProvided.backend && opts.configuredBackend == "auto", "--backend=auto failed");
+        Expect(parsed.cliProvided.mtp && opts.mtp == "off", "--mtp=off failed");
+        Expect(parsed.cliProvided.env && parsed.cliEnvOverrides.at("FOO") == "bar=baz", "--env=FOO=bar=baz failed");
+        Expect(parsed.cliProvided.corsOrigin && opts.corsOrigin == "none", "--cors-origin=none failed");
+    }
+
+    auto expectErrorContains = [](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
+        bool caught = false;
+        try {
+            ServerOptions opts;
+            (void)ParseServerCliArgs(args, opts);
+        } catch (const std::exception& ex) {
+            caught = true;
+            if (std::string_view(ex.what()).find(needle) == std::string_view::npos) {
+                throw std::runtime_error(label + ": expected '" + std::string(needle) + "' in error: " + ex.what());
+            }
+        }
+        if (!caught) {
+            throw std::runtime_error(label + ": expected exception");
+        }
+    };
+    expectErrorContains({"--bogus"}, "Unknown option --bogus", "Unknown option at end of argv");
+    expectErrorContains({"--max-new-tokens"}, "Missing value for --max-new-tokens", "Missing value error");
+    expectErrorContains({"--open=1"}, "does not accept a value", "No-value flag rejecting =value");
+    expectErrorContains({"--mtp=bogus"}, "Invalid --mtp", "Invalid --mtp=mode");
+    expectErrorContains({"--default-temperature", " 0.6"}, "Invalid --default-temperature", "Whitespace temperature rejected");
+
+    // 3. Test DeriveDefaultModelId across directory shapes.
+    Expect(DeriveDefaultModelId(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)", "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
+           "Canonical Qwen4 directory name");
+    Expect(DeriveDefaultModelId(LR"(models\qwen3-0.6B-bnb-nf4-offline\)", "qwen3_nf4") == "qwen3-0.6B-bnb-nf4-offline",
+           "Trailing backslash stripped before deriving model_id");
+    Expect(DeriveDefaultModelId(LR"(D:\Models\MyModel-VL\checkpoint\)", "qwen35_nf4") == "MyModel-VL",
+           "Generic leaf falls back to parent directory name");
+    Expect(DeriveDefaultModelId(LR"(models\yolo26\aila\n)", "yolo26") == "yolo26-n",
+           "YOLO26 short leaf prefixes yolo26-");
+    Expect(DeriveDefaultModelId({}, "qwen3_asr") == "qwen3-asr", "Empty dir uses backend fallback");
+
+    // 4. End-to-end ResolveServerStartupOptions with isolated temp config & model dirs.
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_cli_resolve_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    {
+        std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc);
+        ofs << "stub";
+    }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto cfgPath = base / "aila-server.json";
+    {
+        std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+        ofs << R"({
+            "immediate": {
+                "model_id": "from-file-id",
+                "max_new_tokens": 512
+            },
+            "restart_required": {
+                "model": "Qwen4-35B-A3B-BNB-NF4",
+                "backend": "auto",
+                "context": 4096
+            }
+        })";
+    }
+
+    const auto prevCwd = std::filesystem::current_path();
+    try {
+        std::filesystem::current_path(base);
+
+        // 4a. --max-new-tokens=2048 overrides config 512; --backend auto resolves qwen4exp_nf4; omitted prefill_chunk_size defaults to 8192; relative path causes no false restart_pending.
+        {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", cfgPath.u8string(),
+                "--max-new-tokens=2048"
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.backend == "qwen4exp_nf4", "Expected resolved qwen4exp_nf4 backend");
+            Expect(opts.configuredBackend == "auto", "Expected configuredBackend preserved as auto");
+            Expect(opts.prefillChunkSize == 8192, "qwen4exp_nf4 should default prefillChunkSize to 8192 when omitted");
+            Expect(opts.maxNewTokens == 2048, "CLI --max-new-tokens=2048 should override saved 512");
+            Expect(opts.modelId == "from-file-id", "Saved immediate.model_id should apply when --model-id omitted");
+            Expect(opts.hasInitialSavedConfig &&
+                   opts.initialSavedConfig.restartRequired == ExtractRestartRequiredConfig(opts),
+                   "Relative model path in config matching cwd/model must not cause false restart_pending");
+        }
+
+        // 4a2. Full SaveConfigFileAtomic config with explicit prefill_chunk_size=256 beats code default 8192, and CLI --prefill-chunk-size=1024 beats file 256.
+        {
+            const auto fullCfgPath = base / "full-server.json";
+            PersistentServerConfig diskCfg;
+            diskCfg.restartRequired.model = "Qwen4-35B-A3B-BNB-NF4";
+            diskCfg.restartRequired.backend = "auto";
+            diskCfg.restartRequired.prefillChunkSize = 256;
+            SaveConfigFileAtomic(fullCfgPath, diskCfg);
+
+            ServerOptions optsFromFile;
+            const auto p1 = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", fullCfgPath.u8string()
+            }, optsFromFile);
+            ResolveServerStartupOptions(p1, optsFromFile);
+            Expect(optsFromFile.prefillChunkSize == 256, "Saved prefill_chunk_size=256 should override default 8192");
+
+            ServerOptions optsFromCli;
+            const auto p2 = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", fullCfgPath.u8string(),
+                "--prefill-chunk-size=1024"
+            }, optsFromCli);
+            ResolveServerStartupOptions(p2, optsFromCli);
+            Expect(optsFromCli.prefillChunkSize == 1024, "CLI --prefill-chunk-size=1024 should override saved 256");
+        }
+
+        // 4b. When model_id omitted from both CLI and file, derive directory name; clamp max_new_tokens < context.
+        {
+            const auto bareCfgPath = base / "bare-server.json";
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", bareCfgPath.u8string(),
+                "--model", q4Dir.u8string(),
+                "--context", "2048",
+                "--max-new-tokens", "5000"
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.modelId == "Qwen4-35B-A3B-BNB-NF4", "Expected directory-derived model_id, got: " + opts.modelId);
+            Expect(opts.maxNewTokens == 2047, "Expected maxNewTokens clamped to context - 1 (2047)");
+        }
+
+        // 4c. Decode batch size > sessions must fail even when model directory does not exist (matches batching_socket_tests.py).
+        {
+            bool caught = false;
+            try {
+                ServerOptions opts;
+                const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                    "--worker", fakeWorker.u8string(),
+                    "--model", (base / "missing-dir").u8string(),
+                    "--sessions", "1",
+                    "--decode-batch-size", "2"
+                }, opts);
+                ResolveServerStartupOptions(parsed, opts);
+            } catch (const std::exception& ex) {
+                caught = std::string_view(ex.what()).find("--decode-batch-size") != std::string_view::npos;
+            }
+            Expect(caught, "Expected --decode-batch-size validation failure before model existence check");
+        }
+
+        // 4d. Single-modality media-only without --backend auto-detects ASR backend & dir name.
+        {
+            const auto asrDir = base / "Qwen3-ASR-0.6B-BNB-NF4";
+            std::filesystem::create_directories(asrDir, ec);
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", (base / "none.json").u8string(),
+                "--asr-model", asrDir.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.backend == "qwen3_asr", "Expected qwen3_asr for ASR-only server");
+            Expect(opts.configuredBackend == "auto", "configuredBackend must remain auto");
+            Expect(opts.modelId == "Qwen3-ASR-0.6B-BNB-NF4", "Expected ASR dir-derived modelId");
+        }
+
+        std::filesystem::current_path(prevCwd);
+    } catch (...) {
+        std::filesystem::current_path(prevCwd);
+        std::filesystem::remove_all(base, ec);
+        throw;
+    }
+
+    _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
+    _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
+    _wputenv_s(L"AILA_Q4E_MTP_MAX_CONTEXT", L"");
+    _wputenv_s(L"AILA_INIT_WARMUP", L"");
+    _wputenv_s(L"AILA_INIT_WARMUP_BATCH", L"");
     std::filesystem::remove_all(base, ec);
 }
 
@@ -508,6 +801,7 @@ int main() {
         TestCorsAndApiKeyAuth();
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
+        TestCliUsageAlignmentModelIdAndResolution();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

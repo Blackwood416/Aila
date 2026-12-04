@@ -375,7 +375,11 @@ public:
         chat.reasoningEffort = tokenizer
             ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
             : chat::ReasoningEffortCapabilities{};
-        maxNewTokensCeiling = newCeiling;
+        maxNewTokensCeiling = std::max<uint32_t>(1, newCeiling);
+        if (options.maxNewTokens > maxNewTokensCeiling) {
+            options.maxNewTokens = maxNewTokensCeiling;
+        }
+        chat.maxNewTokens = options.maxNewTokens;
     }
 
     void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
@@ -385,6 +389,10 @@ public:
         chat.maxPromptTokens = maxSeq;
         chat.allowVision = visionEnabled;
         maxNewTokensCeiling = maxSeq > 1 ? std::min<uint32_t>(maxNewTokensCeiling, maxSeq - 1) : 1;
+        if (options.maxNewTokens > maxNewTokensCeiling) {
+            options.maxNewTokens = maxNewTokensCeiling;
+        }
+        chat.maxNewTokens = options.maxNewTokens;
     }
 
     void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
@@ -440,6 +448,10 @@ public:
             SaveConfigFileAtomic(options.configFile, nextSaved);
             const std::string prevLogLevel = options.logLevel;
             ApplyImmediateConfig(nextSaved.immediate, options, chat);
+            if (options.maxNewTokens > maxNewTokensCeiling) {
+                options.maxNewTokens = std::max<uint32_t>(1, maxNewTokensCeiling);
+                chat.maxNewTokens = options.maxNewTokens;
+            }
             savedConfig = std::move(nextSaved);
             persistentLoaded = true;
             const PersistentServerConfig activeConfig{
@@ -947,7 +959,7 @@ public:
             budget["max_session_host_bytes"] = Json::UInt64(memory.limits.maxSessionHostBytes);
             budget["model_resident_device_bytes_at_load"] = Json::UInt64(memory.residentDeviceBytes);
             budget["session_host_reservation_bytes"] = Json::UInt64(memory.sessionHostReservationBytes);
-            budget["session_device_reservation_bytes"] = Json::UInt64(model->Info().sessionReservationBytes);
+            budget["session_device_reservation_bytes"] = Json::UInt64(snapModel->Info().sessionReservationBytes);
         }
         if (options.memorySampleInterval != 0ms && snapClient) {
             auto& sample = value["runtime_memory"];
@@ -1015,6 +1027,160 @@ public:
         value["shutdown"]["graceful"] = shutdownGraceful;
         value["shutdown"]["idle"] = shutdownIdle;
         return value;
+    }
+
+    struct ModelListState {
+        std::string llmId;
+        std::string asrId;
+        std::string alignId;
+        std::string ttsId;
+        std::string yoloId;
+        Json::Value listJson;
+    };
+
+    ModelListState BuildModelListState() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        ModelListState out;
+        out.listJson["object"] = "list";
+        out.listJson["data"] = Json::Value(Json::arrayValue);
+
+        std::vector<std::string> usedIds;
+        auto claimId = [&](std::string candidate, std::string_view suffix) -> std::string {
+            if (!IsValidModelId(candidate)) {
+                candidate = "model";
+            }
+            if (std::find(usedIds.begin(), usedIds.end(), candidate) != usedIds.end()) {
+                std::string suffixed = candidate + "-" + std::string(suffix);
+                if (suffixed.size() > 128) {
+                    suffixed.resize(128);
+                }
+                candidate = std::move(suffixed);
+            }
+            usedIds.push_back(candidate);
+            return candidate;
+        };
+
+        auto initModelEntry = [](const std::string& id, const std::string& backend,
+                                 const char* modality, bool vision,
+                                 const chat::ReasoningEffortCapabilities& re) {
+            Json::Value item(Json::objectValue);
+            item["id"] = id;
+            item["object"] = "model";
+            item["created"] = Json::Int64(0);
+            item["owned_by"] = "aila";
+            item["backend"] = backend;
+            item["modality"] = modality;
+            item["vision"] = vision;
+            item["reasoning_effort_supported"] = re.supported;
+            item["reasoning_effort_levels"] = Json::Value(Json::arrayValue);
+            for (const auto& lvl : re.levels) {
+                item["reasoning_effort_levels"].append(lvl);
+            }
+            item["default_reasoning_effort"] = re.default_level;
+            return item;
+        };
+
+        const bool hasLlmLoaded = static_cast<bool>(model) || static_cast<bool>(diffusionWorker);
+        const int mediaCount =
+            (asrWorker ? 1 : 0) + (alignWorker ? 1 : 0) + (ttsWorker ? 1 : 0) + (yoloWorker ? 1 : 0);
+        const bool singleMediaOnly = !hasLlmLoaded && mediaCount == 1;
+
+        if (hasLlmLoaded) {
+            out.llmId = claimId(options.modelId, "llm");
+            auto item = initModelEntry(out.llmId, options.backend, "llm",
+                                       chat.allowVision, chat.reasoningEffort);
+            item["context_length"] = chat.maxContextTokens;
+            item["max_completion_tokens"] = chat.maxNewTokens;
+            out.listJson["data"].append(std::move(item));
+        }
+
+        const chat::ReasoningEffortCapabilities noReasoning;
+        auto addMediaEntry = [&](const std::shared_ptr<MediaWorkerClient>& worker,
+                                 const char* backendName,
+                                 const char* modalityName,
+                                 std::optional<uint32_t> maxSeq,
+                                 std::string& idOut) {
+            if (!worker) return;
+            std::string rawId = singleMediaOnly
+                ? options.modelId
+                : DeriveDefaultModelId(worker->ModelDirectory(), backendName);
+            idOut = claimId(std::move(rawId), modalityName);
+            auto item = initModelEntry(idOut, backendName, modalityName, false, noReasoning);
+            if (maxSeq) {
+                item["context_length"] = *maxSeq;
+            }
+            out.listJson["data"].append(std::move(item));
+        };
+
+        addMediaEntry(asrWorker, "qwen3_asr", "asr", options.asrMaxSeq, out.asrId);
+        addMediaEntry(alignWorker, "qwen3_forced_aligner", "align", options.alignMaxSeq, out.alignId);
+        addMediaEntry(ttsWorker, "qwen3_tts", "tts", options.ttsMaxSeq, out.ttsId);
+        addMediaEntry(yoloWorker, "yolo26", "vision", std::nullopt, out.yoloId);
+        return out;
+    }
+
+    Json::Value BuildModelsJson() const {
+        return BuildModelListState().listJson;
+    }
+
+    std::string MediaModelId(std::string_view modality) const {
+        const auto state = BuildModelListState();
+        if (modality == "asr") return state.asrId.empty() ? std::string("qwen3-asr") : state.asrId;
+        if (modality == "align") return state.alignId.empty() ? std::string("qwen3-forced-aligner") : state.alignId;
+        if (modality == "tts") return state.ttsId.empty() ? std::string("qwen3-tts") : state.ttsId;
+        if (modality == "yolo") return state.yoloId.empty() ? std::string("yolo26") : state.yoloId;
+        return state.llmId;
+    }
+
+    Json::Value BuildReadyEventJson() const {
+        std::shared_ptr<host::InferenceClient> snapClient;
+        std::shared_ptr<host::InferenceModel> snapModel;
+        std::shared_ptr<MediaWorkerClient> snapDiffusion;
+        std::shared_ptr<MediaWorkerClient> snapAsr;
+        std::shared_ptr<MediaWorkerClient> snapAlign;
+        std::shared_ptr<MediaWorkerClient> snapTts;
+        std::shared_ptr<MediaWorkerClient> snapYolo;
+        ServerOptions snapOptions;
+        ChatSettings snapChat;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            snapClient = client;
+            snapModel = model;
+            snapDiffusion = diffusionWorker;
+            snapAsr = asrWorker;
+            snapAlign = alignWorker;
+            snapTts = ttsWorker;
+            snapYolo = yoloWorker;
+            snapOptions = options;
+            snapChat = chat;
+        }
+        Json::Value event(Json::objectValue);
+        event["event"] = "ready";
+        event["address"] = snapOptions.host;
+        event["port"] = snapOptions.port;
+        event["model"] = snapOptions.modelId;
+        event["backend"] = snapOptions.backend;
+        event["kv_type"] = snapOptions.kvType;
+        event["context_tokens"] = snapChat.maxContextTokens;
+        event["max_new_tokens"] = snapChat.maxNewTokens;
+        event["max_sessions"] = snapOptions.maxSessions;
+        event["max_decode_batch_size"] = snapOptions.maxDecodeBatchSize;
+        event["worker_build_id"] = snapOptions.expectedBuildId;
+        event["epoch"] = snapClient ? snapClient->Snapshot().epoch
+            : snapDiffusion ? "diffusion-v1" : "media-only";
+        event["modalities"]["llm"] = static_cast<bool>(snapModel) || static_cast<bool>(snapDiffusion);
+        event["modalities"]["vision"] = snapChat.allowVision;
+        event["modalities"]["asr"] = static_cast<bool>(snapAsr);
+        event["modalities"]["align"] = static_cast<bool>(snapAlign);
+        event["modalities"]["tts"] = static_cast<bool>(snapTts);
+        event["modalities"]["yolo"] = static_cast<bool>(snapYolo);
+        event["reasoning_effort_supported"] = snapChat.reasoningEffort.supported;
+        event["reasoning_effort_levels"] = Json::Value(Json::arrayValue);
+        for (const auto& lvl : snapChat.reasoningEffort.levels) {
+            event["reasoning_effort_levels"].append(lvl);
+        }
+        event["default_reasoning_effort"] = snapChat.reasoningEffort.default_level;
+        return event;
     }
 
     ServerOptions options;
@@ -2053,16 +2219,16 @@ int RunHttpServer(const ServerOptions& options,
     const bool hasTts = !options.ttsModelDirectory.empty();
     const bool hasYolo = !options.yoloModelDirectory.empty();
 
+    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > wire::kMaxDecodeBatchSize ||
+        options.maxDecodeBatchSize > options.maxSessions) {
+        throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
+    }
+
     const bool isDiffusionLlm = hasLlm && options.backend == "diffusion_gemma_nf4";
     std::string llmCapability;
     if (hasLlm && !isDiffusionLlm) {
         llmCapability = wire::model_capability(options.backend, options.kvType);
         if (llmCapability.empty()) throw std::invalid_argument("Unsupported server backend: " + options.backend);
-        wire::Limits serverLimits;
-        serverLimits.maxActiveRequests = options.maxSessions;
-        wire::ValidationError batchingError;
-        if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, serverLimits, batchingError))
-            throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
     }
 
     {
@@ -2082,8 +2248,12 @@ int RunHttpServer(const ServerOptions& options,
             " listen=" + options.host + ":" + std::to_string(options.port) +
             " config=" + (options.persistentConfigLoaded ? "loaded" : "defaults") +
             "(" + options.configFile.u8string() + ")" +
+            " model_id=" + options.modelId +
+            " backend=" + options.backend +
+            " kv_type=" + options.kvType +
             " modalities=[" + mods + "]" +
             " context=" + std::to_string(options.contextTokens) +
+            " max_new_tokens=" + std::to_string(options.maxNewTokens) +
             " sessions=" + std::to_string(options.maxSessions) +
             " decode_batch=" + std::to_string(options.maxDecodeBatchSize) +
             " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
@@ -2091,7 +2261,12 @@ int RunHttpServer(const ServerOptions& options,
             " env_overrides=" + std::to_string(options.appliedEnvCount));
     }
 
-    const uint32_t initialMaxNewTokensCeiling = std::max<uint32_t>(options.maxNewTokens, 32768);
+    const uint32_t effectiveInitialContext = isDiffusionLlm
+        ? std::min<uint32_t>(options.contextTokens, 2048)
+        : options.contextTokens;
+    const uint32_t initialMaxNewTokensCeiling = effectiveInitialContext > 1
+        ? std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, effectiveInitialContext - 1)
+        : 1;
     const int mediaLogLevel = std::max(0, static_cast<int>(initialLogLevel));
 
     auto service = std::make_shared<Service>(options, initialMaxNewTokensCeiling);
@@ -2179,57 +2354,7 @@ int RunHttpServer(const ServerOptions& options,
             reply(JsonResponse(ApiError(503, "server_initializing", "Models are still loading; please wait").ToJson(), 503));
             return;
         }
-        const auto snap = service->SnapshotConfig();
-        Json::Value value;
-        value["object"] = "list";
-        value["data"] = Json::Value(Json::arrayValue);
-        if (service->model || service->diffusionWorker) {
-            Json::Value item;
-            item["id"] = snap.options.modelId; item["object"] = "model";
-            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-            item["context_length"] = snap.chat.maxContextTokens;
-            item["max_completion_tokens"] = snap.chat.maxNewTokens;
-            item["vision"] = snap.chat.allowVision;
-            item["reasoning_effort_supported"] = snap.chat.reasoningEffort.supported;
-            item["reasoning_effort_levels"] = Json::Value(Json::arrayValue);
-            for (const auto& lvl : snap.chat.reasoningEffort.levels) {
-                item["reasoning_effort_levels"].append(lvl);
-            }
-            item["default_reasoning_effort"] = snap.chat.reasoningEffort.default_level;
-            value["data"].append(std::move(item));
-        }
-        if (service->asrWorker) {
-            Json::Value item;
-            item["id"] = "qwen3-asr"; item["object"] = "model";
-            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-            item["modality"] = "asr";
-            item["context_length"] = snap.options.asrMaxSeq;
-            value["data"].append(std::move(item));
-        }
-        if (service->alignWorker) {
-            Json::Value item;
-            item["id"] = "qwen3-forced-aligner"; item["object"] = "model";
-            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-            item["modality"] = "align";
-            item["context_length"] = snap.options.alignMaxSeq;
-            value["data"].append(std::move(item));
-        }
-        if (service->ttsWorker) {
-            Json::Value item;
-            item["id"] = "qwen3-tts"; item["object"] = "model";
-            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-            item["modality"] = "tts";
-            item["context_length"] = snap.options.ttsMaxSeq;
-            value["data"].append(std::move(item));
-        }
-        if (service->yoloWorker) {
-            Json::Value item;
-            item["id"] = "yolo26"; item["object"] = "model";
-            item["created"] = Json::Int64(0); item["owned_by"] = "aila";
-            item["modality"] = "vision";
-            value["data"].append(std::move(item));
-        }
-        reply(JsonResponse(JsonText(value)));
+        reply(JsonResponse(JsonText(service->BuildModelsJson())));
     }, {drogon::Get});
     app.registerHandler("/v1/chat/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
         try { service->Handle(request, reply); }
@@ -2334,7 +2459,7 @@ int RunHttpServer(const ServerOptions& options,
                         " duration_ms=" + std::to_string(ms));
                     Json::Value out(Json::objectValue);
                     out["object"] = "audio.alignment";
-                    out["model"] = "qwen3-forced-aligner";
+                    out["model"] = service->MediaModelId("align");
                     out["text"] = res.text;
                     out["language"] = res.language;
                     out["count"] = Json::UInt64(res.items.size());
@@ -2450,7 +2575,7 @@ int RunHttpServer(const ServerOptions& options,
                         " duration_ms=" + std::to_string(ms));
                     Json::Value out(Json::objectValue);
                     out["object"] = "vision.detection.list";
-                    out["model"] = "yolo26";
+                    out["model"] = service->MediaModelId("yolo");
                     out["count"] = Json::UInt64(detections.size());
                     out["duration_ms"] = Json::Int64(ms);
                     Json::Value arr(Json::arrayValue);
@@ -2792,23 +2917,10 @@ int RunHttpServer(const ServerOptions& options,
                 service->SetInitProgress("ready");
                 service->ready.store(true);
 
-                Json::Value ready;
-                ready["event"] = "ready"; ready["address"] = service->options.host;
-                ready["port"] = service->options.port; ready["model"] = service->options.modelId;
-                ready["backend"] = service->options.backend;
-                ready["max_sessions"] = service->options.maxSessions;
-                ready["max_decode_batch_size"] = service->options.maxDecodeBatchSize;
-                ready["worker_build_id"] = service->options.expectedBuildId;
-                ready["epoch"] = service->client ? service->client->Snapshot().epoch
-                    : service->diffusionWorker ? "diffusion-v1" : "media-only";
-                ready["modalities"]["llm"] = static_cast<bool>(service->model) || static_cast<bool>(service->diffusionWorker);
-                ready["modalities"]["asr"] = static_cast<bool>(service->asrWorker);
-                ready["modalities"]["align"] = static_cast<bool>(service->alignWorker);
-                ready["modalities"]["tts"] = static_cast<bool>(service->ttsWorker);
-                ready["modalities"]["yolo"] = static_cast<bool>(service->yoloWorker);
+                const Json::Value ready = service->BuildReadyEventJson();
                 DefaultServerLog().Info("server",
-                    "HTTP server listening on http://" + service->options.host + ":" +
-                    std::to_string(service->options.port) + " (ready)");
+                    "HTTP server listening on http://" + ready["address"].asString() + ":" +
+                    std::to_string(ready["port"].asUInt()) + " (ready)");
                 std::cout << JsonText(ready) << std::endl;
                 finishInitSignal();
             } catch (const std::exception& error) {

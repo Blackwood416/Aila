@@ -28,7 +28,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --model ./models/qwen3-0.6B-bnb-nf4-offline --port 8080
 ```
 
-启动 Hybrid 时显式选择后端；默认 HTTP 模型名相应变为 `qwen3.5`：
+启动 Hybrid 时可省略 `--backend` 由服务自动检测，也可显式指定；未传 `--model-id` 时默认使用模型目录的规范名（如 `qwen3.5-0.8B-bnb-nf4-offline`）：
 
 ```powershell
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen35_nf4 --model ./models/qwen3.5-0.8B-bnb-nf4-offline --port 8080
@@ -46,21 +46,21 @@ $env:AILA_VLM_KV_QUANT = '0'
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen4exp_nf4 --model <QWEN38_MODEL_DIR> --context 12288 --prefill-chunk-size 8192 --kv-type auto --sessions 1 --decode-batch-size 1 --port 8080
 ```
 
-加载完成后，stdout 输出包含 `event=ready`、端口、模型名、backend 和 Worker epoch 的 JSON；`/health` 与最终 report 也提供 backend。后端与模型配置不匹配时启动失败，不自动切换。Ctrl+C 停止接入新请求、取消活动请求、关闭 socket，并等待 Worker 退出。也可指定 `--shutdown-file PATH`，由受控启动程序创建该文件触发关闭；`--report PATH` 将最终状态写成 JSON。没有 HTTP 关闭端点。
+加载完成后，stdout 输出包含 `event=ready`、端口、模型名、backend、`kv_type`、`context_tokens`、`max_new_tokens`、`modalities`（含 `vision`）、`reasoning_effort_*` 和 Worker epoch 的 JSON（与 `/health` 对齐）；`/health` 与最终 report 也提供相同字段。所有值参数同时支持 `--flag value` 与 `--flag=value` 写法（`--mtp` 亦支持 `--mtp=auto|on|off`）。后端与模型配置不匹配时启动失败，不自动切换。Ctrl+C 停止接入新请求、取消活动请求、关闭 socket，并等待 Worker 退出。也可指定 `--shutdown-file PATH`，由受控启动程序创建该文件触发关闭；`--report PATH` 将最终状态写成 JSON。没有 HTTP 关闭端点。
 
 主要选项：
 
 | 选项 | 默认值 | 约束 |
 | --- | ---: | --- |
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
-| `--backend` | 自动识别（回退 `qwen3_nf4`） | 未在 CLI 或配置文件显式指定时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`diffusion_gemma_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26` |
+| `--backend` | `auto`（自动识别） | 显式传 `auto` 或省略时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`diffusion_gemma_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26`（纯多模态模式可解析为具体媒体后端或 `multimodal`）；传入具体后端名时跳过自动推断 |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
 | `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |
 | `--log-file` | 空 | 可选 UTF-8 日志落盘文件路径（stderr 始终输出结构化日志，stdout 仅保留 `ready` 与关闭摘要） |
 | `--env` | 无 | 可重复传入 `KEY=VALUE`，在启动 Worker 前写入进程环境；受保护的运行时键自动附加到 `AILA_WORKER_ENV_PASSTHROUGH` |
-| `--model-id` | `qwen3` / `qwen3.5` / `qwen4exp` | 按后端选择默认值；可覆盖为 1–128 个 ASCII 模型名字符 |
+| `--model-id` | 由模型目录名推导（回退按后端） | 未在 CLI 或配置文件显式指定时，优先取模型目录的规范名（如 `Qwen4-35B-A3B-BNB-NF4`，跳过通用名并做字符清洗，YOLO26 子目录如 `n` 自动补前缀 `yolo26-n`），无效或混杂多模态时回退后端默认名；可覆盖为 1–128 个 ASCII 模型名字符（`A-Z a-z 0-9 . _ / -`） |
 | `--host` | `127.0.0.1` | 监听地址（非空且不含空白/控制字符，如 `0.0.0.0`） |
 | `--port` | 8080 | 1–65535，监听端口 |
 | `--cors-origin` | `*` | CORS `Access-Control-Allow-Origin` 响应头（`*`、指定 Origin，或 `none`/`off` 关闭）；支持持久化到 `restart_required.cors_origin` |
@@ -70,7 +70,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–262144 token |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
-| `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（`qwen4exp_nf4`） |
+| `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（支持 `--mtp` / `--no-mtp` / `--mtp=auto|on|off`，适用于 `qwen4exp_nf4`） |
 | `--mtp-max-context` | 32768 | MTP 追踪的最大上下文长度 |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
@@ -102,7 +102,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
 | `GET /health` | 公开健康探针（开启 `--api-key` 时仍无需鉴权，附带 `auth_required` 布尔标记）：早期 HTTP 绑定后模型加载期间返回 503（`status="initializing"`、`initializing=true`、`init_stage`、`init_detail`、`planned_modalities`）；全部就绪返回 200；停止或 Worker 故障返回 503，附 `modalities` 状态、请求、配置摘要、IPC 和连接计数 |
-| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/Align/TTS/YOLO）的 OpenAI 风格模型列表；LLM 条目包含 `vision` 布尔标记指示是否已启用视觉编码器（初始化期间返回 503 `server_initializing`） |
+| `GET /v1/models` | 返回当前已加载模型（LLM 及已配置的 ASR/Align/TTS/YOLO）的 OpenAI 风格模型列表；所有条目均携带 `id`、`backend`、`modality`、`vision`、`reasoning_effort_supported`、`reasoning_effort_levels`、`default_reasoning_effort` 元信息（媒体模型默认 `id` 亦由其目录名推导并去重，初始化期间返回 503 `server_initializing`） |
 | `POST /v1/chat/completions` | `application/json` 请求；完整 JSON 或 SSE 响应；加载含视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）或 DiffusionGemma NF4（未设置 `AILA_DG_RELEASE_VISION=1`）时支持 OpenAI 风格 `image_url` / `image`（`data:image/...;base64,...`）多模态对话（纯多模态模式未加载 LLM 时返回 503 `model_not_loaded`） |
 | `POST /v1/audio/transcriptions` | Whisper 兼容语音识别（支持 `multipart/form-data` `file` 或 JSON `audio_base64`，支持 `segment_sec` 与 `past_text_conditioning`，返回 `json`/`verbose_json`/`text`） |
 | `POST /v1/audio/alignments` | Qwen3-ForcedAligner 强制时间戳对齐（支持 `multipart/form-data` `file`+`text`+`language` 或 JSON `audio_base64`，返回字/词级毫秒 `start_ms`/`end_ms` 列表） |

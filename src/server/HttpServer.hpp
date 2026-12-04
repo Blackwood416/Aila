@@ -26,7 +26,10 @@ struct ServerOptions {
     std::string expectedBuildId;
     std::string modelId = "qwen3";
     std::string logLevel = "info";
+    // Active resolved backend (concrete backend name or "multimodal" for mixed media-only).
     std::string backend = "qwen3_nf4";
+    // Configured backend selection before "auto" resolution ("auto" or a concrete backend).
+    std::string configuredBackend = "auto";
     // Active resolved KV type ("bf16" or "int8"); the int8 layout must also be
     // selected inside the worker (AILA_KV_QUANT=1 + AILA_KV_QUANT_FORMAT=int8).
     std::string kvType = "bf16";
