@@ -111,6 +111,7 @@ enum class ToolPolicyMode {
 
 struct ChatTemplateOptions {
     std::optional<bool> enable_thinking;
+    std::optional<std::string> reasoning_effort;
     bool preserve_thinking = true;
     bool auto_disable_thinking_with_tools = false;
     // 0 means unlimited.
@@ -120,6 +121,18 @@ struct ChatTemplateOptions {
     std::string template_override_text;
     std::string template_override_path;
 };
+
+struct ReasoningEffortCapabilities {
+    bool supported = false;
+    std::vector<std::string> levels;
+    std::string default_level;
+    bool accepts_off_in_template = false;
+};
+
+ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::string& template_source);
+std::optional<std::string> resolve_template_reasoning_effort(
+    const ReasoningEffortCapabilities& caps,
+    const std::string& requested_effort);
 
 struct ChatRequest {
     std::vector<ChatMessage> messages;

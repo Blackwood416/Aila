@@ -790,6 +790,127 @@ void ExpectPrompt(const Tokenizer& tokenizer, const PreparedChat& prepared, cons
                              "\nActual prompt: " + Serialize(Json::Value(actual)));
 }
 
+void ReasoningEffortTierRouting(const Fixture& fixture) {
+    const std::string q4Tpl =
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- if enable_thinking is none -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- elif enable_thinking -%}"
+        "{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- else -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- endif -%}"
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}";
+
+    const std::string q38Tpl =
+        "{%- set reasoning_instructions = '' -%}"
+        "{%- if enable_thinking is undefined or enable_thinking is true -%}"
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}"
+        "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- if resolved_reasoning_effort == 'xhigh' -%}{%- set reasoning_instructions = 'XHIGH_MODE' -%}"
+        "{%- elif resolved_reasoning_effort == 'low' -%}{%- set reasoning_instructions = 'LOW_MODE' -%}{%- endif -%}"
+        "{%- endif -%}"
+        "{%- if reasoning_instructions -%}{{- '<|im_start|>system\\n' + reasoning_instructions + '<|im_end|>\\n' -}}{%- endif -%}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\\n\\n</think>\\n\\n' -}}{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}";
+
+    TempDirectory dir;
+    WriteTokenizer(dir.path / "q4", q4Tpl);
+    WriteTokenizer(dir.path / "q38", q38Tpl);
+    Tokenizer q4Tok, q38Tok;
+    Expect(q4Tok.load((dir.path / "q4").string()), "Could not load Qwen4 effort tokenizer");
+    Expect(q38Tok.load((dir.path / "q38").string()), "Could not load Qwen3.8 effort tokenizer");
+
+    auto q4Settings = Qwen4ExpSettings(fixture);
+    q4Settings.reasoningEffort = aila::chat::inspect_reasoning_effort_capabilities(q4Tok.chat_template());
+    Expect(q4Settings.reasoningEffort.supported && q4Settings.reasoningEffort.default_level == "high",
+           "Qwen4 effort capability detection mismatch");
+
+    auto body = Request();
+    body["reasoning_effort"] = "low";
+    auto prepared = PrepareChat(Serialize(body), q4Tok, q4Settings);
+    Expect(prepared.startsInReasoning, "Qwen4 reasoning_effort=low must open thinking");
+    ExpectPrompt(q4Tok, prepared,
+                 "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
+                 "Qwen4 reasoning_effort=low did not reach template");
+
+    body["reasoning_effort"] = "xhigh";
+    prepared = PrepareChat(Serialize(body), q4Tok, q4Settings);
+    ExpectPrompt(q4Tok, prepared,
+                 "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
+                 "Qwen4 reasoning_effort=xhigh did not reach template");
+
+    // OpenAI "medium" maps to Qwen4's "high" instead of raising in the template.
+    body["reasoning_effort"] = "medium";
+    prepared = PrepareChat(Serialize(body), q4Tok, q4Settings);
+    ExpectPrompt(q4Tok, prepared,
+                 "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
+                 "Qwen4 reasoning_effort=medium should map to high");
+
+    // Explicit enable_thinking=true with reasoning_effort=off is rejected cleanly with 400.
+    body = Request();
+    body["enable_thinking"] = true;
+    body["reasoning_effort"] = "off";
+    ExpectError([&] { PrepareChat(Serialize(body), q4Tok, q4Settings); }, 400, "invalid_parameter", "reasoning_effort");
+
+    // Explicit enable_thinking=false suppresses reasoning_effort without triggering template conflict.
+    body = Request();
+    body["enable_thinking"] = false;
+    body["reasoning_effort"] = "xhigh";
+    prepared = PrepareChat(Serialize(body), q4Tok, q4Settings);
+    Expect(!prepared.startsInReasoning, "enable_thinking=false must keep thinking off");
+    ExpectPrompt(q4Tok, prepared,
+                 "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                 "Qwen4 enable_thinking=false with effort must resolve cleanly to off");
+
+    // Qwen3.8 template: low / medium / high(->xhigh) / off
+    auto q38Settings = Qwen4ExpSettings(fixture);
+    q38Settings.reasoningEffort = aila::chat::inspect_reasoning_effort_capabilities(q38Tok.chat_template());
+    Expect(q38Settings.reasoningEffort.supported && q38Settings.reasoningEffort.default_level == "xhigh",
+           "Qwen3.8 effort capability detection mismatch");
+
+    body = Request();
+    body["reasoning_effort"] = "low";
+    prepared = PrepareChat(Serialize(body), q38Tok, q38Settings);
+    Expect(prepared.startsInReasoning, "Qwen3.8 reasoning_effort=low must open thinking");
+    ExpectPrompt(q38Tok, prepared,
+                 "<|im_start|>system\nLOW_MODE<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 "Qwen3.8 reasoning_effort=low did not inject LOW_MODE");
+
+    body["reasoning_effort"] = "medium";
+    prepared = PrepareChat(Serialize(body), q38Tok, q38Settings);
+    ExpectPrompt(q38Tok, prepared,
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 "Qwen3.8 reasoning_effort=medium should omit extra system instruction");
+
+    body["reasoning_effort"] = "high";
+    prepared = PrepareChat(Serialize(body), q38Tok, q38Settings);
+    ExpectPrompt(q38Tok, prepared,
+                 "<|im_start|>system\nXHIGH_MODE<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 "Qwen3.8 reasoning_effort=high should map to xhigh");
+
+    body["reasoning_effort"] = "off";
+    prepared = PrepareChat(Serialize(body), q38Tok, q38Settings);
+    Expect(!prepared.startsInReasoning, "Qwen3.8 reasoning_effort=off must disable thinking");
+    ExpectPrompt(q38Tok, prepared,
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                 "Qwen3.8 reasoning_effort=off prompt mismatch");
+}
+
 void HybridFallbackAndEos(const Fixture& fixture) {
     const auto settings = HybridSettings(fixture);
     Expect(fixture.settings.family == ModelFamily::Qwen3Dense, "Existing service settings no longer default to Qwen3");
@@ -1961,6 +2082,7 @@ int main() {
             {"Hybrid vision metadata and text-only boundary", [&] { HybridVisionTextBoundary(fixture); }},
             {"Hybrid limits and template failures", [&] { HybridLimitsAndTemplateFailures(fixture); }},
             {"Qwen4Exp trusted template and missing-template rejection", [&] { Qwen4ExpTemplateRequirement(fixture); }},
+            {"reasoning_effort tier detection, routing and conflict handling", [&] { ReasoningEffortTierRouting(fixture); }},
             {"nonstream and SSE schema", NonstreamAndSseSchema},
             {"fragmentation and reasoning channels", FragmentationAndReasoning},
             {"tool definitions and call choices", [&] { ToolDefinitionsAndChoice(fixture); }},

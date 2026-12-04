@@ -340,6 +340,10 @@ void parse_generation_options(simdjson::dom::object root_obj, ChatRequest& out) 
         out.generation_config.sampling_seed = static_cast<uint64_t>(seed);
         out.generation_config.use_fixed_seed = true;
     }
+    std::string reasoning_effort;
+    if (read_string(root_obj, "reasoning_effort", reasoning_effort) && !reasoning_effort.empty()) {
+        out.template_options.reasoning_effort = std::move(reasoning_effort);
+    }
 }
 
 bool parse_tool_choice(simdjson::dom::object root_obj, ChatRequest& out, std::string* error) {
@@ -433,6 +437,10 @@ void parse_template_kwargs(simdjson::dom::object root_obj, ChatRequest& out) {
         out.template_options.max_tool_response_chars = i;
     }
 
+    std::string reasoning_effort;
+    if (read_string(kwargs, "reasoning_effort", reasoning_effort) && !reasoning_effort.empty()) {
+        out.template_options.reasoning_effort = std::move(reasoning_effort);
+    }
     read_string(kwargs, "chat_template", out.template_options.template_override_text);
     read_string(kwargs, "chat_template_path", out.template_options.template_override_path);
 }

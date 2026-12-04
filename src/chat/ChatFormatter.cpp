@@ -4,8 +4,10 @@
 #include "utils/EnvUtils.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iterator>
+#include <unordered_set>
 
 namespace aila::chat {
 namespace {
@@ -33,7 +35,144 @@ std::string chatml_fallback_template() {
            "{%- endif -%}";
 }
 
+std::string to_lower_ascii(std::string value) {
+    for (char& ch : value) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return value;
+}
+
+bool is_known_effort_token(const std::string& value) {
+    return value == "off" || value == "none" || value == "minimal" ||
+           value == "low" || value == "medium" || value == "high" ||
+           value == "xhigh" || value == "max";
+}
+
 } // namespace
+
+ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::string& template_source) {
+    ReasoningEffortCapabilities caps;
+    if (template_source.find("reasoning_effort") == std::string::npos) {
+        return caps;
+    }
+
+    std::unordered_set<std::string> found;
+    // Scan quoted effort tokens inside tuples like `not in ('xhigh', 'high', 'low', 'off')`
+    // or `not in ('xhigh', 'medium', 'low')` near reasoning_effort checks.
+    size_t search_pos = 0;
+    while (true) {
+        const size_t hit = template_source.find("reasoning_effort", search_pos);
+        if (hit == std::string::npos) break;
+        const size_t window_end = std::min(template_source.size(), hit + 320);
+        const std::string_view window(template_source.data() + hit, window_end - hit);
+
+        const size_t in_pos = window.find(" in (");
+        if (in_pos != std::string_view::npos) {
+            const size_t close_pos = window.find(')', in_pos + 5);
+            if (close_pos != std::string_view::npos) {
+                const std::string_view tuple_sv = window.substr(in_pos + 5, close_pos - (in_pos + 5));
+                size_t i = 0;
+                while (i < tuple_sv.size()) {
+                    const char q = tuple_sv[i];
+                    if (q == '\'' || q == '"') {
+                        const size_t j = tuple_sv.find(q, i + 1);
+                        if (j == std::string_view::npos) break;
+                        const std::string tok = to_lower_ascii(std::string(tuple_sv.substr(i + 1, j - i - 1)));
+                        if (is_known_effort_token(tok)) {
+                            found.insert(tok);
+                        }
+                        i = j + 1;
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+        }
+
+        // Detect default level from `default('xhigh')` or `else 'high'`.
+        if (caps.default_level.empty()) {
+            const size_t def_pos = window.find("default(");
+            if (def_pos != std::string_view::npos) {
+                const size_t close_pos = window.find(')', def_pos + 8);
+                if (close_pos != std::string_view::npos) {
+                    const std::string_view arg = window.substr(def_pos + 8, close_pos - (def_pos + 8));
+                    for (char q : {'\'', '"'}) {
+                        const size_t s = arg.find(q);
+                        const size_t e = (s != std::string_view::npos) ? arg.find(q, s + 1) : std::string_view::npos;
+                        if (s != std::string_view::npos && e != std::string_view::npos) {
+                            const std::string tok = to_lower_ascii(std::string(arg.substr(s + 1, e - s - 1)));
+                            if (is_known_effort_token(tok) && tok != "off" && tok != "none") {
+                                caps.default_level = tok;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (caps.default_level.empty()) {
+            const size_t else_pos = window.find("else '");
+            if (else_pos != std::string_view::npos) {
+                const size_t end_q = window.find('\'', else_pos + 6);
+                if (end_q != std::string_view::npos) {
+                    const std::string tok = to_lower_ascii(std::string(window.substr(else_pos + 6, end_q - (else_pos + 6))));
+                    if (is_known_effort_token(tok) && tok != "off" && tok != "none") {
+                        caps.default_level = tok;
+                    }
+                }
+            }
+        }
+
+        search_pos = hit + 16;
+    }
+
+    if (found.count("off") || found.count("none")) {
+        caps.accepts_off_in_template = true;
+    }
+    static const char* const kOrderedLevels[] = {"minimal", "low", "medium", "high", "xhigh", "max"};
+    for (const char* lvl : kOrderedLevels) {
+        if (found.count(lvl)) {
+            caps.levels.emplace_back(lvl);
+        }
+    }
+    caps.supported = !caps.levels.empty();
+    if (caps.supported && caps.default_level.empty()) {
+        caps.default_level = caps.levels.back();
+    }
+    return caps;
+}
+
+std::optional<std::string> resolve_template_reasoning_effort(
+    const ReasoningEffortCapabilities& caps,
+    const std::string& requested_effort) {
+    const std::string req = to_lower_ascii(requested_effort);
+    if (req.empty() || req == "off" || req == "none") {
+        return std::nullopt;
+    }
+    if (!caps.supported || caps.levels.empty()) {
+        return std::nullopt;
+    }
+    auto has_level = [&](const char* candidate) {
+        return std::find(caps.levels.begin(), caps.levels.end(), candidate) != caps.levels.end();
+    };
+    if (std::find(caps.levels.begin(), caps.levels.end(), req) != caps.levels.end()) {
+        return req;
+    }
+    auto pick_first = [&](std::initializer_list<const char*> candidates) -> std::optional<std::string> {
+        for (const char* c : candidates) {
+            if (has_level(c)) return std::string(c);
+        }
+        return std::nullopt;
+    };
+    if (req == "minimal") return pick_first({"minimal", "low", "medium", "high", "xhigh", "max"});
+    if (req == "low")     return pick_first({"low", "minimal", "medium", "high", "xhigh", "max"});
+    if (req == "medium")  return pick_first({"medium", "high", "low", "xhigh", "max", "minimal"});
+    if (req == "high")    return pick_first({"high", "xhigh", "medium", "max", "low", "minimal"});
+    if (req == "xhigh")   return pick_first({"xhigh", "high", "max", "medium", "low", "minimal"});
+    if (req == "max")     return pick_first({"max", "xhigh", "high", "medium", "low", "minimal"});
+    if (!caps.default_level.empty()) return caps.default_level;
+    return std::nullopt;
+}
 
 bool ChatFormatter::render_text(const ChatFormatInput& input,
                                 bool add_generation_prompt,
@@ -105,6 +244,25 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
     if (source.empty()) {
         set_error(error_message, "selected chat template is empty");
         return false;
+    }
+
+    if (request_copy.template_options.reasoning_effort.has_value()) {
+        const std::string req_effort = to_lower_ascii(*request_copy.template_options.reasoning_effort);
+        if (req_effort.empty()) {
+            request_copy.template_options.reasoning_effort.reset();
+        } else if (req_effort == "off" || req_effort == "none") {
+            request_copy.template_options.enable_thinking = false;
+            request_copy.template_options.reasoning_effort.reset();
+        } else if (request_copy.template_options.enable_thinking.has_value() &&
+                   !*request_copy.template_options.enable_thinking) {
+            // Thinking is explicitly disabled (e.g. enable_thinking=false or thinking_budget=0);
+            // drop the effort level so strict templates (e.g. Qwen4) do not raise a conflict error.
+            request_copy.template_options.reasoning_effort.reset();
+        } else {
+            const auto caps = inspect_reasoning_effort_capabilities(source);
+            request_copy.template_options.reasoning_effort =
+                resolve_template_reasoning_effort(caps, req_effort);
+        }
     }
 
     ChatTemplateRenderInput render_input;

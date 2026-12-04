@@ -1,5 +1,6 @@
 #include "ChatTest.hpp"
 #include "chat/ChatFormatter.hpp"
+#include "chat/BuiltinTemplates.hpp"
 #include "chat/ChatSessionState.hpp"
 
 namespace aila::chat::test {
@@ -159,6 +160,100 @@ void run_chat_formatter_tests() {
     AILA_CHAT_EXPECT_TRUE(budget_rendered.text.find("<think>\n</think>") != std::string::npos);
     AILA_CHAT_EXPECT_TRUE(budget_rendered.text.rfind("<think>\n") !=
                           budget_rendered.text.size() - std::string("<think>\n").size());
+
+    // Reasoning effort capability detection & resolution across Qwen4, Qwen3.8, and plain templates.
+    const std::string qwen4_effort_tpl =
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- if enable_thinking is none -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- elif enable_thinking -%}"
+        "{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- else -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- endif -%}"
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}";
+
+    const std::string qwen38_effort_tpl =
+        "{%- set reasoning_instructions = '' -%}"
+        "{%- if enable_thinking is undefined or enable_thinking is true -%}"
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}"
+        "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- if resolved_reasoning_effort == 'xhigh' -%}{%- set reasoning_instructions = 'EFFORT:XHIGH' -%}"
+        "{%- elif resolved_reasoning_effort == 'low' -%}{%- set reasoning_instructions = 'EFFORT:LOW' -%}{%- endif -%}"
+        "{%- endif -%}"
+        "{%- if reasoning_instructions -%}{{- '<|im_start|>system\\n' + reasoning_instructions + '<|im_end|>\\n' -}}{%- endif -%}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\\n\\n</think>\\n\\n' -}}{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}";
+
+    const auto q4_caps = inspect_reasoning_effort_capabilities(qwen4_effort_tpl);
+    AILA_CHAT_EXPECT_TRUE(q4_caps.supported);
+    AILA_CHAT_EXPECT_TRUE(q4_caps.accepts_off_in_template);
+    AILA_CHAT_EXPECT_EQ(q4_caps.default_level, std::string("high"));
+    AILA_CHAT_EXPECT_EQ(q4_caps.levels.size(), size_t(3));
+    AILA_CHAT_EXPECT_EQ(q4_caps.levels[0], std::string("low"));
+    AILA_CHAT_EXPECT_EQ(q4_caps.levels[1], std::string("high"));
+    AILA_CHAT_EXPECT_EQ(q4_caps.levels[2], std::string("xhigh"));
+    AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(q4_caps, "medium").value_or(""), std::string("high"));
+    AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(q4_caps, "minimal").value_or(""), std::string("low"));
+    AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(q4_caps, "max").value_or(""), std::string("xhigh"));
+    AILA_CHAT_EXPECT_TRUE(!resolve_template_reasoning_effort(q4_caps, "off").has_value());
+
+    const auto q38_caps = inspect_reasoning_effort_capabilities(qwen38_effort_tpl);
+    AILA_CHAT_EXPECT_TRUE(q38_caps.supported);
+    AILA_CHAT_EXPECT_TRUE(!q38_caps.accepts_off_in_template);
+    AILA_CHAT_EXPECT_EQ(q38_caps.default_level, std::string("xhigh"));
+    AILA_CHAT_EXPECT_EQ(q38_caps.levels.size(), size_t(3));
+    AILA_CHAT_EXPECT_EQ(q38_caps.levels[0], std::string("low"));
+    AILA_CHAT_EXPECT_EQ(q38_caps.levels[1], std::string("medium"));
+    AILA_CHAT_EXPECT_EQ(q38_caps.levels[2], std::string("xhigh"));
+    AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(q38_caps, "high").value_or(""), std::string("xhigh"));
+    AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(q38_caps, "medium").value_or(""), std::string("medium"));
+
+    const auto plain_caps = inspect_reasoning_effort_capabilities(qwen35_fixed_chat_template());
+    AILA_CHAT_EXPECT_TRUE(!plain_caps.supported);
+    AILA_CHAT_EXPECT_TRUE(plain_caps.levels.empty());
+
+    // Render Qwen4 template across low / xhigh / medium(->high) / off / disabled-conflict-safe
+    auto render_effort = [&](const std::string& tpl, std::optional<bool> enable_thinking,
+                             std::optional<std::string> effort, int budget = -1) -> std::string {
+        ChatRequest r;
+        r.messages.push_back(budget_user);
+        r.template_options.enable_thinking = enable_thinking;
+        r.template_options.reasoning_effort = effort;
+        r.template_options.template_override_text = tpl;
+        r.generation_config.thinking_budget_tokens = budget;
+        ChatFormatInput in;
+        in.request = &r;
+        in.family = ModelFamily::Qwen4Exp;
+        in.tokenizer_chat_template = tpl;
+        ChatFormatTextResult out;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(formatter.render_text(in, true, out, &err));
+        return out.text;
+    };
+
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, true, "low").find("Reasoning effort is set to low.") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, true, "xhigh").find("Reasoning effort is set to xhigh.") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, true, "medium").find("Reasoning effort is set to high.") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, std::nullopt, "off").find("Reasoning effort is set to off.") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, false, "high").find("Reasoning effort is set to off.") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen4_effort_tpl, true, "xhigh", 0).find("Reasoning effort is set to off.") != std::string::npos);
+
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "low").find("EFFORT:LOW") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "medium").find("EFFORT:") == std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "high").find("EFFORT:XHIGH") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, std::nullopt).find("EFFORT:XHIGH") != std::string::npos);
+    AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, false, "xhigh").find("<think>\n\n</think>\n\n") != std::string::npos);
 }
 
 } // namespace aila::chat::test

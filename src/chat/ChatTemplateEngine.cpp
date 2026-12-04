@@ -203,6 +203,9 @@ bool ChatTemplateEngine::render(const ChatTemplateRenderInput& input,
 
         const auto& opts = input.request->template_options;
         ctx.set_val("enable_thinking", jinja::mk_val<jinja::value_bool>(opts.enable_thinking.value_or(true)));
+        if (opts.reasoning_effort.has_value() && !opts.reasoning_effort->empty()) {
+            ctx.set_val("reasoning_effort", mk_string(*opts.reasoning_effort));
+        }
         ctx.set_val("preserve_thinking", jinja::mk_val<jinja::value_bool>(opts.preserve_thinking));
         ctx.set_val("auto_disable_thinking_with_tools",
                     jinja::mk_val<jinja::value_bool>(opts.auto_disable_thinking_with_tools));

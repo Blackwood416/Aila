@@ -662,16 +662,19 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     // The PI coding agent (openai-completions) always sends store:false, which
     // this stateless server ignores. Storing a conversation is not supported,
     // so store:true is rejected rather than silently dropped. reasoning_effort
-    // only switches the template's enable_thinking channel; it is not a
-    // thinking-token budget.
+    // controls both the template's enable_thinking gate and (for checkpoints
+    // whose chat_template supports effort levels, e.g. Qwen4 / Qwen3.8) the
+    // template's reasoning_effort tier.
     if (root.isMember("store") && !root["store"].isNull() && Boolean(root["store"], "store")) {
         throw ApiError(400, "unsupported_parameter", "Server-side response storage is not supported", "store");
     }
+    std::string requestedEffort;
     if (root.isMember("reasoning_effort") && !root["reasoning_effort"].isNull()) {
         static const std::unordered_set<std::string> efforts = {
             "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"};
-        if (!efforts.count(String(root["reasoning_effort"], "reasoning_effort", false, 16))) {
-            Invalid("reasoning_effort", "Expected off, minimal, low, medium, high, xhigh or max");
+        requestedEffort = String(root["reasoning_effort"], "reasoning_effort", false, 16);
+        if (!efforts.count(requestedEffort)) {
+            Invalid("reasoning_effort", "Expected off, none, minimal, low, medium, high, xhigh or max");
         }
     }
     const auto requestedModel = String(root["model"], "model", false, 256);
@@ -735,13 +738,17 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         if (value.type() == Json::intValue && value.isInt64() && value.asInt64() == -1) continue;
         core.thinkingBudget = static_cast<uint32_t>(Unsigned(value, field, settings.maxNewTokens));
     }
-    bool thinking = root.isMember("enable_thinking") ? Boolean(root["enable_thinking"], "enable_thinking")
+    const bool explicitEnableThinking = root.isMember("enable_thinking");
+    bool thinking = explicitEnableThinking ? Boolean(root["enable_thinking"], "enable_thinking")
         : core.thinkingBudget && *core.thinkingBudget > 0;
+    const bool effortIsOff = (requestedEffort == "off" || requestedEffort == "none");
+    if (explicitEnableThinking && thinking && effortIsOff) {
+        Invalid("reasoning_effort", "Conflicting enable_thinking=true and reasoning_effort=" + requestedEffort);
+    }
     // An explicit request effort enables reasoning unless it is explicitly off,
     // matching the checkpoint template's enable_thinking gate.
-    if (!root.isMember("enable_thinking") && root.isMember("reasoning_effort") && !root["reasoning_effort"].isNull()) {
-        const auto effort = root["reasoning_effort"].asString();
-        thinking = effort != "off" && effort != "none";
+    if (!explicitEnableThinking && !requestedEffort.empty()) {
+        thinking = !effortIsOff;
     }
     if (core.thinkingBudget && *core.thinkingBudget == 0) thinking = false;
 
@@ -774,6 +781,9 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         message["content"] = std::move(content);
     }
     normalized["chat_template_kwargs"]["enable_thinking"] = thinking;
+    if (thinking && !requestedEffort.empty() && !effortIsOff) {
+        normalized["chat_template_kwargs"]["reasoning_effort"] = requestedEffort;
+    }
     std::string error;
     auto generationConfig = GenerationConfigFor(generation);
     if (core.thinkingBudget) generationConfig.thinking_budget_tokens = static_cast<int>(*core.thinkingBudget);

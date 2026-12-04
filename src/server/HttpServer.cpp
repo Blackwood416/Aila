@@ -372,6 +372,9 @@ public:
             hasVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
         }
         chat.allowVision = hasVision;
+        chat.reasoningEffort = tokenizer
+            ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
+            : chat::ReasoningEffortCapabilities{};
         maxNewTokensCeiling = newCeiling;
     }
 
@@ -902,6 +905,12 @@ public:
         const bool llmLoaded = static_cast<bool>(snapModel) || static_cast<bool>(snapDiffusion);
         value["modalities"]["llm"] = llmLoaded;
         value["modalities"]["vision"] = chat.allowVision;
+        value["reasoning_effort_supported"] = chat.reasoningEffort.supported;
+        value["reasoning_effort_levels"] = Json::Value(Json::arrayValue);
+        for (const auto& lvl : chat.reasoningEffort.levels) {
+            value["reasoning_effort_levels"].append(lvl);
+        }
+        value["default_reasoning_effort"] = chat.reasoningEffort.default_level;
         value["modalities"]["asr"] = static_cast<bool>(snapAsr);
         value["modalities"]["align"] = static_cast<bool>(snapAlign);
         value["modalities"]["tts"] = static_cast<bool>(snapTts);
@@ -2181,6 +2190,12 @@ int RunHttpServer(const ServerOptions& options,
             item["context_length"] = snap.chat.maxContextTokens;
             item["max_completion_tokens"] = snap.chat.maxNewTokens;
             item["vision"] = snap.chat.allowVision;
+            item["reasoning_effort_supported"] = snap.chat.reasoningEffort.supported;
+            item["reasoning_effort_levels"] = Json::Value(Json::arrayValue);
+            for (const auto& lvl : snap.chat.reasoningEffort.levels) {
+                item["reasoning_effort_levels"].append(lvl);
+            }
+            item["default_reasoning_effort"] = snap.chat.reasoningEffort.default_level;
             value["data"].append(std::move(item));
         }
         if (service->asrWorker) {

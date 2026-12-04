@@ -13,6 +13,7 @@
   const DEFAULT_SETTINGS = {
     systemPrompt: '',
     enableThinking: true,
+    reasoningEffort: '',
     maxThinkingTokens: 0,
     temperature: 0.6,
     topP: 0.95,
@@ -53,6 +54,9 @@
       authRequired: false,
       status: 'connecting',
       activeRequests: 0,
+      reasoningEffortSupported: false,
+      reasoningEffortLevels: [],
+      defaultReasoningEffort: '',
     },
     apiKey: '',
     authPromptDismissed: false,
@@ -387,6 +391,43 @@
     state.settings.topK = Math.max(0, Math.round(Number(state.settings.topK) || 0));
     state.settings.maxThinkingTokens = Math.max(0, Math.round(Number(state.settings.maxThinkingTokens) || 0));
     state.settings.repetitionPenalty = Math.min(2, Math.max(0.5, Number(state.settings.repetitionPenalty) || 1));
+    if (typeof state.settings.reasoningEffort !== 'string') state.settings.reasoningEffort = '';
+    const levels = Array.isArray(state.server.reasoningEffortLevels) ? state.server.reasoningEffortLevels : [];
+    if (state.settings.reasoningEffort && levels.length && !levels.includes(state.settings.reasoningEffort)) {
+      state.settings.reasoningEffort = '';
+    }
+  }
+
+  function syncReasoningEffortControl() {
+    const field = $('field-reasoning-effort');
+    const sel = $('param-reasoning-effort');
+    if (!field || !sel) return;
+    const supported = Boolean(state.server.reasoningEffortSupported) &&
+      Array.isArray(state.server.reasoningEffortLevels) &&
+      state.server.reasoningEffortLevels.length > 0;
+    field.classList.toggle('hidden', !supported);
+    if (!supported) return;
+    const levels = state.server.reasoningEffortLevels;
+    const defLvl = state.server.defaultReasoningEffort || levels[levels.length - 1] || 'high';
+    const optKey = levels.join(',') + '|' + defLvl + '|' + ((window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en');
+    if (sel._optKey !== optKey) {
+      sel._optKey = optKey;
+      sel.innerHTML = '';
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = t('reasoningEffortDefault', { level: defLvl });
+      sel.appendChild(defOpt);
+      for (const lvl of levels) {
+        const opt = document.createElement('option');
+        opt.value = lvl;
+        opt.textContent = lvl;
+        sel.appendChild(opt);
+      }
+    }
+    sel.disabled = !Boolean(state.settings.enableThinking);
+    if (document.activeElement !== sel) {
+      sel.value = state.settings.reasoningEffort || '';
+    }
   }
 
   function syncSettingsInputs() {
@@ -394,6 +435,7 @@
     const active = document.activeElement;
     if (active !== $('param-system')) $('param-system').value = state.settings.systemPrompt || '';
     $('param-thinking').checked = Boolean(state.settings.enableThinking);
+    syncReasoningEffortControl();
     if (active !== $('param-thinking-budget')) $('param-thinking-budget').value = state.settings.maxThinkingTokens;
     $('param-max-tokens').max = String(state.server.maxCompletionTokens);
     if (active !== $('param-max-tokens')) $('param-max-tokens').value = state.settings.maxTokens;
@@ -412,6 +454,9 @@
   function readSettingsFromInputs() {
     state.settings.systemPrompt = $('param-system').value;
     state.settings.enableThinking = $('param-thinking').checked;
+    if ($('param-reasoning-effort')) {
+      state.settings.reasoningEffort = $('param-reasoning-effort').value || '';
+    }
     state.settings.maxThinkingTokens = Number($('param-thinking-budget').value);
     state.settings.maxTokens = Number($('param-max-tokens').value);
     state.settings.temperature = Number($('param-temperature').value);
@@ -421,6 +466,7 @@
     clampSettings();
     $('val-temperature').textContent = state.settings.temperature.toFixed(2);
     $('val-top-p').textContent = state.settings.topP.toFixed(2);
+    syncReasoningEffortControl();
     saveState();
     updateModelUi();
     if (!$('api-modal').classList.contains('hidden')) renderApiModal();
@@ -1318,6 +1364,9 @@
     if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
       payload.max_thinking_tokens = state.settings.maxThinkingTokens;
     }
+    if (state.settings.enableThinking && state.server.reasoningEffortSupported && state.settings.reasoningEffort) {
+      payload.reasoning_effort = state.settings.reasoningEffort;
+    }
     return payload;
   }
 
@@ -2119,6 +2168,16 @@
       state.server.activeRequests = Number(data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
       state.server.authRequired = Boolean(data.auth_required);
+      if (data.reasoning_effort_supported !== undefined) {
+        state.server.reasoningEffortSupported = Boolean(data.reasoning_effort_supported);
+      }
+      if (Array.isArray(data.reasoning_effort_levels)) {
+        state.server.reasoningEffortLevels = data.reasoning_effort_levels.map(String);
+      }
+      if (typeof data.default_reasoning_effort === 'string') {
+        state.server.defaultReasoningEffort = data.default_reasoning_effort;
+      }
+      syncReasoningEffortControl();
       updateAuthUi();
       if (window.AilaExtras) window.AilaExtras.onHealthUpdate(data);
       if (!state.initUi.restarting) {
@@ -2603,6 +2662,9 @@
     if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
       commonBody.max_thinking_tokens = state.settings.maxThinkingTokens;
     }
+    if (state.settings.enableThinking && state.server.reasoningEffortSupported && state.settings.reasoningEffort) {
+      commonBody.reasoning_effort = state.settings.reasoningEffort;
+    }
 
     const nonStreamJson = JSON.stringify({ ...commonBody, stream: false }, null, 2);
     const streamJson = JSON.stringify({ ...commonBody, stream: true, stream_options: { include_usage: true } }, null, 2);
@@ -2631,6 +2693,9 @@
     };
     if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
       pyExtra.max_thinking_tokens = state.settings.maxThinkingTokens;
+    }
+    if (state.settings.enableThinking && state.server.reasoningEffortSupported && state.settings.reasoningEffort) {
+      pyExtra.reasoning_effort = state.settings.reasoningEffort;
     }
 
     const pyCode =
@@ -3375,8 +3440,9 @@
       sendMessage();
     });
 
-    for (const id of ['param-system', 'param-thinking', 'param-thinking-budget', 'param-max-tokens',
+    for (const id of ['param-system', 'param-thinking', 'param-reasoning-effort', 'param-thinking-budget', 'param-max-tokens',
       'param-temperature', 'param-top-p', 'param-top-k', 'param-rep-penalty']) {
+      if (!$(id)) continue;
       $(id).addEventListener('input', readSettingsFromInputs);
       $(id).addEventListener('change', readSettingsFromInputs);
     }

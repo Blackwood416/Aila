@@ -39,6 +39,7 @@ struct ChatSettings {
     double defaultTemperature = 0.6;
     ModelFamily family = ModelFamily::Qwen3Dense;
     bool allowVision = false;
+    chat::ReasoningEffortCapabilities reasoningEffort;
 };
 
 struct ChatVisionImage {
