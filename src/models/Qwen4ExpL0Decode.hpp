@@ -9,13 +9,14 @@
 
 struct Qwen4ExpL0DecodePlan {
     static constexpr int kMaxLayers = 48;
-    static constexpr int kMaxTopK = 16;
+    static constexpr int kMaxTopK = 32;
 
     aurex::Context* actx = nullptr;
     uint64_t session_id = 0;
     uint64_t runtime_gen = 0;
     uint64_t topology_gen = 0;
     int session_capacity = 0;
+    int rows = 1;
     bool lm_head_q8 = false;
     bool compiled = false;
 
@@ -26,6 +27,8 @@ struct Qwen4ExpL0DecodePlan {
     const void* logits_ptr = nullptr;
     const void* x_host_ptr = nullptr;
     const void* cpu_out_host_ptr = nullptr;
+    const void* verify_down_ptr = nullptr;
+    const void* linear_inputs_ptr = nullptr;
 
     // Single-queue architecture on actx->ze_compute_queue() (zero cross-queue WDDM context switches).
     // Active strictly in dense full-attention phase (cached_len <= 2051, BF16 resident KV) where all

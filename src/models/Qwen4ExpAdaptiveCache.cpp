@@ -395,6 +395,14 @@ std::vector<uint8_t*> Qwen4ExpAdaptiveCache::InitializeResidency(
             const float rank_prior = static_cast<float>(kDefaultHotExpertsPerLayer - r) * 0.001f;
             for (int l=0;l<48;++l) add(l,kQwen4ExpDefaultHotExperts[l][r],false,rank_prior);
         }
+    } else if (config_.num_layers==40 && config_.num_experts_per_layer==256) {
+        for (int idx=0;idx<kDefaultHotExperts35BGlobalCount && slot<num_slots_;++idx) {
+            const uint16_t key = kQwen4Exp35BDefaultHotKeys[idx];
+            const float rank_prior =
+                static_cast<float>(kDefaultHotExperts35BGlobalCount - idx) *
+                (0.072f / static_cast<float>(kDefaultHotExperts35BGlobalCount));
+            add(key / 256, key % 256, false, rank_prior);
+        }
     }
     // Enumerate each key exactly once. Skipping a hot expert must not load the
     // next non-hot expert twice (the previous current_expert loop did so).

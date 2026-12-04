@@ -54,7 +54,7 @@ Qwen4ExpBnb4Backend::Qwen4ExpBnb4Backend()
 
 Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
     if (context_) (void)context_->drain_noexcept();
-    l0_decode_plan_.reset();
+    for (auto& p : l0_decode_plans_) p.reset();
     if (context_ && xmx_scratch_.impl) ops::moe_expert_xmx_scratch_destroy(*context_, xmx_scratch_);
     if (context_) {
         for (int b = 0; b < 2; ++b) {
@@ -1199,8 +1199,8 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         ctx.alloc_host(n_layers * 8 * 16 * sizeof(aurex::MoeNf4NestedSlotDesc)));
     esimd_moe_ranks_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 8 * 16 * sizeof(int)));
     esimd_moe_tokens_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 8 * 16 * sizeof(int)));
-    esimd_moe_r2r_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 16 * sizeof(int)));
-    esimd_moe_weights_host_ = static_cast<float*>(ctx.alloc_host(n_layers * 16 * sizeof(float)));
+    esimd_moe_r2r_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 4 * 16 * sizeof(int)));
+    esimd_moe_weights_host_ = static_cast<float*>(ctx.alloc_host(n_layers * 4 * 16 * sizeof(float)));
     embed_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * sizeof(int)));
     if (embed_host_.valid()) {
         embed_host_rows_ = static_cast<uint8_t*>(ctx.alloc_host(static_cast<size_t>(cap) * hidden_size_ * sizeof(bf16)));

@@ -595,8 +595,13 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
     }
-    if (count == 1 && lastTokenOnly && TryForwardL0Decode(ctx, session, tokenIdsDevice, options)) {
+    if (count == 1 && lastTokenOnly && TryForwardL0Decode(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
+        return lastTokenLogits_;
+    }
+    if (count >= 2 && count <= 4 && !lastTokenOnly && options.decode_verification &&
+        TryForwardL0Decode(ctx, session, tokenIdsDevice, options, count)) {
+        consecutive_b1_decode_steps_ = 0;
         return lastTokenLogits_;
     }
     last_forward_was_l0_ = false;

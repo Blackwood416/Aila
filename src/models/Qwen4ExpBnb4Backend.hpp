@@ -703,11 +703,11 @@ private:
     void (*resident_probe_)(void*,Qwen4ExpBnb4Backend&,int) = nullptr;
     sycl::event RunResidentDecode(Context& ctx, int layer, bool fuse_shared, int count,
                                   bool verify_rows = false);
-    bool BuildL0DecodePlan(Context& ctx, Session& session);
+    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
-                            const ForwardOptions& options);
+                            const ForwardOptions& options, int count = 1);
 
-    std::unique_ptr<Qwen4ExpL0DecodePlan> l0_decode_plan_;
+    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     bool last_forward_was_l0_ = false;
     int consecutive_b1_decode_steps_ = 0;
 
