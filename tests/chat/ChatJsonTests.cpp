@@ -88,6 +88,22 @@ void run_chat_json_tests() {
     AILA_CHAT_EXPECT_EQ(req.generation_config.thinking_budget_tokens, 16);
 
     AILA_CHAT_EXPECT_TRUE(parse_chat_request_json(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":65536})",
+        GenerationConfig{},
+        req,
+        &error));
+    AILA_CHAT_EXPECT_EQ(req.generation_config.max_new_tokens, 65536);
+
+    GenerationConfig auto_defaults;
+    auto_defaults.max_new_tokens = 0;
+    AILA_CHAT_EXPECT_TRUE(parse_chat_request_json(
+        R"({"messages":[{"role":"user","content":"hi"}]})",
+        auto_defaults,
+        req,
+        &error));
+    AILA_CHAT_EXPECT_EQ(req.generation_config.max_new_tokens, 0);
+
+    AILA_CHAT_EXPECT_TRUE(parse_chat_request_json(
         R"({"messages":[{"role":"user","content":"hi"}],"tool_policy":"warn"})",
         GenerationConfig{},
         req,

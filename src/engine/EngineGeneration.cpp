@@ -806,7 +806,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             set_error(EngineErrorCode::ContextOverflow, "Prompt exceeds context window");
             return "";
         }
-        int max_new_tokens = std::min(gen_config.max_new_tokens, available_decode_tokens);
+        int max_new_tokens = (gen_config.max_new_tokens > 0)
+            ? std::min(gen_config.max_new_tokens, available_decode_tokens)
+            : available_decode_tokens;
 
         if (model_spec_.family == ModelFamily::DiffusionGemma) {
             if (total_audio_tokens > 0) {
@@ -1014,7 +1016,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         }
 
         std::vector<int> generated_token_ids;
-        generated_token_ids.reserve(static_cast<size_t>(max_new_tokens));
+        generated_token_ids.reserve(static_cast<size_t>(std::min(max_new_tokens, 4096)));
 
         if (gen_config.do_sample && gen_config.use_fixed_seed) {
             ops::set_sampling_seed(tuned_cfg.sampling_seed);

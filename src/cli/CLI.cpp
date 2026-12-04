@@ -8,6 +8,7 @@
 #include <sstream>
 #include <cstring>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -86,6 +87,21 @@ void setup_console_utf8(bool interactive_terminal) {
 #else
 void setup_console_utf8(bool /*interactive_terminal*/) {}
 #endif
+
+bool parse_max_new_tokens_value(const std::string& raw, int& out_value) {
+    if (raw == "auto") {
+        out_value = 0;
+        return true;
+    }
+    if (raw.empty()) return false;
+    uint64_t parsed = 0;
+    const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+    if (res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || parsed > 262144ULL) {
+        return false;
+    }
+    out_value = static_cast<int>(parsed);
+    return true;
+}
 
 } // namespace
 
@@ -208,7 +224,8 @@ Options:
   --sample                 Use sampling (default)
   --stream                 Force streaming output
   --no-stream              Force non-streaming output
-  --max-tokens <N>         Maximum new tokens (default: 1024)
+  --max-new-tokens <N|auto> Maximum new tokens: 0/auto (= remaining context) or 1..262144 (default: auto)
+  --max-tokens <N|auto>    Alias for --max-new-tokens
   --thinking-budget <N>    Thinking token budget: -1=off, 0=no-think, >0 cap
   --snapshot-policy <P>    none or reusable_prefix (default: reusable_prefix)
   --decode-chunk <N>       Decode chunk size (default: 12)
@@ -262,6 +279,7 @@ Options:
 Environment Variables:
   AILA_MODEL_DIR           Default model directory
   AILA_MAX_SEQ_LEN         Default max sequence length
+  AILA_MAX_NEW_TOKENS      Default max new tokens (0/auto or 1..262144, default: auto)
   AILA_LOG_LEVEL           Default log level (debug/info/warning/error, default: info)
   AILA_STREAM_OUTPUT       Force stream mode (0/1)
   AILA_DECODE_CHUNK_SIZE   Default decode chunk size
@@ -286,6 +304,7 @@ Interactive Commands:
   /decode_chunk <N>        Set decode chunk size
   /stream_chunk <N>        Set stream chunk size
   /thinking_budget <N|off> Set thinking budget (-1/off disables, 0=no-think)
+  /max_new_tokens <N|auto> Set max new tokens (0/auto = remaining context, or 1..262144)
   /log_level <level>       Set log level (debug/info/warning/error)
   /config                  Show current configuration
 )" << std::flush;
@@ -304,6 +323,15 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
     opts.model_dir = aila::env::read_string("AILA_MODEL_DIR", "");
     opts.lora_dir = aila::env::read_string("AILA_LORA_DIR", "");
     opts.max_seq_len = aila::env::read_int("AILA_MAX_SEQ_LEN", 4096);
+    {
+        const std::string max_new_env = aila::env::read_string("AILA_MAX_NEW_TOKENS", "");
+        if (!max_new_env.empty()) {
+            int parsed = 0;
+            if (parse_max_new_tokens_value(max_new_env, parsed)) {
+                opts.max_new_tokens = parsed;
+            }
+        }
+    }
     opts.decode_chunk_size = aila::env::read_int("AILA_DECODE_CHUNK_SIZE", 12);
     opts.stream_chunk_size = aila::env::read_int("AILA_STREAM_CHUNK_SIZE", 4);
     opts.thinking_budget_tokens = aila::env::read_int("AILA_THINKING_BUDGET", -1);
@@ -385,8 +413,25 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
             opts.explicit_stream = true;
             continue;
         }
-        if (arg == "--max-tokens" && i + 1 < argc) {
-            opts.max_new_tokens = std::atoi(argv[++i]);
+        if (arg == "--max-new-tokens" || arg == "--max-tokens") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: " << arg << " requires a value (0/auto or 1..262144)" << std::endl;
+                return false;
+            }
+            if (!parse_max_new_tokens_value(argv[++i], opts.max_new_tokens)) {
+                std::cerr << "Error: " << arg << " must be 'auto', 0, or an integer in 1..262144" << std::endl;
+                return false;
+            }
+            continue;
+        }
+        if (arg.rfind("--max-new-tokens=", 0) == 0 || arg.rfind("--max-tokens=", 0) == 0) {
+            const size_t eq = arg.find('=');
+            const std::string flag_name = arg.substr(0, eq);
+            const std::string val = arg.substr(eq + 1);
+            if (!parse_max_new_tokens_value(val, opts.max_new_tokens)) {
+                std::cerr << "Error: " << flag_name << " must be 'auto', 0, or an integer in 1..262144" << std::endl;
+                return false;
+            }
             continue;
         }
         if (arg == "--snapshot-policy" && i + 1 < argc) {
@@ -1024,6 +1069,24 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
         return true;
     });
 
+    auto set_max_new_tokens = [&](const std::string& args) {
+        const std::string v = trim(args);
+        int parsed = 0;
+        if (!parse_max_new_tokens_value(v, parsed)) {
+            std::cout << "[Config] Usage: /max_new_tokens <auto|0|1..262144>" << std::endl;
+            return true;
+        }
+        gen_config.max_new_tokens = parsed;
+        if (parsed == 0) {
+            std::cout << "[Config] max_new_tokens=auto (up to remaining context)" << std::endl;
+        } else {
+            std::cout << "[Config] max_new_tokens=" << gen_config.max_new_tokens << std::endl;
+        }
+        return true;
+    };
+    registry.register_command("/max_new_tokens", "Set max new tokens (0/auto or 1..262144)", set_max_new_tokens);
+    registry.register_command("/max_tokens", "Alias for /max_new_tokens", set_max_new_tokens);
+
     registry.register_command("/config", "Show current configuration", [&, engine](const std::string&) {
         std::cout << "\n[Configuration]" << std::endl;
         std::cout << "  do_sample:          " << (gen_config.do_sample ? "true" : "false") << std::endl;
@@ -1032,7 +1095,12 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
         std::cout << "  top_p:              " << gen_config.top_p << std::endl;
         std::cout << "  fixed_seed:         " << (gen_config.use_fixed_seed ? "true" : "false") << std::endl;
         std::cout << "  sampling_seed:      " << gen_config.sampling_seed << std::endl;
-        std::cout << "  max_new_tokens:     " << gen_config.max_new_tokens << std::endl;
+        std::cout << "  max_new_tokens:     ";
+        if (gen_config.max_new_tokens <= 0) {
+            std::cout << "auto (up to remaining context)" << std::endl;
+        } else {
+            std::cout << gen_config.max_new_tokens << std::endl;
+        }
         std::cout << "  decode_chunk_size:  " << gen_config.decode_chunk_size << std::endl;
         std::cout << "  stream_chunk_size:  " << gen_config.stream_chunk_size << std::endl;
         std::cout << "  thinking_budget:    " << gen_config.thinking_budget_tokens << std::endl;

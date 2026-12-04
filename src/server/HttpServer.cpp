@@ -320,7 +320,7 @@ public:
         chat.maxContextTokens = this->options.contextTokens;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(this->options.prefillChunkSize, chat.maxPromptTokens);
-        chat.maxBodyBytes = this->options.maxBodyBytes;
+        chat.maxBodyBytes = EffectiveMaxBodyBytes(this->options.maxBodyBytes, chat.maxContextTokens);
         chat.maxNewTokens = EffectiveMaxNewTokens(this->options.maxNewTokens, this->maxNewTokensCeiling);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(this->options.maxOutputBytes, chat.maxNewTokens);
         chat.defaultTemperature = this->options.defaultTemperature;
@@ -380,6 +380,7 @@ public:
             options.maxNewTokens = maxNewTokensCeiling;
         }
         chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
+        chat.maxBodyBytes = EffectiveMaxBodyBytes(options.maxBodyBytes, chat.maxContextTokens);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
     }
 
@@ -394,6 +395,7 @@ public:
             options.maxNewTokens = maxNewTokensCeiling;
         }
         chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
+        chat.maxBodyBytes = EffectiveMaxBodyBytes(options.maxBodyBytes, chat.maxContextTokens);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
     }
 
@@ -712,7 +714,9 @@ public:
         if (!request->getHeader("content-encoding").empty() && request->getHeader("content-encoding") != "identity")
             throw ApiError(415, "unsupported_content_encoding", "Compressed request bodies are not supported");
         const auto snap = SnapshotConfig();
-        const size_t bodyLimit = snap.chat.allowVision ? (32ULL * 1024ULL * 1024ULL) : snap.options.maxBodyBytes;
+        const size_t bodyLimit = snap.chat.allowVision
+            ? std::max<size_t>(64ULL * 1024ULL * 1024ULL, snap.chat.maxBodyBytes)
+            : snap.chat.maxBodyBytes;
         if (request->body().size() > bodyLimit)
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
@@ -943,6 +947,7 @@ public:
         value["prefill_chunk_size"] = chat.prefillChunkSize;
         value["default_temperature"] = chat.defaultTemperature;
         value["max_body_bytes"] = Json::UInt64(chat.maxBodyBytes);
+        value["configured_max_body_bytes"] = Json::UInt64(options.maxBodyBytes);
         value["max_output_bytes"] = Json::UInt64(chat.maxOutputBytes);
         value["configured_max_output_bytes"] = Json::UInt64(options.maxOutputBytes);
         value["request_timeout_ms"] = Json::Int64(options.requestTimeout.count());
@@ -2280,8 +2285,8 @@ int RunHttpServer(const ServerOptions& options,
     SyncLogLevelsToRuntime(initialLogLevel);
     app.disableSigtermHandling();
     app.enableGzip(false).enableBrotli(false).enableRequestStream(false);
-    constexpr size_t kMediaMaxBodyBytes = 32 * 1024 * 1024;
-    app.setClientMaxBodySize(kMediaMaxBodyBytes).setClientMaxMemoryBodySize(kMediaMaxBodyBytes);
+    constexpr size_t kTransportMaxBodyBytes = 64 * 1024 * 1024;
+    app.setClientMaxBodySize(kTransportMaxBodyBytes).setClientMaxMemoryBodySize(kTransportMaxBodyBytes);
     app.setMaxConnectionNum(MaxConnections).setMaxConnectionNumPerIP(MaxConnections);
     app.setIdleConnectionTimeout(static_cast<size_t>(std::max<int64_t>(options.requestTimeout.count() / 1000 + 10, 610)));
     app.setAfterAcceptSockOptCallback([service](int descriptor) { service->SocketOptions(descriptor); });

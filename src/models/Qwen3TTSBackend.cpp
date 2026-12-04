@@ -964,6 +964,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     if (tts_gen.repetition_penalty == 1.0f) {
         tts_gen.repetition_penalty = 1.1f;
     }
+    if (tts_gen.max_new_tokens <= 0) {
+        tts_gen.max_new_tokens = 1024;
+    }
 
     // Track generated CB0 tokens for repetition penalty
     std::vector<int> generated_cb0_tokens;

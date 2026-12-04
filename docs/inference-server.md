@@ -80,7 +80,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
 | `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..262144`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
-| `--max-body-bytes` | 65536 | 聊天请求体与渲染后 prompt 的应用层字节上限（可配置至 4 MiB）；Drogon 框架层对所有请求（含媒体路由）的请求体/内存上限为 32 MiB |
+| `--max-body-bytes` | `auto` (`0`) | 聊天请求体与渲染后 prompt 的应用层字节上限：`0` / `auto` 按当前上下文自动缩放（`[2 MiB, 32 MiB]`，4K–32K 为 2 MiB，64K 为 4 MiB，128K 为 8 MiB，256K 为 16 MiB），或显式指定 `65536..33554432`（32 MiB）；Drogon 框架层对所有请求（含视觉与媒体路由）的请求体/内存上限为 64 MiB |
 | `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 64 MiB]`），或显式指定 `4096..67108864`（64 MiB）；预留 2048 字节错误收尾 |
 | `--stream-buffer-bytes` | 65536 | 32768–1048576，Trantor 待写数据门限 |
 | `--stream-stall-ms` | 5000 | 100–60000，持续无法接纳下一帧的时间 |
@@ -219,7 +219,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 `pendingWriteBytes()` 对 memory/async 节点求和；遇到未支持的 TLS、文件、同步流节点返回 SIZE_MAX，由服务关闭连接。它不把 bytesSent 当作客户端消费确认。Channel 补丁处理同批事件中读回调先禁用写入的情况，避免继续调用陈旧的写就绪回调；有效写事件仍正常分发。构建另使用保留原始输出字节的 `/showIncludes` 探针，修正本机 CMake/MSVC 输出编码导致的头文件依赖丢失；脚本检查 Ninja 依赖有效。
 
-聊天请求体与渲染后 prompt 的默认应用层上限为 64 KiB（`--max-body-bytes` 可配至 4 MiB）；Drogon 框架层的请求体与内存上限为 32 MiB（媒体路由 `/v1/audio/*`、`/v1/vision/detections` 受此上限约束），连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
+聊天请求体与渲染后 prompt 的应用层上限默认按上下文自动缩放（`--max-body-bytes` 默认 `0`/`auto`，在 2 MiB–32 MiB 间随上下文线性扩展，256K 上下文自动为 16 MiB，也可显式配置 `65536..33554432`）；Drogon 框架层的请求体与内存上限为 64 MiB（视觉请求与媒体路由 `/v1/audio/*`、`/v1/vision/detections` 受此上限约束），连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
 
 远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
 

@@ -2385,6 +2385,7 @@
     const actRr = (cfg.active && cfg.active.restart_required) || {};
     const savRr = (cfg.saved && cfg.saved.restart_required) || actRr;
     const ceiling = (cfg.limits && cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling || 1024;
+    const bodyBytesCeiling = (cfg.limits && cfg.limits.max_body_bytes_ceiling) || 33554432;
     const outputBytesCeiling = (cfg.limits && cfg.limits.max_output_bytes_ceiling) || 67108864;
 
     $('config-path-line').textContent = t('configPathFmt', {
@@ -2402,7 +2403,7 @@
       cfgInputField('immediate', 'log_level', 'select', 'cfgLogLevel', t('cfgLogLevelHint'), actImm.log_level || 'info', savImm.log_level || 'info', { options: ['verbose', 'debug', 'info', 'warning', 'error'] }) +
       cfgInputField('immediate', 'default_temperature', 'float', 'cfgDefaultTemp', t('cfgDefaultTempHint'), actImm.default_temperature, savImm.default_temperature, { min: 0, max: 2, step: 0.05 }) +
       cfgInputField('immediate', 'max_new_tokens', 'int', 'cfgMaxNewTokens', t('cfgMaxNewTokensHint', { ceiling }), actImm.max_new_tokens, savImm.max_new_tokens, { min: 0, max: ceiling, step: 1 }) +
-      cfgInputField('immediate', 'max_body_bytes', 'int', 'cfgMaxBodyBytes', t('cfgMaxBodyBytesHint'), actImm.max_body_bytes, savImm.max_body_bytes, { min: 65536, max: 4194304, step: 1024 }) +
+      cfgInputField('immediate', 'max_body_bytes', 'int', 'cfgMaxBodyBytes', t('cfgMaxBodyBytesHint'), actImm.max_body_bytes, savImm.max_body_bytes, { min: 0, max: bodyBytesCeiling, step: 1024 }) +
       cfgInputField('immediate', 'max_output_bytes', 'int', 'cfgMaxOutputBytes', t('cfgMaxOutputBytesHint'), actImm.max_output_bytes, savImm.max_output_bytes, { min: 0, max: outputBytesCeiling, step: 1024 }) +
       cfgInputField('immediate', 'request_timeout_ms', 'int', 'cfgRequestTimeoutMs', t('cfgRequestTimeoutMsHint'), actImm.request_timeout_ms, savImm.request_timeout_ms, { min: 1000, max: 600000, step: 1000 }) +
       cfgInputField('immediate', 'stream_stall_ms', 'int', 'cfgStreamStallMs', t('cfgStreamStallMsHint'), actImm.stream_stall_ms, savImm.stream_stall_ms, { min: 100, max: 60000, step: 100 }) +

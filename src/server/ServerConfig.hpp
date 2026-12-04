@@ -23,7 +23,8 @@ struct ImmediateConfig {
     double defaultTemperature = 0.6;
     // 0 means auto (dynamically track effective context - 1).
     uint32_t maxNewTokens = 0;
-    uint64_t maxBodyBytes = 65536;
+    // 0 means auto (scale with effective context within [2 MiB, 32 MiB]).
+    uint64_t maxBodyBytes = 0;
     // 0 means auto (scale with effective max_new_tokens within [256 KiB, 64 MiB]).
     uint64_t maxOutputBytes = 0;
     uint64_t requestTimeoutMs = 120000;
@@ -164,6 +165,7 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);
 uint32_t EffectiveMaxNewTokens(uint32_t configured, uint32_t ceiling) noexcept;
+size_t EffectiveMaxBodyBytes(uint64_t configured, uint32_t maxContextTokens) noexcept;
 size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewTokens) noexcept;
 void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat,
                           uint32_t maxNewTokensCeiling = 0);

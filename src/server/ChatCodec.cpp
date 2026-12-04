@@ -26,14 +26,15 @@ namespace {
 namespace wire = ipc::v2;
 
 // Absolute protocol-floor ceiling for a request body and its rendered prompt.
-// The per-request limit is ChatSettings::maxBodyBytes, which the server CLI may
-// raise from the 64 KiB floor up to this ceiling.
-constexpr size_t kProtocolMaxBodyBytes = 4 * 1024 * 1024;
-constexpr size_t kMaxVisionBodyBytes = 32 * 1024 * 1024;
+// The per-request limit is ChatSettings::maxBodyBytes, which defaults to an
+// auto context-scaled budget (2 MiB..32 MiB) and may be overridden explicitly
+// in [64 KiB, 32 MiB].
+constexpr size_t kProtocolMaxBodyBytes = 32 * 1024 * 1024;
+constexpr size_t kMaxVisionBodyBytes = 64 * 1024 * 1024;
 constexpr size_t kMaxVisionImages = 8;
 constexpr size_t kMaxSingleImageBytes = 16 * 1024 * 1024;
 constexpr size_t kMinimumBodyBytes = 64 * 1024;
-constexpr size_t kMaxMessages = 256;
+constexpr size_t kMaxMessages = 4096;
 constexpr size_t kMaxTools = 128;
 constexpr size_t kMaxToolArgumentBytes = 64 * 1024;
 constexpr size_t kToolArgumentDeltaBytes = 1024;
@@ -336,7 +337,7 @@ struct ExtractedImages {
 
 void ValidateMessages(const Json::Value& messages, bool allowVision, ExtractedImages& extracted) {
     if (!messages.isArray() || messages.empty() || messages.size() > kMaxMessages) {
-        Invalid("messages", "Expected between 1 and 256 text messages");
+        Invalid("messages", "Expected between 1 and 4096 text messages");
     }
     std::unordered_set<std::string> callIds;
     std::unordered_map<std::string, std::string> pendingCalls;

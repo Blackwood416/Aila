@@ -34,7 +34,7 @@ struct ChatSettings {
     uint32_t prefillChunkSize = 512;
     // Per-request body and rendered-prompt byte ceiling. 1 MiB is the legacy
     // default; the server CLI may raise it up to 4 MiB.
-    size_t maxBodyBytes = 1024 * 1024;
+    size_t maxBodyBytes = 2 * 1024 * 1024;
     size_t maxOutputBytes = 262144;
     double defaultTemperature = 0.6;
     ModelFamily family = ModelFamily::Qwen3Dense;

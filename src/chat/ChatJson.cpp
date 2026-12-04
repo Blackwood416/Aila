@@ -315,8 +315,10 @@ void parse_generation_options(simdjson::dom::object root_obj, ChatRequest& out) 
     }
 
     int i = 0;
-    if (read_int(root_obj, "max_tokens", i) || read_int(root_obj, "max_new_tokens", i)) {
-        out.generation_config.max_new_tokens = i;
+    if (read_int(root_obj, "max_completion_tokens", i) ||
+        read_int(root_obj, "max_tokens", i) ||
+        read_int(root_obj, "max_new_tokens", i)) {
+        out.generation_config.max_new_tokens = i >= 0 ? i : 0;
     }
     if (read_int(root_obj, "reasoning_budget", i) ||
         read_int(root_obj, "thinking_budget", i) ||

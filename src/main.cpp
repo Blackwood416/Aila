@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
 
         GenerationConfig tts_gen = gen_config;
         if (tts_gen.repetition_penalty <= 1.0f) tts_gen.repetition_penalty = 1.1f;
-        tts_gen.max_new_tokens = opts.max_new_tokens > 0 ? opts.max_new_tokens : tts_gen.max_new_tokens;
+        tts_gen.max_new_tokens = opts.max_new_tokens > 0 ? opts.max_new_tokens : 1024;
 
         if (opts.tts_stream) {
             // Streaming mode: output raw PCM float chunks to stdout

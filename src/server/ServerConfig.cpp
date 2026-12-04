@@ -30,7 +30,8 @@ namespace {
 
 constexpr size_t kMaxConfigBytes = 256 * 1024;
 constexpr size_t kMinBodyBytes = 64 * 1024;
-constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxBodyBytes = 32 * 1024 * 1024;
+constexpr size_t kDefaultAutoMinBodyBytes = 2 * 1024 * 1024;
 constexpr size_t kMinOutputBytes = 4096;
 constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
 constexpr size_t kDefaultAutoMinOutputBytes = 256 * 1024;
@@ -691,8 +692,18 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->maxNewTokens = true;
         }
         if (imm.isMember("max_body_bytes")) {
-            target.immediate.maxBodyBytes = RequireUnsignedRange(imm["max_body_bytes"], "immediate.max_body_bytes",
-                                                                 kMinBodyBytes, kMaxBodyBytes);
+            const auto& v = imm["max_body_bytes"];
+            if (v.isString() && v.asString() == "auto") {
+                target.immediate.maxBodyBytes = 0;
+            } else {
+                const uint64_t parsed = RequireUnsignedRange(v, "immediate.max_body_bytes", 0, kMaxBodyBytes);
+                if (parsed != 0 && parsed < kMinBodyBytes) {
+                    InvalidParam("immediate.max_body_bytes",
+                                 "Expected 0 (auto) or an integer in " + std::to_string(kMinBodyBytes) + ".." +
+                                     std::to_string(kMaxBodyBytes));
+                }
+                target.immediate.maxBodyBytes = parsed;
+            }
             if (presence) presence->maxBodyBytes = true;
         }
         if (imm.isMember("max_output_bytes")) {
@@ -1034,9 +1045,12 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
     value["saved"] = ToRedactedApiConfigJson(saved);
     Json::Value limits(Json::objectValue);
     const uint32_t effMaxNew = EffectiveMaxNewTokens(active.immediate.maxNewTokens, maxNewTokensCeiling);
+    const size_t effMaxBody = EffectiveMaxBodyBytes(active.immediate.maxBodyBytes, contextTokens);
     const size_t effMaxOut = EffectiveMaxOutputBytes(active.immediate.maxOutputBytes, effMaxNew);
     limits["max_new_tokens_ceiling"] = Json::UInt(maxNewTokensCeiling);
     limits["effective_max_new_tokens"] = Json::UInt(effMaxNew);
+    limits["max_body_bytes_ceiling"] = Json::UInt64(kMaxBodyBytes);
+    limits["effective_max_body_bytes"] = Json::UInt64(effMaxBody);
     limits["max_output_bytes_ceiling"] = Json::UInt64(kMaxOutputBytes);
     limits["effective_max_output_bytes"] = Json::UInt64(effMaxOut);
     limits["context_tokens"] = Json::UInt(contextTokens);
@@ -1102,6 +1116,19 @@ uint32_t EffectiveMaxNewTokens(uint32_t configured, uint32_t ceiling) noexcept {
     return configured;
 }
 
+size_t EffectiveMaxBodyBytes(uint64_t configured, uint32_t maxContextTokens) noexcept {
+    if (configured != 0) {
+        const uint64_t clamped = std::clamp<uint64_t>(configured, kMinBodyBytes, kMaxBodyBytes);
+        return static_cast<size_t>(clamped);
+    }
+    // Auto scale: ~64 bytes/token accommodates multi-turn agent tool schemas,
+    // JSON escaping, and UTF-8 prompt overhead across 4K..256K contexts
+    // (4K..32K -> 2 MiB, 64K -> 4 MiB, 128K -> 8 MiB, 256K -> 16 MiB).
+    const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, maxContextTokens)) * 64ULL;
+    const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinBodyBytes, kMaxBodyBytes);
+    return static_cast<size_t>(clamped);
+}
+
 size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewTokens) noexcept {
     if (configured != 0) {
         const uint64_t clamped = std::clamp<uint64_t>(configured, kMinOutputBytes, kMaxOutputBytes);
@@ -1133,7 +1160,7 @@ void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& optio
     chat.modelId = immediate.modelId;
     chat.defaultTemperature = immediate.defaultTemperature;
     chat.maxNewTokens = effectiveMaxNew;
-    chat.maxBodyBytes = static_cast<size_t>(immediate.maxBodyBytes);
+    chat.maxBodyBytes = EffectiveMaxBodyBytes(immediate.maxBodyBytes, chat.maxContextTokens);
     chat.maxOutputBytes = EffectiveMaxOutputBytes(immediate.maxOutputBytes, effectiveMaxNew);
 }
 
@@ -1261,7 +1288,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
      "Default temperature when omitted, 0..2 (0.6)"},
     {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
-     "Request body & rendered prompt limit, 65536..4194304 (65536)"},
+     "Request body & rendered prompt limit, 0/auto or 65536..33554432 (auto)"},
     {"--max-output-bytes", {}, CliArgKind::Required, "--max-output-bytes N",
      "Per-request serialized output limit, 0/auto or 4096..67108864 (auto)"},
     {"--max-device-bytes", {}, CliArgKind::Required, "--max-device-bytes N",
@@ -1550,7 +1577,17 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.defaultTemperature = ParseCliTemperature(value);
             result.cliProvided.defaultTemperature = true;
         } else if (name == "--max-body-bytes") {
-            options.maxBodyBytes = static_cast<size_t>(ParseCliUnsigned(value, kMinBodyBytes, kMaxBodyBytes, name));
+            if (value == "auto") {
+                options.maxBodyBytes = 0;
+            } else {
+                const uint64_t parsed = ParseCliUnsigned(value, 0, kMaxBodyBytes, name);
+                if (parsed != 0 && parsed < kMinBodyBytes) {
+                    throw std::invalid_argument(
+                        "Invalid --max-body-bytes (expected 0/auto or " +
+                        std::to_string(kMinBodyBytes) + ".." + std::to_string(kMaxBodyBytes) + ")");
+                }
+                options.maxBodyBytes = static_cast<size_t>(parsed);
+            }
             result.cliProvided.maxBodyBytes = true;
         } else if (name == "--max-output-bytes") {
             if (value == "auto") {

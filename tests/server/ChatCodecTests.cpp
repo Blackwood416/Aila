@@ -544,7 +544,7 @@ void StrictJson(const Fixture& fixture) {
         try { ExpectError([&] { fixture.Raw(invalid[index]); }, 400, "invalid_json"); }
         catch (const std::exception& error) { throw std::runtime_error("Strict JSON case " + std::to_string(index) + ": " + error.what()); }
     }
-    ExpectError([&] { fixture.Raw(std::string(1024 * 1024 + 1, ' ')); }, 413, "request_too_large");
+    ExpectError([&] { fixture.Raw(std::string(fixture.settings.maxBodyBytes + 1, ' ')); }, 413, "request_too_large");
 }
 
 void ThinkingBudgetParameters(const Fixture& fixture) {
@@ -604,11 +604,27 @@ void UnsupportedFields(const Fixture& fixture) {
 void InvalidMessages(const Fixture& fixture) {
     std::vector<Json::Value> invalidMessages = {Json::Value(), Json::Value("text"), Json::Value(Json::arrayValue)};
     Json::Value tooMany(Json::arrayValue);
-    for (size_t index = 0; index < 257; ++index) tooMany.append(Request()["messages"][0]);
+    for (size_t index = 0; index < 4097; ++index) tooMany.append(Request()["messages"][0]);
     invalidMessages.push_back(std::move(tooMany));
     for (const auto& invalid : invalidMessages) {
         auto body = Request(); body["messages"] = invalid;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "messages");
+    }
+    {
+        // Multi-turn coding-agent conversations routinely exceed 256 messages.
+        auto body = Request();
+        body["messages"] = Json::arrayValue;
+        for (size_t index = 0; index < 300; ++index) {
+            Json::Value msg(Json::objectValue);
+            msg["role"] = (index % 2 == 0) ? "user" : "assistant";
+            msg["content"] = "ok";
+            body["messages"].append(std::move(msg));
+        }
+        auto longSettings = fixture.settings;
+        longSettings.maxContextTokens = 8192;
+        longSettings.maxPromptTokens = 8192;
+        const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
+        Expect(prep.chatRequest.messages.size() == 300, "300-message agent history should be accepted");
     }
     for (const char* role : {"invalid", "USER"}) {
         auto body = Request(); body["messages"][0]["role"] = role;
@@ -705,7 +721,7 @@ void PromptAndServerLimits(const Fixture& fixture) {
         [](auto& s) { s.maxNewTokens = wire::absolute_limits().maxGeneratedTokens + 1; },
         [](auto& s) { s.prefillChunkSize = 0; },
         [](auto& s) { s.prefillChunkSize = wire::absolute_limits().maxPrefillChunkSize + 1; },
-        [](auto& s) { s.maxBodyBytes = 65536 - 1; }, [](auto& s) { s.maxBodyBytes = 4 * 1024 * 1024 + 1; },
+        [](auto& s) { s.maxBodyBytes = 65536 - 1; }, [](auto& s) { s.maxBodyBytes = 32 * 1024 * 1024 + 1; },
         [](auto& s) { s.maxOutputBytes = 4095; }
     };
     for (const auto& mutate : invalid) {

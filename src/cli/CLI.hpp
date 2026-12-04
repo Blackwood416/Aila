@@ -18,7 +18,7 @@ struct CLIOptions {
     std::string model_dir;         // -m, --model
     std::string lora_dir;          // --lora
     int max_seq_len = 4096;        // -s, --max-seq
-    int max_new_tokens = 1024;     // --max-tokens
+    int max_new_tokens = 0;        // --max-new-tokens / --max-tokens (0 = auto, up to remaining context)
     float temperature = 0.7f;      // -t, --temperature
     int top_k = 15;                // -k, --top-k
     float top_p = 0.95f;           // --top-p

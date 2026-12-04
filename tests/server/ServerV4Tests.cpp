@@ -610,21 +610,28 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         Expect(parsed.cliProvided.corsOrigin && opts.corsOrigin == "none", "--cors-origin=none failed");
     }
     {
-        // Auto (0) and >32K generation & output byte ceilings.
+        // Auto (0) and >32K generation, body, & output byte ceilings.
         ServerOptions opts;
-        Expect(opts.maxNewTokens == 0 && opts.maxOutputBytes == 0, "ServerOptions should default maxNewTokens/maxOutputBytes to 0 (auto)");
+        Expect(opts.maxNewTokens == 0 && opts.maxBodyBytes == 0 && opts.maxOutputBytes == 0,
+               "ServerOptions should default maxNewTokens/maxBodyBytes/maxOutputBytes to 0 (auto)");
         (void)ParseServerCliArgs(std::vector<std::string>{
-            "--max-new-tokens=auto", "--max-output-bytes=auto"
+            "--max-new-tokens=auto", "--max-body-bytes=auto", "--max-output-bytes=auto"
         }, opts);
-        Expect(opts.maxNewTokens == 0 && opts.maxOutputBytes == 0, "--max-new-tokens=auto and --max-output-bytes=auto failed");
+        Expect(opts.maxNewTokens == 0 && opts.maxBodyBytes == 0 && opts.maxOutputBytes == 0,
+               "--max-new-tokens=auto, --max-body-bytes=auto and --max-output-bytes=auto failed");
         (void)ParseServerCliArgs(std::vector<std::string>{
-            "--max-new-tokens=131072", "--max-output-bytes=67108864"
+            "--max-new-tokens=131072", "--max-body-bytes=33554432", "--max-output-bytes=67108864"
         }, opts);
-        Expect(opts.maxNewTokens == 131072 && opts.maxOutputBytes == 67108864,
-               "Explicit >32K max-new-tokens and 64MiB max-output-bytes failed");
+        Expect(opts.maxNewTokens == 131072 && opts.maxBodyBytes == 33554432 && opts.maxOutputBytes == 67108864,
+               "Explicit >32K max-new-tokens, 32MiB max-body-bytes and 64MiB max-output-bytes failed");
         Expect(EffectiveMaxNewTokens(0, 131071) == 131071, "Auto EffectiveMaxNewTokens should track ceiling");
         Expect(EffectiveMaxNewTokens(65536, 131071) == 65536, "Explicit EffectiveMaxNewTokens below ceiling preserved");
         Expect(EffectiveMaxNewTokens(200000, 131071) == 131071, "Explicit EffectiveMaxNewTokens clamped to ceiling");
+        Expect(EffectiveMaxBodyBytes(0, 4096) == 2 * 1024 * 1024, "Auto EffectiveMaxBodyBytes floors at 2MiB for 4K context");
+        Expect(EffectiveMaxBodyBytes(0, 32768) == 2 * 1024 * 1024, "Auto EffectiveMaxBodyBytes gives 2MiB for 32K context");
+        Expect(EffectiveMaxBodyBytes(0, 65536) == 4 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 4MiB for 64K context");
+        Expect(EffectiveMaxBodyBytes(0, 262144) == 16 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 16MiB for 256K context");
+        Expect(EffectiveMaxBodyBytes(1048576, 262144) == 1048576, "Explicit EffectiveMaxBodyBytes preserved");
         Expect(EffectiveMaxOutputBytes(0, 4095) == 262144, "Auto EffectiveMaxOutputBytes floors at 256KiB");
         Expect(EffectiveMaxOutputBytes(0, 65536) == 1048576, "Auto EffectiveMaxOutputBytes scales at 16B/token");
         Expect(EffectiveMaxOutputBytes(0, 262143) == 4194288, "Auto EffectiveMaxOutputBytes scales for 256K");
