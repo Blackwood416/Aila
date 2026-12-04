@@ -127,6 +127,22 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
       - **MTP `T=2` (`L0Verify2`)**: `essay` `6,180 -> 5,132 ms` (**`49.9 tok/s`** overall / **`56.6 tok/s`** steady, **`+17.0%`**), `mtp-code` `5,540 -> 4,491 ms` (**`57.0 tok/s`** overall, **`+18.9%`**), `mtp-zh` `6,673 -> 5,396 ms` (**`47.4 tok/s`** overall, **`+19.1%`**).
       - **Prefill (`chunk 8192`)**: `2K` `1,095 tok/s`, `5K` `1,679 tok/s`, `8K` (`7,779` tok) `4,133 ms` (**`1,882 tok/s`**).
 
+17. **`Qwen4-35B-A3B` Deep ESIMD Kernel Suite, 2-Pass WY 2-Step GDN & Zero-Copy MTP Reject / Adaptive Draft (Round 15)**:
+    - **Aurex Zero-Spill ESIMD Decode Kernel Wave (`Aurex/src/kernels/quant_int4_nf4.cpp`, `hc_moe_decode_ops.cpp`)** — all kernels verified `spill=0 B, priv=0 B` on Arc A770:
+      - `shared_gu` (`ff_dim <= 1024`): upgraded `<64,1>` (8 WGs) to `<8,4>` (64 WGs × 32), cutting cold-L2 time `15.22 -> 8.65 µs` (`r=1`, `-43%`) and `20.18 -> 10.77 µs` (`r=2`, `-46%`).
+      - `moe_front_fused`: upgraded to `<2,8>` (`E <= 256`, 129 WGs) / `<4,4>` (`E > 256`), cutting `10.04 -> 5.72 µs` (`r=1`, `-43%`) and `10.08 -> 5.81 µs` (`r=2`, `-42%`).
+      - `moe_n256_gu` (`RowsPerWG=32, KSplit=1`): replaced 16-entry `slm_gather<float,32>` with 256-entry `half2` SLM LUT (Gate) + branchless ALU `decode_std_nf4_h32` (Up) 50/50 overlap (`E=8` `44.72 -> 35.91 µs`, `E=16` `79.65 -> 62.36 µs`, `-21%`).
+      - `moe_n256_down_f32`: upgraded to 4 rows/thread (`kWg=32`, 4× activation register reuse, 100% 256-entry `half2` SLM LUT avoiding multi-row IGC predicate-flag aliasing, coalesced 16B `block_store<float,4>`), cutting `E=8` `32.86 -> 19.77 µs` (`-40%`) and `E=16` `66.45 -> 37.07 µs` (`-44%`).
+      - `quant_int4_nf4` `r=2`: widened `(K & 511) == 0` shapes to 256B blocks and `<16,2,256,2>` for `N <= 4096, K >= 4096` (`linear_o`/`full_o` `22.68 -> 21.71 µs`).
+      - **2-Pass WY-Representation Fused 2-Step GDN (`EsimdGdnDecode2StepBf16Kernel` + `EsimdGdnCommitConvHistory2StepKernel`)** & out-of-place `state_in` support on both 1-step and 2-step GDN: reads `S` from VRAM once, folds step-0 rank-1 update into step-1 delta projection via scalar `(q0·k0, k1·k0)` in registers, and writes `S2` back once (`2×24.7 = 49.4 µs -> 30.2 µs`, `-39%`), deployed directly in `Qwen4ExpL0Decode` (`rows == 2`).
+    - **MTP Runtime & Draft Pipeline (`Qwen4ExpMtpRuntime.cpp`, `Qwen4ExpMtpDraft.cpp`)**:
+      - **Zero-Copy ESIMD Rollback Replay**: Skips the redundant synchronous `PublishGdnHostHeadsToDevice` queue drain in `Restore()` on rejected windows (`emitted < width`) and replays 1-step / 2-step GDN directly from `checkpoint` (`state_in = ckpt_state`) into `linear_state` via `aurex::gdn_decode_*_esimd_bf16`, cutting total reject penalty from `~2.7 ms` to `~1.2 ms`.
+      - **ESIMD Draft GPU Experts & Zero-VRAM Async Adaptive 64-Slot Hotset**: Routes `Qwen4ExpMtpDraft` GPU hits through Aurex ESIMD (`moe_nf4_nested256_*`) via pinned host descriptors and promotes hot draft experts asynchronously on `copy_q_` after `ForwardLmHead` (zero extra VRAM, lifting 35B draft 64-slot hit rate from `25%` to `75.3%`, cutting `cpu_cold` to `0.10 ms`).
+    - **`Qwen4-35B-A3B-BNB-NF4` Round 15 Scoreboard (`max-seq 12288`, 256 generated tokens)**:
+      - **Non-MTP (`L0Decode`)**: `essay` `5,614 -> 5,389 ms` (**`47.5 tok/s`** overall / **`55.5 tok/s`** steady, `+4.2%`), `mtp-code` `5,841 -> 5,616 ms` (**`45.6 tok/s`**, `+4.0%`), `mtp-zh` `5,913 -> 5,704 ms` (**`44.9 tok/s`**, `+3.7%`).
+      - **MTP `T=2` (`L0Verify2`)**: `essay` `5,132 -> 4,658 ms` (**`55.0 tok/s`** overall / **`62.4 tok/s`** steady, **`+10.2%`**), `mtp-code` `4,491 -> 4,357 ms` (**`58.8 tok/s`** overall, `+3.1%`), `mtp-zh` `5,396 -> 5,050 ms` (**`50.7 tok/s`** overall, **`+6.9%`**).
+      - **Prefill (`chunk 8192`)**: `2K` `1,126.5 tok/s` (`+2.9%`), `5K` `1,698.5 tok/s` (`+1.2%`), `8K` (`7,779` tok) `4,130.2 ms` (**`1,883.5 tok/s`**, marginal `2,475 tok/s`).
+
 ---
 
 ## 4. Decode & Retained Research Subsystems

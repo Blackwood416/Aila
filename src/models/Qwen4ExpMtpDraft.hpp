@@ -14,6 +14,7 @@
 #include "../ops/Ops.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "Qwen4ExpBnb4Backend.hpp"
+#include <aurex/ops_hc_moe.hpp>
 
 #include <array>
 #include <cstddef>
@@ -151,4 +152,18 @@ private:
     std::array<int, kMaxMtpExpertsPerStep> slotIds_{};
     sycl::event slot_ready_{};
     bool slot_ready_valid_ = false;
+
+    // Pinned host descriptors for Aurex ESIMD Nested256 MoE decode on draft GPU experts.
+    aurex::MoeNf4NestedSlotDesc* esimdSlotsHost_ = nullptr;
+    int* esimdRanksHost_ = nullptr;
+
+    // Lightweight async adaptive hot-expert replacement on copy_q_ (zero extra VRAM).
+    static constexpr int kMaxDraftPendingSwaps = 2;
+    std::array<float, kMaxMtpExperts> routeScore_{};
+    uint64_t draftStepCount_ = 0;
+    int pendingSwapCount_ = 0;
+    std::array<int, kMaxDraftPendingSwaps> pendingSwapSlots_{};
+    std::array<int, kMaxDraftPendingSwaps> pendingSwapExperts_{};
+    sycl::event pendingSwapEvent_{};
+    void CompletePendingDraftSwaps();
 };

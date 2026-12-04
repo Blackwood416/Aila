@@ -65,5 +65,6 @@ private:
     void SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs&, bool capture, int keepPleRows = 1,
                                    bool skipLinearState = false);
     void Capture(Qwen4ExpBnb4Backend::Session&);
-    void Restore(Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1, bool skipLinearState = false);
+    void Restore(Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1, bool skipLinearState = false,
+                 bool publishGdnHeads = true);
 };

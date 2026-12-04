@@ -635,6 +635,30 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         Expect(EffectiveMaxOutputBytes(0, 4095) == 262144, "Auto EffectiveMaxOutputBytes floors at 256KiB");
         Expect(EffectiveMaxOutputBytes(0, 65536) == 1048576, "Auto EffectiveMaxOutputBytes scales at 16B/token");
         Expect(EffectiveMaxOutputBytes(0, 262143) == 4194288, "Auto EffectiveMaxOutputBytes scales for 256K");
+
+        // Request timeout defaults to 0 (unlimited), accepts 0 or 1000..86400000, and rejects (0, 1000).
+        ServerOptions defaultTimeoutOpts;
+        Expect(defaultTimeoutOpts.requestTimeout.count() == 0, "requestTimeout should default to 0 (unlimited)");
+        (void)ParseServerCliArgs(std::vector<std::string>{"--request-timeout-ms=0"}, defaultTimeoutOpts);
+        Expect(defaultTimeoutOpts.requestTimeout.count() == 0, "--request-timeout-ms=0 failed");
+        (void)ParseServerCliArgs(std::vector<std::string>{"--request-timeout-ms=3600000"}, defaultTimeoutOpts);
+        Expect(defaultTimeoutOpts.requestTimeout.count() == 3600000, "--request-timeout-ms=3600000 failed");
+        (void)ParseServerCliArgs(std::vector<std::string>{"--request-timeout-ms", "86400000"}, defaultTimeoutOpts);
+        Expect(defaultTimeoutOpts.requestTimeout.count() == 86400000, "--request-timeout-ms 86400000 failed");
+
+        PersistentServerConfig timeoutCfg;
+        timeoutCfg.restartRequired.model = "m";
+        Expect(timeoutCfg.immediate.requestTimeoutMs == 0, "ImmediateConfig.requestTimeoutMs should default to 0");
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"immediate":{"request_timeout_ms":0}})"), timeoutCfg, 4096, false);
+        Expect(timeoutCfg.immediate.requestTimeoutMs == 0, "Config patch request_timeout_ms=0 failed");
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"immediate":{"request_timeout_ms":3600000}})"), timeoutCfg, 4096, false);
+        Expect(timeoutCfg.immediate.requestTimeoutMs == 3600000, "Config patch request_timeout_ms=3600000 failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"immediate":{"request_timeout_ms":500}})"), timeoutCfg, 4096, false);
+        }, "Config patch request_timeout_ms=500 must fail");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"immediate":{"request_timeout_ms":86400001}})"), timeoutCfg, 4096, false);
+        }, "Config patch request_timeout_ms=86400001 must fail");
     }
 
     auto expectErrorContains = [](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
@@ -657,6 +681,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--open=1"}, "does not accept a value", "No-value flag rejecting =value");
     expectErrorContains({"--mtp=bogus"}, "Invalid --mtp", "Invalid --mtp=mode");
     expectErrorContains({"--default-temperature", " 0.6"}, "Invalid --default-temperature", "Whitespace temperature rejected");
+    expectErrorContains({"--request-timeout-ms", "500"}, "Invalid --request-timeout-ms", "Sub-second request timeout rejected");
+    expectErrorContains({"--request-timeout-ms", "86400001"}, "Invalid --request-timeout-ms", "Above-max request timeout rejected");
 
     // 3. Test DeriveDefaultModelId across directory shapes.
     Expect(DeriveDefaultModelId(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)", "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",

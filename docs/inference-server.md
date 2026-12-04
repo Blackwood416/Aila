@@ -199,7 +199,7 @@ Hybrid 固定模板沿用项目的 `preserve_thinking=true` 默认值，保留�
 
 usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来自 Worker 的生成摘要，包含输出控制 token 和 reasoning token；它不等于文本字符数。正常生成因长度结束且最后 token 只构成合法 UTF-8 字符的前缀时，用一个 U+FFFD 收尾；非法 UTF-8、StopToken 时不完整字符及异常断流返回错误。
 
-未开始 SSE 时，错误使用非 2xx JSON：例如 400 参数错误、404 模型名错误、413 body 超额、415 类型错误、429 请求槽占满、503 Worker 不可用。SSE 已开始后，Worker/输出解析失败发送 `data: {"error":...}` 与 `[DONE]`，没有命名的 `event: error`，也不伪造成功 finish_reason。客户端断开、持续慢读、总请求期限或服务关闭直接终止连接；此类客户端可能收不到最终事件。HTTP parser 自身的错误响应格式由 Drogon 决定。
+未开始 SSE 时，错误使用非 2xx JSON：例如 400 参数错误、404 模型名错误、413 body 超额、415 类型错误、429 请求槽占满、503 Worker 不可用、504 `request_timeout`。SSE 已开始后，Worker/输出解析失败及请求空闲超时（当配置非零 `--request-timeout-ms` 时）均优先发送 `data: {"error":...}` 与 `[DONE]`，没有命名的 `event: error`，也不伪造成功 finish_reason。客户端断开、持续慢读、超时宽限期后仍无法交付或服务关闭直接终止连接；此类客户端可能收不到最终事件。HTTP parser 自身的错误响应格式由 Drogon 决定。
 
 ## 并发、背压与生命周期
 
@@ -209,7 +209,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 每条连接仅服务一个应用请求，所有响应声明 `Connection: close`。同连接复用、同包或延迟到达的第二个请求会关闭该连接。`Expect: 100-continue` 支持正常传入单个请求。Drogon 1.9.11 内部 close=true 会跳过 async stream callback，因此 SSE 使用应用持有的关闭路径：写完结束块后 half-close，等待连接关闭或最多 2 秒 drain。SSE 请求槽在 job 与 IO 清理都完成后归还。
 
-总请求期限拥有独立 IO 计时器，CreateSession/Submit 的 RPC timeout 使用剩余期限；单次等待超时不主动杀掉共享 Worker。Session 异步释放后可能短暂占用容量，创建新 Session 遇到 ResourceLimit 时允许 2 秒重试窗口；单次 RPC 仍受总请求期限约束。取消与最终 JSON / `[DONE]` 接纳使用同一把锁，避免成功终态与取消同时被记录。
+请求空闲超时（`--request-timeout-ms`，默认 `0` 不限制；显式配置 `1000..86400000` ms）采用独立 IO 计时器按“无进展空闲时长”滑动计算：每次会话就绪、视觉编码/提交或收到新 token 均顺延期限，因此持续吐字的流式长思考不会因总耗时超过阈值被中断；真正触发超时时先进入短暂优雅收尾窗口（未发响应头返回 HTTP 504 JSON，SSE 已开始则发送 `data: {"error":...}` + `[DONE]` 后半关闭），宽限期内仍未交付再强关连接。单次等待超时不主动杀掉共享 Worker。Session 异步释放后可能短暂占用容量，创建新 Session 遇到 ResourceLimit 时允许 2 秒重试窗口；取消与最终 JSON / `[DONE]` 接纳使用同一把锁，避免成功终态与取消同时被记录。
 
 关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。Worker 故障使未完成请求失败，后续推理返回 503；当前不会自动重启或自动重试部分输出。
 

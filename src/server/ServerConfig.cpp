@@ -37,7 +37,11 @@ constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
 constexpr size_t kDefaultAutoMinOutputBytes = 256 * 1024;
 constexpr uint32_t kMaxConfiguredMaxNewTokens = aila::ipc::v2::kExtendedMaxGeneratedTokensV2;
 constexpr uint64_t kMinRequestTimeoutMs = 1000;
-constexpr uint64_t kMaxRequestTimeoutMs = 600000;
+constexpr uint64_t kMaxRequestTimeoutMs = 86400000;
+
+bool IsValidRequestTimeoutMs(uint64_t value) noexcept {
+    return value == 0 || (value >= kMinRequestTimeoutMs && value <= kMaxRequestTimeoutMs);
+}
 constexpr uint64_t kMinStreamStallMs = 100;
 constexpr uint64_t kMaxStreamStallMs = 60000;
 constexpr uint64_t kMinStreamBufferBytes = 32768;
@@ -722,8 +726,14 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->maxOutputBytes = true;
         }
         if (imm.isMember("request_timeout_ms")) {
-            target.immediate.requestTimeoutMs = RequireUnsignedRange(imm["request_timeout_ms"], "immediate.request_timeout_ms",
-                                                                     kMinRequestTimeoutMs, kMaxRequestTimeoutMs);
+            const uint64_t parsed = RequireUnsignedRange(imm["request_timeout_ms"], "immediate.request_timeout_ms",
+                                                         0, kMaxRequestTimeoutMs);
+            if (!IsValidRequestTimeoutMs(parsed)) {
+                InvalidParam("immediate.request_timeout_ms",
+                             "Expected 0 (unlimited) or an integer in " + std::to_string(kMinRequestTimeoutMs) + ".." +
+                                 std::to_string(kMaxRequestTimeoutMs));
+            }
+            target.immediate.requestTimeoutMs = parsed;
             if (presence) presence->requestTimeoutMs = true;
         }
         if (imm.isMember("stream_stall_ms")) {
@@ -1304,7 +1314,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--stream-stall-ms", {}, CliArgKind::Required, "--stream-stall-ms N",
      "Slow-client SSE stall timeout ms, 100..60000 (5000)"},
     {"--request-timeout-ms", {}, CliArgKind::Required, "--request-timeout-ms N",
-     "Total request deadline ms, 1000..600000 (120000)"},
+     "Per-request inactivity timeout ms, 0=unlimited or 1000..86400000 (0)"},
     {"--shutdown-file", {}, CliArgKind::Required, "--shutdown-file PATH",
      "Shut down when this file appears"},
     {"--report", {}, CliArgKind::Required, "--report PATH",
@@ -1627,8 +1637,13 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
                 ParseCliUnsigned(value, kMinStreamStallMs, kMaxStreamStallMs, name));
             result.cliProvided.streamStallMs = true;
         } else if (name == "--request-timeout-ms") {
-            options.requestTimeout = std::chrono::milliseconds(
-                ParseCliUnsigned(value, kMinRequestTimeoutMs, kMaxRequestTimeoutMs, name));
+            const uint64_t parsed = ParseCliUnsigned(value, 0, kMaxRequestTimeoutMs, name);
+            if (!IsValidRequestTimeoutMs(parsed)) {
+                throw std::invalid_argument(
+                    "Invalid --request-timeout-ms (expected 0 or " +
+                    std::to_string(kMinRequestTimeoutMs) + ".." + std::to_string(kMaxRequestTimeoutMs) + ")");
+            }
+            options.requestTimeout = std::chrono::milliseconds(parsed);
             result.cliProvided.requestTimeoutMs = true;
         } else if (name == "--shutdown-file") {
             if (value.empty()) throw std::invalid_argument("Invalid --shutdown-file");

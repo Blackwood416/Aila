@@ -27,7 +27,8 @@ struct ImmediateConfig {
     uint64_t maxBodyBytes = 0;
     // 0 means auto (scale with effective max_new_tokens within [256 KiB, 64 MiB]).
     uint64_t maxOutputBytes = 0;
-    uint64_t requestTimeoutMs = 120000;
+    // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout in ms.
+    uint64_t requestTimeoutMs = 0;
     uint64_t streamStallMs = 5000;
     uint64_t streamBufferBytes = 65536;
 

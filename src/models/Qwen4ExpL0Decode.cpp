@@ -345,22 +345,40 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                          "layer_cl copy verification_linear_inputs");
             }
             const int gdn_v_dim = layer.geom.v_heads * layer.geom.head_v_dim;
-            for (int r = 0; r < rows; ++r) {
-                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+            if (rows == 2) {
+                aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
                     actx, cl,
-                    buf_.linear_all.data_as<bf16>() + static_cast<size_t>(r) * linear_all_dim_,
+                    buf_.linear_all.data_as<bf16>(),
                     layer.linear_conv1d_weight->data_as<bf16>(),
                     layer.linear_norm_weight->data_as<float>(),
                     layer.linear_A_log->data_as<float>(),
                     layer.linear_dt_bias->data_as<bf16>(),
                     cache.linear_state.data_as<float>(),
                     cache.linear_conv_state.data_as<float>(),
-                    buf_.attn_out.data_as<bf16>() + static_cast<size_t>(r) * gdn_v_dim,
-                    0, &plan->d_conv_heads[r * 48 + L],
+                    buf_.attn_out.data_as<bf16>(),
+                    0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads,
                     layer.geom.eps, layer.geom.scale,
                     /*sigmoid_gate=*/true, /*commit_history=*/true);
                 l0_barrier(cl);
+            } else {
+                for (int r = 0; r < rows; ++r) {
+                    aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                        actx, cl,
+                        buf_.linear_all.data_as<bf16>() + static_cast<size_t>(r) * linear_all_dim_,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        cache.linear_state.data_as<float>(),
+                        cache.linear_conv_state.data_as<float>(),
+                        buf_.attn_out.data_as<bf16>() + static_cast<size_t>(r) * gdn_v_dim,
+                        0, &plan->d_conv_heads[r * 48 + L],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true);
+                    l0_barrier(cl);
+                }
             }
             append_bnb4_gemv_l0(actx, cl, layer.linear_o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
         } else {

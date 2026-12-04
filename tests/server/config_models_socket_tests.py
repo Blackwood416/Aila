@@ -267,6 +267,147 @@ def run_auto_and_config_case(args):
     return {"passed": True, "derived_model_id": "fake-pipe-hybrid-model", "resolved_backend": "qwen35_nf4"}
 
 
+def http_sse(port, path, payload, timeout=15):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        headers = {"Connection": "close", "Content-Type": "application/json", "Accept": "text/event-stream"}
+        body = json.dumps(payload).encode("utf-8")
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        events = []
+        done = False
+        for block in raw.split("\n\n"):
+            line = block.strip()
+            if not line:
+                continue
+            check(line.startswith("data: "), f"Unexpected SSE block: {line!r}")
+            data_str = line[6:]
+            if data_str == "[DONE]":
+                done = True
+            else:
+                events.append(json.loads(data_str))
+        return resp.status, events, done
+    finally:
+        conn.close()
+
+
+def run_timeout_semantics_case(args):
+    directory = args.output / "timeout_semantics"
+    directory.mkdir()
+    model_dir = directory / "fake-pipe-model"
+    write_fake_tokenizer(model_dir, "qwen3_nf4")
+    write_json(model_dir / "config.json", {
+        "model_type": "qwen3",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        "hidden_size": 1024, "num_hidden_layers": 16, "vocab_size": 2048,
+    })
+
+    cfg_path = directory / "aila-server.json"
+    port = reserve_port()
+    shutdown_file = directory / f"shutdown-{uuid.uuid4().hex}.flag"
+    report_file = directory / "report.json"
+
+    cmd = [
+        str(args.server),
+        "--worker", str(args.worker),
+        "--model", str(model_dir),
+        "--config", str(cfg_path),
+        "--backend=auto",
+        "--context", "1024",
+        "--prefill-chunk-size", "1",
+        "--max-new-tokens", "512",
+        "--max-output-bytes", "2097152",
+        "--sessions", "2",
+        "--port", str(port),
+        "--shutdown-file", str(shutdown_file),
+        "--report", str(report_file),
+    ]
+    handle = AutoServerHandle(cmd, directory, port, shutdown_file, report_file)
+    try:
+        health = handle.wait_ready()
+        check(health.get("request_timeout_ms") == 0,
+              f"Expected default request_timeout_ms == 0, got {health.get('request_timeout_ms')}")
+
+        # Set a tight 1000 ms inactivity timeout via immediate config.
+        st_cfg, updated = http_json(port, "POST", "/api/config", {
+            "immediate": {"request_timeout_ms": 1000}
+        })
+        check(st_cfg == 200 and updated["active"]["immediate"]["request_timeout_ms"] == 1000,
+              f"Failed to set request_timeout_ms=1000: {st_cfg} {updated}")
+
+        # 1) Active streaming generation lasting > 1.0s (~450 tokens * 3ms = ~1.4s)
+        # must NOT time out because every token refreshes the inactivity deadline.
+        t0 = time.perf_counter()
+        st_stream, events, done = http_sse(port, "/v1/chat/completions", {
+            "model": "fake-pipe-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 450,
+            "temperature": 0,
+            "stream": True,
+        }, timeout=15)
+        stream_elapsed = time.perf_counter() - t0
+        check(st_stream == 200 and done is True, f"Sliding idle timeout aborted active stream: status={st_stream} done={done}")
+        check(stream_elapsed > 1.05, f"Expected active stream to exceed 1.0s to exercise sliding deadline, got {stream_elapsed:.3f}s")
+        finish_reasons = [
+            ev["choices"][0]["finish_reason"]
+            for ev in events
+            if isinstance(ev, dict) and "choices" in ev and ev["choices"] and ev["choices"][0].get("finish_reason")
+        ]
+        check(finish_reasons == ["length"], f"Expected clean finish_reason=['length'], got {finish_reasons}")
+
+        # 2) Stalled streaming prefill (4 * ReadWaitPromptToken(0x16) @ chunk=1 -> 2.0s > 1.0s)
+        # must deliver a graceful SSE error frame + [DONE] instead of bare EOF.
+        st_sse_to, err_events, err_done = http_sse(port, "/v1/chat/completions", {
+            "model": "fake-pipe-model",
+            "messages": [{"role": "user", "content": "\u0016\u0016\u0016\u0016"}],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": True,
+        }, timeout=10)
+        check(st_sse_to == 200 and err_done is True,
+              f"Expected graceful SSE [DONE] on idle timeout: status={st_sse_to} done={err_done} events={err_events}")
+        err_objs = [ev["error"] for ev in err_events if isinstance(ev, dict) and "error" in ev]
+        check(len(err_objs) == 1 and err_objs[0].get("code") == "request_timeout",
+              f"Expected SSE error code='request_timeout', got {err_events}")
+
+        # 3) Stalled non-streaming prefill must return HTTP 504 JSON error.
+        st_json_to, json_err = http_json(port, "POST", "/v1/chat/completions", {
+            "model": "fake-pipe-model",
+            "messages": [{"role": "user", "content": "\u0016\u0016\u0016\u0016"}],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": False,
+        })
+        check(st_json_to == 504 and json_err.get("error", {}).get("code") == "request_timeout",
+              f"Expected HTTP 504 request_timeout JSON, got {st_json_to} {json_err}")
+
+        # 4) Switching back to 0 (unlimited) allows the same 2.0s prefill to complete cleanly.
+        st_cfg0, updated0 = http_json(port, "POST", "/api/config", {
+            "immediate": {"request_timeout_ms": 0}
+        })
+        check(st_cfg0 == 200 and updated0["active"]["immediate"]["request_timeout_ms"] == 0,
+              f"Failed to restore request_timeout_ms=0: {st_cfg0} {updated0}")
+        st_unlim, unlim_body = http_json(port, "POST", "/v1/chat/completions", {
+            "model": "fake-pipe-model",
+            "messages": [{"role": "user", "content": "\u0016\u0016\u0016\u0016"}],
+            "max_tokens": 4,
+            "temperature": 0,
+            "stream": False,
+        })
+        check(st_unlim == 200 and unlim_body["choices"][0]["finish_reason"] == "length",
+              f"Expected unlimited timeout (0) to finish 2s prefill: {st_unlim} {unlim_body}")
+
+        handle.stop()
+        return {"passed": True, "active_stream_elapsed_s": round(stream_elapsed, 3)}
+    except BaseException:
+        try:
+            handle.stop()
+        except BaseException:
+            pass
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description="Verify CLI alignment, --backend auto, model_id derivation, and /api/config parity.")
     parser.add_argument("--server", type=Path, required=True)
@@ -285,6 +426,7 @@ def main():
     try:
         summary["cli_checks"] = test_cli_help_and_unknown_flag(args.server)
         summary["auto_and_config"] = run_auto_and_config_case(args)
+        summary["timeout_semantics"] = run_timeout_semantics_case(args)
         summary["passed"] = True
     except BaseException as exc:
         summary["error"] = f"{type(exc).__name__}: {exc}"

@@ -2,6 +2,7 @@
 #include "memory/SessionMemory.hpp"
 #include "utils/EnvUtils.hpp"
 #include "profile/Profiling.hpp"
+#include <aurex/aurex.hpp>
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -272,7 +273,8 @@ void Qwen4ExpMtpRuntime::Capture(Qwen4ExpBnb4Backend::Session& s) {
     BindRecurrentCheckpoint(s, ptrs);
     SubmitRecurrentCheckpoint(ptrs, true);
 }
-void Qwen4ExpMtpRuntime::Restore(Qwen4ExpBnb4Backend::Session& s, int keepPleRows, bool skipLinearState) {
+void Qwen4ExpMtpRuntime::Restore(Qwen4ExpBnb4Backend::Session& s, int keepPleRows,
+                                 bool skipLinearState, bool publishGdnHeads) {
     // Roll back a rejected verification window without treating it as a new
     // session generation. The dedicated epoch rejects prefetch tickets that
     // were prepared against the speculative target state.
@@ -289,9 +291,11 @@ void Qwen4ExpMtpRuntime::Restore(Qwen4ExpBnb4Backend::Session& s, int keepPleRow
     RecurrentCheckpointPtrs ptrs{};
     BindRecurrentCheckpoint(s, ptrs);
     SubmitRecurrentCheckpoint(ptrs, false, keepPleRows, skipLinearState);
-    target.PublishGdnHostHeadsToDevice(ctx, s);
+    if (publishGdnHeads) {
+        target.PublishGdnHostHeadsToDevice(ctx, s);
+    }
     s.ple_state_.prev_tokens = pleTokens; s.ple_state_.conv_head = pleHead;
-    if (s.ple_state_.conv_head_dev.valid()) {
+    if (publishGdnHeads && s.ple_state_.conv_head_dev.valid()) {
         ctx.memcpy_h2d(s.ple_state_.conv_head_dev.data(), &pleHead,
                        sizeof(pleHead));
     }
@@ -440,7 +444,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     if (emitted < width) {
         static const bool verifyOrder = aila::env::read_flag("AILA_Q4E_VERIFY_GDN_ORDER", false);
-        Restore(s, emitted, !verifyOrder);
+        Restore(s, emitted, !verifyOrder, /*publishGdnHeads=*/false);
         const float* ckpt_base = checkpoint.data_as<float>();
         int linear_idx = 0;
         for (size_t l = 0; l < target.layers_.size(); ++l) {
@@ -450,13 +454,54 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
                 ? (ckpt_base + static_cast<size_t>(linear_idx) * static_cast<size_t>(layerChunks_) * 4)
                 : nullptr;
             ++linear_idx;
-            ops::DeltaNetWeights weights{layer.linear_conv1d_weight->data_as<bf16>(), layer.linear_norm_weight->data_as<float>(),
-                layer.linear_A_log->data_as<float>(), layer.linear_dt_bias->data_as<bf16>()};
-            ops::DeltaNetState stateView{c.linear_state.data_as<float>(), c.linear_conv_state.data_as<float>(), c.linear_conv_head, true};
-            ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, weights, stateView,
-                linearInputs.data_as<bf16>() + l * 4 * static_cast<size_t>(linearAllDim_), target.buf_.attn_out.data_as<bf16>(),
-                emitted, verifyOrder, false, false, ckpt_state);
-            c.linear_conv_head = stateView.conv_head; c.device_state_dirty = stateView.device_state_dirty;
+            const bf16* lin_in = linearInputs.data_as<bf16>() + l * 4 * static_cast<size_t>(linearAllDim_);
+            if (!verifyOrder && (emitted == 1 || emitted == 2) &&
+                ops::supports_default_grouped_linear_delta_fastpath(
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.head_k_dim, layer.geom.head_v_dim,
+                    layer.geom.kernel, layer.geom.conv_rows)) {
+                if (emitted == 1) {
+                    aurex::gdn_decode_esimd_bf16(
+                        ctx.aurex(), lin_in,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        c.linear_state.data_as<float>(),
+                        c.linear_conv_state.data_as<float>(),
+                        target.buf_.attn_out.data_as<bf16>(),
+                        c.linear_conv_head, nullptr,
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true,
+                        /*state_in=*/ckpt_state);
+                } else {
+                    aurex::gdn_decode_2step_esimd_bf16(
+                        ctx.aurex(), lin_in,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        c.linear_state.data_as<float>(),
+                        c.linear_conv_state.data_as<float>(),
+                        target.buf_.attn_out.data_as<bf16>(),
+                        c.linear_conv_head, nullptr,
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true,
+                        /*state_in=*/ckpt_state);
+                }
+                c.linear_conv_head = (c.linear_conv_head + emitted) % 3;
+                c.device_state_dirty = true;
+            } else {
+                ops::DeltaNetWeights weights{layer.linear_conv1d_weight->data_as<bf16>(), layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(), layer.linear_dt_bias->data_as<bf16>()};
+                ops::DeltaNetState stateView{c.linear_state.data_as<float>(), c.linear_conv_state.data_as<float>(), c.linear_conv_head, true};
+                ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, weights, stateView,
+                    lin_in, target.buf_.attn_out.data_as<bf16>(),
+                    emitted, verifyOrder, false, false, ckpt_state);
+                c.linear_conv_head = stateView.conv_head; c.device_state_dirty = stateView.device_state_dirty;
+            }
             if (c.linear_conv_head_dev != nullptr) {
                 c.linear_conv_head_device_authority = false;
                 c.linear_conv_head_device_synced = false;

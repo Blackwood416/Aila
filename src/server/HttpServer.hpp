@@ -64,7 +64,8 @@ struct ServerOptions {
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
     std::chrono::milliseconds streamStallTimeout{5000};
-    std::chrono::milliseconds requestTimeout{120000};
+    // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout.
+    std::chrono::milliseconds requestTimeout{0};
     std::chrono::milliseconds drainTimeout{2000};
     // Opt-in CPU ledger observation. Zero leaves the original report/traffic unchanged.
     std::chrono::milliseconds memorySampleInterval{0};

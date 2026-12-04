@@ -224,9 +224,18 @@ public:
     bool UsesInferenceSlot() const { return !inferenceDone.load(); }
 
 private:
+    bool HasTimeout() const noexcept { return idleTimeout > 0ms; }
+    Clock::time_point Deadline() const noexcept {
+        return Clock::time_point(Clock::duration(deadlineNs.load(std::memory_order_acquire)));
+    }
+    void TouchActivity() noexcept;
+    std::chrono::milliseconds RemainingBudget() const noexcept;
+    void MarkTimedOut();
+    void ScheduleDeadlineCheck();
+    void ArmTimeoutGraceOnLoop();
     bool Alive();
-    bool Offer(std::string frame);
-    bool OfferAll(std::vector<std::string> frames);
+    bool Offer(std::string frame, bool allowAfterTimeout = false);
+    bool OfferAll(std::vector<std::string> frames, bool allowAfterTimeout = false);
     void StartStream(drogon::ResponseStreamPtr value);
     void SendHeaders();
     void SendJson(std::string body, int status);
@@ -246,13 +255,14 @@ private:
     Reply reply;
     std::string body;
     ChatIdentity identity;
-    Clock::time_point deadline;
+    std::chrono::milliseconds idleTimeout{0};
+    std::atomic<int64_t> deadlineNs{0};
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::string stagedFrame;
     std::string cancellationReason;
     bool framePending = false;
-    std::atomic<bool> cancelled{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false};
+    std::atomic<bool> cancelled{false}, timedOut{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false};
     bool responseStarted = false; // Request job only.
     bool streaming = false;       // Request job only.
     // These fields are accessed only on the connection's I/O loop.
@@ -1256,22 +1266,77 @@ RequestRun::RequestRun(std::shared_ptr<Service> service, const trantor::TcpConne
                        Reply reply, std::string body, ChatIdentity identity)
     : owner(service), connection(connection), key(connection.get()), loop(connection->getLoop()),
       reply(std::move(reply)), body(std::move(body)), identity(std::move(identity)),
-      deadline(Clock::now() + service->SnapshotRequestTimeout()) {}
+      idleTimeout(service->SnapshotRequestTimeout()) {
+    TouchActivity();
+}
+
+void RequestRun::TouchActivity() noexcept {
+    if (!HasTimeout()) return;
+    deadlineNs.store((Clock::now() + idleTimeout).time_since_epoch().count(), std::memory_order_release);
+}
+
+std::chrono::milliseconds RequestRun::RemainingBudget() const noexcept {
+    constexpr std::chrono::milliseconds kUnlimitedRpcBudget = std::chrono::hours(24);
+    if (!HasTimeout()) return kUnlimitedRpcBudget;
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(Deadline() - Clock::now());
+    return std::max(1ms, remaining);
+}
+
+void RequestRun::MarkTimedOut() {
+    if (!timedOut.exchange(true)) {
+        changed.notify_all();
+        loop->runInLoop([self = shared_from_this()] { self->ArmTimeoutGraceOnLoop(); });
+    }
+}
 
 bool RequestRun::Alive() {
-    if (!cancelled.load() && Clock::now() >= deadline) Cancel("request_timeout");
-    return !cancelled.load() && !ioFailed.load();
+    if (HasTimeout() && !cancelled.load() && !timedOut.load() && Clock::now() >= Deadline()) {
+        MarkTimedOut();
+    }
+    return !cancelled.load() && !ioFailed.load() && !timedOut.load();
 }
 
 void RequestRun::ArmDeadline() {
-    loop->runInLoop([self = shared_from_this()] {
-        const double remaining = std::max(0.001, std::chrono::duration<double>(self->deadline - Clock::now()).count());
-        self->deadlineTimer = self->loop->runAfter(remaining, [weak = self->weak_from_this()] {
-            if (auto run = weak.lock()) {
-                run->deadlineTimer = trantor::InvalidTimerId;
+    if (!HasTimeout()) return;
+    loop->runInLoop([self = shared_from_this()] { self->ScheduleDeadlineCheck(); });
+}
+
+void RequestRun::ScheduleDeadlineCheck() {
+    loop->assertInLoopThread();
+    if (!HasTimeout() || cancelled.load() || ioDone.load() || timedOut.load() || deliveryComplete.load()) return;
+    const auto now = Clock::now();
+    const auto target = Deadline();
+    if (now >= target) {
+        MarkTimedOut();
+        return;
+    }
+    const double remaining = std::max(0.001, std::chrono::duration<double>(target - now).count());
+    deadlineTimer = loop->runAfter(remaining, [weak = weak_from_this()] {
+        if (auto run = weak.lock()) {
+            run->deadlineTimer = trantor::InvalidTimerId;
+            run->ScheduleDeadlineCheck();
+        }
+    });
+}
+
+void RequestRun::ArmTimeoutGraceOnLoop() {
+    loop->assertInLoopThread();
+    if (cancelled.load() || ioDone.load() || deliveryComplete.load()) return;
+    if (deadlineTimer != trantor::InvalidTimerId) {
+        loop->invalidateTimer(deadlineTimer);
+        deadlineTimer = trantor::InvalidTimerId;
+    }
+    // Give Execute() a brief grace window to deliver an explicit HTTP 504 JSON
+    // or SSE error + [DONE] frame before falling back to hard socket closure.
+    auto service = owner.lock();
+    const auto grace = service ? std::max(250ms, service->options.drainTimeout) : 2000ms;
+    deadlineTimer = loop->runAfter(std::chrono::duration<double>(grace).count(), [weak = weak_from_this()] {
+        if (auto run = weak.lock()) {
+            run->deadlineTimer = trantor::InvalidTimerId;
+            if (!run->deliveryComplete.load() && !run->ioDone.load()) {
                 run->Cancel("request_timeout");
             }
-        });
+        }
     });
 }
 
@@ -1299,13 +1364,17 @@ void RequestRun::JobFinished() {
     if (auto service = owner.lock()) service->Retire(this);
 }
 
-bool RequestRun::Offer(std::string frame) {
-    if (!Alive()) return false;
+bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
+    if (allowAfterTimeout) {
+        if (cancelled.load() || ioFailed.load()) return false;
+    } else if (!Alive()) {
+        return false;
+    }
     if (frame.size() > MaxFrameBytes) throw ApiError(500, "stream_frame_too_large", "A formatted stream event exceeds the frame limit");
     const auto bytes = frame.size();
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (cancelled.load()) return false;
+        if (cancelled.load() || ioFailed.load() || (!allowAfterTimeout && timedOut.load())) return false;
         if (framePending) throw std::logic_error("Only one HTTP handoff frame is permitted");
         stagedFrame = std::move(frame);
         framePending = true;
@@ -1315,17 +1384,17 @@ bool RequestRun::Offer(std::string frame) {
     // another IPC token. This also bounds the cross-thread loop handoff.
     loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
     std::unique_lock<std::mutex> lock(mutex);
-    while (framePending && !cancelled.load() && !ioFailed.load()) {
+    while (framePending && !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load())) {
         changed.wait_for(lock, 10ms);
-        if (Clock::now() >= deadline) {
-            lock.unlock(); Cancel("request_timeout"); lock.lock();
+        if (!allowAfterTimeout && HasTimeout() && !timedOut.load() && Clock::now() >= Deadline()) {
+            lock.unlock(); MarkTimedOut(); lock.lock();
         }
     }
-    return !cancelled.load() && !ioFailed.load();
+    return !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load());
 }
 
-bool RequestRun::OfferAll(std::vector<std::string> frames) {
-    for (auto& frame : frames) if (!Offer(std::move(frame))) return false;
+bool RequestRun::OfferAll(std::vector<std::string> frames, bool allowAfterTimeout) {
+    for (auto& frame : frames) if (!Offer(std::move(frame), allowAfterTimeout)) return false;
     return true;
 }
 
@@ -1375,12 +1444,22 @@ void RequestRun::SendJson(std::string text, int status) {
 }
 
 void RequestRun::SendError(const ApiError& error, ChatOutput* output) {
-    if (cancelled.load()) return;
+    if (cancelled.load() || ioFailed.load()) return;
     if (!responseStarted) { SendJson(error.ToJson(), error.httpStatus); return; }
     if (streaming && output) {
+        bool busyPending = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            busyPending = framePending;
+        }
+        if (busyPending) {
+            Cancel(timedOut.load() ? "request_timeout" : "response_failed");
+            return;
+        }
         auto result = output->Fail(error);
-        if (OfferAll(std::move(result.sseFrames))) EndStream();
-    } else Cancel("response_failed");
+        if (OfferAll(std::move(result.sseFrames), true)) EndStream();
+        else Cancel(timedOut.load() ? "request_timeout" : "response_failed");
+    } else Cancel(timedOut.load() ? "request_timeout" : "response_failed");
 }
 
 void RequestRun::SchedulePump() {
@@ -1531,7 +1610,15 @@ void RequestRun::Execute() noexcept {
         ~ScopedVisionTempFiles() { Cleanup(); }
     };
     try {
-        if (!service || !Alive()) throw ApiError(503, "server_stopping", "Request cancelled before preparation");
+        auto makeTimeoutError = [&] {
+            return ApiError(504, "request_timeout",
+                            "Request timed out after " + std::to_string(idleTimeout.count()) +
+                                " ms without inference progress");
+        };
+        if (!service || !Alive()) {
+            if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
+            throw ApiError(503, "server_stopping", "Request cancelled before preparation");
+        }
         const auto configSnap = service->SnapshotConfig();
         if (service->diffusionWorker) {
             auto prepared = PrepareDiffusionChat(body, configSnap.chat);
@@ -1583,12 +1670,13 @@ void RequestRun::Execute() noexcept {
             dgParams.doSample = prepared.options.generation.doSample;
             dgParams.samplingSeed = prepared.options.generation.samplingSeed;
             dgParams.useFixedSeed = prepared.options.generation.useFixedSeed;
-            const auto runBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            const auto runBudget = RemainingBudget();
             const auto dgRes = service->diffusionWorker->GenerateMessagesStream(
                 messagesJson,
                 dgParams,
                 [&](std::string_view chunk) -> bool {
                     if (!Alive()) return false;
+                    TouchActivity();
                     auto frames = output->PushText(chunk);
                     if (streaming && !OfferAll(std::move(frames))) return false;
                     return Alive();
@@ -1596,6 +1684,9 @@ void RequestRun::Execute() noexcept {
                 [&]() -> bool { return !Alive(); },
                 runBudget);
             tempFiles.Cleanup();
+            if (timedOut.load() && !cancelled.load() && !ioFailed.load()) {
+                throw makeTimeoutError();
+            }
             wire::Summary summary;
             if (dgRes.cancelled || !Alive()) {
                 summary.status = wire::RequestStatus::Cancelled;
@@ -1627,10 +1718,10 @@ void RequestRun::Execute() noexcept {
         hasVisionRequest = !prepared.images.empty();
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
-        const auto createDeadline = std::min(deadline, Clock::now() + 2s);
+        const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 2s) : (Clock::now() + 2s);
         while (!session && Alive()) {
             try {
-                const auto budget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+                const auto budget = RemainingBudget();
                 if (hasVisionRequest) {
                     auto cached = service->TakeSession({});
                     session = std::move(cached.session);
@@ -1674,7 +1765,9 @@ void RequestRun::Execute() noexcept {
                 std::this_thread::sleep_for(2ms);
             }
         }
+        if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
+        TouchActivity();
         if (hasVisionRequest) {
             ScopedVisionTempFiles tempFiles;
             static std::atomic<uint64_t> sVisionTmpSeq{0};
@@ -1701,18 +1794,21 @@ void RequestRun::Execute() noexcept {
                 tempFiles.paths.push_back(filePath);
                 tempFiles.utf8Paths.push_back(filePath.u8string());
             }
-            const auto encodeBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            const auto encodeBudget = RemainingBudget();
             const auto encoded = session->EncodeVision(tempFiles.utf8Paths, encodeBudget);
             tempFiles.Cleanup();
+            TouchActivity();
             std::vector<uint32_t> tokenCounts;
             tokenCounts.reserve(encoded.segments.size());
             for (const auto& seg : encoded.segments) {
                 tokenCounts.push_back(seg.tokenCount);
             }
             FinalizeVisionChat(prepared, tokenCounts, *service->tokenizer, configSnap.chat);
+            if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
             if (!Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before vision apply");
-            const auto applyBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+            const auto applyBudget = RemainingBudget();
             session->ApplyVision(prepared.promptIds, applyBudget);
+            TouchActivity();
         }
         const size_t totalPromptTokens = prepared.promptIds.size();
         if (service->options.reuseSessions && !hasVisionRequest) {
@@ -1732,14 +1828,16 @@ void RequestRun::Execute() noexcept {
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
             prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
         service->ObserveCache(this, cachedPromptTokens);
-        const auto submitBudget = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+        const auto submitBudget = RemainingBudget();
         request = session->Submit(std::move(prepared.promptIds), prepared.options, submitBudget);
+        TouchActivity();
         if (Alive() && streaming) { SendHeaders(); OfferAll(output->Begin()); }
         while (Alive()) {
             const auto next = request->Read(10ms);
             if (next.status == host::InferenceReadStatus::Timeout) continue;
             if (next.status == host::InferenceReadStatus::Closed || !next.event)
                 throw ApiError(502, "incomplete_inference", "Worker closed the request without a terminal event");
+            TouchActivity();
             if (next.event->terminal) {
                 generated = next.event->summary.generatedTokens;
                 finishReason = std::string(wire::to_string(next.event->summary.endReason));
@@ -1761,6 +1859,9 @@ void RequestRun::Execute() noexcept {
             auto frames = output->PushText(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming && !OfferAll(std::move(frames))) break;
         }
+        if (timedOut.load() && !cancelled.load() && !ioFailed.load()) {
+            throw makeTimeoutError();
+        }
         }
     } catch (const ApiError& error) {
         errorReason = error.what();
@@ -1771,7 +1872,19 @@ void RequestRun::Execute() noexcept {
         catch (...) { Cancel("response_failed"); }
     } catch (const host::InferenceClientError& error) {
         errorReason = error.what();
-        try { SendError(ClientError(error), output.get()); } catch (...) { Cancel("response_failed"); }
+        const bool isReqTimeout = timedOut.load() ||
+            (HasTimeout() && error.Code() == host::ClientErrorCode::Timeout && Clock::now() >= Deadline());
+        if (isReqTimeout) {
+            MarkTimedOut();
+            try {
+                SendError(ApiError(504, "request_timeout",
+                                   "Request timed out after " + std::to_string(idleTimeout.count()) +
+                                       " ms without inference progress"),
+                          output.get());
+            } catch (...) { Cancel("request_timeout"); }
+        } else {
+            try { SendError(ClientError(error), output.get()); } catch (...) { Cancel("response_failed"); }
+        }
     } catch (const std::exception& error) {
         errorReason = error.what();
         try { SendError(ApiError(500, "inference_error", std::string(error.what()).substr(0, 1024)), output.get()); }
@@ -1783,6 +1896,7 @@ void RequestRun::Execute() noexcept {
     }
     releaseInference();
     if (cancelled.load()) outcome = CancellationReason();
+    else if (timedOut.load()) outcome = "request_timeout";
     else if (ioFailed.load()) outcome = "failed";
     const auto durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - requestStart).count();
     std::ostringstream logLine;
@@ -2288,7 +2402,10 @@ int RunHttpServer(const ServerOptions& options,
     constexpr size_t kTransportMaxBodyBytes = 64 * 1024 * 1024;
     app.setClientMaxBodySize(kTransportMaxBodyBytes).setClientMaxMemoryBodySize(kTransportMaxBodyBytes);
     app.setMaxConnectionNum(MaxConnections).setMaxConnectionNumPerIP(MaxConnections);
-    app.setIdleConnectionTimeout(static_cast<size_t>(std::max<int64_t>(options.requestTimeout.count() / 1000 + 10, 610)));
+    // Request lifetimes and idle deadlines are managed by RequestRun / drainTimeout;
+    // keep Drogon's socket-level idle reaper disabled so long prefills or
+    // non-streaming long reasoning requests are never severed silently.
+    app.setIdleConnectionTimeout(0);
     app.setAfterAcceptSockOptCallback([service](int descriptor) { service->SocketOptions(descriptor); });
     app.setConnectionCallback([service](const trantor::TcpConnectionPtr& connection) { service->Connected(connection); });
     app.registerPreRoutingAdvice([service](const drogon::HttpRequestPtr& request,
