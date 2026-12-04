@@ -565,6 +565,11 @@ Limits extended_generation_limits() noexcept {
     limits.maxGeneratedTokens = kExtendedMaxGeneratedTokens;
     return limits;
 }
+Limits extended_generation_v2_limits() noexcept {
+    auto limits = hard_limits();
+    limits.maxGeneratedTokens = kExtendedMaxGeneratedTokensV2;
+    return limits;
+}
 Limits extended_context_limits() noexcept {
     auto limits = hard_limits();
     limits.maxPromptTokens = kExtendedMaxPromptTokens;
@@ -578,7 +583,7 @@ Limits extended_context_limits() noexcept {
 // either extension alone or both together without widening a single field past
 // its own designed ceiling.
 Limits absolute_limits() noexcept {
-    const auto generation = extended_generation_limits();
+    const auto generation = extended_generation_v2_limits();
     const auto context = extended_context_limits();
     auto limits = hard_limits();
 #define AILA_ABSOLUTE_LIMIT(field) limits.field = (std::max)(generation.field, context.field);
@@ -590,9 +595,12 @@ Limits configure_limits_ceiling(const Limits& offered,
                                 const std::vector<std::string>& requiredCapabilities) {
     auto ceiling = offered;
     const auto defaults = hard_limits();
-    if (ceiling.maxGeneratedTokens == hard_limits().maxGeneratedTokens &&
-        std::find(requiredCapabilities.begin(), requiredCapabilities.end(), kExtendedGenerationCapability) != requiredCapabilities.end()) {
-        ceiling.maxGeneratedTokens = kExtendedMaxGeneratedTokens;
+    if (ceiling.maxGeneratedTokens == defaults.maxGeneratedTokens) {
+        if (std::find(requiredCapabilities.begin(), requiredCapabilities.end(), kExtendedGenerationV2Capability) != requiredCapabilities.end()) {
+            ceiling.maxGeneratedTokens = kExtendedMaxGeneratedTokensV2;
+        } else if (std::find(requiredCapabilities.begin(), requiredCapabilities.end(), kExtendedGenerationCapability) != requiredCapabilities.end()) {
+            ceiling.maxGeneratedTokens = kExtendedMaxGeneratedTokens;
+        }
     }
     // The context extension owns four fields and each is raised only from its
     // untouched default, so a Worker that deliberately offered a smaller value
@@ -621,6 +629,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("host_sampling_v1");
     capabilities.emplace_back("legacy_prefill_logits_v1");
     capabilities.emplace_back("extended_generation_v1");
+    capabilities.emplace_back("extended_generation_v2");
     capabilities.emplace_back("extended_context_v1");
     capabilities.emplace_back("worker_log_control_v1");
     capabilities.emplace_back("runtime_memory_v1");

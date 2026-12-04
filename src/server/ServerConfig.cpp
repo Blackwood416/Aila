@@ -1,4 +1,5 @@
 #include "server/ServerConfig.hpp"
+#include "ipc/InferenceProtocol.hpp"
 
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
@@ -31,7 +32,9 @@ constexpr size_t kMaxConfigBytes = 256 * 1024;
 constexpr size_t kMinBodyBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
 constexpr size_t kMinOutputBytes = 4096;
-constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
+constexpr size_t kDefaultAutoMinOutputBytes = 256 * 1024;
+constexpr uint32_t kMaxConfiguredMaxNewTokens = aila::ipc::v2::kExtendedMaxGeneratedTokensV2;
 constexpr uint64_t kMinRequestTimeoutMs = 1000;
 constexpr uint64_t kMaxRequestTimeoutMs = 600000;
 constexpr uint64_t kMinStreamStallMs = 100;
@@ -678,8 +681,13 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (imm.isMember("max_new_tokens")) {
             const uint32_t ceiling = std::max<uint32_t>(1, maxNewTokensCeiling);
-            target.immediate.maxNewTokens = static_cast<uint32_t>(
-                RequireUnsignedRange(imm["max_new_tokens"], "immediate.max_new_tokens", 1, ceiling));
+            const auto& v = imm["max_new_tokens"];
+            if (v.isString() && v.asString() == "auto") {
+                target.immediate.maxNewTokens = 0;
+            } else {
+                target.immediate.maxNewTokens = static_cast<uint32_t>(
+                    RequireUnsignedRange(v, "immediate.max_new_tokens", 0, ceiling));
+            }
             if (presence) presence->maxNewTokens = true;
         }
         if (imm.isMember("max_body_bytes")) {
@@ -688,8 +696,18 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->maxBodyBytes = true;
         }
         if (imm.isMember("max_output_bytes")) {
-            target.immediate.maxOutputBytes = RequireUnsignedRange(imm["max_output_bytes"], "immediate.max_output_bytes",
-                                                                   kMinOutputBytes, kMaxOutputBytes);
+            const auto& v = imm["max_output_bytes"];
+            if (v.isString() && v.asString() == "auto") {
+                target.immediate.maxOutputBytes = 0;
+            } else {
+                const uint64_t parsed = RequireUnsignedRange(v, "immediate.max_output_bytes", 0, kMaxOutputBytes);
+                if (parsed != 0 && parsed < kMinOutputBytes) {
+                    InvalidParam("immediate.max_output_bytes",
+                                 "Expected 0 (auto) or an integer in " + std::to_string(kMinOutputBytes) + ".." +
+                                     std::to_string(kMaxOutputBytes));
+                }
+                target.immediate.maxOutputBytes = parsed;
+            }
             if (presence) presence->maxOutputBytes = true;
         }
         if (imm.isMember("request_timeout_ms")) {
@@ -894,7 +912,7 @@ void LoadConfigFile(const std::filesystem::path& path, PersistentServerConfig& t
     }
     const std::string content = buffer.str();
     const Json::Value root = ParseStrictConfigJson(content);
-    ApplyConfigPatch(root, target, 32768, true, &presence);
+    ApplyConfigPatch(root, target, kMaxConfiguredMaxNewTokens, true, &presence);
 }
 
 void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentServerConfig& config) {
@@ -1015,7 +1033,12 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
     value["active"] = ToRedactedApiConfigJson(active);
     value["saved"] = ToRedactedApiConfigJson(saved);
     Json::Value limits(Json::objectValue);
+    const uint32_t effMaxNew = EffectiveMaxNewTokens(active.immediate.maxNewTokens, maxNewTokensCeiling);
+    const size_t effMaxOut = EffectiveMaxOutputBytes(active.immediate.maxOutputBytes, effMaxNew);
     limits["max_new_tokens_ceiling"] = Json::UInt(maxNewTokensCeiling);
+    limits["effective_max_new_tokens"] = Json::UInt(effMaxNew);
+    limits["max_output_bytes_ceiling"] = Json::UInt64(kMaxOutputBytes);
+    limits["effective_max_output_bytes"] = Json::UInt64(effMaxOut);
     limits["context_tokens"] = Json::UInt(contextTokens);
     value["limits"] = std::move(limits);
     value["env_catalog"] = EnvCatalogToJson();
@@ -1071,7 +1094,28 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     return config;
 }
 
-void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat) {
+uint32_t EffectiveMaxNewTokens(uint32_t configured, uint32_t ceiling) noexcept {
+    const uint32_t safeCeiling = std::max<uint32_t>(1, ceiling);
+    if (configured == 0 || configured > safeCeiling) {
+        return safeCeiling;
+    }
+    return configured;
+}
+
+size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewTokens) noexcept {
+    if (configured != 0) {
+        const uint64_t clamped = std::clamp<uint64_t>(configured, kMinOutputBytes, kMaxOutputBytes);
+        return static_cast<size_t>(clamped);
+    }
+    // Auto scale: ~16 bytes/token accommodates multi-byte UTF-8 and JSON/SSE
+    // escaping overhead without artificially capping long generations at 256 KiB.
+    const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, effectiveMaxNewTokens)) * 16ULL;
+    const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinOutputBytes, kMaxOutputBytes);
+    return static_cast<size_t>(clamped);
+}
+
+void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat,
+                          uint32_t maxNewTokensCeiling) {
     options.modelId = immediate.modelId;
     options.logLevel = immediate.logLevel;
     options.defaultTemperature = immediate.defaultTemperature;
@@ -1082,11 +1126,15 @@ void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& optio
     options.streamStallTimeout = std::chrono::milliseconds(immediate.streamStallMs);
     options.streamBufferBytes = static_cast<size_t>(immediate.streamBufferBytes);
 
+    const uint32_t ceiling = maxNewTokensCeiling > 0
+        ? maxNewTokensCeiling
+        : (chat.maxContextTokens > 1 ? (chat.maxContextTokens - 1) : 1);
+    const uint32_t effectiveMaxNew = EffectiveMaxNewTokens(immediate.maxNewTokens, ceiling);
     chat.modelId = immediate.modelId;
     chat.defaultTemperature = immediate.defaultTemperature;
-    chat.maxNewTokens = immediate.maxNewTokens;
+    chat.maxNewTokens = effectiveMaxNew;
     chat.maxBodyBytes = static_cast<size_t>(immediate.maxBodyBytes);
-    chat.maxOutputBytes = static_cast<size_t>(immediate.maxOutputBytes);
+    chat.maxOutputBytes = EffectiveMaxOutputBytes(immediate.maxOutputBytes, effectiveMaxNew);
 }
 
 namespace {
@@ -1209,13 +1257,13 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
      "Compatible decode rows, 1..4 and <= sessions (1)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
-     "Per-request generation limit, 1..32768 (1024)"},
+     "Per-request generation limit, 0/auto (= context - 1) or 1..262144 (auto)"},
     {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
      "Default temperature when omitted, 0..2 (0.6)"},
     {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
      "Request body & rendered prompt limit, 65536..4194304 (65536)"},
     {"--max-output-bytes", {}, CliArgKind::Required, "--max-output-bytes N",
-     "Per-request serialized output limit, 4096..4194304 (262144)"},
+     "Per-request serialized output limit, 0/auto or 4096..67108864 (auto)"},
     {"--max-device-bytes", {}, CliArgKind::Required, "--max-device-bytes N",
      "Worker explicit USM device ceiling (0=unlimited)"},
     {"--max-pinned-host-bytes", {}, CliArgKind::Required, "--max-pinned-host-bytes N",
@@ -1491,7 +1539,12 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
             result.cliProvided.decodeBatchSize = true;
         } else if (name == "--max-new-tokens") {
-            options.maxNewTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 32768, name));
+            if (value == "auto") {
+                options.maxNewTokens = 0;
+            } else {
+                options.maxNewTokens = static_cast<uint32_t>(
+                    ParseCliUnsigned(value, 0, kMaxConfiguredMaxNewTokens, name));
+            }
             result.cliProvided.maxNewTokens = true;
         } else if (name == "--default-temperature") {
             options.defaultTemperature = ParseCliTemperature(value);
@@ -1500,7 +1553,17 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.maxBodyBytes = static_cast<size_t>(ParseCliUnsigned(value, kMinBodyBytes, kMaxBodyBytes, name));
             result.cliProvided.maxBodyBytes = true;
         } else if (name == "--max-output-bytes") {
-            options.maxOutputBytes = static_cast<size_t>(ParseCliUnsigned(value, kMinOutputBytes, kMaxOutputBytes, name));
+            if (value == "auto") {
+                options.maxOutputBytes = 0;
+            } else {
+                const uint64_t parsed = ParseCliUnsigned(value, 0, kMaxOutputBytes, name);
+                if (parsed != 0 && parsed < kMinOutputBytes) {
+                    throw std::invalid_argument(
+                        "Invalid --max-output-bytes (expected 0/auto or " +
+                        std::to_string(kMinOutputBytes) + ".." + std::to_string(kMaxOutputBytes) + ")");
+                }
+                options.maxOutputBytes = static_cast<size_t>(parsed);
+            }
             result.cliProvided.maxOutputBytes = true;
         } else if (name == "--max-device-bytes") {
             options.maxDeviceBytes = ParseCliUnsigned(value, 0, (std::numeric_limits<uint64_t>::max)(), name);
@@ -1866,7 +1929,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidModelId(options.modelId)) {
         throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
     }
-    if (options.maxNewTokens >= options.contextTokens) {
+    if (options.maxNewTokens > 0 && options.maxNewTokens >= options.contextTokens) {
         options.maxNewTokens = options.contextTokens - 1;
     }
 

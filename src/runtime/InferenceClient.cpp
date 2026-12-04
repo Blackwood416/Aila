@@ -1197,8 +1197,12 @@ std::shared_ptr<InferenceClient> InferenceClient::Connect(
         throw InferenceClientError(ClientErrorCode::RemoteError, "Invalid inference client configuration: " + error.message,
                                    wire::ErrorCode::InvalidArgument);
     }
-    if (options.limits.maxGeneratedTokens > wire::hard_limits().maxGeneratedTokens &&
-        std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_generation_v1") == options.requiredCapabilities.end()) {
+    if (options.limits.maxGeneratedTokens > wire::kExtendedMaxGeneratedTokens &&
+        std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_generation_v2") == options.requiredCapabilities.end()) {
+        options.requiredCapabilities.emplace_back("extended_generation_v2");
+    } else if (options.limits.maxGeneratedTokens > wire::hard_limits().maxGeneratedTokens &&
+        std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_generation_v1") == options.requiredCapabilities.end() &&
+        std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_generation_v2") == options.requiredCapabilities.end()) {
         options.requiredCapabilities.emplace_back("extended_generation_v1");
     }
     // The context extension is a separate capability, so it is auto-required

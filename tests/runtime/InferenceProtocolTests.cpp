@@ -352,6 +352,7 @@ void TestModelCapabilities() {
     current.emplace_back("host_sampling_v1");
     current.emplace_back("legacy_prefill_logits_v1");
     current.emplace_back("extended_generation_v1");
+    current.emplace_back("extended_generation_v2");
     current.emplace_back("extended_context_v1");
     current.emplace_back("worker_log_control_v1");
     current.emplace_back("runtime_memory_v1");
@@ -471,18 +472,18 @@ void TestExtendedGenerationLimits() {
 void TestExtendedContextLimits() {
     wire::ValidationError error;
     // The absolute combination ceiling keeps every field at its own design
-    // bound: generation from one extension, context from the other.
+    // bound: generation from extended_generation_v2, context from extended_context_v1.
     const auto absolute = wire::absolute_limits();
     Expect(absolute.maxPromptTokens == wire::kExtendedMaxPromptTokens &&
                absolute.maxAttachmentBytes == wire::kExtendedMaxAttachmentBytes &&
                absolute.maxPrefillChunkSize == wire::kExtendedMaxPrefillChunkSize &&
                absolute.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens &&
-               absolute.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokens,
+               absolute.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
            "Absolute combination ceiling lost an extended field");
     // The aggregate budget must admit four maximal prompt+output requests, and
     // the attachment ceiling must be able to carry the maximum prompt.
     Expect(wire::kExtendedMaxOutstandingTokens ==
-               4ULL * (wire::kExtendedMaxPromptTokens + wire::kExtendedMaxGeneratedTokens),
+               4ULL * (wire::kExtendedMaxPromptTokens + wire::kExtendedMaxGeneratedTokensV2),
            "Outstanding token ceiling cannot hold four long requests");
     Expect(wire::kExtendedMaxAttachmentBytes / sizeof(int32_t) >= wire::kExtendedMaxPromptTokens,
            "Attachment bytes cannot carry the maximum prompt");
@@ -557,6 +558,36 @@ void TestExtendedContextLimits() {
     Expect(contextOnly.maxGeneratedTokens == wire::hard_limits().maxGeneratedTokens &&
                contextOnly.maxPromptTokens == wire::kExtendedMaxPromptTokens,
            "Context extension silently widened the generation field");
+
+    const auto generationV2Only = wire::configure_limits_ceiling(
+        wire::hard_limits(), {std::string(wire::kExtendedGenerationV2Capability)});
+    Expect(generationV2Only.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2 &&
+               generationV2Only.maxPromptTokens == wire::hard_limits().maxPromptTokens &&
+               generationV2Only.maxOutstandingTokens == wire::hard_limits().maxOutstandingTokens,
+           "Generation v2 extension silently widened a context field");
+    {
+        auto cfgV2 = Command(wire::Method::WorkerConfigure);
+        cfgV2.requiredCapabilities.emplace_back("extended_generation_v2");
+        cfgV2.requiredCapabilities.emplace_back("extended_context_v1");
+        cfgV2.limits.maxGeneratedTokens = wire::kExtendedMaxGeneratedTokensV2;
+        cfgV2.limits.maxPromptTokens = wire::kExtendedMaxPromptTokens;
+        cfgV2.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
+        cfgV2.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
+        cfgV2.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
+        Frame frameV2 = Make(cfgV2);
+        wire::Command parsedV2;
+        Success(wire::parse_command(frameV2, parsedV2, error), error);
+        Expect(parsedV2.limits.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
+               "extended_generation_v2 did not round-trip 262144 generated token limit");
+        auto submitV2 = Command(wire::Method::RequestSubmit);
+        submitV2.promptIds = {5, 3};
+        submitV2.generation.maxNewTokens = 65536;
+        Frame subFrame;
+        Success(wire::make_command(submitV2, subFrame, error, cfgV2.limits), error);
+        wire::Command recoveredV2;
+        Success(wire::parse_command(subFrame, recoveredV2, error, cfgV2.limits), error);
+        Expect(recoveredV2.generation.maxNewTokens == 65536, "65536 maxNewTokens did not survive round-trip");
+    }
 
     // Submit round trips an actually long attachment the default limit could
     // never carry, and the negotiated limits bound both reservation terms.

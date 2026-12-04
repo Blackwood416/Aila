@@ -321,8 +321,8 @@ public:
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(this->options.prefillChunkSize, chat.maxPromptTokens);
         chat.maxBodyBytes = this->options.maxBodyBytes;
-        chat.maxNewTokens = this->options.maxNewTokens;
-        chat.maxOutputBytes = this->options.maxOutputBytes;
+        chat.maxNewTokens = EffectiveMaxNewTokens(this->options.maxNewTokens, this->maxNewTokensCeiling);
+        chat.maxOutputBytes = EffectiveMaxOutputBytes(this->options.maxOutputBytes, chat.maxNewTokens);
         chat.defaultTemperature = this->options.defaultTemperature;
         chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
             ? ModelFamily::Qwen3Dense
@@ -376,10 +376,11 @@ public:
             ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
             : chat::ReasoningEffortCapabilities{};
         maxNewTokensCeiling = std::max<uint32_t>(1, newCeiling);
-        if (options.maxNewTokens > maxNewTokensCeiling) {
+        if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
             options.maxNewTokens = maxNewTokensCeiling;
         }
-        chat.maxNewTokens = options.maxNewTokens;
+        chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
+        chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
     }
 
     void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
@@ -389,10 +390,11 @@ public:
         chat.maxPromptTokens = maxSeq;
         chat.allowVision = visionEnabled;
         maxNewTokensCeiling = maxSeq > 1 ? std::min<uint32_t>(maxNewTokensCeiling, maxSeq - 1) : 1;
-        if (options.maxNewTokens > maxNewTokensCeiling) {
+        if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
             options.maxNewTokens = maxNewTokensCeiling;
         }
-        chat.maxNewTokens = options.maxNewTokens;
+        chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
+        chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
     }
 
     void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
@@ -447,10 +449,11 @@ public:
             ApplyConfigPatch(root, nextSaved, maxNewTokensCeiling, false, nullptr);
             SaveConfigFileAtomic(options.configFile, nextSaved);
             const std::string prevLogLevel = options.logLevel;
-            ApplyImmediateConfig(nextSaved.immediate, options, chat);
-            if (options.maxNewTokens > maxNewTokensCeiling) {
+            ApplyImmediateConfig(nextSaved.immediate, options, chat, maxNewTokensCeiling);
+            if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
                 options.maxNewTokens = std::max<uint32_t>(1, maxNewTokensCeiling);
-                chat.maxNewTokens = options.maxNewTokens;
+                chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
+                chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
             }
             savedConfig = std::move(nextSaved);
             persistentLoaded = true;
@@ -936,10 +939,12 @@ public:
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
         value["max_new_tokens"] = chat.maxNewTokens;
+        value["configured_max_new_tokens"] = options.maxNewTokens;
         value["prefill_chunk_size"] = chat.prefillChunkSize;
         value["default_temperature"] = chat.defaultTemperature;
         value["max_body_bytes"] = Json::UInt64(chat.maxBodyBytes);
-        value["max_output_bytes"] = Json::UInt64(options.maxOutputBytes);
+        value["max_output_bytes"] = Json::UInt64(chat.maxOutputBytes);
+        value["configured_max_output_bytes"] = Json::UInt64(options.maxOutputBytes);
         value["request_timeout_ms"] = Json::Int64(options.requestTimeout.count());
         value["stream_stall_ms"] = Json::Int64(options.streamStallTimeout.count());
         value["stream_buffer_bytes"] = Json::UInt64(options.streamBufferBytes);
@@ -1560,7 +1565,7 @@ void RequestRun::Execute() noexcept {
                 "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
                 " backend=diffusion_gemma_nf4 stream=" + (streaming ? "true" : "false") +
                 " images=" + std::to_string(prepared.images.size()));
-            output = std::make_unique<ChatOutput>(identity, prepared, configSnap.options.maxOutputBytes);
+            output = std::make_unique<ChatOutput>(identity, prepared, configSnap.chat.maxOutputBytes);
             if (Alive() && streaming) { SendHeaders(); OfferAll(output->Begin()); }
             DiffusionChatParams dgParams;
             dgParams.maxNewTokens = prepared.options.generation.maxNewTokens;
@@ -1718,7 +1723,7 @@ void RequestRun::Execute() noexcept {
             " lcp=" + std::to_string(lcpTokens) +
             " trunc_restored=" + std::to_string(truncRestored));
         prepared.cachedPromptTokens = cachedPromptTokens;
-        output = std::make_unique<ChatOutput>(identity, prepared, configSnap.options.maxOutputBytes);
+        output = std::make_unique<ChatOutput>(identity, prepared, configSnap.chat.maxOutputBytes);
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
             prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
         service->ObserveCache(this, cachedPromptTokens);
@@ -2253,7 +2258,7 @@ int RunHttpServer(const ServerOptions& options,
             " kv_type=" + options.kvType +
             " modalities=[" + mods + "]" +
             " context=" + std::to_string(options.contextTokens) +
-            " max_new_tokens=" + std::to_string(options.maxNewTokens) +
+            " max_new_tokens=" + (options.maxNewTokens == 0 ? std::string("auto") : std::to_string(options.maxNewTokens)) +
             " sessions=" + std::to_string(options.maxSessions) +
             " decode_batch=" + std::to_string(options.maxDecodeBatchSize) +
             " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
@@ -2265,7 +2270,7 @@ int RunHttpServer(const ServerOptions& options,
         ? std::min<uint32_t>(options.contextTokens, 2048)
         : options.contextTokens;
     const uint32_t initialMaxNewTokensCeiling = effectiveInitialContext > 1
-        ? std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, effectiveInitialContext - 1)
+        ? std::min<uint32_t>(wire::kExtendedMaxGeneratedTokensV2, effectiveInitialContext - 1)
         : 1;
     const int mediaLogLevel = std::max(0, static_cast<int>(initialLogLevel));
 
@@ -2825,8 +2830,8 @@ int RunHttpServer(const ServerOptions& options,
                     clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
                         options.contextTokens * uint32_t{sizeof(int32_t)});
                     const uint32_t negotiatedMaxGenerated = options.contextTokens > 1
-                        ? std::max(options.maxNewTokens, std::min<uint32_t>(wire::kExtendedMaxGeneratedTokens, options.contextTokens - 1))
-                        : options.maxNewTokens;
+                        ? std::min<uint32_t>(wire::kExtendedMaxGeneratedTokensV2, options.contextTokens - 1)
+                        : 1;
                     clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
                     clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
                     clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,

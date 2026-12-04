@@ -21,9 +21,11 @@ struct ImmediateConfig {
     std::string modelId = "qwen3";
     std::string logLevel = "info";
     double defaultTemperature = 0.6;
-    uint32_t maxNewTokens = 1024;
+    // 0 means auto (dynamically track effective context - 1).
+    uint32_t maxNewTokens = 0;
     uint64_t maxBodyBytes = 65536;
-    uint64_t maxOutputBytes = 262144;
+    // 0 means auto (scale with effective max_new_tokens within [256 KiB, 64 MiB]).
+    uint64_t maxOutputBytes = 0;
     uint64_t requestTimeoutMs = 120000;
     uint64_t streamStallMs = 5000;
     uint64_t streamBufferBytes = 65536;
@@ -161,7 +163,10 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
 
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);
-void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat);
+uint32_t EffectiveMaxNewTokens(uint32_t configured, uint32_t ceiling) noexcept;
+size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewTokens) noexcept;
+void ApplyImmediateConfig(const ImmediateConfig& immediate, ServerOptions& options, ChatSettings& chat,
+                          uint32_t maxNewTokensCeiling = 0);
 
 struct CliParseResult {
     ConfigPresence cliProvided;

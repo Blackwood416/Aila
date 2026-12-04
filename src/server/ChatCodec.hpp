@@ -62,6 +62,9 @@ struct PreparedChat {
     // True when prompt tokenization happens inside an isolated IPC v1 worker
     // (e.g. DiffusionGemma), so host-side promptIds is intentionally empty.
     bool workerTokenized = false;
+    // True when the caller omitted both max_tokens and max_completion_tokens so
+    // the generation limit adapts to remaining context once prompt length is known.
+    bool autoMaxNewTokens = false;
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
 };
 

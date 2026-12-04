@@ -78,10 +78,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
-| `--max-new-tokens` | 1024 | 1–32768，超过 context 时缩至 context−1 |
+| `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..262144`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
 | `--max-body-bytes` | 65536 | 聊天请求体与渲染后 prompt 的应用层字节上限（可配置至 4 MiB）；Drogon 框架层对所有请求（含媒体路由）的请求体/内存上限为 32 MiB |
-| `--max-output-bytes` | 262144 | 4096–4194304，原始文本和序列化输出分别受限；预留 2048 字节错误收尾 |
+| `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 64 MiB]`），或显式指定 `4096..67108864`（64 MiB）；预留 2048 字节错误收尾 |
 | `--stream-buffer-bytes` | 65536 | 32768–1048576，Trantor 待写数据门限 |
 | `--stream-stall-ms` | 5000 | 100–60000，持续无法接纳下一帧的时间 |
 | `--request-timeout-ms` | 120000 | 1000–600000，从 HTTP 请求接入开始计算 |

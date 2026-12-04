@@ -52,10 +52,12 @@ struct ServerOptions {
     std::string mtp = "auto";
     uint32_t mtpMaxContext = 32768;
     bool warmup = true;
-    uint32_t maxNewTokens = 1024;
+    // 0 means auto (track effective context - 1 up to protocol ceiling).
+    uint32_t maxNewTokens = 0;
     double defaultTemperature = 0.6;
     size_t maxBodyBytes = 65536;
-    size_t maxOutputBytes = 262144;
+    // 0 means auto (scale with effective maxNewTokens within [256 KiB, 64 MiB]).
+    size_t maxOutputBytes = 0;
     size_t streamBufferBytes = 65536;
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;

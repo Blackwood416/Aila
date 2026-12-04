@@ -609,6 +609,26 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         Expect(parsed.cliProvided.env && parsed.cliEnvOverrides.at("FOO") == "bar=baz", "--env=FOO=bar=baz failed");
         Expect(parsed.cliProvided.corsOrigin && opts.corsOrigin == "none", "--cors-origin=none failed");
     }
+    {
+        // Auto (0) and >32K generation & output byte ceilings.
+        ServerOptions opts;
+        Expect(opts.maxNewTokens == 0 && opts.maxOutputBytes == 0, "ServerOptions should default maxNewTokens/maxOutputBytes to 0 (auto)");
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--max-new-tokens=auto", "--max-output-bytes=auto"
+        }, opts);
+        Expect(opts.maxNewTokens == 0 && opts.maxOutputBytes == 0, "--max-new-tokens=auto and --max-output-bytes=auto failed");
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--max-new-tokens=131072", "--max-output-bytes=67108864"
+        }, opts);
+        Expect(opts.maxNewTokens == 131072 && opts.maxOutputBytes == 67108864,
+               "Explicit >32K max-new-tokens and 64MiB max-output-bytes failed");
+        Expect(EffectiveMaxNewTokens(0, 131071) == 131071, "Auto EffectiveMaxNewTokens should track ceiling");
+        Expect(EffectiveMaxNewTokens(65536, 131071) == 65536, "Explicit EffectiveMaxNewTokens below ceiling preserved");
+        Expect(EffectiveMaxNewTokens(200000, 131071) == 131071, "Explicit EffectiveMaxNewTokens clamped to ceiling");
+        Expect(EffectiveMaxOutputBytes(0, 4095) == 262144, "Auto EffectiveMaxOutputBytes floors at 256KiB");
+        Expect(EffectiveMaxOutputBytes(0, 65536) == 1048576, "Auto EffectiveMaxOutputBytes scales at 16B/token");
+        Expect(EffectiveMaxOutputBytes(0, 262143) == 4194288, "Auto EffectiveMaxOutputBytes scales for 256K");
+    }
 
     auto expectErrorContains = [](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
         bool caught = false;

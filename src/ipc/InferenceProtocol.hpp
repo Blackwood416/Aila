@@ -102,6 +102,12 @@ Limits hard_limits() noexcept;
 inline constexpr std::string_view kExtendedGenerationCapability = "extended_generation_v1";
 inline constexpr uint32_t kExtendedMaxGeneratedTokens = 32768;
 Limits extended_generation_limits() noexcept;
+// Optional extended_generation_v2 aligns the per-request generation ceiling
+// with the 256K extended context window (262144 tokens) so long-context models
+// are bounded by their active session context rather than an arbitrary 32K cap.
+inline constexpr std::string_view kExtendedGenerationV2Capability = "extended_generation_v2";
+inline constexpr uint32_t kExtendedMaxGeneratedTokensV2 = 262144;
+Limits extended_generation_v2_limits() noexcept;
 // Optional extended_context_v1. The aggregate budget admits four concurrent
 // maximal requests, each carrying a full prompt plus its longest output, so the
 // product below is the exact finite ceiling rather than an open-ended value.
@@ -110,7 +116,7 @@ inline constexpr uint32_t kExtendedMaxPromptTokens = 262144;
 inline constexpr uint32_t kExtendedMaxAttachmentBytes = 1024 * 1024;
 inline constexpr uint32_t kExtendedMaxPrefillChunkSize = 8192;
 inline constexpr uint64_t kExtendedMaxOutstandingTokens =
-    4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokens);
+    4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 Limits extended_context_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1
