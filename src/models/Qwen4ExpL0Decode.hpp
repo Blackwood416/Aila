@@ -9,6 +9,7 @@
 
 struct Qwen4ExpL0DecodePlan {
     static constexpr int kMaxLayers = 48;
+    static constexpr int kMaxFullLayers = 16;
     static constexpr int kMaxTopK = 32;
 
     aurex::Context* actx = nullptr;
@@ -17,44 +18,73 @@ struct Qwen4ExpL0DecodePlan {
     uint64_t topology_gen = 0;
     int session_capacity = 0;
     int rows = 1;
+    int num_full_layers = 0;
+    int num_resident_slots = 0;
+    int sdpa_split = 64;
     bool lm_head_q8 = false;
+    bool sparse_phase = false;
+    bool kv_stream_enabled = false;
+    bool kv_int8 = false;
+    bool tail_only = false;
     bool compiled = false;
+
+    uint64_t resident_desc_gen = 0;
+    std::array<int, kMaxLayers> full_layer_of{};
 
     // Fingerprint of fixed external buffer addresses used during recording.
     const void* hidden4_ptr = nullptr;
     const void* x_ptr = nullptr;
     const void* y_ptr = nullptr;
     const void* logits_ptr = nullptr;
+    const void* moe_h_ptr = nullptr;
+    const void* partials_ptr = nullptr;
     const void* x_host_ptr = nullptr;
     const void* cpu_out_host_ptr = nullptr;
     const void* verify_down_ptr = nullptr;
     const void* linear_inputs_ptr = nullptr;
+    const void* slot_table_dev_ptr = nullptr;
+    const void* qsa_scores_ptr = nullptr;
+    const void* qsa_active_ptr = nullptr;
+    const void* qsa_resolved_ptr = nullptr;
+    const void* k_ptr0 = nullptr;
+    const void* v_ptr0 = nullptr;
+    const void* k_scale_ptr0 = nullptr;
+    const void* v_scale_ptr0 = nullptr;
+    const void* indexer_k_ptr0 = nullptr;
+    const void* compressed_k_ptr0 = nullptr;
+    const void* page_table_ptr0 = nullptr;
 
-    // Single-queue architecture on actx->ze_compute_queue() (zero cross-queue WDDM context switches).
-    // Active strictly in dense full-attention phase (cached_len <= 2051, BF16 resident KV) where all
-    // 48 layers run in native Level Zero with zero L0<->SYCL ping-pong:
-    //   embed_cl        : 4x 5KB embed->hidden4 + d_ctrl + d_conv_heads upload (batched w/ layer_cl[0])
-    //   layer_cl[L]     : Linear (36L) or Dense Full Attention (12L) pre-MoE + router + shared
+    // Single-queue native Level Zero architecture on actx->ze_compute_queue()
+    // covering full 262K context (BF16/INT8 KV, resident & streamed KV, dense <=2051 & sparse QSA >2051):
+    //   sync_slots_cl   : Static H2D copy h_resident_slots -> d_resident_slots (submitted only on swap gen change)
+    //   embed_cl        : 4x embed->hidden4 + d_ctrl + d_conv_heads (+ d_kv_segs if streamed)
+    //   layer_cl[L]     : Linear (36/30L) or Full Attention (12/10L) + router + shared + device-routed MoE hot experts
     //   acc_cl[L]       : Static moe_ordered_accumulate for layer L (reads per-layer pinned r2r/weights)
-    //   hot_cl[L][h]    : Lazily recorded static hot expert CLs for hit_count h in 1..top_k
-    //   dyn_hot_cl[L]   : Recyclable CL for 256B indexer_k copy (12 Full layers) or rare GPU cold staging
+    //   dyn_hot_cl[L]   : Recyclable CL for rare GPU cold staging overflow only
     //   head_cl         : Final mixer HC + Q8 LM Head
+    ze_command_list_handle_t sync_slots_cl = nullptr;
     ze_command_list_handle_t embed_cl = nullptr;
     std::array<ze_command_list_handle_t, kMaxLayers> layer_cl{};
     std::array<ze_command_list_handle_t, kMaxLayers> acc_cl{};
-    std::array<std::array<ze_command_list_handle_t, kMaxTopK + 1>, kMaxLayers> hot_cl{};
     std::array<ze_command_list_handle_t, kMaxLayers> dyn_hot_cl{};
     ze_command_list_handle_t head_cl = nullptr;
 
     // Device control blocks updated once per token via static embed_cl (zero graph rebuild).
     aurex::GraphControl* d_ctrl = nullptr;
-    int* d_conv_heads = nullptr; // [48] s32
-    // Pinned host staging mirrors for embed_cl H2D uploads.
+    int* d_conv_heads = nullptr; // [rows * 48] s32
+    aurex::MoeNf4NestedSlotDesc* d_resident_slots = nullptr; // [num_resident_slots]
+    aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
+    aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;  // [num_full_layers] (streamed KV only)
+    float* d_sdpa_partials = nullptr;                        // fallback only if buf_.decode_attn_partials too small
+
+    // Pinned host staging mirrors for embed_cl / sync_slots_cl H2D uploads.
     aurex::GraphControl* h_ctrl = nullptr;
-    int* h_conv_heads = nullptr; // [48] s32
+    int* h_conv_heads = nullptr; // [rows * 48] s32
+    aurex::MoeNf4NestedSlotDesc* h_resident_slots = nullptr;
+    aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
 
     // Static Level Zero Event Pool (host-visible, zero cross-queue events).
-    //   [0..47] : ev_route(L)  - signaled after router_softmax_topk512 in layer_cl[L]
+    //   [0..47] : ev_route(L)  - signaled after router_softmax_topk in layer_cl[L]
     //   [48]    : ev_l0_done   - signaled at end of acc_cl[0] before Layer 1 SYCL PLE
     //   [49]    : ev_head_done - signaled at end of head_cl
     static constexpr uint32_t kEvRouteBase = 0;
@@ -81,32 +111,30 @@ struct Qwen4ExpL0DecodePlan {
                 cl = nullptr;
             }
         };
+        destroy_cl(sync_slots_cl);
         destroy_cl(embed_cl);
         for (auto& cl : layer_cl) destroy_cl(cl);
         for (auto& cl : acc_cl) destroy_cl(cl);
-        for (auto& row : hot_cl) {
-            for (auto& cl : row) destroy_cl(cl);
-        }
         for (auto& cl : dyn_hot_cl) destroy_cl(cl);
         destroy_cl(head_cl);
         events.reset();
         if (actx && actx->ze_context()) {
-            if (d_ctrl) {
-                (void)zeMemFree(actx->ze_context(), d_ctrl);
-                d_ctrl = nullptr;
-            }
-            if (d_conv_heads) {
-                (void)zeMemFree(actx->ze_context(), d_conv_heads);
-                d_conv_heads = nullptr;
-            }
-            if (h_ctrl) {
-                (void)zeMemFree(actx->ze_context(), h_ctrl);
-                h_ctrl = nullptr;
-            }
-            if (h_conv_heads) {
-                (void)zeMemFree(actx->ze_context(), h_conv_heads);
-                h_conv_heads = nullptr;
-            }
+            auto free_mem = [zctx = actx->ze_context()](auto*& ptr) {
+                if (ptr) {
+                    (void)zeMemFree(zctx, ptr);
+                    ptr = nullptr;
+                }
+            };
+            free_mem(d_ctrl);
+            free_mem(d_conv_heads);
+            free_mem(d_resident_slots);
+            free_mem(d_kv_segs);
+            free_mem(d_kv_maps);
+            free_mem(d_sdpa_partials);
+            free_mem(h_ctrl);
+            free_mem(h_conv_heads);
+            free_mem(h_resident_slots);
+            free_mem(h_kv_segs);
         }
         compiled = false;
         actx = nullptr;

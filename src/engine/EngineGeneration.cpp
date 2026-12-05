@@ -27,18 +27,16 @@ void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& 
             } else {
                 actual_len = backend_->get_current_context_len();
             }
-            if (mtp_state_ && actual_len != mtp_state_->length) {
-                mtp_state_->length = actual_len;
-                mtp_state_->valid = (actual_len == 0);
+            if (mtp_ && mtp_state_) {
+                mtp_->RestoreSnapshot(*mtp_state_, actual_len);
             }
         }
 
         if (actual_len > accepted_len) {
             // Truncation left extra tokens behind; rebuild from scratch.
             backend_->reset();
-            if (mtp_state_) {
-                mtp_state_->length = 0;
-                mtp_state_->valid = true;
+            if (mtp_ && mtp_state_) {
+                mtp_->RestoreSnapshot(*mtp_state_, 0);
             }
             actual_len = 0;
         }
@@ -149,6 +147,11 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                 if (mtp_ && mtp_state_) {
                     std::vector<int> slice_vec(token_ids.begin() + pos, token_ids.begin() + next);
                     mtp_->AfterForward(*mtp_state_, pos, slice_vec);
+                    if (auto* q4e_b = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())) {
+                        if (mtp_state_->valid && q4e_b->DefaultSession(*ctx_).HasSnapshotAt(mtp_state_->length)) {
+                            mtp_->SaveSnapshot(*mtp_state_);
+                        }
+                    }
                 }
                 ctx_->synchronize();
             } catch (...) {
@@ -905,17 +908,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 // recurrent state requires a full rebuild).  Reset and
                 // fall back to a full prefill of all prompt tokens.
                 backend_->reset();
-                if (mtp_state_) {
-                    mtp_state_->length = 0;
-                    mtp_state_->valid = true;
+                if (mtp_ && mtp_state_) {
+                    mtp_->RestoreSnapshot(*mtp_state_, 0);
                 }
                 cached_ids_.clear();
                 reusable_prefix = 0;
             } else {
                 reusable_prefix = backend_->get_current_context_len();
-                if (mtp_state_ && reusable_prefix != mtp_state_->length) {
-                    mtp_state_->length = reusable_prefix;
-                    mtp_state_->valid = (reusable_prefix == 0);
+                if (mtp_ && mtp_state_) {
+                    mtp_->RestoreSnapshot(*mtp_state_, reusable_prefix);
                 }
                 if (requested_reusable_prefix > reusable_prefix) {
                     AILA_LOG_INFO("[GenerateMessages] Incremental prefill rollback: requested reuse=%d actual reuse=%d reprefill=%d",
@@ -932,9 +933,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         int new_tokens_to_prefill = total_prompt_len - prefill_start;
         if (new_tokens_to_prefill <= 0) {
             if (backend_) backend_->reset();
-            if (mtp_state_) {
-                mtp_state_->length = 0;
-                mtp_state_->valid = true;
+            if (mtp_ && mtp_state_) {
+                mtp_->RestoreSnapshot(*mtp_state_, 0);
             }
             cached_ids_.clear();
             prefill_start = 0;
@@ -1070,11 +1070,24 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
              total_vision_tokens == 0 && total_audio_tokens == 0)
             ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())
             : nullptr;
-        if (use_chunked_fast_decode && q4e_mtp_backend && !tuned_cfg.do_sample) {
+        if (use_chunked_fast_decode && q4e_mtp_backend) {
             bool stop_decode = false;
             int* generated_tokens_device = static_cast<int*>(
                 ctx_->alloc_device(sizeof(int)));
-            int pending_token = mtp_->Select(1)[0].index;
+            std::mt19937 mtp_rng(
+                (gen_config.do_sample && gen_config.use_fixed_seed)
+                    ? static_cast<uint32_t>(tuned_cfg.sampling_seed)
+                    : std::random_device{}());
+            std::uniform_real_distribution<float> mtp_udist(0.0f, 1.0f);
+            int pending_token = 0;
+            if (tuned_cfg.do_sample) {
+                ops::sample_with_config_device(*ctx_, logits, config_.vocab_size,
+                                               tuned_cfg, mtp_udist(mtp_rng),
+                                               generated_tokens_device);
+                ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
+            } else {
+                pending_token = mtp_->Select(1)[0].index;
+            }
             auto emit_mtp_token = [&](int current_token) -> bool {
                 if (tokenizer_.is_eos(current_token)) {
                     hit_eos = true;
@@ -1127,12 +1140,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 if (window_ok) {
                     int check_last = last_token;
                     int check_run = same_token_run;
+                    aila::inference::SamplingInput mtp_sampling{
+                        tuned_cfg, generated_token_ids, mtp_rng, false, false};
                     auto win = mtp_->ForwardWindow(q4e_session, *mtp_state_, pending_token, [&](int first) {
                         if (generation_abort_requested_ || tokenizer_.is_eos(first)) return false;
                         check_run = (first == check_last) ? (check_run + 1) : 1;
                         check_last = first;
                         return check_run < 48;
-                    }, avail_width);
+                    }, avail_width, tuned_cfg.do_sample ? &mtp_sampling : nullptr);
                     if (!emit_mtp_token(win.tokenId)) break;
                     pending_token = win.tokenId;
                     if (win.firstTokenCached && win.bonusTokenId.has_value() &&
@@ -1153,7 +1168,16 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     ctx_->memcpy_h2d_async(generated_tokens_device, &pending_token, sizeof(int));
                     Tensor& logits_next = backend_->forward(*ctx_, generated_tokens_device, 1, decode_opts);
                     mtp_->AfterForward(*mtp_state_, q4e_session.CurrentLength() - 1, {pending_token});
-                    ops::argmax(*ctx_, logits_next, config_.vocab_size, generated_tokens_device);
+                    if (mtp_state_->valid && q4e_session.HasSnapshotAt(mtp_state_->length)) {
+                        mtp_->SaveSnapshot(*mtp_state_);
+                    }
+                    if (tuned_cfg.do_sample) {
+                        ops::sample_with_config_device(*ctx_, logits_next, config_.vocab_size,
+                                                       tuned_cfg, mtp_udist(mtp_rng),
+                                                       generated_tokens_device);
+                    } else {
+                        ops::argmax(*ctx_, logits_next, config_.vocab_size, generated_tokens_device);
+                    }
                     ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
                     if (!emit_mtp_token(pending_token)) break;
                 }
@@ -1360,9 +1384,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             cached_ids_.insert(cached_ids_.end(), generated_token_ids.begin(), generated_token_ids.end());
         } else {
             backend_->reset();
-            if (mtp_state_) {
-                mtp_state_->length = 0;
-                mtp_state_->valid = true;
+            if (mtp_ && mtp_state_) {
+                mtp_->RestoreSnapshot(*mtp_state_, 0);
             }
             cached_ids_.clear();
         }

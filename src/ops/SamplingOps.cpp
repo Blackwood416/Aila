@@ -35,7 +35,6 @@ struct MinHeapByLogit {
 };
 
 constexpr int kDeviceSampleFastMaxTopK = 64;
-constexpr int kDeviceSampleFastWG = 64;
 
 struct HostSamplingWorkspace {
     explicit HostSamplingWorkspace(Context& owner) : owner(owner) {}
@@ -59,28 +58,6 @@ struct HostSamplingWorkspace {
         bf16_logits = replacement;
         bf16_capacity = count;
         return bf16_logits;
-    }
-};
-
-struct DeviceSamplingWorkspace {
-    explicit DeviceSamplingWorkspace(Context&) {}
-    Tensor logits_storage, ids_storage;
-    float* partial_logits = nullptr;
-    int* partial_ids = nullptr;
-    size_t partial_capacity = 0;
-
-    void ensure(Context& ctx, size_t count) {
-        if (count <= partial_capacity) {
-            return;
-        }
-        ctx.synchronize();
-        auto logits = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::f32);
-        auto ids = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::s32);
-        logits_storage = std::move(logits);
-        ids_storage = std::move(ids);
-        partial_logits = logits_storage.data_as<float>();
-        partial_ids = ids_storage.data_as<int>();
-        partial_capacity = count;
     }
 };
 
@@ -259,25 +236,6 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
         }
     }
     return sorted[keep - 1].id;
-}
-
-inline void insert_desc_candidate(float* logits, int* ids, int k, float logit, int id) {
-    if (k <= 0) return;
-    if (logit <= logits[k - 1]) return;
-    int pos = k - 1;
-    while (pos > 0 && logit > logits[pos - 1]) {
-        logits[pos] = logits[pos - 1];
-        ids[pos] = ids[pos - 1];
-        --pos;
-    }
-    logits[pos] = logit;
-    ids[pos] = id;
-}
-
-inline int choose_sampling_groups(int vocab_size) {
-    int groups = (vocab_size + 4095) / 4096;
-    groups = std::clamp(groups, 1, 64);
-    return groups;
 }
 
 } // namespace
@@ -479,164 +437,16 @@ void sample_with_config_device(Context& ctx, Tensor& logits, int vocab_size,
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
 
-    constexpr float neg_inf = -1.0e30f;
-    bf16* l_ptr = static_cast<bf16*>(logits.data());
-    float inv_temperature = 1.0f / std::max(gen_config.temperature, 1e-6f);
-    int top_k = std::min(gen_config.top_k, vocab_size);
-    float top_p = std::clamp(gen_config.top_p, 1e-6f, 1.0f);
-    int num_groups = choose_sampling_groups(vocab_size);
-
-    auto& device_ws = ctx.workspace<DeviceSamplingWorkspace>();
-    device_ws.ensure(ctx, static_cast<size_t>(num_groups) * kDeviceSampleFastMaxTopK);
-    float* partial_logits_ptr = device_ws.partial_logits;
-    int* partial_ids_ptr = device_ws.partial_ids;
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> local_candidate_logits(
-            sycl::range<1>(kDeviceSampleFastWG * kDeviceSampleFastMaxTopK), cgh);
-        sycl::local_accessor<int, 1> local_candidate_ids(
-            sycl::range<1>(kDeviceSampleFastWG * kDeviceSampleFastMaxTopK), cgh);
-
-        cgh.parallel_for(sycl::nd_range<1>(num_groups * kDeviceSampleFastWG, kDeviceSampleFastWG),
-                         [=](sycl::nd_item<1> item) {
-            int group = static_cast<int>(item.get_group(0));
-            int lid = static_cast<int>(item.get_local_id(0));
-            float private_logits[kDeviceSampleFastMaxTopK];
-            int private_ids[kDeviceSampleFastMaxTopK];
-            for (int i = 0; i < kDeviceSampleFastMaxTopK; ++i) {
-                private_logits[i] = neg_inf;
-                private_ids[i] = -1;
-            }
-
-            for (int token = group * kDeviceSampleFastWG + lid;
-                 token < vocab_size;
-                 token += kDeviceSampleFastWG * num_groups) {
-                float scaled_logit = static_cast<float>(l_ptr[token]) * inv_temperature;
-                insert_desc_candidate(private_logits, private_ids, top_k, scaled_logit, token);
-            }
-
-            int base = lid * kDeviceSampleFastMaxTopK;
-            for (int i = 0; i < top_k; ++i) {
-                local_candidate_logits[base + i] = private_logits[i];
-                local_candidate_ids[base + i] = private_ids[i];
-            }
-            item.barrier(sycl::access::fence_space::local_space);
-
-            if (lid == 0) {
-                float final_logits[kDeviceSampleFastMaxTopK];
-                int final_ids[kDeviceSampleFastMaxTopK];
-                float probs[kDeviceSampleFastMaxTopK];
-                for (int i = 0; i < kDeviceSampleFastMaxTopK; ++i) {
-                    final_logits[i] = neg_inf;
-                    final_ids[i] = -1;
-                    probs[i] = 0.0f;
-                }
-
-                for (int thread = 0; thread < kDeviceSampleFastWG; ++thread) {
-                    int thread_base = thread * kDeviceSampleFastMaxTopK;
-                    for (int i = 0; i < top_k; ++i) {
-                        insert_desc_candidate(final_logits, final_ids, top_k,
-                                              local_candidate_logits[thread_base + i],
-                                              local_candidate_ids[thread_base + i]);
-                    }
-                }
-                int out_base = group * kDeviceSampleFastMaxTopK;
-                for (int i = 0; i < top_k; ++i) {
-                    partial_logits_ptr[out_base + i] = final_logits[i];
-                    partial_ids_ptr[out_base + i] = final_ids[i];
-                }
-            }
-        });
-    });
-
-    ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(kDeviceSampleFastWG, kDeviceSampleFastWG),
-                         [=](sycl::nd_item<1> item) {
-            int lid = static_cast<int>(item.get_local_id(0));
-            if (lid != 0) {
-                return;
-            }
-
-            float final_logits[kDeviceSampleFastMaxTopK];
-            int final_ids[kDeviceSampleFastMaxTopK];
-            float probs[kDeviceSampleFastMaxTopK];
-            for (int i = 0; i < kDeviceSampleFastMaxTopK; ++i) {
-                final_logits[i] = neg_inf;
-                final_ids[i] = -1;
-                probs[i] = 0.0f;
-            }
-
-            for (int group = 0; group < num_groups; ++group) {
-                int base = group * kDeviceSampleFastMaxTopK;
-                for (int i = 0; i < top_k; ++i) {
-                    insert_desc_candidate(final_logits, final_ids, top_k,
-                                          partial_logits_ptr[base + i],
-                                          partial_ids_ptr[base + i]);
-                }
-            }
-
-            int result = (final_ids[0] >= 0) ? final_ids[0] : 0;
-            float max_val = final_logits[0];
-            float sum = 0.0f;
-            int keep = top_k;
-            for (int i = 0; i < top_k; ++i) {
-                if (final_ids[i] < 0) {
-                    keep = i;
-                    break;
-                }
-                float p = sycl::exp(final_logits[i] - max_val);
-                probs[i] = p;
-                sum += p;
-            }
-
-            if (keep == 0) {
-                keep = 1;
-            }
-
-            if (sum > 0.0f && sycl::isfinite(sum)) {
-                for (int i = 0; i < keep; ++i) {
-                    probs[i] /= sum;
-                }
-
-                if (top_p < 0.999999f) {
-                    float cdf = 0.0f;
-                    int clipped_keep = 0;
-                    for (int i = 0; i < keep; ++i) {
-                        cdf += probs[i];
-                        clipped_keep = i + 1;
-                        if (cdf >= top_p) {
-                            break;
-                        }
-                    }
-                    keep = sycl::max(clipped_keep, 1);
-
-                    float kept_sum = 0.0f;
-                    for (int i = 0; i < keep; ++i) {
-                        kept_sum += probs[i];
-                    }
-                    if (kept_sum > 0.0f) {
-                        for (int i = 0; i < keep; ++i) {
-                            probs[i] /= kept_sum;
-                        }
-                    }
-                }
-
-                float cumsum = 0.0f;
-                for (int i = 0; i < keep; ++i) {
-                    cumsum += probs[i];
-                    if (random_u <= cumsum) {
-                        result = final_ids[i];
-                        break;
-                    }
-                }
-                if (result < 0 && keep > 0) {
-                    result = final_ids[keep - 1];
-                }
-            }
-
-            *d_result = result;
-        });
-    });
+    const bf16* l_ptr = static_cast<const bf16*>(logits.data());
+    const float inv_temperature = 1.0f / std::max(gen_config.temperature, 1e-6f);
+    int top_k = gen_config.top_k;
+    if (top_k <= 0 || top_k > vocab_size) {
+        top_k = vocab_size;
+    }
+    const float top_p = std::clamp(gen_config.top_p, 1e-6f, 1.0f);
+    aurex::sample_topk_topp_bf16(
+        ctx.aurex(), l_ptr, vocab_size, inv_temperature, top_k, top_p,
+        random_u, static_cast<int32_t*>(d_result));
 }
 
 namespace {

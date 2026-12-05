@@ -356,7 +356,8 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_EMBED_LARGE_PAGES` | bool | `false` | Lock the `1.18 GiB` host `embed_tokens` copy in non-pageable `MEM_LARGE_PAGES` instead of pageable `VirtualAlloc` (default `false` saves `1.18 GiB` locked physical RAM and shares the copy with MTP draft). |
 | `AILA_Q4E_DENSE_GEMV` | bool | `true` | Single-row bf16 projections use native GEMV instead of oneDNN. |
 | `AILA_Q4E_HC_FUSED` | bool | `true` | Decode hyper-connection runs as two fused kernels (down + inject, up + mix). |
-| `AILA_Q4E_L0_DECODE` | bool | `true` | Enable single-queue native Level Zero per-layer decode replay (`Qwen4ExpL0Decode`) during dense-KV single-token decode (`cached_len <= 2051`). Set to `0` to fall back to the direct SYCL/Aurex ESIMD decode path. |
+| `AILA_Q4E_L0_DECODE` | bool | `true` | Enable single-queue native Level Zero per-layer decode replay (`Qwen4ExpL0Decode`) across both dense (`<= 2051`) and sparse QSA (`> 2051`) context, BF16/INT8 KV, direct/streamed KV, and `rows=1..4` with device-routed resident MoE experts. Set to `0` to fall back to the direct SYCL/Aurex ESIMD decode path. |
+| `AILA_Q4E_BF16_ABSMAX` | bool | `true` | Compact static NF4 linear F32 absmax scales and Q8 `lm_head` scales to BF16 in `Qwen4ExpLoader` (~50% scale VRAM & bandwidth savings). |
 | `AILA_Q4E_GRAPH_GDN_STATE` | bool | `false` | Use device-owned GDN conv-ring state for single-token decode replay. |
 
 ### Profiling / Debug

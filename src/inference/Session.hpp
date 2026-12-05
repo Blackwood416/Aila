@@ -128,7 +128,11 @@ public:
     virtual const void* DecodeBatchKey() const noexcept { return nullptr; }
     virtual bool SupportsDecodeWindow() const noexcept { return false; }
     virtual std::optional<DecodeWindowResult> ForwardWindow(int pendingToken,
-        const DecodeWindowSelector& acceptFirst, int maxWidth = 0) { return std::nullopt; }
+        const DecodeWindowSelector& acceptFirst, int maxWidth = 0,
+        const SamplingInput* sampling = nullptr) {
+        (void)pendingToken; (void)acceptFirst; (void)maxWidth; (void)sampling;
+        return std::nullopt;
+    }
     virtual std::vector<ExecutionResult> ForwardDecodeBatch(
         const std::vector<BackendDecodeInput>& rows);
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
@@ -179,7 +183,8 @@ private:
     void Acquire();
     void Release() noexcept;
     std::optional<DecodeWindowResult> ExecuteWindow(int pendingToken,
-        const DecodeWindowSelector& acceptFirst, int maxWidth = 0);
+        const DecodeWindowSelector& acceptFirst, int maxWidth = 0,
+        const SamplingInput* sampling = nullptr);
     void ResetCancelledWindow();
     ExecutionResult Execute(const std::vector<int>& tokenIds,
                             const SamplingInput* sampling,

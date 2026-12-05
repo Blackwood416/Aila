@@ -60,6 +60,12 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
         greedyPartials = Tensor::allocate(ctx, {4 * ops::GreedyGroups * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
         greedyResult = Tensor::allocate(ctx, {4 * int64_t(sizeof(ops::GreedyResult))}, aila::DType::u8);
         greedyResultHost = static_cast<ops::GreedyResult*>(ctx.alloc_host(4 * sizeof(ops::GreedyResult)));
+        sampleIdsHost_ = static_cast<int32_t*>(ctx.alloc_host(4 * sizeof(int32_t)));
+        draftTopkIdsHost_ = static_cast<int32_t*>(ctx.alloc_host(3 * 64 * sizeof(int32_t)));
+        draftTopkProbsHost_ = static_cast<float*>(ctx.alloc_host(3 * 64 * sizeof(float)));
+        targetTopkIdsHost_ = static_cast<int32_t*>(ctx.alloc_host(4 * 64 * sizeof(int32_t)));
+        targetTopkProbsHost_ = static_cast<float*>(ctx.alloc_host(4 * 64 * sizeof(float)));
+        (void)ctx.aurex().scratch_buffer(4u * 66048u);
         if (target.buf_.logits.shape(0) < 4)
             target.buf_.logits = Tensor::allocate(ctx, {4, target.vocab_size()});
         target.PrepareDecodeVerification(ctx);
@@ -69,12 +75,22 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
     } catch (...) {
         try { ctx.synchronize(); } catch (...) {}
         if (greedyResultHost) { ctx.free_host(greedyResultHost); greedyResultHost = nullptr; }
+        if (sampleIdsHost_) { ctx.free_host(sampleIdsHost_); sampleIdsHost_ = nullptr; }
+        if (draftTopkIdsHost_) { ctx.free_host(draftTopkIdsHost_); draftTopkIdsHost_ = nullptr; }
+        if (draftTopkProbsHost_) { ctx.free_host(draftTopkProbsHost_); draftTopkProbsHost_ = nullptr; }
+        if (targetTopkIdsHost_) { ctx.free_host(targetTopkIdsHost_); targetTopkIdsHost_ = nullptr; }
+        if (targetTopkProbsHost_) { ctx.free_host(targetTopkProbsHost_); targetTopkProbsHost_ = nullptr; }
         throw;
     }
 }
 Qwen4ExpMtpRuntime::~Qwen4ExpMtpRuntime() {
     try { ctx.synchronize(); } catch (...) {}
     if (greedyResultHost) { ctx.free_host(greedyResultHost); greedyResultHost = nullptr; }
+    if (sampleIdsHost_) { ctx.free_host(sampleIdsHost_); sampleIdsHost_ = nullptr; }
+    if (draftTopkIdsHost_) { ctx.free_host(draftTopkIdsHost_); draftTopkIdsHost_ = nullptr; }
+    if (draftTopkProbsHost_) { ctx.free_host(draftTopkProbsHost_); draftTopkProbsHost_ = nullptr; }
+    if (targetTopkIdsHost_) { ctx.free_host(targetTopkIdsHost_); targetTopkIdsHost_ = nullptr; }
+    if (targetTopkProbsHost_) { ctx.free_host(targetTopkProbsHost_); targetTopkProbsHost_ = nullptr; }
     AILA_LOG_DEBUG("[Q4E MTP] windows=%llu accepted=%llu",
         static_cast<unsigned long long>(windows), static_cast<unsigned long long>(accepted));
 }
@@ -98,6 +114,70 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
         state->lastHidden = Tensor::allocate(ctx, {1, hcHidden_});
     } catch (...) { try { ctx.synchronize(); } catch (...) {} throw; }
     return state;
+}
+void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
+    if (!state.valid || state.length <= 0 || !state.lastHidden.valid()) return;
+    constexpr size_t kMaxMtpSnapshots = 8;
+    State::Snapshot* slot = nullptr;
+    for (auto& snap : state.snapshots) {
+        if (snap.length == state.length) {
+            slot = &snap;
+            break;
+        }
+    }
+    if (!slot) {
+        if (state.snapshots.size() < kMaxMtpSnapshots) {
+            state.snapshots.emplace_back();
+            slot = &state.snapshots.back();
+        } else {
+            slot = &(*std::min_element(state.snapshots.begin(), state.snapshots.end(),
+                [](const State::Snapshot& a, const State::Snapshot& b) { return a.length < b.length; }));
+        }
+    }
+    slot->length = state.length;
+    slot->lastHidden.resize(static_cast<size_t>(hcHidden_));
+    ctx.memcpy_d2h(slot->lastHidden.data(), state.lastHidden.data(),
+                   slot->lastHidden.size() * sizeof(bf16));
+}
+bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
+    if (targetLen == 0) {
+        state.length = 0;
+        state.valid = true;
+        if (state.draft) state.draft->cache.num_compressed_blocks = 0;
+        state.snapshots.clear();
+        return true;
+    }
+    if (state.valid && targetLen == state.length) {
+        return true;
+    }
+    if (!state.valid || targetLen < 0 || targetLen > state.length ||
+        targetLen > capacity || !state.draft || !state.lastHidden.valid()) {
+        state.length = targetLen;
+        state.valid = false;
+        return false;
+    }
+    const State::Snapshot* found = nullptr;
+    for (const auto& snap : state.snapshots) {
+        if (snap.length == targetLen && snap.lastHidden.size() == static_cast<size_t>(hcHidden_)) {
+            found = &snap;
+            break;
+        }
+    }
+    if (!found) {
+        state.length = targetLen;
+        state.valid = false;
+        return false;
+    }
+    ctx.memcpy_h2d(state.lastHidden.data(), found->lastHidden.data(),
+                   found->lastHidden.size() * sizeof(bf16));
+    state.draft->cache.num_compressed_blocks = std::max(0, targetLen - 1) / 4;
+    state.length = targetLen;
+    state.valid = true;
+    state.snapshots.erase(
+        std::remove_if(state.snapshots.begin(), state.snapshots.end(),
+                       [targetLen](const State::Snapshot& s) { return s.length > targetLen; }),
+        state.snapshots.end());
+    return true;
 }
 void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector<int>& tokens) {
     if (!state.valid || state.length != start) { state.valid = false; return; }
@@ -303,12 +383,9 @@ void Qwen4ExpMtpRuntime::Restore(Qwen4ExpBnb4Backend::Session& s, int keepPleRow
 }
 aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     Qwen4ExpBnb4Backend::Session& s, State& state, int pending,
-    const aila::inference::DecodeWindowSelector& acceptFirst, int maxWidth) {
+    const aila::inference::DecodeWindowSelector& acceptFirst, int maxWidth,
+    const aila::inference::SamplingInput* sampling) {
     static const bool s_work_summary = aila::env::read_flag("AILA_Q4E_WORK_SUMMARY", false);
-    // Top-2 logit margin gates. A drafted token whose margin is below its
-    // threshold rarely survives verification, so the window stops one column
-    // earlier instead of paying for another draft step plus verify column.
-    // Unset, empty or negative means disabled.
     const auto read_margin_threshold = [](const char* name) {
         const std::string raw = aila::env::read_string(name, "");
         return raw.empty() ? -1.0f : std::strtof(raw.c_str(), nullptr);
@@ -317,7 +394,10 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     static const float s_margin_th2 = read_margin_threshold("AILA_Q4E_MTP_MARGIN_TH2");
     static const float s_verify_margin_th2 = read_margin_threshold("AILA_Q4E_MTP_VERIFY_MARGIN_TH2");
     static const float s_verify_margin_th3 = read_margin_threshold("AILA_Q4E_MTP_VERIFY_MARGIN_TH3");
-    const bool apply_margin_gates = target.cold_epoch_enabled_;
+    const bool do_sample = sampling != nullptr && sampling->config.do_sample &&
+        !sampling->config.has_penalties() &&
+        ops::can_use_device_sampling(target.vocab_size(), sampling->config);
+    const bool apply_margin_gates = target.cold_epoch_enabled_ && !do_sample;
     using Clock = std::chrono::steady_clock;
     const auto t0 = s_work_summary ? Clock::now() : Clock::time_point{};
     const int start = s.CurrentLength();
@@ -336,27 +416,60 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             }
         }
     } captureHook{this, &s, false};
+
+    const int vocab = target.vocab_size();
+    const float inv_temp = do_sample ? (1.0f / std::max(sampling->config.temperature, 1e-6f)) : 1.0f;
+    const int eff_k = do_sample
+        ? ((sampling->config.top_k <= 0 || sampling->config.top_k > vocab) ? vocab : sampling->config.top_k)
+        : 1;
+    const float top_p = do_sample ? std::clamp(sampling->config.top_p, 1e-6f, 1.0f) : 1.0f;
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
     std::array<int, 4> proposal{};
     proposal[0] = pending;
     draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, false,
                 &CaptureHook::Run, &captureHook);
-    const ops::GreedyResult sel1 = Select(1)[0];
-    proposal[1] = sel1.index;
-    const float margin1 = ops::greedy_margin(sel1);
-    const int savedDraftBlocksAfterStep1 = state.draft->cache.num_compressed_blocks;
-    if (apply_margin_gates && width >= 3 && s_margin_th1 > 0.0f && margin1 < s_margin_th1) width = 2;
+    float margin1 = -1.0f;
     float margin2 = -1.0f;
     float margin3 = -1.0f;
+    if (do_sample) {
+        const float u1 = uniform(sampling->rng);
+        aurex::sample_topk_topp_bf16(
+            ctx.aurex(), target.buf_.logits.data_as<bf16>(), vocab,
+            inv_temp, eff_k, top_p, u1, sampleIdsHost_,
+            draftTopkIdsHost_, draftTopkProbsHost_).wait_and_throw();
+        proposal[1] = sampleIdsHost_[0];
+        if (proposal[1] < 0 || proposal[1] >= vocab)
+            throw std::runtime_error("MTP sampled invalid draft token");
+    } else {
+        const ops::GreedyResult sel1 = Select(1)[0];
+        proposal[1] = sel1.index;
+        margin1 = ops::greedy_margin(sel1);
+    }
+    const int savedDraftBlocksAfterStep1 = state.draft->cache.num_compressed_blocks;
+    if (apply_margin_gates && width >= 3 && s_margin_th1 > 0.0f && margin1 < s_margin_th1) width = 2;
     for (int d = 2; d < width; ++d) {
         draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>(), proposal[d - 1], start + d - 2, false);
-        const ops::GreedyResult selD = Select(1)[0];
-        proposal[d] = selD.index;
-        const float mD = ops::greedy_margin(selD);
-        if (d == 2) {
-            margin2 = mD;
-            if (apply_margin_gates && width >= 4 && s_margin_th2 > 0.0f && margin2 < s_margin_th2) width = 3;
+        if (do_sample) {
+            const float uD = uniform(sampling->rng);
+            aurex::sample_topk_topp_bf16(
+                ctx.aurex(), target.buf_.logits.data_as<bf16>(), vocab,
+                inv_temp, eff_k, top_p, uD, sampleIdsHost_,
+                draftTopkIdsHost_ + static_cast<size_t>(d - 1) * 64u,
+                draftTopkProbsHost_ + static_cast<size_t>(d - 1) * 64u).wait_and_throw();
+            proposal[d] = sampleIdsHost_[0];
+            if (proposal[d] < 0 || proposal[d] >= vocab)
+                throw std::runtime_error("MTP sampled invalid draft token");
+        } else {
+            const ops::GreedyResult selD = Select(1)[0];
+            proposal[d] = selD.index;
+            const float mD = ops::greedy_margin(selD);
+            if (d == 2) {
+                margin2 = mD;
+                if (apply_margin_gates && width >= 4 && s_margin_th2 > 0.0f && margin2 < s_margin_th2) width = 3;
+            }
+            if (d == 3) margin3 = mD;
         }
-        if (d == 3) margin3 = mD;
     }
     if (apply_margin_gates && width == 3 && s_verify_margin_th2 > 0.0f && margin2 >= 0.0f && margin2 < s_verify_margin_th2) width = 2;
     if (apply_margin_gates && width == 4 && s_verify_margin_th3 > 0.0f && margin3 >= 0.0f && margin3 < s_verify_margin_th3) width = 3;
@@ -380,24 +493,25 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         } captureInputs{target};
         target.verification_linear_inputs_for_test_ = linearInputs.data_as<bf16>();
         ForwardOptions options{SnapshotPolicy::None, true}; options.decode_verification = true;
-        // The proposal lives on the host: the host embedding gather reads it
-        // directly, so no device copy (and no queue drain) separates the
-        // capture from the verification window.
         options.host_token_ids = proposal.data();
         target.ForwardImpl(ctx, s, ids.data_as<int>(), width, false, options);
     }
     const auto t_verify = s_work_summary ? Clock::now() : Clock::time_point{};
-    std::array<ops::GreedyResult, 4> selected{};
+    std::array<int, 4> finalTokens{};
+    int emitted = 1;
     bool kvOnlyPreSubmitted = false;
     const size_t hcStride = static_cast<size_t>(hcHidden_);
-    if (width >= 2 && width <= 4 && greedyResultHost != nullptr) {
+    if (do_sample) {
         ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
                            size_t(width) * hcStride * sizeof(bf16));
-        sycl::event verifyGreedyEv = ops::greedy_bf16(
-            ctx, target.buf_.logits.data_as<bf16>(), target.vocab_size(),
-            greedyPartials.data_as<ops::GreedyResult>(), greedyResultHost, width);
+        std::array<float, 4> u_target{};
+        for (int r = 0; r < width; ++r) u_target[r] = uniform(sampling->rng);
+        sycl::event verifySampleEv = aurex::sample_topk_topp_rows_bf16(
+            ctx.aurex(), target.buf_.logits.data_as<bf16>(), width, vocab,
+            inv_temp, eff_k, top_p, u_target.data(),
+            sampleIdsHost_, targetTopkIdsHost_, targetTopkProbsHost_);
         try {
-            (void)verifyGreedyEv.get_info<sycl::info::event::command_execution_status>();
+            (void)verifySampleEv.get_info<sycl::info::event::command_execution_status>();
         } catch (...) {}
         state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
         draft->Step(*state.draft, hiddenRows.data_as<bf16>(), proposal[1], start, true);
@@ -407,22 +521,110 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
                 .get_info<sycl::info::event::command_execution_status>();
         } catch (...) {}
         target.RunPendingAdaptiveSwap(ctx);
-        verifyGreedyEv.wait_and_throw();
-        for (int r = 0; r < width; ++r) {
-            selected[r] = greedyResultHost[r];
-            if (selected[r].nonfinite || selected[r].index < 0 || selected[r].index >= target.vocab_size())
-                throw std::runtime_error("MTP nonfinite/invalid greedy logits");
+        verifySampleEv.wait_and_throw();
+
+        // Exact lossless speculative rejection sampling (Leviathan et al. 2023):
+        // accept draft token x with prob min(1, p_target(x) / p_draft(x));
+        // on reject, draw from exact normalized residual max(0, p_target - p_draft).
+        for (int d = 1; d < width; ++d) {
+            const int r = d - 1;
+            const int x = proposal[d];
+            const int32_t* t_ids = targetTopkIdsHost_ + static_cast<size_t>(r) * static_cast<size_t>(eff_k);
+            const float* t_probs = targetTopkProbsHost_ + static_cast<size_t>(r) * static_cast<size_t>(eff_k);
+            const int32_t* d_ids = draftTopkIdsHost_ + static_cast<size_t>(r) * 64u;
+            const float* d_probs = draftTopkProbsHost_ + static_cast<size_t>(r) * 64u;
+
+            float p_x = 0.0f;
+            for (int i = 0; i < eff_k; ++i) {
+                if (t_ids[i] == x) { p_x = t_probs[i]; break; }
+            }
+            float q_x = 0.0f;
+            for (int i = 0; i < eff_k; ++i) {
+                if (d_ids[i] == x) { q_x = d_probs[i]; break; }
+            }
+            const float alpha = (q_x > 0.0f) ? std::min(1.0f, p_x / q_x) : 0.0f;
+            const float u_acc = uniform(sampling->rng);
+            if (u_acc <= alpha) {
+                finalTokens[r] = x;
+                if (acceptFirst(x)) {
+                    emitted = d + 1;
+                } else {
+                    break;
+                }
+            } else {
+                float res_probs[64]{};
+                float res_sum = 0.0f;
+                for (int i = 0; i < eff_k; ++i) {
+                    const int id = t_ids[i];
+                    const float pv = (id >= 0) ? t_probs[i] : 0.0f;
+                    float qv = 0.0f;
+                    if (id >= 0 && pv > 0.0f) {
+                        for (int j = 0; j < eff_k; ++j) {
+                            if (d_ids[j] == id) { qv = d_probs[j]; break; }
+                        }
+                    }
+                    const float rv = std::max(0.0f, pv - qv);
+                    res_probs[i] = rv;
+                    res_sum += rv;
+                }
+                int chosen = sampleIdsHost_[r];
+                if (res_sum > 1e-12f) {
+                    const float u_res = uniform(sampling->rng) * res_sum;
+                    float cdf = 0.0f;
+                    for (int i = 0; i < eff_k; ++i) {
+                        if (res_probs[i] <= 0.0f) continue;
+                        cdf += res_probs[i];
+                        chosen = t_ids[i];
+                        if (u_res <= cdf) break;
+                    }
+                }
+                finalTokens[r] = chosen;
+                break;
+            }
+        }
+        if (emitted == width) {
+            finalTokens[width - 1] = sampleIdsHost_[width - 1];
+        }
+        for (int r = 0; r < emitted; ++r) {
+            if (finalTokens[r] < 0 || finalTokens[r] >= vocab)
+                throw std::runtime_error("MTP sampled invalid target token");
         }
     } else {
-        target.RunPendingAdaptiveSwap(ctx);
-        selected = Select(width);
-    }
-    int emitted = 1;
-    for (int d = 1; d < width; ++d) {
-        if (proposal[d] == selected[d - 1].index && acceptFirst(selected[d - 1].index)) {
-            emitted = d + 1;
+        std::array<ops::GreedyResult, 4> selected{};
+        if (width >= 2 && width <= 4 && greedyResultHost != nullptr) {
+            ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
+                               size_t(width) * hcStride * sizeof(bf16));
+            sycl::event verifyGreedyEv = ops::greedy_bf16(
+                ctx, target.buf_.logits.data_as<bf16>(), vocab,
+                greedyPartials.data_as<ops::GreedyResult>(), greedyResultHost, width);
+            try {
+                (void)verifyGreedyEv.get_info<sycl::info::event::command_execution_status>();
+            } catch (...) {}
+            state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
+            draft->Step(*state.draft, hiddenRows.data_as<bf16>(), proposal[1], start, true);
+            kvOnlyPreSubmitted = true;
+            try {
+                (void)ctx.queue().ext_oneapi_submit_barrier()
+                    .get_info<sycl::info::event::command_execution_status>();
+            } catch (...) {}
+            target.RunPendingAdaptiveSwap(ctx);
+            verifyGreedyEv.wait_and_throw();
+            for (int r = 0; r < width; ++r) {
+                selected[r] = greedyResultHost[r];
+                if (selected[r].nonfinite || selected[r].index < 0 || selected[r].index >= vocab)
+                    throw std::runtime_error("MTP nonfinite/invalid greedy logits");
+            }
         } else {
-            break;
+            target.RunPendingAdaptiveSwap(ctx);
+            selected = Select(width);
+        }
+        for (int r = 0; r < width; ++r) finalTokens[r] = selected[r].index;
+        for (int d = 1; d < width; ++d) {
+            if (proposal[d] == selected[d - 1].index && acceptFirst(selected[d - 1].index)) {
+                emitted = d + 1;
+            } else {
+                break;
+            }
         }
     }
     if (kvOnlyPreSubmitted) {
@@ -550,14 +752,14 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     if (ctx.device_allocation_count() != allocations)
         throw std::runtime_error("MTP window unexpectedly allocated device memory");
     aila::inference::DecodeWindowResult res{};
-    res.tokenId = selected[0].index;
-    if (emitted >= 2) res.bonusTokenId = selected[1].index;
+    res.tokenId = finalTokens[0];
+    if (emitted >= 2) res.bonusTokenId = finalTokens[1];
     res.consumedInputs = emitted;
     res.cacheLength = s.currentLength_;
     res.firstTokenCached = (emitted >= 2);
     res.extraBonusCount = std::max(0, emitted - 2);
     for (int i = 0; i < res.extraBonusCount; ++i) {
-        res.extraBonusTokenIds[i] = selected[2 + i].index;
+        res.extraBonusTokenIds[i] = finalTokens[2 + i];
     }
     return res;
 }

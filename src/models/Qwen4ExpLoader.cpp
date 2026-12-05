@@ -338,6 +338,8 @@ bool Qwen4ExpBnb4Backend::load(
     }
 
     static const bool s_lm_head_q8 = aila::env::read_flag("AILA_Q4E_LM_HEAD_Q8", true);
+    static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
+    static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
     const bool use_q8_head = s_lm_head_q8 && (hidden_size_ % 64) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
@@ -351,7 +353,18 @@ bool Qwen4ExpBnb4Backend::load(
         lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::s8);
         lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
         ops::quantize_bf16_weights_q8_64(ctx, raw_lm_head, lm_head_q8_weight_, lm_head_q8_scale_);
-        ctx.synchronize(); // Raw BF16 cannot be freed until conversion drains.
+        if (s_bf16_absmax) {
+            Tensor scale_bf16 = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::bf16);
+            const int64_t scale_elems = lm_head_q8_scale_.numel();
+            aurex::cast_tensor(
+                ctx.aurex(),
+                aurex::TensorView::make_1d(lm_head_q8_scale_.data(), scale_elems, aurex::DType::F32),
+                aurex::TensorView::make_1d(scale_bf16.data(), scale_elems, aurex::DType::BF16));
+            ctx.synchronize();
+            lm_head_q8_scale_ = std::move(scale_bf16);
+        } else {
+            ctx.synchronize(); // Raw BF16 cannot be freed until conversion drains.
+        }
         weights.erase("lm_head.weight"); // Keeps host mmap; no transposed BF16 or oneDNN head.
         lmHeadQ8Enabled_ = true;
         AILA_LOG_DEBUG("[Q4E LM Head Q8 Load] actual_enabled=1 hidden=%d vocab=%d block=64 weight_bytes=%llu scale_bytes=%llu saved_head_bytes=%llu host_original_bf16=1",
@@ -427,6 +440,10 @@ bool Qwen4ExpBnb4Backend::load(
                 if (error_message) *error_message = fused_error;
                 return false;
             }
+            if (s_bf16_absmax && !s_attn_nf4_q8_load) {
+                layer.linear_o_proj.compact_absmax_to_bf16(ctx);
+                layer.linear_all_proj.compact_absmax_to_bf16(ctx);
+            }
             erase_bnb(prefix + "linear_attn.in_proj_qkv.weight");
             erase_bnb(prefix + "linear_attn.in_proj_z.weight");
             erase_bnb(prefix + "linear_attn.in_proj_a.weight");
@@ -452,6 +469,10 @@ bool Qwen4ExpBnb4Backend::load(
             if (!layer.qkv_proj.init_fused_rows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
                 if (error_message) *error_message = fused_error;
                 return false;
+            }
+            if (s_bf16_absmax && !s_attn_nf4_q8_load) {
+                layer.o_proj.compact_absmax_to_bf16(ctx);
+                layer.qkv_proj.compact_absmax_to_bf16(ctx);
             }
             erase_bnb(prefix + "self_attn.q_proj.weight");
             erase_bnb(prefix + "self_attn.k_proj.weight");
@@ -496,6 +517,10 @@ bool Qwen4ExpBnb4Backend::load(
         if (!layer.shared_gate_up_proj.init_fused_rows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error)) {
             if (error_message) *error_message = fused_gate_up_error;
             return false;
+        }
+        if (s_bf16_absmax) {
+            layer.shared_down_proj.compact_absmax_to_bf16(ctx);
+            layer.shared_gate_up_proj.compact_absmax_to_bf16(ctx);
         }
         erase_bnb(prefix + "mlp.shared_expert.gate_proj.weight");
         erase_bnb(prefix + "mlp.shared_expert.up_proj.weight");

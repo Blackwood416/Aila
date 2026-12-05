@@ -1103,6 +1103,9 @@ bool Bnb4BitLinear::TryForwardDecodeCommitHistory(Context& ctx, Tensor& input, T
         return true;
     }
     const int eff_stride = inputStride > 0 ? inputStride : channels;
+    if (!absmax_f32_.valid()) {
+        return false;
+    }
     static const int verify_reuse = aila::env::read_int_raw("AILA_Q4E_VERIFY_LINEAR_REUSE", 3);
     const bool reuse_enabled = verify_reuse > 0;
     if (rows == 2 && reuse_enabled) {

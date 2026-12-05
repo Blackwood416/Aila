@@ -8,10 +8,15 @@
 class Qwen4ExpMtpRuntime {
 public:
     struct State {
+        struct Snapshot {
+            int length = -1;
+            std::vector<sycl::ext::oneapi::bfloat16> lastHidden;
+        };
         std::unique_ptr<Qwen4ExpMtpDraft::State> draft;
         Tensor lastHidden;
         int length = 0;
         bool valid = true;
+        std::vector<Snapshot> snapshots;
     };
     Qwen4ExpMtpRuntime(Context&, Qwen4ExpBnb4Backend&, ModelWeights&, int capacity);
     ~Qwen4ExpMtpRuntime();
@@ -29,9 +34,12 @@ public:
     void ResetStats() noexcept { windows = 0; accepted = 0; }
     std::array<ops::GreedyResult, 4> Select(int rows);
     std::unique_ptr<State> CreateState();
+    void SaveSnapshot(State&);
+    bool RestoreSnapshot(State&, int length);
     void AfterForward(State&, int start, const std::vector<int>& tokens);
     aila::inference::DecodeWindowResult ForwardWindow(Qwen4ExpBnb4Backend::Session&,
-        State&, int pending, const aila::inference::DecodeWindowSelector&, int maxWidth = 0);
+        State&, int pending, const aila::inference::DecodeWindowSelector&, int maxWidth = 0,
+        const aila::inference::SamplingInput* sampling = nullptr);
 private:
     Context& ctx;
     Qwen4ExpBnb4Backend& target;
@@ -52,6 +60,11 @@ private:
     std::unique_ptr<Qwen4ExpMtpDraft> draft;
     Tensor hiddenRows, checkpoint, linearInputs, plePrefix, ids, greedyPartials, greedyResult;
     ops::GreedyResult* greedyResultHost = nullptr;
+    int32_t* sampleIdsHost_ = nullptr;
+    int32_t* draftTopkIdsHost_ = nullptr;
+    float* draftTopkProbsHost_ = nullptr;
+    int32_t* targetTopkIdsHost_ = nullptr;
+    float* targetTopkProbsHost_ = nullptr;
     std::array<int, 48> convHeads{}, blocks{};
     std::array<int, 2> pleTokens{};
     int pleHead = 0, length = 0, noMiss = 0;

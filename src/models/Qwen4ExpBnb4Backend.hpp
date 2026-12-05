@@ -288,6 +288,12 @@ public:
             }
             return nullptr;
         }
+        bool HasSnapshotAt(int length) const noexcept {
+            for (const auto& snapshot : snapshots_) {
+                if (snapshot.length == length) return true;
+            }
+            return false;
+        }
         std::vector<Qwen4ExpLayerCache>& layer_caches_for_testing() { return layerCaches_; }
         int& current_length_for_testing() { return currentLength_; }
         int& consecutive_no_miss_layers_for_testing() { return consecutive_no_miss_layers_; }
@@ -703,7 +709,7 @@ private:
     void (*resident_probe_)(void*,Qwen4ExpBnb4Backend&,int) = nullptr;
     sycl::event RunResidentDecode(Context& ctx, int layer, bool fuse_shared, int count,
                                   bool verify_rows = false);
-    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1);
+    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
 

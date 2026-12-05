@@ -163,6 +163,24 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                     ops::try_linear_delta_prefill_chunked(ctx, layer.geom, d_weights, d_state,
                         gdn_chunk_scratch_, input, output, length, false)) {
                     ++gdn_chunk_calls_;
+                } else if (length == 2 && !interior && !verify_gdn_order &&
+                           !gpuNf4Q8ReferenceForTest_ && !decodeHcReferenceForTest_ &&
+                           ops::supports_default_grouped_linear_delta_fastpath(
+                               layer.geom.q_heads, layer.geom.v_heads,
+                               layer.geom.head_k_dim, layer.geom.head_v_dim,
+                               layer.geom.kernel, layer.geom.conv_rows)) {
+                    const int hist_row = layer.geom.conv_rows > 0 ? d_state.conv_head % layer.geom.conv_rows : 0;
+                    aurex::gdn_decode_2step_esimd_bf16(
+                        ctx.aurex(), input,
+                        d_weights.conv_weight, d_weights.norm_weight,
+                        d_weights.a_log, d_weights.dt_bias,
+                        d_state.state, d_state.conv_state,
+                        output, hist_row, nullptr,
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/!defer_hist);
+                    d_state.conv_head = (d_state.conv_head + 2) % layer.geom.conv_rows;
+                    d_state.device_state_dirty = true;
                 } else {
                     ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, d_weights, d_state,
                         input, output, length, verify_gdn_order && allowQ8 && count <= 4 && !interior,

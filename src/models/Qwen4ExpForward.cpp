@@ -293,7 +293,8 @@ sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
         const auto w_v = aurex::TensorView::make_2d(
             lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
         const auto s_v = aurex::TensorView::make_2d(
-            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64, aurex::DType::F32);
+            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64,
+            lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
         const auto x_v = aurex::TensorView::make_2d(
             input.data(), rows, hidden_size_, aurex::DType::BF16);
         const auto y_v = aurex::TensorView::make_2d(

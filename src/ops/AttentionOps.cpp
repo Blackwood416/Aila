@@ -2340,6 +2340,28 @@ void attention_decode_qsa_rows(
   const float *v_scale_ptr =
       (v_scale && v_scale->valid()) ? static_cast<const float *>(v_scale->data()) : nullptr;
 
+  const int heads_per_kv = num_heads / num_kv_heads;
+  const bool aurex_hpk_ok = (heads_per_kv == 1 || heads_per_kv == 2 || heads_per_kv == 4 ||
+                             heads_per_kv == 8 || heads_per_kv == 12 || heads_per_kv == 16);
+  if ((fmt == kKvFmtBf16 || fmt == kKvFmtInt8) && aurex_hpk_ok) {
+    const int kv_stride = static_cast<int>(k_cache.shape(1));
+    const int total_blks = std::max(1, (max_eff_len + 3) >> 2);
+    int split = 64;
+    if (total_blks <= 32) split = std::max(1, total_blks);
+    else if (num_kv_heads <= 4 && total_blks >= 64) split = 64;
+    else split = 32;
+    const size_t aurex_partials =
+        static_cast<size_t>(rows) * num_heads * split * kDecodeExact256PartialStride;
+    float *p_ptr = (partials_buf.numel() >= aurex_partials) ? partials_buf.data_as<float>() : nullptr;
+    aurex::sdpa_decode_qsa_d256_bf16(
+        ctx.aurex(), q.data_as<bf16>(), k_cache.data(), v_cache.data(),
+        (fmt == kKvFmtInt8) ? aurex::DType::I8 : aurex::DType::BF16,
+        k_scale_ptr, v_scale_ptr, gate_ptr, output.data_as<bf16>(), p_ptr,
+        rows, num_heads, num_kv_heads, kv_stride, max_eff_len,
+        block_topk, active_blocks, block_stride, nullptr, start_pos, 0.0f);
+    return;
+  }
+
   if (fmt == kKvFmtInt8) {
     attention_decode_qsa_rows_impl<kKvFmtInt8>(
         ctx, q, k_cache, v_cache, output, partials_buf, gate_ptr, active_blocks,
@@ -2563,6 +2585,50 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
   }
 
   const int kv_fmt = kv_cache_format_of(k_cache);
+
+  // Zero-spill Aurex ESIMD GQA-fused D=256 decode SDPA (BF16 & INT8 KV, dense / block-native QSA /
+  // explicit active indices, with optional fused Sigmoid gate).
+  if (head_dim == 256 && cached_len > 0 && effective_len > 0 &&
+      tail_start == 0 && sink_len == 0 &&
+      (kv_fmt == kKvFmtBf16 || kv_fmt == kKvFmtInt8) &&
+      num_kv_heads > 0 && (num_heads % num_kv_heads) == 0) {
+    const int heads_per_kv = num_heads / num_kv_heads;
+    const bool aurex_hpk_ok = (heads_per_kv == 1 || heads_per_kv == 2 || heads_per_kv == 4 ||
+                               heads_per_kv == 8 || heads_per_kv == 12 || heads_per_kv == 16);
+    const float *k_scale_ptr = kv_scale_ptr(k_scale);
+    const float *v_scale_ptr = kv_scale_ptr(v_scale);
+    const bool scale_ok = (kv_fmt == kKvFmtBf16) || (k_scale_ptr != nullptr && v_scale_ptr != nullptr);
+    if (aurex_hpk_ok && scale_ok) {
+      const int kv_stride = static_cast<int>(k_cache.shape(1));
+      const int total_blks = std::max(1, (effective_len + 3) >> 2);
+      int split = 64;
+      if (total_blks <= 32) split = std::max(1, total_blks);
+      else if (num_kv_heads <= 4 && total_blks >= 64) split = 64;
+      else split = 32;
+      const size_t aurex_partials =
+          static_cast<size_t>(num_heads) * split * kDecodeExact256PartialStride;
+      float *p_ptr = (exact_partials_buf && exact_partials_buf->valid() &&
+                      exact_partials_buf->dtype() == aila::DType::f32 &&
+                      exact_partials_buf->numel() >= aurex_partials)
+          ? exact_partials_buf->data_as<float>()
+          : nullptr;
+      const bf16 *gate_ptr =
+          (gate_buf && gate_buf->valid()) ? gate_buf->data_as<bf16>() : nullptr;
+      const bool use_blocks = (active_blocks != nullptr && num_active_blocks > 0);
+      const bool use_indices = (!use_blocks && active_indices != nullptr && num_active_tokens > 0);
+      aurex::sdpa_decode_qsa_d256_bf16(
+          ctx.aurex(), q.data_as<bf16>(), k_cache.data(), v_cache.data(),
+          (kv_fmt == kKvFmtInt8) ? aurex::DType::I8 : aurex::DType::BF16,
+          k_scale_ptr, v_scale_ptr, gate_ptr, output.data_as<bf16>(), p_ptr,
+          1, num_heads, num_kv_heads, kv_stride, effective_len,
+          use_blocks ? num_active_blocks : 0,
+          use_blocks ? active_blocks : nullptr,
+          0,
+          use_indices ? active_indices : nullptr,
+          -1, 0.0f);
+      return;
+    }
+  }
 
   if (head_dim == 256 && cached_len > 0 && effective_len >= kDecodeExact256MinLen &&
       exact_partials_buf && exact_partials_buf->valid()) {

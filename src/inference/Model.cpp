@@ -228,9 +228,12 @@ public:
     }
     bool SupportsDecodeWindow() const noexcept override { return model->mtp != nullptr; }
     std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
-                                                    int maxWidth = 0) override {
-        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) return std::nullopt;
-        else {
+                                                    int maxWidth = 0,
+                                                    const SamplingInput* sampling = nullptr) override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            (void)pending; (void)selector; (void)maxWidth; (void)sampling;
+            return std::nullopt;
+        } else {
             auto& device = *model->device;
             std::lock_guard<std::mutex> lock(device.mutex);
             device.CheckUsable();
@@ -242,7 +245,7 @@ public:
                     ? std::min(maxWidth, model->mtp->ConfiguredWidth())
                     : model->mtp->ConfiguredWidth();
                 LogSessionBoundary(device.context, "win-pre", effWidth, -1, pending);
-                auto window = model->mtp->ForwardWindow(*cache, *mtpState, pending, selector, effWidth);
+                auto window = model->mtp->ForwardWindow(*cache, *mtpState, pending, selector, effWidth, sampling);
                 LogSessionBoundary(device.context, "win-post", effWidth, -1, window.tokenId);
                 return window;
             } catch (const std::exception& error) {
@@ -265,7 +268,7 @@ public:
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
         ClearPendingVision();
         MutateCache([&] { ModelBackend().Reset(*cache); });
-        if (mtpState) { mtpState->length = 0; mtpState->valid = true; }
+        if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -467,8 +470,8 @@ public:
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionTruncate, fields);
         int restored = 0;
         MutateCache([&] { restored = ModelBackend().Truncate(*cache, length); });
-        if (mtpState && restored != mtpState->length) {
-            mtpState->length = restored; mtpState->valid = restored == 0;
+        if (model->mtp && mtpState) {
+            model->mtp->RestoreSnapshot(*mtpState, restored);
         }
         stage.Complete();
         model->device->CheckUsable();
@@ -621,8 +624,15 @@ private:
 
             auto result = ReadOutput(logits, sampling, captureLogits);
             const auto sampleEnd = workSummary ? WorkClock::now() : WorkClock::time_point{};
-            if (model->mtp) model->mtp->AfterForward(*mtpState,
-                cache->CurrentLength() - static_cast<int>(tokenIds.size()), tokenIds);
+            if (model->mtp) {
+                model->mtp->AfterForward(*mtpState,
+                    cache->CurrentLength() - static_cast<int>(tokenIds.size()), tokenIds);
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    if (mtpState->valid && cache->HasSnapshotAt(mtpState->length)) {
+                        model->mtp->SaveSnapshot(*mtpState);
+                    }
+                }
+            }
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                 if (model->mtp && prefillRemaining == 0) {
                     ModelBackend().TrimDecodeRuntimeBuffers(context);

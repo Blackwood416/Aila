@@ -311,17 +311,33 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                 return PublishSample(std::move(result), false);
             }
             const auto& g = options.generation;
-            const bool eligible = outputSlots >= 2 && session->SupportsDecodeWindow() && !g.do_sample &&
+            const int effTopK = (g.top_k <= 0 || g.top_k > session->VocabSize())
+                ? session->VocabSize() : g.top_k;
+            const bool sampleWindowOk = !g.do_sample ||
+                (effTopK > 0 && effTopK <= 64 && g.temperature > 0.0f && g.top_p > 0.0f &&
+                 aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1) != 0);
+            size_t maxWindowLimit = std::min<size_t>(4, size_t(g.max_new_tokens) - snapshot.generatedIds.size());
+            bool thinkingWindowOk = !forcingThinkingClose && !closeExceedsRemaining;
+            if (thinkingWindowOk && options.thinkingBudget && insideThinking &&
+                (!options.thinkingBudget->closeOnce || !thinkingCloseWasForced)) {
+                const size_t remThink = (options.thinkingBudget->maxTokens > thinkingTokensUsed)
+                    ? size_t(options.thinkingBudget->maxTokens - thinkingTokensUsed) : 0;
+                if (remThink < 2) thinkingWindowOk = false;
+                else maxWindowLimit = std::min(maxWindowLimit, remThink);
+            }
+            const bool eligible = outputSlots >= 2 && session->SupportsDecodeWindow() && sampleWindowOk &&
                 g.repetition_penalty == 1.0f && g.presence_penalty == 0.0f && g.frequency_penalty == 0.0f &&
-                !options.thinkingBudget && !options.forceHostSampling && !options.legacyPrefillLogits &&
-                size_t(g.max_new_tokens) - snapshot.generatedIds.size() >= 2;
+                thinkingWindowOk && !options.forceHostSampling && !options.legacyPrefillLogits &&
+                maxWindowLimit >= 2;
             if (eligible) {
-                const int availWidth = static_cast<int>(
-                    std::min<size_t>(4, size_t(g.max_new_tokens) - snapshot.generatedIds.size()));
+                const int availWidth = static_cast<int>(maxWindowLimit);
                 auto window = session->ExecuteWindow(pendingToken, [&](int first) {
-                    return !cancelRequested.load(std::memory_order_acquire) &&
-                        std::find(options.stopTokenIds.begin(), options.stopTokenIds.end(), first) == options.stopTokenIds.end();
-                }, availWidth);
+                    if (cancelRequested.load(std::memory_order_acquire)) return false;
+                    if (std::find(options.stopTokenIds.begin(), options.stopTokenIds.end(), first) !=
+                        options.stopTokenIds.end()) return false;
+                    if (options.thinkingBudget && first == options.thinkingBudget->openTokenId) return false;
+                    return true;
+                }, availWidth, g.do_sample ? nextSample : nullptr);
                 if (window) {
                     usedDecodeWindow = true;
                     pendingToken = -1;

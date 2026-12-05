@@ -104,7 +104,8 @@ public:
     }
     bool SupportsDecodeWindow() const noexcept override { return state->windowEnabled; }
     std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
-                                                    int /*maxWidth*/ = 0) override {
+                                                    int /*maxWidth*/ = 0,
+                                                    const SamplingInput* /*sampling*/ = nullptr) override {
         ++state->windows;
         state->context.push_back(pending);
         const int first = state->samples.at(state->samplesTaken++);
