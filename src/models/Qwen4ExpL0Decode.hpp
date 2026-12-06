@@ -14,6 +14,7 @@ struct Qwen4ExpL0DecodePlan {
 
     aurex::Context* actx = nullptr;
     uint64_t session_id = 0;
+    uint64_t session_gen = 0;
     uint64_t runtime_gen = 0;
     uint64_t topology_gen = 0;
     int session_capacity = 0;

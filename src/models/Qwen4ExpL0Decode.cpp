@@ -274,6 +274,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     auto plan = std::make_unique<Qwen4ExpL0DecodePlan>();
     plan->actx = &actx;
     plan->session_id = session.session_instance_id();
+    plan->session_gen = session.generation();
     plan->runtime_gen = runtime_generation_;
     plan->topology_gen = topology_generation_;
     plan->session_capacity = session.Capacity();
@@ -822,6 +823,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->kv_int8 == cur_kv_i8 &&
         plan_slot->tail_only == cur_tail_only &&
         plan_slot->session_id == session.session_instance_id() &&
+        plan_slot->session_gen == session.generation() &&
         plan_slot->runtime_gen == runtime_generation_ &&
         plan_slot->topology_gen == topology_generation_ &&
         plan_slot->session_capacity == session.Capacity() &&

@@ -2422,17 +2422,20 @@ struct ChatOutput::State {
                                     }
                                 }
                                 if (!recovered) {
-                                    const std::string& diagSrc = !activeTool.buf.empty() ? activeTool.buf : activeTool.rawBlock;
+                                    const std::string& diagSrc = !activeTool.buf.empty()
+                                        ? activeTool.buf
+                                        : (!activeTool.rawBlock.empty() ? activeTool.rawBlock : activeTool.accumulatedArgs);
                                     const std::string tailRaw = diagSrc.size() > 256
                                         ? diagSrc.substr(diagSrc.size() - 256)
                                         : diagSrc;
                                     AILA_LOG_WARN(
-                                        "[HTTP tools] request=%s reason=Incomplete tool block mode=%d xml_state=%d func=%s emitted_initial=%d args_bytes=%zu tail=%s",
+                                        "[HTTP tools] request=%s reason=Incomplete tool block mode=%d xml_state=%d func=%s emitted_initial=%d buf_bytes=%zu args_bytes=%zu tail=%s",
                                         identity.id.c_str(),
                                         static_cast<int>(activeTool.mode),
                                         static_cast<int>(activeTool.xmlState),
                                         activeTool.funcName.empty() ? "-" : activeTool.funcName.c_str(),
                                         activeTool.emittedInitialDelta ? 1 : 0,
+                                        activeTool.buf.size(),
                                         activeTool.accumulatedArgs.size(),
                                         SafeDiagnostic(JsonText(Json::Value(tailRaw)), 256).c_str());
                                     activeTool.Reset();
