@@ -103,6 +103,16 @@ struct Qwen4ExpLayerCache {
     std::vector<Tensor> host_v_scale_segs; // each [2, seg_tokens] f32 (int8 KV only)
     ops::QsaKvStreamMap kv_stream_map;
 
+    // Host backups populated only while the owning Session is GPU-suspended.
+    std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_k_tail;
+    std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_compressed_k;
+    std::vector<uint8_t> suspended_k;
+    std::vector<uint8_t> suspended_v;
+    std::vector<float> suspended_k_scale;
+    std::vector<float> suspended_v_scale;
+    std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_k;
+    int suspended_kv_tokens = 0;
+
     ops::QsaKvHostSegments KvHostSegments(int capacity) const noexcept {
         ops::QsaKvHostSegments segs{};
         segs.host_capacity = capacity;
@@ -304,6 +314,7 @@ public:
                    mropePosT_.valid() || mropePosH_.valid() || mropePosW_.valid() ||
                    mropeTextPositionDelta_ != 0;
         }
+        bool IsGpuSuspended() const noexcept { return gpu_suspended_; }
         void EnsureKvHostCapacity(Context& ctx, int requiredTokens);
 
     private:
@@ -324,8 +335,12 @@ public:
         uint64_t session_instance_id_ = 0;
         int currentLength_ = 0;
         int capacity_ = 0;
+        int kv_stream_resident_tokens_ = 0;
+        int linear_value_heads_ = 48;
+        int linear_conv_channels_ = 10240;
         int kv_host_allocated_tokens_ = 0;
         bool kv_host_int8_ = false;
+        bool gpu_suspended_ = false;
         std::size_t cacheBytes_ = 0;
         uint64_t generation_ = 1;
         uint64_t ple_ticket_epoch_ = 1;
@@ -333,6 +348,7 @@ public:
 
         std::vector<Qwen4ExpLayerCache> layerCaches_;
         Qwen4ExpPleState ple_state_;
+        Qwen4ExpPleSnapshot suspended_ple_snapshot_;
         std::vector<StateSnapshot> snapshots_;
         // Allocated only by AILA_Q4E_GRAPH_GDN_STATE=1. One row per layer
         // keeps addresses stable for a future whole-token graph capture.
@@ -390,6 +406,8 @@ public:
                                 const int* tokenIdsDevice, int count);
     void Reset(Session& session);
     int Truncate(Session& session, int newLength);
+    bool SuspendSession(Context& ctx, Session& session);
+    void ResumeSession(Context& ctx, Session& session);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
 

@@ -1,6 +1,9 @@
 #include "Qwen4ExpMtpDraft.hpp"
 
+#include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
+#include "../ops/QsaKvStreamOps.hpp"
+#include "../utils/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 
 #include <algorithm>
@@ -79,6 +82,9 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         hiddenNorm_ = Allocate(4, hidden_);
         draftH_ = Allocate(top_k_, intermediate_);
         draftDown_ = Allocate(top_k_, hidden_, aila::DType::f32);
+        resolvedBlocks_ = Tensor::allocate(ctx_, {4, 516}, aila::DType::s32);
+        resolvedTailIndices_ = Tensor::allocate(ctx_, {16}, aila::DType::s32);
+        indexerKStage_ = Allocate(kMtpBatchEmbedTile + 4, 128);
         hostEmbed_ = static_cast<bf16*>(ctx_.alloc_host(
             static_cast<size_t>(kMtpHostEmbedRing) * static_cast<size_t>(hidden_) * sizeof(bf16)));
         embeddingTable_ = (target_.embed_host_.valid() && target_.embed_host_.dtype == DT_BF16)
@@ -474,24 +480,227 @@ void Qwen4ExpMtpDraft::RecordSlotReaders(const int* slots, int count, const sycl
     }
 }
 
+size_t Qwen4ExpMtpDraft::StateDeviceBytes(int capacity) {
+    if (capacity <= 0) return 0;
+    if (!ShouldStreamKv(capacity)) {
+        return aila::memory::checked_memory_sum(
+            aila::memory::checked_memory_product(static_cast<size_t>(capacity), size_t{2304}),
+            static_cast<size_t>(std::max(1, capacity / 4)) * size_t{256});
+    }
+    const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
+                         aila::env::kv_quant_format_is_int8();
+    const size_t elem_bytes = int8_kv ? size_t{1} : sizeof(bf16);
+    const size_t slot_tokens = static_cast<size_t>(kMtpStreamResidentTokens);
+    const int n_slots = kMtpStreamResidentTokens / 4;
+    const int n_blocks = (capacity + 3) / 4;
+    const size_t kv_bytes = size_t{2} * size_t{2} * slot_tokens * size_t{256} * elem_bytes;
+    const size_t scale_bytes = int8_kv ? (size_t{2} * size_t{2} * slot_tokens * sizeof(float)) : size_t{0};
+    const size_t map_bytes = aila::memory::qwen4exp_kv_stream_map_bytes_per_layer(n_blocks, n_slots);
+    const size_t indexer_k_tail_bytes = size_t{8} * size_t{128} * sizeof(bf16);
+    const size_t indexer_comp_bytes = static_cast<size_t>(std::max(1, capacity / 4)) * size_t{128} * sizeof(bf16);
+    size_t total = aila::memory::checked_memory_sum(kv_bytes, scale_bytes);
+    total = aila::memory::checked_memory_sum(total, map_bytes);
+    total = aila::memory::checked_memory_sum(total, indexer_k_tail_bytes);
+    total = aila::memory::checked_memory_sum(total, indexer_comp_bytes);
+    return total;
+}
+
 std::unique_ptr<Qwen4ExpMtpDraft::State> Qwen4ExpMtpDraft::CreateState(int capacity) {
     Require(capacity > 0 && capacity <= target_.max_seq_len(),
             "MTP draft capacity exceeds the target sequence budget");
     auto state = std::make_unique<State>();
-    state->cache.k = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
-    state->cache.v = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
-    state->cache.indexer_k = Allocate(capacity, 128);
-    state->cache.indexer_compressed_k = Allocate(std::max(1, capacity / 4), 128);
-    state->cache.num_compressed_blocks = 0;
+    state->capacity = capacity;
+    auto& cache = state->cache;
+    if (ShouldStreamKv(capacity)) {
+        const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
+                             aila::env::kv_quant_format_is_int8();
+        const auto kv_dtype = int8_kv ? aila::DType::s8 : aila::DType::bf16;
+        const int slot_tokens = kMtpStreamResidentTokens;
+        cache.kv_stream_enabled = true;
+        state->kv_host_int8 = int8_kv;
+        cache.k = Tensor::allocate(ctx_, {2, slot_tokens, 256}, kv_dtype);
+        cache.v = Tensor::allocate(ctx_, {2, slot_tokens, 256}, kv_dtype);
+        if (int8_kv) {
+            cache.k_scale = Tensor::allocate(ctx_, {2, slot_tokens}, aila::DType::f32);
+            cache.v_scale = Tensor::allocate(ctx_, {2, slot_tokens}, aila::DType::f32);
+        }
+        int seg_tokens = std::clamp(
+            aila::env::read_int("AILA_Q4E_KV_HOST_SEGMENT_TOKENS", 16384),
+            4096, std::max(4096, capacity));
+        seg_tokens = ((seg_tokens + 3) / 4) * 4;
+        const int min_seg = (((capacity + ops::QsaKvHostSegments::kMaxSegments - 1) /
+                              ops::QsaKvHostSegments::kMaxSegments + 3) / 4) * 4;
+        seg_tokens = std::max(seg_tokens, min_seg);
+        seg_tokens = std::min(seg_tokens, capacity);
+        const int total_segs = (capacity + seg_tokens - 1) / seg_tokens;
+        cache.kv_host_segment_tokens = seg_tokens;
+        cache.kv_host_total_segments = total_segs;
+        cache.kv_host_last_segment_tokens = capacity - (total_segs - 1) * seg_tokens;
+        ops::qsa_kv_stream_init_map(ctx_, cache.kv_stream_map, capacity, slot_tokens / 4);
+        cache.indexer_k_tail_only = true;
+        cache.indexer_k = Allocate(8, 128);
+        ctx_.queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+        cache.indexer_compressed_k = Allocate(std::max(1, capacity / 4), 128);
+        cache.num_compressed_blocks = 0;
+        EnsureKvHostCapacity(*state, 1);
+    } else {
+        cache.k = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
+        cache.v = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
+        cache.indexer_k = Allocate(capacity, 128);
+        cache.indexer_compressed_k = Allocate(std::max(1, capacity / 4), 128);
+        cache.num_compressed_blocks = 0;
+    }
     return state;
+}
+
+void Qwen4ExpMtpDraft::EnsureKvHostCapacity(State& state, int requiredTokens) {
+    auto& cache = state.cache;
+    if (!cache.kv_stream_enabled) return;
+    const int needed = std::min(state.capacity, std::max(1, requiredTokens));
+    if (needed <= state.kv_host_allocated_tokens) return;
+    const auto kv_dtype = state.kv_host_int8 ? aila::DType::s8 : aila::DType::bf16;
+    const int seg_tokens = cache.kv_host_segment_tokens;
+    const int total_segs = cache.kv_host_total_segments;
+    const int target_segs = std::min(total_segs, (needed + seg_tokens - 1) / seg_tokens);
+    while (static_cast<int>(cache.host_k_segs.size()) < target_segs) {
+        const int s = static_cast<int>(cache.host_k_segs.size());
+        const int rows = (s + 1 == total_segs) ? cache.kv_host_last_segment_tokens : seg_tokens;
+        cache.host_k_segs.push_back(Tensor::allocate_host(ctx_, {2, rows, 256}, kv_dtype));
+        cache.host_v_segs.push_back(Tensor::allocate_host(ctx_, {2, rows, 256}, kv_dtype));
+        if (state.kv_host_int8) {
+            Tensor ks = Tensor::allocate_host(ctx_, {2, rows}, aila::DType::f32);
+            Tensor vs = Tensor::allocate_host(ctx_, {2, rows}, aila::DType::f32);
+            std::memset(ks.data(), 0, ks.size_bytes());
+            std::memset(vs.data(), 0, vs.size_bytes());
+            cache.host_k_scale_segs.push_back(std::move(ks));
+            cache.host_v_scale_segs.push_back(std::move(vs));
+        }
+    }
+    state.kv_host_allocated_tokens = (target_segs == total_segs) ? state.capacity : (target_segs * seg_tokens);
+}
+
+void Qwen4ExpMtpDraft::SuspendState(State& state, int validTokenCount) {
+    if (state.gpu_suspended) return;
+    auto& cache = state.cache;
+    const int valid_toks = std::clamp(validTokenCount, 0, state.capacity);
+    state.suspended_token_count = valid_toks;
+    if (cache.num_compressed_blocks > 0 && cache.indexer_compressed_k.valid()) {
+        const size_t elems = static_cast<size_t>(cache.num_compressed_blocks) * 128u;
+        state.suspended_indexer_compressed_k.resize(elems);
+        ctx_.memcpy_d2h(state.suspended_indexer_compressed_k.data(),
+                        cache.indexer_compressed_k.data(), elems * sizeof(bf16));
+    } else {
+        state.suspended_indexer_compressed_k.clear();
+    }
+    if (cache.kv_stream_enabled) {
+        if (cache.indexer_k_tail_only && cache.indexer_k.valid() && valid_toks > 0) {
+            state.suspended_indexer_k_tail.resize(8u * 128u);
+            ctx_.memcpy_d2h(state.suspended_indexer_k_tail.data(),
+                            cache.indexer_k.data(), 8u * 128u * sizeof(bf16));
+        } else {
+            state.suspended_indexer_k_tail.clear();
+        }
+        cache.kv_stream_map = ops::QsaKvStreamMap{};
+    } else if (valid_toks > 0) {
+        const size_t elem_bytes = (cache.k.dtype() == aila::DType::s8) ? 1u : sizeof(bf16);
+        const size_t row_bytes = 256u * elem_bytes;
+        const size_t head_stride_bytes = static_cast<size_t>(state.capacity) * row_bytes;
+        state.suspended_k.resize(2u * static_cast<size_t>(valid_toks) * row_bytes);
+        state.suspended_v.resize(2u * static_cast<size_t>(valid_toks) * row_bytes);
+        for (int h = 0; h < 2; ++h) {
+            ctx_.memcpy_d2h(state.suspended_k.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            static_cast<const uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                            size_t(valid_toks) * row_bytes);
+            ctx_.memcpy_d2h(state.suspended_v.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            static_cast<const uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                            size_t(valid_toks) * row_bytes);
+        }
+        if (cache.indexer_k.valid()) {
+            state.suspended_indexer_k.resize(static_cast<size_t>(valid_toks) * 128u);
+            ctx_.memcpy_d2h(state.suspended_indexer_k.data(), cache.indexer_k.data(),
+                            static_cast<size_t>(valid_toks) * 128u * sizeof(bf16));
+        }
+    } else {
+        state.suspended_k.clear();
+        state.suspended_v.clear();
+        state.suspended_indexer_k.clear();
+    }
+    cache.k = Tensor();
+    cache.v = Tensor();
+    cache.k_scale = Tensor();
+    cache.v_scale = Tensor();
+    cache.indexer_k = Tensor();
+    cache.indexer_compressed_k = Tensor();
+    state.gpu_suspended = true;
+}
+
+void Qwen4ExpMtpDraft::ResumeState(State& state) {
+    if (!state.gpu_suspended) return;
+    auto& cache = state.cache;
+    const int capacity = state.capacity;
+    if (cache.kv_stream_enabled) {
+        const auto kv_dtype = state.kv_host_int8 ? aila::DType::s8 : aila::DType::bf16;
+        const int slot_tokens = kMtpStreamResidentTokens;
+        cache.k = Tensor::allocate(ctx_, {2, slot_tokens, 256}, kv_dtype);
+        cache.v = Tensor::allocate(ctx_, {2, slot_tokens, 256}, kv_dtype);
+        if (state.kv_host_int8) {
+            cache.k_scale = Tensor::allocate(ctx_, {2, slot_tokens}, aila::DType::f32);
+            cache.v_scale = Tensor::allocate(ctx_, {2, slot_tokens}, aila::DType::f32);
+        }
+        ops::qsa_kv_stream_init_map(ctx_, cache.kv_stream_map, capacity, slot_tokens / 4);
+        cache.indexer_k = Allocate(8, 128);
+        if (!state.suspended_indexer_k_tail.empty()) {
+            ctx_.memcpy_h2d(cache.indexer_k.data(), state.suspended_indexer_k_tail.data(),
+                            state.suspended_indexer_k_tail.size() * sizeof(bf16));
+        } else {
+            ctx_.queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+        }
+    } else {
+        cache.k = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
+        cache.v = Tensor::allocate(ctx_, {2, capacity, 256}, aila::DType::bf16);
+        cache.indexer_k = Allocate(capacity, 128);
+        const int valid_toks = state.suspended_token_count;
+        if (valid_toks > 0 && !state.suspended_k.empty()) {
+            const size_t row_bytes = 256u * sizeof(bf16);
+            const size_t head_stride_bytes = static_cast<size_t>(capacity) * row_bytes;
+            for (int h = 0; h < 2; ++h) {
+                ctx_.memcpy_h2d(static_cast<uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                                state.suspended_k.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                                size_t(valid_toks) * row_bytes);
+                ctx_.memcpy_h2d(static_cast<uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                                state.suspended_v.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                                size_t(valid_toks) * row_bytes);
+            }
+        }
+        if (valid_toks > 0 && !state.suspended_indexer_k.empty()) {
+            ctx_.memcpy_h2d(cache.indexer_k.data(), state.suspended_indexer_k.data(),
+                            state.suspended_indexer_k.size() * sizeof(bf16));
+        }
+    }
+    cache.indexer_compressed_k = Allocate(std::max(1, capacity / 4), 128);
+    if (!state.suspended_indexer_compressed_k.empty()) {
+        ctx_.memcpy_h2d(cache.indexer_compressed_k.data(),
+                        state.suspended_indexer_compressed_k.data(),
+                        state.suspended_indexer_compressed_k.size() * sizeof(bf16));
+    }
+    std::vector<bf16>().swap(state.suspended_indexer_k_tail);
+    std::vector<bf16>().swap(state.suspended_indexer_compressed_k);
+    std::vector<uint8_t>().swap(state.suspended_k);
+    std::vector<uint8_t>().swap(state.suspended_v);
+    std::vector<bf16>().swap(state.suspended_indexer_k);
+    state.suspended_token_count = 0;
+    state.gpu_suspended = false;
 }
 
 void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                             int position, bool kvOnly,
                             void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx) {
     auto& cache = state.cache;
-    const int capacity = static_cast<int>(cache.k.shape(1));
+    const int capacity = state.capacity > 0 ? state.capacity : static_cast<int>(cache.k.shape(1));
     Require(position >= 0 && position < capacity, "MTP position outside draft capacity");
+    if (cache.kv_stream_enabled) {
+        EnsureKvHostCapacity(state, position + 1);
+    }
     auto& b = target_.buf_;
     auto& scratch = target_.linear_scratch_;
     Require(token >= 0 && token < target_.cfg_.vocab_size, "MTP token out of range");
@@ -528,6 +737,14 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
     auto q = Tensor::view(ctx_, p, {1, q_proj_dim_});
     auto k = Tensor::view(ctx_, p + q_proj_dim_, {1, kv_dim_});
     auto v = Tensor::view(ctx_, p + q_proj_dim_ + kv_dim_, {1, kv_dim_});
+    ops::QsaKvStreamWriteTarget stream_write_target{};
+    if (cache.kv_stream_enabled) {
+        stream_write_target.segments = cache.KvHostSegments(capacity);
+        stream_write_target.page_table = cache.kv_stream_map.page_table.data_as<int32_t>();
+        stream_write_target.host_capacity = capacity;
+    }
+    const ops::QsaKvStreamWriteTarget* stream_write_ptr =
+        cache.kv_stream_enabled ? &stream_write_target : nullptr;
     ops::decode_prepare_qgkv_packed_partial(ctx_, q, k, v, b.q, b.z, *layer_.q_norm_weight,
                                             *layer_.k_norm_weight, cache.k, cache.v, position,
                                             q_heads_, kv_heads_, head_dim_,
@@ -536,22 +753,30 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                                             target_.cfg_.rope.mrope_section[1],
                                             target_.cfg_.rope.mrope_section[2],
                                             cache.k_scale.valid() ? &cache.k_scale : nullptr,
-                                            cache.v_scale.valid() ? &cache.v_scale : nullptr);
+                                            cache.v_scale.valid() ? &cache.v_scale : nullptr,
+                                            1, 0, stream_write_ptr);
+    const int* active_indices = nullptr;
+    int num_active_tokens = 0;
     const int* active_blocks = nullptr;
     int num_active_blocks = 0;
+    // 2-block rolling ring for tail-only indexer_k: even blocks live in [0..3],
+    // odd blocks in [4..7], so width<=4 speculative drafts never clobber the
+    // preceding partial block on rollback.
+    const int idx_k_base = cache.indexer_k_tail_only ? (((position / 4) & ~1) * 4) : 0;
     const bool sparse_qsa = !kvOnly && ((position + 1) / 4 > 512) &&
                             layer_.index_q_norm_weight != nullptr &&
                             cache.indexer_compressed_k.valid();
     if (!sparse_qsa) {
         ops::bf16_gemv_bf16(ctx_, layer_.index_k_weight, b.x.data_as<bf16>(),
-                            cache.indexer_k.data_as<bf16>() + size_t(position) * 128, 128, hidden_);
+                            cache.indexer_k.data_as<bf16>() + size_t(position - idx_k_base) * 128, 128, hidden_);
         if ((position + 1) % 4 == 0) {
             ops::qsa_compress_key_blocks(ctx_, cache.indexer_k, *layer_.index_k_norm_weight,
                                          cache.indexer_compressed_k, position / 4, 1, target_.cfg_.rope.rope_theta,
                                          true, nullptr, nullptr, nullptr, 0, 0,
                                          target_.cfg_.rope.mrope_section[0],
                                          target_.cfg_.rope.mrope_section[1],
-                                         target_.cfg_.rope.mrope_section[2]);
+                                         target_.cfg_.rope.mrope_section[2],
+                                         idx_k_base);
             cache.num_compressed_blocks = (position + 1) / 4;
         }
         if (kvOnly) return;
@@ -565,14 +790,36 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
             target_.cfg_.rope.mrope_section[0],
             target_.cfg_.rope.mrope_section[1],
             target_.cfg_.rope.mrope_section[2],
-            &cache.indexer_compressed_k, &cache.num_compressed_blocks);
+            &cache.indexer_compressed_k, &cache.num_compressed_blocks, idx_k_base);
         if (num_active_blocks > 0) {
             active_blocks = b.indexer_active_blocks.data_as<int>();
         }
     }
+    if (cache.kv_stream_enabled) {
+        const int visible_len = position + 1;
+        const int num_complete_blocks = visible_len / 4;
+        ops::qsa_kv_stream_resolve(
+            ctx_, cache.kv_stream_map, cache.k, cache.v,
+            cache.k_scale.valid() ? &cache.k_scale : nullptr,
+            cache.v_scale.valid() ? &cache.v_scale : nullptr,
+            stream_write_target.segments,
+            active_blocks, 1, position, 512, 4,
+            resolvedBlocks_, &resolvedTailIndices_);
+        if (num_complete_blocks > 0) {
+            active_blocks = resolvedBlocks_.data_as<int>();
+            num_active_blocks = std::min(num_complete_blocks, 512);
+            active_indices = nullptr;
+            num_active_tokens = 0;
+        } else {
+            active_blocks = nullptr;
+            num_active_blocks = 0;
+            active_indices = resolvedTailIndices_.data_as<int>();
+            num_active_tokens = visible_len;
+        }
+    }
     ops::attention_decode(ctx_, b.q, cache.k, cache.v, b.attn_out, b.decode_scores,
                           q_heads_, kv_heads_, head_dim_, position + 1,
-                          &b.decode_attn_partials, &b.z, nullptr, 0,
+                          &b.decode_attn_partials, &b.z, active_indices, num_active_tokens,
                           active_blocks, num_active_blocks,
                           cache.k_scale.valid() ? &cache.k_scale : nullptr,
                           cache.v_scale.valid() ? &cache.v_scale : nullptr);
@@ -798,9 +1045,18 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
         return;
     }
     auto& cache = state.cache;
-    const int capacity = static_cast<int>(cache.k.shape(1));
+    const int capacity = state.capacity > 0 ? state.capacity : static_cast<int>(cache.k.shape(1));
     Require(startPosition >= 0 && startPosition + count <= capacity,
             "MTP batched position outside draft capacity");
+    if (cache.kv_stream_enabled) {
+        EnsureKvHostCapacity(state, startPosition + count);
+    }
+    ops::QsaKvSingleHostSegments stream_k_segs{};
+    ops::QsaKvSingleHostSegments stream_v_segs{};
+    if (cache.kv_stream_enabled) {
+        stream_k_segs = cache.KvSingleHostSegments(capacity, false);
+        stream_v_segs = cache.KvSingleHostSegments(capacity, true);
+    }
     if (!batchEmbedHost_) {
         batchEmbedHost_ = static_cast<bf16*>(ctx_.alloc_host(
             static_cast<size_t>(kMtpBatchEmbedTile) * h_stride * sizeof(bf16)));
@@ -875,24 +1131,71 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                                 target_.cfg_.rope.mrope_section[2]);
         const int kvStride = static_cast<int>(cache.k.shape(1));
         ops::copy_to_cache(ctx_, kView, cache.k, n, pos, kv_heads_, head_dim_, kvStride,
-                           cache.k_scale.valid() ? &cache.k_scale : nullptr);
+                           cache.k_scale.valid() ? &cache.k_scale : nullptr,
+                           nullptr,
+                           cache.kv_stream_enabled ? &cache.kv_stream_map.page_table : nullptr,
+                           nullptr,
+                           cache.kv_stream_enabled ? &stream_k_segs : nullptr);
         ops::copy_to_cache(ctx_, vView, cache.v, n, pos, kv_heads_, head_dim_, kvStride,
-                           cache.v_scale.valid() ? &cache.v_scale : nullptr);
+                           cache.v_scale.valid() ? &cache.v_scale : nullptr,
+                           nullptr,
+                           cache.kv_stream_enabled ? &cache.kv_stream_map.page_table : nullptr,
+                           nullptr,
+                           cache.kv_stream_enabled ? &stream_v_segs : nullptr);
 
-        auto idxKOut = Tensor::view(ctx_, cache.indexer_k.data_as<bf16>() + size_t(pos) * 128, {n, 128});
-        layer_.index_k_proj.forward(ctx_, xIn, idxKOut, n);
+        if (cache.indexer_k_tail_only) {
+            const int base_block = pos / 4;
+            const int idx_k_base = base_block * 4;
+            const int rem_in = pos - idx_k_base;
+            if (rem_in > 0) {
+                const int ring_in_off = (base_block & 1) * 4;
+                ctx_.queue().memcpy(
+                    indexerKStage_.data(),
+                    cache.indexer_k.data_as<bf16>() + size_t(ring_in_off) * 128u,
+                    size_t(rem_in) * 128u * sizeof(bf16));
+            }
+            auto idxKOut = Tensor::view(ctx_, indexerKStage_.data_as<bf16>() + size_t(rem_in) * 128u, {n, 128});
+            layer_.index_k_proj.forward(ctx_, xIn, idxKOut, n);
 
-        const int num_complete_blocks = (pos + n) / 4;
-        if (num_complete_blocks > cache.num_compressed_blocks && cache.indexer_compressed_k.valid()) {
-            const int blocks_to_compress = num_complete_blocks - cache.num_compressed_blocks;
-            ops::qsa_compress_key_blocks(ctx_, cache.indexer_k, *layer_.index_k_norm_weight,
-                                         cache.indexer_compressed_k, cache.num_compressed_blocks,
-                                         blocks_to_compress, target_.cfg_.rope.rope_theta, true, nullptr, nullptr,
-                                         nullptr, 0, 0,
-                                         target_.cfg_.rope.mrope_section[0],
-                                         target_.cfg_.rope.mrope_section[1],
-                                         target_.cfg_.rope.mrope_section[2]);
-            cache.num_compressed_blocks = num_complete_blocks;
+            const int end_pos = pos + n;
+            const int num_complete_blocks = end_pos / 4;
+            if (num_complete_blocks > cache.num_compressed_blocks && cache.indexer_compressed_k.valid()) {
+                const int blocks_to_compress = num_complete_blocks - cache.num_compressed_blocks;
+                ops::qsa_compress_key_blocks(ctx_, indexerKStage_, *layer_.index_k_norm_weight,
+                                             cache.indexer_compressed_k, cache.num_compressed_blocks,
+                                             blocks_to_compress, target_.cfg_.rope.rope_theta, true, nullptr, nullptr,
+                                             nullptr, 0, 0,
+                                             target_.cfg_.rope.mrope_section[0],
+                                             target_.cfg_.rope.mrope_section[1],
+                                             target_.cfg_.rope.mrope_section[2],
+                                             idx_k_base);
+                cache.num_compressed_blocks = num_complete_blocks;
+            }
+            const int rem_out = end_pos % 4;
+            if (rem_out > 0) {
+                const int ring_out_off = ((end_pos / 4) & 1) * 4;
+                const int src_off = (end_pos - rem_out) - idx_k_base;
+                ctx_.queue().memcpy(
+                    cache.indexer_k.data_as<bf16>() + size_t(ring_out_off) * 128u,
+                    indexerKStage_.data_as<bf16>() + size_t(src_off) * 128u,
+                    size_t(rem_out) * 128u * sizeof(bf16));
+            }
+        } else {
+            auto idxKOut = Tensor::view(ctx_, cache.indexer_k.data_as<bf16>() + size_t(pos) * 128, {n, 128});
+            layer_.index_k_proj.forward(ctx_, xIn, idxKOut, n);
+
+            const int num_complete_blocks = (pos + n) / 4;
+            if (num_complete_blocks > cache.num_compressed_blocks && cache.indexer_compressed_k.valid()) {
+                const int blocks_to_compress = num_complete_blocks - cache.num_compressed_blocks;
+                ops::qsa_compress_key_blocks(ctx_, cache.indexer_k, *layer_.index_k_norm_weight,
+                                             cache.indexer_compressed_k, cache.num_compressed_blocks,
+                                             blocks_to_compress, target_.cfg_.rope.rope_theta, true, nullptr, nullptr,
+                                             nullptr, 0, 0,
+                                             target_.cfg_.rope.mrope_section[0],
+                                             target_.cfg_.rope.mrope_section[1],
+                                             target_.cfg_.rope.mrope_section[2]);
+                cache.num_compressed_blocks = num_complete_blocks;
+            }
         }
         offset += n;
     }

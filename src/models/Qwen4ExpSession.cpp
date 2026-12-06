@@ -46,10 +46,15 @@ Qwen4ExpBnb4Backend::Session::Session(
     int linearConvChannels)
     : context_(&ctx), owner_(std::move(owner)),
       session_instance_id_(instanceId),
-      capacity_(capacity), snapshots_(maxSnapshots) {
+      capacity_(capacity),
+      kv_stream_resident_tokens_(kvStreamResidentTokens),
+      linear_value_heads_(linearValueHeads),
+      linear_conv_channels_(linearConvChannels),
+      snapshots_(maxSnapshots) {
     // INT8 KV is opt-in and default-off; both switches must be present.
     const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
                          aila::env::kv_quant_format_is_int8();
+    kv_host_int8_ = int8_kv;
     if (aila::env::read_flag("AILA_KV_QUANT", false)) {
         AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=%s",
                       int8_kv ? "int8" : "fp8(ignored: Qwen4Exp keeps bf16 KV)");
@@ -442,7 +447,7 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
                     snap_layer.indexer_k_tail.size() * sizeof(bf16));
             }
             if (cache.kv_stream_enabled) {
-                ops::qsa_kv_stream_reset(*session.context_, cache.kv_stream_map);
+                ops::qsa_kv_stream_truncate(*session.context_, cache.kv_stream_map, target);
             }
         }
     }
@@ -467,6 +472,45 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
     ValidateSession(session);
     last_forward_was_l0_ = false;
     consecutive_b1_decode_steps_ = 0;
+    if (session.gpu_suspended_) {
+        session.consecutive_no_miss_layers_ = 0;
+        session.embeddingOverridePositions_.clear();
+        session.embeddingOverrideValues_.clear();
+        session.embeddingOverrideHiddenSize_ = 0;
+        session.mropePosT_ = Tensor();
+        session.mropePosH_ = Tensor();
+        session.mropePosW_ = Tensor();
+        session.mropePromptLength_ = 0;
+        session.mropeTextPositionDelta_ = 0;
+        for (auto& snapshot : session.snapshots_) snapshot.length = -1;
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            auto& cache = session.layerCaches_[i];
+            if (layers_[i].is_linear) {
+                std::fill(cache.host_linear_state.begin(), cache.host_linear_state.end(), 0.0f);
+                std::fill(cache.host_linear_conv_state.begin(), cache.host_linear_conv_state.end(), 0.0f);
+                cache.device_state_dirty = false;
+                cache.linear_conv_head = 0;
+            } else {
+                cache.num_compressed_blocks = 0;
+                cache.suspended_kv_tokens = 0;
+                std::vector<bf16>().swap(cache.suspended_indexer_k_tail);
+                std::vector<bf16>().swap(cache.suspended_indexer_compressed_k);
+                std::vector<uint8_t>().swap(cache.suspended_k);
+                std::vector<uint8_t>().swap(cache.suspended_v);
+                std::vector<float>().swap(cache.suspended_k_scale);
+                std::vector<float>().swap(cache.suspended_v_scale);
+                std::vector<bf16>().swap(cache.suspended_indexer_k);
+            }
+        }
+        session.suspended_ple_snapshot_.conv_state.clear();
+        session.ple_state_.prev_tokens = {Qwen4ExpPle::EOS_TOKEN_ID, Qwen4ExpPle::EOS_TOKEN_ID};
+        session.ple_state_.conv_head = 0;
+        session.bump_generation();
+        ple_ticket_.valid = false;
+        ple_next_ticket_.valid = false;
+        session.currentLength_ = 0;
+        return;
+    }
     session.context_->synchronize();
     session.consecutive_no_miss_layers_ = 0;
     session.embeddingOverridePositions_.clear();
@@ -507,6 +551,285 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
     ple_next_ticket_.valid = false;
     session.currentLength_ = 0;
     session.context_->synchronize();
+}
+
+bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
+    ValidateSession(session);
+    if (session.gpu_suspended_ || session.HasVisionOrMrope()) return false;
+    const size_t before_bytes = ctx.current_allocated_bytes();
+    ctx.synchronize();
+    SynchronizeGdnDeviceHeadsToHost(ctx, session);
+
+    sycl::event last_d2h{};
+    bool have_d2h = false;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if (!layers_[i].is_linear) continue;
+        auto& cache = session.layerCaches_[i];
+        if (cache.device_state_dirty) {
+            if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
+                last_d2h = ctx.memcpy_d2h_async(cache.host_linear_state.data(),
+                                                cache.linear_state.data(),
+                                                cache.host_linear_state.size() * sizeof(float));
+                have_d2h = true;
+            }
+            if (!cache.host_linear_conv_state.empty() && cache.linear_conv_state.valid()) {
+                last_d2h = ctx.memcpy_d2h_async(cache.host_linear_conv_state.data(),
+                                                cache.linear_conv_state.data(),
+                                                cache.host_linear_conv_state.size() * sizeof(float));
+                have_d2h = true;
+            }
+        }
+    }
+    if (have_d2h) last_d2h.wait_and_throw();
+
+    const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        auto& cache = session.layerCaches_[i];
+        if (layers_[i].is_linear) {
+            cache.device_state_dirty = false;
+            cache.linear_conv_head_dev = nullptr;
+            cache.linear_conv_head_device_authority = false;
+            cache.linear_conv_head_device_synced = true;
+            cache.linear_state = Tensor();
+            cache.linear_conv_state = Tensor();
+        } else {
+            if (cache.num_compressed_blocks > 0 && cache.indexer_compressed_k.valid()) {
+                const size_t elems = static_cast<size_t>(cache.num_compressed_blocks) * 128u;
+                cache.suspended_indexer_compressed_k.resize(elems);
+                ctx.memcpy_d2h(cache.suspended_indexer_compressed_k.data(),
+                               cache.indexer_compressed_k.data(),
+                               elems * sizeof(bf16));
+            } else {
+                cache.suspended_indexer_compressed_k.clear();
+            }
+            if (cache.kv_stream_enabled) {
+                if (cache.indexer_k_tail_only && cache.indexer_k.valid() && valid_toks > 0) {
+                    const size_t elems = static_cast<size_t>(cache.indexer_k.numel());
+                    cache.suspended_indexer_k_tail.resize(elems);
+                    ctx.memcpy_d2h(cache.suspended_indexer_k_tail.data(),
+                                   cache.indexer_k.data(),
+                                   elems * sizeof(bf16));
+                } else {
+                    cache.suspended_indexer_k_tail.clear();
+                }
+                if (cache.indexer_k_tail_only) {
+                    cache.indexer_k = Tensor();
+                }
+                cache.kv_stream_map = ops::QsaKvStreamMap{};
+            } else {
+                cache.suspended_kv_tokens = valid_toks;
+                if (valid_toks > 0 && cache.k.valid() && cache.v.valid()) {
+                    const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(bf16);
+                    const size_t row_bytes = 256u * elem_bytes;
+                    const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+                    cache.suspended_k.resize(2u * static_cast<size_t>(valid_toks) * row_bytes);
+                    cache.suspended_v.resize(2u * static_cast<size_t>(valid_toks) * row_bytes);
+                    for (int h = 0; h < 2; ++h) {
+                        ctx.memcpy_d2h(
+                            cache.suspended_k.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            static_cast<const uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                            size_t(valid_toks) * row_bytes);
+                        ctx.memcpy_d2h(
+                            cache.suspended_v.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            static_cast<const uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                            size_t(valid_toks) * row_bytes);
+                    }
+                    if (session.kv_host_int8_ && cache.k_scale.valid() && cache.v_scale.valid()) {
+                        cache.suspended_k_scale.resize(2u * static_cast<size_t>(valid_toks));
+                        cache.suspended_v_scale.resize(2u * static_cast<size_t>(valid_toks));
+                        for (int h = 0; h < 2; ++h) {
+                            ctx.memcpy_d2h(
+                                cache.suspended_k_scale.data() + size_t(h) * size_t(valid_toks),
+                                cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                size_t(valid_toks) * sizeof(float));
+                            ctx.memcpy_d2h(
+                                cache.suspended_v_scale.data() + size_t(h) * size_t(valid_toks),
+                                cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                size_t(valid_toks) * sizeof(float));
+                        }
+                    }
+                    if (cache.indexer_k.valid()) {
+                        cache.suspended_indexer_k.resize(static_cast<size_t>(valid_toks) * 128u);
+                        ctx.memcpy_d2h(cache.suspended_indexer_k.data(),
+                                       cache.indexer_k.data(),
+                                       static_cast<size_t>(valid_toks) * 128u * sizeof(bf16));
+                    }
+                } else {
+                    cache.suspended_k.clear();
+                    cache.suspended_v.clear();
+                    cache.suspended_k_scale.clear();
+                    cache.suspended_v_scale.clear();
+                    cache.suspended_indexer_k.clear();
+                }
+                cache.indexer_k = Tensor();
+            }
+            cache.k = Tensor();
+            cache.v = Tensor();
+            cache.k_scale = Tensor();
+            cache.v_scale = Tensor();
+            cache.indexer_compressed_k = Tensor();
+        }
+    }
+    session.gdn_conv_heads_dev_ = Tensor();
+    if (session.ple_state_.conv_state.valid()) {
+        session.suspended_ple_snapshot_.conv_state.assign(
+            static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) * static_cast<size_t>(ple_.hc_hidden_size()),
+            0.0f);
+        ple_.capture_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
+        session.ple_state_.conv_state = Tensor();
+        session.ple_state_.conv_head_dev = Tensor();
+    }
+    session.gpu_suspended_ = true;
+    ple_ticket_.valid = false;
+    ple_next_ticket_.valid = false;
+    const size_t after_bytes = ctx.current_allocated_bytes();
+    const double freed_mb = (before_bytes > after_bytes)
+        ? static_cast<double>(before_bytes - after_bytes) / (1024.0 * 1024.0)
+        : 0.0;
+    AILA_LOG_INFO("[Q4E SessionOffload] suspend id=%llu len=%d freed_mb=%.1f usm_mb=%.1f",
+                  static_cast<unsigned long long>(session.session_instance_id_),
+                  session.currentLength_, freed_mb, after_bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
+    ValidateSession(session);
+    if (!session.gpu_suspended_) return;
+    const size_t before_bytes = ctx.current_allocated_bytes();
+    const int num_layers = static_cast<int>(layers_.size());
+    if (session.graph_gdn_state_enabled_) {
+        session.gdn_conv_heads_dev_ = Tensor::allocate(
+            ctx, {num_layers, ops::delta_net_conv_head_device_slots}, aila::DType::s32);
+        ctx.queue().memset(session.gdn_conv_heads_dev_.data(), 0,
+                           session.gdn_conv_heads_dev_.size_bytes());
+    }
+    const bool int8_kv = session.kv_host_int8_;
+    const auto kv_dtype = int8_kv ? aila::DType::s8 : aila::DType::bf16;
+    const int max_blocks = std::max(1, session.capacity_ / 4);
+    const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(
+        session.capacity_, session.kv_stream_resident_tokens_, int8_kv ? 1 : 2);
+    sycl::event last_h2d{};
+    bool have_h2d = false;
+    for (int i = 0; i < num_layers; ++i) {
+        auto& cache = session.layerCaches_[static_cast<size_t>(i)];
+        if (layers_[static_cast<size_t>(i)].is_linear) {
+            cache.linear_state = Tensor::allocate(
+                ctx, {session.linear_value_heads_, 128, 128}, aila::DType::f32);
+            cache.linear_conv_state = Tensor::allocate(
+                ctx, {3, session.linear_conv_channels_}, aila::DType::f32);
+            if (session.currentLength_ > 0) {
+                last_h2d = ctx.memcpy_h2d_async(cache.linear_state.data(),
+                                                cache.host_linear_state.data(),
+                                                cache.host_linear_state.size() * sizeof(float));
+                last_h2d = ctx.memcpy_h2d_async(cache.linear_conv_state.data(),
+                                                cache.host_linear_conv_state.data(),
+                                                cache.host_linear_conv_state.size() * sizeof(float));
+                have_h2d = true;
+            } else {
+                ctx.queue().memset(cache.linear_state.data(), 0, cache.linear_state.size_bytes());
+                ctx.queue().memset(cache.linear_conv_state.data(), 0, cache.linear_conv_state.size_bytes());
+            }
+            cache.device_state_dirty = false;
+            if (session.graph_gdn_state_enabled_) {
+                cache.linear_conv_head_dev =
+                    session.gdn_conv_heads_dev_.data_as<int>() +
+                    i * ops::delta_net_conv_head_device_slots;
+            }
+        } else {
+            if (cache.kv_stream_enabled) {
+                const int slot_tokens = kv_stream_plan.residentTokens;
+                cache.k = Tensor::allocate(ctx, {2, slot_tokens, 256}, kv_dtype);
+                cache.v = Tensor::allocate(ctx, {2, slot_tokens, 256}, kv_dtype);
+                if (int8_kv) {
+                    cache.k_scale = Tensor::allocate(ctx, {2, slot_tokens}, aila::DType::f32);
+                    cache.v_scale = Tensor::allocate(ctx, {2, slot_tokens}, aila::DType::f32);
+                }
+                ops::qsa_kv_stream_init_map(ctx, cache.kv_stream_map, session.capacity_, kv_stream_plan.slotCount);
+                if (cache.indexer_k_tail_only) {
+                    cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
+                    if (!cache.suspended_indexer_k_tail.empty()) {
+                        ctx.memcpy_h2d(cache.indexer_k.data(),
+                                       cache.suspended_indexer_k_tail.data(),
+                                       cache.suspended_indexer_k_tail.size() * sizeof(bf16));
+                    } else {
+                        ctx.queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+                    }
+                }
+            } else {
+                cache.k = Tensor::allocate(ctx, {2, session.capacity_, 256}, kv_dtype);
+                cache.v = Tensor::allocate(ctx, {2, session.capacity_, 256}, kv_dtype);
+                if (int8_kv) {
+                    cache.k_scale = Tensor::allocate(ctx, {2, session.capacity_}, aila::DType::f32);
+                    cache.v_scale = Tensor::allocate(ctx, {2, session.capacity_}, aila::DType::f32);
+                }
+                cache.indexer_k = Tensor::allocate(ctx, {session.capacity_, 128}, aila::DType::bf16);
+                const int valid_toks = cache.suspended_kv_tokens;
+                if (valid_toks > 0 && !cache.suspended_k.empty()) {
+                    const size_t elem_bytes = int8_kv ? 1u : sizeof(bf16);
+                    const size_t row_bytes = 256u * elem_bytes;
+                    const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+                    for (int h = 0; h < 2; ++h) {
+                        ctx.memcpy_h2d(
+                            static_cast<uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                            cache.suspended_k.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            size_t(valid_toks) * row_bytes);
+                        ctx.memcpy_h2d(
+                            static_cast<uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                            cache.suspended_v.data() + size_t(h) * size_t(valid_toks) * row_bytes,
+                            size_t(valid_toks) * row_bytes);
+                    }
+                    if (int8_kv && !cache.suspended_k_scale.empty()) {
+                        for (int h = 0; h < 2; ++h) {
+                            ctx.memcpy_h2d(
+                                cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                cache.suspended_k_scale.data() + size_t(h) * size_t(valid_toks),
+                                size_t(valid_toks) * sizeof(float));
+                            ctx.memcpy_h2d(
+                                cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                cache.suspended_v_scale.data() + size_t(h) * size_t(valid_toks),
+                                size_t(valid_toks) * sizeof(float));
+                        }
+                    }
+                    if (!cache.suspended_indexer_k.empty()) {
+                        ctx.memcpy_h2d(cache.indexer_k.data(),
+                                       cache.suspended_indexer_k.data(),
+                                       cache.suspended_indexer_k.size() * sizeof(bf16));
+                    }
+                }
+            }
+            cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, aila::DType::bf16);
+            if (!cache.suspended_indexer_compressed_k.empty()) {
+                ctx.memcpy_h2d(cache.indexer_compressed_k.data(),
+                               cache.suspended_indexer_compressed_k.data(),
+                               cache.suspended_indexer_compressed_k.size() * sizeof(bf16));
+            }
+            cache.suspended_kv_tokens = 0;
+            std::vector<bf16>().swap(cache.suspended_indexer_k_tail);
+            std::vector<bf16>().swap(cache.suspended_indexer_compressed_k);
+            std::vector<uint8_t>().swap(cache.suspended_k);
+            std::vector<uint8_t>().swap(cache.suspended_v);
+            std::vector<float>().swap(cache.suspended_k_scale);
+            std::vector<float>().swap(cache.suspended_v_scale);
+            std::vector<bf16>().swap(cache.suspended_indexer_k);
+        }
+    }
+    if (have_h2d) last_h2d.wait_and_throw();
+    PublishGdnHostHeadsToDevice(ctx, session);
+    ple_.init_state(ctx, session.ple_state_);
+    if (session.currentLength_ > 0 && !session.suspended_ple_snapshot_.conv_state.empty()) {
+        ple_.restore_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
+    }
+    std::vector<float>().swap(session.suspended_ple_snapshot_.conv_state);
+    session.bump_generation();
+    session.gpu_suspended_ = false;
+    ctx.synchronize();
+    const size_t after_bytes = ctx.current_allocated_bytes();
+    const double alloc_mb = (after_bytes > before_bytes)
+        ? static_cast<double>(after_bytes - before_bytes) / (1024.0 * 1024.0)
+        : 0.0;
+    AILA_LOG_INFO("[Q4E SessionOffload] resume id=%llu len=%d alloc_mb=%.1f usm_mb=%.1f",
+                  static_cast<unsigned long long>(session.session_instance_id_),
+                  session.currentLength_, alloc_mb, after_bytes / (1024.0 * 1024.0));
 }
 
 bool Qwen4ExpBnb4Backend::truncate_kv_cache(int new_len) {

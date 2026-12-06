@@ -26,14 +26,35 @@
 class Qwen4ExpMtpDraft {
 public:
     static constexpr int kMtpBatchEmbedTile = 512;
+    static constexpr int kMtpStreamResidentTokens = 16384;
     struct State {
         Qwen4ExpLayerCache cache;
+        int capacity = 0;
+        int kv_host_allocated_tokens = 0;
+        bool kv_host_int8 = false;
+        bool gpu_suspended = false;
+        std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_k_tail;
+        std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_compressed_k;
+        std::vector<uint8_t> suspended_k;
+        std::vector<uint8_t> suspended_v;
+        std::vector<float> suspended_k_scale;
+        std::vector<float> suspended_v_scale;
+        std::vector<sycl::ext::oneapi::bfloat16> suspended_indexer_k;
+        int suspended_token_count = 0;
     };
+
+    static bool ShouldStreamKv(int capacity) noexcept {
+        return capacity > kMtpStreamResidentTokens;
+    }
+    static size_t StateDeviceBytes(int capacity);
 
     Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, ModelWeights& weights);
     ~Qwen4ExpMtpDraft();
 
     std::unique_ptr<State> CreateState(int capacity);
+    void EnsureKvHostCapacity(State& state, int requiredTokens);
+    void SuspendState(State& state, int validTokenCount);
+    void ResumeState(State& state);
 
     void Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
               int position, bool kvOnly = false,
@@ -114,6 +135,10 @@ private:
     Tensor hiddenNorm_;
     Tensor draftH_;
     Tensor draftDown_;
+    // Reusable scratch for streamed MTP KV resolution and batched tail-only indexer K.
+    Tensor resolvedBlocks_;
+    Tensor resolvedTailIndices_;
+    Tensor indexerKStage_;
     // USM host staging for one embedding row. A dedicated host block plus the
     // async H2D event keeps the row upload off the compute queue's critical
     // path: the blocking ctx_.memcpy_h2d would otherwise drain the queue on

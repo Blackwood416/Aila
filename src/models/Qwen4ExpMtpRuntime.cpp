@@ -1,5 +1,6 @@
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "memory/SessionMemory.hpp"
+#include "ops/QsaKvStreamOps.hpp"
 #include "utils/EnvUtils.hpp"
 #include "profile/Profiling.hpp"
 #include <aurex/aurex.hpp>
@@ -96,15 +97,14 @@ Qwen4ExpMtpRuntime::~Qwen4ExpMtpRuntime() {
 }
 size_t Qwen4ExpMtpRuntime::SessionBytes(int cap) {
     return aila::memory::checked_memory_sum(
-        aila::memory::checked_memory_product(size_t(cap), 2304),
-        size_t(std::max(1, cap / 4)) * 256 + 10240 * sizeof(bf16));
+        Qwen4ExpMtpDraft::StateDeviceBytes(cap),
+        size_t{10240} * sizeof(bf16));
 }
 int Qwen4ExpMtpRuntime::EffectiveCapacity(int maxSequenceLength) {
-    // Read once per process like the other load-time switches. The default
-    // reproduces the original hard gate (dense draft within the QSA indexer
-    // budget); raising it must pay for draft KV (2.25 KB/token) and one draft
-    // catch-up step per prompt token, see qwen38-r1-mtp-longctx-2026-10-15.md.
-    static const int requested = aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 32768);
+    // Streamed draft KV + tail-only indexer_k keeps full-262K draft VRAM below
+    // 33 MB (INT8) / 49 MB (BF16), so MTP can cover the full context window by
+    // default without dropping off at 32K.
+    static const int requested = aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 262144);
     return std::clamp(requested, 2, std::max(2, maxSequenceLength));
 }
 std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
@@ -115,8 +115,36 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
     } catch (...) { try { ctx.synchronize(); } catch (...) {} throw; }
     return state;
 }
+void Qwen4ExpMtpRuntime::SuspendState(State& state) {
+    if (state.gpuSuspended) return;
+    if (state.lastHidden.valid() && state.length > 0) {
+        state.suspendedLastHidden.resize(static_cast<size_t>(hcHidden_));
+        ctx.memcpy_d2h(state.suspendedLastHidden.data(), state.lastHidden.data(),
+                       state.suspendedLastHidden.size() * sizeof(bf16));
+    } else {
+        state.suspendedLastHidden.clear();
+    }
+    state.lastHidden = Tensor();
+    if (state.draft) {
+        draft->SuspendState(*state.draft, std::max(0, state.maxValidDraftLength - 1));
+    }
+    state.gpuSuspended = true;
+}
+void Qwen4ExpMtpRuntime::ResumeState(State& state) {
+    if (!state.gpuSuspended) return;
+    state.lastHidden = Tensor::allocate(ctx, {1, hcHidden_});
+    if (!state.suspendedLastHidden.empty()) {
+        ctx.memcpy_h2d(state.lastHidden.data(), state.suspendedLastHidden.data(),
+                       state.suspendedLastHidden.size() * sizeof(bf16));
+    }
+    std::vector<bf16>().swap(state.suspendedLastHidden);
+    if (state.draft) {
+        draft->ResumeState(*state.draft);
+    }
+    state.gpuSuspended = false;
+}
 void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
-    if (!state.valid || state.length <= 0 || !state.lastHidden.valid()) return;
+    if (!state.valid || state.length <= 0 || state.gpuSuspended || !state.lastHidden.valid()) return;
     constexpr size_t kMaxMtpSnapshots = 8;
     State::Snapshot* slot = nullptr;
     for (auto& snap : state.snapshots) {
@@ -138,20 +166,47 @@ void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
     slot->lastHidden.resize(static_cast<size_t>(hcHidden_));
     ctx.memcpy_d2h(slot->lastHidden.data(), state.lastHidden.data(),
                    slot->lastHidden.size() * sizeof(bf16));
+    if (state.draft && state.draft->cache.indexer_k_tail_only && state.draft->cache.indexer_k.valid()) {
+        slot->indexerKTail.resize(8u * 128u);
+        ctx.memcpy_d2h(slot->indexerKTail.data(), state.draft->cache.indexer_k.data(),
+                       slot->indexerKTail.size() * sizeof(bf16));
+    } else {
+        slot->indexerKTail.clear();
+    }
 }
 bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
     if (targetLen == 0) {
         state.length = 0;
+        state.maxValidDraftLength = 0;
         state.valid = true;
-        if (state.draft) state.draft->cache.num_compressed_blocks = 0;
+        state.suspendedLastHidden.clear();
+        if (state.draft) {
+            state.draft->cache.num_compressed_blocks = 0;
+            if (state.gpuSuspended) {
+                state.draft->suspended_indexer_k_tail.clear();
+                state.draft->suspended_indexer_compressed_k.clear();
+                state.draft->suspended_k.clear();
+                state.draft->suspended_v.clear();
+                state.draft->suspended_indexer_k.clear();
+                state.draft->suspended_token_count = 0;
+            } else {
+                if (state.draft->cache.kv_stream_enabled) {
+                    ops::qsa_kv_stream_reset(ctx, state.draft->cache.kv_stream_map);
+                }
+                if (state.draft->cache.indexer_k_tail_only && state.draft->cache.indexer_k.valid()) {
+                    ctx.queue().memset(state.draft->cache.indexer_k.data(), 0,
+                                       state.draft->cache.indexer_k.size_bytes());
+                }
+            }
+        }
         state.snapshots.clear();
         return true;
     }
     if (state.valid && targetLen == state.length) {
         return true;
     }
-    if (!state.valid || targetLen < 0 || targetLen > state.length ||
-        targetLen > capacity || !state.draft || !state.lastHidden.valid()) {
+    if (targetLen < 0 || targetLen > state.maxValidDraftLength ||
+        targetLen > capacity || !state.draft || state.gpuSuspended || !state.lastHidden.valid()) {
         state.length = targetLen;
         state.valid = false;
         return false;
@@ -170,8 +225,18 @@ bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
     }
     ctx.memcpy_h2d(state.lastHidden.data(), found->lastHidden.data(),
                    found->lastHidden.size() * sizeof(bf16));
-    state.draft->cache.num_compressed_blocks = std::max(0, targetLen - 1) / 4;
+    if (state.draft->cache.indexer_k_tail_only && !found->indexerKTail.empty() &&
+        state.draft->cache.indexer_k.valid()) {
+        ctx.memcpy_h2d(state.draft->cache.indexer_k.data(), found->indexerKTail.data(),
+                       found->indexerKTail.size() * sizeof(bf16));
+    }
+    const int draftKvTokens = std::max(0, targetLen - 1);
+    state.draft->cache.num_compressed_blocks = draftKvTokens / 4;
+    if (state.draft->cache.kv_stream_enabled) {
+        ops::qsa_kv_stream_truncate(ctx, state.draft->cache.kv_stream_map, draftKvTokens);
+    }
     state.length = targetLen;
+    state.maxValidDraftLength = targetLen;
     state.valid = true;
     state.snapshots.erase(
         std::remove_if(state.snapshots.begin(), state.snapshots.end(),
@@ -186,6 +251,9 @@ void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector
         state.valid = false;
         state.length = start + int(count);
         return;
+    }
+    if (state.draft && state.draft->cache.kv_stream_enabled) {
+        draft->EnsureKvHostCapacity(*state.draft, start + int(count));
     }
     static const bool s_batch_catchup = aila::env::read_flag("AILA_Q4E_MTP_BATCH_CATCHUP", true);
     const size_t capRows = static_cast<size_t>(std::max<int64_t>(1, hiddenRows.shape(0)));
@@ -214,6 +282,7 @@ void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector
         }
     }
     state.length = start + int(count);
+    state.maxValidDraftLength = state.length;
 }
 std::array<ops::GreedyResult, 4> Qwen4ExpMtpRuntime::Select(int rows) {
     ops::GreedyResult* dst = greedyResultHost ? greedyResultHost : greedyResult.data_as<ops::GreedyResult>();
@@ -403,6 +472,9 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     const int start = s.CurrentLength();
     const int reqWidth = maxWidth > 0 ? maxWidth : configuredWidth;
     int width = std::clamp(reqWidth, 2, std::min(4, capacity - start));
+    if (state.draft && state.draft->cache.kv_stream_enabled) {
+        draft->EnsureKvHostCapacity(*state.draft, start + width);
+    }
     const auto allocations = ctx.device_allocation_count();
     struct CaptureHook {
         Qwen4ExpMtpRuntime* self;
@@ -734,6 +806,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         }
     }
     state.length = s.currentLength_;
+    state.maxValidDraftLength = state.length;
     ++windows; accepted += (emitted > 1 ? 1 : 0);
     try {
         (void)ctx.queue().ext_oneapi_submit_barrier()

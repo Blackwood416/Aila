@@ -1286,7 +1286,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--mtp", "--no-mtp", CliArgKind::None, "--mtp / --no-mtp",
      "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
-     "Maximum context tracked by MTP, 2..262144 (32768)"},
+     "Maximum context tracked by MTP, 2..262144 (262144)"},
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",

@@ -137,6 +137,11 @@ public:
         const std::vector<BackendDecodeInput>& rows);
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
+    virtual void OnLeaseAcquired() noexcept {}
+    virtual void OnLeaseReleased() noexcept {}
+    virtual bool IsLeased() const noexcept { return false; }
+    virtual bool IsGpuSuspended() const noexcept { return false; }
+    virtual bool SuspendGpuStateLocked() { return false; }
 };
 
 class RequestState;

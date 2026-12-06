@@ -139,6 +139,11 @@ struct LoadedModelState {
     int visionImageTokenId = -1;
     std::unique_ptr<ExecutionWorkspace> workspace;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp;
+    // Protected by device->mutex. Keeps at most one idle Qwen4Exp session
+    // resident in GPU VRAM so multi-session prefix caches do not overflow DXGI.
+    std::vector<SessionBackend*> q4eSessions;
+    size_t q4eResidentCount = 0;
+    bool q4eIdleOffloadEnabled = false;
 
     ~LoadedModelState() {
         if (!device) return;
@@ -173,11 +178,75 @@ public:
         std::lock_guard<std::mutex> lock(model->device->mutex);
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionDestroy, TraceFields());
         model->device->DrainNoThrow();
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            auto& list = model->q4eSessions;
+            list.erase(std::remove(list.begin(), list.end(), static_cast<SessionBackend*>(this)), list.end());
+            if (!gpuSuspended && model->q4eResidentCount > 0) {
+                --model->q4eResidentCount;
+            }
+        }
         mtpState.reset();
         cache.reset();
         --model->activeSessions;
         stage.Complete();
         model->device->RecordTraceFailureNoThrow();
+    }
+
+    void OnLeaseAcquired() noexcept override {
+        leased.store(true, std::memory_order_release);
+    }
+    void OnLeaseReleased() noexcept override {
+        leased.store(false, std::memory_order_release);
+    }
+    bool IsLeased() const noexcept override {
+        return leased.load(std::memory_order_acquire);
+    }
+    bool IsGpuSuspended() const noexcept override {
+        return gpuSuspended;
+    }
+    bool SuspendGpuStateLocked() override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            return false;
+        } else {
+            if (gpuSuspended || !cache) return false;
+            if (!ModelBackend().SuspendSession(model->device->context, *cache)) {
+                return false;
+            }
+            if (model->mtp && mtpState) {
+                model->mtp->SuspendState(*mtpState);
+            }
+            gpuSuspended = true;
+            return true;
+        }
+    }
+
+    static void SuspendIdleQ4ePeersLocked(LoadedModelState& m, const SessionBackend* exclude) {
+        if (!m.q4eIdleOffloadEnabled) return;
+        for (SessionBackend* peer : m.q4eSessions) {
+            if (!peer || peer == exclude) continue;
+            if (!peer->IsLeased() && !peer->IsGpuSuspended()) {
+                if (peer->SuspendGpuStateLocked() && m.q4eResidentCount > 0) {
+                    --m.q4eResidentCount;
+                }
+            }
+        }
+    }
+
+    void EnsureGpuResidentAndEvictIdlePeersLocked() {
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            if (!model->q4eIdleOffloadEnabled) return;
+            if (gpuSuspended) {
+                SuspendIdleQ4ePeersLocked(*model, this);
+                ModelBackend().ResumeSession(model->device->context, *cache);
+                if (model->mtp && mtpState) {
+                    model->mtp->ResumeState(*mtpState);
+                }
+                gpuSuspended = false;
+                ++model->q4eResidentCount;
+            } else if (model->q4eResidentCount > 1) {
+                SuspendIdleQ4ePeersLocked(*model, this);
+            }
+        }
     }
 
     void Initialize() {
@@ -195,6 +264,9 @@ public:
         std::unique_ptr<typename Backend::Session> initializedCache;
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionCreate, TraceFields());
         RunDeviceLifecycle<sycl::exception, aurex::AurexException>(model->device->fault, [&] {
+            if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                SuspendIdleQ4ePeersLocked(*model, nullptr);
+            }
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
             model->device->context.check_device_allocation(model->sessionReservationBytes);
@@ -210,6 +282,10 @@ public:
         // must not leave a cache whose destructor decrements an unheld credit.
         cache = std::move(initializedCache);
         ++model->activeSessions;
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            model->q4eSessions.push_back(this);
+            ++model->q4eResidentCount;
+        }
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -237,6 +313,15 @@ public:
             auto& device = *model->device;
             std::lock_guard<std::mutex> lock(device.mutex);
             device.CheckUsable();
+            try {
+                EnsureGpuResidentAndEvictIdlePeersLocked();
+            } catch (const std::exception& error) {
+                device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown Qwen4Exp session resume failure"); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
             if (!model->mtp || !mtpState->valid || mtpState->length != cache->CurrentLength() ||
                 cache->HasVisionOrMrope() ||
                 cache->CurrentLength() < 1 || cache->CurrentLength() + 2 > model->mtp->Capacity()) return std::nullopt;
@@ -436,6 +521,7 @@ public:
             }
             const int textPosDelta = maxPos + 1 - static_cast<int>(promptIds.size());
             try {
+                EnsureGpuResidentAndEvictIdlePeersLocked();
                 ModelBackend().SetEmbeddingOverrides(*cache, imagePositions,
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
                 ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
@@ -469,7 +555,10 @@ public:
         fields.targetPosition = length;
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionTruncate, fields);
         int restored = 0;
-        MutateCache([&] { restored = ModelBackend().Truncate(*cache, length); });
+        MutateCache([&] {
+            if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
+            restored = ModelBackend().Truncate(*cache, length);
+        });
         if (model->mtp && mtpState) {
             model->mtp->RestoreSnapshot(*mtpState, restored);
         }
@@ -561,6 +650,7 @@ private:
         fields.phase = tokenIds.size() == 1 ? ExecutionPhase::Decode : ExecutionPhase::Prefill;
         ExecutionScope stage(device.trace.get(), ExecutionStage::Forward, fields);
         try {
+            EnsureGpuResidentAndEvictIdlePeersLocked();
             LogSessionBoundary(context, "pre", static_cast<int>(tokenIds.size()), prefillRemaining, -1);
             slot.Ensure(context, tokenIds.size());
             bool skippedTokenIdH2D = false;
@@ -935,6 +1025,8 @@ private:
     uint64_t traceSessionId = 0;
     std::unique_ptr<typename Backend::Session> cache;
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtpState;
+    std::atomic<bool> leased{false};
+    bool gpuSuspended = false;
     std::vector<VisionSegmentMeta> pendingVisionSegments;
     std::vector<sycl::ext::oneapi::bfloat16> pendingVisionEmbeddings;
     int pendingVisionHiddenSize = 0;
@@ -1226,6 +1318,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 q35.KvOffloadEnabled());
             loaded->sessionReservationBytes = updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
+            loaded->q4eIdleOffloadEnabled =
+                aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }
         if (hybrid && spec.vision.enabled && !skipQ35Vision) {
             auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
@@ -1285,6 +1379,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             }
             loaded->sessionReservationBytes = updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
+            loaded->q4eIdleOffloadEnabled =
+                aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }
         if (enableMtp) loaded->mtp = std::make_unique<Qwen4ExpMtpRuntime>(context,
             static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend), *loaded->weights, mtpCapacity);

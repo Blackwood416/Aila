@@ -74,9 +74,11 @@ void SessionState::Acquire() {
                                       std::memory_order_relaxed)) {
         throw Error(ErrorCode::Busy, "Session already has an active operation or request");
     }
+    backend->OnLeaseAcquired();
 }
 
 void SessionState::Release() noexcept {
+    backend->OnLeaseReleased();
     busy.store(false, std::memory_order_release);
 }
 

@@ -1,5 +1,6 @@
 #include "Qwen4ExpBnb4Backend.hpp"
 #include "Qwen4ExpL0Decode.hpp"
+#include "Qwen4ExpMtpRuntime.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
@@ -595,16 +596,13 @@ bool Qwen4ExpBnb4Backend::load(
         size_t mtp_reserve = 0;
         if (mtp_enabled) {
             const int mtp_cap = std::clamp(
-                aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 32768),
+                aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 262144),
                 2,
                 std::max(2, max_seq_len_));
             const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
             const size_t mtp_hidden_rows_bytes =
                 static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
-            const size_t mtp_session_bytes =
-                static_cast<size_t>(mtp_cap) * 2304u +
-                static_cast<size_t>(std::max(1, mtp_cap / 4)) * 256u +
-                static_cast<size_t>(hc_hidden) * sizeof(bf16);
+            const size_t mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
             const size_t mtp_checkpoint_bytes =
                 (linear_layers * (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) +
                  9u * static_cast<size_t>(hc_hidden)) * sizeof(float);

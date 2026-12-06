@@ -11,11 +11,15 @@ public:
         struct Snapshot {
             int length = -1;
             std::vector<sycl::ext::oneapi::bfloat16> lastHidden;
+            std::vector<sycl::ext::oneapi::bfloat16> indexerKTail;
         };
         std::unique_ptr<Qwen4ExpMtpDraft::State> draft;
         Tensor lastHidden;
         int length = 0;
+        int maxValidDraftLength = 0;
         bool valid = true;
+        bool gpuSuspended = false;
+        std::vector<sycl::ext::oneapi::bfloat16> suspendedLastHidden;
         std::vector<Snapshot> snapshots;
     };
     Qwen4ExpMtpRuntime(Context&, Qwen4ExpBnb4Backend&, ModelWeights&, int capacity);
@@ -34,6 +38,8 @@ public:
     void ResetStats() noexcept { windows = 0; accepted = 0; }
     std::array<ops::GreedyResult, 4> Select(int rows);
     std::unique_ptr<State> CreateState();
+    void SuspendState(State&);
+    void ResumeState(State&);
     void SaveSnapshot(State&);
     bool RestoreSnapshot(State&, int length);
     void AfterForward(State&, int start, const std::vector<int>& tokens);

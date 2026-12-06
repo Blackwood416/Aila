@@ -50,7 +50,7 @@ struct ServerOptions {
     uint32_t prefillChunkSize = 512;
     bool reuseSessions = true;
     std::string mtp = "auto";
-    uint32_t mtpMaxContext = 32768;
+    uint32_t mtpMaxContext = 262144;
     bool warmup = true;
     // 0 means auto (track effective context - 1 up to protocol ceiling).
     uint32_t maxNewTokens = 0;

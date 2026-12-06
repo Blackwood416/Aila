@@ -70,6 +70,7 @@ struct QsaKvStreamCounters {
 
 void qsa_kv_stream_init_map(Context& ctx, QsaKvStreamMap& map, int capacity, int n_slots);
 void qsa_kv_stream_reset(Context& ctx, QsaKvStreamMap& map);
+void qsa_kv_stream_truncate(Context& ctx, QsaKvStreamMap& map, int new_length);
 
 void qsa_kv_stream_resolve(
     Context& ctx,

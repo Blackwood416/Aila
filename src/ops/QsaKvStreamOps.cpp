@@ -263,6 +263,35 @@ void qsa_kv_stream_reset(Context& ctx, QsaKvStreamMap& map) {
     });
 }
 
+void qsa_kv_stream_truncate(Context& ctx, QsaKvStreamMap& map, int new_length) {
+    if (!map.valid()) return;
+    if (new_length <= 0) {
+        qsa_kv_stream_reset(ctx, map);
+        return;
+    }
+    // Keep all complete logical blocks [0, new_length / 4) hot in GPU VRAM and
+    // invalidate only blocks >= new_length / 4 (including any partial tail block
+    // whose slots beyond new_length % 4 may hold stale post-truncation tokens).
+    const int keep_blocks = new_length / 4;
+    if (keep_blocks >= map.n_blocks) return;
+    const StreamMapDeviceView mm = make_device_view(map);
+    constexpr size_t kTotalThreads = 128 * 256;
+    ctx.queue().parallel_for(sycl::nd_range<1>(kTotalThreads, 256), [=](sycl::nd_item<1> it) {
+        const long long i0 = static_cast<long long>(it.get_global_id(0));
+        const long long st = static_cast<long long>(kTotalThreads);
+        for (long long b = keep_blocks + i0; b < mm.n_blocks; b += st) {
+            mm.page_table[b] = -1;
+        }
+        for (long long s = i0; s < mm.n_slots; s += st) {
+            if (mm.slot_block[s] >= keep_blocks) {
+                mm.slot_block[s] = -1;
+                mm.slot_stamp[s] = -1;
+                mm.slot_ref[s] = 0;
+            }
+        }
+    });
+}
+
 void qsa_kv_stream_resolve(
     Context& ctx,
     QsaKvStreamMap& map,
