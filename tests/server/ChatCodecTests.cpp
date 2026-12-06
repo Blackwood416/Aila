@@ -1534,16 +1534,55 @@ void ToolOutputPolicyAndErrors() {
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call");
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::Length);
     }
-    // Unclosed <tool_call> fails on StopToken, and handles Length gracefully without 502:
-    // blocks that haven't streamed any tool_calls delta yet degrade cleanly to content, while
-    // XML blocks that already streamed <function=NAME> deltas converge with finish_reason="length".
-    const std::vector<std::string> unclosedBlocks = {
+    // Unclosed <tool_call> that is genuinely truncated fails on StopToken (502),
+    // and handles Length gracefully without 502.
+    const std::vector<std::string> trulyIncompleteBlocks = {
         "<tool_call><function=wea",
+        R"(<tool_call>{"name":"weather","arguments":{)",
+    };
+    for (const auto& text : trulyIncompleteBlocks) {
+        ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::StopToken);
+        for (bool streaming : {false, true}) {
+            const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::Length);
+            const auto parsed = Parse(run.completion.json);
+            Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                   parsed["choices"][0]["message"]["content"].asString() == text &&
+                   !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                   !run.completion.warnings.empty(),
+                   "Unclosed <tool_call> on Length did not degrade cleanly to content");
+            if (streaming) {
+                const auto view = Inspect(run.frames, true, true);
+                Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
+                       "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
+            }
+        }
+    }
+    // Complete XML/JSON tool calls missing only trailing </tool_call> at StopToken recover
+    // cleanly as valid tool_calls with a warning instead of failing with HTTP 502, while
+    // Length still preserves the exact truncation semantics.
+    const std::vector<std::string> missingClosingTagBlocks = {
         "<tool_call><function=weather></function>",
         R"(<tool_call>{"name":"weather","arguments":{}})",
     };
-    for (const auto& text : unclosedBlocks) {
-        ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::StopToken);
+    for (const auto& text : missingClosingTagBlocks) {
+        for (bool streaming : {false, true}) {
+            const auto stopRun = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::StopToken);
+            const auto stopParsed = Parse(stopRun.completion.json);
+            Expect(!stopRun.completion.failed && stopRun.completion.httpStatus == 200 &&
+                   stopParsed["choices"][0]["finish_reason"].asString() == "tool_calls" &&
+                   stopParsed["choices"][0]["message"]["tool_calls"].size() == 1 &&
+                   stopParsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"].asString() == "weather" &&
+                   !stopRun.completion.warnings.empty(),
+                   "Complete tool_call missing only </tool_call> at StopToken did not recover cleanly");
+            if (streaming) {
+                const auto view = Inspect(stopRun.frames, true, true);
+                Expect(view.finishReason == "tool_calls" && view.errors == 0 &&
+                       view.toolCalls.size() == 1 &&
+                       view.toolCalls[0]["function"]["name"].asString() == "weather" &&
+                       view.toolCalls[0]["function"]["arguments"].asString() == "{}",
+                       "Streamed complete tool_call missing only </tool_call> at StopToken broke SSE");
+            }
+        }
         const bool alreadyStreamedXml = (text == "<tool_call><function=weather></function>");
         for (bool streaming : {false, true}) {
             const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::Length);
@@ -1564,11 +1603,26 @@ void ToolOutputPolicyAndErrors() {
                        !parsed["choices"][0]["message"].isMember("tool_calls") &&
                        !run.completion.warnings.empty(),
                        "Unclosed <tool_call> on Length did not degrade cleanly to content");
-                if (streaming) {
-                    const auto view = Inspect(run.frames, true, true);
-                    Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
-                           "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
-                }
+            }
+        }
+    }
+    // Literal <tool_call> inside Markdown fenced code blocks or inline backticks/quotes in Content
+    // must remain plain content instead of triggering Incomplete tool block 502.
+    {
+        const std::vector<std::string> literalToolMentions = {
+            "Use `<tool_call>` to invoke a tool.",
+            "Example:\n```xml\n<tool_call>\n<function=example>\n```\nDone.",
+            "Quoted \"<tool_call>\" marker in prose.",
+        };
+        for (const auto& text : literalToolMentions) {
+            for (bool streaming : {false, true}) {
+                const auto run = RunOutput(ToolOutputRequest(streaming), text, 1, wire::EndReason::StopToken);
+                const auto parsed = Parse(run.completion.json);
+                Expect(!run.completion.failed && run.completion.httpStatus == 200 &&
+                       parsed["choices"][0]["finish_reason"].asString() == "stop" &&
+                       parsed["choices"][0]["message"]["content"].asString() == text &&
+                       !parsed["choices"][0]["message"].isMember("tool_calls"),
+                       "Literal fenced/quoted <tool_call> in content was falsely treated as a tool block");
             }
         }
     }
@@ -2803,9 +2857,26 @@ void Batch3IncrementalXmlToolStreaming() {
             }
         }
 
-        // 4c. StopToken mid-unclosed <tool_call> MUST still fail strictly with 502 invalid_tool_call.
+        // 4c. StopToken mid-unclosed <tool_call> MUST still fail strictly with 502 invalid_tool_call,
+        // and populate errorSummary for server logging.
         for (const auto& text : midStreamTruncations) {
             ExpectToolFailure(makeWriteRequest(true), text, "invalid_tool_call", wire::EndReason::StopToken);
+        }
+        // 4d. StopToken after all XML parameters closed (missing only </function></tool_call> or </tool_call>)
+        // recovers cleanly into a valid tool call.
+        for (const std::string& completeMissingClose : {
+                 std::string("<tool_call>\n<function=write_file>\n<parameter=content>\nok\n</parameter>\n</function>"),
+                 std::string("<tool_call>\n<function=write_file>\n<parameter=content>\nok\n</parameter>\n")}) {
+            for (bool streaming : {false, true}) {
+                const auto run = RunOutput(makeWriteRequest(streaming), completeMissingClose, 3, wire::EndReason::StopToken);
+                const auto parsed = Parse(run.completion.json);
+                Expect(!run.completion.failed && run.completion.httpStatus == 200 &&
+                       parsed["choices"][0]["finish_reason"].asString() == "tool_calls" &&
+                       parsed["choices"][0]["message"]["tool_calls"].size() == 1 &&
+                       parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"].asString() == "write_file" &&
+                       Parse(parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].asString())["content"].asString() == "ok",
+                       "Complete XML tool call missing closing tag at StopToken did not recover");
+            }
         }
     }
 

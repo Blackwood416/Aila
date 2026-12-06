@@ -1843,6 +1843,9 @@ void RequestRun::Execute() noexcept {
             for (const auto& w : completion.warnings) {
                 if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
             }
+            if (completion.failed && !completion.errorSummary.empty()) {
+                errorReason = completion.errorSummary;
+            }
             outcome = completion.failed ? "failed" : "completed";
             releaseInference();
             if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
@@ -2000,6 +2003,9 @@ void RequestRun::Execute() noexcept {
                 for (const auto& w : completion.warnings) {
                     if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
                 }
+                if (completion.failed && !completion.errorSummary.empty()) {
+                    errorReason = completion.errorSummary;
+                }
                 outcome = completion.failed ? "failed" : "completed";
                 releaseInference();
                 if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
@@ -2043,6 +2049,9 @@ void RequestRun::Execute() noexcept {
                         auto completion = output->Finish(summary, tail.event->localFailure || tail.event->deliveryAbandoned);
                         for (const auto& w : completion.warnings) {
                             if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
+                        }
+                        if (completion.failed && !completion.errorSummary.empty()) {
+                            errorReason = completion.errorSummary;
                         }
                         outcome = completion.failed ? "failed" : "completed";
                         releaseInference();

@@ -111,6 +111,7 @@ struct ChatCompletion {
     std::vector<std::string> sseFrames;
     int httpStatus = 200;
     bool failed = false;
+    std::string errorSummary;
     // Bounded diagnostics, e.g. an unsolicited tool block retained as text.
     std::vector<std::string> warnings;
 };

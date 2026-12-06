@@ -666,10 +666,11 @@ chat::ChatToolCall ParseToolEvent(
         return call;
     } catch (const ApiError& error) {
         static const bool diagnostics = aila::env::read_int_raw("AILA_SERVER_TOOL_DIAGNOSTICS", 0) != 0;
-        if (diagnostics) {
-            const auto block = SafeDiagnostic(JsonText(Json::Value(event.text)), 4096);
-            AILA_LOG_WARN("[HTTP tools] request=%s reason=%s block=%s", requestId.c_str(), error.what(), block.c_str());
-        }
+        const size_t cap = diagnostics ? 4096u : 256u;
+        const auto tailSrc = event.text.size() > cap ? event.text.substr(event.text.size() - cap) : event.text;
+        const auto block = SafeDiagnostic(JsonText(Json::Value(tailSrc)), cap);
+        AILA_LOG_WARN("[HTTP tools] request=%s reason=%s block_bytes=%zu tail=%s",
+                      requestId.c_str(), error.what(), event.text.size(), block.c_str());
         throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: " + SafeDiagnostic(error.what(), 256));
     }
 }
@@ -2186,6 +2187,7 @@ struct ChatOutput::State {
         result.json = error.ToJson();
         result.httpStatus = error.httpStatus;
         result.failed = true;
+        result.errorSummary = error.code + ": " + error.what();
         result.warnings = warnings;
         if (result.json.size() + 8 + std::char_traits<char>::length(kDoneFrame) > kErrorReserveBytes) {
             result.json = ApiError(500, "server_error", "Chat generation failed").ToJson();
@@ -2275,6 +2277,57 @@ struct ChatOutput::State {
                         } else {
                             parser.finish(events);
                         }
+                        if (extractTools && summary.endReason == wire::EndReason::StopToken) {
+                            constexpr std::string_view kOpenTag = "<tool_call>", kCloseTag = "</tool_call>";
+                            constexpr std::string_view kFuncOpen = "<function=", kFuncClose = "</function>";
+                            constexpr std::string_view kParamClose = "</parameter>";
+                            for (auto& event : events) {
+                                if (event.type != chat::StructuredStreamEventType::ToolCallDelta) continue;
+                                if (event.text.size() < kOpenTag.size() ||
+                                    event.text.compare(0, kOpenTag.size(), kOpenTag) != 0) continue;
+                                if (event.text.size() >= kOpenTag.size() + kCloseTag.size() &&
+                                    event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) == 0) {
+                                    continue;
+                                }
+                                const std::string inner = Trim(std::string_view(event.text).substr(kOpenTag.size()));
+                                if (inner.rfind(kFuncOpen, 0) == 0 &&
+                                    inner.size() >= kFuncClose.size() &&
+                                    inner.compare(inner.size() - kFuncClose.size(), kFuncClose.size(), kFuncClose) == 0) {
+                                    chat::ChatToolCall parsedCall;
+                                    if (chat::parse_tool_call_content(inner, parsedCall)) {
+                                        event.text = std::string(kOpenTag) + inner + std::string(kCloseTag);
+                                        event.tool_calls.clear();
+                                        event.tool_calls.push_back(std::move(parsedCall));
+                                        if (warnings.size() < 4) {
+                                            warnings.emplace_back("Recovered complete XML tool_call block missing closing </tool_call> at stop_token");
+                                        }
+                                    }
+                                } else if (inner.rfind(kFuncOpen, 0) == 0 &&
+                                           inner.size() >= kParamClose.size() &&
+                                           inner.compare(inner.size() - kParamClose.size(), kParamClose.size(), kParamClose) == 0) {
+                                    const std::string closedInner = inner + std::string(kFuncClose);
+                                    chat::ChatToolCall parsedCall;
+                                    if (chat::parse_tool_call_content(closedInner, parsedCall)) {
+                                        event.text = std::string(kOpenTag) + closedInner + std::string(kCloseTag);
+                                        event.tool_calls.clear();
+                                        event.tool_calls.push_back(std::move(parsedCall));
+                                        if (warnings.size() < 4) {
+                                            warnings.emplace_back("Recovered complete XML tool_call block missing closing </function></tool_call> at stop_token");
+                                        }
+                                    }
+                                } else if (inner.size() >= 2 && inner.front() == '{' && inner.back() == '}') {
+                                    try {
+                                        (void)ParseBody(inner, kProtocolMaxBodyBytes);
+                                        event.text = std::string(kOpenTag) + inner + std::string(kCloseTag);
+                                        if (warnings.size() < 4) {
+                                            warnings.emplace_back("Recovered complete JSON tool_call block missing closing </tool_call> at stop_token");
+                                        }
+                                    } catch (...) {
+                                        // Malformed JSON stays unclosed and fails strict validation below.
+                                    }
+                                }
+                            }
+                        }
                         if (summary.endReason == wire::EndReason::Length && extractTools) {
                             constexpr std::string_view kCloseTag = "</tool_call>";
                             for (auto& event : events) {
@@ -2319,8 +2372,72 @@ struct ChatOutput::State {
                                     }
                                 }
                             } else {
-                                activeTool.Reset();
-                                throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Incomplete tool block");
+                                // On StopToken, recover if the model finished a complete, valid
+                                // tool call and only omitted the trailing </tool_call> (or
+                                // </function></tool_call> after closed parameters) right before EOS.
+                                bool recovered = false;
+                                if (summary.endReason == wire::EndReason::StopToken &&
+                                    activeTool.mode == IncrementalToolState::Mode::XmlStreaming) {
+                                    const std::string trimmedBuf = Trim(activeTool.buf);
+                                    if (activeTool.xmlState == IncrementalToolState::XmlState::AfterFunction &&
+                                        trimmedBuf.empty()) {
+                                        activeTool.buf.clear();
+                                        AdvanceXmlToolBody(frames, true);
+                                        if (warnings.size() < 4) {
+                                            warnings.emplace_back("Recovered complete XML tool_call block missing closing </tool_call> at stop_token");
+                                        }
+                                        recovered = true;
+                                    } else if (activeTool.xmlState == IncrementalToolState::XmlState::BetweenParams &&
+                                               !activeTool.firstParam && trimmedBuf.empty()) {
+                                        activeTool.buf.clear();
+                                        activeTool.xmlState = IncrementalToolState::XmlState::AfterFunction;
+                                        AdvanceXmlToolBody(frames, true);
+                                        if (warnings.size() < 4) {
+                                            warnings.emplace_back("Recovered complete XML tool_call block missing closing </function></tool_call> at stop_token");
+                                        }
+                                        recovered = true;
+                                    }
+                                } else if (summary.endReason == wire::EndReason::StopToken &&
+                                           activeTool.mode == IncrementalToolState::Mode::BufferedFallback) {
+                                    constexpr std::string_view kOpenTag = "<tool_call>";
+                                    if (activeTool.rawBlock.size() > kOpenTag.size() &&
+                                        activeTool.rawBlock.compare(0, kOpenTag.size(), kOpenTag) == 0) {
+                                        const std::string inner = Trim(std::string_view(activeTool.rawBlock).substr(kOpenTag.size()));
+                                        if (inner.size() >= 2 && inner.front() == '{' && inner.back() == '}') {
+                                            bool validJson = false;
+                                            try {
+                                                (void)ParseBody(inner, kProtocolMaxBodyBytes);
+                                                validJson = true;
+                                            } catch (...) {}
+                                            if (validJson) {
+                                                std::string block = std::string(kOpenTag) + inner + "</tool_call>";
+                                                activeTool.Reset();
+                                                EmitBufferedToolBlock(std::move(block), tailText, tailField, frames);
+                                                if (warnings.size() < 4) {
+                                                    warnings.emplace_back("Recovered complete JSON tool_call block missing closing </tool_call> at stop_token");
+                                                }
+                                                recovered = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!recovered) {
+                                    const std::string& diagSrc = !activeTool.buf.empty() ? activeTool.buf : activeTool.rawBlock;
+                                    const std::string tailRaw = diagSrc.size() > 256
+                                        ? diagSrc.substr(diagSrc.size() - 256)
+                                        : diagSrc;
+                                    AILA_LOG_WARN(
+                                        "[HTTP tools] request=%s reason=Incomplete tool block mode=%d xml_state=%d func=%s emitted_initial=%d args_bytes=%zu tail=%s",
+                                        identity.id.c_str(),
+                                        static_cast<int>(activeTool.mode),
+                                        static_cast<int>(activeTool.xmlState),
+                                        activeTool.funcName.empty() ? "-" : activeTool.funcName.c_str(),
+                                        activeTool.emittedInitialDelta ? 1 : 0,
+                                        activeTool.accumulatedArgs.size(),
+                                        SafeDiagnostic(JsonText(Json::Value(tailRaw)), 256).c_str());
+                                    activeTool.Reset();
+                                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Incomplete tool block");
+                                }
                             }
                         }
                     }

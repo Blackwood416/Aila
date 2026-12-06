@@ -73,90 +73,90 @@ std::string unwrap_tool_call_block(const std::string& text) {
 
 } // namespace
 
-void StructuredStreamParser::reset_reasoning_tracking() noexcept {
-    in_fence_ = false;
-    fence_char_ = '\0';
-    fence_len_ = 0;
-    line_phase_ = LineFencePhase::LeadingSpace;
-    line_marker_char_ = '\0';
-    line_marker_len_ = 0;
-    line_has_backtick_in_info_ = false;
-    fence_tracked_offset_ = 0;
-    last_reasoning_char_ = '\0';
-    has_last_reasoning_char_ = false;
+void StructuredStreamParser::FenceQuoteTracker::reset() noexcept {
+    in_fence = false;
+    fence_char = '\0';
+    fence_len = 0;
+    line_phase = LineFencePhase::LeadingSpace;
+    line_marker_char = '\0';
+    line_marker_len = 0;
+    line_has_backtick_in_info = false;
+    tracked_offset = 0;
+    last_char = '\0';
+    has_last_char = false;
 }
 
-void StructuredStreamParser::advance_fence_tracking(std::string_view text) noexcept {
+void StructuredStreamParser::FenceQuoteTracker::advance(std::string_view text) noexcept {
     for (const char ch : text) {
         if (ch == '\n') {
-            if (!in_fence_) {
-                if ((line_phase_ == LineFencePhase::MarkerRun ||
-                     line_phase_ == LineFencePhase::TrailingSpace ||
-                     line_phase_ == LineFencePhase::InfoOrTrailing) &&
-                    line_marker_len_ >= 3 &&
-                    (line_marker_char_ != '`' || !line_has_backtick_in_info_)) {
-                    in_fence_ = true;
-                    fence_char_ = line_marker_char_;
-                    fence_len_ = line_marker_len_;
+            if (!in_fence) {
+                if ((line_phase == LineFencePhase::MarkerRun ||
+                     line_phase == LineFencePhase::TrailingSpace ||
+                     line_phase == LineFencePhase::InfoOrTrailing) &&
+                    line_marker_len >= 3 &&
+                    (line_marker_char != '`' || !line_has_backtick_in_info)) {
+                    in_fence = true;
+                    fence_char = line_marker_char;
+                    fence_len = line_marker_len;
                 }
-            } else if ((line_phase_ == LineFencePhase::MarkerRun ||
-                        line_phase_ == LineFencePhase::TrailingSpace) &&
-                       line_marker_char_ == fence_char_ &&
-                       line_marker_len_ >= fence_len_) {
-                in_fence_ = false;
-                fence_char_ = '\0';
-                fence_len_ = 0;
+            } else if ((line_phase == LineFencePhase::MarkerRun ||
+                        line_phase == LineFencePhase::TrailingSpace) &&
+                       line_marker_char == fence_char &&
+                       line_marker_len >= fence_len) {
+                in_fence = false;
+                fence_char = '\0';
+                fence_len = 0;
             }
-            line_phase_ = LineFencePhase::LeadingSpace;
-            line_marker_char_ = '\0';
-            line_marker_len_ = 0;
-            line_has_backtick_in_info_ = false;
+            line_phase = LineFencePhase::LeadingSpace;
+            line_marker_char = '\0';
+            line_marker_len = 0;
+            line_has_backtick_in_info = false;
             continue;
         }
 
-        switch (line_phase_) {
+        switch (line_phase) {
         case LineFencePhase::LeadingSpace:
             if (ch == ' ' || ch == '\t') {
                 // Allow leading indentation before fence markers.
             } else if (ch == '`' || ch == '~') {
-                if (!in_fence_ || ch == fence_char_) {
-                    line_phase_ = LineFencePhase::MarkerRun;
-                    line_marker_char_ = ch;
-                    line_marker_len_ = 1;
+                if (!in_fence || ch == fence_char) {
+                    line_phase = LineFencePhase::MarkerRun;
+                    line_marker_char = ch;
+                    line_marker_len = 1;
                 } else {
-                    line_phase_ = LineFencePhase::NotFence;
+                    line_phase = LineFencePhase::NotFence;
                 }
             } else {
-                line_phase_ = LineFencePhase::NotFence;
+                line_phase = LineFencePhase::NotFence;
             }
             break;
         case LineFencePhase::MarkerRun:
-            if (ch == line_marker_char_) {
-                ++line_marker_len_;
-            } else if (line_marker_len_ >= 3) {
+            if (ch == line_marker_char) {
+                ++line_marker_len;
+            } else if (line_marker_len >= 3) {
                 if (ch == ' ' || ch == '\t' || ch == '\r') {
-                    line_phase_ = LineFencePhase::TrailingSpace;
+                    line_phase = LineFencePhase::TrailingSpace;
                 } else {
-                    line_phase_ = LineFencePhase::InfoOrTrailing;
+                    line_phase = LineFencePhase::InfoOrTrailing;
                     if (ch == '`') {
-                        line_has_backtick_in_info_ = true;
+                        line_has_backtick_in_info = true;
                     }
                 }
             } else {
-                line_phase_ = LineFencePhase::NotFence;
+                line_phase = LineFencePhase::NotFence;
             }
             break;
         case LineFencePhase::TrailingSpace:
             if (ch != ' ' && ch != '\t' && ch != '\r') {
-                line_phase_ = LineFencePhase::InfoOrTrailing;
+                line_phase = LineFencePhase::InfoOrTrailing;
                 if (ch == '`') {
-                    line_has_backtick_in_info_ = true;
+                    line_has_backtick_in_info = true;
                 }
             }
             break;
         case LineFencePhase::InfoOrTrailing:
             if (ch == '`') {
-                line_has_backtick_in_info_ = true;
+                line_has_backtick_in_info = true;
             }
             break;
         case LineFencePhase::NotFence:
@@ -165,15 +165,15 @@ void StructuredStreamParser::advance_fence_tracking(std::string_view text) noexc
     }
 }
 
-void StructuredStreamParser::record_emitted_reasoning(std::string_view emitted) noexcept {
+void StructuredStreamParser::FenceQuoteTracker::record_emitted(std::string_view emitted) noexcept {
     if (emitted.empty()) {
         return;
     }
-    if (emitted.size() > fence_tracked_offset_) {
-        advance_fence_tracking(emitted.substr(fence_tracked_offset_));
+    if (emitted.size() > tracked_offset) {
+        advance(emitted.substr(tracked_offset));
     }
-    last_reasoning_char_ = emitted.back();
-    has_last_reasoning_char_ = true;
+    last_char = emitted.back();
+    has_last_char = true;
 }
 
 void StructuredStreamParser::push(const std::string& text,
@@ -197,7 +197,8 @@ void StructuredStreamParser::finish_with_tool_sink(std::vector<StructuredStreamE
     process(out_events, true, tool_sink);
     if (buffer_.empty()) {
         scan_offset_ = 0;
-        reset_reasoning_tracking();
+        reasoning_tracker_.reset();
+        content_tracker_.reset();
         return;
     }
 
@@ -214,7 +215,8 @@ void StructuredStreamParser::finish_with_tool_sink(std::vector<StructuredStreamE
     }
     buffer_.clear();
     scan_offset_ = 0;
-    reset_reasoning_tracking();
+    reasoning_tracker_.reset();
+    content_tracker_.reset();
 }
 
 void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_events,
@@ -236,17 +238,17 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 if (close == std::string::npos) {
                     break;
                 }
-                if (close > fence_tracked_offset_) {
-                    advance_fence_tracking(std::string_view(buffer_).substr(
-                        fence_tracked_offset_, close - fence_tracked_offset_));
-                    fence_tracked_offset_ = close;
+                if (close > reasoning_tracker_.tracked_offset) {
+                    reasoning_tracker_.advance(std::string_view(buffer_).substr(
+                        reasoning_tracker_.tracked_offset, close - reasoning_tracker_.tracked_offset));
+                    reasoning_tracker_.tracked_offset = close;
                 }
-                if (in_fence_) {
+                if (reasoning_tracker_.in_fence) {
                     search_pos = close + kThinkCloseLen;
                     continue;
                 }
-                const bool has_before = (close > 0) || has_last_reasoning_char_;
-                const char before = (close > 0) ? buffer_[close - 1] : last_reasoning_char_;
+                const bool has_before = (close > 0) || reasoning_tracker_.has_last_char;
+                const char before = (close > 0) ? buffer_[close - 1] : reasoning_tracker_.last_char;
                 if (has_before && (before == '`' || before == '"' || before == '\'')) {
                     const size_t after_idx = close + kThinkCloseLen;
                     if (after_idx >= buffer_.size()) {
@@ -267,11 +269,11 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             if (hold_for_quote_lookahead) {
                 if (hold_from > 0) {
                     const std::string emitted = buffer_.substr(0, hold_from);
-                    record_emitted_reasoning(emitted);
+                    reasoning_tracker_.record_emitted(emitted);
                     emit(StructuredStreamEventType::ReasoningDelta, emitted, out_events);
                     buffer_.erase(0, hold_from);
-                    fence_tracked_offset_ = fence_tracked_offset_ > hold_from
-                        ? (fence_tracked_offset_ - hold_from)
+                    reasoning_tracker_.tracked_offset = reasoning_tracker_.tracked_offset > hold_from
+                        ? (reasoning_tracker_.tracked_offset - hold_from)
                         : 0;
                 }
                 scan_offset_ = 0;
@@ -288,10 +290,10 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 }
                 const size_t emit_len = buffer_.size() - keep;
                 const std::string emitted = buffer_.substr(0, emit_len);
-                record_emitted_reasoning(emitted);
+                reasoning_tracker_.record_emitted(emitted);
                 emit(StructuredStreamEventType::ReasoningDelta, emitted, out_events);
                 buffer_.erase(0, emit_len);
-                fence_tracked_offset_ = 0;
+                reasoning_tracker_.tracked_offset = 0;
                 scan_offset_ = 0;
                 return;
             }
@@ -299,7 +301,8 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, real_close)), out_events);
             buffer_.erase(0, real_close + kThinkCloseLen);
             trim_left_in_place(buffer_);
-            reset_reasoning_tracking();
+            reasoning_tracker_.reset();
+            content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::Content;
             continue;
@@ -327,6 +330,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             if (tool_sink) {
                 tool_sink(std::string_view(buffer_.data(), close), true);
                 buffer_.erase(0, close + kToolCloseLen);
+                content_tracker_.reset();
                 scan_offset_ = 0;
                 state_ = State::Content;
                 continue;
@@ -335,39 +339,105 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             const size_t block_end = close + kToolCloseLen;
             emit(StructuredStreamEventType::ToolCallDelta, buffer_.substr(0, block_end), out_events);
             buffer_.erase(0, block_end);
+            content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::Content;
             continue;
         }
 
-        const size_t think_pos = buffer_.find(kThinkOpen);
-        const size_t think_close_pos = buffer_.find(kThinkClose);
-        const size_t tool_pos = buffer_.find(kToolOpen);
+        size_t search_pos = scan_offset_;
         size_t marker_pos = std::string::npos;
+        size_t marker_len = 0;
         bool marker_is_think = false;
         bool marker_is_orphan_think_close = false;
-        if (think_pos != std::string::npos && (tool_pos == std::string::npos || think_pos < tool_pos)) {
-            marker_pos = think_pos;
-            marker_is_think = true;
-        } else if (tool_pos != std::string::npos) {
-            marker_pos = tool_pos;
+        bool hold_for_quote_lookahead = false;
+        size_t hold_from = std::string::npos;
+
+        while (search_pos < buffer_.size()) {
+            const size_t think_pos = buffer_.find(kThinkOpen, search_pos);
+            const size_t think_close_pos = buffer_.find(kThinkClose, search_pos);
+            const size_t tool_pos = buffer_.find(kToolOpen, search_pos);
+            size_t cand_pos = std::string::npos;
+            size_t cand_len = 0;
+            bool cand_is_think = false;
+            bool cand_is_orphan_think_close = false;
+            if (think_pos != std::string::npos && (tool_pos == std::string::npos || think_pos < tool_pos)) {
+                cand_pos = think_pos;
+                cand_len = kThinkOpenLen;
+                cand_is_think = true;
+            } else if (tool_pos != std::string::npos) {
+                cand_pos = tool_pos;
+                cand_len = kToolOpenLen;
+            }
+            if (think_close_pos != std::string::npos &&
+                (cand_pos == std::string::npos || think_close_pos < cand_pos)) {
+                cand_pos = think_close_pos;
+                cand_len = kThinkCloseLen;
+                cand_is_think = false;
+                cand_is_orphan_think_close = true;
+            }
+            if (cand_pos == std::string::npos) {
+                break;
+            }
+            if (cand_pos > content_tracker_.tracked_offset) {
+                content_tracker_.advance(std::string_view(buffer_).substr(
+                    content_tracker_.tracked_offset, cand_pos - content_tracker_.tracked_offset));
+                content_tracker_.tracked_offset = cand_pos;
+            }
+            if (content_tracker_.in_fence) {
+                search_pos = cand_pos + cand_len;
+                continue;
+            }
+            const bool has_before = (cand_pos > 0) || content_tracker_.has_last_char;
+            const char before = (cand_pos > 0) ? buffer_[cand_pos - 1] : content_tracker_.last_char;
+            if (has_before && (before == '`' || before == '"' || before == '\'')) {
+                const size_t after_idx = cand_pos + cand_len;
+                if (after_idx >= buffer_.size()) {
+                    if (!final) {
+                        hold_for_quote_lookahead = true;
+                        hold_from = (cand_pos > 0) ? (cand_pos - 1) : 0;
+                        break;
+                    }
+                } else if (buffer_[after_idx] == before) {
+                    search_pos = after_idx + 1;
+                    continue;
+                }
+            }
+            marker_pos = cand_pos;
+            marker_len = cand_len;
+            marker_is_think = cand_is_think;
+            marker_is_orphan_think_close = cand_is_orphan_think_close;
+            break;
         }
-        if (think_close_pos != std::string::npos &&
-            (marker_pos == std::string::npos || think_close_pos < marker_pos)) {
-            marker_pos = think_close_pos;
-            marker_is_think = false;
-            marker_is_orphan_think_close = true;
+        (void)marker_len;
+
+        if (hold_for_quote_lookahead) {
+            if (hold_from > 0) {
+                const std::string emitted = buffer_.substr(0, hold_from);
+                content_tracker_.record_emitted(emitted);
+                emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
+                buffer_.erase(0, hold_from);
+                content_tracker_.tracked_offset = content_tracker_.tracked_offset > hold_from
+                    ? (content_tracker_.tracked_offset - hold_from)
+                    : 0;
+            }
+            scan_offset_ = 0;
+            return;
         }
 
         if (marker_pos == std::string::npos) {
             const size_t keep = final ? 0 : longest_content_marker_prefix_suffix(buffer_);
             if (buffer_.size() <= keep) {
+                scan_offset_ = 0;
                 return;
             }
-            emit(StructuredStreamEventType::ContentDelta,
-                 buffer_.substr(0, buffer_.size() - keep),
-                 out_events);
-            buffer_.erase(0, buffer_.size() - keep);
+            const size_t emit_len = buffer_.size() - keep;
+            const std::string emitted = buffer_.substr(0, emit_len);
+            content_tracker_.record_emitted(emitted);
+            emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
+            buffer_.erase(0, emit_len);
+            content_tracker_.tracked_offset = 0;
+            scan_offset_ = 0;
             return;
         }
 
@@ -375,19 +445,26 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, marker_pos)), out_events);
             buffer_.erase(0, marker_pos + kThinkCloseLen);
             trim_left_in_place(buffer_);
+            content_tracker_.reset();
+            scan_offset_ = 0;
             continue;
         }
 
         if (marker_pos > 0) {
-            emit(StructuredStreamEventType::ContentDelta, buffer_.substr(0, marker_pos), out_events);
+            const std::string emitted = buffer_.substr(0, marker_pos);
+            content_tracker_.record_emitted(emitted);
+            emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
             buffer_.erase(0, marker_pos);
+            content_tracker_.tracked_offset = 0;
+            scan_offset_ = 0;
             continue;
         }
 
         if (marker_is_think) {
             buffer_.erase(0, kThinkOpenLen);
             trim_left_in_place(buffer_);
-            reset_reasoning_tracking();
+            reasoning_tracker_.reset();
+            content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::Reasoning;
         } else {
@@ -395,6 +472,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 buffer_.erase(0, kToolOpenLen);
                 tool_sink(std::string_view{}, false);
             }
+            content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::ToolCall;
         }
