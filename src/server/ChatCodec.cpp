@@ -36,8 +36,9 @@ constexpr size_t kMaxSingleImageBytes = 16 * 1024 * 1024;
 constexpr size_t kMinimumBodyBytes = 64 * 1024;
 constexpr size_t kMaxMessages = 4096;
 constexpr size_t kMaxTools = 128;
-constexpr size_t kMaxToolArgumentBytes = 64 * 1024;
-constexpr size_t kToolArgumentDeltaBytes = 1024;
+constexpr size_t kMaxToolArgumentBytes = 4 * 1024 * 1024;
+constexpr size_t kToolArgumentDeltaBytes = 4096;
+constexpr size_t kMaxTextDeltaBytes = 8 * 1024;
 constexpr size_t kErrorReserveBytes = 2048;
 constexpr size_t kMinimumOutputBytes = 4096;
 constexpr const char* kDoneFrame = "data: [DONE]\n\n";
@@ -229,7 +230,7 @@ void ValidateTools(const Json::Value& root) {
             if (function.isMember("description")) String(function["description"], fn + ".description", true, 16384);
             if (function.isMember("parameters") && (!function["parameters"].isObject() ||
                 JsonText(function["parameters"]).size() > kMaxToolArgumentBytes)) {
-                Invalid(fn + ".parameters", "Function parameters must be a JSON object of at most 64 KiB");
+                Invalid(fn + ".parameters", "Function parameters must be a JSON object of at most 4 MiB");
             }
             if (function.isMember("strict") && Boolean(function["strict"], fn + ".strict")) {
                 throw ApiError(400, "unsupported_parameter", "Schema-constrained generation (strict=true) is not supported", fn + ".strict");
@@ -528,7 +529,10 @@ std::string Trim(std::string_view text) {
     return std::string(text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
 }
 
-chat::ChatToolCall ParseToolEvent(const chat::StructuredStreamEvent& event, const std::string& requestId) {
+chat::ChatToolCall ParseToolEvent(
+    const chat::StructuredStreamEvent& event,
+    const std::string& requestId,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>& toolStringParams) {
     try {
         // The legacy parser deliberately recovers missing outer tags. HTTP
         // requires a complete block before publishing a callable object.
@@ -573,6 +577,13 @@ chat::ChatToolCall ParseToolEvent(const chat::StructuredStreamEvent& event, cons
                 const auto end = inner.find('>');
                 if (inner.rfind(start, 0) != 0 || end == std::string::npos ||
                     (end > 0 && inner[end - 1] == '/' && end + 1 != inner.size())) Invalid("", "Extra content in XML tool block");
+            }
+            if (const auto schemaIt = toolStringParams.find(call.function.name);
+                schemaIt != toolStringParams.end() && !schemaIt->second.empty()) {
+                chat::ChatToolCall typedCall;
+                if (chat::parse_tool_call_content(inner, typedCall, schemaIt->second)) {
+                    call.function.arguments_json = std::move(typedCall.function.arguments_json);
+                }
             }
             call.function.arguments_json = ToolArguments(Json::Value(call.function.arguments_json), "arguments");
         }
@@ -1082,6 +1093,7 @@ struct ChatOutput::State {
     bool requireTool;
     std::string forcedFunction;
     std::unordered_set<std::string> declaredTools;
+    std::unordered_map<std::string, std::unordered_set<std::string>> toolStringParams;
     Json::Value toolCalls{Json::arrayValue};
     std::optional<ApiError> failure;
     chat::StructuredStreamParser parser;
@@ -1102,7 +1114,32 @@ struct ChatOutput::State {
           parallelToolCalls(prepared.parallelToolCalls),
           requireTool(prepared.chatRequest.tool_choice == chat::ToolChoice::Required || prepared.chatRequest.tool_choice == chat::ToolChoice::Function),
           forcedFunction(prepared.chatRequest.tool_choice == chat::ToolChoice::Function ? prepared.chatRequest.tool_choice_function_name : "") {
-        for (const auto& tool : prepared.chatRequest.tools) declaredTools.insert(tool.name);
+        for (const auto& tool : prepared.chatRequest.tools) {
+            declaredTools.insert(tool.name);
+            if (!tool.parameters_json.empty()) {
+                Json::CharReaderBuilder builder;
+                const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+                Json::Value schema;
+                std::string parseErr;
+                if (reader->parse(tool.parameters_json.data(),
+                                  tool.parameters_json.data() + tool.parameters_json.size(),
+                                  &schema, &parseErr) &&
+                    schema.isObject() && schema.isMember("properties") && schema["properties"].isObject()) {
+                    std::unordered_set<std::string> stringProps;
+                    const auto& props = schema["properties"];
+                    for (const auto& propName : props.getMemberNames()) {
+                        const auto& propDef = props[propName];
+                        if (propDef.isObject() && propDef.isMember("type") &&
+                            propDef["type"].isString() && propDef["type"].asString() == "string") {
+                            stringProps.insert(propName);
+                        }
+                    }
+                    if (!stringProps.empty()) {
+                        toolStringParams.emplace(tool.name, std::move(stringProps));
+                    }
+                }
+            }
+        }
         if (startsInReasoning) {
             std::vector<chat::StructuredStreamEvent> ignored;
             parser.push("<think>", ignored);
@@ -1153,14 +1190,34 @@ struct ChatOutput::State {
 
     void FlushDelta(std::string& text, const std::string& field, std::vector<std::string>& frames) {
         if (text.empty()) return;
-        Json::Value delta(Json::objectValue);
-        delta[field] = text;
-        AddDelta(delta, frames);
+        if (!stream) {
+            text.clear();
+            return;
+        }
+        // Split large deltas on UTF-8 scalar boundaries so a single SSE frame
+        // never approaches MaxFrameBytes even when unextracted tool blocks flush.
+        for (size_t offset = 0; offset < text.size();) {
+            size_t end = offset;
+            while (end < text.size()) {
+                const int length = ScalarLength(text, end);
+                if (length <= 0) break;
+                const size_t step = static_cast<size_t>(length);
+                if (end > offset && end + step - offset > kMaxTextDeltaBytes) break;
+                end += step;
+            }
+            if (end == offset) {
+                end = std::min(text.size(), offset + kMaxTextDeltaBytes);
+            }
+            Json::Value delta(Json::objectValue);
+            delta[field] = text.substr(offset, end - offset);
+            AddDelta(delta, frames);
+            offset = end;
+        }
         text.clear();
     }
 
     void AddTool(const chat::StructuredStreamEvent& event, std::vector<std::string>& frames) {
-        const auto call = ParseToolEvent(event, identity.id);
+        const auto call = ParseToolEvent(event, identity.id, toolStringParams);
         if (!declaredTools.count(call.function.name)) throw ApiError(502, "invalid_tool_call", "Model called a function that was not declared in tools");
         if ((!forcedFunction.empty() && call.function.name != forcedFunction) || (!parallelToolCalls && !toolCalls.empty())) {
             throw ApiError(502, "tool_choice_violation", "Model output violates tool_choice or parallel_tool_calls");
@@ -1335,8 +1392,28 @@ struct ChatOutput::State {
                 for (auto& frame : replacementFrames) frames.push_back(std::move(frame));
             }
             std::vector<chat::StructuredStreamEvent> events;
+            const bool endedInReasoning = parser.in_reasoning();
             parser.finish(events);
+            if (summary.endReason == wire::EndReason::Length && extractTools) {
+                constexpr std::string_view kCloseTag = "</tool_call>";
+                for (auto& event : events) {
+                    if (event.type == chat::StructuredStreamEventType::ToolCallDelta &&
+                        (event.text.size() < kCloseTag.size() ||
+                         event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) != 0)) {
+                        event.type = chat::StructuredStreamEventType::ContentDelta;
+                        event.tool_calls.clear();
+                        if (warnings.size() < 4) {
+                            warnings.emplace_back("Truncated unclosed tool_call block at token limit; retained as content");
+                        }
+                    }
+                }
+            }
             Events(events, frames);
+            if (endedInReasoning && content.empty() && toolCalls.empty()) {
+                if (warnings.size() < 4) {
+                    warnings.emplace_back("unclosed_thinking=true: generation ended inside <think> with no visible content or tool calls");
+                }
+            }
             if (requireTool && toolCalls.empty()) throw ApiError(502, "tool_choice_violation", "Model did not return the required function call");
             if (!extractTools) {
                 // Preserve the existing no-tools/none response, including raw
@@ -1363,7 +1440,7 @@ struct ChatOutput::State {
             value["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens);
             ChatCompletion result;
             result.json = JsonText(value);
-            if (result.json.size() > normalLimit) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
+            if (!stream && result.json.size() > normalLimit) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
             if (stream) {
                 AddDelta(Json::Value(Json::objectValue), frames, reason);
                 if (includeUsage) {

@@ -33,7 +33,7 @@ constexpr size_t kMinBodyBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 32 * 1024 * 1024;
 constexpr size_t kDefaultAutoMinBodyBytes = 2 * 1024 * 1024;
 constexpr size_t kMinOutputBytes = 4096;
-constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
+constexpr size_t kMaxOutputBytes = 256 * 1024 * 1024;
 constexpr size_t kDefaultAutoMinOutputBytes = 256 * 1024;
 constexpr uint32_t kMaxConfiguredMaxNewTokens = aila::ipc::v2::kExtendedMaxGeneratedTokensV2;
 constexpr uint64_t kMinRequestTimeoutMs = 1000;
@@ -43,9 +43,9 @@ bool IsValidRequestTimeoutMs(uint64_t value) noexcept {
     return value == 0 || (value >= kMinRequestTimeoutMs && value <= kMaxRequestTimeoutMs);
 }
 constexpr uint64_t kMinStreamStallMs = 100;
-constexpr uint64_t kMaxStreamStallMs = 60000;
+constexpr uint64_t kMaxStreamStallMs = 300000;
 constexpr uint64_t kMinStreamBufferBytes = 32768;
-constexpr uint64_t kMaxStreamBufferBytes = 1024 * 1024;
+constexpr uint64_t kMaxStreamBufferBytes = 16 * 1024 * 1024;
 
 [[noreturn]] void InvalidParam(const std::string& param, const std::string& message) {
     throw ApiError(400, "invalid_parameter", message, param);
@@ -1144,9 +1144,9 @@ size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewToke
         const uint64_t clamped = std::clamp<uint64_t>(configured, kMinOutputBytes, kMaxOutputBytes);
         return static_cast<size_t>(clamped);
     }
-    // Auto scale: ~16 bytes/token accommodates multi-byte UTF-8 and JSON/SSE
-    // escaping overhead without artificially capping long generations at 256 KiB.
-    const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, effectiveMaxNewTokens)) * 16ULL;
+    // Auto scale: ~256 bytes/token accommodates full OpenAI SSE JSON envelopes
+    // (~220 B/token) plus UTF-8 and JSON escaping overhead across 4K..256K outputs.
+    const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, effectiveMaxNewTokens)) * 256ULL;
     const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinOutputBytes, kMaxOutputBytes);
     return static_cast<size_t>(clamped);
 }
@@ -1300,7 +1300,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
      "Request body & rendered prompt limit, 0/auto or 65536..33554432 (auto)"},
     {"--max-output-bytes", {}, CliArgKind::Required, "--max-output-bytes N",
-     "Per-request serialized output limit, 0/auto or 4096..67108864 (auto)"},
+     "Per-request serialized output limit, 0/auto or 4096..268435456 (auto)"},
     {"--max-device-bytes", {}, CliArgKind::Required, "--max-device-bytes N",
      "Worker explicit USM device ceiling (0=unlimited)"},
     {"--max-pinned-host-bytes", {}, CliArgKind::Required, "--max-pinned-host-bytes N",
@@ -1310,9 +1310,9 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--memory-sample-ms", {}, CliArgKind::Required, "--memory-sample-ms N",
      "Runtime USM samples, 0=off or 100..60000 (0)"},
     {"--stream-buffer-bytes", {}, CliArgKind::Required, "--stream-buffer-bytes N",
-     "Trantor pending output gate, 32768..1048576 (65536)"},
+     "Trantor pending output gate, 32768..16777216 (524288)"},
     {"--stream-stall-ms", {}, CliArgKind::Required, "--stream-stall-ms N",
-     "Slow-client SSE stall timeout ms, 100..60000 (5000)"},
+     "Slow-client SSE stall timeout ms, 100..300000 (30000)"},
     {"--request-timeout-ms", {}, CliArgKind::Required, "--request-timeout-ms N",
      "Per-request inactivity timeout ms, 0=unlimited or 1000..86400000 (0)"},
     {"--shutdown-file", {}, CliArgKind::Required, "--shutdown-file PATH",

@@ -25,12 +25,12 @@ struct ImmediateConfig {
     uint32_t maxNewTokens = 0;
     // 0 means auto (scale with effective context within [2 MiB, 32 MiB]).
     uint64_t maxBodyBytes = 0;
-    // 0 means auto (scale with effective max_new_tokens within [256 KiB, 64 MiB]).
+    // 0 means auto (scale with effective max_new_tokens within [256 KiB, 256 MiB]).
     uint64_t maxOutputBytes = 0;
     // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout in ms.
     uint64_t requestTimeoutMs = 0;
-    uint64_t streamStallMs = 5000;
-    uint64_t streamBufferBytes = 65536;
+    uint64_t streamStallMs = 30000;
+    uint64_t streamBufferBytes = 524288;
 
     bool operator==(const ImmediateConfig& other) const noexcept;
     bool operator!=(const ImmediateConfig& other) const noexcept { return !(*this == other); }

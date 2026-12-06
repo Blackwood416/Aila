@@ -59,11 +59,13 @@ namespace wire = ipc::v2;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using Reply = std::function<void(const drogon::HttpResponsePtr&)>;
-constexpr size_t MaxFrameBytes = 16 * 1024;
+constexpr size_t MaxFrameBytes = 256 * 1024;
 constexpr size_t ClosingChunkBytes = 5;
 constexpr size_t MaxConnections = 128;
 constexpr size_t RecentRecords = 64;
 constexpr int SocketSendBuffer = 16 * 1024;
+constexpr auto kSseKeepaliveInterval = 10s;
+constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
 
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
@@ -269,7 +271,9 @@ private:
     drogon::ResponseStreamPtr stream;
     trantor::TimerId timer = trantor::InvalidTimerId;
     trantor::TimerId deadlineTimer = trantor::InvalidTimerId;
-    Clock::time_point stalledAt{}, drainDeadline{};
+    Clock::time_point stalledAt{}, drainDeadline{}, drainMaxDeadline{};
+    std::chrono::milliseconds drainStallWindow{2000};
+    size_t lastDrainPendingBytes = 0;
     bool draining = false;
 };
 
@@ -1425,21 +1429,75 @@ void RequestRun::SendJson(std::string text, int status) {
         std::lock_guard<std::mutex> lock(mutex);
         if (cancelled.load() || ioFailed.load()) return;
         responseStarted = true;
-        deliveryComplete.store(true);
     }
     // Terminal admission and cancellation share the lock; the callback itself
     // stays outside it because socket close callbacks may reenter this object.
     try { reply(response); }
     catch (...) { ioFailed.store(true); throw; }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!cancelled.load() && !ioFailed.load()) deliveryComplete.store(true);
+    }
     // A finite non-streaming body is separately bounded by maxOutputBytes.
-    // The connection deadline also releases a peer that never drains it.
-    const auto timeout = owner.lock()->options.drainTimeout;
-    loop->queueInLoop([self = shared_from_this(), timeout] {
+    // Keep the connection open while bytes are actively draining, and force-close
+    // only when idle/stalled past drainTimeout or past the max drain window.
+    auto service = owner.lock();
+    const auto timeout = service ? service->options.drainTimeout : 2000ms;
+    const auto maxWindow = service
+        ? std::max(timeout, service->SnapshotTransportLimits().second)
+        : timeout;
+    loop->queueInLoop([self = shared_from_this(), timeout, maxWindow] {
         self->MarkIoDone();
-        const auto weak = self->connection;
-        self->loop->runAfter(std::chrono::duration<double>(timeout).count(), [weak] {
-            if (auto conn = weak.lock()) if (!conn->disconnected()) conn->forceClose();
-        });
+        auto connPtr = self->connection.lock();
+        if (!connPtr || connPtr->disconnected()) return;
+        struct JsonDrain : std::enable_shared_from_this<JsonDrain> {
+            std::weak_ptr<trantor::TcpConnection> conn;
+            trantor::EventLoop* loop = nullptr;
+            std::chrono::milliseconds stallWindow{2000};
+            Clock::time_point stallDeadline{};
+            Clock::time_point maxDeadline{};
+            size_t lastPending = 0;
+            void Tick() {
+                auto c = conn.lock();
+                if (!c || c->disconnected()) return;
+                const auto now = Clock::now();
+                const size_t pending = c->pendingWriteBytes();
+                if (pending > 0 && pending != std::numeric_limits<size_t>::max()) {
+                    if (pending < lastPending) {
+                        lastPending = pending;
+                        stallDeadline = std::min(maxDeadline, now + stallWindow);
+                    } else if (pending > lastPending) {
+                        lastPending = pending;
+                    }
+                    if (now >= stallDeadline || now >= maxDeadline) {
+                        c->forceClose();
+                        return;
+                    }
+                    const auto nextAt = std::min(stallDeadline, maxDeadline);
+                    const double delay = std::min(0.05, std::max(0.005,
+                        std::chrono::duration<double>(nextAt - now).count()));
+                    loop->runAfter(delay, [sp = shared_from_this()] { sp->Tick(); });
+                } else {
+                    lastPending = 0;
+                    if (now >= stallDeadline) {
+                        c->forceClose();
+                        return;
+                    }
+                    const double remaining = std::max(0.005,
+                        std::chrono::duration<double>(stallDeadline - now).count());
+                    loop->runAfter(remaining, [sp = shared_from_this()] { sp->Tick(); });
+                }
+            }
+        };
+        auto drain = std::make_shared<JsonDrain>();
+        drain->conn = self->connection;
+        drain->loop = self->loop;
+        drain->stallWindow = timeout;
+        const auto now = Clock::now();
+        drain->stallDeadline = now + timeout;
+        drain->maxDeadline = now + maxWindow;
+        drain->lastPending = connPtr->pendingWriteBytes();
+        drain->Tick();
     });
 }
 
@@ -1449,7 +1507,13 @@ void RequestRun::SendError(const ApiError& error, ChatOutput* output) {
     if (streaming && output) {
         bool busyPending = false;
         {
-            std::lock_guard<std::mutex> lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
+            if (framePending) {
+                changed.wait_for(lock, 500ms, [&] {
+                    return !framePending || cancelled.load() || ioFailed.load();
+                });
+            }
+            if (cancelled.load() || ioFailed.load()) return;
             busyPending = framePending;
         }
         if (busyPending) {
@@ -1494,13 +1558,10 @@ void RequestRun::Pump() {
         return;
     }
     stalledAt = Clock::time_point{};
+    const bool isDoneFrame = (frame == "data: [DONE]\n\n");
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (cancelled.load() || ioFailed.load()) return;
-        // This is the publication boundary for the already-validated frame.
-        // Cancellation after a terminal reservation may close its transport,
-        // but cannot replace that committed application terminal.
-        if (frame == "data: [DONE]\n\n") deliveryComplete.store(true);
     }
     if (!stream->send(frame)) {
         ioFailed.store(true);
@@ -1510,6 +1571,10 @@ void RequestRun::Pump() {
     service->Observe(this, conn->pendingWriteBytes(), 0, false);
     {
         std::lock_guard<std::mutex> lock(mutex);
+        // Mark terminal delivery complete only after stream->send(frame) succeeds.
+        if (isDoneFrame && !cancelled.load() && !ioFailed.load()) {
+            deliveryComplete.store(true);
+        }
         stagedFrame.clear();
         framePending = false;
     }
@@ -1524,8 +1589,18 @@ void RequestRun::EndStream() {
         if (self->stream) { self->stream->close(); self->stream.reset(); }
         auto service = self->owner.lock();
         if (!service) { self->CloseOnLoop(true); return; }
-        self->drainDeadline = Clock::now() + service->options.drainTimeout;
-        if (auto conn = self->connection.lock()) conn->shutdown();
+        const auto now = Clock::now();
+        const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
+        (void)limit;
+        self->drainStallWindow = service->options.drainTimeout;
+        self->drainDeadline = now + self->drainStallWindow;
+        self->drainMaxDeadline = now + std::max(self->drainStallWindow, stallTimeout);
+        if (auto conn = self->connection.lock()) {
+            self->lastDrainPendingBytes = conn->pendingWriteBytes();
+            conn->shutdown();
+        } else {
+            self->lastDrainPendingBytes = 0;
+        }
         self->DrainOnLoop();
     });
 }
@@ -1533,7 +1608,17 @@ void RequestRun::EndStream() {
 void RequestRun::DrainOnLoop() {
     auto conn = connection.lock();
     if (!conn || conn->disconnected()) { CloseOnLoop(false); return; }
-    if (Clock::now() >= drainDeadline) { CloseOnLoop(true); return; }
+    const auto now = Clock::now();
+    const size_t pending = conn->pendingWriteBytes();
+    if (pending > 0 && pending != std::numeric_limits<size_t>::max()) {
+        if (pending < lastDrainPendingBytes) {
+            lastDrainPendingBytes = pending;
+            drainDeadline = std::min(drainMaxDeadline, now + drainStallWindow);
+        }
+    } else if (pending == 0) {
+        lastDrainPendingBytes = 0;
+    }
+    if (now >= drainDeadline || now >= drainMaxDeadline) { CloseOnLoop(true); return; }
     // closeWrite is a half-close, not peer EOF. Keep the connection and slot
     // until its close callback or the bounded drain deadline.
     SchedulePump();
@@ -1572,6 +1657,7 @@ void RequestRun::Execute() noexcept {
     std::string outcome = "failed";
     std::string finishReason;
     std::string errorReason;
+    bool unclosedThinking = false;
     bool hasVisionRequest = false;
     auto releaseInference = [&] {
         // Release stays on the request job, never the HTTP loop. Publish the
@@ -1707,6 +1793,9 @@ void RequestRun::Execute() noexcept {
             generated = summary.generatedTokens;
             finishReason = std::string(wire::to_string(summary.endReason));
             auto completion = output->Finish(summary, false);
+            for (const auto& w : completion.warnings) {
+                if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
+            }
             outcome = completion.failed ? "failed" : "completed";
             releaseInference();
             if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
@@ -1831,10 +1920,22 @@ void RequestRun::Execute() noexcept {
         const auto submitBudget = RemainingBudget();
         request = session->Submit(std::move(prepared.promptIds), prepared.options, submitBudget);
         TouchActivity();
-        if (Alive() && streaming) { SendHeaders(); OfferAll(output->Begin()); }
+        auto lastWireSentAt = Clock::now();
+        if (Alive() && streaming) {
+            SendHeaders();
+            if (OfferAll(output->Begin())) {
+                lastWireSentAt = Clock::now();
+            }
+        }
         while (Alive()) {
             const auto next = request->Read(10ms);
-            if (next.status == host::InferenceReadStatus::Timeout) continue;
+            if (next.status == host::InferenceReadStatus::Timeout) {
+                if (streaming && Alive() && Clock::now() - lastWireSentAt >= kSseKeepaliveInterval) {
+                    if (!Offer(std::string(kSseKeepaliveFrame))) break;
+                    lastWireSentAt = Clock::now();
+                }
+                continue;
+            }
             if (next.status == host::InferenceReadStatus::Closed || !next.event)
                 throw ApiError(502, "incomplete_inference", "Worker closed the request without a terminal event");
             TouchActivity();
@@ -1849,6 +1950,9 @@ void RequestRun::Execute() noexcept {
                 // only for the uncached suffix submitted to this Request.
                 summary.promptTokensProcessed += cachedPromptTokens;
                 auto completion = output->Finish(summary, next.event->localFailure || next.event->deliveryAbandoned);
+                for (const auto& w : completion.warnings) {
+                    if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
+                }
                 outcome = completion.failed ? "failed" : "completed";
                 releaseInference();
                 if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
@@ -1857,7 +1961,15 @@ void RequestRun::Execute() noexcept {
             }
             if (service->options.reuseSessions && !hasVisionRequest) completedTokens.push_back(next.event->tokenId);
             auto frames = output->PushText(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
-            if (streaming && !OfferAll(std::move(frames))) break;
+            if (streaming) {
+                if (!frames.empty()) {
+                    if (!OfferAll(std::move(frames))) break;
+                    lastWireSentAt = Clock::now();
+                } else if (Alive() && Clock::now() - lastWireSentAt >= kSseKeepaliveInterval) {
+                    if (!Offer(std::string(kSseKeepaliveFrame))) break;
+                    lastWireSentAt = Clock::now();
+                }
+            }
         }
         if (timedOut.load() && !cancelled.load() && !ioFailed.load()) {
             throw makeTimeoutError();
@@ -1910,10 +2022,13 @@ void RequestRun::Execute() noexcept {
         const double tps = static_cast<double>(*generated) / (static_cast<double>(durationMs) / 1000.0);
         logLine << " tok_per_s=" << std::fixed << std::setprecision(2) << tps;
     }
+    if (unclosedThinking) {
+        logLine << " unclosed_thinking=true";
+    }
     if (!errorReason.empty()) {
         logLine << " error=" << errorReason;
     }
-    if (outcome == "completed") {
+    if (outcome == "completed" && !unclosedThinking) {
         DefaultServerLog().Info("http", logLine.str());
     } else {
         DefaultServerLog().Warn("http", logLine.str());

@@ -1348,8 +1348,20 @@ void InvalidToolDefinitions(const Fixture& fixture) {
         body = ToolRequest(); body["tools"][0]["function"]["parameters"] = invalid;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.parameters");
     }
-    body = ToolRequest(); body["tools"][0]["function"]["parameters"]["description"] = std::string(65536, 'x');
-    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.parameters");
+    // P0-3: Tool schemas up to 4 MiB are accepted; > 4 MiB is rejected.
+    {
+        auto bigSettings = fixture.settings;
+        bigSettings.maxBodyBytes = 8 * 1024 * 1024;
+        bigSettings.maxContextTokens = 262144;
+        bigSettings.maxPromptTokens = 262144;
+        body = ToolRequest();
+        body["tools"][0]["function"]["parameters"]["description"] = std::string(128 * 1024, 'x');
+        Expect(!PrepareChat(Serialize(body), fixture.tokenizer, bigSettings).promptIds.empty(),
+               "128 KiB tool parameter schema should be accepted under raised 4 MiB cap");
+        body["tools"][0]["function"]["parameters"]["description"] = std::string(4 * 1024 * 1024, 'x');
+        ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, bigSettings); },
+                    400, "invalid_parameter", "tools[0].function.parameters");
+    }
     body = ToolRequest(); body["tools"][0]["function"]["description"] = std::string(16385, 'x');
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.description");
     body = ToolRequest(); body["tools"][0]["function"]["extra"] = false;
@@ -1393,9 +1405,17 @@ void ToolHistoryValidation(const Fixture& fixture) {
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", parameter);
     }
     for (const auto& arguments : std::vector<std::string>{"", "[]", "null", "{\"x\":1,\"x\":2}", "{\"x\":01}", "{\"x\":\"\\ud800\"}",
-                                  "{} {}", "{\"x\":", std::string(65537, ' ')}) {
+                                  "{} {}", "{\"x\":"}) {
         body = ToolHistory(); body["messages"][1]["tool_calls"][0]["function"]["arguments"] = arguments;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "messages[1].tool_calls[0].function.arguments");
+    }
+    {
+        auto bigSettings = fixture.settings;
+        bigSettings.maxBodyBytes = 8 * 1024 * 1024;
+        body = ToolHistory();
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = std::string(4 * 1024 * 1024 + 1, ' ');
+        ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, bigSettings); },
+                    400, "invalid_parameter", "messages[1].tool_calls[0].function.arguments");
     }
     body = ToolHistory(); body["messages"].append(body["messages"][1]);
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "messages[4].tool_calls[0].id");
@@ -1493,9 +1513,8 @@ void ToolOutputPolicyAndErrors() {
     prepared = ToolOutputRequest(); prepared.parallelToolCalls = false;
     RunOutput(prepared, call, 1);
     ExpectToolFailure(prepared, call + call, "tool_choice_violation");
-    const std::vector<std::string> malformed = {
-        "<tool_call>broken</tool_call>", "<tool_call><function=weather></function>",
-        R"(<tool_call>{"name":"weather","arguments":{}})",
+    const std::vector<std::string> malformedClosed = {
+        "<tool_call>broken</tool_call>",
         R"(<tool_call>{"name":"missing","arguments":{}}</tool_call>)",
         R"(<tool_call>{"name":"weather","arguments":[]}</tool_call>)",
         R"(<tool_call>{"name":"weather","arguments":{"x":1,"x":2}}</tool_call>)",
@@ -1508,9 +1527,31 @@ void ToolOutputPolicyAndErrors() {
         "<tool_call><function=weather><parameter=x>one</parameter><parameter=x>two</parameter></function></tool_call>",
         "<tool_call><weather/>suffix</tool_call>",
     };
-    for (const auto& text : malformed) {
+    for (const auto& text : malformedClosed) {
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call");
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::Length);
+    }
+    // Unclosed <tool_call> fails on StopToken, but gracefully degrades to content + finish_reason="length" on Length.
+    const std::vector<std::string> unclosedBlocks = {
+        "<tool_call><function=weather></function>",
+        R"(<tool_call>{"name":"weather","arguments":{}})",
+    };
+    for (const auto& text : unclosedBlocks) {
+        ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::StopToken);
+        for (bool streaming : {false, true}) {
+            const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::Length);
+            const auto parsed = Parse(run.completion.json);
+            Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                   parsed["choices"][0]["message"]["content"].asString() == text &&
+                   !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                   !run.completion.warnings.empty(),
+                   "Unclosed <tool_call> on Length did not degrade cleanly to content");
+            if (streaming) {
+                const auto view = Inspect(run.frames, true, true);
+                Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
+                       "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
+            }
+        }
     }
     std::string tooMany;
     for (size_t index = 0; index < 129; ++index) tooMany += call;
@@ -1583,12 +1624,34 @@ void ToolOutputFrameAndByteBounds() {
     const auto plain = RunOutput(ToolOutputRequest(false), text, text.size());
     const auto run = RunOutput(ToolOutputRequest(), text, 31);
     const auto view = Inspect(run.frames, true, true);
-    Expect(view.toolDeltas > 16 && view.toolCalls == Parse(plain.completion.json)["choices"][0]["message"]["tool_calls"],
+    Expect(view.toolDeltas >= 8 && view.toolCalls == Parse(plain.completion.json)["choices"][0]["message"]["tool_calls"],
         "Large tool arguments were not reassembled exactly");
     for (const auto& frame : run.frames) Expect(frame.size() <= 16384, "Tool delta exceeds the HTTP handoff frame limit");
     Expect(Parse(view.toolCalls[0]["function"]["arguments"].asString())["city"].asString() == payload, "Argument chunks split a Unicode scalar or escape");
-    raw["arguments"]["city"] = std::string(65536, 'x');
-    ExpectToolFailure(ToolOutputRequest(), "<tool_call>" + Serialize(raw) + "</tool_call>", "invalid_tool_call");
+    // 128 KiB tool arguments now succeed under the 4 MiB cap; > 4 MiB is rejected.
+    {
+        raw["arguments"]["city"] = std::string(128 * 1024, 'x');
+        const std::string bigTool = "<tool_call>" + Serialize(raw) + "</tool_call>";
+        ChatOutput bigOut(Identity(), ToolOutputRequest(true), 1024 * 1024);
+        auto bigFrames = bigOut.Begin();
+        Append(bigFrames, bigOut.PushText(bigTool));
+        const auto bigDone = bigOut.Finish(Summary(ToolOutputRequest(true)));
+        Append(bigFrames, bigDone.sseFrames);
+        Expect(!bigDone.failed && bigDone.httpStatus == 200, "128 KiB tool call should succeed under 4 MiB limit");
+        const auto bigView = Inspect(bigFrames, true, true);
+        Expect(Parse(bigView.toolCalls[0]["function"]["arguments"].asString())["city"].asString().size() == 128 * 1024,
+               "128 KiB tool call content was altered");
+
+        raw["arguments"]["city"] = std::string(4 * 1024 * 1024, 'x');
+        const std::string hugeTool = "<tool_call>" + Serialize(raw) + "</tool_call>";
+        ChatOutput hugeOut(Identity(), ToolOutputRequest(true), 16 * 1024 * 1024);
+        auto hugeFrames = hugeOut.Begin();
+        try { Append(hugeFrames, hugeOut.PushText(hugeTool)); }
+        catch (const ApiError& err) { Expect(err.code == "invalid_tool_call", "Unexpected error for >4MiB tool call: " + err.code); }
+        const auto hugeDone = hugeOut.Finish(Summary(ToolOutputRequest(true)));
+        Append(hugeFrames, hugeDone.sseFrames);
+        CheckFailure(hugeDone, hugeFrames, "invalid_tool_call", 502, true, true);
+    }
     ChatOutput bounded(Identity(), ToolOutputRequest(), 4096);
     auto frames = bounded.Begin();
     ExpectError([&] { bounded.PushText(text); }, 502, "output_limit_exceeded");
@@ -2100,6 +2163,103 @@ void DiffusionChatPrepareAndMessagesJson() {
                 400, "invalid_parameter", "messages[0].content[0].image_url.url");
 }
 
+void Batch1P0StreamingAndXmlToolFixes() {
+    // P0-1: > 20K streamed SSE tokens succeed under the 256 B/token auto output budget (32K -> 8 MiB).
+    {
+        auto prepared = OutputRequest(true, true, false);
+        prepared.options.generation.maxNewTokens = 32768;
+        const size_t autoBudget = size_t(32768) * 256ULL; // 8 MiB
+        ChatOutput output(Identity(), prepared, autoBudget);
+        size_t totalFrames = 0;
+        size_t totalBytes = 0;
+        for (const auto& f : output.Begin()) { ++totalFrames; totalBytes += f.size(); }
+        constexpr uint64_t kTokens = 22000;
+        for (uint64_t i = 0; i < kTokens; ++i) {
+            for (const auto& f : output.PushText("tok ")) { ++totalFrames; totalBytes += f.size(); }
+        }
+        const auto done = output.Finish(Summary(prepared, kTokens, wire::EndReason::StopToken));
+        for (const auto& f : done.sseFrames) { ++totalFrames; totalBytes += f.size(); }
+        Expect(!done.failed && done.httpStatus == 200, "22K-token SSE stream failed under auto 8 MiB budget: " + done.json);
+        Expect(totalFrames > kTokens && totalBytes < autoBudget, "22K-token SSE stream accounting mismatch");
+    }
+
+    // P0-3: Oversized text / unextracted <tool_call> delta (> 32 KiB) auto-splits into bounded UTF-8-safe frames.
+    {
+        auto prepared = OutputRequest(true, false, false); // extractTools == false
+        std::string payload;
+        for (size_t i = 0; i < 4000; ++i) payload += "代码🙂"; // 10 bytes * 4000 = 40,000 bytes
+        const std::string unextracted = "<tool_call>" + payload + "</tool_call>";
+        ChatOutput output(Identity(), prepared, 256 * 1024);
+        auto frames = output.Begin();
+        Append(frames, output.PushText(unextracted));
+        const auto done = output.Finish(Summary(prepared));
+        Append(frames, done.sseFrames);
+        Expect(!done.failed && done.httpStatus == 200, "Oversized unextracted tool block failed");
+        Expect(frames.size() >= 6, "Oversized text delta was not auto-split into multiple SSE frames");
+        for (const auto& f : frames) {
+            Expect(f.size() <= 16384, "Auto-split text delta frame exceeded 16 KiB");
+        }
+        Expect(Inspect(frames, false).content == unextracted, "Auto-split text delta altered UTF-8 content");
+    }
+
+    // P0-5a: Schema-aware XML tool parsing preserves string-typed fields and parses typed numbers/booleans + indentation.
+    {
+        auto prepared = OutputRequest(true, true, false);
+        aila::chat::ChatTool writeTool;
+        writeTool.name = "write_file";
+        writeTool.parameters_json = R"({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "flag_str": {"type": "string"},
+                "line": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "create": {"type": "boolean"}
+            }
+        })";
+        prepared.chatRequest.tools.push_back(std::move(writeTool));
+        const std::string xmlCall =
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>\n42\n</parameter>\n"
+            "<parameter=content>\n    def foo():\n        return 1\n\n</parameter>\n"
+            "<parameter=flag_str>\ntrue\n</parameter>\n"
+            "<parameter=line>\n120\n</parameter>\n"
+            "<parameter=ratio>\n0.75\n</parameter>\n"
+            "<parameter=create>\ntrue\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>";
+        const auto run = RunOutput(prepared, xmlCall, 13);
+        const auto view = Inspect(run.frames, true, true);
+        Expect(view.toolCalls.size() == 1, "Expected one schema-aware XML tool call");
+        const auto args = Parse(view.toolCalls[0]["function"]["arguments"].asString());
+        Expect(args["path"].isString() && args["path"].asString() == "42",
+               "String-typed XML parameter '42' was coerced to number");
+        Expect(args["flag_str"].isString() && args["flag_str"].asString() == "true",
+               "String-typed XML parameter 'true' was coerced to boolean");
+        Expect(args["content"].isString() && args["content"].asString() == "    def foo():\n        return 1\n",
+               "XML parameter indentation or trailing newline was stripped");
+        Expect(args["line"].isInt() && args["line"].asInt() == 120,
+               "Integer-typed XML parameter was not parsed as integer");
+        Expect(args["ratio"].isDouble() && std::abs(args["ratio"].asDouble() - 0.75) < 1e-6,
+               "Float-typed XML parameter was not parsed as number");
+        Expect(args["create"].isBool() && args["create"].asBool() == true,
+               "Boolean-typed XML parameter was not parsed as boolean");
+    }
+
+    // P0-5c: Ending inside <think> with empty content and no tool calls records unclosed_thinking=true warning.
+    {
+        auto prepared = OutputRequest(true, true, true); // startsInReasoning == true
+        const auto run = RunOutput(prepared, "still pondering without closing tag", 5, wire::EndReason::Length);
+        bool sawUnclosedWarning = false;
+        for (const auto& w : run.completion.warnings) {
+            if (w.rfind("unclosed_thinking=true", 0) == 0) sawUnclosedWarning = true;
+        }
+        Expect(sawUnclosedWarning, "Missing unclosed_thinking=true diagnostic warning when generation ended inside <think>");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2146,7 +2306,8 @@ int main() {
             {"empty output, length, and idempotence", EmptyLengthAndIdempotence},
             {"move and construction invariants", MoveAndConstruction},
             {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }},
-            {"diffusion gemma multimodal prepare and messages json", DiffusionChatPrepareAndMessagesJson}
+            {"diffusion gemma multimodal prepare and messages json", DiffusionChatPrepareAndMessagesJson},
+            {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

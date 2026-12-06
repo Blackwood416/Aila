@@ -30,6 +30,7 @@ class StructuredStreamParser {
 public:
     void push(const std::string& text, std::vector<StructuredStreamEvent>& out_events);
     void finish(std::vector<StructuredStreamEvent>& out_events);
+    bool in_reasoning() const noexcept { return state_ == State::Reasoning; }
 
 private:
     enum class State {
@@ -45,6 +46,7 @@ private:
 
     State state_ = State::Content;
     std::string buffer_;
+    size_t scan_offset_ = 0;
     size_t next_tool_call_index_ = 0;
 };
 

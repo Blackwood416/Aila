@@ -82,6 +82,7 @@ void StructuredStreamParser::push(const std::string& text,
 void StructuredStreamParser::finish(std::vector<StructuredStreamEvent>& out_events) {
     process(out_events, true);
     if (buffer_.empty()) {
+        scan_offset_ = 0;
         return;
     }
 
@@ -93,40 +94,53 @@ void StructuredStreamParser::finish(std::vector<StructuredStreamEvent>& out_even
         emit(StructuredStreamEventType::ContentDelta, buffer_, out_events);
     }
     buffer_.clear();
+    scan_offset_ = 0;
 }
 
 void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_events, bool final) {
+    constexpr size_t kThinkOpenLen = 7;   // "<think>"
+    constexpr size_t kThinkCloseLen = 8;  // "</think>"
+    constexpr size_t kToolCloseLen = 12;  // "</tool_call>"
     while (!buffer_.empty()) {
         if (state_ == State::Reasoning) {
-            const size_t close = buffer_.find(kThinkClose);
+            const size_t close = buffer_.find(kThinkClose, scan_offset_);
             if (close == std::string::npos) {
                 const size_t keep = final ? 0 : longest_suffix_matching_prefix(buffer_, kThinkClose);
                 if (buffer_.size() <= keep) {
+                    scan_offset_ = buffer_.size() > (kThinkCloseLen - 1)
+                        ? buffer_.size() - (kThinkCloseLen - 1)
+                        : 0;
                     return;
                 }
                 emit(StructuredStreamEventType::ReasoningDelta,
                      buffer_.substr(0, buffer_.size() - keep),
                      out_events);
                 buffer_.erase(0, buffer_.size() - keep);
+                scan_offset_ = 0;
                 return;
             }
 
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, close)), out_events);
-            buffer_.erase(0, close + std::string(kThinkClose).size());
+            buffer_.erase(0, close + kThinkCloseLen);
             trim_left_in_place(buffer_);
+            scan_offset_ = 0;
             state_ = State::Content;
             continue;
         }
 
         if (state_ == State::ToolCall) {
-            const size_t close = buffer_.find(kToolClose);
+            const size_t close = buffer_.find(kToolClose, scan_offset_);
             if (close == std::string::npos) {
+                scan_offset_ = buffer_.size() > (kToolCloseLen - 1)
+                    ? buffer_.size() - (kToolCloseLen - 1)
+                    : 0;
                 return;
             }
 
-            const size_t block_end = close + std::string(kToolClose).size();
+            const size_t block_end = close + kToolCloseLen;
             emit(StructuredStreamEventType::ToolCallDelta, buffer_.substr(0, block_end), out_events);
             buffer_.erase(0, block_end);
+            scan_offset_ = 0;
             state_ = State::Content;
             continue;
         }
@@ -164,7 +178,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
 
         if (marker_is_orphan_think_close) {
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, marker_pos)), out_events);
-            buffer_.erase(0, marker_pos + std::string(kThinkClose).size());
+            buffer_.erase(0, marker_pos + kThinkCloseLen);
             trim_left_in_place(buffer_);
             continue;
         }
@@ -176,10 +190,12 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
         }
 
         if (marker_is_think) {
-            buffer_.erase(0, std::string(kThinkOpen).size());
+            buffer_.erase(0, kThinkOpenLen);
             trim_left_in_place(buffer_);
+            scan_offset_ = 0;
             state_ = State::Reasoning;
         } else {
+            scan_offset_ = 0;
             state_ = State::ToolCall;
         }
     }

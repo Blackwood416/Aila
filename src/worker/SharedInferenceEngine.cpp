@@ -1,7 +1,11 @@
 #include "worker/InferenceWorker.hpp"
 
 #include "inference/Model.hpp"
+#include "memory/SessionMemory.hpp"
+#include "utils/EnvUtils.hpp"
+#include "utils/ModelSpec.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace aila::worker {
@@ -79,10 +83,49 @@ private:
         modelOptions.maxSessionCacheBytes = options.maxSessionCacheBytes;
         modelOptions.maxSessionHostBytes = static_cast<size_t>(limits.maxSessionHostBytes);
         modelOptions.allowQuantizedKv = options.kvType == "int8";
-        // IPC has no rollback API. Keep the required Hybrid host mirrors but
-        // allocate no recurrent snapshots. Host mirrors have a separate byte
-        // limit when allocation_limits_v1 is requested.
-        modelOptions.maxRecurrentSnapshots = 0;
+        // Enable Hybrid recurrent snapshots (pageable host RAM, 0 GPU VRAM) so
+        // SessionTruncate(lcp) can restore checkpoints on multi-turn divergence.
+        // Honor explicit AILA_MAX_RECURRENT_SNAPSHOTS if set; otherwise keep the
+        // ModelOptions default (4), clamped to fit an explicit tight
+        // maxSessionHostBytes budget when allocation_limits_v1 is active.
+        const int envSnapshots = aila::env::read_int_raw("AILA_MAX_RECURRENT_SNAPSHOTS", -1);
+        if (envSnapshots >= 0) {
+            modelOptions.maxRecurrentSnapshots = static_cast<size_t>(std::min(envSnapshots, 32));
+        } else if (modelOptions.maxSessionHostBytes > 0) {
+            ModelSpec spec;
+            if (aila::modelspec::load_from_dir(directory, spec, nullptr)) {
+                const size_t sessions = std::max<size_t>(1, modelOptions.maxSessions);
+                const size_t perSessionCap = modelOptions.maxSessionHostBytes / sessions;
+                size_t best = 0;
+                for (size_t k = modelOptions.maxRecurrentSnapshots; k > 0; --k) {
+                    try {
+                        size_t hostBytes = 0;
+                        if (spec.family == ModelFamily::Qwen35Hybrid) {
+                            const int cap = std::min(modelOptions.maxSequenceLength,
+                                                     spec.qwen35_text.max_position_embeddings);
+                            hostBytes = aila::memory::qwen35_session_memory(
+                                spec.qwen35_text, cap, k).hostBytes;
+                        } else if (spec.family == ModelFamily::Qwen4Exp) {
+                            const int cap = std::min(modelOptions.maxSequenceLength,
+                                                     spec.qwen4exp_text.max_position_embeddings);
+                            const size_t kvBytes = modelOptions.allowQuantizedKv ? 1 : 2;
+                            hostBytes = aila::memory::qwen4exp_session_memory(
+                                spec.qwen4exp_text, cap, k, kvBytes).hostBytes;
+                        } else {
+                            best = k;
+                            break;
+                        }
+                        if (hostBytes <= perSessionCap) {
+                            best = k;
+                            break;
+                        }
+                    } catch (...) {
+                        break;
+                    }
+                }
+                modelOptions.maxRecurrentSnapshots = best;
+            }
+        }
         auto loaded = loader(runtime, directory, modelOptions);
         std::optional<ipc::v2::ModelMemoryInfo> memory;
         if (options.allocationLimits) {

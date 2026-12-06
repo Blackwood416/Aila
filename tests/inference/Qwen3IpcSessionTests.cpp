@@ -286,9 +286,8 @@ ReferenceSet References(const std::string& directory, Backend backend, const Fix
     core::ModelOptions options;
     options.maxSequenceLength = static_cast<int>(fixture.context);
     options.maxSessions = 4;
-    // Match the remote zero-snapshot Hybrid policy. A nontrivial truncate may
-    // restore zero; the caller must use its returned length to replay history.
-    options.maxRecurrentSnapshots = 0;
+    // Match the remote Hybrid recurrent snapshot policy (default 4).
+    options.maxRecurrentSnapshots = 4;
     const auto loader = backend == Backend::Qwen3 ? core::LoadedModel::LoadQwen3Nf4
         : backend == Backend::Qwen35 ? core::LoadedModel::LoadQwen35Nf4 : core::LoadedModel::LoadQwen35Bf16;
     auto model = loader(runtime, directory, options);

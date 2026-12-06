@@ -65,48 +65,118 @@ std::string escape_json_string(const std::string& value) {
     return escaped;
 }
 
+bool is_json_number(const std::string& value) {
+    if (value.empty()) {
+        return false;
+    }
+    size_t i = 0;
+    if (value[i] == '-') {
+        ++i;
+        if (i >= value.size()) {
+            return false;
+        }
+    }
+    if (value[i] == '0') {
+        ++i;
+    } else if (value[i] >= '1' && value[i] <= '9') {
+        while (i < value.size() && value[i] >= '0' && value[i] <= '9') {
+            ++i;
+        }
+    } else {
+        return false;
+    }
+    if (i < value.size() && value[i] == '.') {
+        ++i;
+        if (i >= value.size() || value[i] < '0' || value[i] > '9') {
+            return false;
+        }
+        while (i < value.size() && value[i] >= '0' && value[i] <= '9') {
+            ++i;
+        }
+    }
+    if (i < value.size() && (value[i] == 'e' || value[i] == 'E')) {
+        ++i;
+        if (i < value.size() && (value[i] == '+' || value[i] == '-')) {
+            ++i;
+        }
+        if (i >= value.size() || value[i] < '0' || value[i] > '9') {
+            return false;
+        }
+        while (i < value.size() && value[i] >= '0' && value[i] <= '9') {
+            ++i;
+        }
+    }
+    return i == value.size();
+}
+
+std::string strip_xml_parameter_bookend_newlines(const std::string& value) {
+    size_t begin = 0;
+    size_t end = value.size();
+    if (begin < end && value[begin] == '\r') {
+        if (begin + 1 < end && value[begin + 1] == '\n') {
+            begin += 2;
+        } else {
+            ++begin;
+        }
+    } else if (begin < end && value[begin] == '\n') {
+        ++begin;
+    }
+    if (end > begin && value[end - 1] == '\n') {
+        --end;
+        if (end > begin && value[end - 1] == '\r') {
+            --end;
+        }
+    } else if (end > begin && value[end - 1] == '\r') {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
 bool is_raw_json_value(const std::string& value) {
-    const std::string trimmed = trim(value);
-    if (trimmed.empty()) {
+    if (value.empty()) {
         return false;
     }
 
-    const char first = trimmed.front();
-    const char last = trimmed.back();
+    const char first = value.front();
+    const char last = value.back();
     const bool candidate =
         (first == '{' && last == '}') ||
         (first == '[' && last == ']') ||
         (first == '"' && last == '"') ||
-        trimmed == "true" ||
-        trimmed == "false" ||
-        trimmed == "null";
+        value == "true" ||
+        value == "false" ||
+        value == "null" ||
+        is_json_number(value);
     if (!candidate) {
         return false;
     }
 
     simdjson::dom::parser parser;
     simdjson::dom::element parsed;
-    return parser.parse(trimmed).get(parsed) == simdjson::SUCCESS;
+    return parser.parse(value).get(parsed) == simdjson::SUCCESS;
 }
 
-std::string json_argument_value(const std::string& value) {
-    const std::string trimmed = trim(value);
-    if (is_raw_json_value(trimmed)) {
-        return trimmed;
+std::string json_argument_value(const std::string& value, bool force_string) {
+    const std::string unwrapped = strip_xml_parameter_bookend_newlines(value);
+    if (!force_string && is_raw_json_value(unwrapped)) {
+        return unwrapped;
     }
-    return "\"" + escape_json_string(trimmed) + "\"";
+    return "\"" + escape_json_string(unwrapped) + "\"";
 }
 
-std::string build_arguments_json(const std::vector<std::pair<std::string, std::string>>& parameters) {
+std::string build_arguments_json(const std::vector<std::pair<std::string, std::string>>& parameters,
+                                 const std::unordered_set<std::string>& string_param_names) {
     std::string json = "{";
     for (size_t i = 0; i < parameters.size(); ++i) {
         if (i != 0) {
             json += ",";
         }
+        const std::string param_name = trim(parameters[i].first);
+        const bool force_string = string_param_names.count(param_name) > 0;
         json += "\"";
-        json += escape_json_string(trim(parameters[i].first));
+        json += escape_json_string(param_name);
         json += "\":";
-        json += json_argument_value(parameters[i].second);
+        json += json_argument_value(parameters[i].second, force_string);
     }
     json += "}";
     return json;
@@ -243,7 +313,9 @@ std::string recover_orphan_think_close(std::string content, std::string& reasoni
     return after;
 }
 
-bool parse_tool_call_block(const std::string& block, ChatToolCall& tool_call) {
+bool parse_tool_call_block(const std::string& block,
+                           ChatToolCall& tool_call,
+                           const std::unordered_set<std::string>& string_param_names) {
     const size_t function_begin = block.find("<function=");
     if (function_begin == std::string::npos) {
         return false;
@@ -300,11 +372,13 @@ bool parse_tool_call_block(const std::string& block, ChatToolCall& tool_call) {
 
     tool_call.type = "function";
     tool_call.function.name = function_name;
-    tool_call.function.arguments_json = build_arguments_json(parameters);
+    tool_call.function.arguments_json = build_arguments_json(parameters, string_param_names);
     return true;
 }
 
-bool parse_named_xml_tool_call_block(const std::string& block, ChatToolCall& tool_call) {
+bool parse_named_xml_tool_call_block(const std::string& block,
+                                     ChatToolCall& tool_call,
+                                     const std::unordered_set<std::string>& string_param_names) {
     std::string text = trim(block);
     if (text.empty() || text[0] != '<' || text.rfind("</", 0) == 0 || text.rfind("<function=", 0) == 0) {
         return false;
@@ -358,7 +432,7 @@ bool parse_named_xml_tool_call_block(const std::string& block, ChatToolCall& too
 
     tool_call.type = "function";
     tool_call.function.name = function_name;
-    tool_call.function.arguments_json = build_arguments_json(parameters);
+    tool_call.function.arguments_json = build_arguments_json(parameters, string_param_names);
     return true;
 }
 
@@ -437,9 +511,16 @@ std::string strip_leading_think_close_artifacts(std::string content) {
 } // namespace
 
 bool parse_tool_call_content(const std::string& content, ChatToolCall& tool_call) {
+    static const std::unordered_set<std::string> kEmpty;
+    return parse_tool_call_content(content, tool_call, kEmpty);
+}
+
+bool parse_tool_call_content(const std::string& content,
+                             ChatToolCall& tool_call,
+                             const std::unordered_set<std::string>& string_param_names) {
     tool_call = ChatToolCall{};
-    return parse_tool_call_block(content, tool_call) ||
-           parse_named_xml_tool_call_block(content, tool_call);
+    return parse_tool_call_block(content, tool_call, string_param_names) ||
+           parse_named_xml_tool_call_block(content, tool_call, string_param_names);
 }
 
 AssistantChatResult parse_assistant_output(const std::string& raw_text) {

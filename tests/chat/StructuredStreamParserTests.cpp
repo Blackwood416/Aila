@@ -120,7 +120,7 @@ void run_structured_stream_parser_tests() {
         AILA_CHAT_EXPECT_EQ(events[0].tool_call_id, std::string("call_0"));
         AILA_CHAT_EXPECT_EQ(events[1].tool_call_id, std::string("call_1"));
         AILA_CHAT_EXPECT_EQ(events[1].tool_name, std::string("lookup"));
-        AILA_CHAT_EXPECT_EQ(events[1].arguments_delta, std::string(R"({"id":"42"})"));
+        AILA_CHAT_EXPECT_EQ(events[1].arguments_delta, std::string(R"({"id":42})"));
     }
 
     {
@@ -131,6 +131,40 @@ void run_structured_stream_parser_tests() {
         AILA_CHAT_EXPECT_EQ(
             collect_text(events, StructuredStreamEventType::ContentDelta),
             std::string("answer"));
+        AILA_CHAT_EXPECT_TRUE(!parser.in_reasoning());
+    }
+
+    // P0-2: Cross-chunk </tool_call> marker split & linear-time large tool_call parsing.
+    {
+        StructuredStreamParser parser;
+        std::vector<StructuredStreamEvent> events;
+        parser.push("<think>\nstill thinking", events);
+        AILA_CHAT_EXPECT_TRUE(parser.in_reasoning());
+        parser.push("</thi", events);
+        AILA_CHAT_EXPECT_TRUE(parser.in_reasoning());
+        parser.push("nk>\n", events);
+        AILA_CHAT_EXPECT_TRUE(!parser.in_reasoning());
+
+        events.clear();
+        const std::string body(256 * 1024, 'a');
+        const std::string full = "<tool_call><function=write><parameter=content>" + body + "</parameter></function></tool_call>";
+        constexpr size_t kStep = 16;
+        for (size_t off = 0; off < full.size(); off += kStep) {
+            parser.push(full.substr(off, kStep), events);
+        }
+        // Also test exact split inside </tool_call>
+        const std::string second = "<tool_call><function=ping></function></tool";
+        parser.push(second, events);
+        AILA_CHAT_EXPECT_EQ(events.size(), static_cast<size_t>(1));
+        parser.push("_call>", events);
+        parser.finish(events);
+
+        AILA_CHAT_EXPECT_EQ(events.size(), static_cast<size_t>(2));
+        AILA_CHAT_EXPECT_TRUE(events[0].type == StructuredStreamEventType::ToolCallDelta);
+        AILA_CHAT_EXPECT_EQ(events[0].tool_name, std::string("write"));
+        AILA_CHAT_EXPECT_EQ(events[0].text.size(), full.size());
+        AILA_CHAT_EXPECT_TRUE(events[1].type == StructuredStreamEventType::ToolCallDelta);
+        AILA_CHAT_EXPECT_EQ(events[1].tool_name, std::string("ping"));
     }
 }
 

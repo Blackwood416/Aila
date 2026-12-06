@@ -57,13 +57,13 @@ struct ServerOptions {
     double defaultTemperature = 0.6;
     // 0 means auto (scale with effective context within [2 MiB, 32 MiB]).
     size_t maxBodyBytes = 0;
-    // 0 means auto (scale with effective maxNewTokens within [256 KiB, 64 MiB]).
+    // 0 means auto (scale with effective maxNewTokens within [256 KiB, 256 MiB]).
     size_t maxOutputBytes = 0;
-    size_t streamBufferBytes = 65536;
+    size_t streamBufferBytes = 524288;
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
-    std::chrono::milliseconds streamStallTimeout{5000};
+    std::chrono::milliseconds streamStallTimeout{30000};
     // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout.
     std::chrono::milliseconds requestTimeout{0};
     std::chrono::milliseconds drainTimeout{2000};
