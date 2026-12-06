@@ -166,9 +166,10 @@ void append(std::wstring& command, std::wstring_view argument) {
 }
 
 void pipe(Handle& read, Handle& write) {
+    constexpr DWORD kPipeBufferBytes = 256 * 1024;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE r = nullptr, w = nullptr;
-    if (!CreatePipe(&r, &w, &security, 0)) throw std::runtime_error(win_error("CreatePipe"));
+    if (!CreatePipe(&r, &w, &security, kPipeBufferBytes)) throw std::runtime_error(win_error("CreatePipe"));
     read.Reset(r);
     write.Reset(w);
 }

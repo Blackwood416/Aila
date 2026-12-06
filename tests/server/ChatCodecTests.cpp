@@ -1534,25 +1534,41 @@ void ToolOutputPolicyAndErrors() {
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call");
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::Length);
     }
-    // Unclosed <tool_call> fails on StopToken, but gracefully degrades to content + finish_reason="length" on Length.
+    // Unclosed <tool_call> fails on StopToken, and handles Length gracefully without 502:
+    // blocks that haven't streamed any tool_calls delta yet degrade cleanly to content, while
+    // XML blocks that already streamed <function=NAME> deltas converge with finish_reason="length".
     const std::vector<std::string> unclosedBlocks = {
+        "<tool_call><function=wea",
         "<tool_call><function=weather></function>",
         R"(<tool_call>{"name":"weather","arguments":{}})",
     };
     for (const auto& text : unclosedBlocks) {
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::StopToken);
+        const bool alreadyStreamedXml = (text == "<tool_call><function=weather></function>");
         for (bool streaming : {false, true}) {
             const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::Length);
             const auto parsed = Parse(run.completion.json);
-            Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
-                   parsed["choices"][0]["message"]["content"].asString() == text &&
-                   !parsed["choices"][0]["message"].isMember("tool_calls") &&
-                   !run.completion.warnings.empty(),
-                   "Unclosed <tool_call> on Length did not degrade cleanly to content");
-            if (streaming) {
+            if (streaming && alreadyStreamedXml) {
+                Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                       !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                       !run.completion.warnings.empty(),
+                       "Streamed unclosed XML <tool_call> on Length did not converge cleanly");
                 const auto view = Inspect(run.frames, true, true);
-                Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
-                       "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
+                Expect(view.finishReason == "length" && view.errors == 0 &&
+                       view.toolCalls.size() == 1 &&
+                       view.toolCalls[0]["function"]["name"].asString() == "weather",
+                       "Streamed unclosed XML <tool_call> on Length lost streamed delta or failed");
+            } else {
+                Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                       parsed["choices"][0]["message"]["content"].asString() == text &&
+                       !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                       !run.completion.warnings.empty(),
+                       "Unclosed <tool_call> on Length did not degrade cleanly to content");
+                if (streaming) {
+                    const auto view = Inspect(run.frames, true, true);
+                    Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
+                           "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
+                }
             }
         }
     }
@@ -2575,6 +2591,439 @@ void Batch2P1OpenAiCompatibilityAndHygiene(const Fixture& fixture) {
     }
 }
 
+void Batch3IncrementalXmlToolStreaming() {
+    auto makeWriteRequest = [](bool stream, aila::chat::ToolChoice choice = aila::chat::ToolChoice::Auto) {
+        auto prepared = OutputRequest(stream, true, false);
+        prepared.options.generation.maxNewTokens = 16384;
+        prepared.chatRequest.tool_choice = choice;
+        if (choice == aila::chat::ToolChoice::Function) {
+            prepared.chatRequest.tool_choice_function_name = "write_file";
+        }
+        aila::chat::ChatTool writeTool;
+        writeTool.name = "write_file";
+        writeTool.parameters_json = R"({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "line": {"type": "integer"},
+                "overwrite": {"type": "boolean"},
+                "meta": {"type": "object"}
+            }
+        })";
+        prepared.chatRequest.tools.push_back(std::move(writeTool));
+        aila::chat::ChatTool pingTool;
+        pingTool.name = "ping";
+        pingTool.parameters_json = R"({"type":"object","properties":{"count":{"type":"integer"}}})";
+        prepared.chatRequest.tools.push_back(std::move(pingTool));
+        return prepared;
+    };
+
+    // 1. True incremental SSE tool_calls deltas during PushToken() BEFORE </tool_call> closes.
+    {
+        const auto nonStreamPrep = makeWriteRequest(false);
+        const auto streamPrep = makeWriteRequest(true);
+        const std::vector<std::string> tokens = {
+            "<tool_call>\n",
+            "<function=write_file>",
+            "\n<parameter=path>\n",
+            "src/app.py\n",
+            "</parameter>\n",
+            "<parameter=content>\n",
+            "    def greet():\n",
+            "        # 代码🙂 \"quoted\" \\\\ </para",
+            "graph>\n",
+            "        return 42\r",
+            "\n\n",
+            "</parameter>\n",
+            "<parameter=line>\n",
+            "120\n",
+            "</parameter>\n",
+            "<parameter=overwrite>\n",
+            "true\n",
+            "</parameter>\n",
+            "<parameter=meta>\n",
+            "{\"k\":1}\n",
+            "</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        };
+        std::string fullXml;
+        for (const auto& t : tokens) fullXml += t;
+
+        const auto baseline = RunOutput(nonStreamPrep, fullXml, fullXml.size());
+        const auto baselineArgs = Parse(
+            Parse(baseline.completion.json)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].asString());
+
+        ChatOutput output(Identity(), streamPrep, 1024 * 1024);
+        auto frames = output.Begin();
+        size_t framesBeforeClose = 0;
+        bool sawInitialMeta = false;
+        bool sawMidStringDelta = false;
+        bool sawLineParamBeforeToolClose = false;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            auto stepFrames = output.PushToken(tokens[i]);
+            if (i + 1 < tokens.size()) {
+                framesBeforeClose += stepFrames.size();
+                for (const auto& f : stepFrames) {
+                    if (f.find("\"write_file\"") != std::string::npos && f.find("\"call_") != std::string::npos) {
+                        sawInitialMeta = true;
+                    }
+                    if (f.find("greet()") != std::string::npos) {
+                        sawMidStringDelta = true;
+                    }
+                    if (f.find("120") != std::string::npos) {
+                        sawLineParamBeforeToolClose = true;
+                    }
+                }
+            }
+            Append(frames, std::move(stepFrames));
+        }
+        const auto done = output.Finish(Summary(streamPrep, static_cast<uint64_t>(tokens.size())));
+        Append(frames, done.sseFrames);
+
+        Expect(!done.failed && done.httpStatus == 200, "Incremental XML tool stream failed: " + done.json);
+        Expect(framesBeforeClose >= 6, "Expected incremental SSE tool_calls deltas before </tool_call>");
+        Expect(sawInitialMeta, "Initial tool_calls metadata delta was not emitted when <function=...> closed");
+        Expect(sawMidStringDelta, "String parameter content did not stream incrementally before </parameter>");
+        Expect(sawLineParamBeforeToolClose, "Non-string parameter did not stream immediately when </parameter> closed");
+
+        const auto view = Inspect(frames, true, true);
+        Expect(view.toolCalls.size() == 1 && view.finishReason == "tool_calls" && view.errors == 0,
+               "Incremental XML SSE view mismatch");
+        const auto streamedArgs = Parse(view.toolCalls[0]["function"]["arguments"].asString());
+        Expect(streamedArgs == baselineArgs, "Incremental XML arguments differ from non-stream baseline");
+        Expect(streamedArgs["content"].asString() ==
+                   "    def greet():\n        # 代码🙂 \"quoted\" \\\\ </paragraph>\n        return 42\r\n",
+               "Incremental XML string content (newlines/UTF-8/escapes) mismatch");
+        Expect(streamedArgs["line"].asInt() == 120 && streamedArgs["overwrite"].asBool() &&
+                   streamedArgs["meta"]["k"].asInt() == 1,
+               "Incremental XML typed parameters mismatch");
+    }
+
+    // 2. Multi-KB write_file payload (~24 KiB) streams in bounded <=4 KiB arg deltas & <=16 KiB SSE frames.
+    {
+        std::string largeCode;
+        for (int i = 0; i < 600; ++i) {
+            largeCode += "    val_" + std::to_string(i) + " = \"代码🙂\\\\" + std::to_string(i) + "\"\n";
+        }
+        const std::string xml =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nbig.py\n</parameter>\n"
+            "<parameter=content>\n" + largeCode + "\n</parameter>\n</function>\n</tool_call>";
+
+        const auto baseline = RunOutput(makeWriteRequest(false), xml, xml.size());
+        const auto expectedArgs = Parse(
+            Parse(baseline.completion.json)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].asString());
+
+        const auto streamPrep = makeWriteRequest(true);
+        ChatOutput out(Identity(), streamPrep, 2 * 1024 * 1024);
+        auto frames = out.Begin();
+        size_t earlyToolFrames = 0;
+        const size_t bodyCutoff = xml.size() - 30; // well before </parameter></function></tool_call>
+        for (size_t off = 0; off < xml.size(); off += 19) {
+            auto step = out.PushToken(std::string_view(xml).substr(off, 19));
+            if (off + 19 < bodyCutoff) earlyToolFrames += step.size();
+            Append(frames, std::move(step));
+        }
+        const auto done = out.Finish(Summary(streamPrep, 500));
+        Append(frames, done.sseFrames);
+        Expect(!done.failed && done.httpStatus == 200, "Multi-KB XML tool call failed");
+        Expect(earlyToolFrames >= 5, "Multi-KB XML tool call did not emit bounded incremental deltas mid-body");
+        for (const auto& f : frames) {
+            Expect(f.size() <= 16384, "Incremental XML SSE frame exceeded 16 KiB limit");
+        }
+        const auto view = Inspect(frames, true, true);
+        Expect(Parse(view.toolCalls[0]["function"]["arguments"].asString()) == expectedArgs,
+               "Multi-KB incremental XML tool arguments mismatch");
+    }
+
+    // 3. Bookend newline edge cases (\n\n, \r\n split byte-by-byte, empty parameter, trailing \r before \n</parameter>).
+    {
+        const std::vector<std::pair<std::string, std::string>> edgeCases = {
+            {"<tool_call><function=write_file><parameter=content>\n</parameter></function></tool_call>", ""},
+            {"<tool_call><function=write_file><parameter=content>\n\n</parameter></function></tool_call>", ""},
+            {"<tool_call><function=write_file><parameter=content>\r\n</parameter></function></tool_call>", ""},
+            {"<tool_call><function=write_file><parameter=content></parameter></function></tool_call>", ""},
+            {"<tool_call><function=write_file><parameter=content>\nline1\r\n</parameter></function></tool_call>", "line1"},
+            {"<tool_call><function=write_file><parameter=content>\nline1\r\n\r\n</parameter></function></tool_call>", "line1\r\n"},
+            {"<tool_call><function=write_file><parameter=content>\n\n\n</parameter></function></tool_call>", "\n"},
+        };
+        for (const auto& [xml, expectedVal] : edgeCases) {
+            for (size_t chunk : {size_t(1), size_t(3), xml.size()}) {
+                const auto run = RunOutput(makeWriteRequest(true), xml, chunk);
+                const auto view = Inspect(run.frames, true, true);
+                const auto args = Parse(view.toolCalls[0]["function"]["arguments"].asString());
+                Expect(args["content"].isString() && args["content"].asString() == expectedVal,
+                       "Bookend newline edge case mismatch for chunk=" + std::to_string(chunk));
+            }
+        }
+    }
+
+    // 4. EndReason::Length truncation BEFORE vs AFTER initial tool_calls delta, and EndReason::StopToken errors.
+    {
+        // 4a. Truncated BEFORE <function=NAME> closes -> ContentDelta + warning + finish_reason="length".
+        for (const std::string prefix : {"<tool_call>", "<tool_call>\n<function=write_f"}) {
+            const auto prep = makeWriteRequest(true);
+            const auto run = RunOutput(prep, prefix, 3, wire::EndReason::Length);
+            const auto parsed = Parse(run.completion.json);
+            const auto view = Inspect(run.frames, true, true);
+            Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                   parsed["choices"][0]["message"]["content"].asString() == prefix &&
+                   !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                   view.content == prefix && view.toolCalls.empty() && view.finishReason == "length" &&
+                   view.errors == 0 && !run.completion.warnings.empty(),
+                   "Length truncation before <function=NAME> did not degrade cleanly to content");
+        }
+
+        // 4b. Truncated AFTER initial tool_calls delta -> NO 502! Warning + finish_reason="length" (even with required!).
+        const std::vector<std::string> midStreamTruncations = {
+            "<tool_call>\n<function=write_file>",
+            "<tool_call>\n<function=write_file>\n<parameter=content>\nhello world\n",
+            "<tool_call>\n<function=write_file>\n<parameter=content>\nhello</para",
+            "<tool_call>\n<function=write_file>\n<parameter=line>\n42",
+            "<tool_call>\n<function=write_file>\n<parameter=content>ok</parameter></tool",
+            "<tool_call>\n<function=write_file>\n<parameter=content>ok</parameter>\n</function>\n</tool"
+        };
+        for (const auto choice : {aila::chat::ToolChoice::Auto, aila::chat::ToolChoice::Required}) {
+            for (const auto& text : midStreamTruncations) {
+                const auto prep = makeWriteRequest(true, choice);
+                const auto run = RunOutput(prep, text, 5, wire::EndReason::Length);
+                const auto parsed = Parse(run.completion.json);
+                const auto view = Inspect(run.frames, true, true);
+                Expect(!run.completion.failed && run.completion.httpStatus == 200,
+                       "Mid-stream XML Length truncation crashed: " + run.completion.json);
+                Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
+                       !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                       !run.completion.warnings.empty(),
+                       "Mid-stream XML Length truncation lost finish_reason/warning");
+                Expect(view.finishReason == "length" && view.done == 1 && view.errors == 0 &&
+                       view.toolCalls.size() == 1 &&
+                       view.toolCalls[0]["function"]["name"].asString() == "write_file",
+                       "Mid-stream XML Length truncation broke SSE stream convergence");
+            }
+        }
+
+        // 4c. StopToken mid-unclosed <tool_call> MUST still fail strictly with 502 invalid_tool_call.
+        for (const auto& text : midStreamTruncations) {
+            ExpectToolFailure(makeWriteRequest(true), text, "invalid_tool_call", wire::EndReason::StopToken);
+        }
+    }
+
+    // 5. Validation, duplicate keys, extra trailing text, 4 MiB cap, and output quota in incremental XML mode.
+    {
+        ExpectToolFailure(makeWriteRequest(true),
+                          "<tool_call><function=unknown><parameter=x>1</parameter></function></tool_call>",
+                          "invalid_tool_call");
+        ExpectToolFailure(makeWriteRequest(true, aila::chat::ToolChoice::Function),
+                          "<tool_call><function=ping><parameter=count>1</parameter></function></tool_call>",
+                          "tool_choice_violation");
+        ExpectToolFailure(makeWriteRequest(true),
+                          "<tool_call><function=write_file><parameter=content>a</parameter><parameter=content>b</parameter></function></tool_call>",
+                          "invalid_tool_call");
+        ExpectToolFailure(makeWriteRequest(true),
+                          "<tool_call><function=write_file><parameter=content>a</parameter></function>extra</tool_call>",
+                          "invalid_tool_call");
+
+        auto noParallel = makeWriteRequest(true);
+        noParallel.parallelToolCalls = false;
+        ExpectToolFailure(noParallel,
+                          "<tool_call><function=ping></function></tool_call><tool_call><function=ping></function></tool_call>",
+                          "tool_choice_violation");
+
+        // > 4 MiB argument limit in incremental XML streaming.
+        const std::string hugeXml = "<tool_call><function=write_file><parameter=content>" +
+            std::string(4 * 1024 * 1024, 'x') + "</parameter></function></tool_call>";
+        ChatOutput hugeOut(Identity(), makeWriteRequest(true), 16 * 1024 * 1024);
+        auto hugeFrames = hugeOut.Begin();
+        try { Append(hugeFrames, hugeOut.PushText(hugeXml)); }
+        catch (const ApiError& err) { Expect(err.code == "invalid_tool_call", "Expected invalid_tool_call for >4MiB XML args"); }
+        const auto hugeDone = hugeOut.Finish(Summary(makeWriteRequest(true)));
+        Append(hugeFrames, hugeDone.sseFrames);
+        CheckFailure(hugeDone, hugeFrames, "invalid_tool_call", 502, true, true);
+
+        // Small output quota (4096 bytes) during incremental XML streaming.
+        const std::string quotaXml = "<tool_call><function=write_file><parameter=content>" +
+            std::string(3000, 'y') + "</parameter></function></tool_call>";
+        ChatOutput quotaOut(Identity(), makeWriteRequest(true), 4096);
+        auto quotaFrames = quotaOut.Begin();
+        ExpectError([&] { quotaOut.PushText(quotaXml); }, 502, "output_limit_exceeded");
+        const auto quotaDone = quotaOut.Finish(Summary(makeWriteRequest(true)));
+        Append(quotaFrames, quotaDone.sseFrames);
+        CheckFailure(quotaDone, quotaFrames, "output_limit_exceeded", 502, true, true);
+        Expect(FrameBytes(quotaFrames) <= 4096, "Incremental XML quota failure exceeded reserved error budget");
+    }
+
+    // 6. Parallel calls + stop sequences + JSON/legacy XML fallback parity.
+    {
+        auto prep = makeWriteRequest(true);
+        prep.stopSequences = {"STOP"};
+        const std::string mixed =
+            "<think>plan</think>Before S"
+            "<tool_call><function=write_file><parameter=path>a.txt</parameter><parameter=content>hi</parameter></function></tool_call>"
+            " middle "
+            "<tool_call>{\"name\":\"ping\",\"arguments\":{\"count\":7}}</tool_call>"
+            " after";
+        const auto run = RunOutput(prep, mixed, 4);
+        const auto view = Inspect(run.frames, true, true);
+        Expect(view.reasoning == "plan" && view.content == "Before S middle  after" &&
+               view.toolCalls.size() == 2 &&
+               view.toolCalls[0]["function"]["name"].asString() == "write_file" &&
+               view.toolCalls[1]["function"]["name"].asString() == "ping" &&
+               Parse(view.toolCalls[0]["function"]["arguments"].asString()) == Parse(R"({"path":"a.txt","content":"hi"})") &&
+               Parse(view.toolCalls[1]["function"]["arguments"].asString()) == Parse(R"({"count":7})"),
+               "Mixed incremental XML + JSON parallel tool calls with stopMatcher mismatch");
+    }
+}
+
+void Batch3AutoThinkingBudgetReserve(const Fixture& fixture) {
+    struct EnvRestore {
+        ~EnvRestore() { _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", ""); }
+    } envRestore;
+    _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "");
+
+    auto longSettings = fixture.settings;
+    longSettings.maxContextTokens = 131072;
+    longSettings.maxPromptTokens = 131072;
+    longSettings.maxNewTokens = 16384;
+
+    // 1. max_tokens=16384 + reasoning_effort="xhigh" -> 12288 thinking + 4096 answer room.
+    {
+        auto body = Request();
+        body["max_tokens"] = 16384;
+        body["reasoning_effort"] = "xhigh";
+        const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
+        Expect(prep.autoThinkingReserve && prep.options.thinkingBudget.has_value() &&
+               prep.options.thinkingBudget->maxTokens == 12288u &&
+               prep.options.thinkingBudget->openTokenId == 259 &&
+               prep.options.thinkingBudget->closeTokenId == 260,
+               "Auto reserve mismatch for max_tokens=16384 with reasoning_effort=xhigh");
+    }
+
+    // 2. max_tokens=16384 + enable_thinking=true -> 12288.
+    {
+        auto body = Request();
+        body["max_tokens"] = 16384;
+        body["enable_thinking"] = true;
+        const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
+        Expect(prep.autoThinkingReserve && prep.options.thinkingBudget &&
+               prep.options.thinkingBudget->maxTokens == 12288u,
+               "Auto reserve mismatch for enable_thinking=true");
+    }
+
+    // 3. Clamp boundaries: max_tokens=4096 -> reserve=1024 (3072); max_tokens=65536 -> reserve=8192 (57344).
+    {
+        auto bigSettings = longSettings;
+        bigSettings.maxNewTokens = 65536;
+        auto b4k = Request();
+        b4k["max_tokens"] = 4096;
+        b4k["enable_thinking"] = true;
+        const auto p4k = PrepareChat(Serialize(b4k), fixture.tokenizer, bigSettings);
+        Expect(p4k.options.thinkingBudget && p4k.options.thinkingBudget->maxTokens == 3072u,
+               "Auto reserve clamp min 1024 failed at max_tokens=4096");
+
+        auto b64k = Request();
+        b64k["max_tokens"] = 65536;
+        b64k["enable_thinking"] = true;
+        const auto p64k = PrepareChat(Serialize(b64k), fixture.tokenizer, bigSettings);
+        Expect(p64k.options.thinkingBudget && p64k.options.thinkingBudget->maxTokens == 57344u,
+               "Auto reserve clamp max 8192 failed at max_tokens=65536");
+    }
+
+    // 4. Omitted max_tokens (autoMaxNewTokens) adapts to settings.maxNewTokens=16384 and triggers reserve.
+    {
+        auto body = Request();
+        body["reasoning_effort"] = "high";
+        const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
+        Expect(prep.autoMaxNewTokens && prep.autoThinkingReserve &&
+               prep.options.thinkingBudget && prep.options.thinkingBudget->maxTokens == 12288u,
+               "Auto reserve did not engage for autoMaxNewTokens >= 4096");
+    }
+
+    // 5. Stays OFF for max_tokens < 4096 (e.g. 1024 or 4095) and when thinking is off.
+    {
+        auto b1k = Request();
+        b1k["max_tokens"] = 1024;
+        b1k["reasoning_effort"] = "xhigh";
+        const auto p1k = PrepareChat(Serialize(b1k), fixture.tokenizer, longSettings);
+        Expect(!p1k.autoThinkingReserve && !p1k.options.thinkingBudget.has_value(),
+               "Auto reserve unexpectedly engaged for max_tokens=1024");
+
+        auto b4095 = Request();
+        b4095["max_tokens"] = 4095;
+        b4095["enable_thinking"] = true;
+        const auto p4095 = PrepareChat(Serialize(b4095), fixture.tokenizer, longSettings);
+        Expect(!p4095.autoThinkingReserve && !p4095.options.thinkingBudget.has_value(),
+               "Auto reserve unexpectedly engaged for max_tokens=4095");
+
+        auto bOff = Request();
+        bOff["max_tokens"] = 16384;
+        bOff["reasoning_effort"] = "off";
+        const auto pOff = PrepareChat(Serialize(bOff), fixture.tokenizer, longSettings);
+        Expect(!pOff.autoThinkingReserve && !pOff.options.thinkingBudget.has_value(),
+               "Auto reserve unexpectedly engaged when thinking is off");
+    }
+
+    // 6. Explicit thinking_budget=-1 (unlimited) or thinking_budget=1000 overrides auto reserve.
+    {
+        auto bUnlim = Request();
+        bUnlim["max_tokens"] = 16384;
+        bUnlim["reasoning_effort"] = "xhigh";
+        bUnlim["thinking_budget"] = -1;
+        const auto pUnlim = PrepareChat(Serialize(bUnlim), fixture.tokenizer, longSettings);
+        Expect(!pUnlim.autoThinkingReserve && !pUnlim.options.thinkingBudget.has_value(),
+               "Explicit thinking_budget=-1 did not override auto reserve");
+
+        auto bExplicit = Request();
+        bExplicit["max_tokens"] = 16384;
+        bExplicit["reasoning_effort"] = "xhigh";
+        bExplicit["thinking_budget"] = 1000;
+        const auto pExplicit = PrepareChat(Serialize(bExplicit), fixture.tokenizer, longSettings);
+        Expect(!pExplicit.autoThinkingReserve && pExplicit.options.thinkingBudget &&
+               pExplicit.options.thinkingBudget->maxTokens == 1000u,
+               "Explicit thinking_budget=1000 did not override auto reserve");
+    }
+
+    // 7. AILA_SERVER_AUTO_THINKING_RESERVE=0 disables auto reserve.
+    {
+        _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "0");
+        auto body = Request();
+        body["max_tokens"] = 16384;
+        body["reasoning_effort"] = "xhigh";
+        const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
+        Expect(!prep.autoThinkingReserve && !prep.options.thinkingBudget.has_value(),
+               "AILA_SERVER_AUTO_THINKING_RESERVE=0 did not disable auto reserve");
+        _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "1");
+    }
+
+    // 8. Tokenizer without <think>/</think> special tokens skips auto reserve cleanly without 400.
+    {
+        TempDirectory noThinkDir;
+        WriteTokenizer(noThinkDir.path / "tok", TrustedTemplate());
+        Json::Value tokJson(Json::objectValue);
+        tokJson["added_tokens"] = Json::arrayValue;
+        const std::vector<std::pair<const char*, int>> baseTokens = {
+            {"<|im_start|>", 256}, {"<|im_end|>", 257}, {"<|endoftext|>", 258}
+        };
+        for (const auto& [name, id] : baseTokens) {
+            Json::Value t(Json::objectValue);
+            t["content"] = name;
+            t["id"] = id;
+            t["special"] = true;
+            tokJson["added_tokens"].append(std::move(t));
+        }
+        Write(noThinkDir.path / "tok" / "tokenizer.json", Serialize(tokJson));
+        Tokenizer noThinkTok;
+        Expect(noThinkTok.load((noThinkDir.path / "tok").string()), "Failed loading no-think tokenizer");
+
+        auto body = Request();
+        body["max_tokens"] = 16384;
+        body["enable_thinking"] = true;
+        const auto prep = PrepareChat(Serialize(body), noThinkTok, longSettings);
+        Expect(!prep.autoThinkingReserve && !prep.options.thinkingBudget.has_value(),
+               "Missing <think>/</think> tokens should gracefully skip auto reserve");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2623,7 +3072,9 @@ int main() {
             {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }},
             {"diffusion gemma multimodal prepare and messages json", DiffusionChatPrepareAndMessagesJson},
             {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes},
-            {"batch 2 P1 OpenAI compatibility, stop sequences, MCP tools, cache hygiene and reasoning_tokens", [&] { Batch2P1OpenAiCompatibilityAndHygiene(fixture); }}
+            {"batch 2 P1 OpenAI compatibility, stop sequences, MCP tools, cache hygiene and reasoning_tokens", [&] { Batch2P1OpenAiCompatibilityAndHygiene(fixture); }},
+            {"batch 3 B3-1 incremental XML tool streaming and truncation safety", Batch3IncrementalXmlToolStreaming},
+            {"batch 3 B3-3 automatic answer-room thinking budget reserve", [&] { Batch3AutoThinkingBudgetReserve(fixture); }}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

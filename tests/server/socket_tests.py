@@ -41,7 +41,7 @@ COMMON_CASES = (
 )
 FAKE_CASES = (
     "slow_reader_resume_and_peer", "slow_reader_stall_cleanup", "admission_429_and_slot_reuse",
-    "worker_fault_error_terminal",
+    "prefix_cache_lru", "worker_fault_error_terminal",
 )
 OUTPUT_LIMIT = 1048576
 STREAM_LIMIT = 65536
@@ -1375,6 +1375,59 @@ class Runner:
                 client.close()
             self.idle()
 
+    def prefix_cache_lru(self):
+        # Hold 4 streams concurrently so all 4 sessions are created and released into
+        # cachedSessions in deterministic order [P0, P1, P2, P3].
+        def unique_prompt(tag, fill):
+            return f"LRUCACHE_{tag}_" + (fill * 28)
+
+        prompts = [unique_prompt(i, chr(ord("a") + i)) for i in range(5)]
+        streams = []
+        try:
+            for i in range(4):
+                client = self.stream(f"lru_fill_{i}",
+                                     self.chat(prompts[i], LONG_FAKE_TOKENS, stream=True),
+                                     receive_buffer=SLOW_RECEIVE_BUFFER)
+                client.first_role()
+                streams.append(client)
+            self.wait_health(lambda item: item["active_requests"] == 4, timeout=4.0,
+                             description="four concurrent sessions for LRU cache fill")
+            for idx, client in enumerate(streams):
+                stats = client.complete()
+                self.remember_id(stats["id"])
+                client.close()
+                self.wait_health(lambda item, n=idx + 1: item["prefix_cache"]["idle_sessions"] >= n,
+                                 timeout=4.0, description=f"cached session {idx + 1}")
+        finally:
+            for client in streams:
+                client.close()
+        self.idle()
+
+        health_after_fill = self.health()
+        check(health_after_fill["prefix_cache"]["idle_sessions"] == 4,
+              f"Expected 4 idle cached sessions after fill, got {health_after_fill['prefix_cache']}")
+
+        # P4 shares only the template prefix with P0..P3 -> TakeSession must recycle P0 (LRU front).
+        self.completion("lru_fill_4", self.chat(prompts[4], 4, seed=104))
+        self.idle()
+
+        # P3 (kept) and P4 (just added) must retain their full prompt prefix cache hits.
+        _, stats_p3 = self.completion("lru_hit_p3", self.chat(prompts[3], 4, seed=103))
+        self.idle()
+        rec_p3 = self.wait_record(stats_p3["id"])
+        p3_prompt_tokens = stats_p3["usage"]["prompt_tokens"]
+        check(rec_p3["cached_prompt_tokens"] == p3_prompt_tokens - 1,
+              f"P3 lost its cached prefix after P4 recycled LRU slot: rec={rec_p3}, prompt_tokens={p3_prompt_tokens}")
+
+        _, stats_p4 = self.completion("lru_hit_p4", self.chat(prompts[4], 4, seed=104))
+        self.idle()
+        rec_p4 = self.wait_record(stats_p4["id"])
+        p4_prompt_tokens = stats_p4["usage"]["prompt_tokens"]
+        check(rec_p4["cached_prompt_tokens"] == p4_prompt_tokens - 1,
+              f"P4 lost its cached prefix: rec={rec_p4}, prompt_tokens={p4_prompt_tokens}")
+
+        return {"p3_cached": rec_p3["cached_prompt_tokens"], "p4_cached": rec_p4["cached_prompt_tokens"]}
+
     def shutdown(self):
         before = self.idle()
         maximum = LONG_FAKE_TOKENS if self.mode == "fake" else 128
@@ -1555,6 +1608,7 @@ def main():
                 ("slow_reader_resume_and_peer", runner.slow_resume),
                 ("slow_reader_stall_cleanup", runner.slow_stall),
                 ("admission_429_and_slot_reuse", runner.admission),
+                ("prefix_cache_lru", runner.prefix_cache_lru),
             ])
         else:
             result["not_applicable"] = [

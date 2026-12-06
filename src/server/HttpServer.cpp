@@ -568,11 +568,14 @@ public:
             size_t lcp = 0;
             while (lcp < limit && tokens[lcp] == prompt[lcp]) ++lcp;
             const bool exact = (lcp == tokens.size());
-            if (lcp > bestLcp || (lcp == bestLcp && exact && !bestExact)) {
+            if (lcp > bestLcp || (lcp > 0 && lcp == bestLcp && exact && !bestExact)) {
                 selected = i;
                 bestLcp = lcp;
                 bestExact = exact;
             }
+        }
+        if (bestLcp == 0) {
+            selected = 0;
         }
         if (prefix_diag_enabled()) {
             for (size_t i = 0; i < cachedSessions.size(); ++i) {
@@ -601,15 +604,34 @@ public:
     }
 
     void KeepSession(CachedSession value) {
-        std::lock_guard<std::mutex> lock(mutex);
-        const bool keep = options.reuseSessions && !stopping.load() &&
-                          cachedSessions.size() < options.maxSessions;
-        if (prefix_diag_enabled()) {
-            AILA_LOG_WARN("[PfxDiag] keep tokens=%zu idle_before=%zu max_sessions=%u stored=%d",
-                value.tokens.size(), cachedSessions.size(), options.maxSessions, keep ? 1 : 0);
+        std::vector<std::shared_ptr<host::InferenceSession>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const bool keep = options.reuseSessions && !stopping.load() && options.maxSessions > 0;
+            size_t evictedCount = 0;
+            if (keep) {
+                while (cachedSessions.size() >= options.maxSessions) {
+                    if (cachedSessions.front().session) {
+                        evicted.push_back(std::move(cachedSessions.front().session));
+                    }
+                    cachedSessions.erase(cachedSessions.begin());
+                    ++evictedCount;
+                }
+            }
+            if (prefix_diag_enabled()) {
+                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
+                    value.tokens.size(), cachedSessions.size() + evictedCount, options.maxSessions,
+                    evictedCount, keep ? 1 : 0);
+            }
+            if (keep) {
+                cachedSessions.push_back(std::move(value));
+            } else if (value.session) {
+                evicted.push_back(std::move(value.session));
+            }
         }
-        if (keep)
-            cachedSessions.push_back(std::move(value));
+        for (auto& session : evicted) {
+            if (session) session->Release();
+        }
     }
 
     void ObserveCache(const RequestRun* run, uint64_t count) {

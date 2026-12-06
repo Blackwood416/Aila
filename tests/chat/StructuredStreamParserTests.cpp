@@ -166,6 +166,163 @@ void run_structured_stream_parser_tests() {
         AILA_CHAT_EXPECT_TRUE(events[1].type == StructuredStreamEventType::ToolCallDelta);
         AILA_CHAT_EXPECT_EQ(events[1].tool_name, std::string("ping"));
     }
+
+    // B3-2: Fenced code block (``` / ~~~) and quoted </think> protection in State::Reasoning.
+    {
+        // 1. </think> inside a ```html fenced code block stays in ReasoningDelta,
+        //    followed by real </think> transitioning to ContentDelta (across 1-byte and full chunks).
+        const std::string fencedText =
+            "<think>"
+            "Example:\n"
+            "```html\n"
+            "</think>\n"
+            "```\n"
+            "Done."
+            "</think>"
+            "Final answer";
+        for (size_t step : {size_t(1), size_t(3), size_t(7), fencedText.size()}) {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            for (size_t off = 0; off < fencedText.size(); off += step) {
+                parser.push(fencedText.substr(off, step), events);
+            }
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("Example:\n```html\n</think>\n```\nDone."));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Final answer"));
+            AILA_CHAT_EXPECT_TRUE(!parser.in_reasoning());
+        }
+
+        // Also verify newline-padded <think>\n...\n</think>\n in standard tag-aligned chunks.
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            parser.push("<think>\n```html\n</think>\n```\nDone.\n</think>\nFinal answer", events);
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("```html\n</think>\n```\nDone."));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Final answer"));
+        }
+
+        // 2. Tilde fence (~~~), indented fence, and 4-backtick fence containing 3-backtick inner fence.
+        const std::string nestedFence =
+            "<think>"
+            "~~~~markdown\n"
+            "```\n"
+            "</think>\n"
+            "```\n"
+            "~~~~\n"
+            "   ~~~\r\n"
+            "</think>\r\n"
+            "   ~~~\r\n"
+            "Done."
+            "</think>"
+            "Visible";
+        for (size_t step : {size_t(1), size_t(5), nestedFence.size()}) {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            for (size_t off = 0; off < nestedFence.size(); off += step) {
+                parser.push(nestedFence.substr(off, step), events);
+            }
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("~~~~markdown\n```\n</think>\n```\n~~~~\n   ~~~\r\n</think>\r\n   ~~~\r\nDone."));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Visible"));
+        }
+
+        // 3. Inline ```</think>``` on one line must NOT open a permanent fence.
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            parser.push("<think>\n```</think>``` is inline.\n</think>\nAfter", events);
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("```</think>``` is inline."));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("After"));
+        }
+
+        // 4. Inline quoted </think> (`</think>`, "</think>", '</think>') across arbitrary chunk splits.
+        const std::string quotedText =
+            "<think>"
+            "Mention `</think>`, \"</think>\", and '</think>' safely."
+            "</think>"
+            "Out";
+        for (size_t step : {size_t(1), size_t(2), size_t(4), quotedText.size()}) {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            for (size_t off = 0; off < quotedText.size(); off += step) {
+                parser.push(quotedText.substr(off, step), events);
+            }
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("Mention `</think>`, \"</think>\", and '</think>' safely."));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Out"));
+        }
+
+        // 5. Explicit chunk boundary right before/after quoted </think>.
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            parser.push("<think>\nUse `", events);
+            parser.push("</think>", events);
+            AILA_CHAT_EXPECT_TRUE(parser.in_reasoning());
+            parser.push("` to finish\n</think>\nAnswer", events);
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("Use `</think>` to finish"));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Answer"));
+        }
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            parser.push("<think>\nUse \"</think>", events);
+            AILA_CHAT_EXPECT_TRUE(parser.in_reasoning());
+            parser.push("\" next\n</think>\nAnswer", events);
+            parser.finish(events);
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("Use \"</think>\" next"));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("Answer"));
+        }
+
+        // 6. A closing sentence quote immediately before </think> MUST still exit reasoning.
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            parser.push("<think>\nHe said \"Reply only.\"", events);
+            parser.push("</think>", events);
+            AILA_CHAT_EXPECT_TRUE(parser.in_reasoning());
+            parser.push("\n42", events);
+            parser.finish(events);
+            AILA_CHAT_EXPECT_TRUE(!parser.in_reasoning());
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ReasoningDelta),
+                std::string("He said \"Reply only.\""));
+            AILA_CHAT_EXPECT_EQ(
+                collect_text(events, StructuredStreamEventType::ContentDelta),
+                std::string("42"));
+        }
+    }
 }
 
 } // namespace aila::chat::test

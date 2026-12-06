@@ -67,6 +67,8 @@ struct PreparedChat {
     // True when the caller omitted both max_tokens and max_completion_tokens so
     // the generation limit adapts to remaining context once prompt length is known.
     bool autoMaxNewTokens = false;
+    // True when B3-3 auto answer-room thinking reserve populated options.thinkingBudget.
+    bool autoThinkingReserve = false;
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
 };
 

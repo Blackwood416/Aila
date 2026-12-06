@@ -571,6 +571,40 @@ std::string Trim(std::string_view text) {
     return std::string(text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
 }
 
+size_t LongestSuffixMatchingPrefix(std::string_view value, std::string_view marker) {
+    if (marker.size() <= 1) return 0;
+    const size_t maxLen = std::min(value.size(), marker.size() - 1);
+    for (size_t len = maxLen; len > 0; --len) {
+        if (value.compare(value.size() - len, len, marker.data(), len) == 0) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+std::optional<wire::ThinkingBudgetOptions> BuildThinkingBudget(
+    uint32_t maxTokens,
+    bool promptOpensThink,
+    const Tokenizer& tokenizer,
+    const std::vector<int32_t>& stopTokenIds) {
+    wire::ThinkingBudgetOptions budget;
+    budget.maxTokens = maxTokens;
+    budget.openTokenId = tokenizer.special_token_id("<think>");
+    budget.closeTokenId = tokenizer.special_token_id("</think>");
+    budget.promptOpensThink = promptOpensThink;
+    if (budget.openTokenId < 0 || budget.closeTokenId < 0) {
+        return std::nullopt;
+    }
+    budget.closeTokenIds.push_back(budget.closeTokenId);
+    const auto suffix = tokenizer.encode("\n\n");
+    budget.closeTokenIds.insert(budget.closeTokenIds.end(), suffix.begin(), suffix.end());
+    if (aila::generation::ValidateThinkingBudget(budget, static_cast<uint32_t>(tokenizer.vocab_size()),
+                                                 stopTokenIds) != nullptr) {
+        return std::nullopt;
+    }
+    return budget;
+}
+
 chat::ChatToolCall ParseToolEvent(
     const chat::StructuredStreamEvent& event,
     const std::string& requestId,
@@ -828,6 +862,7 @@ struct ParsedChatCore {
     std::string sentinelPrefix;
     std::optional<uint32_t> thinkingBudget;
     const char* budgetField = nullptr;
+    bool thinking = false;
     bool hasTools = false;
     bool hasToolChoice = false;
     bool hasParallelToolCalls = false;
@@ -1004,6 +1039,7 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         thinking = !effortIsOff;
     }
     if (core.thinkingBudget && *core.thinkingBudget == 0) thinking = false;
+    core.thinking = thinking;
 
     if (!core.extracted.images.empty()) {
         core.sentinelPrefix = "<<AILA_VISION_IMG_";
@@ -1273,19 +1309,24 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     }
     if (prepared.options.stopTokenIds.empty()) throw ApiError(500, "tokenizer_failed", "Model tokenizer has no valid EOS token");
     if (thinkingBudget) {
-        wire::ThinkingBudgetOptions budget;
-        budget.maxTokens = *thinkingBudget;
-        budget.openTokenId = tokenizer.special_token_id("<think>");
-        budget.closeTokenId = tokenizer.special_token_id("</think>");
-        budget.promptOpensThink = prepared.startsInReasoning;
-        budget.closeTokenIds.push_back(budget.closeTokenId);
-        const auto suffix = tokenizer.encode("\n\n");
-        budget.closeTokenIds.insert(budget.closeTokenIds.end(), suffix.begin(), suffix.end());
-        if (aila::generation::ValidateThinkingBudget(budget, static_cast<uint32_t>(tokenizer.vocab_size()),
-                                                    prepared.options.stopTokenIds)) {
-            throw ApiError(400, "unsupported_thinking_budget", "Model tokenizer cannot encode the required thinking markers", budgetField);
+        auto built = BuildThinkingBudget(*thinkingBudget, prepared.startsInReasoning, tokenizer,
+                                         prepared.options.stopTokenIds);
+        if (!built) {
+            throw ApiError(400, "unsupported_thinking_budget",
+                           "Model tokenizer cannot encode the required thinking markers", budgetField);
         }
-        prepared.options.thinkingBudget = std::move(budget);
+        prepared.options.thinkingBudget = std::move(*built);
+    } else if (!core.budgetField && core.thinking && generation.maxNewTokens >= 4096 &&
+               aila::env::read_int_raw("AILA_SERVER_AUTO_THINKING_RESERVE", 1) != 0) {
+        const uint32_t reserve = std::clamp<uint32_t>(generation.maxNewTokens / 4, 1024u, 8192u);
+        auto built = BuildThinkingBudget(generation.maxNewTokens - reserve, prepared.startsInReasoning,
+                                         tokenizer, prepared.options.stopTokenIds);
+        if (built) {
+            prepared.options.thinkingBudget = std::move(*built);
+            prepared.chatRequest.generation_config.thinking_budget_tokens =
+                static_cast<int>(prepared.options.thinkingBudget->maxTokens);
+            prepared.autoThinkingReserve = true;
+        }
     }
     prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
     return prepared;
@@ -1330,6 +1371,19 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         }
         const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
         prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+        if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
+            const uint32_t maxNew = prepared.options.generation.maxNewTokens;
+            if (maxNew < 4096) {
+                prepared.options.thinkingBudget.reset();
+                prepared.chatRequest.generation_config.thinking_budget_tokens = -1;
+                prepared.autoThinkingReserve = false;
+            } else {
+                const uint32_t reserve = std::clamp<uint32_t>(maxNew / 4, 1024u, 8192u);
+                prepared.options.thinkingBudget->maxTokens = maxNew - reserve;
+                prepared.chatRequest.generation_config.thinking_budget_tokens =
+                    static_cast<int>(prepared.options.thinkingBudget->maxTokens);
+            }
+        }
     } else if (ids.size() > settings.maxContextTokens ||
         prepared.options.generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
         throw ApiError(400, "context_length_exceeded",
@@ -1359,6 +1413,60 @@ std::string DecodeChatToken(const Tokenizer& tokenizer, const PreparedChat& prep
 }
 
 struct ChatOutput::State {
+    struct IncrementalToolState {
+        enum class Mode {
+            Inactive,
+            Undecided,
+            XmlStreaming,
+            BufferedFallback
+        };
+        enum class XmlState {
+            BetweenParams,
+            ParamName,
+            StringParamLeadingNewline,
+            StringParamBody,
+            BufferedParamBody,
+            AfterFunction
+        };
+
+        Mode mode = Mode::Inactive;
+        XmlState xmlState = XmlState::BetweenParams;
+        std::string rawBlock;
+        std::string buf;
+        size_t paramScanOffset = 0;
+
+        Json::ArrayIndex callIndex = 0;
+        std::string callId;
+        std::string funcName;
+        const std::unordered_set<std::string>* stringParams = nullptr;
+        std::unordered_set<std::string> seenParams;
+        std::string pendingParamName;
+        bool firstParam = true;
+        std::string accumulatedArgs;
+        std::string pendingArgDelta;
+        bool emittedInitialDelta = false;
+
+        bool Active() const noexcept { return mode != Mode::Inactive; }
+
+        void Reset() {
+            mode = Mode::Inactive;
+            xmlState = XmlState::BetweenParams;
+            rawBlock.clear();
+            buf.clear();
+            paramScanOffset = 0;
+            callIndex = 0;
+            callId.clear();
+            funcName.clear();
+            stringParams = nullptr;
+            seenParams.clear();
+            pendingParamName.clear();
+            firstParam = true;
+            accumulatedArgs.clear();
+            pendingArgDelta.clear();
+            emittedInitialDelta = false;
+        }
+    };
+
     ChatIdentity identity;
     bool stream;
     bool includeUsage;
@@ -1381,6 +1489,7 @@ struct ChatOutput::State {
     std::unordered_set<std::string> allowedTools;
     std::unordered_map<std::string, std::unordered_set<std::string>> toolStringParams;
     Json::Value toolCalls{Json::arrayValue};
+    IncrementalToolState activeTool;
     std::optional<ApiError> failure;
     chat::StructuredStreamParser parser;
     StopMatcher stopMatcher;
@@ -1507,15 +1616,439 @@ struct ChatOutput::State {
         text.clear();
     }
 
-    void AddTool(const chat::StructuredStreamEvent& event, std::vector<std::string>& frames) {
-        const auto call = ParseToolEvent(event, identity.id, toolStringParams);
-        if (!declaredTools.count(call.function.name)) throw ApiError(502, "invalid_tool_call", "Model called a function that was not declared in tools");
-        if ((!allowedTools.empty() && !allowedTools.count(call.function.name)) ||
-            (!forcedFunction.empty() && call.function.name != forcedFunction) ||
+    void FlushContentBeforeToolCall(std::string& deltaText,
+                                    std::string& deltaField,
+                                    std::vector<std::string>& frames) {
+        const std::string tail = stopMatcher.Flush();
+        if (!tail.empty()) {
+            if (!deltaText.empty() && deltaField != "content") FlushDelta(deltaText, deltaField, frames);
+            deltaField = "content";
+            deltaText += tail;
+            content += tail;
+        }
+        FlushDelta(deltaText, deltaField, frames);
+    }
+
+    void ValidateToolCallName(const std::string& name) const {
+        try {
+            Identifier(Json::Value(name), "name");
+        } catch (const ApiError& error) {
+            throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: " + SafeDiagnostic(error.what(), 256));
+        }
+        if (!declaredTools.count(name)) {
+            throw ApiError(502, "invalid_tool_call", "Model called a function that was not declared in tools");
+        }
+        if ((!allowedTools.empty() && !allowedTools.count(name)) ||
+            (!forcedFunction.empty() && name != forcedFunction) ||
             (!parallelToolCalls && !toolCalls.empty())) {
             throw ApiError(502, "tool_choice_violation", "Model output violates tool_choice or parallel_tool_calls");
         }
-        if (toolCalls.size() >= kMaxTools) throw ApiError(502, "tool_call_limit_exceeded", "Model returned more than 512 function calls");
+        if (toolCalls.size() >= kMaxTools) {
+            throw ApiError(502, "tool_call_limit_exceeded", "Model returned more than 512 function calls");
+        }
+    }
+
+    void FlushToolArgDeltas(std::vector<std::string>& frames) {
+        if (!stream || activeTool.pendingArgDelta.empty()) return;
+        const auto& pending = activeTool.pendingArgDelta;
+        for (size_t offset = 0; offset < pending.size();) {
+            size_t end = offset;
+            while (end < pending.size()) {
+                const int length = ScalarLength(pending, end);
+                if (length <= 0) break;
+                const size_t step = static_cast<size_t>(length);
+                if (end > offset && end + step - offset > kToolArgumentDeltaBytes) break;
+                if (end == offset && step > kToolArgumentDeltaBytes) break;
+                end += step;
+            }
+            if (end == offset) {
+                end = std::min(pending.size(), offset + kToolArgumentDeltaBytes);
+            }
+            Json::Value deltaCall(Json::objectValue);
+            deltaCall["index"] = activeTool.callIndex;
+            if (!activeTool.emittedInitialDelta) {
+                deltaCall["id"] = activeTool.callId;
+                deltaCall["type"] = "function";
+                deltaCall["function"]["name"] = activeTool.funcName;
+                activeTool.emittedInitialDelta = true;
+            }
+            deltaCall["function"]["arguments"] = pending.substr(offset, end - offset);
+            Json::Value delta(Json::objectValue);
+            delta["tool_calls"].append(std::move(deltaCall));
+            AddDelta(delta, frames);
+            offset = end;
+        }
+        activeTool.pendingArgDelta.clear();
+    }
+
+    void QueueToolArgBytes(std::string_view bytes, std::vector<std::string>& frames) {
+        if (bytes.size() > kMaxToolArgumentBytes - activeTool.accumulatedArgs.size()) {
+            throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Function arguments exceed the 4 MiB limit");
+        }
+        activeTool.accumulatedArgs.append(bytes.data(), bytes.size());
+        if (stream) {
+            activeTool.pendingArgDelta.append(bytes.data(), bytes.size());
+            if (activeTool.pendingArgDelta.size() >= kToolArgumentDeltaBytes) {
+                FlushToolArgDeltas(frames);
+            }
+        }
+    }
+
+    void EmitBufferedToolBlock(std::string&& rawBlock,
+                               std::string& deltaText,
+                               std::string& deltaField,
+                               std::vector<std::string>& frames) {
+        chat::StructuredStreamEvent syntheticEvent;
+        syntheticEvent.type = chat::StructuredStreamEventType::ToolCallDelta;
+        syntheticEvent.text = std::move(rawBlock);
+        constexpr std::string_view kOpen = "<tool_call>", kClose = "</tool_call>";
+        if (syntheticEvent.text.size() >= kOpen.size() + kClose.size() &&
+            syntheticEvent.text.compare(0, kOpen.size(), kOpen) == 0 &&
+            syntheticEvent.text.compare(syntheticEvent.text.size() - kClose.size(), kClose.size(), kClose) == 0) {
+            const auto inner = Trim(std::string_view(syntheticEvent.text).substr(
+                kOpen.size(), syntheticEvent.text.size() - kOpen.size() - kClose.size()));
+            chat::ChatToolCall parsedCall;
+            if (!inner.empty() && inner.front() != '{' &&
+                chat::parse_tool_call_content(std::string(inner), parsedCall)) {
+                syntheticEvent.tool_calls.push_back(std::move(parsedCall));
+            }
+        }
+        FlushContentBeforeToolCall(deltaText, deltaField, frames);
+        AddTool(syntheticEvent, frames);
+    }
+
+    void AdvanceXmlToolBody(std::vector<std::string>& frames, bool closed) {
+        constexpr std::string_view kParamOpen = "<parameter=";
+        constexpr std::string_view kParamClose = "</parameter>";
+        constexpr std::string_view kFuncClose = "</function>";
+
+        auto trimLeadingAsciiWs = [](std::string& text) {
+            size_t ws = 0;
+            while (ws < text.size() &&
+                   (text[ws] == ' ' || text[ws] == '\t' || text[ws] == '\r' || text[ws] == '\n')) {
+                ++ws;
+            }
+            if (ws > 0) text.erase(0, ws);
+        };
+
+        for (;;) {
+            switch (activeTool.xmlState) {
+            case IncrementalToolState::XmlState::BetweenParams: {
+                trimLeadingAsciiWs(activeTool.buf);
+                if (activeTool.buf.empty()) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Missing </function> in XML tool block");
+                    }
+                    return;
+                }
+                if (activeTool.buf.size() < kFuncClose.size() &&
+                    kFuncClose.compare(0, activeTool.buf.size(), activeTool.buf) == 0) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Missing </function> in XML tool block");
+                    }
+                    return;
+                }
+                if (activeTool.buf.size() < kParamOpen.size() &&
+                    kParamOpen.compare(0, activeTool.buf.size(), activeTool.buf) == 0) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Missing </function> in XML tool block");
+                    }
+                    return;
+                }
+                if (activeTool.buf.compare(0, kFuncClose.size(), kFuncClose) == 0) {
+                    activeTool.buf.erase(0, kFuncClose.size());
+                    activeTool.xmlState = IncrementalToolState::XmlState::AfterFunction;
+                    continue;
+                }
+                if (activeTool.buf.compare(0, kParamOpen.size(), kParamOpen) == 0) {
+                    activeTool.buf.erase(0, kParamOpen.size());
+                    activeTool.paramScanOffset = 0;
+                    activeTool.xmlState = IncrementalToolState::XmlState::ParamName;
+                    continue;
+                }
+                throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Malformed XML tool block");
+            }
+            case IncrementalToolState::XmlState::ParamName: {
+                const size_t gt = activeTool.buf.find('>');
+                if (gt == std::string::npos) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Unclosed <parameter> tag");
+                    }
+                    if (activeTool.buf.size() > kMaxToolArgumentBytes) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Parameter name exceeds maximum length");
+                    }
+                    return;
+                }
+                std::string paramName = Trim(std::string_view(activeTool.buf.data(), gt));
+                if (paramName.empty()) {
+                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Empty XML parameter name");
+                }
+                activeTool.buf.erase(0, gt + 1);
+                activeTool.paramScanOffset = 0;
+                const bool isDuplicate = !activeTool.seenParams.insert(paramName).second;
+                const bool isStringParam = activeTool.stringParams && activeTool.stringParams->count(paramName) > 0;
+                if (!isDuplicate && isStringParam) {
+                    std::string prefix;
+                    prefix.reserve(paramName.size() + 6);
+                    if (!activeTool.firstParam) prefix.push_back(',');
+                    prefix.push_back('"');
+                    prefix += chat::escape_json_string(paramName);
+                    prefix += "\":\"";
+                    activeTool.firstParam = false;
+                    QueueToolArgBytes(prefix, frames);
+                    activeTool.xmlState = IncrementalToolState::XmlState::StringParamLeadingNewline;
+                } else {
+                    activeTool.pendingParamName = std::move(paramName);
+                    activeTool.xmlState = IncrementalToolState::XmlState::BufferedParamBody;
+                }
+                continue;
+            }
+            case IncrementalToolState::XmlState::StringParamLeadingNewline: {
+                if (activeTool.buf.empty()) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Unclosed <parameter> in XML tool block");
+                    }
+                    return;
+                }
+                if (activeTool.buf[0] == '\n') {
+                    activeTool.buf.erase(0, 1);
+                } else if (activeTool.buf[0] == '\r') {
+                    if (activeTool.buf.size() == 1 && !closed) {
+                        return;
+                    }
+                    if (activeTool.buf.size() >= 2 && activeTool.buf[1] == '\n') {
+                        activeTool.buf.erase(0, 2);
+                    } else {
+                        activeTool.buf.erase(0, 1);
+                    }
+                }
+                activeTool.paramScanOffset = 0;
+                activeTool.xmlState = IncrementalToolState::XmlState::StringParamBody;
+                continue;
+            }
+            case IncrementalToolState::XmlState::StringParamBody: {
+                const size_t close = activeTool.buf.find(kParamClose, activeTool.paramScanOffset);
+                if (close != std::string::npos) {
+                    std::string_view rawVal(activeTool.buf.data(), close);
+                    if (!rawVal.empty() && rawVal.back() == '\n') {
+                        rawVal.remove_suffix(1);
+                        if (!rawVal.empty() && rawVal.back() == '\r') {
+                            rawVal.remove_suffix(1);
+                        }
+                    } else if (!rawVal.empty() && rawVal.back() == '\r') {
+                        rawVal.remove_suffix(1);
+                    }
+                    const std::string escaped = chat::escape_json_string(rawVal);
+                    QueueToolArgBytes(escaped, frames);
+                    QueueToolArgBytes("\"", frames);
+                    activeTool.buf.erase(0, close + kParamClose.size());
+                    activeTool.paramScanOffset = 0;
+                    activeTool.xmlState = IncrementalToolState::XmlState::BetweenParams;
+                    continue;
+                }
+                if (closed) {
+                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Unclosed <parameter> in XML tool block");
+                }
+                const size_t tagHold = LongestSuffixMatchingPrefix(activeTool.buf, kParamClose);
+                size_t safeEnd = activeTool.buf.size() - tagHold;
+                if (safeEnd >= 2 && activeTool.buf[safeEnd - 2] == '\r' && activeTool.buf[safeEnd - 1] == '\n') {
+                    safeEnd -= 2;
+                } else if (safeEnd >= 1 && (activeTool.buf[safeEnd - 1] == '\n' || activeTool.buf[safeEnd - 1] == '\r')) {
+                    safeEnd -= 1;
+                }
+                if (safeEnd > 0) {
+                    const std::string escaped = chat::escape_json_string(std::string_view(activeTool.buf.data(), safeEnd));
+                    QueueToolArgBytes(escaped, frames);
+                    activeTool.buf.erase(0, safeEnd);
+                }
+                activeTool.paramScanOffset = 0;
+                return;
+            }
+            case IncrementalToolState::XmlState::BufferedParamBody: {
+                const size_t close = activeTool.buf.find(kParamClose, activeTool.paramScanOffset);
+                if (close == std::string::npos) {
+                    if (closed) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Unclosed <parameter> in XML tool block");
+                    }
+                    if (activeTool.accumulatedArgs.size() + activeTool.buf.size() > kMaxToolArgumentBytes + 64) {
+                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Function arguments exceed the 4 MiB limit");
+                    }
+                    activeTool.paramScanOffset = activeTool.buf.size() > (kParamClose.size() - 1)
+                        ? activeTool.buf.size() - (kParamClose.size() - 1)
+                        : 0;
+                    return;
+                }
+                const std::string_view rawVal(activeTool.buf.data(), close);
+                const bool forceString = activeTool.stringParams && activeTool.stringParams->count(activeTool.pendingParamName) > 0;
+                const std::string jsonVal = chat::format_xml_parameter_json_value(rawVal, forceString);
+                std::string delta;
+                delta.reserve(activeTool.pendingParamName.size() + jsonVal.size() + 8);
+                if (!activeTool.firstParam) delta.push_back(',');
+                delta.push_back('"');
+                delta += chat::escape_json_string(activeTool.pendingParamName);
+                delta += "\":";
+                delta += jsonVal;
+                activeTool.firstParam = false;
+                QueueToolArgBytes(delta, frames);
+                activeTool.buf.erase(0, close + kParamClose.size());
+                activeTool.paramScanOffset = 0;
+                activeTool.pendingParamName.clear();
+                activeTool.xmlState = IncrementalToolState::XmlState::BetweenParams;
+                continue;
+            }
+            case IncrementalToolState::XmlState::AfterFunction: {
+                trimLeadingAsciiWs(activeTool.buf);
+                if (!activeTool.buf.empty()) {
+                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Extra content in XML tool block");
+                }
+                if (!closed) {
+                    return;
+                }
+                QueueToolArgBytes("}", frames);
+                FlushToolArgDeltas(frames);
+                std::string validatedArgs;
+                try {
+                    validatedArgs = ToolArguments(Json::Value(activeTool.accumulatedArgs), "arguments");
+                } catch (const ApiError& error) {
+                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: " + SafeDiagnostic(error.what(), 256));
+                }
+                Json::Value value(Json::objectValue);
+                value["id"] = activeTool.callId;
+                value["type"] = "function";
+                value["function"]["name"] = activeTool.funcName;
+                value["function"]["arguments"] = std::move(validatedArgs);
+                toolCalls.append(std::move(value));
+                activeTool.Reset();
+                return;
+            }
+            }
+        }
+    }
+
+    void HandleToolSinkChunk(std::string_view chunk,
+                             bool closed,
+                             std::string& deltaText,
+                             std::string& deltaField,
+                             std::vector<std::string>& frames) {
+        if (!activeTool.Active()) {
+            activeTool.mode = IncrementalToolState::Mode::Undecided;
+            activeTool.rawBlock = "<tool_call>";
+        }
+
+        if (activeTool.mode == IncrementalToolState::Mode::BufferedFallback) {
+            if (!chunk.empty()) activeTool.rawBlock.append(chunk.data(), chunk.size());
+            if (closed) {
+                activeTool.rawBlock += "</tool_call>";
+                std::string block = std::move(activeTool.rawBlock);
+                activeTool.Reset();
+                EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
+            }
+            return;
+        }
+
+        if (activeTool.mode == IncrementalToolState::Mode::XmlStreaming) {
+            if (!chunk.empty()) activeTool.buf.append(chunk.data(), chunk.size());
+            AdvanceXmlToolBody(frames, closed);
+            return;
+        }
+
+        // Mode::Undecided
+        if (!chunk.empty()) {
+            activeTool.rawBlock.append(chunk.data(), chunk.size());
+            activeTool.buf.append(chunk.data(), chunk.size());
+        }
+        size_t pos = 0;
+        while (pos < activeTool.buf.size() &&
+               (activeTool.buf[pos] == ' ' || activeTool.buf[pos] == '\t' ||
+                activeTool.buf[pos] == '\r' || activeTool.buf[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos > 0) {
+            activeTool.buf.erase(0, pos);
+        }
+        if (activeTool.buf.empty()) {
+            if (closed) {
+                activeTool.rawBlock += "</tool_call>";
+                std::string block = std::move(activeTool.rawBlock);
+                activeTool.Reset();
+                EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
+            }
+            return;
+        }
+
+        constexpr std::string_view kFuncOpen = "<function=";
+        if (activeTool.buf.size() < kFuncOpen.size()) {
+            if (kFuncOpen.compare(0, activeTool.buf.size(), activeTool.buf) == 0 && !closed) {
+                return;
+            }
+            activeTool.buf.clear();
+            activeTool.mode = IncrementalToolState::Mode::BufferedFallback;
+            if (closed) {
+                activeTool.rawBlock += "</tool_call>";
+                std::string block = std::move(activeTool.rawBlock);
+                activeTool.Reset();
+                EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
+            }
+            return;
+        }
+
+        if (activeTool.buf.compare(0, kFuncOpen.size(), kFuncOpen) != 0) {
+            activeTool.buf.clear();
+            activeTool.mode = IncrementalToolState::Mode::BufferedFallback;
+            if (closed) {
+                activeTool.rawBlock += "</tool_call>";
+                std::string block = std::move(activeTool.rawBlock);
+                activeTool.Reset();
+                EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
+            }
+            return;
+        }
+
+        const size_t gt = activeTool.buf.find('>', kFuncOpen.size());
+        if (gt == std::string::npos) {
+            if (closed) {
+                activeTool.buf.clear();
+                activeTool.rawBlock += "</tool_call>";
+                std::string block = std::move(activeTool.rawBlock);
+                activeTool.Reset();
+                EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
+            }
+            return;
+        }
+
+        std::string funcName = Trim(std::string_view(activeTool.buf.data() + kFuncOpen.size(), gt - kFuncOpen.size()));
+        ValidateToolCallName(funcName);
+
+        FlushContentBeforeToolCall(deltaText, deltaField, frames);
+
+        activeTool.mode = IncrementalToolState::Mode::XmlStreaming;
+        activeTool.xmlState = IncrementalToolState::XmlState::BetweenParams;
+        activeTool.rawBlock.clear();
+        activeTool.buf.erase(0, gt + 1);
+        activeTool.paramScanOffset = 0;
+        activeTool.callIndex = toolCalls.size();
+        activeTool.callId = "call_" + identity.id + "_" + std::to_string(activeTool.callIndex);
+        activeTool.funcName = std::move(funcName);
+        if (const auto it = toolStringParams.find(activeTool.funcName); it != toolStringParams.end()) {
+            activeTool.stringParams = &it->second;
+        } else {
+            activeTool.stringParams = nullptr;
+        }
+        activeTool.seenParams.clear();
+        activeTool.pendingParamName.clear();
+        activeTool.firstParam = true;
+        activeTool.accumulatedArgs.clear();
+        activeTool.pendingArgDelta.clear();
+        activeTool.emittedInitialDelta = false;
+        QueueToolArgBytes("{", frames);
+        // Emit initial metadata delta immediately when <function=NAME> closes.
+        FlushToolArgDeltas(frames);
+        AdvanceXmlToolBody(frames, closed);
+    }
+
+    void AddTool(const chat::StructuredStreamEvent& event, std::vector<std::string>& frames) {
+        const auto call = ParseToolEvent(event, identity.id, toolStringParams);
+        ValidateToolCallName(call.function.name);
         const auto index = toolCalls.size();
         Json::Value value(Json::objectValue);
         value["id"] = "call_" + identity.id + "_" + std::to_string(index);
@@ -1557,14 +2090,7 @@ struct ChatOutput::State {
                 event.type != chat::StructuredStreamEventType::ReasoningDelta &&
                 event.type != chat::StructuredStreamEventType::ToolCallDelta) continue;
             if (event.type == chat::StructuredStreamEventType::ToolCallDelta && extractTools) {
-                const std::string tail = stopMatcher.Flush();
-                if (!tail.empty()) {
-                    if (!deltaText.empty() && deltaField != "content") FlushDelta(deltaText, deltaField, frames);
-                    deltaField = "content";
-                    deltaText += tail;
-                    content += tail;
-                }
-                FlushDelta(deltaText, deltaField, frames);
+                FlushContentBeforeToolCall(deltaText, deltaField, frames);
                 AddTool(event, frames);
                 continue;
             }
@@ -1608,6 +2134,10 @@ struct ChatOutput::State {
         std::string deltaField;
         const bool wasInReasoning = parser.in_reasoning();
         bool sawReasoningDelta = false;
+        const bool useToolSink = stream && extractTools;
+        auto toolSink = [&](std::string_view chunk, bool closed) {
+            HandleToolSinkChunk(chunk, closed, deltaText, deltaField, frames);
+        };
         // Isolate each tag delimiter so completing a marker never also strips
         // whitespace from the following tokenizer fragment. Ordinary UTF-8
         // runs are batched to avoid quadratic rescans of a long tool block.
@@ -1625,7 +2155,11 @@ struct ChatOutput::State {
                 }
             }
             events.clear();
-            parser.push(input.substr(offset, end - offset), events);
+            if (useToolSink) {
+                parser.push_with_tool_sink(input.substr(offset, end - offset), events, toolSink);
+            } else {
+                parser.push(input.substr(offset, end - offset), events);
+            }
             const bool stopHit = AppendEvents(events, deltaText, deltaField, frames, sawReasoningDelta);
             if (stopHit) break;
             offset = end;
@@ -1634,6 +2168,9 @@ struct ChatOutput::State {
             ++reasoningTokens;
         }
         FlushDelta(deltaText, deltaField, frames);
+        if (activeTool.mode == IncrementalToolState::Mode::XmlStreaming) {
+            FlushToolArgDeltas(frames);
+        }
         return frames;
     }
 
@@ -1703,6 +2240,7 @@ struct ChatOutput::State {
         }
         try {
             auto frames = Begin();
+            bool truncatedStreamedToolCall = false;
             if (!stopMatcher.Matched()) {
                 if (!pendingUtf8.empty()) {
                     // A token limit can stop byte-level BPE halfway through a
@@ -1716,26 +2254,76 @@ struct ChatOutput::State {
                 }
                 if (!stopMatcher.Matched()) {
                     std::vector<chat::StructuredStreamEvent> events;
+                    std::string tailText;
+                    std::string tailField;
                     const bool endedInReasoning = parser.in_reasoning();
-                    parser.finish(events);
-                    if (summary.endReason == wire::EndReason::Length && extractTools) {
-                        constexpr std::string_view kCloseTag = "</tool_call>";
-                        for (auto& event : events) {
-                            if (event.type == chat::StructuredStreamEventType::ToolCallDelta &&
-                                (event.text.size() < kCloseTag.size() ||
-                                 event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) != 0)) {
-                                event.type = chat::StructuredStreamEventType::ContentDelta;
-                                event.tool_calls.clear();
-                                if (warnings.size() < 4) {
-                                    warnings.emplace_back("Truncated unclosed tool_call block at token limit; retained as content");
+                    if (stream && extractTools &&
+                        activeTool.mode == IncrementalToolState::Mode::XmlStreaming &&
+                        summary.endReason == wire::EndReason::Length) {
+                        FlushToolArgDeltas(frames);
+                        activeTool.Reset();
+                        truncatedStreamedToolCall = true;
+                        if (warnings.size() < 4) {
+                            warnings.emplace_back("Truncated streamed XML tool_call block at token limit");
+                        }
+                    } else {
+                        if (stream && extractTools) {
+                            auto finishSink = [&](std::string_view chunk, bool closed) {
+                                HandleToolSinkChunk(chunk, closed, tailText, tailField, frames);
+                            };
+                            parser.finish_with_tool_sink(events, finishSink);
+                        } else {
+                            parser.finish(events);
+                        }
+                        if (summary.endReason == wire::EndReason::Length && extractTools) {
+                            constexpr std::string_view kCloseTag = "</tool_call>";
+                            for (auto& event : events) {
+                                if (event.type == chat::StructuredStreamEventType::ToolCallDelta &&
+                                    (event.text.size() < kCloseTag.size() ||
+                                     event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) != 0)) {
+                                    event.type = chat::StructuredStreamEventType::ContentDelta;
+                                    event.tool_calls.clear();
+                                    if (warnings.size() < 4) {
+                                        warnings.emplace_back("Truncated unclosed tool_call block at token limit; retained as content");
+                                    }
                                 }
                             }
                         }
+                        bool ignoredReasoning = false;
+                        AppendEvents(events, tailText, tailField, frames, ignoredReasoning);
+                        if (stream && extractTools && activeTool.Active()) {
+                            if (summary.endReason == wire::EndReason::Length) {
+                                if (!activeTool.emittedInitialDelta) {
+                                    const std::string unclosedText = std::move(activeTool.rawBlock);
+                                    activeTool.Reset();
+                                    if (!unclosedText.empty()) {
+                                        const std::string emitted = stopMatcher.Push(unclosedText);
+                                        if (!emitted.empty()) {
+                                            if (!tailText.empty() && tailField != "content") {
+                                                FlushDelta(tailText, tailField, frames);
+                                            }
+                                            tailField = "content";
+                                            tailText += emitted;
+                                            content += emitted;
+                                        }
+                                    }
+                                    if (warnings.size() < 4) {
+                                        warnings.emplace_back("Truncated unclosed tool_call block at token limit; retained as content");
+                                    }
+                                } else {
+                                    FlushToolArgDeltas(frames);
+                                    activeTool.Reset();
+                                    truncatedStreamedToolCall = true;
+                                    if (warnings.size() < 4) {
+                                        warnings.emplace_back("Truncated streamed XML tool_call block at token limit");
+                                    }
+                                }
+                            } else {
+                                activeTool.Reset();
+                                throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Incomplete tool block");
+                            }
+                        }
                     }
-                    std::string tailText;
-                    std::string tailField;
-                    bool ignoredReasoning = false;
-                    AppendEvents(events, tailText, tailField, frames, ignoredReasoning);
                     if (!stopMatcher.Matched()) {
                         const std::string held = stopMatcher.Flush();
                         if (!held.empty()) {
@@ -1753,7 +2341,9 @@ struct ChatOutput::State {
                     }
                 }
             }
-            if (requireTool && toolCalls.empty()) throw ApiError(502, "tool_choice_violation", "Model did not return the required function call");
+            if (requireTool && toolCalls.empty() && !truncatedStreamedToolCall) {
+                throw ApiError(502, "tool_choice_violation", "Model did not return the required function call");
+            }
             if (!extractTools) {
                 // Preserve the existing no-tools/none response, including raw
                 // unsolicited tool blocks and bounded recovery diagnostics.
