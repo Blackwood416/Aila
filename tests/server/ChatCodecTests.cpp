@@ -507,8 +507,8 @@ void MessagesAndContentParts(const Fixture& fixture) {
     part["text"] = Utf8(0x4e16) + Utf8(0x754c);
     user["content"].append(part);
     const auto prepared = fixture.Prepare(body);
-    Expect(prepared.chatRequest.messages.size() == 4 && prepared.chatRequest.messages[1].role == aila::chat::ChatRole::Developer,
-           "Supported message roles were not retained");
+    Expect(prepared.chatRequest.messages.size() == 4 && prepared.chatRequest.messages[1].role == aila::chat::ChatRole::User,
+           "Interior developer message was not normalized to user");
     const auto& normalized = prepared.chatRequest.messages[2];
     Expect(normalized.name == "visitor" && normalized.content.size() == 1 &&
            normalized.content[0].text == "hello " + Utf8(0x4e16) + Utf8(0x754c),
@@ -563,7 +563,9 @@ void ThinkingBudgetParameters(const Fixture& fixture) {
                "Zero budget did not select a no-think prompt");
         body[field] = -1;
         Expect(!fixture.Prepare(body).options.thinkingBudget, "Disabled budget changed the IPC schema");
-        for (const auto& bad : {Json::Value(-2), Json::Value(1.5), Json::Value(true), Json::Value(), Json::Value(1025)}) {
+        body[field] = Json::nullValue;
+        Expect(!fixture.Prepare(body).options.thinkingBudget, "Null budget was not treated as omitted");
+        for (const auto& bad : {Json::Value(-2), Json::Value(1.5), Json::Value(true), Json::Value(1025)}) {
             body[field] = bad;
             ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", field);
         }
@@ -579,8 +581,7 @@ void ThinkingBudgetParameters(const Fixture& fixture) {
 }
 
 void UnsupportedFields(const Fixture& fixture) {
-    for (const char* field : {"stop",
-                              "chat_template_kwargs", "template_override", "template_override_path", "response_format", "logprobs", "user"}) {
+    for (const char* field : {"chat_template_kwargs", "template_override", "template_override_path", "response_format", "logprobs"}) {
         auto body = Request(); body[field] = Json::nullValue;
         ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", field);
     }
@@ -604,7 +605,7 @@ void UnsupportedFields(const Fixture& fixture) {
 void InvalidMessages(const Fixture& fixture) {
     std::vector<Json::Value> invalidMessages = {Json::Value(), Json::Value("text"), Json::Value(Json::arrayValue)};
     Json::Value tooMany(Json::arrayValue);
-    for (size_t index = 0; index < 4097; ++index) tooMany.append(Request()["messages"][0]);
+    for (size_t index = 0; index < 16385; ++index) tooMany.append(Request()["messages"][0]);
     invalidMessages.push_back(std::move(tooMany));
     for (const auto& invalid : invalidMessages) {
         auto body = Request(); body["messages"] = invalid;
@@ -650,12 +651,12 @@ void InvalidMessages(const Fixture& fixture) {
 
 void InvalidParameters(const Fixture& fixture) {
     const std::vector<std::pair<const char*, std::string>> invalid = {
-        {"stream", "1"}, {"stream", "null"}, {"enable_thinking", "\"false\""},
+        {"stream", "1"}, {"enable_thinking", "\"false\""},
         {"max_tokens", "0"}, {"max_tokens", "-1"}, {"max_tokens", "1.5"}, {"max_tokens", "1.0"}, {"max_tokens", "1025"},
         {"max_completion_tokens", "false"}, {"temperature", "-1"}, {"temperature", "1e39"}, {"temperature", "1e-50"},
         {"temperature", "\"0.5\""}, {"top_p", "0"}, {"top_p", "1.01"}, {"top_p", "1e-50"},
         {"top_k", "-1"}, {"top_k", "2147483648"}, {"top_k", "1.0"},
-        {"seed", "-1"}, {"seed", "1.5"}, {"seed", "1e2"}, {"seed", "null"},
+        {"seed", "-1"}, {"seed", "1.5"}, {"seed", "1e2"},
         {"repetition_penalty", "0"}, {"repetition_penalty", "-0.5"}, {"repetition_penalty", "1e-50"},
         {"presence_penalty", "1e39"}, {"frequency_penalty", "false"}, {"n", "2"}, {"n", "0"}
     };
@@ -669,7 +670,7 @@ void InvalidParameters(const Fixture& fixture) {
     body["stream"] = true; body["stream_options"]["include_usage"] = "true";
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "stream_options.include_usage");
     body["stream_options"] = Json::nullValue;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "stream_options");
+    Expect(!fixture.Prepare(body).includeUsage, "stream_options=null should be treated as omitted");
     body = Request(); body["model"] = "another-model";
     ExpectError([&] { fixture.Prepare(body); }, 404, "model_not_found", "model");
     body.removeMember("model");
@@ -1322,15 +1323,15 @@ void ToolDefinitionsAndChoice(const Fixture& fixture) {
 }
 
 void InvalidToolDefinitions(const Fixture& fixture) {
-    for (const auto& invalid : {Json::Value(), Json::Value(4), Json::Value(Json::objectValue)}) {
+    for (const auto& invalid : {Json::Value(4), Json::Value(Json::objectValue)}) {
         auto body = ToolRequest(); body["tools"] = invalid;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools");
     }
     auto body = ToolRequest();
     body["tools"] = Json::arrayValue;
-    for (size_t index = 0; index < 129; ++index) body["tools"].append(Tool("t" + std::to_string(index)));
+    for (size_t index = 0; index < 513; ++index) body["tools"].append(Tool("t" + std::to_string(index)));
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools");
-    for (const auto& name : std::vector<std::string>{"", "with space", "dot.name", "工具", "bad\nname", std::string(65, 'a')}) {
+    for (const auto& name : std::vector<std::string>{"", "with space", "工具", "bad\nname", std::string(129, 'a')}) {
         body = ToolRequest(); body["tools"][0]["function"]["name"] = name;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.name");
     }
@@ -1341,7 +1342,9 @@ void InvalidToolDefinitions(const Fixture& fixture) {
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", std::string("tools[0].") + field);
     }
     body = ToolRequest(); body["tools"][0]["function"]["strict"] = true;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", "tools[0].function.strict");
+    Expect(fixture.Prepare(body).chatRequest.tools.size() == 2, "strict=true should be accepted");
+    body["tools"][0]["function"]["strict"] = Json::nullValue;
+    Expect(fixture.Prepare(body).chatRequest.tools.size() == 2, "strict=null should be accepted");
     body["tools"][0]["function"]["strict"] = "false";
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.strict");
     for (const auto& invalid : {Json::Value(), Json::Value("{}"), Json::Value(Json::arrayValue)}) {
@@ -1362,11 +1365,11 @@ void InvalidToolDefinitions(const Fixture& fixture) {
         ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, bigSettings); },
                     400, "invalid_parameter", "tools[0].function.parameters");
     }
-    body = ToolRequest(); body["tools"][0]["function"]["description"] = std::string(16385, 'x');
+    body = ToolRequest(); body["tools"][0]["function"]["description"] = std::string(131073, 'x');
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.description");
     body = ToolRequest(); body["tools"][0]["function"]["extra"] = false;
     ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", "tools[0].function.extra");
-    for (const auto& invalid : {Json::Value(), Json::Value("sometimes"), Json::Value(false), Json::Value(Json::arrayValue)}) {
+    for (const auto& invalid : {Json::Value("sometimes"), Json::Value(false), Json::Value(Json::arrayValue)}) {
         body = ToolRequest(); body["tool_choice"] = invalid;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tool_choice");
     }
@@ -1554,7 +1557,7 @@ void ToolOutputPolicyAndErrors() {
         }
     }
     std::string tooMany;
-    for (size_t index = 0; index < 129; ++index) tooMany += call;
+    for (size_t index = 0; index < 513; ++index) tooMany += call;
     ExpectToolFailure(ToolOutputRequest(), tooMany, "tool_call_limit_exceeded");
     ChatOutput cancelled(Identity(), ToolOutputRequest());
     auto frames = cancelled.Begin(); Append(frames, cancelled.PushText(call));
@@ -1569,8 +1572,8 @@ void HybridToolMarkerTokens(const Fixture& fixture) {
     prepared.stream = true; prepared.includeUsage = true;
     Expect(fixture.hybrid.special_token_id("<tool_call>") == 248058 &&
         fixture.hybrid.special_token_id("</tool_call>") == 248059, "Hybrid tool fixture lost real added-token IDs");
-    Expect(fixture.hybrid.decode(248058).empty() && fixture.hybrid.decode(248059).empty(),
-        "The legacy tokenizer control-token behavior changed");
+    Expect(fixture.hybrid.decode(248058) == "<tool_call>" && fixture.hybrid.decode(248059) == "</tool_call>",
+        "Non-special added tool markers should decode directly");
     const auto inner = fixture.hybrid.encode(R"({"name":"weather","arguments":{"city":"北京"}})");
     for (const bool atomicOpen : {false, true}) for (const bool atomicClose : {false, true}) {
         std::vector<int> tokens;
@@ -1586,19 +1589,43 @@ void HybridToolMarkerTokens(const Fixture& fixture) {
         const auto view = Inspect(frames, true, true);
         Expect(!completion.failed && view.toolCalls.size() == 1 && view.finishReason == "tool_calls" &&
             Parse(view.toolCalls[0]["function"]["arguments"].asString()) == Parse(R"({"city":"北京"})"),
-            "Atomic or mixed-BPE tool markers were lost in the HTTP decode path");
-        if (!atomicOpen && atomicClose) {
-            ChatOutput previousDecode(Identity(), prepared);
-            for (const int token : tokens) previousDecode.PushText(fixture.hybrid.decode(token));
-            const auto previous = previousDecode.Finish(Summary(prepared));
-            Expect(previous.failed && Parse(previous.json)["error"]["code"].asString() == "invalid_tool_call",
-                "The former HTTP decode path no longer reproduces its lost-closing-marker failure");
-        }
+            "Atomic or mixed-BPE tool markers were lost or duplicated in the HTTP decode path");
     }
     prepared.chatRequest.tool_choice = aila::chat::ToolChoice::None;
-    Expect(DecodeChatToken(fixture.hybrid, prepared, 248058).empty(), "tool_choice=none changed legacy text decoding");
+    Expect(DecodeChatToken(fixture.hybrid, prepared, 248058) == "<tool_call>",
+           "special:false tool marker should decode as literal text when tool_choice=none");
     prepared.chatRequest.tool_choice = aila::chat::ToolChoice::Auto; prepared.chatRequest.tools.clear();
-    Expect(DecodeChatToken(fixture.hybrid, prepared, 248059).empty(), "Absent tools changed legacy text decoding");
+    Expect(DecodeChatToken(fixture.hybrid, prepared, 248059) == "</tool_call>",
+           "special:false tool marker should decode as literal text when tools are absent");
+
+    // When a tokenizer marks <tool_call>/</tool_call> with special:true, DecodeChatToken
+    // must still expose them only when tools are active and suppress them otherwise.
+    TempDirectory specialToolDir;
+    WriteTokenizer(specialToolDir.path / "tok", "");
+    Json::Value tokJson(Json::objectValue);
+    tokJson["added_tokens"] = Json::arrayValue;
+    for (const auto& [name, id] : std::vector<std::pair<const char*, int>>{
+             {"<|im_start|>", 256}, {"<|im_end|>", 257}, {"<|endoftext|>", 258},
+             {"<think>", 259}, {"</think>", 260}, {"<tool_call>", 261}, {"</tool_call>", 262}}) {
+        Json::Value t(Json::objectValue);
+        t["content"] = name;
+        t["id"] = id;
+        t["special"] = true;
+        tokJson["added_tokens"].append(std::move(t));
+    }
+    Write(specialToolDir.path / "tok" / "tokenizer.json", Serialize(tokJson));
+    Tokenizer specialToolTok;
+    Expect(specialToolTok.load((specialToolDir.path / "tok").string()), "Failed to load special tool marker tokenizer");
+    auto specialPrepared = PrepareChat(Serialize(ToolRequest()), specialToolTok, fixture.settings);
+    Expect(specialToolTok.decode(261).empty() && DecodeChatToken(specialToolTok, specialPrepared, 261) == "<tool_call>",
+           "DecodeChatToken did not expose special:true <tool_call> when tools enabled");
+    specialPrepared.chatRequest.tool_choice = aila::chat::ToolChoice::None;
+    Expect(DecodeChatToken(specialToolTok, specialPrepared, 261).empty(),
+           "special:true tool marker leaked under tool_choice=none");
+    specialPrepared.chatRequest.tool_choice = aila::chat::ToolChoice::Auto;
+    specialPrepared.chatRequest.tools.clear();
+    Expect(DecodeChatToken(specialToolTok, specialPrepared, 262).empty(),
+           "special:true tool marker leaked when tools absent");
 }
 
 void ToolArgumentPrecision() {
@@ -2260,6 +2287,294 @@ void Batch1P0StreamingAndXmlToolFixes() {
     }
 }
 
+void Batch2P1OpenAiCompatibilityAndHygiene(const Fixture& fixture) {
+    // P1-1: Benign OpenAI passthrough fields, null optional parameters, stream_options.include_obfuscation, and error.type.
+    {
+        auto body = Request();
+        body["user"] = "end-user-123";
+        body["metadata"]["trace_id"] = "abc";
+        body["prompt_cache_key"] = "cache-key-1";
+        body["service_tier"] = "default";
+        body["safety_identifier"] = "safe-1";
+        body["modalities"] = Json::arrayValue;
+        body["modalities"].append("text");
+        body["stream"] = true;
+        body["stream_options"]["include_usage"] = true;
+        body["stream_options"]["include_obfuscation"] = true;
+        body["max_tokens"] = 10;
+        body["max_completion_tokens"] = Json::nullValue;
+        const auto prep = fixture.Prepare(body);
+        Expect(prep.stream && prep.includeUsage && prep.options.generation.maxNewTokens == 10,
+               "Benign passthrough fields or include_obfuscation broke request preparation");
+
+        auto nullBody = Request();
+        for (const char* f : {"temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "seed",
+                              "stream", "stream_options", "tool_choice", "tools", "parallel_tool_calls",
+                              "repetition_penalty", "presence_penalty", "frequency_penalty",
+                              "enable_thinking", "max_thinking_tokens", "thinking_budget",
+                              "thinking_budget_tokens", "reasoning_effort", "stop", "user",
+                              "metadata", "prompt_cache_key", "service_tier", "safety_identifier", "modalities"}) {
+            nullBody[f] = Json::nullValue;
+        }
+        const auto nullPrep = fixture.Prepare(nullBody);
+        const auto defaultPrep = fixture.Prepare(Request());
+        Expect(nullPrep.promptIds == defaultPrep.promptIds &&
+                   nullPrep.options.generation.temperature == defaultPrep.options.generation.temperature &&
+                   nullPrep.options.generation.maxNewTokens == defaultPrep.options.generation.maxNewTokens &&
+                   !nullPrep.stream && !nullPrep.options.generation.useFixedSeed,
+               "Null optional parameters did not match omitted defaults");
+
+        auto badMod = Request();
+        badMod["modalities"].append("audio");
+        ExpectError([&] { fixture.Prepare(badMod); }, 400, "unsupported_parameter", "modalities");
+
+        Expect(Parse(ApiError(400, "bad", "msg").ToJson())["error"]["type"].asString() == "invalid_request_error" &&
+               Parse(ApiError(401, "auth", "msg").ToJson())["error"]["type"].asString() == "authentication_error" &&
+               Parse(ApiError(403, "forbid", "msg").ToJson())["error"]["type"].asString() == "authentication_error" &&
+               Parse(ApiError(404, "missing", "msg").ToJson())["error"]["type"].asString() == "not_found_error" &&
+               Parse(ApiError(429, "busy", "msg").ToJson())["error"]["type"].asString() == "rate_limit_error" &&
+               Parse(ApiError(503, "down", "msg").ToJson())["error"]["type"].asString() == "server_error",
+               "ApiError::ToJson produced wrong error.type mapping");
+    }
+
+    // P1-2: OpenAI stop sequences (single string, array up to 4, split across chunks, no-match flush, cancel-on-stop).
+    {
+        auto singleStop = Request();
+        singleStop["stop"] = "STOP";
+        const auto prepSingle = fixture.Prepare(singleStop);
+        Expect(prepSingle.stopSequences == std::vector<std::string>{"STOP"}, "Single stop sequence not parsed");
+
+        auto multiStop = Request();
+        multiStop["stop"].append("END");
+        multiStop["stop"].append("\nUser:");
+        multiStop["stop"].append("END");
+        const auto prepMulti = fixture.Prepare(multiStop);
+        Expect(prepMulti.stopSequences == std::vector<std::string>{"END", "\nUser:"},
+               "Multi-stop deduplication mismatch");
+
+        for (const auto& bad : {Json::Value(""), Json::Value(123), Json::Value(Json::arrayValue),
+                                Json::Value(std::string(257, 'x'))}) {
+            auto badStop = Request();
+            badStop["stop"] = bad;
+            ExpectError([&] { fixture.Prepare(badStop); }, 400, "invalid_parameter", "stop");
+        }
+        auto fiveStops = Request();
+        for (int i = 0; i < 5; ++i) fiveStops["stop"].append("s" + std::to_string(i));
+        ExpectError([&] { fixture.Prepare(fiveStops); }, 400, "invalid_parameter", "stop");
+
+        // Split stop sequence across 1-byte chunks; stop sequence itself must NOT be emitted.
+        for (bool streamMode : {false, true}) {
+            auto prep = OutputRequest(streamMode, true, false);
+            prep.stopSequences = {"STOP", "\nUser:"};
+            ChatOutput out(Identity(), prep);
+            std::vector<std::string> frames;
+            Append(frames, out.Begin());
+            const std::string text = "Hello ST";
+            for (const char ch : text) {
+                Append(frames, out.PushText(std::string_view(&ch, 1)));
+                Expect(!out.StopSequenceMatched(), "Stop matched prematurely on prefix");
+            }
+            Append(frames, out.PushText("OP trailing text"));
+            Expect(out.StopSequenceMatched(), "StopSequenceMatched did not latch after match");
+            // Subsequent PushText after match should be a no-op.
+            Expect(out.PushText("more").empty(), "PushText after stop match emitted frames");
+            auto cancelSummary = Summary(prep, 6, wire::EndReason::Cancelled);
+            cancelSummary.status = wire::RequestStatus::Cancelled;
+            const auto completion = out.Finish(cancelSummary);
+            Append(frames, completion.sseFrames);
+            Expect(!completion.failed && completion.httpStatus == 200,
+                   "Stop-matched completion with cancelled worker summary failed: " + completion.json);
+            const auto parsed = Parse(completion.json);
+            Expect(parsed["choices"][0]["finish_reason"].asString() == "stop" &&
+                   parsed["choices"][0]["message"]["content"].asString() == "Hello ",
+                   "Stop match emitted wrong content or finish_reason: " + completion.json);
+            if (streamMode) {
+                const auto view = Inspect(frames, true);
+                Expect(view.content == "Hello " && view.finishReason == "stop" && view.done == 1 && view.errors == 0,
+                       "Streamed stop-match output mismatch");
+            }
+        }
+
+        // Non-matching held suffix must flush cleanly on Finish.
+        {
+            auto prep = OutputRequest(true, true, false);
+            prep.stopSequences = {"STOP"};
+            const auto run = RunOutput(prep, "Hello ST", 1);
+            const auto view = Inspect(run.frames, true);
+            Expect(view.content == "Hello ST" && view.finishReason == "stop",
+                   "Non-matching held suffix was lost on Finish");
+        }
+
+        // Streaming early stop matches "BC" as soon as "\nxxABC" completes before "D" arrives,
+        // while single-chunk matching picks earliest start offset ("ABCD" over "BC"),
+        // and "\n\n" inside reasoning is unaffected by content stop.
+        {
+            auto prep = OutputRequest(true, true, true);
+            prep.stopSequences = {"ABCD", "BC", "\n\n"};
+            const auto runChunked = RunOutput(prep, "thought\n\nline</think>\nxxABCDefg", 3);
+            const auto viewChunked = Inspect(runChunked.frames, true);
+            Expect(viewChunked.reasoning == "thought\n\nline" && viewChunked.content == "\nxxA" &&
+                       viewChunked.finishReason == "stop",
+                   "Streaming early stop on BC or reasoning isolation failed");
+
+            const auto runWhole = RunOutput(prep, "thought\n\nline</think>\nxxABCDefg", 100);
+            const auto viewWhole = Inspect(runWhole.frames, true);
+            Expect(viewWhole.reasoning == "thought\n\nline" && viewWhole.content == "\nxx" &&
+                       viewWhole.finishReason == "stop",
+                   "Earliest stop sequence match failed");
+        }
+    }
+
+    // P1-3: MCP dotted tool names, image detail validation, and tool_choice.allowed_tools.
+    {
+        auto mcp = Request();
+        mcp["stream"] = true;
+        mcp["stream_options"]["include_usage"] = true;
+        mcp["tools"].append(Tool("mcp.fs.read_file"));
+        mcp["tools"].append(Tool("mcp.git.status"));
+        mcp["tools"][0]["function"]["strict"] = true;
+        mcp["tools"][0]["function"]["description"] = std::string(131072, 'd');
+        mcp["tool_choice"] = Parse(R"({"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"mcp.fs.read_file"}}]}})");
+        auto bigSettings = fixture.settings;
+        bigSettings.maxBodyBytes = 1024 * 1024;
+        bigSettings.maxContextTokens = 262144;
+        bigSettings.maxPromptTokens = 262144;
+        const auto mcpPrep = PrepareChat(Serialize(mcp), fixture.fallback, bigSettings);
+        const auto rendered = fixture.fallback.decode(std::vector<int>(mcpPrep.promptIds.begin(), mcpPrep.promptIds.end()));
+        Expect(rendered.find("mcp.fs.read_file") != std::string::npos &&
+               rendered.find("mcp.git.status") == std::string::npos &&
+               rendered.find("You must call at least one tool") != std::string::npos,
+               "allowed_tools did not filter template tools or set required mode");
+
+        // allowed_tools enforcement in ChatOutput:
+        // 1) mode="required" rejects plain text with tool_choice_violation.
+        ExpectToolFailure(mcpPrep, "No tool.", "tool_choice_violation");
+        // 2) Disallowed declared tool fails with tool_choice_violation.
+        const std::string disallowedCall = R"(<tool_call>{"name":"mcp.git.status","arguments":{"city":"BJ"}}</tool_call>)";
+        ExpectToolFailure(mcpPrep, disallowedCall, "tool_choice_violation");
+        // 3) Allowed dotted tool succeeds (JSON and XML).
+        const std::string allowedJsonCall = R"(<tool_call>{"name":"mcp.fs.read_file","arguments":{"city":"BJ"}}</tool_call>)";
+        const auto okJson = RunOutput(mcpPrep, allowedJsonCall, 5);
+        Expect(Inspect(okJson.frames, true, true).toolCalls[0]["function"]["name"].asString() == "mcp.fs.read_file",
+               "Dotted MCP JSON tool call failed");
+        const std::string allowedXmlCall = "<tool_call><function=mcp.fs.read_file><parameter=city>BJ</parameter></function></tool_call>";
+        const auto okXml = RunOutput(mcpPrep, allowedXmlCall, 5);
+        Expect(Inspect(okXml.frames, true, true).toolCalls[0]["function"]["name"].asString() == "mcp.fs.read_file",
+               "Dotted MCP XML tool call failed");
+
+        // mode="auto" allows plain text without tool call, still blocks disallowed tool.
+        mcp["tool_choice"]["allowed_tools"]["mode"] = "auto";
+        const auto autoPrep = PrepareChat(Serialize(mcp), fixture.fallback, bigSettings);
+        Expect(Inspect(RunOutput(autoPrep, "Plain text.", 4).frames, true, true).finishReason == "stop",
+               "allowed_tools mode=auto required a tool call");
+        ExpectToolFailure(autoPrep, disallowedCall, "tool_choice_violation");
+
+        // Undeclared tool in allowed_tools must fail validation.
+        mcp["tool_choice"]["allowed_tools"]["tools"][0]["function"]["name"] = "undeclared.tool";
+        ExpectError([&] { PrepareChat(Serialize(mcp), fixture.fallback, bigSettings); },
+                    400, "invalid_parameter", "tool_choice.allowed_tools.tools[0].function.name");
+
+        // image part with image_url.detail validation when allowVision=true.
+        auto visionSettings = fixture.settings;
+        visionSettings.allowVision = true;
+        auto imgBody = Request();
+        imgBody["messages"][0]["content"] = Json::arrayValue;
+        Json::Value imgPart(Json::objectValue);
+        imgPart["type"] = "image";
+        imgPart["image_url"]["url"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        imgPart["image_url"]["detail"] = "ultra";
+        imgBody["messages"][0]["content"].append(imgPart);
+        ExpectError([&] { PrepareChat(Serialize(imgBody), fixture.hybrid, visionSettings); },
+                    400, "invalid_parameter", "messages[0].content[0].image_url.detail");
+    }
+
+    // P1-4: Mid-conversation developer/system -> user, x-anthropic-billing-header cch pinning, stable tool order.
+    {
+        const std::string strictSystemTpl =
+            "{%- for m in messages -%}"
+            "{%- if not loop.first and (m.role == 'system' or m.role == 'developer') -%}"
+            "{{- raise_exception('System message must be at the beginning.') -}}"
+            "{%- endif -%}"
+            "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>\\n</think>\\n' -}}{%- endif -%}";
+        TempDirectory dir;
+        WriteTokenizer(dir.path / "strict-sys", strictSystemTpl);
+        Tokenizer strictTok;
+        Expect(strictTok.load((dir.path / "strict-sys").string()), "Failed to load strict system template tokenizer");
+
+        auto midBody = Request();
+        midBody["messages"] = Json::arrayValue;
+        for (const auto& [role, text] : std::vector<std::pair<const char*, const char*>>{
+                 {"developer", "Lead instruction"},
+                 {"user", "Turn 1"},
+                 {"system", "Injected sys"},
+                 {"developer", "Injected dev"}}) {
+            Json::Value m(Json::objectValue);
+            m["role"] = role;
+            m["content"] = text;
+            midBody["messages"].append(std::move(m));
+        }
+        const auto midPrep = PrepareChat(Serialize(midBody), strictTok, fixture.settings);
+        Expect(midPrep.chatRequest.messages[0].role == aila::chat::ChatRole::System &&
+                   midPrep.chatRequest.messages[2].role == aila::chat::ChatRole::User &&
+                   midPrep.chatRequest.messages[3].role == aila::chat::ChatRole::User,
+               "Mid-conversation system/developer normalization failed");
+
+        // Billing header cch pinning
+        auto bill1 = Request();
+        bill1["messages"].insert(0, Json::Value(Json::objectValue));
+        bill1["messages"][0]["role"] = "system";
+        bill1["messages"][0]["content"] = "x-anthropic-billing-header: cc_version=2.1.72; cc_entrypoint=cli; cch=8a4f2;\nSystem rule.";
+        auto bill2 = bill1;
+        bill2["messages"][0]["content"] = "x-anthropic-billing-header: cc_version=2.1.72; cc_entrypoint=cli; cch=19de0;\nSystem rule.";
+        const auto p1 = fixture.Prepare(bill1);
+        const auto p2 = fixture.Prepare(bill2);
+        Expect(p1.promptIds == p2.promptIds, "Rotating cch in x-anthropic-billing-header busted prompt prefix");
+        Expect(p1.chatRequest.messages[0].content[0].text.find("cch=8a4f2;") != std::string::npos,
+               "Billing header normalization mutated chatRequest instead of render copy");
+
+        // Stable tool ordering
+        auto toolsA = Request();
+        toolsA["tools"].append(Tool("mcp.z_last"));
+        toolsA["tools"].append(Tool("mcp.a_first"));
+        toolsA["tools"].append(Tool("mcp.m_mid"));
+        auto toolsB = Request();
+        toolsB["tools"].append(Tool("mcp.m_mid"));
+        toolsB["tools"].append(Tool("mcp.z_last"));
+        toolsB["tools"].append(Tool("mcp.a_first"));
+        const auto t1 = PrepareChat(Serialize(toolsA), fixture.fallback, fixture.settings);
+        const auto t2 = PrepareChat(Serialize(toolsB), fixture.fallback, fixture.settings);
+        Expect(t1.promptIds == t2.promptIds, "Shuffled identical tool set produced different promptIds");
+        Expect(t2.chatRequest.tools[0].name == "mcp.m_mid", "Stable tool ordering mutated chatRequest.tools");
+    }
+
+    // P1-5: completion_tokens_details.reasoning_tokens populated for thinking and 0 for non-thinking.
+    {
+        auto thinkReq = OutputRequest(true, true, true);
+        ChatOutput thinkOut(Identity(), thinkReq);
+        auto frames = thinkOut.Begin();
+        Append(frames, thinkOut.PushToken("step 1 "));
+        Append(frames, thinkOut.PushToken("step 2"));
+        Append(frames, thinkOut.PushToken("</think>"));
+        Append(frames, thinkOut.PushToken("final answer"));
+        Append(frames, thinkOut.PushToken(""));
+        const auto thinkDone = thinkOut.Finish(Summary(thinkReq, 5));
+        Append(frames, thinkDone.sseFrames);
+        const auto thinkJson = Parse(thinkDone.json);
+        Expect(thinkJson["usage"]["completion_tokens_details"]["reasoning_tokens"].asUInt64() == 3,
+               "Thinking output reported wrong reasoning_tokens");
+        Expect(Inspect(frames, true).usage["completion_tokens_details"]["reasoning_tokens"].asUInt64() == 3,
+               "SSE usage chunk reported wrong reasoning_tokens");
+
+        const auto plainDone = RunOutput("plain answer", 4, true, true, false);
+        const auto plainJson = Parse(plainDone.completion.json);
+        Expect(plainJson["usage"]["completion_tokens_details"]["reasoning_tokens"].asUInt64() == 0 &&
+               Inspect(plainDone.frames, true).usage["completion_tokens_details"]["reasoning_tokens"].asUInt64() == 0,
+               "Non-thinking output should report reasoning_tokens == 0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2307,7 +2622,8 @@ int main() {
             {"move and construction invariants", MoveAndConstruction},
             {"vision chat multimodal prepare and finalize", [&] { VisionChatPrepareAndFinalize(fixture); }},
             {"diffusion gemma multimodal prepare and messages json", DiffusionChatPrepareAndMessagesJson},
-            {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes}
+            {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes},
+            {"batch 2 P1 OpenAI compatibility, stop sequences, MCP tools, cache hygiene and reasoning_tokens", [&] { Batch2P1OpenAiCompatibilityAndHygiene(fixture); }}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <algorithm>
 #include "engine/Types.hpp"
@@ -50,6 +51,8 @@ public:
     void register_special_token(const std::string& name, int id) {
         if (name.empty() || id < 0) return;
         special_tokens_[name] = id;
+        added_token_ids_.insert(id);
+        true_special_token_ids_.insert(id);
         special_token_order_.push_back(name);
         std::sort(special_token_order_.begin(), special_token_order_.end(),
                   [](const std::string& a, const std::string& b) {
@@ -97,9 +100,14 @@ private:
     std::string bos_token_;
     std::string eos_token_;
 
-    // 特殊 token 映射
+    // Added/special token maps (special_tokens_ holds all added tokens for atomic
+    // encode/lookup; true_special_token_ids_ tracks tokens with "special": true
+    // that decode() should skip, while added_token_ids_ preserves non-special added
+    // tokens verbatim).
     std::unordered_map<std::string, int> special_tokens_;
     std::vector<std::string> special_token_order_;
+    std::unordered_set<int> added_token_ids_;
+    std::unordered_set<int> true_special_token_ids_;
 
     // BPE 编码核心: 将 byte 序列进行 BPE 合并
     std::vector<std::string> bpe_encode(const std::vector<std::string>& tokens) const;

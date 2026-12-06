@@ -291,7 +291,7 @@ def semantic_usage(usage):
 
 
 def validate_tool_calls(calls):
-    check(isinstance(calls, list) and 0 < len(calls) <= 128, "Invalid tool call array")
+    check(isinstance(calls, list) and 0 < len(calls) <= 512, "Invalid tool call array")
     ids = set()
     for call in calls:
         check(isinstance(call, dict) and set(call) == {"id", "type", "function"}, "Invalid tool call fields")
@@ -301,7 +301,7 @@ def validate_tool_calls(calls):
         check(call.get("type") == "function", "Unsupported output tool type")
         function = call.get("function")
         check(isinstance(function, dict) and set(function) == {"name", "arguments"}, "Invalid output function fields")
-        check(isinstance(function["name"], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", function["name"]), "Invalid output function name")
+        check(isinstance(function["name"], str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", function["name"]), "Invalid output function name")
         check(isinstance(function["arguments"], str) and isinstance(strict_json(function["arguments"]), dict),
               "Tool arguments are not a string containing a strict JSON object")
     return calls
@@ -700,14 +700,14 @@ class Runner:
             payload["stream_options"] = {"include_usage": include_usage}
         return payload
 
-    def json_call(self, label, path, method="GET", payload=None, expected=200, timeout=None, save=True):
+    def json_call(self, label, path, method="GET", payload=None, expected=200, timeout=None, save=True, content_type="application/json"):
         started = time.perf_counter()
         connection = new_connection(self.process.port, timeout or self.read_timeout)
         try:
             body = payload if isinstance(payload, bytes) else None if payload is None else json_bytes(payload)
             headers = {"Connection": "close", "Accept": "application/json"}
             if body is not None:
-                headers["Content-Type"] = "application/json"
+                headers["Content-Type"] = content_type
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             raw = response.read(OUTPUT_LIMIT + 1)
@@ -883,7 +883,30 @@ class Runner:
             check(isinstance(error.get("error"), dict) and isinstance(error["error"].get("message"), str), "Invalid API error envelope")
             invalid_results.append({"case": label, **result, "error": error["error"]})
             self.idle()
-        return {"initial_health": healthy, "models": models, "model_query": timing, "invalid_parameters": invalid_results}
+        compat_payload = {
+            **valid,
+            "max_tokens": 4,
+            "user": "compat-user",
+            "metadata": {"source": "socket_test"},
+            "prompt_cache_key": "compat-key",
+            "service_tier": "default",
+            "safety_identifier": "safe-test",
+            "modalities": ["text"],
+            "seed": None,
+            "stop": [":"] if self.mode == "fake" else None,
+        }
+        compat_value, compat_timing = self.json_call(
+            "compat_passthrough", "/v1/chat/completions", "POST", compat_payload,
+            content_type=" Application/JSON ; charset=utf-8",
+        )
+        compat_semantic = validate_completion(compat_value, 4, self.model_id)
+        self.remember_id(compat_value["id"])
+        if self.mode == "fake":
+            check(compat_semantic["finish_reason"] == "stop" and compat_semantic["content"] == ("é中🙂" * 450),
+                  f"Stop sequence did not cleanly truncate fake output: {compat_semantic!r}")
+        self.idle()
+        return {"initial_health": healthy, "models": models, "model_query": timing,
+                "invalid_parameters": invalid_results, "compat": compat_timing}
 
     def incremental(self):
         maximum = 64 if self.mode == "fake" else 24
@@ -1095,7 +1118,7 @@ class Runner:
 
         invalid = []
         for alias in aliases:
-            for value in (-2, True, 1.5, None):
+            for value in (-2, True, 1.5):
                 payload = {**self.chat(prompt, 8), alias: value}
                 error, timing = self.json_call(f"budget_invalid_{alias}_{len(invalid)}", "/v1/chat/completions", "POST",
                                                payload, expected=400)

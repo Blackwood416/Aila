@@ -124,6 +124,55 @@ int main() {
               ids_to_string(spaces_letter));
 
         std::filesystem::remove_all(dir);
+        dir.clear();
+
+        // P1-6: Added tokens with "special": false must decode to their text
+        // (e.g. <tool_response>, <|fim_prefix|>, <tool_call>), while true
+        // special tokens (e.g. <|im_end|>) remain skipped unless <think>/<asr_text>.
+        dir = std::filesystem::temp_directory_path() /
+              ("aila-tokenizer-added-" + std::to_string(::_getpid()));
+        std::filesystem::create_directories(dir);
+        write_file(dir / "vocab.json", "{\"a\":0,\"b\":1}");
+        write_file(dir / "merges.txt", "#version: 0.2\n");
+        write_file(dir / "tokenizer.json",
+                   "{\"added_tokens\":["
+                   "{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true},"
+                   "{\"id\":3,\"content\":\"<think>\",\"special\":true},"
+                   "{\"id\":4,\"content\":\"<tool_call>\",\"special\":false},"
+                   "{\"id\":5,\"content\":\"<tool_response>\",\"special\":false},"
+                   "{\"id\":6,\"content\":\"<|fim_prefix|>\",\"special\":false}"
+                   "]}");
+        write_file(dir / "tokenizer_config.json",
+                   "{\"added_tokens_decoder\":{"
+                   "\"7\":{\"content\":\"<|fim_suffix|>\",\"special\":false},"
+                   "\"8\":{\"content\":\"<|endoftext|>\",\"special\":true}"
+                   "}}");
+        Tokenizer added_tok;
+        if (!added_tok.load(dir.string())) {
+            std::printf("FAIL added_tok load\n");
+            std::filesystem::remove_all(dir);
+            return 1;
+        }
+        check("decode special:true EOS returns empty",
+              added_tok.decode(2).empty() && added_tok.decode(8).empty(),
+              added_tok.decode(2) + "/" + added_tok.decode(8));
+        check("decode special:true <think> preserved",
+              added_tok.decode(3) == "<think>",
+              added_tok.decode(3));
+        check("decode special:false added tokens return text",
+              added_tok.decode(4) == "<tool_call>" &&
+                  added_tok.decode(5) == "<tool_response>" &&
+                  added_tok.decode(6) == "<|fim_prefix|>" &&
+                  added_tok.decode(7) == "<|fim_suffix|>",
+              added_tok.decode(4) + "|" + added_tok.decode(5) + "|" +
+                  added_tok.decode(6) + "|" + added_tok.decode(7));
+        const auto encoded_added = added_tok.encode("<tool_response>a<|fim_prefix|>");
+        check("encode special:false added tokens remain atomic",
+              encoded_added == std::vector<int>{5, 0, 6},
+              ids_to_string(encoded_added));
+
+        std::filesystem::remove_all(dir);
+        dir.clear();
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         if (!dir.empty()) {

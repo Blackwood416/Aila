@@ -215,6 +215,8 @@ bool Tokenizer::load(const std::string& model_dir) {
     merge_rank_.clear();
     special_tokens_.clear();
     special_token_order_.clear();
+    added_token_ids_.clear();
+    true_special_token_ids_.clear();
     chat_template_.clear();
     bos_token_.clear();
     eos_token_.clear();
@@ -259,20 +261,47 @@ bool Tokenizer::load(const std::string& model_dir) {
 
             auto added_tokens = tj_doc["added_tokens"].get_array();
             for (auto token_obj : added_tokens) {
-                std::string_view content = token_obj["content"].get_string();
-                int64_t id = token_obj["id"].get_int64();
-                std::string tok_str(content);
+                std::string tok_str;
+                bool has_content = false;
+                int64_t id = -1;
+                bool has_id = false;
+                bool is_special = false;
+                for (auto field : token_obj.get_object()) {
+                    std::string_view key = field.unescaped_key();
+                    if (key == "content") {
+                        std::string_view content;
+                        if (field.value().get_string().get(content) == simdjson::SUCCESS) {
+                            tok_str.assign(content.data(), content.size());
+                            has_content = true;
+                        }
+                    } else if (key == "id") {
+                        has_id = field.value().get_int64().get(id) == simdjson::SUCCESS;
+                    } else if (key == "special") {
+                        bool special_val = false;
+                        if (field.value().get_bool().get(special_val) == simdjson::SUCCESS) {
+                            is_special = special_val;
+                        }
+                    }
+                }
+                if (!has_content || !has_id || id < 0) {
+                    continue;
+                }
+                const int tok_id = static_cast<int>(id);
 
-                token_to_id_[tok_str] = static_cast<int>(id);
+                token_to_id_[tok_str] = tok_id;
                 if (id >= static_cast<int64_t>(id_to_token_.size())) {
                     id_to_token_.resize(static_cast<size_t>(id) + 1);
                 }
-                id_to_token_[static_cast<int>(id)] = tok_str;
-                special_tokens_[tok_str] = static_cast<int>(id);
+                id_to_token_[tok_id] = tok_str;
+                special_tokens_[tok_str] = tok_id;
+                added_token_ids_.insert(tok_id);
+                if (is_special) {
+                    true_special_token_ids_.insert(tok_id);
+                }
             }
 
-            AILA_LOG_INFO("[Tokenizer] Loaded %zu special tokens from tokenizer.json",
-                          special_tokens_.size());
+            AILA_LOG_INFO("[Tokenizer] Loaded %zu added tokens from tokenizer.json (%zu special)",
+                          added_token_ids_.size(), true_special_token_ids_.size());
         } catch (const std::exception& e) {
             AILA_LOG_WARN("[Tokenizer] Could not load tokenizer.json special tokens: %s", e.what());
         }
@@ -405,23 +434,36 @@ bool Tokenizer::load(const std::string& model_dir) {
                 std::string tok_str(content_view);
                 
                 int64_t id = std::stoll(std::string(id_str));
+                if (id < 0) {
+                    continue;
+                }
+                const int tok_id = static_cast<int>(id);
                 
-                token_to_id_[tok_str] = static_cast<int>(id);
+                token_to_id_[tok_str] = tok_id;
                 if (id >= static_cast<int64_t>(id_to_token_.size())) {
                     id_to_token_.resize(static_cast<size_t>(id) + 1);
                 }
-                id_to_token_[static_cast<int>(id)] = tok_str;
+                id_to_token_[tok_id] = tok_str;
 
+                bool has_special = false;
                 bool is_special = false;
                 simdjson::dom::element special_val;
                 if (token_obj.at_key("special").get(special_val) == simdjson::SUCCESS) {
-                    if (special_val.get_bool().get(is_special) != simdjson::SUCCESS) {
+                    if (special_val.get_bool().get(is_special) == simdjson::SUCCESS) {
+                        has_special = true;
+                    } else {
                         is_special = false;
                     }
                 }
 
-                if (is_special || tok_str == "<asr_text>" || tok_str == "<think>" || tok_str == "</think>") {
-                    special_tokens_[tok_str] = static_cast<int>(id);
+                special_tokens_[tok_str] = tok_id;
+                added_token_ids_.insert(tok_id);
+                if (has_special) {
+                    if (is_special) {
+                        true_special_token_ids_.insert(tok_id);
+                    } else {
+                        true_special_token_ids_.erase(tok_id);
+                    }
                 }
                 loaded_count++;
             }
@@ -981,12 +1023,15 @@ std::string Tokenizer::decode(int token_id) const {
 
     const std::string& token = id_to_token_[token_id];
 
-    if (special_tokens_.count(token)) {
+    if (true_special_token_ids_.count(token_id)) {
         // Keep think markers and ASR text tags visible so users and downstreams can parse them.
         if (token == "<think>" || token == "</think>" || token == "<asr_text>") {
             return token;
         }
         return "";
+    }
+    if (added_token_ids_.count(token_id)) {
+        return token;
     }
 
     if (sentencepiece_bpe_) {

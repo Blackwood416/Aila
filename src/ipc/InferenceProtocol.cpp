@@ -576,6 +576,7 @@ Limits extended_context_limits() noexcept {
     limits.maxAttachmentBytes = kExtendedMaxAttachmentBytes;
     limits.maxPrefillChunkSize = kExtendedMaxPrefillChunkSize;
     limits.maxOutstandingTokens = kExtendedMaxOutstandingTokens;
+    limits.maxIngressBytes = kExtendedMaxIngressBytes;
     return limits;
 }
 // Each optional extension raises a disjoint set of fields, and every field's
@@ -602,7 +603,7 @@ Limits configure_limits_ceiling(const Limits& offered,
             ceiling.maxGeneratedTokens = kExtendedMaxGeneratedTokens;
         }
     }
-    // The context extension owns four fields and each is raised only from its
+    // The context extension owns five fields and each is raised only from its
     // untouched default, so a Worker that deliberately offered a smaller value
     // keeps it and a larger one is never silently clamped back down.
     if (std::find(requiredCapabilities.begin(), requiredCapabilities.end(), kExtendedContextCapability) != requiredCapabilities.end()) {
@@ -610,6 +611,7 @@ Limits configure_limits_ceiling(const Limits& offered,
         if (ceiling.maxAttachmentBytes == defaults.maxAttachmentBytes) ceiling.maxAttachmentBytes = kExtendedMaxAttachmentBytes;
         if (ceiling.maxPrefillChunkSize == defaults.maxPrefillChunkSize) ceiling.maxPrefillChunkSize = kExtendedMaxPrefillChunkSize;
         if (ceiling.maxOutstandingTokens == defaults.maxOutstandingTokens) ceiling.maxOutstandingTokens = kExtendedMaxOutstandingTokens;
+        if (ceiling.maxIngressBytes == defaults.maxIngressBytes) ceiling.maxIngressBytes = kExtendedMaxIngressBytes;
     }
     return ceiling;
 }

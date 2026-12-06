@@ -136,7 +136,7 @@ class ToolRunner(http.Runner):
 
     def validation(self):
         mutations = [
-            ("strict", lambda b: b["tools"][0]["function"].update(strict=True), "unsupported_parameter"),
+            ("strict_type", lambda b: b["tools"][0]["function"].update(strict="true"), "invalid_parameter"),
             ("unknown_choice", lambda b: b["tool_choice"]["function"].update(name="missing"), "invalid_parameter"),
             ("duplicate", lambda b: b["tools"].append(copy.deepcopy(b["tools"][0])), "invalid_parameter"),
             ("orphan", lambda b: b["messages"].append({"role": "tool", "tool_call_id": "orphan", "content": "value"}), "invalid_parameter"),
@@ -149,6 +149,12 @@ class ToolRunner(http.Runner):
             http.check(value.get("error", {}).get("code") == code, "Invalid tool request received the wrong error")
             records.append({"name": label, "error": value, "timing": timing})
             self.idle()
+        strict_body = self.payload()
+        strict_body["tools"][0]["function"]["strict"] = True
+        strict_body["tools"][1]["function"]["strict"] = None
+        strict_semantic, strict_record = self.json_result("strict_passthrough", strict_body)
+        http.check(len(strict_semantic.get("tool_calls", [])) == 1, "strict=True tool request failed")
+        records.append({"name": "strict_accepted", "result": strict_record})
         return records
 
     def output_errors(self):

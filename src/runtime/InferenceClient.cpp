@@ -1206,13 +1206,14 @@ std::shared_ptr<InferenceClient> InferenceClient::Connect(
         options.requiredCapabilities.emplace_back("extended_generation_v1");
     }
     // The context extension is a separate capability, so it is auto-required
-    // only when the caller widened one of its four fields past the default.
+    // only when the caller widened one of its five fields past the default.
     // A peer without it is rejected before the configure command is written.
     const wire::Limits defaults;
     if ((options.limits.maxPromptTokens > defaults.maxPromptTokens ||
          options.limits.maxAttachmentBytes > defaults.maxAttachmentBytes ||
          options.limits.maxPrefillChunkSize > defaults.maxPrefillChunkSize ||
-         options.limits.maxOutstandingTokens > defaults.maxOutstandingTokens) &&
+         options.limits.maxOutstandingTokens > defaults.maxOutstandingTokens ||
+         options.limits.maxIngressBytes > defaults.maxIngressBytes) &&
         std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_context_v1") == options.requiredCapabilities.end()) {
         options.requiredCapabilities.emplace_back("extended_context_v1");
     }

@@ -57,12 +57,17 @@ def run_case(args, name, reference):
                 check(sample["memory"]["device_limit_bytes"] == sample["memory"]["pinned_host_limit_bytes"] == 0,
                       "HTTP observation differs from applied limits")
             if target == "error":
-                check(sample["sampling_stopped"] and sample["failures"] == 1, "Failed sampling did not stop")
+                check(not sample["sampling_stopped"] and sample["failures"] >= 1,
+                      "Transient sampling error permanently stopped sampler")
                 check(sample["error"] == ("timeout" if name == "query_timeout" else "query_failed"), "Wrong query failure")
-                time.sleep(.35)
-                later = runner.health()["runtime_memory"]
-                check(later["samples"] == sample["samples"] and later["age_ms"] > sample["age_ms"],
-                      "Failed sampler retried or refreshed stale data")
+                retry_deadline = time.monotonic() + (3.0 if name == "query_timeout" else 1.5)
+                while True:
+                    later = runner.health()["runtime_memory"]
+                    if not later["sampling_stopped"] and later["samples"] > sample["samples"] and later["failures"] > sample["failures"]:
+                        break
+                    check(time.monotonic() < retry_deadline,
+                          f"Resilient sampler did not continue sampling after transient failure: first={sample} later={later}")
+                    time.sleep(0.05)
             check(max(row["seconds"] for row in runner.health_samples) < .75,
                   "HTTP health waited for the memory RPC")
         else:

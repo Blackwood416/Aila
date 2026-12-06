@@ -478,6 +478,7 @@ void TestExtendedContextLimits() {
                absolute.maxAttachmentBytes == wire::kExtendedMaxAttachmentBytes &&
                absolute.maxPrefillChunkSize == wire::kExtendedMaxPrefillChunkSize &&
                absolute.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens &&
+               absolute.maxIngressBytes == wire::kExtendedMaxIngressBytes &&
                absolute.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
            "Absolute combination ceiling lost an extended field");
     // The aggregate budget must admit four maximal prompt+output requests, and
@@ -490,12 +491,13 @@ void TestExtendedContextLimits() {
 
     // Default validation still refuses each widened field; the capability is
     // what unlocks them, exactly as with the generation extension.
-    for (int field = 0; field != 4; ++field) {
+    for (int field = 0; field != 5; ++field) {
         auto widened = wire::hard_limits();
         if (field == 0) widened.maxPromptTokens = wire::kExtendedMaxPromptTokens;
         if (field == 1) widened.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
         if (field == 2) widened.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
         if (field == 3) widened.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
+        if (field == 4) widened.maxIngressBytes = wire::kExtendedMaxIngressBytes;
         Expect(!wire::validate_limits(widened, error), "Unqualified context ceiling was accepted");
     }
 
@@ -509,6 +511,7 @@ void TestExtendedContextLimits() {
     configure.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
     configure.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
     configure.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
+    configure.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
     Frame frame = Make(configure);
     wire::Command parsed;
     Success(wire::parse_command(frame, parsed, error), error);
@@ -517,6 +520,7 @@ void TestExtendedContextLimits() {
                parsed.limits.maxAttachmentBytes == wire::kExtendedMaxAttachmentBytes &&
                parsed.limits.maxPrefillChunkSize == wire::kExtendedMaxPrefillChunkSize &&
                parsed.limits.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens &&
+               parsed.limits.maxIngressBytes == wire::kExtendedMaxIngressBytes &&
                parsed.limits.maxSessions == 4 && parsed.limits.tokenWindow == 32,
            "Combined extension perturbed unrelated limits");
     Expect(!wire::validate_limits(configure.limits, error), "Combined ceiling leaked past default validation");
@@ -534,6 +538,9 @@ void TestExtendedContextLimits() {
     overflow = configure;
     overflow.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens + 1;
     Expect(!wire::make_command(overflow, frame, error), "Outstanding ceiling overflow was accepted");
+    overflow = configure;
+    overflow.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes + 1;
+    Expect(!wire::make_command(overflow, frame, error), "Ingress ceiling overflow was accepted");
 
     // A Worker deliberately offering a smaller ceiling keeps it, and the two
     // extensions compose independently.
@@ -545,18 +552,21 @@ void TestExtendedContextLimits() {
     Expect(ceiling.maxPromptTokens == 8192 && ceiling.maxGeneratedTokens == 512 &&
                ceiling.maxAttachmentBytes == wire::kExtendedMaxAttachmentBytes &&
                ceiling.maxPrefillChunkSize == wire::kExtendedMaxPrefillChunkSize &&
-               ceiling.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens,
+               ceiling.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens &&
+               ceiling.maxIngressBytes == wire::kExtendedMaxIngressBytes,
            "Extension widened a deliberately reduced ceiling");
     const auto generationOnly = wire::configure_limits_ceiling(
         wire::hard_limits(), {std::string(wire::kExtendedGenerationCapability)});
     Expect(generationOnly.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokens &&
                generationOnly.maxPromptTokens == wire::hard_limits().maxPromptTokens &&
-               generationOnly.maxOutstandingTokens == wire::hard_limits().maxOutstandingTokens,
+               generationOnly.maxOutstandingTokens == wire::hard_limits().maxOutstandingTokens &&
+               generationOnly.maxIngressBytes == wire::hard_limits().maxIngressBytes,
            "Generation extension silently widened a context field");
     const auto contextOnly = wire::configure_limits_ceiling(
         wire::hard_limits(), {std::string(wire::kExtendedContextCapability)});
     Expect(contextOnly.maxGeneratedTokens == wire::hard_limits().maxGeneratedTokens &&
-               contextOnly.maxPromptTokens == wire::kExtendedMaxPromptTokens,
+               contextOnly.maxPromptTokens == wire::kExtendedMaxPromptTokens &&
+               contextOnly.maxIngressBytes == wire::kExtendedMaxIngressBytes,
            "Context extension silently widened the generation field");
 
     const auto generationV2Only = wire::configure_limits_ceiling(

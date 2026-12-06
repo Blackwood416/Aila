@@ -67,7 +67,7 @@ struct ValidationError {
 // Default/hello bounds retain the original wire revision. The optional
 // extended_generation_v1 configuration raises only maxGeneratedTokens, while
 // the independent extended_context_v1 configuration raises the prompt,
-// attachment, prefill-chunk and aggregate reserved-token ceilings.
+// attachment, prefill-chunk, aggregate reserved-token, and ingress ceilings.
 // maxSessionCacheBytes == 0 means no byte ceiling beyond the session count.
 // The offered hard limit may also be zero; then a finite requested ceiling is valid.
 struct Limits {
@@ -117,6 +117,7 @@ inline constexpr uint32_t kExtendedMaxAttachmentBytes = 1024 * 1024;
 inline constexpr uint32_t kExtendedMaxPrefillChunkSize = 8192;
 inline constexpr uint64_t kExtendedMaxOutstandingTokens =
     4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
+inline constexpr uint64_t kExtendedMaxIngressBytes = 32ULL * 1024 * 1024;
 Limits extended_context_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1

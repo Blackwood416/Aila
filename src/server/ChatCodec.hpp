@@ -53,6 +53,8 @@ struct PreparedChat {
     bool parallelToolCalls = true;
     std::vector<int32_t> promptIds;
     std::vector<ChatVisionImage> images;
+    std::vector<std::string> stopSequences;
+    std::vector<std::string> allowedTools;
     std::string renderedPromptTemplate;
     std::string visionSentinelPrefix;
     runtime::InferenceRequestOptions options;
@@ -126,6 +128,8 @@ public:
 
     std::vector<std::string> Begin();
     std::vector<std::string> PushText(std::string_view bytes);
+    std::vector<std::string> PushToken(std::string_view bytes);
+    bool StopSequenceMatched() const noexcept;
     ChatCompletion Finish(const ipc::v2::Summary& summary, bool localFailure = false);
     // Use after a thrown ApiError or another HTTP-layer failure; stream output
     // receives an error payload and [DONE], never a successful finish_reason.

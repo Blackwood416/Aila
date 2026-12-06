@@ -1365,13 +1365,14 @@ void ExtendedGenerationNegotiation() {
 }
 
 void ExtendedContextNegotiation() {
-    // Each of the four context fields, widened in isolation, must auto-require
+    // Each of the five context fields, widened in isolation, must auto-require
     // extended_context_v1 so an unqualified peer fails before configure.
     const auto widen = [](InferenceClientOptions& options, int field) {
         if (field == 0) options.limits.maxPromptTokens = wire::kExtendedMaxPromptTokens;
         if (field == 1) options.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
         if (field == 2) options.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
         if (field == 3) options.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
+        if (field == 4) options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
         // The prompt and attachment fields are independent but must stay
         // mutually consistent: the attachment must be able to carry the prompt.
         options.limits.maxAttachmentBytes = std::max(
@@ -1380,7 +1381,7 @@ void ExtendedContextNegotiation() {
         options.limits.maxPrefillChunkSize = std::min(options.limits.maxPrefillChunkSize,
                                                       options.limits.maxPromptTokens);
     };
-    for (int field = 0; field != 4; ++field) {
+    for (int field = 0; field != 5; ++field) {
         auto transport = std::make_shared<ControlledTransport>();
         InferenceClientOptions options;
         widen(options, field);
@@ -1392,7 +1393,7 @@ void ExtendedContextNegotiation() {
 
     auto hello = Hello();
     hello.capabilities = wire::supported_capabilities();
-    for (int field = 0; field != 4; ++field) {
+    for (int field = 0; field != 5; ++field) {
         auto transport = std::make_shared<ControlledTransport>(hello);
         InferenceClientOptions options;
         widen(options, field);
@@ -1410,6 +1411,7 @@ void ExtendedContextNegotiation() {
                    command.limits.maxAttachmentBytes == options.limits.maxAttachmentBytes &&
                    command.limits.maxPrefillChunkSize == options.limits.maxPrefillChunkSize &&
                    command.limits.maxOutstandingTokens == options.limits.maxOutstandingTokens &&
+                   command.limits.maxIngressBytes == options.limits.maxIngressBytes &&
                    command.limits.maxGeneratedTokens == options.limits.maxGeneratedTokens,
                "Context widen changed an unrelated negotiated field");
         client->Shutdown(2s);

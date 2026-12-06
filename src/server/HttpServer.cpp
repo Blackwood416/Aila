@@ -85,6 +85,15 @@ std::string TrimAsciiWhitespace(std::string_view text) {
     return std::string(text.substr(start, end - start));
 }
 
+std::string ContentTypeBase(std::string_view raw) {
+    const auto delimiter = raw.find(';');
+    std::string base = TrimAsciiWhitespace(raw.substr(0, delimiter));
+    for (char& ch : base) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return base;
+}
+
 // Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
 class WorkerLogCapture {
 public:
@@ -620,6 +629,8 @@ public:
                 lock.unlock();
                 std::optional<wire::RuntimeMemoryInfo> sample;
                 const char* error = nullptr;
+                bool fatalClientError = false;
+                std::string errorDetail;
                 try {
                     sample = client->QueryMemory(1s);
                     if (sample->usage && (sample->usage->deviceLimitBytes != options.maxDeviceBytes ||
@@ -630,7 +641,18 @@ public:
                 }
                 catch (const host::InferenceClientError& failure) {
                     error = failure.Code() == host::ClientErrorCode::Timeout ? "timeout" : "query_failed";
-                } catch (...) { error = "query_failed"; }
+                    errorDetail = failure.what();
+                    fatalClientError = (failure.Code() == host::ClientErrorCode::Closed);
+                } catch (const std::exception& failure) {
+                    error = "query_failed";
+                    errorDetail = failure.what();
+                } catch (...) {
+                    error = "query_failed";
+                }
+                const auto clientStatus = client->Snapshot().status;
+                if (clientStatus == wire::DomainStatus::Closed || clientStatus == wire::DomainStatus::Faulted) {
+                    fatalClientError = true;
+                }
                 lock.lock();
                 memoryObservedAt = Clock::now();
                 memoryInfo = std::move(sample);
@@ -638,11 +660,15 @@ public:
                 ++memorySamples;
                 if (error) {
                     ++memoryFailures;
-                    // A timed-out RPC can still be pending. Never accumulate
-                    // more diagnostic calls or silently retry a failed sample.
-                    break;
+                    DefaultServerLog().Warn("worker:llm",
+                        std::string("Runtime memory query failed (") + error +
+                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")");
+                    if (fatalClientError) {
+                        break;
+                    }
+                } else if (memoryInfo && memoryInfo->state == wire::RuntimeMemoryState::Busy) {
+                    ++memoryBusySamples;
                 }
-                if (memoryInfo->state == wire::RuntimeMemoryState::Busy) ++memoryBusySamples;
                 if (memoryChanged.wait_for(lock, options.memorySampleInterval, [&] { return memoryStopRequested; })) break;
             }
             memorySamplingStopped = true;
@@ -721,9 +747,7 @@ public:
             throw ApiError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
         auto connection = request->getConnectionPtr().lock();
         if (!connection || !connection->connected()) return;
-        const auto& contentType = request->getHeader("content-type");
-        const auto delimiter = contentType.find(';');
-        if (contentType.substr(0, delimiter) != "application/json")
+        if (ContentTypeBase(request->getHeader("content-type")) != "application/json")
             throw ApiError(415, "unsupported_media_type", "Use application/json");
         if (!request->getHeader("content-encoding").empty() && request->getHeader("content-encoding") != "identity")
             throw ApiError(415, "unsupported_content_encoding", "Compressed request bodies are not supported");
@@ -1666,7 +1690,7 @@ void RequestRun::Execute() noexcept {
         if (session && service && service->options.reuseSessions && !hasVisionRequest &&
             outcome == "completed" && !cancelled.load() && !ioFailed.load()) {
             try {
-                const auto state = session->Query(2s);
+                const auto state = session->Query(5s);
                 const bool keep = !state.busy && state.contextLength &&
                                   *state.contextLength == completedTokens.size();
                 if (prefix_diag_enabled()) {
@@ -1764,22 +1788,23 @@ void RequestRun::Execute() noexcept {
                     if (!Alive()) return false;
                     TouchActivity();
                     auto frames = output->PushText(chunk);
-                    if (streaming && !OfferAll(std::move(frames))) return false;
+                    if (streaming && !frames.empty() && !OfferAll(std::move(frames))) return false;
+                    if (output->StopSequenceMatched()) return false;
                     return Alive();
                 },
-                [&]() -> bool { return !Alive(); },
+                [&]() -> bool { return !Alive() || output->StopSequenceMatched(); },
                 runBudget);
             tempFiles.Cleanup();
             if (timedOut.load() && !cancelled.load() && !ioFailed.load()) {
                 throw makeTimeoutError();
             }
             wire::Summary summary;
-            if (dgRes.cancelled || !Alive()) {
+            if ((dgRes.cancelled && !output->StopSequenceMatched()) || !Alive()) {
                 summary.status = wire::RequestStatus::Cancelled;
                 summary.endReason = wire::EndReason::Cancelled;
             } else {
                 summary.status = wire::RequestStatus::Completed;
-                summary.endReason = (dgRes.finishReason == "length")
+                summary.endReason = (dgRes.finishReason == "length" && !output->StopSequenceMatched())
                     ? wire::EndReason::Length
                     : wire::EndReason::StopToken;
             }
@@ -1807,7 +1832,7 @@ void RequestRun::Execute() noexcept {
         hasVisionRequest = !prepared.images.empty();
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
-        const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 2s) : (Clock::now() + 2s);
+        const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
         while (!session && Alive()) {
             try {
                 const auto budget = RemainingBudget();
@@ -1960,7 +1985,7 @@ void RequestRun::Execute() noexcept {
                 break;
             }
             if (service->options.reuseSessions && !hasVisionRequest) completedTokens.push_back(next.event->tokenId);
-            auto frames = output->PushText(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
+            auto frames = output->PushToken(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming) {
                 if (!frames.empty()) {
                     if (!OfferAll(std::move(frames))) break;
@@ -1969,6 +1994,45 @@ void RequestRun::Execute() noexcept {
                     if (!Offer(std::string(kSseKeepaliveFrame))) break;
                     lastWireSentAt = Clock::now();
                 }
+            }
+            if (output->StopSequenceMatched()) {
+                try {
+                    const auto cancelBudget = std::min(RemainingBudget(), std::chrono::milliseconds(5000));
+                    (void)request->Cancel(cancelBudget);
+                } catch (...) {}
+                while (Alive()) {
+                    const auto tail = request->Read(10ms);
+                    if (tail.status == host::InferenceReadStatus::Timeout) {
+                        if (streaming && Alive() && Clock::now() - lastWireSentAt >= kSseKeepaliveInterval) {
+                            if (!Offer(std::string(kSseKeepaliveFrame))) break;
+                            lastWireSentAt = Clock::now();
+                        }
+                        continue;
+                    }
+                    if (tail.status == host::InferenceReadStatus::Closed || !tail.event) {
+                        throw ApiError(502, "incomplete_inference", "Worker closed the request without a terminal event");
+                    }
+                    TouchActivity();
+                    if (tail.event->terminal) {
+                        generated = tail.event->summary.generatedTokens;
+                        finishReason = "stop";
+                        auto summary = tail.event->summary;
+                        summary.promptTokensProcessed += cachedPromptTokens;
+                        auto completion = output->Finish(summary, tail.event->localFailure || tail.event->deliveryAbandoned);
+                        for (const auto& w : completion.warnings) {
+                            if (w.rfind("unclosed_thinking=true", 0) == 0) unclosedThinking = true;
+                        }
+                        outcome = completion.failed ? "failed" : "completed";
+                        releaseInference();
+                        if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
+                        else SendJson(std::move(completion.json), completion.httpStatus);
+                        break;
+                    }
+                    if (service->options.reuseSessions && !hasVisionRequest) {
+                        completedTokens.push_back(tail.event->tokenId);
+                    }
+                }
+                break;
             }
         }
         if (timedOut.load() && !cancelled.load() && !ioFailed.load()) {
@@ -2038,12 +2102,7 @@ void RequestRun::Execute() noexcept {
 }
 
 std::string MediaContentTypeBase(const drogon::HttpRequestPtr& request) {
-    const auto& raw = request->getHeader("content-type");
-    const auto semi = raw.find(';');
-    std::string base = raw.substr(0, semi);
-    while (!base.empty() && (base.back() == ' ' || base.back() == '\t')) base.pop_back();
-    for (char& ch : base) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return base;
+    return ContentTypeBase(request->getHeader("content-type"));
 }
 
 std::string DecodeBase64Field(std::string_view raw, std::string_view fieldName) {
@@ -2893,11 +2952,8 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty()) {
-                    const auto delimiter = contentType.find(';');
-                    if (contentType.substr(0, delimiter) != "application/json") {
-                        throw ApiError(415, "unsupported_media_type", "Use application/json");
-                    }
+                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                    throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
             } catch (const ApiError& error) {
@@ -2917,11 +2973,8 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_stopping", "Server is stopping");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty()) {
-                    const auto delimiter = contentType.find(';');
-                    if (contentType.substr(0, delimiter) != "application/json") {
-                        throw ApiError(415, "unsupported_media_type", "Use application/json");
-                    }
+                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                    throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 const Json::Value out = service->RequestRestart(request->body());
                 DefaultServerLog().Info("server",
@@ -3073,6 +3126,9 @@ int RunHttpServer(const ServerOptions& options,
                     clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
                     clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
                         uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
+                    if (options.contextTokens > wire::hard_limits().maxPromptTokens) {
+                        clientOptions.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
+                    }
                     clientOptions.maxDecodeBatchSize = options.maxDecodeBatchSize;
                     clientOptions.handshakeTimeout = 10s;
                     clientOptions.commandTimeout = 120s;
