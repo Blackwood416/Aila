@@ -903,6 +903,74 @@ void TestUnknownCommandAndLogLimitReduction() {
     h.Shutdown();
 }
 
+void TestHighRateEventPumping() {
+    Harness h("qwen3_nf4");
+    wire::Limits limits;
+    limits.tokenWindow = 32;
+    limits.maxBufferedTokensPerRequest = 128;
+    limits.maxGeneratedTokens = 256;
+    h.Configure(limits);
+    const auto model = h.Load();
+    const auto session = h.Create(model);
+    constexpr uint32_t kTokens = 100;
+    const auto request = h.Submit(session, kTokens);
+
+    const auto start = Clock::now();
+    uint64_t receivedTokens = 0;
+    uint64_t acked = 0;
+    bool terminalSeen = false;
+    std::vector<uint64_t> ackRpcIds;
+    const auto deadline = start + 5s;
+    while (!terminalSeen && Clock::now() < deadline) {
+        aila::worker::InferenceWorkerOutput output;
+        if (!h.worker.ReadEvent(output, 200ms)) continue;
+        wire::Event event;
+        wire::ValidationError error;
+        Expect(wire::parse_event(output.frame, event, error, h.limits), "parse_event: " + error.message);
+        Expect(event.eventOrdinal == ++h.lastOrdinal, "global event ordinal gap");
+        if (output.written) output.written();
+        if (event.kind == wire::EventKind::Token) {
+            ++receivedTokens;
+            Expect(event.sequence == receivedTokens, "token sequence mismatch during high-rate pump");
+            if (receivedTokens - acked >= 16) {
+                wire::Command ack;
+                ack.method = wire::Method::RequestAck;
+                ack.inferenceId = request;
+                ack.consumedSequence = receivedTokens;
+                ackRpcIds.push_back(h.Send(ack));
+                acked = receivedTokens;
+            }
+        } else if (event.kind == wire::EventKind::Terminal) {
+            Expect(event.summary.status == wire::RequestStatus::Completed &&
+                   event.summary.generatedTokens == kTokens,
+                   "high-rate request did not complete cleanly: " + event.summary.message);
+            wire::Command ack;
+            ack.method = wire::Method::RequestAck;
+            ack.inferenceId = request;
+            ack.consumedSequence = event.sequence;
+            ackRpcIds.push_back(h.Send(ack));
+            terminalSeen = true;
+        }
+    }
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    Expect(terminalSeen && receivedTokens == kTokens, "high-rate event stream did not reach terminal");
+    Expect(elapsedMs < 500,
+           "event pumping was timer-throttled (" + std::to_string(elapsedMs) + " ms for " +
+               std::to_string(kTokens) + " tokens)");
+    for (const auto rpcId : ackRpcIds) {
+        const auto ackResp = h.Wait(rpcId, false);
+        Expect(ackResp.kind == wire::ResponseKind::Result, "async ACK failed: " + ackResp.message);
+    }
+    const auto finalResp = h.Wait(request, false);
+    Expect(finalResp.kind == wire::ResponseKind::Result &&
+           finalResp.summary.status == wire::RequestStatus::Completed &&
+           finalResp.summary.generatedTokens == kTokens,
+           "high-rate final response mismatch");
+    h.WaitOutstanding(0);
+    h.Release(wire::ObjectType::Request, request);
+    h.Shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -932,6 +1000,7 @@ int main() {
         TestDecodeBatchingConfigurationRejectionAndRecovery();
         TestWorkerLogControl();
         TestRuntimeMemoryDoesNotBlockControl();
+        TestHighRateEventPumping();
         std::cout << "[PASS] inference Worker lifecycle, routing, backpressure, faults and reservations\n";
         return 0;
     } catch (const std::exception& error) {

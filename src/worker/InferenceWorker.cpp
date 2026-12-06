@@ -304,6 +304,14 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         events.Stop();
     }
 
+    void WakeControl() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            controlWakeup = true;
+        }
+        changed.notify_one();
+    }
+
     void Post(std::function<void()> completion) {
         {
             std::lock_guard<std::mutex> lock(inputMutex);
@@ -350,7 +358,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             domainFaulted.store(true);
         } catch (...) { domainFaulted.store(true); }
         if (scheduler) scheduler->ReportRuntimeFault(message);
-        changed.notify_one();
+        WakeControl();
     }
 
     void CheckLifecycleFault() {
@@ -1011,7 +1019,10 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         auto weak = weak_from_this();
         events.Push({std::move(frame), [weak, afterWrite = std::move(afterWrite)] {
             if (afterWrite) afterWrite();
-            if (auto self = weak.lock()) { --self->pendingEvents; self->changed.notify_one(); }
+            if (auto self = weak.lock()) {
+                --self->pendingEvents;
+                self->WakeControl();
+            }
         }});
     }
 
@@ -1028,7 +1039,11 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         final.summary = record->summary;
         record->finalPending.store(true);
         const std::weak_ptr<RequestRecord> weak = record;
-        SendResponse(std::move(final), {}, [weak] { if (auto value = weak.lock()) value->finalPending.store(false); });
+        const auto weakSelf = weak_from_this();
+        SendResponse(std::move(final), {}, [weak, weakSelf] {
+            if (auto value = weak.lock()) value->finalPending.store(false);
+            if (auto self = weakSelf.lock()) self->WakeControl();
+        });
         record->finalQueued = true;
         // Registry still owns the parent. Its last GPU reference is moved to
         // the lifecycle reaper, never to a response/event writer.
@@ -1160,14 +1175,16 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         try {
             auto bounded = BoundedMessage(message);
             const uint64_t bytes = bounded.size() * 6 + 512;
-            std::unique_lock<std::mutex> lock(logMutex, std::try_to_lock);
-            const auto limit = logLimit.load();
-            if (!lock.owns_lock() || !logsAccepting.load() || logBytes > limit || bytes > limit - logBytes) {
-                ++droppedLogs; return;
+            {
+                std::unique_lock<std::mutex> lock(logMutex, std::try_to_lock);
+                const auto limit = logLimit.load();
+                if (!lock.owns_lock() || !logsAccepting.load() || logBytes > limit || bytes > limit - logBytes) {
+                    ++droppedLogs; return;
+                }
+                logs.push_back({level, std::move(bounded), bytes});
+                logBytes += bytes;
             }
-            logs.push_back({level, std::move(bounded), bytes});
-            logBytes += bytes;
-            changed.notify_one();
+            WakeControl();
         } catch (...) { ++droppedLogs; }
     }
 
@@ -1219,6 +1236,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 std::deque<std::function<void()>> ready;
                 {
                     std::lock_guard<std::mutex> lock(inputMutex);
+                    controlWakeup = false;
                     ready.swap(completions);
                 }
                 for (auto& operation : ready) operation();
@@ -1237,7 +1255,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 Reap();
                 FinishShutdown();
                 std::unique_lock<std::mutex> lock(inputMutex);
-                changed.wait_for(lock, 1ms, [&] { return abort.load() || closed.load() || !inputs.empty() || !completions.empty(); });
+                changed.wait_for(lock, 1ms, [&] {
+                    return abort.load() || closed.load() || !inputs.empty() || !completions.empty() || controlWakeup;
+                });
             }
         } catch (const std::exception& exception) { Fail(exception.what()); }
         catch (...) { Fail("Unknown Worker control failure"); }
@@ -1298,6 +1318,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::deque<std::function<void()>> completions;
     uint64_t lastRpcId = 0, pendingCommands = 0, pendingNormalCommands = 0, ingressBytes = 0;
     bool ingressClosed = false;
+    bool controlWakeup = false;
     OutputQueue responses, events;
     std::atomic<uint64_t> pendingEvents{0};
 
