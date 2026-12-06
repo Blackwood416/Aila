@@ -42,6 +42,7 @@ struct SamplingInput {
     std::mt19937& rng;
     bool forceHost = false;
     bool legacyPrefillLogits = false;
+    const std::vector<int>* bannedTokenIds = nullptr;
 };
 
 struct ExecutionResult {

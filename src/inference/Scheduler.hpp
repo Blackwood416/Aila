@@ -42,6 +42,7 @@ struct RequestEvent {
     int tokenId = -1; // Set only for Token events.
     RequestStatus status = RequestStatus::Queued;
     RequestEndReason endReason = RequestEndReason::None;
+    std::optional<int> stopTokenId;
     size_t promptTokensProcessed = 0;
     size_t generatedTokens = 0; // Tokens published to this stream.
     std::optional<ErrorCode> errorCode;
@@ -59,6 +60,7 @@ struct ScheduledRequestSnapshot {
     uint64_t requestId = 0;
     RequestStatus status = RequestStatus::Queued;
     RequestEndReason endReason = RequestEndReason::None;
+    std::optional<int> stopTokenId;
     size_t promptTokensProcessed = 0;
     size_t generatedTokens = 0;
     size_t bufferedTokens = 0;

@@ -37,6 +37,8 @@ struct ChatSettings {
     size_t maxBodyBytes = 2 * 1024 * 1024;
     size_t maxOutputBytes = 262144;
     double defaultTemperature = 0.6;
+    double defaultTopP = 0.95;
+    uint32_t defaultTopK = 20;
     ModelFamily family = ModelFamily::Qwen3Dense;
     bool allowVision = false;
     chat::ReasoningEffortCapabilities reasoningEffort;

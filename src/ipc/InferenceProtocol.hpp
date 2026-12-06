@@ -2,6 +2,7 @@
 
 #include "ipc/IpcProtocol.hpp"
 #include "generation/ThinkingBudget.hpp"
+#include "generation/ToolCallGuard.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -190,6 +191,7 @@ struct GenerationOptions {
 
 // Optional thinking_budget_v1 extension; default commands retain their schema.
 using ThinkingBudgetOptions = aila::generation::ThinkingBudgetOptions;
+using ToolCallGuardOptions = aila::generation::ToolCallGuardOptions;
 
 // Optional allocation_limits_v1 model-load extension. Zero means no byte
 // ceiling. Device/pinned limits cover explicitly owned USM; the host Session
@@ -256,6 +258,7 @@ struct Command {
     std::vector<int32_t> stopTokenIds;
     GenerationOptions generation;
     std::optional<ThinkingBudgetOptions> thinkingBudget;
+    std::optional<ToolCallGuardOptions> toolCallGuard;
     bool prefillOnly = false; // Optional prefill_only_v1; maxNewTokens must be zero.
     bool forceHostSampling = false; // Optional host_sampling_v1.
     bool legacyPrefillLogits = false; // Optional legacy_prefill_logits_v1.
@@ -273,6 +276,7 @@ struct Identity {
 struct Summary {
     RequestStatus status = RequestStatus::Queued;
     EndReason endReason = EndReason::None;
+    std::optional<int32_t> stopTokenId;
     uint64_t promptTokensProcessed = 0;
     uint64_t generatedTokens = 0;
     uint64_t eventCount = 0; // Zero only for a nonterminal query snapshot.

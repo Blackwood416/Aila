@@ -81,6 +81,7 @@ struct InferenceRequestOptions {
     uint32_t prefillChunkSize = 512;
     std::vector<int32_t> stopTokenIds;
     std::optional<wire::ThinkingBudgetOptions> thinkingBudget;
+    std::optional<wire::ToolCallGuardOptions> toolCallGuard;
     bool prefillOnly = false;
     bool forceHostSampling = false;
     bool legacyPrefillLogits = false;

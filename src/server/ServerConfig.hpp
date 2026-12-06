@@ -179,6 +179,16 @@ struct CliParseResult {
     bool helpRequested = false;
 };
 
+struct ModelSamplingDefaults {
+    double temperature = 0.6;
+    double topP = 0.95;
+    uint32_t topK = 20;
+    std::string source = "default";
+};
+
+ModelSamplingDefaults ResolveModelSamplingDefaults(const std::filesystem::path& modelDirectory,
+                                                   std::string_view backend);
+
 std::string ServerCliUsage();
 CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOptions& options);
 CliParseResult ParseServerCliArgs(int argc, const char* const* argv, ServerOptions& options);

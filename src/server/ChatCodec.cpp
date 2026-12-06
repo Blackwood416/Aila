@@ -1001,6 +1001,8 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         }
     }
     generation.temperature = settings.defaultTemperature;
+    generation.topP = settings.defaultTopP;
+    generation.topK = settings.defaultTopK;
     if (root.isMember("temperature") && !root["temperature"].isNull()) generation.temperature = Number(root["temperature"], "temperature");
     if (generation.temperature < 0 || (generation.temperature > 0 && static_cast<float>(generation.temperature) <= 0)) {
         Invalid("temperature", "Temperature must be nonnegative and representable as a float");
@@ -1327,6 +1329,36 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
             prepared.chatRequest.generation_config.thinking_budget_tokens =
                 static_cast<int>(prepared.options.thinkingBudget->maxTokens);
             prepared.autoThinkingReserve = true;
+        }
+    }
+    if (!prepared.chatRequest.tools.empty() &&
+        prepared.chatRequest.tool_choice != chat::ToolChoice::None &&
+        aila::env::read_int_raw("AILA_SERVER_TOOL_EOS_GUARD", 1) != 0) {
+        const int toolOpenId = tokenizer.special_token_id("<tool_call>");
+        const int toolCloseId = tokenizer.special_token_id("</tool_call>");
+        if (toolOpenId >= 0 && toolCloseId >= 0 && toolOpenId != toolCloseId) {
+            wire::ToolCallGuardOptions guard;
+            guard.openTokenId = toolOpenId;
+            guard.closeTokenId = toolCloseId;
+            guard.promptOpensThink = prepared.startsInReasoning;
+            const int maxGuardTokens = aila::env::read_int_raw("AILA_SERVER_TOOL_EOS_GUARD_MAX_TOKENS", 32768);
+            guard.maxToolTokens = maxGuardTokens > 0 ? static_cast<uint32_t>(maxGuardTokens) : 0u;
+            const int thinkOpenId = tokenizer.special_token_id("<think>");
+            const int thinkCloseId = tokenizer.special_token_id("</think>");
+            const auto isStop = [&](int id) {
+                return std::find(prepared.options.stopTokenIds.begin(),
+                                 prepared.options.stopTokenIds.end(), id) != prepared.options.stopTokenIds.end();
+            };
+            if (thinkOpenId >= 0 && thinkCloseId >= 0 && thinkOpenId != thinkCloseId &&
+                thinkOpenId < tokenizer.vocab_size() && thinkCloseId < tokenizer.vocab_size() &&
+                !isStop(thinkOpenId) && !isStop(thinkCloseId)) {
+                guard.thinkOpenTokenId = thinkOpenId;
+                guard.thinkCloseTokenId = thinkCloseId;
+            }
+            if (aila::generation::ValidateToolCallGuard(
+                    guard, static_cast<uint32_t>(tokenizer.vocab_size()), prepared.options.stopTokenIds) == nullptr) {
+                prepared.options.toolCallGuard = guard;
+            }
         }
     }
     prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
@@ -2271,6 +2303,20 @@ struct ChatOutput::State {
                     } else {
                         if (stream && extractTools) {
                             auto finishSink = [&](std::string_view chunk, bool closed) {
+                                // StructuredStreamParser only holds a partial prefix of "</tool_call>"
+                                // in State::ToolCall. When StopToken arrives mid-closing-tag after
+                                // a parameter or </function>, retain the fragment for the incomplete-block
+                                // handler below instead of throwing a mid-stream malformed XML error.
+                                constexpr std::string_view kToolCloseTag = "</tool_call>";
+                                if (!closed &&
+                                    activeTool.mode == IncrementalToolState::Mode::XmlStreaming &&
+                                    (activeTool.xmlState == IncrementalToolState::XmlState::BetweenParams ||
+                                     activeTool.xmlState == IncrementalToolState::XmlState::AfterFunction) &&
+                                    !chunk.empty() && chunk.size() < kToolCloseTag.size() &&
+                                    kToolCloseTag.compare(0, chunk.size(), chunk) == 0) {
+                                    activeTool.buf.append(chunk.data(), chunk.size());
+                                    return;
+                                }
                                 HandleToolSinkChunk(chunk, closed, tailText, tailField, frames);
                             };
                             parser.finish_with_tool_sink(events, finishSink);
@@ -2328,16 +2374,31 @@ struct ChatOutput::State {
                                 }
                             }
                         }
-                        if (summary.endReason == wire::EndReason::Length && extractTools) {
+                        if ((summary.endReason == wire::EndReason::Length ||
+                             (summary.endReason == wire::EndReason::StopToken && !requireTool)) &&
+                            extractTools) {
                             constexpr std::string_view kCloseTag = "</tool_call>";
                             for (auto& event : events) {
                                 if (event.type == chat::StructuredStreamEventType::ToolCallDelta &&
                                     (event.text.size() < kCloseTag.size() ||
                                      event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) != 0)) {
+                                    if (summary.endReason == wire::EndReason::StopToken) {
+                                        const std::string tailRaw = event.text.size() > 256
+                                            ? event.text.substr(event.text.size() - 256)
+                                            : event.text;
+                                        AILA_LOG_WARN(
+                                            "[HTTP tools] request=%s reason=Incomplete tool block mode=0 stop_token_id=%d block_bytes=%zu degraded=content tail=%s",
+                                            identity.id.c_str(),
+                                            summary.stopTokenId.value_or(-1),
+                                            event.text.size(),
+                                            JsonText(Json::Value(SafeDiagnostic(tailRaw, 256))).c_str());
+                                    }
                                     event.type = chat::StructuredStreamEventType::ContentDelta;
                                     event.tool_calls.clear();
                                     if (warnings.size() < 4) {
-                                        warnings.emplace_back("Truncated unclosed tool_call block at token limit; retained as content");
+                                        warnings.emplace_back(summary.endReason == wire::EndReason::Length
+                                            ? "Truncated unclosed tool_call block at token limit; retained as content"
+                                            : "Truncated unclosed tool_call block at stop_token; retained as content");
                                     }
                                 }
                             }
@@ -2428,18 +2489,51 @@ struct ChatOutput::State {
                                     const std::string tailRaw = diagSrc.size() > 256
                                         ? diagSrc.substr(diagSrc.size() - 256)
                                         : diagSrc;
+                                    const bool degradeOnStop = !requireTool && summary.endReason == wire::EndReason::StopToken;
+                                    const char* degradeMode = !degradeOnStop ? "error"
+                                        : (!activeTool.emittedInitialDelta ? "content" : "stop");
                                     AILA_LOG_WARN(
-                                        "[HTTP tools] request=%s reason=Incomplete tool block mode=%d xml_state=%d func=%s emitted_initial=%d buf_bytes=%zu args_bytes=%zu tail=%s",
+                                        "[HTTP tools] request=%s reason=Incomplete tool block mode=%d xml_state=%d func=%s emitted_initial=%d stop_token_id=%d buf_bytes=%zu args_bytes=%zu degraded=%s tail=%s",
                                         identity.id.c_str(),
                                         static_cast<int>(activeTool.mode),
                                         static_cast<int>(activeTool.xmlState),
                                         activeTool.funcName.empty() ? "-" : activeTool.funcName.c_str(),
                                         activeTool.emittedInitialDelta ? 1 : 0,
+                                        summary.stopTokenId.value_or(-1),
                                         activeTool.buf.size(),
                                         activeTool.accumulatedArgs.size(),
-                                        SafeDiagnostic(JsonText(Json::Value(tailRaw)), 256).c_str());
-                                    activeTool.Reset();
-                                    throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Incomplete tool block");
+                                        degradeMode,
+                                        JsonText(Json::Value(SafeDiagnostic(tailRaw, 256))).c_str());
+                                    if (degradeOnStop) {
+                                        if (!activeTool.emittedInitialDelta) {
+                                            const std::string unclosedText = std::move(activeTool.rawBlock);
+                                            activeTool.Reset();
+                                            if (!unclosedText.empty()) {
+                                                const std::string emitted = stopMatcher.Push(unclosedText);
+                                                if (!emitted.empty()) {
+                                                    if (!tailText.empty() && tailField != "content") {
+                                                        FlushDelta(tailText, tailField, frames);
+                                                    }
+                                                    tailField = "content";
+                                                    tailText += emitted;
+                                                    content += emitted;
+                                                }
+                                            }
+                                            if (warnings.size() < 4) {
+                                                warnings.emplace_back("Truncated unclosed tool_call block at stop_token; retained as content");
+                                            }
+                                        } else {
+                                            FlushToolArgDeltas(frames);
+                                            activeTool.Reset();
+                                            truncatedStreamedToolCall = true;
+                                            if (warnings.size() < 4) {
+                                                warnings.emplace_back("Truncated streamed XML tool_call block at stop_token");
+                                            }
+                                        }
+                                    } else {
+                                        activeTool.Reset();
+                                        throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Incomplete tool block");
+                                    }
                                 }
                             }
                         }
@@ -2476,6 +2570,7 @@ struct ChatOutput::State {
             }
             const char* reason = stopMatcher.Matched() ? "stop"
                 : summary.endReason == wire::EndReason::Length ? "length"
+                : truncatedStreamedToolCall ? "stop"
                 : !toolCalls.empty() ? "tool_calls" : "stop";
             uint64_t finalReasoningTokens = 0;
             if (explicitTokenMode) {

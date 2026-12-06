@@ -871,6 +871,9 @@ public:
                             rowFields.position = members[i]->cache->CurrentLength() - 1;
                             rowFields.tokenCount = 1;
                             ExecutionScope sampled(device.trace.get(), ExecutionStage::Sampling, rowFields);
+                            if (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty()) {
+                                ops::mask_banned_logits_bf16(context, rowLogits, 1, VocabSize(), *sampling->bannedTokenIds);
+                            }
                             if (!sampling->config.do_sample) {
                                 ops::argmax(context, rowLogits, VocabSize(), slot.sampledId.data_as<int>() + i);
                             } else {
@@ -952,7 +955,11 @@ private:
         ExecutionResult result;
         if (sampling) {
             ExecutionScope sampled(device.trace.get(), ExecutionStage::Sampling, fields);
+            const bool hasBanned = sampling->bannedTokenIds && !sampling->bannedTokenIds->empty();
             if (!sampling->config.do_sample) {
+                if (hasBanned) {
+                    ops::mask_banned_logits_bf16(context, logits, 1, VocabSize(), *sampling->bannedTokenIds);
+                }
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     ops::greedy_bf16(context, logits.data_as<sycl::ext::oneapi::bfloat16>(),
                         VocabSize(), slot.greedyPartials.data_as<ops::GreedyResult>(),
@@ -972,13 +979,17 @@ private:
                     }
                 }
             } else if (!sampling->forceHost && ops::can_use_device_sampling(VocabSize(), sampling->config)) {
+                if (hasBanned) {
+                    ops::mask_banned_logits_bf16(context, logits, 1, VocabSize(), *sampling->bannedTokenIds);
+                }
                 std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
                 ops::sample_with_config_device(context, logits, VocabSize(), sampling->config,
                                                uniform(sampling->rng), slot.sampledId.data_as<int>());
                 context.memcpy_d2h(&result.tokenId, slot.sampledId.data(), sizeof(int));
             } else {
                 result.tokenId = ops::sample_with_config(context, logits, VocabSize(),
-                    sampling->config, sampling->generatedIds, sampling->rng);
+                    sampling->config, sampling->generatedIds, sampling->rng,
+                    sampling->bannedTokenIds);
             }
             sampled.Complete();
         }

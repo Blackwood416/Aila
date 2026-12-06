@@ -2,6 +2,7 @@
 
 #include "inference/Session.hpp"
 #include "generation/ThinkingBudget.hpp"
+#include "generation/ToolCallGuard.hpp"
 
 #include <array>
 #include <optional>
@@ -38,6 +39,7 @@ struct RequestOptions {
     int prefillChunkSize = 512;
     std::vector<int> stopTokenIds;
     std::optional<aila::generation::ThinkingBudgetOptions> thinkingBudget;
+    std::optional<aila::generation::ToolCallGuardOptions> toolCallGuard;
     // Explicit replay request. Requires max_new_tokens == 0, no stop tokens
     // and no thinking budget. Uses normal scheduler admission and cancellation.
     bool prefillOnly = false;
@@ -54,6 +56,7 @@ struct StepResult {
 struct RequestSnapshot {
     RequestStatus status = RequestStatus::Queued;
     RequestEndReason endReason = RequestEndReason::None;
+    std::optional<int> stopTokenId;
     size_t promptTokensProcessed = 0;
     std::vector<int> generatedIds;
     std::string error;
@@ -64,6 +67,7 @@ struct RequestSnapshot {
 struct RequestProgress {
     RequestStatus status = RequestStatus::Queued;
     RequestEndReason endReason = RequestEndReason::None;
+    std::optional<int> stopTokenId;
     size_t promptTokensProcessed = 0;
     size_t generatedTokens = 0;
     std::optional<ErrorCode> errorCode;
@@ -138,6 +142,9 @@ private:
     bool forcingThinkingClose = false;
     bool thinkingCloseWasForced = false;
     size_t thinkingCloseIndex = 0;
+    bool insideToolCall = false;
+    bool toolGuardInsideThinking = false;
+    size_t toolCallTokensUsed = 0;
 };
 
 } // namespace aila::inference

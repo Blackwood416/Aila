@@ -347,6 +347,8 @@ public:
         chat.maxNewTokens = EffectiveMaxNewTokens(this->options.maxNewTokens, this->maxNewTokensCeiling);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(this->options.maxOutputBytes, chat.maxNewTokens);
         chat.defaultTemperature = this->options.defaultTemperature;
+        chat.defaultTopP = this->options.defaultTopP;
+        chat.defaultTopK = this->options.defaultTopK;
         chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
             ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
@@ -1702,6 +1704,7 @@ void RequestRun::Execute() noexcept {
     size_t truncRestored = 0;
     std::string outcome = "failed";
     std::string finishReason;
+    std::optional<int32_t> stopTokenId;
     std::string errorReason;
     bool unclosedThinking = false;
     bool hasVisionRequest = false;
@@ -1992,6 +1995,7 @@ void RequestRun::Execute() noexcept {
             if (next.event->terminal) {
                 generated = next.event->summary.generatedTokens;
                 finishReason = std::string(wire::to_string(next.event->summary.endReason));
+                stopTokenId = next.event->summary.stopTokenId;
                 if (!next.event->summary.message.empty()) {
                     errorReason = next.event->summary.message;
                 }
@@ -2110,8 +2114,11 @@ void RequestRun::Execute() noexcept {
     logLine.imbue(std::locale::classic());
     logLine << "finished id=" << identity.id
             << " status=" << outcome
-            << " finish_reason=" << (finishReason.empty() ? "-" : finishReason)
-            << " generated_tokens=" << (generated ? std::to_string(*generated) : "0")
+            << " finish_reason=" << (finishReason.empty() ? "-" : finishReason);
+    if (stopTokenId) {
+        logLine << " stop_token_id=" << *stopTokenId;
+    }
+    logLine << " generated_tokens=" << (generated ? std::to_string(*generated) : "0")
             << " duration_ms=" << durationMs;
     if (generated && durationMs > 0) {
         const double tps = static_cast<double>(*generated) / (static_cast<double>(durationMs) / 1000.0);

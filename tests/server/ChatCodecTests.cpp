@@ -1289,8 +1289,9 @@ Json::Value ToolHistory() {
     return body;
 }
 
-PreparedChat ToolOutputRequest(bool stream = true) {
+PreparedChat ToolOutputRequest(bool stream = true, aila::chat::ToolChoice choice = aila::chat::ToolChoice::Auto) {
     auto prepared = OutputRequest(stream, true);
+    prepared.chatRequest.tool_choice = choice;
     for (const auto* name : {"weather", "calc"}) {
         aila::chat::ChatTool tool;
         tool.name = name;
@@ -1534,26 +1535,40 @@ void ToolOutputPolicyAndErrors() {
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call");
         ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::Length);
     }
-    // Unclosed <tool_call> that is genuinely truncated fails on StopToken (502),
-    // and handles Length gracefully without 502.
+    // Unclosed <tool_call> that is genuinely truncated degrades gracefully to content
+    // under tool_choice=auto on both StopToken and Length (matching Strata/vLLM), while
+    // tool_choice=required still fails strictly with 502 invalid_tool_call on StopToken.
     const std::vector<std::string> trulyIncompleteBlocks = {
         "<tool_call><function=wea",
         R"(<tool_call>{"name":"weather","arguments":{)",
     };
     for (const auto& text : trulyIncompleteBlocks) {
-        ExpectToolFailure(ToolOutputRequest(), text, "invalid_tool_call", wire::EndReason::StopToken);
-        for (bool streaming : {false, true}) {
-            const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, wire::EndReason::Length);
-            const auto parsed = Parse(run.completion.json);
-            Expect(parsed["choices"][0]["finish_reason"].asString() == "length" &&
-                   parsed["choices"][0]["message"]["content"].asString() == text &&
-                   !parsed["choices"][0]["message"].isMember("tool_calls") &&
-                   !run.completion.warnings.empty(),
-                   "Unclosed <tool_call> on Length did not degrade cleanly to content");
-            if (streaming) {
-                const auto view = Inspect(run.frames, true, true);
-                Expect(view.content == text && view.toolCalls.empty() && view.finishReason == "length" && view.errors == 0,
-                       "Streamed unclosed <tool_call> on Length did not degrade cleanly to content");
+        ExpectToolFailure(ToolOutputRequest(true, aila::chat::ToolChoice::Required), text, "invalid_tool_call", wire::EndReason::StopToken);
+        {
+            const auto reqPrep = ToolOutputRequest(false, aila::chat::ToolChoice::Required);
+            ChatOutput out(Identity(), reqPrep);
+            for (const char byte : text) (void)out.PushText(std::string_view(&byte, 1));
+            const auto done = out.Finish(Summary(reqPrep, 7, wire::EndReason::StopToken));
+            Expect(done.failed && done.httpStatus == 502 &&
+                   Parse(done.json)["error"]["code"].asString() == "invalid_tool_call",
+                   "Non-streaming unclosed <tool_call> under required must still fail 502 invalid_tool_call");
+        }
+        for (const auto endReason : {wire::EndReason::StopToken, wire::EndReason::Length}) {
+            const std::string expectedFinish = (endReason == wire::EndReason::Length) ? "length" : "stop";
+            for (bool streaming : {false, true}) {
+                const auto run = RunOutput(ToolOutputRequest(streaming), text, 7, endReason);
+                const auto parsed = Parse(run.completion.json);
+                Expect(!run.completion.failed && run.completion.httpStatus == 200 &&
+                       parsed["choices"][0]["finish_reason"].asString() == expectedFinish &&
+                       parsed["choices"][0]["message"]["content"].asString() == text &&
+                       !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                       !run.completion.warnings.empty(),
+                       "Unclosed <tool_call> under auto did not degrade cleanly to content");
+                if (streaming) {
+                    const auto view = Inspect(run.frames, true, true);
+                    Expect(view.content == text && view.toolCalls.empty() && view.finishReason == expectedFinish && view.errors == 0,
+                           "Streamed unclosed <tool_call> under auto did not degrade cleanly to content");
+                }
             }
         }
     }
@@ -2857,10 +2872,20 @@ void Batch3IncrementalXmlToolStreaming() {
             }
         }
 
-        // 4c. StopToken mid-unclosed <tool_call> MUST still fail strictly with 502 invalid_tool_call,
-        // and populate errorSummary for server logging.
+        // 4c. StopToken mid-unclosed <tool_call>:
+        //   - Under tool_choice=auto: gracefully converges with finish_reason="stop" + warning (no 502, never finish_reason="tool_calls").
+        //   - Under tool_choice=required: still fails strictly with 502 invalid_tool_call.
         for (const auto& text : midStreamTruncations) {
-            ExpectToolFailure(makeWriteRequest(true), text, "invalid_tool_call", wire::EndReason::StopToken);
+            const auto autoRun = RunOutput(makeWriteRequest(true, aila::chat::ToolChoice::Auto), text, 5, wire::EndReason::StopToken);
+            const auto autoParsed = Parse(autoRun.completion.json);
+            const auto autoView = Inspect(autoRun.frames, true, true);
+            Expect(!autoRun.completion.failed && autoRun.completion.httpStatus == 200 &&
+                   autoParsed["choices"][0]["finish_reason"].asString() == "stop" &&
+                   !autoParsed["choices"][0]["message"].isMember("tool_calls") &&
+                   !autoRun.completion.warnings.empty() &&
+                   autoView.finishReason == "stop" && autoView.done == 1 && autoView.errors == 0,
+                   "Mid-stream XML StopToken truncation under auto did not degrade cleanly to stop");
+            ExpectToolFailure(makeWriteRequest(true, aila::chat::ToolChoice::Required), text, "invalid_tool_call", wire::EndReason::StopToken);
         }
         // 4d. StopToken after all XML parameters closed (missing only </function></tool_call> or </tool_call>)
         // recovers cleanly into a valid tool call.

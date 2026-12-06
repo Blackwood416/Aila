@@ -77,6 +77,9 @@ wire::Summary MakeSummary(const core::ScheduledRequestSnapshot& snapshot) {
     wire::Summary summary;
     summary.status = WireStatus(snapshot.status);
     summary.endReason = WireReason(snapshot.endReason);
+    if (snapshot.stopTokenId && *snapshot.stopTokenId >= 0) {
+        summary.stopTokenId = static_cast<int32_t>(*snapshot.stopTokenId);
+    }
     summary.promptTokensProcessed = snapshot.promptTokensProcessed;
     summary.generatedTokens = snapshot.generatedTokens;
     summary.eventCount = core::IsTerminal(snapshot.status) ? snapshot.generatedTokens + 1 : 0;
@@ -91,6 +94,7 @@ core::RequestOptions CoreOptions(const wire::Command& command) {
     options.prefillChunkSize = static_cast<int>(command.prefillChunkSize);
     options.stopTokenIds.assign(command.stopTokenIds.begin(), command.stopTokenIds.end());
     options.thinkingBudget = command.thinkingBudget;
+    options.toolCallGuard = command.toolCallGuard;
     options.prefillOnly = command.prefillOnly;
     options.forceHostSampling = command.forceHostSampling;
     options.legacyPrefillLogits = command.legacyPrefillLogits;

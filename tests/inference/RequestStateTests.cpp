@@ -61,6 +61,7 @@ struct FakeState {
     std::vector<GenerationConfig> samplingConfigs;
     std::vector<bool> hostSampling;
     std::vector<bool> legacyPrefillLogits;
+    std::vector<std::vector<int>> bannedTokensSeen;
     // Prompt-phase entry points only; decode stays on plain Forward.
     std::vector<int> prefillRemaining;
     std::vector<std::vector<int>> prefillLookahead;
@@ -105,8 +106,10 @@ public:
     bool SupportsDecodeWindow() const noexcept override { return state->windowEnabled; }
     std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
                                                     int /*maxWidth*/ = 0,
-                                                    const SamplingInput* /*sampling*/ = nullptr) override {
+                                                    const SamplingInput* sampling = nullptr) override {
         ++state->windows;
+        state->bannedTokensSeen.push_back(
+            (sampling && sampling->bannedTokenIds) ? *sampling->bannedTokenIds : std::vector<int>{});
         state->context.push_back(pending);
         const int first = state->samples.at(state->samplesTaken++);
         if (state->duringForward) state->duringForward();
@@ -164,6 +167,8 @@ public:
             state->samplingConfigs.push_back(sampling->config);
             state->hostSampling.push_back(sampling->forceHost);
             state->legacyPrefillLogits.push_back(sampling->legacyPrefillLogits);
+            state->bannedTokensSeen.push_back(
+                sampling->bannedTokenIds ? *sampling->bannedTokenIds : std::vector<int>{});
             // Includes all consumed context and prior outputs so interleaving
             // catches both cache and penalty-history contamination.
             for (const int tokenId : sampling->generatedIds) {
@@ -1424,11 +1429,89 @@ void TestPrefillChunkPhaseRemaining() {
            "Prefill-only replay skipped or misordered its phase values");
 }
 
+void TestToolCallGuardAndStopTokenId() {
+    // 1. Single-step: <think> suppresses guard activation; real <tool_call> enables EOS ban until </tool_call>; stopTokenId recorded.
+    {
+        auto fixture = MakeFixture();
+        auto opts = Options(12, 4);
+        opts.generation.do_sample = false;
+        opts.stopTokenIds = {62, 63};
+        aila::generation::ToolCallGuardOptions guard;
+        guard.openTokenId = 50;
+        guard.closeTokenId = 51;
+        guard.thinkOpenTokenId = 48;
+        guard.thinkCloseTokenId = 49;
+        guard.promptOpensThink = true;
+        guard.maxToolTokens = 8;
+        opts.toolCallGuard = guard;
+        fixture.state->samples = {50, 49, 50, 10, 11, 51, 63};
+        auto req = RequestState::Create(fixture.session, {1, 2}, opts);
+        const auto out = Complete(req);
+        const auto snap = req->Snapshot();
+        const auto prog = req->Progress();
+        Expect(out == std::vector<int>({50, 49, 50, 10, 11, 51}), "Unexpected tokens with toolCallGuard");
+        Expect(snap.status == RequestStatus::Completed && snap.endReason == RequestEndReason::StopToken &&
+               snap.stopTokenId == std::optional<int>{63} && prog.stopTokenId == std::optional<int>{63},
+               "Expected exact stopTokenId=63 on StopToken completion");
+        const std::vector<std::vector<int>> expectedBanned = {
+            {}, {}, {}, {62, 63}, {62, 63}, {62, 63}, {},
+        };
+        Expect(fixture.state->bannedTokensSeen == expectedBanned,
+               "bannedTokenIds state transitions did not match <think>/<tool_call> lifecycle");
+    }
+
+    // 2. maxToolTokens safety cap lifts EOS suppression after N tokens inside <tool_call>.
+    {
+        auto fixture = MakeFixture();
+        auto opts = Options(10, 4);
+        opts.generation.do_sample = false;
+        opts.stopTokenIds = {62};
+        aila::generation::ToolCallGuardOptions guard;
+        guard.openTokenId = 50;
+        guard.closeTokenId = 51;
+        guard.maxToolTokens = 2;
+        opts.toolCallGuard = guard;
+        fixture.state->samples = {50, 10, 11, 62};
+        auto req = RequestState::Create(fixture.session, {1}, opts);
+        const auto out = Complete(req);
+        Expect(out == std::vector<int>({50, 10, 11}) &&
+               req->Snapshot().stopTokenId == std::optional<int>{62},
+               "maxToolTokens cap did not release EOS ban cleanly");
+        const std::vector<std::vector<int>> expectedBanned = {{}, {62}, {62}, {}};
+        Expect(fixture.state->bannedTokensSeen == expectedBanned,
+               "maxToolTokens cap did not clear bannedTokenIds after 2 tool tokens");
+    }
+
+    // 3. MTP decode window declines bonus across <tool_call> / </tool_call> boundaries and passes bannedTokenIds in greedy window mode.
+    {
+        auto fixture = MakeFixture();
+        fixture.state->windowEnabled = true;
+        auto opts = Options(10, 4);
+        opts.generation.do_sample = false;
+        opts.stopTokenIds = {62};
+        aila::generation::ToolCallGuardOptions guard;
+        guard.openTokenId = 50;
+        guard.closeTokenId = 51;
+        guard.maxToolTokens = 16;
+        opts.toolCallGuard = guard;
+        fixture.state->samples = {50, 10, 11, 51, 62};
+        auto req = RequestState::Create(fixture.session, {1, 2}, opts);
+        const auto out = Complete(req);
+        Expect(out == std::vector<int>({50, 10, 11, 51}) &&
+               req->Snapshot().stopTokenId == std::optional<int>{62},
+               "MTP decode window failed with toolCallGuard");
+        const std::vector<std::vector<int>> expectedBanned = {{}, {62}, {62}, {}};
+        Expect(fixture.state->bannedTokensSeen == expectedBanned,
+               "MTP decode window did not pass bannedTokenIds accurately across </tool_call>");
+    }
+}
+
 } // namespace
 
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"prefill chunk remaining phase metadata", TestPrefillChunkPhaseRemaining},
+        {"tool call EOS guard and exact stopTokenId reporting", TestToolCallGuardAndStopTokenId},
         {"decode window prefix, stop, tail and cancellation", TestDecodeWindowCommit},
         {"session mutations and actual truncate length", TestSessionMutations},
         {"prefill without sampling, capacity and cancelled replay", TestPrefillOnlyAndCancelledReplay},

@@ -921,6 +921,58 @@ bool ReadOptionalThinkingBudget(Object object, std::optional<ThinkingBudgetOptio
     return true;
 }
 
+bool ToolCallGuardJson(const ToolCallGuardOptions& guard, const std::vector<int32_t>& stops,
+                       std::string& output, ValidationError& error) {
+    if (const char* message = aila::generation::ValidateToolCallGuard(guard, uint32_t{1} << 31, stops))
+        return Fail(error, ErrorCode::InvalidArgument, message);
+    Json json;
+    json.U64("openTokenId", static_cast<uint32_t>(guard.openTokenId));
+    json.U64("closeTokenId", static_cast<uint32_t>(guard.closeTokenId));
+    if (guard.thinkOpenTokenId >= 0) json.U64("thinkOpenTokenId", static_cast<uint32_t>(guard.thinkOpenTokenId));
+    if (guard.thinkCloseTokenId >= 0) json.U64("thinkCloseTokenId", static_cast<uint32_t>(guard.thinkCloseTokenId));
+    if (guard.promptOpensThink) json.Bool("promptOpensThink", true);
+    json.U64("maxToolTokens", guard.maxToolTokens);
+    return json.Finish(output, error);
+}
+
+bool ReadOptionalToolCallGuard(Object object, std::optional<ToolCallGuardOptions>& guard,
+                               const std::vector<int32_t>& stops, ValidationError& error) {
+    if (object.at_key("toolCallGuard").error() == simdjson::NO_SUCH_FIELD) return true;
+    constexpr auto code = ErrorCode::InvalidArgument;
+    Object child;
+    ToolCallGuardOptions value;
+    uint32_t open = 0, close = 0;
+    if (!ChildObject(object, "toolCallGuard", child, error, code) ||
+        !Fields(child, {"openTokenId", "closeTokenId", "maxToolTokens"},
+                {"thinkOpenTokenId", "thinkCloseTokenId", "promptOpensThink"}, error, code) ||
+        !Unsigned(child, "openTokenId", open, error, code) ||
+        !Unsigned(child, "closeTokenId", close, error, code) ||
+        !Unsigned(child, "maxToolTokens", value.maxToolTokens, error, code)) return false;
+    if (open >= (uint32_t{1} << 31) || close >= (uint32_t{1} << 31))
+        return Fail(error, code, "Tool call guard marker ID exceeds int32 range");
+    value.openTokenId = static_cast<int32_t>(open);
+    value.closeTokenId = static_cast<int32_t>(close);
+    if (child.at_key("thinkOpenTokenId").error() != simdjson::NO_SUCH_FIELD) {
+        uint32_t tOpen = 0;
+        if (!Unsigned(child, "thinkOpenTokenId", tOpen, error, code) || tOpen >= (uint32_t{1} << 31))
+            return Fail(error, code, "Tool call guard thinkOpenTokenId exceeds int32 range");
+        value.thinkOpenTokenId = static_cast<int32_t>(tOpen);
+    }
+    if (child.at_key("thinkCloseTokenId").error() != simdjson::NO_SUCH_FIELD) {
+        uint32_t tClose = 0;
+        if (!Unsigned(child, "thinkCloseTokenId", tClose, error, code) || tClose >= (uint32_t{1} << 31))
+            return Fail(error, code, "Tool call guard thinkCloseTokenId exceeds int32 range");
+        value.thinkCloseTokenId = static_cast<int32_t>(tClose);
+    }
+    if (child.at_key("promptOpensThink").error() != simdjson::NO_SUCH_FIELD &&
+        (!Boolean(child, "promptOpensThink", value.promptOpensThink, error, code) || !value.promptOpensThink))
+        return Fail(error, code, "promptOpensThink must be true when present");
+    if (const char* message = aila::generation::ValidateToolCallGuard(value, uint32_t{1} << 31, stops))
+        return Fail(error, code, message);
+    guard = std::move(value);
+    return true;
+}
+
 bool ReadStopIds(Object object, std::vector<int32_t>& values, ValidationError& error, const Limits& limits) {
     simdjson::dom::array array;
     if (object.at_key("stopTokenIds").get_array().get(array) != simdjson::SUCCESS) {
@@ -1041,6 +1093,11 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
                 std::string budget;
                 if (!ThinkingBudgetJson(*command.thinkingBudget, command.stopTokenIds, budget, error)) return false;
                 json.ObjectValue("thinkingBudget", budget);
+            }
+            if (command.toolCallGuard) {
+                std::string guard;
+                if (!ToolCallGuardJson(*command.toolCallGuard, command.stopTokenIds, guard, error)) return false;
+                json.ObjectValue("toolCallGuard", guard);
             }
             break;
         }
@@ -1173,7 +1230,7 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
             uint64_t tokenCount = 0;
             std::string encoding;
             Object generation;
-            if (!Fields(object, {"epoch", "sessionId", "promptTokenCount", "promptEncoding", "prefillChunkSize", "stopTokenIds", "generation"}, {"thinkingBudget", "prefillOnly", "hostSampling", "legacyPrefillLogits"}, error, code) ||
+            if (!Fields(object, {"epoch", "sessionId", "promptTokenCount", "promptEncoding", "prefillChunkSize", "stopTokenIds", "generation"}, {"thinkingBudget", "toolCallGuard", "prefillOnly", "hostSampling", "legacyPrefillLogits"}, error, code) ||
                 !Id(object, "sessionId", parsed.sessionId, error, code) ||
                 !Unsigned(object, "promptTokenCount", tokenCount, error, code) ||
                 !Text(object, "promptEncoding", encoding, 16, error, code) ||
@@ -1190,9 +1247,10 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
                 (!Boolean(object, "legacyPrefillLogits", parsed.legacyPrefillLogits, error, code) || !parsed.legacyPrefillLogits))
                 return Fail(error, code, "legacyPrefillLogits must be true when present");
             if (!ReadGeneration(generation, parsed.generation, error, limits, parsed.prefillOnly) ||
-                !ReadOptionalThinkingBudget(object, parsed.thinkingBudget, parsed.stopTokenIds, error)) return false;
-            if (parsed.prefillOnly && (!parsed.stopTokenIds.empty() || parsed.thinkingBudget))
-                return Fail(error, code, "Prefill-only requests cannot have stop tokens or a thinking budget");
+                !ReadOptionalThinkingBudget(object, parsed.thinkingBudget, parsed.stopTokenIds, error) ||
+                !ReadOptionalToolCallGuard(object, parsed.toolCallGuard, parsed.stopTokenIds, error)) return false;
+            if (parsed.prefillOnly && (!parsed.stopTokenIds.empty() || parsed.thinkingBudget || parsed.toolCallGuard))
+                return Fail(error, code, "Prefill-only requests cannot have stop tokens, thinking budget, or tool call guard");
             if (encoding != "i32le" || tokenCount == 0 || parsed.prefillChunkSize == 0 || parsed.prefillChunkSize > limits.maxPrefillChunkSize) {
                 return Fail(error, code, "Invalid token encoding, empty prompt, or prefill chunk size");
             }
@@ -1269,6 +1327,9 @@ bool ReadError(Object object, std::optional<ErrorCode>& code, std::string& messa
 void WriteSummary(Json& json, const Summary& summary, bool nullableCount = false) {
     json.String("executionStatus", to_string(summary.status));
     json.String("endReason", to_string(summary.endReason));
+    if (summary.stopTokenId && *summary.stopTokenId >= 0) {
+        json.U64("stopTokenId", static_cast<uint32_t>(*summary.stopTokenId));
+    }
     json.U64("promptTokensProcessed", summary.promptTokensProcessed);
     json.U64("generatedTokens", summary.generatedTokens);
     if (nullableCount && summary.eventCount == 0) json.Null("eventCount");
@@ -1282,6 +1343,14 @@ bool ReadSummary(Object object, Summary& summary, ValidationError& error, const 
         !Unsigned(object, "promptTokensProcessed", summary.promptTokensProcessed, error, code) ||
         !Unsigned(object, "generatedTokens", summary.generatedTokens, error, code) ||
         !ReadError(object, summary.errorCode, summary.message, error)) return false;
+    summary.stopTokenId.reset();
+    if (object.at_key("stopTokenId").error() != simdjson::NO_SUCH_FIELD) {
+        uint32_t stopId = 0;
+        if (!Unsigned(object, "stopTokenId", stopId, error, code) || stopId >= (uint32_t{1} << 31)) {
+            return Fail(error, code, "stopTokenId must be a nonnegative int32 token ID");
+        }
+        summary.stopTokenId = static_cast<int32_t>(stopId);
+    }
     Element count;
     if (object.at_key("eventCount").get(count) != simdjson::SUCCESS) return Fail(error, code, "Missing eventCount");
     if (nullableCount && count.is_null()) summary.eventCount = 0;
@@ -1312,10 +1381,14 @@ bool validate_summary(const Summary& summary, ValidationError& error, const Limi
             return Fail(error, code, "Invalid or out-of-bounds request summary");
         }
         if (!is_terminal(summary.status)) {
-            if (summary.endReason != EndReason::None || summary.eventCount != 0 || summary.errorCode || !summary.message.empty()) {
+            if (summary.endReason != EndReason::None || summary.stopTokenId || summary.eventCount != 0 || summary.errorCode || !summary.message.empty()) {
                 return Fail(error, code, "Nonterminal summaries cannot contain completion or error fields");
             }
             return true;
+        }
+        if (summary.stopTokenId &&
+            (summary.status != RequestStatus::Completed || summary.endReason != EndReason::StopToken || *summary.stopTokenId < 0)) {
+            return Fail(error, code, "stopTokenId is only valid for StopToken completions");
         }
         if (summary.eventCount != summary.generatedTokens + 1) return Fail(error, code, "Terminal eventCount must equal generatedTokens plus one");
         if (summary.status == RequestStatus::Completed) {
@@ -1435,7 +1508,7 @@ bool parse_event(const Frame& frame, Event& event, ValidationError& error, const
             } else if (kind == "terminal") {
                 parsed.kind = EventKind::Terminal;
                 if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "executionStatus", "endReason",
-                                     "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {}, error, code) ||
+                                     "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {"stopTokenId"}, error, code) ||
                     !ReadSummary(object, parsed.summary, error, limits) || !is_terminal(parsed.summary.status) ||
                     parsed.sequence != parsed.summary.eventCount) {
                     if (error.message.empty()) Fail(error, code, "Terminal event requires a terminal summary and matching sequence/count");
@@ -1694,7 +1767,7 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
             } else if (phase == "completed" && parsed.kind != ResponseKind::Accepted) {
                 parsed.phase = SubmissionPhase::Completed;
                 if (!Fields(object, {"epoch", "phase", "inferenceId", "modelId", "sessionId", "executionStatus", "endReason",
-                                     "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {}, error, code) ||
+                                     "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {"stopTokenId"}, error, code) ||
                     !ReadIdentity(object, parsed.identity, error) ||
                     !ReadSummary(object, parsed.summary, error, limits)) return false;
                 if (!is_terminal(parsed.summary.status) || parsed.identity.inferenceId != parsed.rpcId ||
@@ -1816,7 +1889,7 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
             case Method::RequestQuery: {
                 auto& query = parsed.request;
                 if (!Fields(object, {"epoch", "executionStatus", "endReason", "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message",
-                                     "bufferedTokens", "lastSentSequence", "lastAcknowledgedSequence", "completionReady"}, {}, error, code) ||
+                                     "bufferedTokens", "lastSentSequence", "lastAcknowledgedSequence", "completionReady"}, {"stopTokenId"}, error, code) ||
                     !ReadSummary(object, query.summary, error, limits, true) ||
                     !Unsigned(object, "bufferedTokens", query.bufferedTokens, error, code) ||
                     !Unsigned(object, "lastSentSequence", query.lastSentSequence, error, code) ||
@@ -1878,6 +1951,7 @@ bool match_terminal_final(const Event& terminal, const Response& final, Validati
         const auto& right = final.summary;
         if (terminal.sequence != left.eventCount || left.eventCount != right.eventCount ||
             left.status != right.status || left.endReason != right.endReason ||
+            left.stopTokenId != right.stopTokenId ||
             left.promptTokensProcessed != right.promptTokensProcessed || left.generatedTokens != right.generatedTokens ||
             left.errorCode != right.errorCode || left.message != right.message ||
             (right.status == RequestStatus::Failed) != (final.kind == ResponseKind::Error)) {

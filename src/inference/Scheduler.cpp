@@ -139,7 +139,8 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     void Complete(const std::shared_ptr<ScheduledRequestState>& entry,
                   RequestStatus status, RequestEndReason reason,
                   std::optional<ErrorCode> errorCode, std::string_view error,
-                  size_t promptTokensProcessed) noexcept {
+                  size_t promptTokensProcessed,
+                  std::optional<int> stopTokenId = std::nullopt) noexcept {
         std::shared_ptr<RequestState> finishedRequest;
         {
             std::lock_guard<std::mutex> lock(entry->mutex);
@@ -175,6 +176,8 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             auto& snapshot = entry->snapshot;
             snapshot.status = status;
             snapshot.endReason = reason;
+            snapshot.stopTokenId = (status == RequestStatus::Completed && reason == RequestEndReason::StopToken)
+                ? stopTokenId : std::nullopt;
             snapshot.promptTokensProcessed = promptTokensProcessed;
             snapshot.errorCode = errorCode;
             const auto bounded = BoundedError(error);
@@ -252,7 +255,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 }
             }
             request.reset();
-            Complete(entry, status, reason, errorCode, error, processed);
+            Complete(entry, status, reason, errorCode, error, processed, progress.stopTokenId);
             return true;
         }
 
@@ -593,6 +596,7 @@ RequestReadResult ScheduledRequest::Read(std::chrono::milliseconds timeout) {
             event.kind = RequestEventKind::Terminal;
             event.status = retained->snapshot.status;
             event.endReason = retained->snapshot.endReason;
+            event.stopTokenId = retained->snapshot.stopTokenId;
             event.promptTokensProcessed = retained->snapshot.promptTokensProcessed;
             event.generatedTokens = retained->snapshot.generatedTokens;
             event.errorCode = retained->snapshot.errorCode;

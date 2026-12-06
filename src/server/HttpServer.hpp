@@ -55,6 +55,8 @@ struct ServerOptions {
     // 0 means auto (track effective context - 1 up to protocol ceiling).
     uint32_t maxNewTokens = 0;
     double defaultTemperature = 0.6;
+    double defaultTopP = 0.95;
+    uint32_t defaultTopK = 20;
     // 0 means auto (scale with effective context within [2 MiB, 32 MiB]).
     size_t maxBodyBytes = 0;
     // 0 means auto (scale with effective maxNewTokens within [256 KiB, 256 MiB]).

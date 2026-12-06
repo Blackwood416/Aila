@@ -366,8 +366,10 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
 
 int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                        const GenerationConfig& gen_config,
-                       const std::vector<int>& generated_ids, std::mt19937& rng) {
-    if (!gen_config.do_sample) {
+                       const std::vector<int>& generated_ids, std::mt19937& rng,
+                       const std::vector<int>* banned_ids) {
+    const bool has_banned = banned_ids != nullptr && !banned_ids->empty();
+    if (!gen_config.do_sample && !has_banned) {
         return argmax(ctx, logits, vocab_size);
     }
 
@@ -377,6 +379,28 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
     auto& host_ws = ctx.workspace<HostSamplingWorkspace>();
     bf16* host_logits_bf16 = host_ws.ensure_bf16(ctx, static_cast<size_t>(vocab_size));
     ctx.memcpy_d2h(host_logits_bf16, logits.data(), vocab_size * sizeof(bf16));
+
+    if (has_banned) {
+        const bf16 mask_val(-1.0e30f);
+        for (int id : *banned_ids) {
+            if (id >= 0 && id < vocab_size) {
+                host_logits_bf16[id] = mask_val;
+            }
+        }
+    }
+
+    if (!gen_config.do_sample) {
+        int best_id = 0;
+        float best_val = -1.0e35f;
+        for (int i = 0; i < vocab_size; ++i) {
+            const float v = static_cast<float>(host_logits_bf16[i]);
+            if (v > best_val) {
+                best_val = v;
+                best_id = i;
+            }
+        }
+        return best_id;
+    }
 
     if (!gen_config.has_penalties()) {
         return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
@@ -393,11 +417,37 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                     gen_config.repetition_penalty,
                     gen_config.presence_penalty,
                     gen_config.frequency_penalty);
+    if (has_banned) {
+        for (int id : *banned_ids) {
+            if (id >= 0 && id < vocab_size) {
+                logits_f[id] = -1.0e30f;
+            }
+        }
+    }
     for (int i = 0; i < vocab_size; ++i) {
         logits_f[i] *= inv_temperature;
     }
     return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
         [&](int i) { return logits_f[i]; }, rng);
+}
+
+void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
+                             int vocab_size, const std::vector<int>& banned_ids) {
+    if (rows <= 0 || vocab_size <= 0 || banned_ids.empty() || !logits.valid()) {
+        return;
+    }
+    ctx.clear_precomputed_argmax();
+    ctx.clear_cached_device_token();
+    bf16* base = logits.data_as<bf16>();
+    const bf16 mask_val(-1.0e30f);
+    for (int r = 0; r < rows; ++r) {
+        bf16* row_ptr = base + static_cast<size_t>(r) * static_cast<size_t>(vocab_size);
+        for (int id : banned_ids) {
+            if (id >= 0 && id < vocab_size) {
+                ctx.queue().fill<bf16>(row_ptr + id, mask_val, 1);
+            }
+        }
+    }
 }
 
 bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config) {

@@ -1032,6 +1032,7 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
         command.stopTokenIds = std::move(request.stopTokenIds);
         command.generation = request.generation;
         command.thinkingBudget = std::move(request.thinkingBudget);
+        command.toolCallGuard = std::move(request.toolCallGuard);
         command.prefillOnly = request.prefillOnly;
         command.forceHostSampling = request.forceHostSampling;
         command.legacyPrefillLogits = request.legacyPrefillLogits;
@@ -1050,6 +1051,10 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             const uint64_t tokenReservation = command.promptIds.size() + static_cast<uint64_t>(command.generation.maxNewTokens);
             if (command.thinkingBudget) {
                 if (const char* message = aila::generation::ValidateThinkingBudget(*command.thinkingBudget, vocabSize, command.stopTokenIds))
+                    throw InferenceClientError(ClientErrorCode::RemoteError, message, wire::ErrorCode::InvalidArgument);
+            }
+            if (command.toolCallGuard) {
+                if (const char* message = aila::generation::ValidateToolCallGuard(*command.toolCallGuard, vocabSize, command.stopTokenIds))
                     throw InferenceClientError(ClientErrorCode::RemoteError, message, wire::ErrorCode::InvalidArgument);
             }
             const uint64_t byteReservation = (static_cast<uint64_t>(limits.tokenWindow) + 1) * limits.maxTokenFrameBytes +

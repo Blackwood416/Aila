@@ -796,6 +796,57 @@ void TestCliUsageAlignmentModelIdAndResolution() {
             ResolveServerStartupOptions(parsed, opts);
             Expect(opts.modelId == "Qwen4-35B-A3B-BNB-NF4", "Expected directory-derived model_id, got: " + opts.modelId);
             Expect(opts.maxNewTokens == 2047, "Expected maxNewTokens clamped to context - 1 (2047)");
+            Expect(std::abs(opts.defaultTemperature - 1.0) < 1e-6 &&
+                   std::abs(opts.defaultTopP - 0.95) < 1e-6 &&
+                   opts.defaultTopK == 20,
+                   "qwen4exp_nf4 without generation_config.json should default to family preset 1.0/0.95/20");
+        }
+
+        // 4b2. generation_config.json overrides family preset, and CLI --default-temperature overrides generation_config.json.
+        {
+            {
+                std::ofstream ofs(q4Dir / "generation_config.json", std::ios::binary | std::ios::trunc);
+                ofs << R"({"do_sample":true,"temperature":0.85,"top_p":0.9,"top_k":40})";
+            }
+            const auto d = ResolveModelSamplingDefaults(q4Dir, "qwen4exp_nf4");
+            Expect(d.source == "generation_config" && std::abs(d.temperature - 0.85) < 1e-6 &&
+                   std::abs(d.topP - 0.9) < 1e-6 && d.topK == 40,
+                   "ResolveModelSamplingDefaults did not load generation_config.json");
+
+            ServerOptions optsAuto;
+            const auto pAuto = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", (base / "sampling-auto.json").u8string(),
+                "--model", q4Dir.u8string()
+            }, optsAuto);
+            ResolveServerStartupOptions(pAuto, optsAuto);
+            Expect(std::abs(optsAuto.defaultTemperature - 0.85) < 1e-6 &&
+                   std::abs(optsAuto.defaultTopP - 0.9) < 1e-6 &&
+                   optsAuto.defaultTopK == 40,
+                   "ResolveServerStartupOptions did not apply generation_config.json defaults");
+
+            ServerOptions optsCli;
+            const auto pCli = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(),
+                "--config", (base / "sampling-cli.json").u8string(),
+                "--model", q4Dir.u8string(),
+                "--default-temperature", "0.3"
+            }, optsCli);
+            ResolveServerStartupOptions(pCli, optsCli);
+            Expect(std::abs(optsCli.defaultTemperature - 0.3) < 1e-6 &&
+                   std::abs(optsCli.defaultTopP - 0.9) < 1e-6 &&
+                   optsCli.defaultTopK == 40,
+                   "CLI --default-temperature must beat generation_config.json");
+
+            // Non-sampling generation_config (do_sample=false) must fall back to family preset.
+            {
+                std::ofstream ofs(q4Dir / "generation_config.json", std::ios::binary | std::ios::trunc);
+                ofs << R"({"do_sample":false,"temperature":0.000001})";
+            }
+            const auto dIgnore = ResolveModelSamplingDefaults(q4Dir, "qwen4exp_nf4");
+            Expect(dIgnore.source == "family_preset" && std::abs(dIgnore.temperature - 1.0) < 1e-6,
+                   "do_sample=false generation_config must not override chat sampling defaults");
+            std::filesystem::remove(q4Dir / "generation_config.json", ec);
         }
 
         // 4c. Decode batch size > sessions must fail even when model directory does not exist (matches batching_socket_tests.py).

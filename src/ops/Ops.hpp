@@ -655,7 +655,13 @@ namespace ops {
     int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                            const GenerationConfig& gen_config,
                            const std::vector<int>& generated_ids,
-                           std::mt19937& rng);
+                           std::mt19937& rng,
+                           const std::vector<int>* banned_ids = nullptr);
+
+    // Mask a small set of banned token IDs (e.g. stop tokens inside an open
+    // <tool_call> block) to a large finite negative BF16 logit in-place.
+    void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
+                                 int vocab_size, const std::vector<int>& banned_ids);
 
     // Check whether the current generation config can use the device-side
     // no-penalty sampling fast path.

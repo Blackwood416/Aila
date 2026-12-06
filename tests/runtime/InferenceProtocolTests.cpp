@@ -1261,6 +1261,83 @@ void TestVisionChatExtension() {
     Expect(!wire::make_response(applyRes, applyResFrame, error), "Nonzero contextLength after vision_apply accepted");
 }
 
+void TestToolCallGuardAndStopTokenIdExtension() {
+    wire::ValidationError error;
+    auto cmd = Command(wire::Method::RequestSubmit);
+    cmd.stopTokenIds = {248046, 248044};
+    wire::ToolCallGuardOptions guard;
+    guard.openTokenId = 248058;
+    guard.closeTokenId = 248059;
+    guard.thinkOpenTokenId = 248068;
+    guard.thinkCloseTokenId = 248069;
+    guard.promptOpensThink = true;
+    guard.maxToolTokens = 32768;
+    cmd.toolCallGuard = guard;
+
+    Frame frame;
+    Success(wire::make_command(cmd, frame, error), error);
+    wire::Command parsed;
+    Success(wire::parse_command(frame, parsed, error), error);
+    Expect(parsed.toolCallGuard.has_value() &&
+           parsed.toolCallGuard->openTokenId == 248058 &&
+           parsed.toolCallGuard->closeTokenId == 248059 &&
+           parsed.toolCallGuard->thinkOpenTokenId == 248068 &&
+           parsed.toolCallGuard->thinkCloseTokenId == 248069 &&
+           parsed.toolCallGuard->promptOpensThink &&
+           parsed.toolCallGuard->maxToolTokens == 32768,
+           "toolCallGuard did not round-trip intact");
+
+    // Reject guard marker colliding with stopTokenIds.
+    cmd.toolCallGuard->closeTokenId = 248046;
+    Expect(!wire::make_command(cmd, frame, error), "toolCallGuard marker colliding with stopTokenIds was accepted");
+
+    // Summary stopTokenId round-trip on Terminal + Final Response + match_terminal_final.
+    wire::Event terminal;
+    terminal.kind = wire::EventKind::Terminal;
+    terminal.epoch = Epoch;
+    terminal.eventOrdinal = 5;
+    terminal.identity = {42, 3, 7};
+    terminal.sequence = 3;
+    terminal.summary.status = wire::RequestStatus::Completed;
+    terminal.summary.endReason = wire::EndReason::StopToken;
+    terminal.summary.stopTokenId = 248046;
+    terminal.summary.promptTokensProcessed = 4;
+    terminal.summary.generatedTokens = 2;
+    terminal.summary.eventCount = 3;
+
+    Frame evFrame;
+    Success(wire::make_event(terminal, evFrame, error), error);
+    wire::Event parsedEv;
+    Success(wire::parse_event(evFrame, parsedEv, error), error);
+    Expect(parsedEv.summary.stopTokenId == std::optional<int32_t>{248046},
+           "Terminal summary stopTokenId lost in transit");
+
+    wire::Response finalRes;
+    finalRes.method = wire::Method::RequestSubmit;
+    finalRes.rpcId = 42;
+    finalRes.epoch = Epoch;
+    finalRes.kind = wire::ResponseKind::Result;
+    finalRes.phase = wire::SubmissionPhase::Completed;
+    finalRes.identity = terminal.identity;
+    finalRes.summary = terminal.summary;
+    Frame resFrame;
+    Success(wire::make_response(finalRes, resFrame, error), error);
+    wire::Response parsedRes;
+    Success(wire::parse_response(resFrame, parsedRes, error), error);
+    Expect(parsedRes.summary.stopTokenId == std::optional<int32_t>{248046},
+           "Final response summary stopTokenId lost in transit");
+    Success(wire::match_terminal_final(parsedEv, parsedRes, error), error);
+
+    parsedRes.summary.stopTokenId = 248044;
+    Expect(!wire::match_terminal_final(parsedEv, parsedRes, error),
+           "Disagreeing stopTokenId between terminal and final was accepted");
+
+    // stopTokenId must be rejected on Length completions.
+    finalRes.summary.endReason = wire::EndReason::Length;
+    Expect(!wire::make_response(finalRes, resFrame, error),
+           "stopTokenId was accepted on Length completion");
+}
+
 } // namespace
 
 int main() {
@@ -1288,6 +1365,7 @@ int main() {
         {"optional Worker log level and strict schema", TestWorkerLogControl},
         {"optional runtime memory states, exact integers and invariants", TestRuntimeMemory},
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
+        {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
     };
     for (const auto& test : tests) {
         try {

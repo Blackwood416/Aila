@@ -1407,6 +1407,82 @@ bool TryApplyValueCliFlag(std::string_view name, std::string_view value,
     return false;
 }
 
+ModelSamplingDefaults ResolveModelSamplingDefaults(const std::filesystem::path& modelDirectory,
+                                                   std::string_view backend) {
+    ModelSamplingDefaults defaults;
+    if (backend == "qwen4exp_nf4" || backend == "qwen35_nf4" || backend == "qwen35_bf16") {
+        defaults.temperature = 1.0;
+        defaults.topP = 0.95;
+        defaults.topK = 20;
+        defaults.source = "family_preset";
+    } else {
+        defaults.temperature = 0.6;
+        defaults.topP = 0.95;
+        defaults.topK = 20;
+        defaults.source = "family_preset";
+    }
+
+    if (modelDirectory.empty()) {
+        return defaults;
+    }
+
+    std::error_code ec;
+    const auto genCfgPath = modelDirectory / "generation_config.json";
+    if (!std::filesystem::is_regular_file(genCfgPath, ec)) {
+        return defaults;
+    }
+
+    std::ifstream input(genCfgPath, std::ios::binary);
+    if (!input.is_open()) {
+        return defaults;
+    }
+    std::string raw((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (raw.empty() || raw.size() > kMaxConfigBytes) {
+        return defaults;
+    }
+
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    Json::Value root;
+    std::string parseErr;
+    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    if (!reader->parse(raw.data(), raw.data() + raw.size(), &root, &parseErr) || !root.isObject()) {
+        return defaults;
+    }
+
+    // Ignore non-sampling generation configs (e.g. ASR/Aligner with do_sample=false).
+    if (root.isMember("do_sample") && root["do_sample"].isBool() && !root["do_sample"].asBool()) {
+        return defaults;
+    }
+
+    bool usedGenCfg = false;
+    if (root.isMember("temperature") && root["temperature"].isNumeric() && !root["temperature"].isBool()) {
+        const double t = root["temperature"].asDouble();
+        if (IsValidTemperature(t) && t > 0.0) {
+            defaults.temperature = t;
+            usedGenCfg = true;
+        }
+    }
+    if (root.isMember("top_p") && root["top_p"].isNumeric() && !root["top_p"].isBool()) {
+        const double p = root["top_p"].asDouble();
+        if (std::isfinite(p) && p > 0.0 && p <= 1.0 && static_cast<float>(p) > 0.0f) {
+            defaults.topP = p;
+            usedGenCfg = true;
+        }
+    }
+    if (root.isMember("top_k") && root["top_k"].isIntegral() && !root["top_k"].isBool()) {
+        const int64_t k = root["top_k"].asInt64();
+        if (k >= 1 && k <= static_cast<int64_t>((std::numeric_limits<int32_t>::max)())) {
+            defaults.topK = static_cast<uint32_t>(k);
+            usedGenCfg = true;
+        }
+    }
+    if (usedGenCfg) {
+        defaults.source = "generation_config";
+    }
+    return defaults;
+}
+
 std::string ServerCliUsage() {
     std::string out =
         "AilaServer --model <model_dir> [--worker <AilaWorker.exe>] [options]\n"
@@ -1980,6 +2056,22 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidModelId(options.modelId)) {
         throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
+    }
+    if (!options.modelDirectory.empty()) {
+        const auto samplingDefaults = ResolveModelSamplingDefaults(options.modelDirectory, options.backend);
+        if (!cliProvided.defaultTemperature && !filePresence.defaultTemperature) {
+            options.defaultTemperature = samplingDefaults.temperature;
+        }
+        options.defaultTopP = samplingDefaults.topP;
+        options.defaultTopK = samplingDefaults.topK;
+        std::ostringstream sampLog;
+        sampLog.imbue(std::locale::classic());
+        sampLog << "Default sampling: temperature=" << std::fixed << std::setprecision(2) << options.defaultTemperature
+                << " top_p=" << options.defaultTopP
+                << " top_k=" << options.defaultTopK
+                << " source=" << (cliProvided.defaultTemperature ? "cli"
+                    : filePresence.defaultTemperature ? "config" : samplingDefaults.source);
+        DefaultServerLog().Info("server", sampLog.str());
     }
     if (options.maxNewTokens > 0 && options.maxNewTokens >= options.contextTokens) {
         options.maxNewTokens = options.contextTokens - 1;

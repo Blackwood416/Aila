@@ -490,6 +490,8 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     } captureHook{this, &s, false};
 
     const int vocab = target.vocab_size();
+    const std::vector<int>* banned = (sampling && sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
+        ? sampling->bannedTokenIds : nullptr;
     const float inv_temp = do_sample ? (1.0f / std::max(sampling->config.temperature, 1e-6f)) : 1.0f;
     const int eff_k = do_sample
         ? ((sampling->config.top_k <= 0 || sampling->config.top_k > vocab) ? vocab : sampling->config.top_k)
@@ -504,6 +506,9 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     float margin1 = -1.0f;
     float margin2 = -1.0f;
     float margin3 = -1.0f;
+    if (banned) {
+        ops::mask_banned_logits_bf16(ctx, target.buf_.logits, 1, vocab, *banned);
+    }
     if (do_sample) {
         const float u1 = uniform(sampling->rng);
         aurex::sample_topk_topp_bf16(
@@ -522,6 +527,9 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     if (apply_margin_gates && width >= 3 && s_margin_th1 > 0.0f && margin1 < s_margin_th1) width = 2;
     for (int d = 2; d < width; ++d) {
         draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>(), proposal[d - 1], start + d - 2, false);
+        if (banned) {
+            ops::mask_banned_logits_bf16(ctx, target.buf_.logits, 1, vocab, *banned);
+        }
         if (do_sample) {
             const float uD = uniform(sampling->rng);
             aurex::sample_topk_topp_bf16(
@@ -573,6 +581,9 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     int emitted = 1;
     bool kvOnlyPreSubmitted = false;
     const size_t hcStride = static_cast<size_t>(hcHidden_);
+    if (banned) {
+        ops::mask_banned_logits_bf16(ctx, target.buf_.logits, width, vocab, *banned);
+    }
     if (do_sample) {
         ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
                            size_t(width) * hcStride * sizeof(bf16));

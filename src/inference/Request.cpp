@@ -26,8 +26,9 @@ void ValidateOptions(const std::shared_ptr<SessionState>& session,
                     "Prefill chunk size must be positive; generation requires a positive token limit and replay requires zero");
     }
     if (options.prefillOnly && (!options.stopTokenIds.empty() || options.thinkingBudget ||
+                               options.toolCallGuard ||
                                options.generation.thinking_budget_tokens != -1)) {
-        throw Error(ErrorCode::InvalidArgument, "Prefill-only requests cannot have stop tokens or a thinking budget");
+        throw Error(ErrorCode::InvalidArgument, "Prefill-only requests cannot have stop tokens, thinking budget, or tool call guard");
     }
     for (const int tokenId : promptIds) {
         if (tokenId < 0 || tokenId >= session->VocabSize()) {
@@ -73,6 +74,12 @@ void ValidateOptions(const std::shared_ptr<SessionState>& session,
         if (generation.thinking_budget_tokens >= 0 &&
             static_cast<uint32_t>(generation.thinking_budget_tokens) != options.thinkingBudget->maxTokens) {
             throw Error(ErrorCode::InvalidArgument, "Conflicting thinking budgets");
+        }
+    }
+    if (options.toolCallGuard) {
+        if (const char* error = aila::generation::ValidateToolCallGuard(
+                *options.toolCallGuard, static_cast<uint32_t>(session->VocabSize()), options.stopTokenIds)) {
+            throw Error(ErrorCode::InvalidArgument, error);
         }
     }
 
@@ -142,6 +149,9 @@ RequestState::RequestState(std::shared_ptr<SessionState> session,
     if (this->options.thinkingBudget) {
         insideThinking = this->options.thinkingBudget->promptOpensThink;
         this->options.generation.thinking_budget_tokens = static_cast<int>(this->options.thinkingBudget->maxTokens);
+    }
+    if (this->options.toolCallGuard) {
+        toolGuardInsideThinking = this->options.toolCallGuard->promptOpensThink;
     }
 }
 
@@ -239,6 +249,7 @@ StepResult RequestState::PublishSample(ExecutionResult result, bool closeExceeds
     }
     if (std::find(options.stopTokenIds.begin(), options.stopTokenIds.end(),
                   result.tokenId) != options.stopTokenIds.end()) {
+        snapshot.stopTokenId = result.tokenId;
         return Finish(RequestStatus::Completed, {}, std::nullopt, RequestEndReason::StopToken);
     }
 
@@ -248,6 +259,28 @@ StepResult RequestState::PublishSample(ExecutionResult result, bool closeExceeds
         if (result.tokenId == budget.openTokenId) insideThinking = true;
         else if (result.tokenId == budget.closeTokenId) insideThinking = false;
         else if (insideThinking) ++thinkingTokensUsed;
+    }
+    if (options.toolCallGuard && !forcedToken) {
+        const auto& guard = *options.toolCallGuard;
+        if (guard.thinkOpenTokenId >= 0 && result.tokenId == guard.thinkOpenTokenId) {
+            toolGuardInsideThinking = true;
+        } else if (guard.thinkCloseTokenId >= 0 && result.tokenId == guard.thinkCloseTokenId) {
+            toolGuardInsideThinking = false;
+        }
+        const bool inThink = options.thinkingBudget ? insideThinking : toolGuardInsideThinking;
+        if (!insideToolCall) {
+            if (!inThink && result.tokenId == guard.openTokenId) {
+                insideToolCall = true;
+                toolCallTokensUsed = 0;
+            }
+        } else {
+            if (result.tokenId == guard.closeTokenId) {
+                insideToolCall = false;
+                toolCallTokensUsed = 0;
+            } else {
+                ++toolCallTokensUsed;
+            }
+        }
     }
     pendingToken = result.tokenId;
     snapshot.status = snapshot.generatedIds.size() ==
@@ -268,8 +301,12 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
             return Finish(RequestStatus::Cancelled);
         }
         ExecutionResult result;
+        const bool suppressToolEos = options.toolCallGuard && insideToolCall && !options.stopTokenIds.empty() &&
+            (options.toolCallGuard->maxToolTokens == 0 ||
+             toolCallTokensUsed < options.toolCallGuard->maxToolTokens);
         SamplingInput sampling{options.generation, snapshot.generatedIds, rng,
-                               options.forceHostSampling, options.legacyPrefillLogits};
+                               options.forceHostSampling, options.legacyPrefillLogits,
+                               suppressToolEos ? &options.stopTokenIds : nullptr};
         const bool closeExceedsRemaining = PrepareThinkingClose();
         const SamplingInput* nextSample = options.prefillOnly || forcingThinkingClose || closeExceedsRemaining ? nullptr : &sampling;
         if (snapshot.status == RequestStatus::Queued ||
@@ -325,6 +362,11 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                 if (remThink < 2) thinkingWindowOk = false;
                 else maxWindowLimit = std::min(maxWindowLimit, remThink);
             }
+            if (suppressToolEos && options.toolCallGuard->maxToolTokens > 0) {
+                const size_t remTool = size_t(options.toolCallGuard->maxToolTokens - toolCallTokensUsed);
+                if (remTool < 2) thinkingWindowOk = false;
+                else maxWindowLimit = std::min(maxWindowLimit, remTool);
+            }
             const bool eligible = outputSlots >= 2 && session->SupportsDecodeWindow() && sampleWindowOk &&
                 g.repetition_penalty == 1.0f && g.presence_penalty == 0.0f && g.frequency_penalty == 0.0f &&
                 thinkingWindowOk && !options.forceHostSampling && !options.legacyPrefillLogits &&
@@ -336,8 +378,11 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                     if (std::find(options.stopTokenIds.begin(), options.stopTokenIds.end(), first) !=
                         options.stopTokenIds.end()) return false;
                     if (options.thinkingBudget && first == options.thinkingBudget->openTokenId) return false;
+                    if (options.toolCallGuard &&
+                        (first == options.toolCallGuard->openTokenId ||
+                         first == options.toolCallGuard->closeTokenId)) return false;
                     return true;
-                }, availWidth, g.do_sample ? nextSample : nullptr);
+                }, availWidth, (g.do_sample || suppressToolEos) ? nextSample : nullptr);
                 if (window) {
                     usedDecodeWindow = true;
                     pendingToken = -1;
@@ -466,8 +511,13 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
                 continue;
             }
             closeExceedsRemaining[i] = request.PrepareThinkingClose();
+            const bool suppressToolEos = request.options.toolCallGuard && request.insideToolCall &&
+                !request.options.stopTokenIds.empty() &&
+                (request.options.toolCallGuard->maxToolTokens == 0 ||
+                 request.toolCallTokensUsed < request.options.toolCallGuard->maxToolTokens);
             sampling[i].emplace(SamplingInput{request.options.generation, request.snapshot.generatedIds,
-                request.rng, request.options.forceHostSampling, request.options.legacyPrefillLogits});
+                request.rng, request.options.forceHostSampling, request.options.legacyPrefillLogits,
+                suppressToolEos ? &request.options.stopTokenIds : nullptr});
             const SamplingInput* nextSample =
                 request.snapshot.status == RequestStatus::Finalizing || request.forcingThinkingClose ||
                 closeExceedsRemaining[i] ? nullptr : &*sampling[i];
@@ -523,6 +573,7 @@ RequestProgress RequestState::Progress() const {
     RequestProgress result;
     result.status = snapshot.status;
     result.endReason = snapshot.endReason;
+    result.stopTokenId = snapshot.stopTokenId;
     result.promptTokensProcessed = snapshot.promptTokensProcessed;
     result.generatedTokens = snapshot.generatedIds.size();
     result.errorCode = snapshot.errorCode;
