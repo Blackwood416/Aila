@@ -11,40 +11,40 @@ constexpr int D=128, T=16, P=3*D+2, M=T+D;
 
 void prepare_inputs(Context& ctx, DeltaNetGeometry g, DeltaNetWeights w,
     const float* history, int head, const bf16* input, float* prepared, int count) {
-    const bool group_three = g.q_heads > 0 && (g.v_heads % g.q_heads) == 0 &&
-        (g.v_heads / g.q_heads) == 3;
-    if(group_three) {
-        ctx.queue().parallel_for(sycl::nd_range<1>(size_t(count)*g.q_heads*D,D),
+    const int group_size = (g.q_heads > 0 && (g.v_heads % g.q_heads) == 0)
+        ? (g.v_heads / g.q_heads)
+        : 0;
+    if (group_size >= 1) {
+        ctx.queue().parallel_for(sycl::nd_range<1>(size_t(count) * g.q_heads * D, D),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int group=int(item.get_group(0)), t=group/g.q_heads, hk=group%g.q_heads;
-                const int j=int(item.get_local_id(0));
-                const auto* row=input+size_t(t)*g.all_dim;
-                const auto conv=[&](int c) {
-                    const auto* weight=w.conv_weight+c*4;
-                    float value=0;
-                    for(int s=0;s<3;++s) {
-                        const int prior=t-3+s;
-                        const float x=prior>=0?float(input[size_t(prior)*g.all_dim+c]):history[((head+prior+3)%3)*g.qkv_dim+c];
-                        value+=x*float(weight[s]);
+                const int group = int(item.get_group(0)), t = group / g.q_heads, hk = group % g.q_heads;
+                const int j = int(item.get_local_id(0));
+                const auto* row = input + size_t(t) * g.all_dim;
+                const auto conv = [&](int c) {
+                    const auto* weight = w.conv_weight + c * 4;
+                    float value = 0;
+                    for (int s = 0; s < 3; ++s) {
+                        const int prior = t - 3 + s;
+                        const float x = prior >= 0 ? float(input[size_t(prior) * g.all_dim + c]) : history[((head + prior + 3) % 3) * g.qkv_dim + c];
+                        value += x * float(weight[s]);
                     }
-                    value+=float(row[c])*float(weight[3]);
-                    return value/(1.f+sycl::native::exp(-value));
+                    value += float(row[c]) * float(weight[3]);
+                    return value / (1.f + sycl::native::exp(-value));
                 };
-                const float q=conv(hk*D+j), k=conv(g.q_dim+hk*D+j);
-                const float qs=sycl::reduce_over_group(item.get_group(),q*q,sycl::plus<float>());
-                const float ks=sycl::reduce_over_group(item.get_group(),k*k,sycl::plus<float>());
-                const float q_norm=q/sycl::sqrt(qs+g.eps), k_norm=k/sycl::sqrt(ks+g.eps);
-                #pragma unroll
-                for(int u=0;u<3;++u) {
-                    const int h=hk*3+u;
-                    const float v=conv(2*g.q_dim+h*D+j);
-                    auto* dst=prepared+(size_t(t)*g.v_heads+h)*P;
-                    dst[j]=q_norm; dst[D+j]=k_norm; dst[2*D+j]=v;
-                    if(j==0) {
-                        const float a=float(row[g.qkv_dim+g.z_dim+h])+float(w.dt_bias[h]);
-                        const float sp=a>20.f?a:a< -20.f?sycl::native::exp(a):sycl::log1p(sycl::native::exp(a));
-                        dst[3*D]=1.f/(1.f+sycl::native::exp(-float(row[g.qkv_dim+g.z_dim+g.v_heads+h])));
-                        dst[3*D+1]=sycl::native::exp(-sycl::native::exp(w.a_log[h])*sp);
+                const float q = conv(hk * D + j), k = conv(g.q_dim + hk * D + j);
+                const float qs = sycl::reduce_over_group(item.get_group(), q * q, sycl::plus<float>());
+                const float ks = sycl::reduce_over_group(item.get_group(), k * k, sycl::plus<float>());
+                const float q_norm = q / sycl::sqrt(qs + g.eps), k_norm = k / sycl::sqrt(ks + g.eps);
+                for (int u = 0; u < group_size; ++u) {
+                    const int h = hk * group_size + u;
+                    const float v = conv(2 * g.q_dim + h * D + j);
+                    auto* dst = prepared + (size_t(t) * g.v_heads + h) * P;
+                    dst[j] = q_norm; dst[D + j] = k_norm; dst[2 * D + j] = v;
+                    if (j == 0) {
+                        const float a = float(row[g.qkv_dim + g.z_dim + h]) + float(w.dt_bias[h]);
+                        const float sp = a > 20.f ? a : a < -20.f ? sycl::native::exp(a) : sycl::log1p(sycl::native::exp(a));
+                        dst[3 * D] = 1.f / (1.f + sycl::native::exp(-float(row[g.qkv_dim + g.z_dim + g.v_heads + h])));
+                        dst[3 * D + 1] = sycl::native::exp(-sycl::native::exp(w.a_log[h]) * sp);
                     }
                 }
             });
@@ -157,14 +157,18 @@ void product_f32(Context& ctx,const float* a,const float* d,const float* base,
 }
 
 void chunk_scan(Context& ctx, const float* p, float* state, float* raw,
-    int heads, int count) {
+    int heads, int count, bool xmx) {
     const auto prep_v = aurex::TensorView::make_1d(
         const_cast<float*>(p), static_cast<int64_t>(count) * heads * P, aurex::DType::F32);
     const auto state_v = aurex::TensorView::make_3d(
         state, heads, D, D, aurex::DType::F32);
     const auto raw_v = aurex::TensorView::make_3d(
         raw, count, heads, D, aurex::DType::F32);
-    aurex::gdn_chunk_scan_f32(ctx.aurex(), prep_v, state_v, raw_v, heads, count);
+    if (xmx) {
+        aurex::gdn_chunk_scan_xmx_f32(ctx.aurex(), prep_v, state_v, raw_v, heads, count);
+    } else {
+        aurex::gdn_chunk_scan_f32(ctx.aurex(), prep_v, state_v, raw_v, heads, count);
+    }
 }
 
 void finish(Context& ctx,DeltaNetGeometry g,DeltaNetWeights w,const bf16* input,
@@ -221,10 +225,9 @@ bool try_linear_delta_prefill_chunked(Context& ctx,const DeltaNetGeometry& g,
     // launches, which is the A/B arm for this kernel. Read per call (not cached)
     // so a test can flip it inside one process. Mode 2 keeps the XMX product and
     // therefore the launched shape.
-    (void)xmx;
     const bool s_fused_scan=aila::env::read_flag("AILA_Q4E_GDN_FUSED_SCAN",true);
     if(s_fused_scan) {
-        chunk_scan(ctx,s.prepared.data_as<float>(),state.state,s.raw.data_as<float>(),g.v_heads,count);
+        chunk_scan(ctx,s.prepared.data_as<float>(),state.state,s.raw.data_as<float>(),g.v_heads,count,xmx);
     } else {
         for(int start=0;start<count;start+=T) {
             const int n=std::min(T,count-start);

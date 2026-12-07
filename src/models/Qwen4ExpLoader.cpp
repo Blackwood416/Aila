@@ -338,16 +338,39 @@ bool Qwen4ExpBnb4Backend::load(
         embed_weight_ = &weights.upload(embed_name, ctx);
     }
 
+    static const bool s_lm_head_nf4 = aila::env::read_flag("AILA_Q4E_LM_HEAD_NF4", false);
     static const bool s_lm_head_q8 = aila::env::read_flag("AILA_Q4E_LM_HEAD_Q8", true);
     static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
     static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
-    const bool use_q8_head = s_lm_head_q8 && (hidden_size_ % 64) == 0 && cfg_.vocab_size == 248320 &&
+    const bool use_nf4_head = s_lm_head_nf4 && (hidden_size_ % 256) == 0 && cfg_.vocab_size == 248320 &&
+        lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
+        lm_head_host.shape[0] == cfg_.vocab_size && lm_head_host.shape[1] == hidden_size_;
+    const bool use_q8_head = !use_nf4_head && s_lm_head_q8 && (hidden_size_ % 64) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
         lm_head_host.shape[0] == cfg_.vocab_size && lm_head_host.shape[1] == hidden_size_ &&
         ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
     Tensor& raw_lm_head = weights.upload("lm_head.weight", ctx);
-    if (use_q8_head) {
+    if (use_nf4_head) {
+        if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
+            raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
+            throw std::runtime_error("Qwen4Exp NF4 head requires raw BF16 [vocab,hidden] in model Context");
+        lm_head_nf4_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 2}, aila::DType::u8);
+        lm_head_nf4_absmax_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64},
+                                               s_bf16_absmax ? aila::DType::bf16 : aila::DType::f32);
+        aurex::quantize_bf16_to_nf4_64(
+            ctx.aurex(), raw_lm_head.data_as<bf16>(),
+            lm_head_nf4_weight_.data_as<uint8_t>(), lm_head_nf4_absmax_.data(),
+            s_bf16_absmax ? aurex::DType::BF16 : aurex::DType::F32,
+            cfg_.vocab_size, hidden_size_);
+        ctx.synchronize();
+        weights.erase("lm_head.weight");
+        lmHeadNf4Enabled_ = true;
+        AILA_LOG_INFO("[Q4E LM Head NF4 Load] enabled=1 hidden=%d vocab=%d block=64 weight_mb=%.1f absmax_mb=%.1f",
+            hidden_size_, cfg_.vocab_size,
+            lm_head_nf4_weight_.size_bytes() / (1024.0 * 1024.0),
+            lm_head_nf4_absmax_.size_bytes() / (1024.0 * 1024.0));
+    } else if (use_q8_head) {
         if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
             raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
             throw std::runtime_error("Qwen4Exp Q8 head requires raw BF16 [vocab,hidden] in model Context");
@@ -387,13 +410,48 @@ bool Qwen4ExpBnb4Backend::load(
     AILA_LOG_INFO("[Qwen4Exp] Loading hyper_connection_mixer...");
     const int hc_hidden = 4 * hidden_size_;
     const int hc_lowrank = cfg_.hc_lowrank > 0 ? cfg_.hc_lowrank : (hidden_size_ / 8);
+    static const bool s_hc_w8a16 = aila::env::read_flag("AILA_Q4E_HC_W8A16", true);
+    const bool use_hc_w8a16 = s_hc_w8a16 && (hc_hidden % 256) == 0 &&
+        (hc_lowrank == 256 || hc_lowrank == 320) &&
+        ops::bf16_q8_head_supported(ctx, hc_hidden, hc_lowrank) &&
+        ops::bf16_q8_head_supported(ctx, hc_lowrank, hc_hidden);
+    auto quantize_hc_proj = [&](const std::string& name, int out_dim, int in_dim,
+                                Tensor& out_q, Tensor& out_s) {
+        Tensor& raw = weights.upload(name, ctx);
+        out_q = Tensor::allocate(ctx, {out_dim, in_dim}, aila::DType::s8);
+        Tensor s_f32 = Tensor::allocate(ctx, {out_dim, in_dim / 64}, aila::DType::f32);
+        ops::quantize_bf16_weights_q8_64(ctx, raw, out_q, s_f32);
+        if (s_bf16_absmax) {
+            out_s = Tensor::allocate(ctx, {out_dim, in_dim / 64}, aila::DType::bf16);
+            aurex::cast_tensor(
+                ctx.aurex(),
+                aurex::TensorView::make_1d(s_f32.data(), s_f32.numel(), aurex::DType::F32),
+                aurex::TensorView::make_1d(out_s.data(), out_s.numel(), aurex::DType::BF16));
+            ctx.synchronize();
+        } else {
+            ctx.synchronize();
+            out_s = std::move(s_f32);
+        }
+        weights.erase(name);
+    };
     auto load_hc = [&](const std::string& hc_prefix, Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
         weights.upload(hc_prefix + "hc_norm.weight", ctx);
         hc.hc_norm_weight = ensure_f32(hc_prefix + "hc_norm.weight");
-        hc.mix_down_w = &weights.upload(hc_prefix + "input_mix_weight_down.weight", ctx);
-        hc.input_mix_weight_down.init(ctx, *hc.mix_down_w, hc_hidden, hc_lowrank, false);
-        hc.mix_up_w = &weights.upload(hc_prefix + "input_mix_weight_up.weight", ctx);
-        hc.input_mix_weight_up.init(ctx, *hc.mix_up_w, hc_lowrank, hc_hidden, false);
+        if (use_hc_w8a16) {
+            quantize_hc_proj(hc_prefix + "input_mix_weight_down.weight", hc_lowrank, hc_hidden,
+                             hc.mix_down_q8_w, hc.mix_down_q8_s);
+            quantize_hc_proj(hc_prefix + "input_mix_weight_up.weight", hc_hidden, hc_lowrank,
+                             hc.mix_up_q8_w, hc.mix_up_q8_s);
+            hc.w8a16 = true;
+            hc.mix_down_w = nullptr;
+            hc.mix_up_w = nullptr;
+        } else {
+            hc.mix_down_w = &weights.upload(hc_prefix + "input_mix_weight_down.weight", ctx);
+            hc.input_mix_weight_down.init(ctx, *hc.mix_down_w, hc_hidden, hc_lowrank, false);
+            hc.mix_up_w = &weights.upload(hc_prefix + "input_mix_weight_up.weight", ctx);
+            hc.input_mix_weight_up.init(ctx, *hc.mix_up_w, hc_lowrank, hc_hidden, false);
+            hc.w8a16 = false;
+        }
         if (with_inject) {
             hc.inject_w = &weights.upload(hc_prefix + "block_inject_weight.weight", ctx);
             hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
@@ -611,9 +669,17 @@ bool Qwen4ExpBnb4Backend::load(
                 static_cast<size_t>(cfg_.num_hidden_layers) * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
                 size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16) +
                 (static_cast<size_t>(2) << 20);
-            const size_t mtp_draft_base = (cfg_.num_experts == 512)
+            const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
+            const int draft_slots = std::clamp(
+                aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
+                std::min(cfg_.num_experts, 64), cfg_.num_experts);
+            const size_t extra_draft_slots = static_cast<size_t>(std::max(0, draft_slots - 64));
+            const size_t draft_slot_bytes =
+                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 2) +
+                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
+            const size_t mtp_draft_base = ((cfg_.num_experts == 512)
                 ? (static_cast<size_t>(705) << 20)
-                : (static_cast<size_t>(420) << 20);
+                : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
             mtp_reserve = mtp_draft_base + mtp_hidden_rows_bytes +
                 mtp_session_bytes + mtp_runtime_bytes;
         }
@@ -657,8 +723,16 @@ bool Qwen4ExpBnb4Backend::load(
         const bool ws_xmx_c1_f32 =
             aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_W_F16", 0) != 0 ||
             aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_C1_F32", 0) != 0;
+        const size_t ws_xmx_gu_bytes =
+            size_t(16) * 2u * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_) * sizeof(bf16);
+        const size_t ws_xmx_dn_bytes =
+            size_t(16) * static_cast<size_t>(hidden_size_) * static_cast<size_t>(cfg_.moe_intermediate_size) * sizeof(bf16);
+        const size_t ws_xmx_act_bytes =
+            size_t(4096) * (static_cast<size_t>(hidden_size_) * (sizeof(bf16) + sizeof(float)) +
+                            static_cast<size_t>(cfg_.moe_intermediate_size) * sizeof(bf16) +
+                            (ws_xmx_c1_f32 ? 2u * static_cast<size_t>(cfg_.moe_intermediate_size) * sizeof(float) : 0u));
         const size_t ws_xmx_scratch_bytes = ws_prefill_expert_xmx
-            ? (static_cast<size_t>(ws_xmx_c1_f32 ? 385 : 365) << 20)
+            ? (2u * (ws_xmx_gu_bytes + ws_xmx_dn_bytes) + ws_xmx_act_bytes + (static_cast<size_t>(8) << 20))
             : 0u;
         const size_t ws_linear_scratch_bytes =
             size_t(linear_all_dim_) * size_t(hidden_size_) * sizeof(bf16);

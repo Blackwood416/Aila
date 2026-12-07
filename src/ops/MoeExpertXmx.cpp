@@ -278,6 +278,108 @@ sycl::event submit_swiglu_f32(Context& ctx, const float* gate_up, out_t* out,
         ctx.aurex(), gate_up, out, dt, total_rows, intermediate);
 }
 
+// Compact zero-padding gather: a1[row][h] = x[tokens[row]][h] for row in [0, total_rows).
+template <typename x_t>
+sycl::event submit_gather_compact(Context& ctx, const MoeExpertXmxScratch& s,
+                                  const MoeExpertXmxChunk& chunk, const bf16* x, int hidden,
+                                  const sycl::event& dep) {
+    const int* tokens = chunk.member_token_ids;
+    const int total_rows = chunk.total_rows;
+    x_t* a1 = static_cast<x_t*>(s.a1);
+    const size_t vecs_per_row = size_t(hidden) / 8;
+    if (vecs_per_row % 32 == 0) {
+        return ctx.queue().submit([&](sycl::handler& cgh) {
+            cgh.depends_on(dep);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(size_t(total_rows), vecs_per_row),
+                                  sycl::range<2>(1, 32)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const size_t row = item.get_global_id(0);
+                    const size_t k8 = item.get_global_id(1);
+                    const int token = tokens[row];
+                    const sycl::vec<bf16, 8> xrow =
+                        *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            x + size_t(token) * size_t(hidden) + k8 * 8);
+                    using v8 = sycl::vec<x_t, 8>;
+                    v8 value;
+                    if constexpr (std::is_same_v<x_t, bf16>) {
+                        value = xrow;
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            value[k] = x_t(static_cast<float>(xrow[k]));
+                        }
+                    }
+                    *reinterpret_cast<v8*>(a1 + row * size_t(hidden) + k8 * 8) = value;
+                });
+        });
+    }
+    return ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.depends_on(dep);
+        cgh.parallel_for(
+            sycl::range<1>(size_t(total_rows) * vecs_per_row),
+            [=](sycl::id<1> idx) {
+                const size_t row = idx[0] / vecs_per_row;
+                const size_t k8 = idx[0] - row * vecs_per_row;
+                const int token = tokens[row];
+                const sycl::vec<bf16, 8> xrow =
+                    *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                        x + size_t(token) * size_t(hidden) + k8 * 8);
+                using v8 = sycl::vec<x_t, 8>;
+                v8 value;
+                if constexpr (std::is_same_v<x_t, bf16>) {
+                    value = xrow;
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        value[k] = x_t(static_cast<float>(xrow[k]));
+                    }
+                }
+                *reinterpret_cast<v8*>(a1 + row * size_t(hidden) + k8 * 8) = value;
+            });
+    });
+}
+
+// Compact zero-padding scatter: c2[row][h] -> down_acc[(tokens[row]*top_k + ranks[row])][h].
+sycl::event submit_scatter_compact(Context& ctx, const MoeExpertXmxScratch& s,
+                                   const MoeExpertXmxChunk& chunk, float* down_acc, int hidden) {
+    const int* tokens = chunk.member_token_ids;
+    const int* ranks = chunk.member_ranks;
+    const int total_rows = chunk.total_rows;
+    const int top_k = chunk.top_k;
+    const float* c2 = static_cast<const float*>(s.c2);
+    const size_t vecs_per_row = size_t(hidden) / 4;
+    if (vecs_per_row % 64 == 0) {
+        return ctx.queue().submit([&](sycl::handler& cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(size_t(total_rows), vecs_per_row),
+                                  sycl::range<2>(1, 64)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const size_t row = item.get_global_id(0);
+                    const size_t k4 = item.get_global_id(1);
+                    const size_t dst_row =
+                        size_t(tokens[row]) * size_t(top_k) + size_t(ranks[row]);
+                    using f4 = sycl::vec<float, 4>;
+                    *reinterpret_cast<f4*>(down_acc + dst_row * size_t(hidden) + k4 * 4) =
+                        *reinterpret_cast<const f4*>(c2 + row * size_t(hidden) + k4 * 4);
+                });
+        });
+    }
+    return ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::range<1>(size_t(total_rows) * vecs_per_row),
+            [=](sycl::id<1> idx) {
+                const size_t row = idx[0] / vecs_per_row;
+                const size_t k4 = idx[0] - row * vecs_per_row;
+                const size_t dst_row =
+                    size_t(tokens[row]) * size_t(top_k) + size_t(ranks[row]);
+                using f4 = sycl::vec<float, 4>;
+                *reinterpret_cast<f4*>(down_acc + dst_row * size_t(hidden) + k4 * 4) =
+                    *reinterpret_cast<const f4*>(c2 + row * size_t(hidden) + k4 * 4);
+            });
+    });
+}
+
 // Row b * M + m -> down_acc[(token * top_k + rank) * hidden]; padding rows are
 // skipped, every real row is written exactly once.
 sycl::event submit_scatter(Context& ctx, const MoeExpertXmxScratch& s,
@@ -634,9 +736,21 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
             "moe_expert_xmx_prefill_chunk: chunk.top_k must be positive (down_acc row = "
             "token * top_k + rank)");
     }
-    if (chunk.rows_per_band <= 0 || chunk.rows_per_band % 16 != 0) {
-        throw std::invalid_argument(
-            "moe_expert_xmx_prefill_chunk: chunk.rows_per_band must be a multiple of 16");
+    const bool compact = (chunk.total_rows > 0) && !scratch.w_f16;
+    if (compact) {
+        if (chunk.total_rows > scratch.max_chunk_rows) {
+            throw std::invalid_argument(
+                "moe_expert_xmx_prefill_chunk: chunk.total_rows exceeds scratch.max_chunk_rows");
+        }
+    } else {
+        if (chunk.rows_per_band <= 0 || chunk.rows_per_band % 16 != 0) {
+            throw std::invalid_argument(
+                "moe_expert_xmx_prefill_chunk: chunk.rows_per_band must be a multiple of 16");
+        }
+        if (size_t(chunk.num_experts) * size_t(chunk.rows_per_band) > size_t(scratch.max_chunk_rows)) {
+            throw std::invalid_argument(
+                "moe_expert_xmx_prefill_chunk: B * rows_per_band exceeds scratch.max_chunk_rows");
+        }
     }
     if (chunk.slots == nullptr || chunk.member_row_base == nullptr ||
         chunk.member_token_ids == nullptr || chunk.member_ranks == nullptr || x == nullptr ||
@@ -646,10 +760,6 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
     if (bank < 0 || bank > 1) {
         throw std::invalid_argument("moe_expert_xmx_prefill_chunk: bank must be 0 or 1");
     }
-    if (size_t(chunk.num_experts) * size_t(chunk.rows_per_band) > size_t(scratch.max_chunk_rows)) {
-        throw std::invalid_argument(
-            "moe_expert_xmx_prefill_chunk: B * rows_per_band exceeds scratch.max_chunk_rows");
-    }
     if (hidden != scratch.hidden || intermediate != scratch.intermediate) {
         throw std::invalid_argument(
             "moe_expert_xmx_prefill_chunk: shape differs from the scratch's geometry");
@@ -658,6 +768,47 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
         hidden % blocksize != 0 || intermediate % blocksize != 0) {
         throw std::invalid_argument(
             "moe_expert_xmx_prefill_chunk: hidden/intermediate must divide by 8 and by blocksize");
+    }
+
+    if (compact) {
+        const int B = chunk.num_experts;
+        const int rows = chunk.total_rows;
+        sycl::event last =
+            submit_dequant<bf16>(ctx, scratch, chunk, bank, hidden, intermediate, blocksize, ready);
+        if (dequant_done != nullptr) *dequant_done = last;
+        (void)submit_gather_compact<bf16>(ctx, scratch, chunk, x, hidden, last);
+
+        const auto offsets_v = aurex::TensorView::make_1d(
+            const_cast<int*>(chunk.member_row_base), static_cast<int64_t>(B) + 1, aurex::DType::I32);
+        const auto a1_v = aurex::TensorView::make_2d(
+            scratch.a1, static_cast<int64_t>(rows), static_cast<int64_t>(hidden), aurex::DType::BF16);
+        const auto wgu_v = aurex::TensorView::make_3d(
+            scratch.wgu_bf16[bank], static_cast<int64_t>(B),
+            static_cast<int64_t>(scratch.w_kn ? hidden : 2 * intermediate),
+            static_cast<int64_t>(scratch.w_kn ? 2 * intermediate : hidden),
+            aurex::DType::BF16);
+        const auto a2_v = aurex::TensorView::make_2d(
+            scratch.a2, static_cast<int64_t>(rows), static_cast<int64_t>(intermediate),
+            aurex::DType::BF16);
+        if (!scratch.c1_f32) {
+            aurex::grouped_swiglu_gemm_bf16(ctx.aurex(), a1_v, wgu_v, offsets_v, a2_v, !scratch.w_kn);
+        } else {
+            const auto c1_v = aurex::TensorView::make_2d(
+                scratch.c1, static_cast<int64_t>(rows), static_cast<int64_t>(2 * intermediate),
+                aurex::DType::F32);
+            aurex::grouped_gemm_bf16(ctx.aurex(), a1_v, wgu_v, offsets_v, c1_v, !scratch.w_kn);
+            (void)submit_swiglu_f32<bf16>(ctx, static_cast<const float*>(scratch.c1),
+                                          static_cast<bf16*>(scratch.a2), rows, intermediate);
+        }
+        const auto wdn_v = aurex::TensorView::make_3d(
+            scratch.wdn_bf16[bank], static_cast<int64_t>(B),
+            static_cast<int64_t>(scratch.w_kn ? intermediate : hidden),
+            static_cast<int64_t>(scratch.w_kn ? hidden : intermediate),
+            aurex::DType::BF16);
+        const auto c2_v = aurex::TensorView::make_2d(
+            scratch.c2, static_cast<int64_t>(rows), static_cast<int64_t>(hidden), aurex::DType::F32);
+        aurex::grouped_gemm_bf16(ctx.aurex(), a2_v, wdn_v, offsets_v, c2_v, !scratch.w_kn);
+        return submit_scatter_compact(ctx, scratch, chunk, down_acc, hidden);
     }
 
     XmxPrim& prim =

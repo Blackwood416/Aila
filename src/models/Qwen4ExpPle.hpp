@@ -185,7 +185,17 @@ public:
         uint64_t generation = 0,
         int start_pos = 0,
         uint64_t ticket_epoch = 0);
+    PleTicket prepare_host_fixed_slot(
+        Context& ctx,
+        const Qwen4ExpPleState& state,
+        const int* input_ids,
+        int num_tokens,
+        const void* session_ptr = nullptr,
+        uint64_t generation = 0,
+        int start_pos = 0,
+        uint64_t ticket_epoch = 0);
     void wait_prepared(Context& ctx, PleTicket& ticket);
+    void wait_host_prepared(PleTicket& ticket);
 
     // The two staging slots own their token copies. A cancelled/replaced
     // request must not reuse a ticket merely because its position matches.
@@ -265,10 +275,22 @@ public:
 
     Bnb4BitLinear& key_proj() { return key_proj_; }
     Bnb4BitLinear& value_proj() { return value_proj_; }
+    const Bnb4BitLinear& key_proj() const { return key_proj_; }
+    const Bnb4BitLinear& value_proj() const { return value_proj_; }
     Tensor& norm_key_weight() { return norm_key_w_; }
     Tensor& norm_query_weight() { return norm_query_w_; }
     Tensor& norm_conv_weight() { return norm_conv_w_; }
     const sycl::ext::oneapi::bfloat16* conv1d_weight_ptr() const { return conv1d_w_ptr_; }
+    const void* pinned_staging_embed_slot0() const noexcept { return pinned_staging_embed_slots_[0]; }
+    bf16* dev_embed_slot0() { return dev_embed_slots_[0].data_as<bf16>(); }
+    void ensure_l0_compute_capacity(Context& ctx, int rows) { ensure_compute_capacity(ctx, rows); }
+    bf16* key_buf_ptr() { return key_buf_.data_as<bf16>(); }
+    bf16* value_buf_ptr() { return value_buf_.data_as<bf16>(); }
+    bf16* key_normed_ptr() { return key_normed_.data_as<bf16>(); }
+    bf16* query_normed_ptr() { return query_normed_.data_as<bf16>(); }
+    bf16* gv_buf_ptr() { return gv_buf_.data_as<bf16>(); }
+    bf16* gv_normed_ptr() { return gv_normed_.data_as<bf16>(); }
+    float eps() const noexcept { return eps_; }
 
     // Opt-in alignment (B4-2): treat a 2..4 token verify window as independent
     // single-row projections so it matches sequential B1 decode bit-for-bit.
@@ -284,13 +306,14 @@ private:
         uint64_t generation,
         int start_pos,
         int slot,
-        uint64_t ticket_epoch);
+        uint64_t ticket_epoch,
+        bool skip_h2d = false);
 
     void cleanup();
     void ensure_compute_capacity(Context& ctx, int rows);
     void prefetch_gather_pages(const int64_t* ids, int num_tokens) const;
     void dequant_to_staging(const int64_t* ids, int num_tokens, int slot);
-    void execute_prepare_slot(int slot, int num_tokens, const std::array<int, 2>& prev_tokens);
+    void execute_prepare_slot(int slot, int num_tokens, const std::array<int, 2>& prev_tokens, bool skip_h2d = false);
     void worker_loop();
     void wait_task(uint64_t task_id);
 
@@ -348,6 +371,7 @@ private:
         int slot = 0;
         int num_tokens = 0;
         std::array<int, 2> prev_tokens_in{};
+        bool skip_h2d = false;
     };
     std::deque<WorkerTask> task_queue_;
     std::array<uint64_t, kNumStagingSlots> slot_task_ids_{0, 0};

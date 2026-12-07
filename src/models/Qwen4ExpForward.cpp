@@ -289,6 +289,27 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
 
 sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
     Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lmHeadNf4Enabled_) {
+        const auto w_v = aurex::TensorView::make_2d(
+            lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
+            lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(input.data(), rows, hidden_size_, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(output.data(), cfg_.vocab_size, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+        if (rows <= 4) {
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+        } else {
+            aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+        }
+        ++lmHeadQ8ForwardCount_;
+        lmHeadQ8RowCount_ += static_cast<uint64_t>(rows);
+        return sycl::event{};
+    }
     if (lmHeadQ8Enabled_) {
         const auto w_v = aurex::TensorView::make_2d(
             lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
@@ -408,9 +429,13 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
     static const bool s_hc_up_streams = aila::env::read_flag("AILA_Q4E_HC_DECODE_UP_STREAMS", false);
     const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
     const bool hc_up_streams = !decodeHcReferenceForTest_ && s_hc_up_streams;
+    const bool hc_weights_ready = hc.w8a16
+        ? (hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
+           hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid())
+        : (hc.mix_down_w != nullptr && hc.mix_up_w != nullptr);
     const bool decode_hc_shape_ok =
         (count == 1 || ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
-        s_fused_hc && hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w);
+        s_fused_hc && hc_weights_ready && (!with_inject || hc.inject_w);
 
     const bool hc_esimd_dims_ok =
         (hidden_size_ == 2560 && lowrank == 320) ||
@@ -433,6 +458,27 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                 ctx.aurex(), static_cast<bf16*>(buf_.hidden4.data()), nullptr, nullptr,
                 hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
                 cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+        }
+        if (hc.w8a16) {
+            const aurex::DType sd_dt = (hc.mix_down_q8_s.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const aurex::DType su_dt = (hc.mix_up_q8_s.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            aurex::hc_decode_down_inject_w8a16_bf16(
+                ctx.aurex(), static_cast<const bf16*>(buf_.hc_N.data()),
+                hc.mix_down_q8_w.data_as<int8_t>(), hc.mix_down_q8_s.data(), sd_dt,
+                with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+                static_cast<bf16*>(buf_.hc_mix_down.data()),
+                with_inject ? static_cast<float*>(buf_.hc_inject_f32.data()) : nullptr,
+                lowrank, hidden_size_, 4, count);
+            auto hc_up_ev = aurex::hc_decode_up_mix_w8a16_bf16(
+                ctx.aurex(), static_cast<const bf16*>(buf_.hc_mix_down.data()),
+                hc.mix_up_q8_w.data_as<int8_t>(), hc.mix_up_q8_s.data(), su_dt,
+                static_cast<const bf16*>(buf_.hc_N.data()),
+                static_cast<bf16*>(buf_.x.data()),
+                lowrank, hidden_size_, 4, count);
+            if (count == 1) return hc_up_ev;
+            return std::nullopt;
         }
         aurex::hc_decode_down_inject_bf16(
             ctx.aurex(), static_cast<const bf16*>(buf_.hc_N.data()),
@@ -512,12 +558,37 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         return hc_up_event;
     }
 
-    DenseLinear(ctx, hc.input_mix_weight_down, hc.mix_down_w, buf_.hc_N, buf_.hc_mix_down,
-                count, lowrank, hc_dim);
-    apply_silu_div4(ctx, buf_.hc_mix_down, static_cast<size_t>(count) * lowrank);
+    if (hc.w8a16) {
+        const auto n_v = aurex::TensorView::make_2d(buf_.hc_N.data(), count, hc_dim, aurex::DType::BF16);
+        const auto md_v = aurex::TensorView::make_2d(buf_.hc_mix_down.data(), count, lowrank, aurex::DType::BF16);
+        const auto mu_v = aurex::TensorView::make_2d(buf_.hc_mix_up.data(), count, hc_dim, aurex::DType::BF16);
+        const auto wd_v = aurex::TensorView::make_2d(hc.mix_down_q8_w.data(), lowrank, hc_dim, aurex::DType::I8);
+        const auto sd_v = aurex::TensorView::make_2d(
+            hc.mix_down_q8_s.data(), lowrank, hc_dim / 64,
+            hc.mix_down_q8_s.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto wu_v = aurex::TensorView::make_2d(hc.mix_up_q8_w.data(), hc_dim, lowrank, aurex::DType::I8);
+        const auto su_v = aurex::TensorView::make_2d(
+            hc.mix_up_q8_s.data(), hc_dim, lowrank / 64,
+            hc.mix_up_q8_s.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        if (count <= 4) {
+            aurex::gemv_w8a16_bf16(ctx.aurex(), wd_v, sd_v, n_v, md_v, 64);
+        } else {
+            aurex::gemm_w8a16_bf16(ctx.aurex(), n_v, wd_v, sd_v, md_v, 64);
+        }
+        apply_silu_div4(ctx, buf_.hc_mix_down, static_cast<size_t>(count) * lowrank);
+        if (count <= 4) {
+            aurex::gemv_w8a16_bf16(ctx.aurex(), wu_v, su_v, md_v, mu_v, 64);
+        } else {
+            aurex::gemm_w8a16_bf16(ctx.aurex(), md_v, wu_v, su_v, mu_v, 64);
+        }
+    } else {
+        DenseLinear(ctx, hc.input_mix_weight_down, hc.mix_down_w, buf_.hc_N, buf_.hc_mix_down,
+                    count, lowrank, hc_dim);
+        apply_silu_div4(ctx, buf_.hc_mix_down, static_cast<size_t>(count) * lowrank);
 
-    DenseLinear(ctx, hc.input_mix_weight_up, hc.mix_up_w, buf_.hc_mix_down, buf_.hc_mix_up,
-                count, hc_dim, lowrank);
+        DenseLinear(ctx, hc.input_mix_weight_up, hc.mix_up_w, buf_.hc_mix_down, buf_.hc_mix_up,
+                    count, hc_dim, lowrank);
+    }
     static const bool s_hc_fused_sigmoid =
         aila::env::read_flag("AILA_Q4E_HC_FUSED_SIGMOID", true);
     if (!s_hc_fused_sigmoid) {

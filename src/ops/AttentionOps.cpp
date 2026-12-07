@@ -3593,6 +3593,22 @@ void attention_prefill_qsa_batched_impl(
   constexpr int wg_size = 64;
   const size_t active_blocks_stride = static_cast<size_t>(block_topk + 4);
 
+  static const bool s_qsa_prefill_xmx = aila::env::read_flag("AILA_QSA_PREFILL_XMX", true);
+  if (s_qsa_prefill_xmx && (compress_ratio == 4) &&
+      (num_heads % 4 == 0) && (heads_per_kv % 4 == 0)) {
+    aurex::sdpa_prefill_qsa_d256_bf16(
+        ctx.aurex(),
+        q_ptr,
+        (Fmt == kKvFmtInt8) ? static_cast<const void*>(k8_ptr) : static_cast<const void*>(k_ptr),
+        (Fmt == kKvFmtInt8) ? static_cast<const void*>(v8_ptr) : static_cast<const void*>(v_ptr),
+        (Fmt == kKvFmtInt8) ? aurex::DType::I8 : aurex::DType::BF16,
+        k_scale_ptr, v_scale_ptr, gate_ptr, o_ptr,
+        active_blocks_ptr, static_cast<int>(active_blocks_stride),
+        valid_counts_ptr,
+        count, num_heads, num_kv_heads, max_seq_len, start_pos, block_topk, scale);
+    return;
+  }
+
   const int heads_per_wg_cfg = aila::env::read_int_raw("AILA_QSA_HEADS_PER_WG", 25);
   const int s_heads_per_wg_env = (heads_per_wg_cfg <= 0)
       ? ((count >= 16 && (num_heads % 4 == 0) && (heads_per_kv % 4 == 0)) ? 25 : 2)

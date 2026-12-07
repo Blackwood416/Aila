@@ -596,7 +596,7 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
 #endif
 }
 
-void Qwen4ExpPle::execute_prepare_slot(int slot, int num_tokens, const std::array<int, 2>& prev_tokens) {
+void Qwen4ExpPle::execute_prepare_slot(int slot, int num_tokens, const std::array<int, 2>& prev_tokens, bool skip_h2d) {
     if (num_tokens <= 0 || !ctx_ || slot < 0 || slot >= kNumStagingSlots) return;
 
     auto& hist = slot_history_[slot];
@@ -617,6 +617,11 @@ void Qwen4ExpPle::execute_prepare_slot(int slot, int num_tokens, const std::arra
 
     prefetch_gather_pages(slot_ngram_ids_[slot].data(), num_tokens);
     dequant_to_staging(slot_ngram_ids_[slot].data(), num_tokens, slot);
+
+    if (skip_h2d) {
+        slot_h2d_events_[slot] = sycl::event{};
+        return;
+    }
 
     const size_t bytes = static_cast<size_t>(num_tokens) * embed_dim_ * sizeof(bf16);
     sycl::event evt = copy_q_
@@ -640,7 +645,7 @@ void Qwen4ExpPle::worker_loop() {
         }
 
         try {
-            execute_prepare_slot(task.slot, task.num_tokens, task.prev_tokens_in);
+            execute_prepare_slot(task.slot, task.num_tokens, task.prev_tokens_in, task.skip_h2d);
         } catch (...) {
             // Guard against unhandled exception terminating the worker thread
         }
@@ -728,7 +733,24 @@ PleTicket Qwen4ExpPle::prepare_fixed_slot(
         throw std::invalid_argument("Qwen4ExpPle: fixed prepare exceeds PLE capacity");
     static constexpr int kGraphStagingSlot = 0;
     return prepare_slot(ctx, state, input_ids, num_tokens, session_ptr,
-                        generation, start_pos, kGraphStagingSlot, ticket_epoch);
+                        generation, start_pos, kGraphStagingSlot, ticket_epoch, false);
+}
+
+PleTicket Qwen4ExpPle::prepare_host_fixed_slot(
+    Context& ctx,
+    const Qwen4ExpPleState& state,
+    const int* input_ids,
+    int num_tokens,
+    const void* session_ptr,
+    uint64_t generation,
+    int start_pos,
+    uint64_t ticket_epoch) {
+    if (num_tokens <= 0) return PleTicket{};
+    if (num_tokens > max_tokens_)
+        throw std::invalid_argument("Qwen4ExpPle: host fixed prepare exceeds PLE capacity");
+    static constexpr int kGraphStagingSlot = 0;
+    return prepare_slot(ctx, state, input_ids, num_tokens, session_ptr,
+                        generation, start_pos, kGraphStagingSlot, ticket_epoch, true);
 }
 
 PleTicket Qwen4ExpPle::prepare_slot(
@@ -740,7 +762,8 @@ PleTicket Qwen4ExpPle::prepare_slot(
     uint64_t generation,
     int start_pos,
     int slot,
-    uint64_t ticket_epoch) {
+    uint64_t ticket_epoch,
+    bool skip_h2d) {
     PleTicket ticket;
     if (num_tokens <= 0) return ticket;
     if (num_tokens > max_tokens_)
@@ -796,13 +819,14 @@ PleTicket Qwen4ExpPle::prepare_slot(
             task.slot = slot;
             task.num_tokens = num_tokens;
             task.prev_tokens_in = ticket.prev_tokens_in;
+            task.skip_h2d = skip_h2d;
             task_queue_.push_back(task);
             worker_cv_.notify_one();
         }
         ticket.task_id = tid;
         slot_task_ids_[slot] = tid;
     } else {
-        execute_prepare_slot(slot, num_tokens, ticket.prev_tokens_in);
+        execute_prepare_slot(slot, num_tokens, ticket.prev_tokens_in, skip_h2d);
         ticket.h2d_event = slot_h2d_events_[slot];
         ticket.task_id = 0;
         slot_task_ids_[slot] = 0;
@@ -828,6 +852,13 @@ void Qwen4ExpPle::wait_prepared(Context& ctx, PleTicket& ticket) {
     }
     if (ticket.h2d_event != sycl::event{}) {
         ticket.h2d_event.wait_and_throw();
+    }
+}
+
+void Qwen4ExpPle::wait_host_prepared(PleTicket& ticket) {
+    if (!ticket.valid) return;
+    if (ticket.task_id > 0) {
+        wait_task(ticket.task_id);
     }
 }
 

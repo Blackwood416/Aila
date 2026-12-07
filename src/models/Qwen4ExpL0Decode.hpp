@@ -23,6 +23,8 @@ struct Qwen4ExpL0DecodePlan {
     int num_resident_slots = 0;
     int sdpa_split = 64;
     bool lm_head_q8 = false;
+    bool lm_head_nf4 = false;
+    bool ple_l0_enabled = false;
     bool sparse_phase = false;
     bool kv_stream_enabled = false;
     bool kv_int8 = false;
@@ -54,6 +56,8 @@ struct Qwen4ExpL0DecodePlan {
     const void* indexer_k_ptr0 = nullptr;
     const void* compressed_k_ptr0 = nullptr;
     const void* page_table_ptr0 = nullptr;
+    const void* ple_conv_state_ptr = nullptr;
+    uint64_t ple_workspace_gen = 0;
 
     // Single-queue native Level Zero architecture on actx->ze_compute_queue()
     // covering full 262K context (BF16/INT8 KV, resident & streamed KV, dense <=2051 & sparse QSA >2051):
@@ -65,6 +69,7 @@ struct Qwen4ExpL0DecodePlan {
     //   head_cl         : Final mixer HC + Q8 LM Head
     ze_command_list_handle_t sync_slots_cl = nullptr;
     ze_command_list_handle_t embed_cl = nullptr;
+    ze_command_list_handle_t ple_cl = nullptr;
     std::array<ze_command_list_handle_t, kMaxLayers> layer_cl{};
     std::array<ze_command_list_handle_t, kMaxLayers> acc_cl{};
     std::array<ze_command_list_handle_t, kMaxLayers> dyn_hot_cl{};
@@ -73,6 +78,7 @@ struct Qwen4ExpL0DecodePlan {
     // Device control blocks updated once per token via static embed_cl (zero graph rebuild).
     aurex::GraphControl* d_ctrl = nullptr;
     int* d_conv_heads = nullptr; // [rows * 48] s32
+    int* d_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* d_resident_slots = nullptr; // [num_resident_slots]
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
     aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;  // [num_full_layers] (streamed KV only)
@@ -81,6 +87,7 @@ struct Qwen4ExpL0DecodePlan {
     // Pinned host staging mirrors for embed_cl / sync_slots_cl H2D uploads.
     aurex::GraphControl* h_ctrl = nullptr;
     int* h_conv_heads = nullptr; // [rows * 48] s32
+    int* h_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* h_resident_slots = nullptr;
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
 
@@ -114,6 +121,7 @@ struct Qwen4ExpL0DecodePlan {
         };
         destroy_cl(sync_slots_cl);
         destroy_cl(embed_cl);
+        destroy_cl(ple_cl);
         for (auto& cl : layer_cl) destroy_cl(cl);
         for (auto& cl : acc_cl) destroy_cl(cl);
         for (auto& cl : dyn_hot_cl) destroy_cl(cl);
@@ -128,12 +136,14 @@ struct Qwen4ExpL0DecodePlan {
             };
             free_mem(d_ctrl);
             free_mem(d_conv_heads);
+            free_mem(d_ple_conv_head);
             free_mem(d_resident_slots);
             free_mem(d_kv_segs);
             free_mem(d_kv_maps);
             free_mem(d_sdpa_partials);
             free_mem(h_ctrl);
             free_mem(h_conv_heads);
+            free_mem(h_ple_conv_head);
             free_mem(h_resident_slots);
             free_mem(h_kv_segs);
         }

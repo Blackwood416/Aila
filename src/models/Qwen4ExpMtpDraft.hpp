@@ -58,18 +58,20 @@ public:
 
     void Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
               int position, bool kvOnly = false,
-              void (*onBeforeCpuCold)(void*) = nullptr, void* onBeforeCpuColdCtx = nullptr);
+              void (*onBeforeCpuCold)(void*) = nullptr, void* onBeforeCpuColdCtx = nullptr,
+              int* greedyOutToken = nullptr);
     void StepBatchKvOnly(State& state, const sycl::ext::oneapi::bfloat16* hidden,
                          const int* tokens, int count, int startPosition);
+    int NumExpertSlots() const noexcept { return num_slots_; }
 
 private:
     static constexpr int kMaxMtpExperts = 512;
-    static constexpr int kMtpExpertSlots = 64;
     static constexpr int kMaxMtpExpertsPerStep = 16;
     static constexpr int kMtpBlocksize = 64;
     static constexpr int kMtpNestedBlocksize = 256;
 
     int num_experts_ = 512;
+    int num_slots_ = 64;
     int top_k_ = 10;
     int hidden_ = 2560;
     int hc_hidden_ = 10240;
@@ -166,12 +168,23 @@ private:
     size_t dn_nested_per_expert_ = 0;
     float gu_nested_offset_ = 0.0f;
     float dn_nested_offset_ = 0.0f;
-    std::array<SlotEntry, kMtpExpertSlots> slot_pool_{};
+    std::vector<SlotEntry> slot_pool_;
     std::array<ops::MoeExpertSlotHost, kMaxMtpExperts> host_slots_{};
     std::array<sycl::event, kMaxMtpExpertsPerStep> staging_copy_{};
     std::array<bool, kMaxMtpExpertsPerStep> staging_copy_valid_{};
     std::unique_ptr<sycl::queue> copy_q_;
     uint64_t tick_ = 0;
+
+    // Native Level Zero single-submit Draft execution (active when all draft experts fit on GPU).
+    struct L0DraftCache;
+    std::unique_ptr<L0DraftCache> l0_cache_;
+    aurex::MoeNf4NestedSlotDesc* d_draft_slots_ = nullptr;
+    int32_t* d_draft_slot_map_ = nullptr;
+    bool TryStepL0(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
+                   int position, bool kvOnly,
+                   void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
+                   int* greedyOutToken);
+    void ReleaseL0DraftCache() noexcept;
 
     std::array<ops::MoeExpertSlotDev, kMaxMtpExpertsPerStep> slots_{};
     std::array<int, kMaxMtpExpertsPerStep> slotIds_{};

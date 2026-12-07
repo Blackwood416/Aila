@@ -959,23 +959,21 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         std::max(16, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_ROWS", 4096));
     static const bool s_single_plan_copy =
         aila::env::read_flag("AILA_Q4E_XMX_SINGLE_PLAN_COPY", true);
+    static const bool s_compact_xmx =
+        aila::env::read_flag("AILA_Q4E_PREFILL_EXPERT_XMX_COMPACT", true);
+    const bool use_compact = s_compact_xmx && !xmx_scratch_.w_f16;
     static const int min_band_env =
         std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M", 192));
     const int effective_min_band = (count < 4096) ? std::min(min_band_env, 64) : min_band_env;
     const int min_band = effective_min_band > 0 ? ((effective_min_band + 15) & ~15) : 0;
     const int max_band_rows = xmx_scratch_.max_chunk_rows;
-    // AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M caps the band height of a large
-    // prefill. The measured loss of a 1560-row-hot expert band comes from the
-    // square padding around its real rows; splitting it into <= MAX_M bands
-    // keeps every GEMM near its real M and lets the scheduler pack more experts
-    // per chunk. Only the bucketed route can address several bands of one
-    // expert in the same chunk (it keeps each band's own token/rank slice), so
-    // the split stays off for the legacy scan path.
     static const int s_split_band_max =
         std::max(64, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M", 256));
-    const int split_band_rows = (count >= 1024 && xmx_route_bucketed_)
-        ? std::min(max_band_rows, s_split_band_max)
-        : max_band_rows;
+    const int split_band_rows = use_compact
+        ? std::min(max_band_rows, rows_budget)
+        : ((count >= 1024 && xmx_route_bucketed_)
+            ? std::min(max_band_rows, s_split_band_max)
+            : max_band_rows);
 
     xmx_members_.clear();
     int total_rows = 0;
@@ -1010,25 +1008,41 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
     while (mi < xmx_members_.size()) {
         const size_t chunk_begin = mi;
         int b_count = 0, max_rows = 0, total_chunk_rows = 0;
-        if (xmx_members_[mi].rows > rows_budget) {
-            b_count = 1;
-            max_rows = xmx_members_[mi].rows;
-            total_chunk_rows = xmx_members_[mi].rows;
-            ++mi;
-        } else {
+        int rows_per_band = 0;
+        if (use_compact) {
+            const int compact_cap = std::min(rows_budget, max_band_rows);
             while (mi < xmx_members_.size() && b_count < 16) {
                 const int n = xmx_members_[mi].rows;
-                const int m_try = std::max(canonical_rows(std::max(max_rows, n)), min_band);
-                if (b_count > 0 && size_t(b_count + 1) * size_t(m_try) > size_t(rows_budget)) break;
+                if (b_count > 0 && total_chunk_rows + n > compact_cap) break;
                 max_rows = std::max(max_rows, n);
                 total_chunk_rows += n;
                 ++b_count;
                 ++mi;
             }
-        }
-        const int rows_per_band = std::max(canonical_rows(max_rows), min_band);
-        if (size_t(b_count) * size_t(rows_per_band) > size_t(max_band_rows)) {
-            throw std::runtime_error("Qwen4Exp: XMX chunk exceeds scratch capacity");
+            if (total_chunk_rows > max_band_rows) {
+                throw std::runtime_error("Qwen4Exp: compact XMX chunk exceeds scratch capacity");
+            }
+        } else {
+            if (xmx_members_[mi].rows > rows_budget) {
+                b_count = 1;
+                max_rows = xmx_members_[mi].rows;
+                total_chunk_rows = xmx_members_[mi].rows;
+                ++mi;
+            } else {
+                while (mi < xmx_members_.size() && b_count < 16) {
+                    const int n = xmx_members_[mi].rows;
+                    const int m_try = std::max(canonical_rows(std::max(max_rows, n)), min_band);
+                    if (b_count > 0 && size_t(b_count + 1) * size_t(m_try) > size_t(rows_budget)) break;
+                    max_rows = std::max(max_rows, n);
+                    total_chunk_rows += n;
+                    ++b_count;
+                    ++mi;
+                }
+            }
+            rows_per_band = std::max(canonical_rows(max_rows), min_band);
+            if (size_t(b_count) * size_t(rows_per_band) > size_t(max_band_rows)) {
+                throw std::runtime_error("Qwen4Exp: XMX chunk exceeds scratch capacity");
+            }
         }
 
         const int bank = xmx_bank_;
@@ -1107,6 +1121,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         chunk.num_experts = b_count;
         chunk.top_k = top_k;
         chunk.rows_per_band = rows_per_band;
+        chunk.total_rows = use_compact ? total_chunk_rows : 0;
         chunk.member_row_base = reinterpret_cast<const int*>(dev_base);
         chunk.member_token_ids = reinterpret_cast<const int*>(dev_base + tok_off);
         chunk.member_ranks = reinterpret_cast<const int*>(dev_base + rnk_off);

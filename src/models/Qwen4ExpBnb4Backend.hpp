@@ -38,6 +38,12 @@ struct Qwen4ExpHyperConnectionLayer {
     Tensor* mix_down_w = nullptr;
     Tensor* mix_up_w = nullptr;
     Tensor* inject_w = nullptr;
+    // W8A16 (INT8 group-64, BF16/F32 scales) quantized HC projections (AILA_Q4E_HC_W8A16=1).
+    Tensor mix_down_q8_w;
+    Tensor mix_down_q8_s;
+    Tensor mix_up_q8_w;
+    Tensor mix_up_q8_s;
+    bool w8a16 = false;
 };
 
 struct Qwen4ExpLayer {
@@ -750,6 +756,9 @@ private:
     Tensor lm_head_q8_weight_;
     Tensor lm_head_q8_scale_;
     bool lmHeadQ8Enabled_ = false;
+    Tensor lm_head_nf4_weight_;
+    Tensor lm_head_nf4_absmax_;
+    bool lmHeadNf4Enabled_ = false;
     uint64_t lmHeadQ8ForwardCount_ = 0, lmHeadQ8RowCount_ = 0;
     Tensor lastTokenLogits_;
     Tensor unusedLogits_; // Invalid output for forwards that only advance cached state.

@@ -41,7 +41,8 @@ namespace ops {
 struct MoeExpertXmxChunk {
     int num_experts = 0;      // B in [1,16]
     int top_k = 0;            // routing top-k; down_acc row = token * top_k + rank
-    int rows_per_band = 0;    // M, padded to a multiple of 16
+    int rows_per_band = 0;    // M, padded to a multiple of 16 (legacy banded mode when total_rows == 0)
+    int total_rows = 0;       // when > 0, compact zero-padding mode: real rows packed [0, total_rows)
     const int* member_row_base = nullptr;    // [B+1] exclusive real-row bases
     const int* member_token_ids = nullptr;   // [member_row_base[B]] activation token ids
     const int* member_ranks = nullptr;       // [member_row_base[B]] activation top-k ranks

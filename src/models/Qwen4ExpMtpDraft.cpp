@@ -5,6 +5,7 @@
 #include "../ops/QsaKvStreamOps.hpp"
 #include "../utils/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,92 @@
 #include <windows.h>
 #include <memoryapi.h>
 #endif
+
+struct Qwen4ExpMtpDraft::L0DraftCache {
+    struct Entry {
+        const void* hidden_ptr = nullptr;
+        const void* k_ptr = nullptr;
+        const void* v_ptr = nullptr;
+        const void* k_scale_ptr = nullptr;
+        const void* v_scale_ptr = nullptr;
+        const void* idx_k_ptr = nullptr;
+        const void* comp_k_ptr = nullptr;
+        const void* pt_ptr = nullptr;
+        const void* hidden4_ptr = nullptr;
+        const void* x_ptr = nullptr;
+        const void* y_ptr = nullptr;
+        const void* logits_ptr = nullptr;
+        const void* partials_ptr = nullptr;
+        const void* qsa_scores_ptr = nullptr;
+        const void* qsa_active_ptr = nullptr;
+        int capacity = 0;
+        int ring_bank = 0;
+        bool kv_only = false;
+        bool sparse_phase = false;
+        bool kv_stream = false;
+        bool kv_int8 = false;
+        bool tail_only = false;
+        bool lm_head_nf4 = false;
+        bool lm_head_q8 = false;
+        bool with_argmax = false;
+        ze_command_list_handle_t cl = nullptr;
+    };
+
+    aurex::Context* actx = nullptr;
+    std::unique_ptr<aurex::EventPool> events;
+    aurex::GraphControl* d_ctrl = nullptr;
+    aurex::GraphControl* h_ctrl = nullptr;
+    bf16* h_embed_row = nullptr;
+    int32_t* d_router_ids = nullptr;
+    float* d_router_weights = nullptr;
+    aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;
+    aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
+    aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
+    float* d_sdpa_partials = nullptr;
+    int32_t* d_argmax_keys = nullptr;
+    int32_t* d_argmax_ids = nullptr;
+    int32_t* d_argmax_out = nullptr;
+    int32_t* h_argmax_out = nullptr;
+    int sdpa_split = 64;
+    bool last_step_was_l0 = false;
+    std::vector<Entry> entries;
+
+    void destroy() noexcept {
+        if (actx) {
+            try { actx->sync_compute(); } catch (...) {}
+        }
+        for (auto& e : entries) {
+            if (e.cl) {
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
+            }
+        }
+        entries.clear();
+        events.reset();
+        if (actx && actx->ze_context()) {
+            auto free_m = [zctx = actx->ze_context()](auto*& p) {
+                if (p) { (void)zeMemFree(zctx, p); p = nullptr; }
+            };
+            free_m(d_ctrl);
+            free_m(h_ctrl);
+            free_m(h_embed_row);
+            free_m(d_router_ids);
+            free_m(d_router_weights);
+            free_m(d_kv_segs);
+            free_m(h_kv_segs);
+            free_m(d_kv_maps);
+            free_m(d_sdpa_partials);
+            free_m(d_argmax_keys);
+            free_m(d_argmax_ids);
+            free_m(d_argmax_out);
+            free_m(h_argmax_out);
+        }
+        actx = nullptr;
+        last_step_was_l0 = false;
+    }
+
+    ~L0DraftCache() noexcept { destroy(); }
+};
 
 Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, ModelWeights& weights)
     : ctx_(ctx), target_(target), weights_(weights) {
@@ -39,6 +126,11 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         Require(num_experts_ > 0 && num_experts_ <= kMaxMtpExperts &&
                 top_k_ > 0 && top_k_ <= kMaxMtpExpertsPerStep,
                 "Unexpected MTP expert geometry");
+        const int default_slots = (num_experts_ <= 256) ? num_experts_ : 64;
+        num_slots_ = std::clamp(
+            aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_slots),
+            std::min(num_experts_, 64), num_experts_);
+        slot_pool_.resize(static_cast<size_t>(num_slots_));
 
         normEmbedding_ = Norm("mtp.pre_fc_norm_embedding.weight");
         normHidden_ = Norm("mtp.pre_fc_norm_hidden.weight");
@@ -99,6 +191,7 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
             if (copy_q_) copy_q_->wait_and_throw();
             ctx_.synchronize();
         } catch (...) {}
+        ReleaseL0DraftCache();
         ReleaseExpertCache();
         FreeHostEmbed();
         throw;
@@ -110,6 +203,7 @@ Qwen4ExpMtpDraft::~Qwen4ExpMtpDraft() {
         if (copy_q_) copy_q_->wait_and_throw();
         ctx_.synchronize();
     } catch (...) {}
+    ReleaseL0DraftCache();
     ReleaseExpertCache();
     FreeHostEmbed();
 }
@@ -180,10 +274,46 @@ void Qwen4ExpMtpDraft::EraseFusedSource(const std::string& name) {
 
 void Qwen4ExpMtpDraft::Hc(const std::string& prefix, Qwen4ExpHyperConnectionLayer& hc, bool inject) {
     hc.hc_norm_weight = Norm(prefix + "hc_norm.weight");
-    hc.mix_down_w = &weights_.upload(prefix + "input_mix_weight_down.weight", ctx_);
-    hc.input_mix_weight_down.init(ctx_, *hc.mix_down_w, hc_hidden_, hc_lowrank_, false);
-    hc.mix_up_w = &weights_.upload(prefix + "input_mix_weight_up.weight", ctx_);
-    hc.input_mix_weight_up.init(ctx_, *hc.mix_up_w, hc_lowrank_, hc_hidden_, false);
+    static const bool s_hc_w8a16 = aila::env::read_flag("AILA_Q4E_HC_W8A16", true);
+    static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
+    const bool use_hc_w8a16 = s_hc_w8a16 && (hc_hidden_ % 256) == 0 &&
+        (hc_lowrank_ == 256 || hc_lowrank_ == 320) &&
+        ops::bf16_q8_head_supported(ctx_, hc_hidden_, hc_lowrank_) &&
+        ops::bf16_q8_head_supported(ctx_, hc_lowrank_, hc_hidden_);
+    auto quantize_hc_proj = [&](const std::string& name, int out_dim, int in_dim,
+                                Tensor& out_q, Tensor& out_s) {
+        Tensor& raw = weights_.upload(name, ctx_);
+        out_q = Tensor::allocate(ctx_, {out_dim, in_dim}, aila::DType::s8);
+        Tensor s_f32 = Tensor::allocate(ctx_, {out_dim, in_dim / 64}, aila::DType::f32);
+        ops::quantize_bf16_weights_q8_64(ctx_, raw, out_q, s_f32);
+        if (s_bf16_absmax) {
+            out_s = Tensor::allocate(ctx_, {out_dim, in_dim / 64}, aila::DType::bf16);
+            aurex::cast_tensor(
+                ctx_.aurex(),
+                aurex::TensorView::make_1d(s_f32.data(), s_f32.numel(), aurex::DType::F32),
+                aurex::TensorView::make_1d(out_s.data(), out_s.numel(), aurex::DType::BF16));
+            ctx_.synchronize();
+        } else {
+            ctx_.synchronize();
+            out_s = std::move(s_f32);
+        }
+        weights_.erase(name);
+    };
+    if (use_hc_w8a16) {
+        quantize_hc_proj(prefix + "input_mix_weight_down.weight", hc_lowrank_, hc_hidden_,
+                         hc.mix_down_q8_w, hc.mix_down_q8_s);
+        quantize_hc_proj(prefix + "input_mix_weight_up.weight", hc_hidden_, hc_lowrank_,
+                         hc.mix_up_q8_w, hc.mix_up_q8_s);
+        hc.w8a16 = true;
+        hc.mix_down_w = nullptr;
+        hc.mix_up_w = nullptr;
+    } else {
+        hc.mix_down_w = &weights_.upload(prefix + "input_mix_weight_down.weight", ctx_);
+        hc.input_mix_weight_down.init(ctx_, *hc.mix_down_w, hc_hidden_, hc_lowrank_, false);
+        hc.mix_up_w = &weights_.upload(prefix + "input_mix_weight_up.weight", ctx_);
+        hc.input_mix_weight_up.init(ctx_, *hc.mix_up_w, hc_lowrank_, hc_hidden_, false);
+        hc.w8a16 = false;
+    }
     if (inject) {
         hc.inject_w = &weights_.upload(prefix + "block_inject_weight.weight", ctx_);
         hc.block_inject_weight.init(ctx_, *hc.inject_w, hc_hidden_, 4, false);
@@ -237,7 +367,7 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
         ctx_.queue().get_context(), ctx_.queue().get_device(),
         sycl::property_list{sycl::property::queue::in_order()});
 
-    slot_pool_dev_ = static_cast<uint8_t*>(ctx_.alloc_device(size_t(kMtpExpertSlots) * layout_.slot_bytes));
+    slot_pool_dev_ = static_cast<uint8_t*>(ctx_.alloc_device(size_t(num_slots_) * layout_.slot_bytes));
     slot_staging_host_ =
         static_cast<uint8_t*>(ctx_.alloc_host(size_t(top_k_) * layout_.slot_bytes));
     esimdSlotsHost_ = static_cast<aurex::MoeNf4NestedSlotDesc*>(
@@ -302,13 +432,32 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
     pendingSwapCount_ = 0;
     pendingSwapEvent_ = sycl::event{};
     tick_ = 0;
-    const int init_slots = std::min(kMtpExpertSlots, num_experts_);
+    const int init_slots = std::min(num_slots_, num_experts_);
     for (int s = 0; s < init_slots; ++s) {
         StageExpert(slot_staging_host_, s);
         ctx_.memcpy_h2d(slot_pool_dev_ + size_t(s) * layout_.slot_bytes,
                         slot_staging_host_, layout_.slot_bytes);
         slot_pool_[size_t(s)].expert = s;
         slot_pool_[size_t(s)].last_used = ++tick_;
+    }
+
+    if (num_slots_ == num_experts_) {
+        static_assert(sizeof(aurex::MoeNf4NestedSlotDesc) == sizeof(ops::MoeExpertSlotDev),
+                      "MoeNf4NestedSlotDesc layout mismatch");
+        std::vector<aurex::MoeNf4NestedSlotDesc> h_descs(static_cast<size_t>(num_experts_));
+        std::vector<int32_t> h_map(static_cast<size_t>(num_experts_));
+        for (int e = 0; e < num_experts_; ++e) {
+            ops::MoeExpertSlotDev dev{};
+            BuildSlotDev(e, e, dev);
+            std::memcpy(&h_descs[size_t(e)], &dev, sizeof(dev));
+            h_map[size_t(e)] = e;
+        }
+        d_draft_slots_ = static_cast<aurex::MoeNf4NestedSlotDesc*>(
+            ctx_.alloc_device(h_descs.size() * sizeof(aurex::MoeNf4NestedSlotDesc)));
+        d_draft_slot_map_ = static_cast<int32_t*>(
+            ctx_.alloc_device(h_map.size() * sizeof(int32_t)));
+        ctx_.memcpy_h2d(d_draft_slots_, h_descs.data(), h_descs.size() * sizeof(aurex::MoeNf4NestedSlotDesc));
+        ctx_.memcpy_h2d(d_draft_slot_map_, h_map.data(), h_map.size() * sizeof(int32_t));
     }
 }
 
@@ -321,7 +470,7 @@ void Qwen4ExpMtpDraft::CompletePendingDraftSwaps() {
     for (int i = 0; i < pendingSwapCount_; ++i) {
         const int s = pendingSwapSlots_[size_t(i)];
         const int e = pendingSwapExperts_[size_t(i)];
-        if (s >= 0 && s < kMtpExpertSlots && e >= 0 && e < num_experts_) {
+        if (s >= 0 && s < num_slots_ && e >= 0 && e < num_experts_) {
             slot_pool_[size_t(s)].expert = e;
             slot_pool_[size_t(s)].last_used = ++tick_;
         }
@@ -336,6 +485,14 @@ void Qwen4ExpMtpDraft::ReleaseExpertCache() noexcept {
     pendingSwapCount_ = 0;
     pendingSwapEvent_ = sycl::event{};
     for (auto& s : slot_pool_) s = SlotEntry{};
+    if (d_draft_slots_) {
+        try { ctx_.free_device(d_draft_slots_); } catch (...) {}
+        d_draft_slots_ = nullptr;
+    }
+    if (d_draft_slot_map_) {
+        try { ctx_.free_device(d_draft_slot_map_); } catch (...) {}
+        d_draft_slot_map_ = nullptr;
+    }
     if (esimdSlotsHost_) {
         try { ctx_.free_host(esimdSlotsHost_); } catch (...) {}
         esimdSlotsHost_ = nullptr;
@@ -385,7 +542,7 @@ void Qwen4ExpMtpDraft::StageExpert(uint8_t* dst, int expert) const {
 
 void Qwen4ExpMtpDraft::BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev& out) const {
     out = ops::MoeExpertSlotDev{};
-    if (slot < 0 || slot >= kMtpExpertSlots || expert < 0 || expert >= num_experts_) return;
+    if (slot < 0 || slot >= num_slots_ || expert < 0 || expert >= num_experts_) return;
     const uint8_t* base = slot_pool_dev_ + size_t(slot) * layout_.slot_bytes;
     out.gate_up_packed = base + layout_.gu_packed_offset;
     out.down_packed = base + layout_.dn_packed_offset;
@@ -407,7 +564,7 @@ sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, i
     Require(copy_q_ && slot_pool_dev_ && slot_staging_host_, "MTP expert cache is not initialized");
 
     std::array<int, kMaxMtpExpertsPerStep> requested{};
-    std::array<bool, kMtpExpertSlots> reserved{};
+    std::vector<bool> reserved(static_cast<size_t>(num_slots_), false);
     for (int i = 0; i < count; ++i) {
         const int e = expert_ids[i];
         Require(e >= 0 && e < num_experts_, "MTP expert id out of range");
@@ -423,7 +580,7 @@ sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, i
             reserved[out_slots[i]] = true;
             continue;
         }
-        for (int s = 0; s < kMtpExpertSlots; ++s) {
+        for (int s = 0; s < num_slots_; ++s) {
             if (slot_pool_[s].expert != e) continue;
             slot_pool_[s].last_used = ++tick_;
             out_slots[i] = s;
@@ -438,7 +595,7 @@ sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, i
         if (out_slots[i] >= 0) continue;
         int victim = -1;
         uint64_t oldest = 0;
-        for (int s = 0; s < kMtpExpertSlots; ++s) {
+        for (int s = 0; s < num_slots_; ++s) {
             if (reserved[s]) continue;
             if (victim < 0 || slot_pool_[s].last_used < oldest) {
                 victim = s;
@@ -474,7 +631,7 @@ sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, i
 void Qwen4ExpMtpDraft::RecordSlotReaders(const int* slots, int count, const sycl::event& consumer) {
     for (int i = 0; i < count; ++i) {
         const int s = slots[i];
-        if (s < 0 || s >= kMtpExpertSlots) continue;
+        if (s < 0 || s >= num_slots_) continue;
         slot_pool_[s].reader = consumer;
         slot_pool_[s].reader_valid = true;
     }
@@ -694,7 +851,12 @@ void Qwen4ExpMtpDraft::ResumeState(State& state) {
 
 void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                             int position, bool kvOnly,
-                            void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx) {
+                            void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
+                            int* greedyOutToken) {
+    if (TryStepL0(state, hidden, token, position, kvOnly, onBeforeCpuCold, onBeforeCpuColdCtx, greedyOutToken)) {
+        return;
+    }
+    if (l0_cache_) l0_cache_->last_step_was_l0 = false;
     auto& cache = state.cache;
     const int capacity = state.capacity > 0 ? state.capacity : static_cast<int>(cache.k.shape(1));
     Require(position >= 0 && position < capacity, "MTP position outside draft capacity");
@@ -855,7 +1017,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
     route.wait_and_throw();
     CompletePendingDraftSwaps();
     bool plan_draft_swap = false;
-    std::array<bool, kMtpExpertSlots> used_slot{};
+    std::vector<bool> used_slot(static_cast<size_t>(num_slots_), false);
     std::array<bool, kMaxMtpExperts> resident_expert{};
     if (use_cpu_cold) {
         target_.expert_executor_.MarkComputeQueueSyncedAfterRoute();
@@ -863,7 +1025,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
         std::array<int, kMaxMtpExpertsPerStep> gpu_ranks{};
         std::array<ops::MoeExpertSlotHost, kMaxMtpExpertsPerStep> cpu_sources{};
         std::array<int, kMaxMtpExpertsPerStep> cpu_ids{}, cpu_ranks{};
-        for (int s = 0; s < kMtpExpertSlots; ++s) {
+        for (int s = 0; s < num_slots_; ++s) {
             const int re = slot_pool_[size_t(s)].expert;
             if (re >= 0 && re < num_experts_) resident_expert[size_t(re)] = true;
         }
@@ -875,7 +1037,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                 routeScore_[size_t(e)] += 1.0f;
             }
             int hit_slot = -1;
-            for (int s = 0; s < kMtpExpertSlots; ++s) {
+            for (int s = 0; s < num_slots_; ++s) {
                 if (slot_pool_[size_t(s)].expert == e) {
                     hit_slot = s;
                     slot_pool_[size_t(s)].last_used = ++tick_;
@@ -925,7 +1087,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
             gpu_live = true;
         }
         plan_draft_swap = target_.cold_epoch_enabled_ && copy_q_ && slot_staging_host_ &&
-                          num_experts_ > kMtpExpertSlots;
+                          num_experts_ > num_slots_;
         if (cpu_count > 0) {
             if (onBeforeCpuCold) {
                 onBeforeCpuCold(onBeforeCpuColdCtx);
@@ -987,7 +1149,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                                                           : ((draftStepCount_ & 3u) == 0u);
         if (should_swap) {
             int planned = 0;
-            std::array<bool, kMtpExpertSlots> victim_taken = used_slot;
+            std::vector<bool> victim_taken = used_slot;
             for (int sw = 0; sw < kMaxDraftPendingSwaps; ++sw) {
                 int best_cold = -1;
                 float best_cold_score = 0.0f;
@@ -1002,7 +1164,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                 int victim = -1;
                 float worst_hot_score = 1e30f;
                 uint64_t oldest_tick = UINT64_MAX;
-                for (int s = 0; s < kMtpExpertSlots; ++s) {
+                for (int s = 0; s < num_slots_; ++s) {
                     if (victim_taken[size_t(s)]) continue;
                     const int he = slot_pool_[size_t(s)].expert;
                     const float hs = (he >= 0 && he < num_experts_) ? routeScore_[size_t(he)] : -1.0f;
@@ -1036,6 +1198,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
 void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                                        const int* tokens, int count, int startPosition) {
     if (count <= 0) return;
+    if (l0_cache_) l0_cache_->last_step_was_l0 = false;
     const size_t hc_stride = static_cast<size_t>(hc_hidden_);
     const size_t h_stride = static_cast<size_t>(hidden_);
     if (count == 1 || target_.runtime_seq_capacity_ <= 1) {
@@ -1199,4 +1362,613 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
         }
         offset += n;
     }
+}
+
+namespace {
+
+inline void draft_l0_check(ze_result_t res, const char* what) {
+    if (res != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error(std::string("Qwen4ExpMtpDraft L0 error at ") + what +
+                                 " (ze_result=" + std::to_string(static_cast<int>(res)) + ")");
+    }
+}
+
+inline void draft_l0_barrier(ze_command_list_handle_t cl, ze_event_handle_t sig = nullptr) {
+    draft_l0_check(zeCommandListAppendBarrier(cl, sig, 0, nullptr), "zeCommandListAppendBarrier");
+}
+
+bool draft_bnb4_l0_eligible(const Bnb4BitLinear& lin) {
+    if (!lin.supports_decode_graph() || lin.has_lora()) return false;
+    if (!lin.packed_weight_tensor() || !lin.packed_weight_tensor()->valid()) return false;
+    if (!lin.has_valid_absmax()) return false;
+    if (lin.blocksize() != 64 || lin.in_features() <= 0 || (lin.in_features() % 64) != 0) return false;
+    if (!lin.is_standard_nf4_qmap() && (!lin.quant_map_tensor() || !lin.quant_map_tensor()->valid())) return false;
+    return true;
+}
+
+bool draft_hc_l0_ready(const Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
+    if (!hc.hc_norm_weight) return false;
+    if (with_inject && !hc.inject_w) return false;
+    if (hc.w8a16) {
+        return hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
+               hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid();
+    }
+    return hc.mix_down_w != nullptr && hc.mix_up_w != nullptr;
+}
+
+void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                               const Bnb4BitLinear& lin, void* x_ptr, void* y_ptr, int rows = 1) {
+    const int N = lin.out_features();
+    const int K = lin.in_features();
+    const int gs = lin.blocksize();
+    const auto w_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.packed_weight_tensor()->data()), N, K / 2, aurex::DType::U8);
+    const auto s_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.active_absmax_data()), N, K / gs,
+        lin.has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32);
+    const auto x_v = (rows == 1)
+        ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+    const auto y_v = (rows == 1)
+        ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
+    if (lin.is_standard_nf4_qmap()) {
+        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+    } else {
+        const auto q_v = aurex::TensorView::make_1d(
+            const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
+        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+    }
+}
+
+void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                                         const Bnb4BitLinear& lin, void* x_ptr, void* y_ptr,
+                                         int ff_dim) {
+    const int N = lin.out_features();
+    const int K = lin.in_features();
+    const int gs = lin.blocksize();
+    const auto w_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.packed_weight_tensor()->data()), N, K / 2, aurex::DType::U8);
+    const auto s_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.active_absmax_data()), N, K / gs,
+        lin.has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32);
+    const auto x_v = aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16);
+    const auto y_v = aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16);
+    if (lin.is_standard_nf4_qmap()) {
+        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+    } else {
+        const auto q_v = aurex::TensorView::make_1d(
+            const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
+        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+    }
+}
+
+void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                        const Qwen4ExpHyperConnectionLayer& hc,
+                        Qwen4ExpBuffers& buf,
+                        const bf16* pending_y, const float* pending_inj,
+                        bool with_inject, float eps, int hidden_size, int lowrank) {
+    aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        actx, cl,
+        buf.hidden4.data_as<bf16>(),
+        pending_y, pending_inj,
+        hc.hc_norm_weight->data_as<float>(),
+        buf.hc_N.data_as<bf16>(),
+        eps, 1, 4, hidden_size, /*plus_one=*/true);
+    draft_l0_barrier(cl);
+    if (hc.w8a16) {
+        const aurex::DType sd_dt = (hc.mix_down_q8_s.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const aurex::DType su_dt = (hc.mix_up_q8_s.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        aurex::detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+            actx, cl,
+            buf.hc_N.data_as<bf16>(),
+            hc.mix_down_q8_w.data_as<int8_t>(),
+            hc.mix_down_q8_s.data(), sd_dt,
+            with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+            buf.hc_mix_down.data_as<bf16>(),
+            with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
+            lowrank, hidden_size, 4, 1);
+        draft_l0_barrier(cl);
+        aurex::detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+            actx, cl,
+            buf.hc_mix_down.data_as<bf16>(),
+            hc.mix_up_q8_w.data_as<int8_t>(),
+            hc.mix_up_q8_s.data(), su_dt,
+            buf.hc_N.data_as<bf16>(),
+            buf.x.data_as<bf16>(),
+            lowrank, hidden_size, 4, 1);
+        return;
+    }
+    aurex::detail::append_hc_decode_down_inject_bf16_l0(
+        actx, cl,
+        buf.hc_N.data_as<bf16>(),
+        hc.mix_down_w->data_as<bf16>(),
+        with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+        buf.hc_mix_down.data_as<bf16>(),
+        with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
+        lowrank, hidden_size, 4, 1);
+    draft_l0_barrier(cl);
+    aurex::detail::append_hc_decode_up_mix_bf16_l0(
+        actx, cl,
+        buf.hc_mix_down.data_as<bf16>(),
+        hc.mix_up_w->data_as<bf16>(),
+        buf.hc_N.data_as<bf16>(),
+        buf.x.data_as<bf16>(),
+        lowrank, hidden_size, 4, 1);
+}
+
+} // namespace
+
+void Qwen4ExpMtpDraft::ReleaseL0DraftCache() noexcept {
+    if (l0_cache_) {
+        l0_cache_->destroy();
+        l0_cache_.reset();
+    }
+}
+
+bool Qwen4ExpMtpDraft::TryStepL0(
+    State& state, const bf16* hidden, int token, int position, bool kvOnly,
+    void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
+    int* greedyOutToken) {
+    static const bool s_l0_draft = aila::env::read_flag("AILA_Q4E_MTP_L0_DRAFT", true);
+    // Keep kvOnly async on ctx_.queue() so verify tail never blocks waiting for prior SYCL events.
+    if (kvOnly || !s_l0_draft || !d_draft_slots_ || !d_draft_slot_map_ || num_slots_ != num_experts_) {
+        return false;
+    }
+    const bool dims_ok =
+        (hidden_ == 2048 && hc_lowrank_ == 256 && num_experts_ == 256) ||
+        (hidden_ == 2560 && hc_lowrank_ == 320 && num_experts_ == 512);
+    const int heads_per_kv = (kv_heads_ > 0 && (q_heads_ % kv_heads_) == 0) ? (q_heads_ / kv_heads_) : 0;
+    const bool sdpa_ok = (heads_per_kv == 4 || heads_per_kv == 8 || heads_per_kv == 12) && head_dim_ == 256;
+    const bool head_ok =
+        (target_.lmHeadNf4Enabled_ && target_.lm_head_nf4_weight_.valid() && target_.lm_head_nf4_absmax_.valid()) ||
+        (target_.lmHeadQ8Enabled_ && target_.lm_head_q8_weight_.valid() && target_.lm_head_q8_scale_.valid());
+    if (!dims_ok || !sdpa_ok || !head_ok ||
+        !draft_bnb4_l0_eligible(fcEmbedding_) || !draft_bnb4_l0_eligible(fcHidden_) ||
+        !draft_bnb4_l0_eligible(layer_.qkv_proj) || !draft_bnb4_l0_eligible(layer_.o_proj) ||
+        !draft_bnb4_l0_eligible(layer_.shared_gate_up_proj) || !draft_bnb4_l0_eligible(layer_.shared_down_proj) ||
+        !draft_hc_l0_ready(layer_.attn_hc, true) || !draft_hc_l0_ready(layer_.mlp_hc, true) ||
+        !draft_hc_l0_ready(mixer_, false) ||
+        !normEmbedding_ || !normHidden_ || !layer_.q_norm_weight || !layer_.k_norm_weight ||
+        !layer_.index_k_norm_weight || !layer_.index_q_norm_weight || !layer_.index_qk_weight ||
+        !layer_.router_w || !layer_.shared_expert_gate_w) {
+        return false;
+    }
+
+    auto& cache = state.cache;
+    const int capacity = state.capacity > 0 ? state.capacity : static_cast<int>(cache.k.shape(1));
+    Require(position >= 0 && position < capacity, "MTP position outside draft capacity");
+    Require(token >= 0 && token < target_.cfg_.vocab_size, "MTP token out of range");
+    if (cache.kv_stream_enabled) {
+        EnsureKvHostCapacity(state, position + 1);
+    }
+
+    const bool sparse_phase = !kvOnly && ((position + 1) / 4 > 512) &&
+                              cache.indexer_compressed_k.valid();
+    auto& b = target_.buf_;
+    if (sparse_phase) {
+        if (!b.qsa_tile_block_scores.valid() ||
+            b.qsa_tile_block_scores.shape(1) < (capacity / 4) ||
+            !b.qsa_tile_active_blocks.valid() ||
+            b.qsa_tile_active_blocks.shape(1) < 516) {
+            return false;
+        }
+    }
+
+    aurex::Context& actx = ctx_.aurex();
+    if (!l0_cache_) {
+        l0_cache_ = std::make_unique<L0DraftCache>();
+        l0_cache_->actx = &actx;
+        l0_cache_->events = std::make_unique<aurex::EventPool>(actx, 4, true, false);
+        l0_cache_->sdpa_split = std::clamp(aila::env::read_int("AILA_Q4E_L0_SDPA_SPLIT", 64), 32, 128);
+        ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+        ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+        auto alloc_d = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            draft_l0_check(zeMemAllocDevice(actx.ze_context(), &mdesc, bytes, 64, actx.ze_device(), &p), "draft alloc_d");
+            return p;
+        };
+        auto alloc_h = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            draft_l0_check(zeMemAllocHost(actx.ze_context(), &hdesc, bytes, 64, &p), "draft alloc_h");
+            return p;
+        };
+        l0_cache_->d_ctrl = static_cast<aurex::GraphControl*>(alloc_d(sizeof(aurex::GraphControl)));
+        l0_cache_->h_ctrl = static_cast<aurex::GraphControl*>(alloc_h(sizeof(aurex::GraphControl)));
+        l0_cache_->h_embed_row = static_cast<bf16*>(alloc_h(static_cast<size_t>(hidden_) * sizeof(bf16)));
+        l0_cache_->d_router_ids = static_cast<int32_t*>(alloc_d(64));
+        l0_cache_->d_router_weights = static_cast<float*>(alloc_d(64));
+        l0_cache_->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_d(sizeof(aurex::detail::KvStreamWriteDesc)));
+        l0_cache_->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
+        l0_cache_->d_kv_maps = static_cast<aurex::detail::QsaKvStreamMapDesc*>(alloc_d(sizeof(aurex::detail::QsaKvStreamMapDesc)));
+        l0_cache_->d_argmax_keys = static_cast<int32_t*>(alloc_d(64 * sizeof(int32_t)));
+        l0_cache_->d_argmax_ids = static_cast<int32_t*>(alloc_d(64 * sizeof(int32_t)));
+        l0_cache_->d_argmax_out = static_cast<int32_t*>(alloc_d(sizeof(int32_t)));
+        l0_cache_->h_argmax_out = static_cast<int32_t*>(alloc_h(sizeof(int32_t)));
+    }
+
+    auto& dc = *l0_cache_;
+    const bool with_argmax = (!kvOnly && greedyOutToken != nullptr);
+    const bool kv_stream = cache.kv_stream_enabled;
+    const bool kv_int8 = (cache.k.dtype() == aila::DType::s8);
+    const bool tail_only = cache.indexer_k_tail_only;
+    const int ring_bank = tail_only ? ((position / 4) & 1) : 0;
+
+    const size_t need_partials = static_cast<size_t>(q_heads_) * static_cast<size_t>(dc.sdpa_split) * 272u;
+    float* sdpa_partials_ptr = nullptr;
+    if (b.decode_attn_partials.valid() &&
+        b.decode_attn_partials.dtype() == aila::DType::f32 &&
+        b.decode_attn_partials.numel() >= static_cast<int64_t>(need_partials)) {
+        sdpa_partials_ptr = b.decode_attn_partials.data_as<float>();
+    } else {
+        if (!dc.d_sdpa_partials) {
+            ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+            draft_l0_check(zeMemAllocDevice(actx.ze_context(), &mdesc, need_partials * sizeof(float), 64,
+                                            actx.ze_device(), reinterpret_cast<void**>(&dc.d_sdpa_partials)),
+                           "draft alloc d_sdpa_partials");
+        }
+        sdpa_partials_ptr = dc.d_sdpa_partials;
+    }
+
+    const void* k_ptr = cache.k.data();
+    const void* v_ptr = cache.v.data();
+    const void* ks_ptr = cache.k_scale.valid() ? cache.k_scale.data() : nullptr;
+    const void* vs_ptr = cache.v_scale.valid() ? cache.v_scale.data() : nullptr;
+    const void* ik_ptr = cache.indexer_k.data();
+    const void* ck_ptr = cache.indexer_compressed_k.valid() ? cache.indexer_compressed_k.data() : nullptr;
+    const void* pt_ptr = kv_stream ? cache.kv_stream_map.page_table.data() : nullptr;
+    const void* sc_ptr = sparse_phase ? b.qsa_tile_block_scores.data() : nullptr;
+    const void* ab_ptr = sparse_phase ? b.qsa_tile_active_blocks.data() : nullptr;
+
+    L0DraftCache::Entry* found = nullptr;
+    for (auto& e : dc.entries) {
+        if (e.hidden_ptr == hidden && e.k_ptr == k_ptr && e.v_ptr == v_ptr &&
+            e.k_scale_ptr == ks_ptr && e.v_scale_ptr == vs_ptr &&
+            e.idx_k_ptr == ik_ptr && e.comp_k_ptr == ck_ptr && e.pt_ptr == pt_ptr &&
+            e.hidden4_ptr == b.hidden4.data() && e.x_ptr == b.x.data() &&
+            e.y_ptr == b.y.data() && e.logits_ptr == b.logits.data() &&
+            e.partials_ptr == sdpa_partials_ptr && e.qsa_scores_ptr == sc_ptr &&
+            e.qsa_active_ptr == ab_ptr && e.capacity == capacity &&
+            e.ring_bank == ring_bank && e.kv_only == kvOnly &&
+            e.sparse_phase == sparse_phase && e.kv_stream == kv_stream &&
+            e.kv_int8 == kv_int8 && e.tail_only == tail_only &&
+            e.lm_head_nf4 == target_.lmHeadNf4Enabled_ && e.lm_head_q8 == target_.lmHeadQ8Enabled_ &&
+            e.with_argmax == with_argmax) {
+            found = &e;
+            break;
+        }
+    }
+
+    if (!found) {
+        if (dc.entries.size() >= 12) {
+            actx.sync_compute();
+            for (auto& e : dc.entries) {
+                if (e.cl) (void)zeCommandListDestroy(e.cl);
+            }
+            dc.entries.clear();
+        }
+        if (kv_stream) {
+            auto& m = cache.kv_stream_map;
+            aurex::detail::QsaKvStreamMapDesc h_map{};
+            h_map.page_table = m.page_table.data_as<int32_t>();
+            h_map.slot_block = m.slot_block.data_as<int32_t>();
+            h_map.slot_stamp = m.slot_stamp.data_as<int32_t>();
+            h_map.slot_ref = m.slot_ref.data_as<int32_t>();
+            h_map.miss_block = m.miss_block.data_as<int32_t>();
+            h_map.miss_slot = m.miss_slot.data_as<int32_t>();
+            h_map.ctl = m.ctl.data_as<int32_t>();
+            h_map.n_blocks = m.n_blocks;
+            h_map.n_slots = m.n_slots;
+            ctx_.memcpy_h2d(dc.d_kv_maps, &h_map, sizeof(h_map));
+        }
+
+        L0DraftCache::Entry entry{};
+        entry.hidden_ptr = hidden;
+        entry.k_ptr = k_ptr;
+        entry.v_ptr = v_ptr;
+        entry.k_scale_ptr = ks_ptr;
+        entry.v_scale_ptr = vs_ptr;
+        entry.idx_k_ptr = ik_ptr;
+        entry.comp_k_ptr = ck_ptr;
+        entry.pt_ptr = pt_ptr;
+        entry.hidden4_ptr = b.hidden4.data();
+        entry.x_ptr = b.x.data();
+        entry.y_ptr = b.y.data();
+        entry.logits_ptr = b.logits.data();
+        entry.partials_ptr = sdpa_partials_ptr;
+        entry.qsa_scores_ptr = sc_ptr;
+        entry.qsa_active_ptr = ab_ptr;
+        entry.capacity = capacity;
+        entry.ring_bank = ring_bank;
+        entry.kv_only = kvOnly;
+        entry.sparse_phase = sparse_phase;
+        entry.kv_stream = kv_stream;
+        entry.kv_int8 = kv_int8;
+        entry.tail_only = tail_only;
+        entry.lm_head_nf4 = target_.lmHeadNf4Enabled_;
+        entry.lm_head_q8 = target_.lmHeadQ8Enabled_;
+        entry.with_argmax = with_argmax;
+
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        draft_l0_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &entry.cl), "draft cl create");
+        ze_command_list_handle_t cl = entry.cl;
+
+        // 1. Upload staged embedding row + GraphControl (+ KvStreamWriteDesc if streamed).
+        draft_l0_check(zeCommandListAppendMemoryCopy(
+                           cl, embed_.data(), dc.h_embed_row, static_cast<size_t>(hidden_) * sizeof(bf16),
+                           nullptr, 0, nullptr),
+                       "draft copy embed");
+        draft_l0_check(zeCommandListAppendMemoryCopy(
+                           cl, dc.d_ctrl, dc.h_ctrl, sizeof(aurex::GraphControl),
+                           nullptr, 0, nullptr),
+                       "draft copy d_ctrl");
+        if (kv_stream) {
+            draft_l0_check(zeCommandListAppendMemoryCopy(
+                               cl, dc.d_kv_segs, dc.h_kv_segs, sizeof(aurex::detail::KvStreamWriteDesc),
+                               nullptr, 0, nullptr),
+                           "draft copy d_kv_segs");
+        }
+        draft_l0_barrier(cl);
+
+        // 2. Pre-FC RMSNorms (in parallel) + FC projections (in parallel) + broadcast add.
+        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+            actx, cl, embed_.data_as<bf16>(), nullptr, nullptr,
+            normEmbedding_->data_as<float>(), embedNorm_.data_as<bf16>(),
+            eps_, 1, 1, hidden_, true);
+        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+            actx, cl, const_cast<bf16*>(hidden), nullptr, nullptr,
+            normHidden_->data_as<float>(), hiddenNorm_.data_as<bf16>(),
+            eps_, 1, 1, hc_hidden_, true);
+        draft_l0_barrier(cl);
+
+        draft_append_bnb4_gemv_l0(actx, cl, fcEmbedding_, embedNorm_.data(), embedFc_.data(), 1);
+        draft_append_bnb4_gemv_l0(actx, cl, fcHidden_, hiddenNorm_.data(), b.hidden4.data(), 4);
+        draft_l0_barrier(cl);
+
+        aurex::detail::append_broadcast_add_rows_bf16_l0(
+            actx, cl, b.hidden4.data_as<bf16>(), embedFc_.data_as<bf16>(), 4, hidden_);
+        draft_l0_barrier(cl);
+
+        // 3. Attention HC + QKV + Indexer K/QK.
+        draft_append_hc_l0(actx, cl, layer_.attn_hc, b, nullptr, nullptr,
+                           /*with_inject=*/true, eps_, hidden_, hc_lowrank_);
+        draft_l0_barrier(cl);
+
+        const auto x_v = aurex::TensorView::make_1d(b.x.data(), hidden_, aurex::DType::BF16);
+        if (!sparse_phase) {
+            const auto w_idxk = aurex::TensorView::make_2d(
+                const_cast<void*>(layer_.index_k_weight.data()), 128, hidden_, aurex::DType::BF16);
+            const auto out_v = aurex::TensorView::make_1d(b.indexer_qk.data(), 128, aurex::DType::BF16);
+            aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, out_v);
+        } else {
+            const auto w_idxqk = aurex::TensorView::make_2d(
+                const_cast<void*>(layer_.index_qk_weight->data()), 640, hidden_, aurex::DType::BF16);
+            const auto out_v = aurex::TensorView::make_1d(b.indexer_qk.data(), 640, aurex::DType::BF16);
+            aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, out_v);
+        }
+        draft_append_bnb4_gemv_l0(actx, cl, layer_.qkv_proj, b.x.data(), b.full_qkv.data(), 1);
+        draft_l0_barrier(cl);
+
+        const int kv_stride = static_cast<int>(cache.k.shape(1));
+        const aurex::DType kv_dtype = kv_int8 ? aurex::DType::I8 : aurex::DType::BF16;
+        bf16* idx_k_bank_ptr = cache.indexer_k.data_as<bf16>() + static_cast<size_t>(ring_bank) * 4u * 128u;
+        aurex::detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+            actx, cl,
+            b.indexer_qk.data_as<bf16>(),
+            sparse_phase ? layer_.index_q_norm_weight->data_as<bf16>() : nullptr,
+            layer_.index_k_norm_weight->data_as<bf16>(),
+            idx_k_bank_ptr,
+            cache.indexer_compressed_k.data_as<bf16>(),
+            sparse_phase ? b.indexer_q.data_as<bf16>() : nullptr,
+            dc.d_ctrl, 1, target_.cfg_.rope.rope_theta, tail_only);
+        aurex::detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+            actx, cl,
+            b.full_qkv.data_as<bf16>(),
+            layer_.q_norm_weight->data_as<bf16>(),
+            layer_.k_norm_weight->data_as<bf16>(),
+            b.q.data_as<bf16>(),
+            b.z.data_as<bf16>(),
+            cache.k.data(), cache.v.data(), kv_dtype,
+            cache.k_scale.valid() ? cache.k_scale.data_as<float>() : nullptr,
+            cache.v_scale.valid() ? cache.v_scale.data_as<float>() : nullptr,
+            kv_stream ? dc.d_kv_segs : nullptr,
+            dc.d_ctrl,
+            1, q_heads_, kv_heads_, head_dim_,
+            /*rotary_dim=*/64, kv_stride, target_.cfg_.rope.rope_theta, eps_);
+
+        if (kvOnly) {
+            draft_l0_barrier(cl, dc.events->event(0));
+            draft_l0_check(zeCommandListClose(cl), "draft cl close (kvOnly)");
+        } else {
+            draft_l0_barrier(cl);
+            if (sparse_phase) {
+                const int score_stride = static_cast<int>(b.qsa_tile_block_scores.shape(1));
+                aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                    actx, cl,
+                    b.indexer_q.data_as<bf16>(),
+                    cache.indexer_compressed_k.data_as<bf16>(),
+                    b.qsa_tile_block_scores.data_as<float>(),
+                    b.qsa_tile_active_blocks.data_as<int32_t>(),
+                    dc.d_ctrl, 1, score_stride, 512);
+                draft_l0_barrier(cl);
+            }
+            if (kv_stream) {
+                aurex::detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                    actx, cl,
+                    dc.d_kv_maps, dc.d_kv_segs,
+                    cache.k.data(), cache.v.data(), kv_dtype,
+                    cache.k_scale.valid() ? cache.k_scale.data_as<float>() : nullptr,
+                    cache.v_scale.valid() ? cache.v_scale.data_as<float>() : nullptr,
+                    sparse_phase ? b.qsa_tile_active_blocks.data_as<int32_t>() : nullptr,
+                    resolvedBlocks_.data_as<int32_t>(),
+                    dc.d_ctrl, 1, kv_heads_, kv_stride, head_dim_, 512);
+                draft_l0_barrier(cl);
+            }
+
+            const int* sdpa_ab = kv_stream
+                ? resolvedBlocks_.data_as<int32_t>()
+                : (sparse_phase ? b.qsa_tile_active_blocks.data_as<int32_t>() : nullptr);
+            const int sdpa_ab_stride = (sdpa_ab != nullptr) ? 516 : 0;
+            const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+            aurex::detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                actx, cl,
+                b.q.data_as<bf16>(),
+                cache.k.data(), cache.v.data(), kv_dtype,
+                cache.k_scale.valid() ? cache.k_scale.data_as<float>() : nullptr,
+                cache.v_scale.valid() ? cache.v_scale.data_as<float>() : nullptr,
+                b.z.data_as<bf16>(),
+                b.attn_out.data_as<bf16>(),
+                sdpa_partials_ptr,
+                dc.d_ctrl,
+                1, q_heads_, kv_heads_, kv_stride, dc.sdpa_split,
+                512, sdpa_ab, sdpa_ab_stride, sdpa_scale);
+            draft_l0_barrier(cl);
+
+            draft_append_bnb4_gemv_l0(actx, cl, layer_.o_proj, b.attn_out.data(), b.y.data(), 1);
+            draft_l0_barrier(cl);
+
+            // 4. MLP HC + Router + 100%-GPU-Resident Routed MoE + Shared Expert + Accumulate.
+            draft_append_hc_l0(actx, cl, layer_.mlp_hc, b,
+                               b.y.data_as<bf16>(), b.hc_inject_f32.data_as<float>(),
+                               /*with_inject=*/true, eps_, hidden_, hc_lowrank_);
+            draft_l0_barrier(cl);
+
+            aurex::detail::append_moe_front_fused_bf16_l0(
+                actx, cl,
+                layer_.router_w->data_as<bf16>(),
+                layer_.shared_expert_gate_w->data_as<bf16>(),
+                b.x.data_as<bf16>(),
+                b.router_scores.data_as<bf16>(),
+                b.shared_gate_buf.data_as<bf16>(),
+                nullptr, hidden_, num_experts_, 1);
+            draft_l0_barrier(cl);
+
+            if (num_experts_ == 512) {
+                aurex::detail::append_router_softmax_topk512_bf16_l0(
+                    actx, cl, b.router_scores.data_as<bf16>(),
+                    dc.d_router_ids, dc.d_router_weights, 1, top_k_, true);
+            } else {
+                aurex::detail::append_router_softmax_topk256_bf16_l0(
+                    actx, cl, b.router_scores.data_as<bf16>(),
+                    dc.d_router_ids, dc.d_router_weights, 1, top_k_, true);
+            }
+            draft_l0_barrier(cl);
+
+            draft_append_bnb4_gate_up_swiglu_l0(
+                actx, cl, layer_.shared_gate_up_proj, b.x.data(), b.shared_inter_buf.data(), shared_inter_);
+            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                actx, cl, d_draft_slots_, d_draft_slot_map_, dc.d_router_ids,
+                gu_nested_quant_map_dev_, b.x.data_as<bf16>(), draftH_.data_as<bf16>(),
+                1, top_k_, hidden_, intermediate_);
+            draft_l0_barrier(cl);
+
+            draft_append_bnb4_gemv_l0(
+                actx, cl, layer_.shared_down_proj, b.shared_inter_buf.data(), b.shared_out_buf.data(), 1);
+            aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                actx, cl, d_draft_slots_, d_draft_slot_map_, dc.d_router_ids,
+                dn_nested_quant_map_dev_, draftH_.data_as<bf16>(), draftDown_.data_as<float>(),
+                1, top_k_, intermediate_, hidden_);
+            draft_l0_barrier(cl);
+
+            aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                actx, cl, draftDown_.data_as<float>(), nullptr, nullptr,
+                dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
+                b.y.data_as<bf16>(), top_k_, hidden_);
+            draft_l0_barrier(cl);
+
+            // 5. Final Mixer HC + LM Head (NF4 or Q8).
+            draft_append_hc_l0(actx, cl, mixer_, b,
+                               b.y.data_as<bf16>(), b.hc_inject_f32.data_as<float>(),
+                               /*with_inject=*/false, eps_, hidden_, hc_lowrank_);
+            draft_l0_barrier(cl);
+
+            if (target_.lmHeadNf4Enabled_) {
+                const auto w_v = aurex::TensorView::make_2d(
+                    target_.lm_head_nf4_weight_.data(), target_.cfg_.vocab_size, hidden_ / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    target_.lm_head_nf4_absmax_.data(), target_.cfg_.vocab_size, hidden_ / 64,
+                    target_.lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto lx_v = aurex::TensorView::make_1d(b.x.data(), hidden_, aurex::DType::BF16);
+                const auto ly_v = aurex::TensorView::make_1d(b.logits.data(), target_.cfg_.vocab_size, aurex::DType::BF16);
+                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64, nullptr);
+            } else {
+                const auto w_v = aurex::TensorView::make_2d(
+                    target_.lm_head_q8_weight_.data(), target_.cfg_.vocab_size, hidden_, aurex::DType::I8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    target_.lm_head_q8_scale_.data(), target_.cfg_.vocab_size, hidden_ / 64,
+                    target_.lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto lx_v = aurex::TensorView::make_2d(b.x.data(), 1, hidden_, aurex::DType::BF16);
+                const auto ly_v = aurex::TensorView::make_2d(b.logits.data(), 1, target_.cfg_.vocab_size, aurex::DType::BF16);
+                aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64);
+            }
+            if (with_argmax) {
+                draft_l0_barrier(cl);
+                const auto lg_v = aurex::TensorView::make_1d(
+                    b.logits.data(), target_.cfg_.vocab_size, aurex::DType::BF16);
+                const auto pk_v = aurex::TensorView::make_1d(dc.d_argmax_keys, 64, aurex::DType::I32);
+                const auto pi_v = aurex::TensorView::make_1d(dc.d_argmax_ids, 64, aurex::DType::I32);
+                const auto po_v = aurex::TensorView::make_1d(dc.d_argmax_out, 1, aurex::DType::I32);
+                aurex::detail::append_argmax_bf16_l0(actx, cl, lg_v, pk_v, pi_v, po_v, dc.h_argmax_out);
+            }
+            draft_l0_barrier(cl, dc.events->event(0));
+            draft_l0_check(zeCommandListClose(cl), "draft cl close (full)");
+        }
+
+        dc.entries.push_back(entry);
+        found = &dc.entries.back();
+    }
+
+    // Ensure prior SYCL writes to `hidden` (e.g. lastHidden or hiddenRows) are visible on L0 compute queue.
+    if (!(dc.last_step_was_l0 && hidden == b.hidden4.data())) {
+        ctx_.queue().wait_and_throw();
+    }
+
+    std::memcpy(dc.h_embed_row,
+                embeddingTable_.ptr + static_cast<size_t>(token) * static_cast<size_t>(hidden_) * sizeof(bf16),
+                static_cast<size_t>(hidden_) * sizeof(bf16));
+    dc.h_ctrl[0] = aurex::GraphControl{};
+    dc.h_ctrl[0].step = position;
+    dc.h_ctrl[0].seq_len = position + 1;
+    if (kv_stream) {
+        const auto segs = cache.KvHostSegments(capacity);
+        auto& dst = dc.h_kv_segs[0];
+        dst = aurex::detail::KvStreamWriteDesc{};
+        for (int s = 0; s < segs.num_segments && s < 16; ++s) {
+            dst.host_k[s] = segs.k[s];
+            dst.host_v[s] = segs.v[s];
+            dst.host_k_scale[s] = segs.k_scale[s];
+            dst.host_v_scale[s] = segs.v_scale[s];
+        }
+        dst.page_table = cache.kv_stream_map.page_table.data_as<int32_t>();
+        dst.host_capacity = segs.host_capacity;
+        dst.segment_tokens = segs.segment_tokens;
+        dst.last_segment_tokens = segs.last_segment_tokens;
+        dst.num_segments = segs.num_segments;
+    }
+
+    dc.events->reset_all();
+    draft_l0_check(
+        zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &found->cl, nullptr),
+        "exec draft_cl");
+
+    // Overlap target recurrent checkpoint capture on SYCL queue while draft_cl runs on L0 compute queue!
+    if (!kvOnly && onBeforeCpuCold) {
+        onBeforeCpuCold(onBeforeCpuColdCtx);
+    }
+
+    draft_l0_check(zeEventHostSynchronize(dc.events->event(0), UINT64_MAX), "sync draft_cl");
+    if (with_argmax) {
+        *greedyOutToken = static_cast<int>(dc.h_argmax_out[0]);
+    }
+    if ((position + 1) % 4 == 0) {
+        cache.num_compressed_blocks = (position + 1) / 4;
+    }
+    if (!kvOnly) {
+        ++target_.lmHeadQ8ForwardCount_;
+        target_.lmHeadQ8RowCount_ += 1;
+    }
+    dc.last_step_was_l0 = true;
+    return true;
 }

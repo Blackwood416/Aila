@@ -17,6 +17,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 using aila::StagingBatch;
@@ -107,6 +110,31 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         buf.hc_N.data_as<bf16>(),
         eps, rows, 4, hidden_size, /*plus_one=*/true);
     l0_barrier(cl);
+    if (hc.w8a16) {
+        const aurex::DType sd_dt = (hc.mix_down_q8_s.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const aurex::DType su_dt = (hc.mix_up_q8_s.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        aurex::detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+            actx, cl,
+            buf.hc_N.data_as<bf16>(),
+            hc.mix_down_q8_w.data_as<int8_t>(),
+            hc.mix_down_q8_s.data(), sd_dt,
+            with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+            buf.hc_mix_down.data_as<bf16>(),
+            with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
+            lowrank, hidden_size, 4, rows);
+        l0_barrier(cl);
+        aurex::detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+            actx, cl,
+            buf.hc_mix_down.data_as<bf16>(),
+            hc.mix_up_q8_w.data_as<int8_t>(),
+            hc.mix_up_q8_s.data(), su_dt,
+            buf.hc_N.data_as<bf16>(),
+            buf.x.data_as<bf16>(),
+            lowrank, hidden_size, 4, rows);
+        return;
+    }
     aurex::detail::append_hc_decode_down_inject_bf16_l0(
         actx, cl,
         buf.hc_N.data_as<bf16>(),
@@ -123,6 +151,16 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         buf.hc_N.data_as<bf16>(),
         buf.x.data_as<bf16>(),
         lowrank, hidden_size, 4, rows);
+}
+
+bool hc_l0_ready(const Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
+    if (!hc.hc_norm_weight) return false;
+    if (with_inject && !hc.inject_w) return false;
+    if (hc.w8a16) {
+        return hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
+               hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid();
+    }
+    return hc.mix_down_w != nullptr && hc.mix_up_w != nullptr;
 }
 
 ze_command_list_handle_t create_regular_cl(aurex::Context& actx) {
@@ -168,14 +206,16 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         ? (full_q_heads_ / full_kv_heads_)
         : 0;
     const bool sdpa_hpk_ok = (heads_per_kv == 4 || heads_per_kv == 8 || heads_per_kv == 12);
+    const bool head_l0_ok =
+        (lmHeadNf4Enabled_ && lm_head_nf4_weight_.valid() && lm_head_nf4_absmax_.valid()) ||
+        (lmHeadQ8Enabled_ && lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid());
     if (cfg_.num_hidden_layers <= 0 ||
         cfg_.num_hidden_layers > Qwen4ExpL0DecodePlan::kMaxLayers ||
         !dims_ok || !sdpa_hpk_ok || full_head_dim_ != 256 ||
         compress_ratio != 4 || cfg_.indexer_n_heads != 4 ||
         cfg_.indexer_kv_heads != 1 || cfg_.indexer_head_dim != 128 ||
         cfg_.num_experts_per_tok < 1 ||
-        cfg_.num_experts_per_tok * rows > Qwen4ExpL0DecodePlan::kMaxTopK || !lmHeadQ8Enabled_ ||
-        !lm_head_q8_weight_.valid() || !lm_head_q8_scale_.valid() ||
+        cfg_.num_experts_per_tok * rows > Qwen4ExpL0DecodePlan::kMaxTopK || !head_l0_ok ||
         !adaptive_cache_.IsAllocated() || !adaptive_cache_.DeviceSlotTable() ||
         adaptive_cache_.NumGpuSlots() <= 0 ||
         !embed_host_.valid() || !embed_host_rows_ || !router_host_ids_ ||
@@ -186,7 +226,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     if (rows > 1 && (!verify_down_.valid() || buf_.logits.shape(0) < rows)) {
         return false;
     }
-    if (!mixer_.hc_norm_weight || !mixer_.mix_down_w || !mixer_.mix_up_w) return false;
+    if (!hc_l0_ready(mixer_, false)) return false;
     if (sparse_phase) {
         if (!buf_.qsa_tile_block_scores.valid() ||
             buf_.qsa_tile_block_scores.shape(0) < rows ||
@@ -210,10 +250,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         const auto& layer = layers_[L];
         const auto& cache = session.layerCaches_[L];
         const auto& nested_meta = host_arena_.GetLayerNestedMetadata(L);
-        if (!layer.attn_hc.hc_norm_weight || !layer.attn_hc.mix_down_w ||
-            !layer.attn_hc.mix_up_w || !layer.attn_hc.inject_w ||
-            !layer.mlp_hc.hc_norm_weight || !layer.mlp_hc.mix_down_w ||
-            !layer.mlp_hc.mix_up_w || !layer.mlp_hc.inject_w ||
+        if (!hc_l0_ready(layer.attn_hc, true) || !hc_l0_ready(layer.mlp_hc, true) ||
             !layer.router_w || !layer.shared_expert_gate_w ||
             !bnb4_l0_eligible(layer.shared_gate_up_proj) ||
             !bnb4_l0_eligible(layer.shared_down_proj) ||
@@ -283,6 +320,25 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->num_resident_slots = adaptive_cache_.NumGpuSlots();
     plan->sdpa_split = 64;
     plan->lm_head_q8 = lmHeadQ8Enabled_;
+    plan->lm_head_nf4 = lmHeadNf4Enabled_;
+    const bool ple_l0_ok = ple_.is_initialized() &&
+        ple_.embed_dim() == hidden_size_ &&
+        ple_.hc_hidden_size() == 4 * hidden_size_ &&
+        ple_.pinned_staging_embed_slot0() != nullptr &&
+        bnb4_l0_eligible(ple_.key_proj()) &&
+        bnb4_l0_eligible(ple_.value_proj()) &&
+        ple_.norm_key_weight().valid() &&
+        ple_.norm_query_weight().valid() &&
+        ple_.norm_conv_weight().valid() &&
+        ple_.conv1d_weight_ptr() != nullptr &&
+        session.ple_state_.conv_state.valid() &&
+        !session.ple_state_.conv_head_dev.valid();
+    if (ple_l0_ok) {
+        ple_.ensure_l0_compute_capacity(ctx, rows);
+    }
+    plan->ple_l0_enabled = ple_l0_ok;
+    plan->ple_conv_state_ptr = ple_l0_ok ? session.ple_state_.conv_state.data() : nullptr;
+    plan->ple_workspace_gen = ple_l0_ok ? ple_.workspace_generation() : 0;
     plan->sparse_phase = sparse_phase;
     plan->kv_stream_enabled = any_kv_stream;
     plan->kv_int8 = any_kv_int8;
@@ -337,10 +393,12 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(ctrl_bytes, "zeMemAllocDevice(d_ctrl)"));
     plan->d_conv_heads = static_cast<int*>(alloc_dev(conv_bytes, "zeMemAllocDevice(d_conv_heads)"));
+    plan->d_ple_conv_head = static_cast<int*>(alloc_dev(64, "zeMemAllocDevice(d_ple_conv_head)"));
     plan->d_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
         alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_slots)"));
     plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(ctrl_bytes, "zeMemAllocHost(h_ctrl)"));
     plan->h_conv_heads = static_cast<int*>(alloc_host(conv_bytes, "zeMemAllocHost(h_conv_heads)"));
+    plan->h_ple_conv_head = static_cast<int*>(alloc_host(64, "zeMemAllocHost(h_ple_conv_head)"));
     plan->h_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
         alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_slots)"));
 
@@ -423,6 +481,11 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_check(zeCommandListAppendMemoryCopy(
                      cl, plan->d_conv_heads, plan->h_conv_heads, conv_bytes, nullptr, 0, nullptr),
                  "embed_cl copy d_conv_heads");
+        if (plan->ple_l0_enabled) {
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan->d_ple_conv_head, plan->h_ple_conv_head, sizeof(int), nullptr, 0, nullptr),
+                     "embed_cl copy d_ple_conv_head");
+        }
         if (any_kv_stream && kv_segs_bytes > 0) {
             l0_check(zeCommandListAppendMemoryCopy(
                          cl, plan->d_kv_segs, plan->h_kv_segs, kv_segs_bytes, nullptr, 0, nullptr),
@@ -430,6 +493,62 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         }
         l0_barrier(cl);
         l0_check(zeCommandListClose(cl), "zeCommandListClose(embed_cl)");
+    }
+
+    auto append_ple_body = [&](ze_command_list_handle_t pcl, bool copy_embed_here) {
+        if (copy_embed_here) {
+            const size_t ple_embed_bytes = static_cast<size_t>(rows) * static_cast<size_t>(ple_.embed_dim()) * sizeof(bf16);
+            l0_check(zeCommandListAppendMemoryCopy(
+                         pcl, ple_.dev_embed_slot0(), ple_.pinned_staging_embed_slot0(),
+                         ple_embed_bytes, nullptr, 0, nullptr),
+                     "ple_cl copy dev_embed");
+        }
+        aurex::detail::append_hc_inject_add_bf16_l0(
+            actx, pcl,
+            buf_.hidden4.data_as<bf16>(), buf_.y.data_as<bf16>(),
+            buf_.hc_inject_f32.data_as<float>(), aurex::DType::F32,
+            rows, hidden_size_, 4);
+        l0_barrier(pcl);
+        append_bnb4_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
+        append_bnb4_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
+        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+            actx, pcl,
+            buf_.hidden4.data_as<bf16>(), nullptr, nullptr,
+            ple_.norm_query_weight().data_as<float>(), ple_.query_normed_ptr(),
+            ple_.eps(), rows, 4, hidden_size_, true);
+        l0_barrier(pcl);
+        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+            actx, pcl,
+            ple_.key_buf_ptr(), nullptr, nullptr,
+            ple_.norm_key_weight().data_as<float>(), ple_.key_normed_ptr(),
+            ple_.eps(), rows, 4, hidden_size_, true);
+        l0_barrier(pcl);
+        aurex::detail::append_ple_gate_value_bf16_l0(
+            actx, pcl,
+            ple_.key_normed_ptr(), ple_.query_normed_ptr(), ple_.value_buf_ptr(),
+            ple_.gv_buf_ptr(), rows, 4, hidden_size_);
+        l0_barrier(pcl);
+        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+            actx, pcl,
+            ple_.gv_buf_ptr(), nullptr, nullptr,
+            ple_.norm_conv_weight().data_as<float>(), ple_.gv_normed_ptr(),
+            ple_.eps(), rows, 4, hidden_size_, true);
+        l0_barrier(pcl);
+        aurex::detail::append_ple_dilated_conv_silu_add_bf16_l0(
+            actx, pcl,
+            ple_.gv_normed_ptr(), ple_.gv_buf_ptr(),
+            session.ple_state_.conv_state.data_as<float>(),
+            0, plan->d_ple_conv_head, ple_.conv1d_weight_ptr(),
+            nullptr, buf_.hidden4.data_as<bf16>(), rows, 4 * hidden_size_);
+        l0_barrier(pcl);
+    };
+
+    // 1b. Static ple_cl: native L0 Layer-1 PLE.
+    if (plan->ple_l0_enabled) {
+        ze_command_list_handle_t pcl = create_regular_cl(actx);
+        plan->ple_cl = pcl;
+        append_ple_body(pcl, /*copy_embed_here=*/true);
+        l0_check(zeCommandListClose(pcl), "zeCommandListClose(ple_cl)");
     }
 
     const int top_k = cfg_.num_experts_per_tok;
@@ -481,8 +600,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         }
         l0_barrier(cl, plan->ev_route(L));
 
-        // Overlap shared expert + device-routed resident MoE hot experts in the same static layer_cl[L]
-        // (eliminates per-layer host-wakeup -> hot_cl submit bubbles and cuts 2 barriers/layer).
+        // Overlap shared expert + device-routed resident MoE hot experts in the same static CL.
         append_bnb4_gate_up_swiglu_l0(
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
@@ -548,8 +666,36 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads,
                     layer.geom.eps, layer.geom.scale,
-                    /*sigmoid_gate=*/true, /*commit_history=*/true);
+                    /*sigmoid_gate=*/true, /*commit_history=*/false);
                 l0_barrier(cl);
+                // Overlap conv-history commit with linear_o_proj (eliminates 1 PIPE_CONTROL barrier/layer!).
+                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                    actx, cl, buf_.linear_all.data_as<bf16>(),
+                    cache.linear_conv_state.data_as<float>(),
+                    0, &plan->d_conv_heads[0 * 48 + L],
+                    layer.geom.q_heads, layer.geom.v_heads, /*steps=*/2);
+            } else if (rows == 1) {
+                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                    actx, cl,
+                    buf_.linear_all.data_as<bf16>(),
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    cache.linear_state.data_as<float>(),
+                    cache.linear_conv_state.data_as<float>(),
+                    buf_.attn_out.data_as<bf16>(),
+                    0, &plan->d_conv_heads[0 * 48 + L],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/false);
+                l0_barrier(cl);
+                // Overlap conv-history commit with linear_o_proj (eliminates 30 PIPE_CONTROL barriers/tok!).
+                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                    actx, cl, buf_.linear_all.data_as<bf16>(),
+                    cache.linear_conv_state.data_as<float>(),
+                    0, &plan->d_conv_heads[0 * 48 + L],
+                    layer.geom.q_heads, layer.geom.v_heads, /*steps=*/1);
             } else {
                 for (int r = 0; r < rows; ++r) {
                     aurex::detail::append_gdn_decode_esimd_bf16_l0(
@@ -689,7 +835,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     y_base + static_cast<size_t>(r) * hidden_size_,
                     top_k, hidden_size_);
             }
-            l0_barrier(acl, L == 0 ? plan->ev_l0_done() : nullptr);
+            l0_barrier(acl, (L == 0 && !plan->ple_l0_enabled) ? plan->ev_l0_done() : nullptr);
             l0_check(zeCommandListClose(acl), "zeCommandListClose(acc_cl)");
         }
 
@@ -701,7 +847,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         }
     }
 
-    // Tail head_cl: final mixer HC (consuming last-layer pending MLP residual) + Q8 LM Head.
+    // Tail head_cl: final mixer HC (consuming last-layer pending MLP residual) + Q8/NF4 LM Head.
     {
         ze_command_list_handle_t cl = create_regular_cl(actx);
         plan->head_cl = cl;
@@ -709,16 +855,31 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
                      /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
         l0_barrier(cl);
-        const auto w_v = aurex::TensorView::make_2d(
-            lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
-        const auto s_v = aurex::TensorView::make_2d(
-            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64,
-            lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-        const auto x_v = aurex::TensorView::make_2d(
-            buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
-        const auto y_v = aurex::TensorView::make_2d(
-            buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-        aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+        if (lmHeadNf4Enabled_) {
+            const auto w_v = aurex::TensorView::make_2d(
+                lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
+                lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = (rows == 1)
+                ? aurex::TensorView::make_1d(buf_.x.data(), hidden_size_, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = (rows == 1)
+                ? aurex::TensorView::make_1d(buf_.logits.data(), cfg_.vocab_size, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+        } else {
+            const auto w_v = aurex::TensorView::make_2d(
+                lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
+            const auto s_v = aurex::TensorView::make_2d(
+                lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64,
+                lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = aurex::TensorView::make_2d(
+                buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(
+                buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+        }
         l0_barrier(cl, plan->ev_head_done());
         l0_check(zeCommandListClose(cl), "zeCommandListClose(head)");
     }
@@ -766,7 +927,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         component_profile_active_for_test_ || resident_probe_ != nullptr ||
         session.HasVisionOrMrope() ||
         session.graph_gdn_state_enabled_ || !adaptive_cache_.IsAllocated() ||
-        host_arena_.NumLayers() <= 0 || !lmHeadQ8Enabled_ || !embed_host_.valid()) {
+        host_arena_.NumLayers() <= 0 || (!lmHeadQ8Enabled_ && !lmHeadNf4Enabled_) || !embed_host_.valid()) {
         return false;
     }
     if (count > 1) {
@@ -828,6 +989,10 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->topology_gen == topology_generation_ &&
         plan_slot->session_capacity == session.Capacity() &&
         plan_slot->lm_head_q8 == lmHeadQ8Enabled_ &&
+        plan_slot->lm_head_nf4 == lmHeadNf4Enabled_ &&
+        (!plan_slot->ple_l0_enabled || (plan_slot->ple_conv_state_ptr == session.ple_state_.conv_state.data() &&
+                                        plan_slot->ple_workspace_gen == ple_.workspace_generation() &&
+                                        !session.ple_state_.conv_head_dev.valid())) &&
         plan_slot->num_resident_slots == adaptive_cache_.NumGpuSlots() &&
         plan_slot->slot_table_dev_ptr == adaptive_cache_.DeviceSlotTable() &&
         plan_slot->hidden4_ptr == buf_.hidden4.data() &&
@@ -949,9 +1114,16 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
                     embed_host_.ptr + static_cast<size_t>(token_id) * row_bytes, row_bytes);
     }
 
-    ple_ticket_ = ple_.prepare(ctx, session.ple_state_, embed_host_ids_, count,
-                               &session, session.generation(), start_pos,
-                               session.ple_ticket_epoch());
+    if (plan.ple_l0_enabled) {
+        ple_ticket_ = ple_.prepare_host_fixed_slot(ctx, session.ple_state_, embed_host_ids_, count,
+                                                   &session, session.generation(), start_pos,
+                                                   session.ple_ticket_epoch());
+        plan.h_ple_conv_head[0] = session.ple_state_.conv_head;
+    } else {
+        ple_ticket_ = ple_.prepare(ctx, session.ple_state_, embed_host_ids_, count,
+                                   &session, session.generation(), start_pos,
+                                   session.ple_ticket_epoch());
+    }
     ple_next_ticket_.valid = false;
 
     if (count > 1 || start_pos == 0) {
@@ -1228,6 +1400,45 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
             adaptive_cache_.RecordStagingConsumer(staging.ping_pong_index, sycl::event{});
             if (L == 0) {
                 const auto t_ple0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
+                if (plan.ple_l0_enabled) {
+                    ple_.wait_host_prepared(ple_ticket_);
+                    ple_.commit(ple_ticket_, session.ple_state_);
+                    session.ple_state_.conv_head = (session.ple_state_.conv_head + count) % Qwen4ExpPle::CONV_STATE_LEN;
+                    if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
+                    ze_command_list_handle_t pair[2] = { plan.ple_cl, plan.layer_cl[1] };
+                    l0_check(zeCommandQueueExecuteCommandLists(comp_q, 2, pair, nullptr), "exec {ple_cl, layer_cl[1]}");
+                } else {
+                    ops::hc_inject_add(ctx, buf_.hidden4.data_as<bf16>(), y_base,
+                                       buf_.hc_inject_f32.data_as<float>(), count, hidden_size_, 4);
+                    ple_.consume(ctx, ple_ticket_, session.ple_state_,
+                                 buf_.hidden4.data_as<bf16>(), nullptr, buf_.hidden4.data_as<bf16>(), 0,
+                                 nullptr,
+                                 buf_.phase_scratch.valid() ? buf_.phase_scratch.data() : nullptr,
+                                 buf_.phase_scratch.valid() ? buf_.phase_scratch.size_bytes() : 0);
+                    ple_.commit(ple_ticket_, session.ple_state_);
+                    ctx.queue().wait_and_throw();
+                    if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
+                    l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.layer_cl[1], nullptr), "exec layer_cl[1]");
+                }
+            } else if (L + 1 < cfg_.num_hidden_layers) {
+                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.layer_cl[L + 1], nullptr), "exec layer_cl[L+1]");
+            } else {
+                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.head_cl, nullptr), "exec head_cl");
+            }
+        } else if (L == 0) {
+            if (plan.ple_l0_enabled) {
+                const auto t_ple0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
+                ple_.wait_host_prepared(ple_ticket_);
+                ple_.commit(ple_ticket_, session.ple_state_);
+                session.ple_state_.conv_head = (session.ple_state_.conv_head + count) % Qwen4ExpPle::CONV_STATE_LEN;
+                if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
+                ze_command_list_handle_t triple[3] = { plan.acc_cl[0], plan.ple_cl, plan.layer_cl[1] };
+                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 3, triple, nullptr),
+                         "exec {acc_cl[0], ple_cl, layer_cl[1]}");
+            } else {
+                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.acc_cl[0], nullptr), "exec acc_cl[0]");
+                const auto t_ple0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
+                l0_check(zeEventHostSynchronize(plan.ev_l0_done(), UINT64_MAX), "sync ev_l0_done before PLE");
                 ops::hc_inject_add(ctx, buf_.hidden4.data_as<bf16>(), y_base,
                                    buf_.hc_inject_f32.data_as<float>(), count, hidden_size_, 4);
                 ple_.consume(ctx, ple_ticket_, session.ple_state_,
@@ -1239,26 +1450,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
                 ctx.queue().wait_and_throw();
                 if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
                 l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.layer_cl[1], nullptr), "exec layer_cl[1]");
-            } else if (L + 1 < cfg_.num_hidden_layers) {
-                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.layer_cl[L + 1], nullptr), "exec layer_cl[L+1]");
-            } else {
-                l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.head_cl, nullptr), "exec head_cl");
             }
-        } else if (L == 0) {
-            l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.acc_cl[0], nullptr), "exec acc_cl[0]");
-            const auto t_ple0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
-            l0_check(zeEventHostSynchronize(plan.ev_l0_done(), UINT64_MAX), "sync ev_l0_done before PLE");
-            ops::hc_inject_add(ctx, buf_.hidden4.data_as<bf16>(), y_base,
-                               buf_.hc_inject_f32.data_as<float>(), count, hidden_size_, 4);
-            ple_.consume(ctx, ple_ticket_, session.ple_state_,
-                         buf_.hidden4.data_as<bf16>(), nullptr, buf_.hidden4.data_as<bf16>(), 0,
-                         nullptr,
-                         buf_.phase_scratch.valid() ? buf_.phase_scratch.data() : nullptr,
-                         buf_.phase_scratch.valid() ? buf_.phase_scratch.size_bytes() : 0);
-            ple_.commit(ple_ticket_, session.ple_state_);
-            ctx.queue().wait_and_throw();
-            if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
-            l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.layer_cl[1], nullptr), "exec layer_cl[1]");
         } else if (L + 1 < cfg_.num_hidden_layers) {
             ze_command_list_handle_t pair[2] = { plan.acc_cl[L], plan.layer_cl[L + 1] };
             l0_check(zeCommandQueueExecuteCommandLists(comp_q, 2, pair, nullptr),

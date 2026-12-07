@@ -71,8 +71,8 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
             target.buf_.logits = Tensor::allocate(ctx, {4, target.vocab_size()});
         target.PrepareDecodeVerification(ctx);
         ctx.synchronize();
-        AILA_LOG_INFO("[Q4E MTP] enabled=1 width=%d capacity=%d layers=%d linear=%d hc_hidden=%d draft_slots=64",
-                      configuredWidth, cap, numLayers_, numLinearLayers_, hcHidden_);
+        AILA_LOG_INFO("[Q4E MTP] enabled=1 width=%d capacity=%d layers=%d linear=%d hc_hidden=%d draft_slots=%d",
+                      configuredWidth, cap, numLayers_, numLinearLayers_, hcHidden_, draft->NumExpertSlots());
     } catch (...) {
         try { ctx.synchronize(); } catch (...) {}
         if (greedyResultHost) { ctx.free_host(greedyResultHost); greedyResultHost = nullptr; }
@@ -501,8 +501,10 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
 
     std::array<int, 4> proposal{};
     proposal[0] = pending;
+    int l0DraftArgmax = -1;
+    const bool useL0DraftArgmax = (!do_sample && !banned && width == 2);
     draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, false,
-                &CaptureHook::Run, &captureHook);
+                &CaptureHook::Run, &captureHook, useL0DraftArgmax ? &l0DraftArgmax : nullptr);
     float margin1 = -1.0f;
     float margin2 = -1.0f;
     float margin3 = -1.0f;
@@ -518,6 +520,8 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         proposal[1] = sampleIdsHost_[0];
         if (proposal[1] < 0 || proposal[1] >= vocab)
             throw std::runtime_error("MTP sampled invalid draft token");
+    } else if (useL0DraftArgmax && l0DraftArgmax >= 0 && l0DraftArgmax < vocab) {
+        proposal[1] = l0DraftArgmax;
     } else {
         const ops::GreedyResult sel1 = Select(1)[0];
         proposal[1] = sel1.index;

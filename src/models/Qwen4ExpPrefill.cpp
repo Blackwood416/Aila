@@ -159,9 +159,11 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             const auto run_range = [&](int offset, int length, bool defer_hist) {
                 const bf16* input = buf_.linear_all.data_as<bf16>() + static_cast<size_t>(offset) * linear_all_dim_;
                 bf16* output = buf_.attn_out.data_as<bf16>() + static_cast<size_t>(offset) * linear_kv_dim_;
+                const bool use_gdn_xmx = (length >= 512) && !interior &&
+                    aila::env::read_flag("AILA_Q4E_GDN_XMX_SCAN", true);
                 if (gdn_chunk_mode_ > 0 && (count > 64 || !cold_epoch_enabled_) &&
                     ops::try_linear_delta_prefill_chunked(ctx, layer.geom, d_weights, d_state,
-                        gdn_chunk_scratch_, input, output, length, false)) {
+                        gdn_chunk_scratch_, input, output, length, use_gdn_xmx)) {
                     ++gdn_chunk_calls_;
                 } else if (length == 2 && !interior && !verify_gdn_order &&
                            !gpuNf4Q8ReferenceForTest_ && !decodeHcReferenceForTest_ &&
