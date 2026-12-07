@@ -18,7 +18,7 @@
     temperature: 0.6,
     topP: 0.95,
     topK: 20,
-    maxTokens: 1024,
+    maxTokens: 0,
     repetitionPenalty: 1.0,
   };
 
@@ -390,7 +390,10 @@
 
   function clampSettings() {
     const maxCap = Math.max(1, Number(state.server.maxCompletionTokens) || 1024);
-    state.settings.maxTokens = Math.min(maxCap, Math.max(1, Math.round(Number(state.settings.maxTokens) || 512)));
+    const rawMax = Number(state.settings.maxTokens);
+    state.settings.maxTokens = (!Number.isFinite(rawMax) || rawMax <= 0)
+      ? 0
+      : Math.min(maxCap, Math.max(1, Math.round(rawMax)));
     state.settings.temperature = Math.min(2, Math.max(0, Number(state.settings.temperature) || 0));
     state.settings.topP = Math.min(1, Math.max(0.05, Number(state.settings.topP) || 0.95));
     state.settings.topK = Math.max(0, Math.round(Number(state.settings.topK) || 0));
@@ -445,7 +448,7 @@
     if (active !== $('param-thinking-budget')) $('param-thinking-budget').value = state.settings.maxThinkingTokens;
     $('param-max-tokens').max = String(state.server.maxCompletionTokens);
     if (active !== $('param-max-tokens')) $('param-max-tokens').value = state.settings.maxTokens;
-    $('param-max-limit').textContent = '(1–' + state.server.maxCompletionTokens + ')';
+    $('param-max-limit').textContent = t('maxTokensLimitFmt', { max: state.server.maxCompletionTokens });
     if (active !== $('param-temperature')) $('param-temperature').value = state.settings.temperature;
     $('val-temperature').textContent = Number(state.settings.temperature).toFixed(2);
     if (active !== $('param-top-p')) $('param-top-p').value = state.settings.topP;
@@ -1360,6 +1363,9 @@
     }
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
+      if (m.role === 'assistant' && m.error && !String(m.content || '').trim()) {
+        continue;
+      }
       if (m.role === 'user' || m.role === 'assistant') {
         const takeImgs = includeImageMask[i] || 0;
         if (m.role === 'user' && takeImgs > 0 && Array.isArray(m.images) && m.images.length) {
@@ -1381,13 +1387,15 @@
       messages: apiMessages,
       stream: true,
       stream_options: { include_usage: true },
-      max_tokens: state.settings.maxTokens,
       temperature: state.settings.temperature,
       top_p: state.settings.topP,
       top_k: state.settings.topK,
       repetition_penalty: state.settings.repetitionPenalty,
       enable_thinking: Boolean(state.settings.enableThinking),
     };
+    if (state.settings.maxTokens > 0) {
+      payload.max_tokens = state.settings.maxTokens;
+    }
     if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
       payload.max_thinking_tokens = state.settings.maxThinkingTokens;
     }
@@ -1829,15 +1837,21 @@
 
   function activeSessionStats() {
     const session = getActiveSession();
-    if (!session || !Array.isArray(session.messages)) return { turns: 0, chars: 0 };
+    if (!session || !Array.isArray(session.messages)) return { turns: 0, chars: 0, usedTokens: 0 };
     let turns = 0;
     let chars = 0;
+    let usedTokens = 0;
     for (const m of session.messages) {
       if (m.role === 'user') turns++;
       if (m.content) chars += String(m.content).length;
       if (m.reasoning) chars += String(m.reasoning).length;
+      if (m.role === 'assistant' && m.usage) {
+        const p = Number(m.usage.prompt_tokens) || 0;
+        const c = Number(m.usage.completion_tokens) || 0;
+        if (p + c > 0) usedTokens = p + c;
+      }
     }
-    return { turns, chars };
+    return { turns, chars, usedTokens };
   }
 
   function readImageFileAsDataUrl(file) {
@@ -2076,8 +2090,11 @@
           model: state.server.modelId,
           backend: state.server.backend,
           kv: state.server.kvType,
+          used: stats.usedTokens,
           ctx: state.server.contextLength,
-          userGen: state.settings.maxTokens,
+          userGen: state.settings.maxTokens > 0
+            ? (state.settings.maxTokens + '/' + state.server.maxCompletionTokens)
+            : (t('maxTokensAuto') + ' (' + state.server.maxCompletionTokens + ')'),
           serverGen: state.server.maxCompletionTokens,
           active: state.server.activeRequests ?? 0,
           sessions: state.server.maxSessions,
@@ -2747,13 +2764,15 @@
     const commonBody = {
       model,
       messages,
-      max_tokens: state.settings.maxTokens,
       temperature: state.settings.temperature,
       top_p: state.settings.topP,
       top_k: state.settings.topK,
       repetition_penalty: state.settings.repetitionPenalty,
       enable_thinking: Boolean(state.settings.enableThinking),
     };
+    if (state.settings.maxTokens > 0) {
+      commonBody.max_tokens = state.settings.maxTokens;
+    }
     if (state.settings.enableThinking && state.settings.maxThinkingTokens > 0) {
       commonBody.max_thinking_tokens = state.settings.maxThinkingTokens;
     }
@@ -2802,7 +2821,7 @@
       'stream = client.chat.completions.create(\n' +
       '    model=' + JSON.stringify(model) + ',\n' +
       '    messages=' + JSON.stringify(messages, null, 4).replace(/\n/g, '\n    ') + ',\n' +
-      '    max_tokens=' + state.settings.maxTokens + ',\n' +
+      (state.settings.maxTokens > 0 ? ('    max_tokens=' + state.settings.maxTokens + ',\n') : '') +
       '    temperature=' + state.settings.temperature + ',\n' +
       '    top_p=' + state.settings.topP + ',\n' +
       '    stream=True,\n' +
@@ -3554,12 +3573,10 @@
     }
     $('reset-params-btn').addEventListener('click', () => {
       const defTemp = Number.isFinite(state.server.defaultTemperature) ? state.server.defaultTemperature : DEFAULT_SETTINGS.temperature;
-      const ctxCap = Math.max(1, (Number(state.server.contextLength) || 4096) - 128);
-      const srvMax = Math.max(1, Number(state.server.maxCompletionTokens) || DEFAULT_SETTINGS.maxTokens);
       state.settings = {
         ...DEFAULT_SETTINGS,
         temperature: defTemp,
-        maxTokens: state.server.contextLength > 256 ? Math.min(srvMax, ctxCap) : srvMax,
+        maxTokens: 0,
       };
       syncSettingsInputs();
       saveState();
@@ -3802,10 +3819,19 @@
     }
     if (!savedSettings) {
       const defTemp = Number.isFinite(state.server.defaultTemperature) ? state.server.defaultTemperature : DEFAULT_SETTINGS.temperature;
-      const ctxCap = Math.max(1, (Number(state.server.contextLength) || 4096) - 128);
-      const srvMax = Math.max(1, Number(state.server.maxCompletionTokens) || DEFAULT_SETTINGS.maxTokens);
       state.settings.temperature = defTemp;
-      state.settings.maxTokens = state.server.contextLength > 256 ? Math.min(srvMax, ctxCap) : srvMax;
+      state.settings.maxTokens = 0;
+    } else {
+      const rawSavedMax = Number(savedSettings.maxTokens);
+      if (state.server.contextLength > 512 && Number.isFinite(rawSavedMax) &&
+          rawSavedMax >= state.server.contextLength - 256) {
+        // Auto-migrate legacy default (contextLength - 128) that caused turn-2 context_length_exceeded.
+        state.settings.maxTokens = 0;
+        saveState();
+      } else if (Number.isFinite(rawSavedMax) && rawSavedMax > 0) {
+        // Restore user-chosen value that was clamped before server maxCompletionTokens was known.
+        state.settings.maxTokens = rawSavedMax;
+      }
     }
     updateModelUi();
     scheduleHealthPoll();
