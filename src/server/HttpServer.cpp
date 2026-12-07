@@ -8,6 +8,7 @@
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
+#include "server/SystemTelemetry.hpp"
 #include "WebUiAssets.hpp"
 #include "profile/Profiling.hpp"
 #include "runtime/InferenceClient.hpp"
@@ -70,7 +71,39 @@ constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
            path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
-           path == "/app.js" || path == "/favicon.ico";
+           path == "/monitor.js" || path == "/app.js" || path == "/favicon.ico";
+}
+
+int64_t NowUnixMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool ParseAfterToken(std::string_view text, std::string_view token, double& out) noexcept {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    const char* begin = text.data() + start;
+    char* end = nullptr;
+    const double val = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+bool ParseIntAfterToken(std::string_view text, std::string_view token, int64_t& out) noexcept {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    const char* begin = text.data() + start;
+    char* end = nullptr;
+    const long long val = std::strtoll(begin, &end, 10);
+    if (end == begin) return false;
+    out = static_cast<int64_t>(val);
+    return true;
 }
 
 std::string TrimAsciiWhitespace(std::string_view text) {
@@ -289,19 +322,73 @@ private:
 struct Record {
     std::string id;
     std::string status = "running";
+    std::string finishReason;
+    std::string phase = "prefilling"; // "prefilling" | "thinking" | "generating"
+    int64_t timestampMs = 0;
+    Clock::time_point startedAt = Clock::now();
+    Clock::time_point submittedAt{};
+    Clock::time_point firstTokenAt{};
+    bool hasFirstToken = false;
+    uint64_t promptTokens = 0;
+    uint64_t cachedPromptTokens = 0;
+    uint64_t maxNewTokens = 0;
+    uint64_t liveTokens = 0;
+    std::deque<Clock::time_point> recentTokenTimes;
+    double liveDecodeTokPerS = 0.0;
+    double decodeTokPerS = 0.0;
+    double prefillTokPerS = 0.0;
+    double ttftMs = 0.0;
+    int64_t durationMs = 0;
+    std::optional<double> vramHitRate;
     std::optional<uint64_t> generated;
     uint64_t peakPending = 0, pauses = 0;
-    uint64_t cachedPromptTokens = 0;
     Json::Value ToJson() const {
         Json::Value value;
         value["id"] = id;
         value["status"] = status;
+        value["finish_reason"] = finishReason;
+        value["timestamp_ms"] = Json::Int64(timestampMs);
+        value["prompt_tokens"] = Json::UInt64(promptTokens);
         value["generated_tokens"] = generated ? Json::Value(Json::UInt64(*generated)) : Json::Value();
         value["peak_pending_bytes"] = Json::UInt64(peakPending);
         value["pause_ticks"] = Json::UInt64(pauses);
         value["cached_prompt_tokens"] = Json::UInt64(cachedPromptTokens);
+        value["decode_tok_per_s"] = decodeTokPerS;
+        value["prefill_tok_per_s"] = prefillTokPerS;
+        value["ttft_ms"] = ttftMs;
+        value["duration_ms"] = Json::Int64(durationMs);
+        value["vram_hit_rate"] = vramHitRate ? Json::Value(*vramHitRate) : Json::Value();
         return value;
     }
+};
+
+struct EngineTelemetryState {
+    bool isMoe = false;
+    int64_t expertsVram = 0;
+    int64_t expertsRam = 0;
+    int64_t expertsTotal = 0;
+    double expertsRamGib = 0.0;
+    std::optional<double> vramHitRate;
+    bool pleHostRam = false;
+    double pleRamGib = 0.0;
+    bool mtpEnabled = false;
+    int mtpWidth = 2;
+    int mtpDraftSlots = 0;
+    std::optional<double> mtpAcceptRate;
+    std::optional<double> mtpAvgWindow;
+    int layers = 0;
+    int linearLayers = 0;
+};
+
+struct TelemetryHistoryPoint {
+    double decodeTps = 0.0;
+    double prefillTps = 0.0;
+    std::optional<double> gpuLoadPct;
+    double vramUsedGb = 0.0;
+    double cpuPct = 0.0;
+    double ramUsedGb = 0.0;
+    std::optional<double> diskReadMbs;
+    std::optional<double> diskWriteMbs;
 };
 
 class Service final : public std::enable_shared_from_this<Service> {
@@ -362,8 +449,25 @@ public:
             savedConfig.restartRequired = ExtractRestartRequiredConfig(this->options);
         }
         restartPending = false;
+        serviceStartedAt = Clock::now();
+        engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "diffusion_gemma_nf4");
+        engineTelemetry.mtpEnabled = (this->options.mtp == "on");
+        if (const auto it = this->options.env.find("AILA_Q4E_PLE_HOST_RAM"); it != this->options.env.end()) {
+            engineTelemetry.pleHostRam = (it->second == "1" || it->second == "true" || it->second == "on");
+        }
+        if (const auto it = this->options.env.find("AILA_Q4E_CPU_THREADS"); it != this->options.env.end()) {
+            const int parsed = std::atoi(it->second.c_str());
+            if (parsed >= 1 && parsed <= 18) configuredCpuThreads = parsed;
+        } else if (const char* envThreads = std::getenv("AILA_Q4E_CPU_THREADS")) {
+            const int parsed = std::atoi(envThreads);
+            if (parsed >= 1 && parsed <= 18) configuredCpuThreads = parsed;
+        }
     }
-    ~Service() { StopMemorySampling(); }
+    ~Service() {
+        DefaultServerLog().SetObserver(nullptr);
+        StopTelemetrySampling();
+        StopMemorySampling();
+    }
 
     void SetInitProgress(std::string stage, std::string detail = {}) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -644,6 +748,187 @@ public:
         if (count) ++prefixHits;
     }
 
+    void ObserveRequestStart(const RequestRun* run, uint64_t promptTokens, uint64_t cachedTokens, uint64_t maxNewTokens) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = active.find(run);
+        if (found == active.end()) return;
+        auto& rec = found->second.record;
+        rec.timestampMs = NowUnixMs();
+        rec.submittedAt = Clock::now();
+        rec.promptTokens = promptTokens;
+        rec.cachedPromptTokens = cachedTokens;
+        rec.maxNewTokens = maxNewTokens;
+        rec.phase = "prefilling";
+        lastPromptTokens = promptTokens;
+        lastCachedTokens = cachedTokens;
+    }
+
+    void ObserveToken(const RequestRun* run) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = active.find(run);
+        if (found == active.end()) return;
+        auto& rec = found->second.record;
+        const auto now = Clock::now();
+        if (!rec.hasFirstToken) {
+            rec.hasFirstToken = true;
+            rec.firstTokenAt = now;
+            rec.phase = "generating";
+            const auto baseTime = (rec.submittedAt.time_since_epoch().count() > 0) ? rec.submittedAt : rec.startedAt;
+            const double ttftMs = std::chrono::duration<double, std::milli>(now - baseTime).count();
+            rec.ttftMs = std::max(0.0, ttftMs);
+            lastTtftMs = rec.ttftMs;
+            const uint64_t uncached = rec.promptTokens >= rec.cachedPromptTokens
+                ? (rec.promptTokens - rec.cachedPromptTokens) : 0;
+            if (uncached > 0 && rec.ttftMs > 0.5) {
+                rec.prefillTokPerS = static_cast<double>(uncached) / (rec.ttftMs / 1000.0);
+                lastPrefillTokPerS = rec.prefillTokPerS;
+                pendingPrefillPeakTps = std::max(pendingPrefillPeakTps, rec.prefillTokPerS);
+            }
+        }
+        ++rec.liveTokens;
+        ++totalTokensGenerated;
+        rec.recentTokenTimes.push_back(now);
+        const auto cutoff = now - 1200ms;
+        while (rec.recentTokenTimes.size() > 2 && rec.recentTokenTimes.front() < cutoff) {
+            rec.recentTokenTimes.pop_front();
+        }
+        if (rec.recentTokenTimes.size() >= 2) {
+            const double spanSec = std::chrono::duration<double>(
+                rec.recentTokenTimes.back() - rec.recentTokenTimes.front()).count();
+            if (spanSec > 0.01) {
+                rec.liveDecodeTokPerS = static_cast<double>(rec.recentTokenTimes.size() - 1) / spanSec;
+            }
+        } else if (rec.hasFirstToken) {
+            const double spanSec = std::chrono::duration<double>(now - rec.firstTokenAt).count();
+            if (spanSec > 0.01) rec.liveDecodeTokPerS = static_cast<double>(rec.liveTokens) / spanSec;
+        }
+        if (rec.liveDecodeTokPerS > 0.0) {
+            lastDecodeTokPerS = rec.liveDecodeTokPerS;
+        }
+    }
+
+    void ObserveLogLine(const ServerLogEntry& entry) {
+        if (entry.source != "worker:llm" && entry.source != "aila") return;
+        const std::string_view msg = entry.message;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (msg.find("Loading native RAM complement:") != std::string_view::npos) {
+            int64_t ramExp = 0, gpuExp = 0;
+            double ramGib = 0.0;
+            if (ParseIntAfterToken(msg, "Loading native RAM complement: ", ramExp)) {
+                engineTelemetry.expertsRam = ramExp;
+                engineTelemetry.isMoe = true;
+            }
+            if (ParseAfterToken(msg, "experts, ", ramGib)) {
+                engineTelemetry.expertsRamGib = ramGib;
+            }
+            if (ParseIntAfterToken(msg, "GPU-only experts=", gpuExp)) {
+                engineTelemetry.expertsVram = gpuExp;
+                engineTelemetry.isMoe = true;
+            }
+            engineTelemetry.expertsTotal = engineTelemetry.expertsRam + engineTelemetry.expertsVram;
+        }
+        if (msg.find("[Qwen4ExpPle] Offloaded ") != std::string_view::npos) {
+            engineTelemetry.pleHostRam = true;
+            double gib = 0.0;
+            if (ParseAfterToken(msg, "host RAM (", gib)) {
+                engineTelemetry.pleRamGib = gib;
+            }
+        }
+        if (msg.find("[Q4E MTP]") != std::string_view::npos) {
+            int64_t en = 0, w = 0, l = 0, lin = 0, ds = 0;
+            if (ParseIntAfterToken(msg, "enabled=", en)) engineTelemetry.mtpEnabled = (en != 0);
+            if (ParseIntAfterToken(msg, "width=", w)) engineTelemetry.mtpWidth = static_cast<int>(w);
+            if (ParseIntAfterToken(msg, "layers=", l)) engineTelemetry.layers = static_cast<int>(l);
+            if (ParseIntAfterToken(msg, "linear=", lin)) engineTelemetry.linearLayers = static_cast<int>(lin);
+            if (ParseIntAfterToken(msg, "draft_slots=", ds)) engineTelemetry.mtpDraftSlots = static_cast<int>(ds);
+        }
+        if (msg.find("hit_rate=") != std::string_view::npos) {
+            double hr = 0.0;
+            if (ParseAfterToken(msg, "hit_rate=", hr)) {
+                engineTelemetry.vramHitRate = (hr <= 1.0 && hr > 0.0) ? (hr * 100.0) : hr;
+            }
+        }
+        if (msg.find("accept_rate=") != std::string_view::npos) {
+            double ar = 0.0;
+            if (ParseAfterToken(msg, "accept_rate=", ar)) {
+                engineTelemetry.mtpAcceptRate = (ar <= 1.0 && ar > 0.0) ? (ar * 100.0) : ar;
+            }
+        }
+        if (msg.find("em_per_win=") != std::string_view::npos) {
+            double em = 0.0;
+            if (ParseAfterToken(msg, "em_per_win=", em)) {
+                engineTelemetry.mtpAvgWindow = em;
+            }
+        }
+    }
+
+    void StartTelemetrySampling() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!telemetrySamplingStopped) return;
+            telemetryStopRequested = false;
+            telemetrySamplingStopped = false;
+        }
+        std::weak_ptr<Service> weakSelf = shared_from_this();
+        DefaultServerLog().SetObserver([weakSelf](const ServerLogEntry& entry) {
+            if (auto self = weakSelf.lock()) {
+                self->ObserveLogLine(entry);
+            }
+        });
+        telemetryThread = std::thread([this] {
+            SystemTelemetrySampler sampler;
+            constexpr size_t kMaxHistory = 60;
+            while (true) {
+                const HardwareSnapshot hw = sampler.Sample();
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (telemetryStopRequested) break;
+                    latestHardware = hw;
+                    if (configuredCpuThreads <= 0 && hw.cpuPhysicalCores > 0) {
+                        configuredCpuThreads = std::clamp(hw.cpuPhysicalCores / 2, 1, 8);
+                    }
+                    double liveDecode = 0.0;
+                    const auto now = Clock::now();
+                    for (const auto& entry : active) {
+                        const auto& rec = entry.second.record;
+                        if (rec.status == "running" && rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
+                            (now - rec.recentTokenTimes.back()) < 2500ms) {
+                            liveDecode += rec.liveDecodeTokPerS;
+                        }
+                    }
+                    TelemetryHistoryPoint pt;
+                    pt.decodeTps = liveDecode;
+                    pt.prefillTps = pendingPrefillPeakTps;
+                    pendingPrefillPeakTps = 0.0;
+                    pt.gpuLoadPct = hw.gpuLoadPct;
+                    uint64_t vramBytes = hw.vramUsedBytes;
+                    if (vramBytes == 0 && memoryInfo && memoryInfo->usage) {
+                        vramBytes = memoryInfo->usage->deviceBytes;
+                    }
+                    pt.vramUsedGb = static_cast<double>(vramBytes) / double(1ULL << 30);
+                    pt.cpuPct = hw.cpuPct;
+                    pt.ramUsedGb = static_cast<double>(hw.ramUsedBytes) / double(1ULL << 30);
+                    pt.diskReadMbs = hw.diskReadMbS;
+                    pt.diskWriteMbs = hw.diskWriteMbS;
+                    if (telemetryHistory.size() >= kMaxHistory) telemetryHistory.pop_front();
+                    telemetryHistory.push_back(pt);
+                    if (telemetryChanged.wait_for(lock, 1000ms, [&] { return telemetryStopRequested; })) break;
+                }
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            telemetrySamplingStopped = true;
+        });
+    }
+
+    void StopTelemetrySampling() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            telemetryStopRequested = true;
+        }
+        telemetryChanged.notify_all();
+        if (telemetryThread.joinable()) telemetryThread.join();
+    }
+
     void StartMemorySampling() {
         if (!client || options.memorySampleInterval == 0ms) return;
         memorySamplingStopped = false; // Started before the shutdown thread/HTTP loop.
@@ -834,13 +1119,32 @@ public:
         }
     }
 
-    void Outcome(const RequestRun* run, std::string status, std::optional<uint64_t> generated) {
+    void Outcome(const RequestRun* run, std::string status, std::optional<uint64_t> generated,
+                 std::string finishReason = {}, int64_t durationMs = 0) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
         if (found == active.end() || found->second.record.status != "running") return;
-        found->second.record.status = std::move(status);
-        found->second.record.generated = generated;
-        const auto& result = found->second.record.status;
+        auto& rec = found->second.record;
+        rec.status = std::move(status);
+        rec.generated = generated;
+        if (!finishReason.empty()) rec.finishReason = std::move(finishReason);
+        if (rec.timestampMs == 0) rec.timestampMs = NowUnixMs();
+        if (durationMs > 0) {
+            rec.durationMs = durationMs;
+        } else {
+            rec.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - rec.startedAt).count();
+        }
+        const uint64_t genCount = generated ? *generated : rec.liveTokens;
+        if (genCount > 0) {
+            const double decodeMs = rec.hasFirstToken
+                ? std::max(1.0, static_cast<double>(rec.durationMs) - rec.ttftMs)
+                : std::max(1.0, static_cast<double>(rec.durationMs));
+            rec.decodeTokPerS = static_cast<double>(genCount) / (decodeMs / 1000.0);
+            lastDecodeTokPerS = rec.decodeTokPerS;
+        }
+        rec.vramHitRate = engineTelemetry.vramHitRate;
+        const auto& result = rec.status;
         if (result == "completed") ++completed;
         else if (result == "failed") ++failed;
         else {
@@ -876,6 +1180,8 @@ public:
     }
 
     bool FinishShutdown() {
+        DefaultServerLog().SetObserver(nullptr);
+        StopTelemetrySampling();
         StopMemorySampling();
         bool graceful = true;
         if (client) {
@@ -1101,6 +1407,257 @@ public:
         return value;
     }
 
+    Json::Value TelemetryReport() const {
+        const bool isReady = ready.load();
+        const auto latestLog = DefaultServerLog().LatestEntry();
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto now = Clock::now();
+        Json::Value root(Json::objectValue);
+        root["timestamp_ms"] = Json::Int64(NowUnixMs());
+        root["uptime_s"] = Json::Int64(
+            std::chrono::duration_cast<std::chrono::seconds>(now - serviceStartedAt).count());
+
+        auto& mdl = root["model"];
+        mdl["id"] = options.modelId;
+        mdl["backend"] = options.backend;
+        mdl["kv_type"] = options.kvType;
+        mdl["context_tokens"] = chat.maxContextTokens;
+        mdl["max_sessions"] = options.maxSessions;
+        mdl["max_decode_batch_size"] = options.maxDecodeBatchSize;
+        mdl["prefill_chunk_size"] = chat.prefillChunkSize;
+        mdl["host"] = options.host;
+        mdl["port"] = Json::UInt(options.port);
+
+        uint64_t activeRunning = 0;
+        uint64_t activeTokens = 0;
+        uint64_t activePrompt = 0;
+        uint64_t activeCached = 0;
+        uint64_t activeMaxNew = 0;
+        double liveDecodeTps = 0.0;
+        double activePrefillTps = 0.0;
+        bool anyReading = false;
+        bool anyGenerating = false;
+        uint64_t maxContextUsed = 0;
+
+        Json::Value slotsArr(Json::arrayValue);
+        uint32_t slotNum = 1;
+        for (const auto& entry : active) {
+            const auto& rec = entry.second.record;
+            if (rec.status != "running") continue;
+            ++activeRunning;
+            const bool isGen = rec.hasFirstToken;
+            if (isGen) anyGenerating = true;
+            else anyReading = true;
+            activeTokens += rec.liveTokens;
+            activePrompt += rec.promptTokens;
+            activeCached += rec.cachedPromptTokens;
+            activeMaxNew += rec.maxNewTokens;
+            double slotLiveTps = 0.0;
+            if (isGen && !rec.recentTokenTimes.empty() && (now - rec.recentTokenTimes.back()) < 2500ms) {
+                slotLiveTps = rec.liveDecodeTokPerS;
+                liveDecodeTps += slotLiveTps;
+            }
+            if (rec.prefillTokPerS > 0.0) activePrefillTps = rec.prefillTokPerS;
+            const uint64_t ctxUsed = rec.promptTokens + rec.liveTokens;
+            maxContextUsed = std::max(maxContextUsed, ctxUsed);
+
+            Json::Value s(Json::objectValue);
+            s["slot"] = Json::UInt(slotNum++);
+            s["state"] = isGen ? "generating" : "reading";
+            s["request_id"] = rec.id;
+            s["mode"] = "chat";
+            s["live_tok_per_s"] = slotLiveTps;
+            s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeTokPerS;
+            s["output_tokens"] = Json::UInt64(rec.liveTokens);
+            s["max_new_tokens"] = Json::UInt64(rec.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(rec.promptTokens);
+            s["cached_tokens"] = Json::UInt64(rec.cachedPromptTokens);
+            s["context_used"] = Json::UInt64(ctxUsed);
+            s["context_capacity"] = chat.maxContextTokens;
+            s["cache_hit_pct"] = rec.promptTokens > 0
+                ? (100.0 * static_cast<double>(rec.cachedPromptTokens) / static_cast<double>(rec.promptTokens))
+                : 0.0;
+            s["prefill_tok_per_s"] = rec.prefillTokPerS;
+            s["ttft_ms"] = rec.ttftMs;
+            s["elapsed_ms"] = Json::Int64(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - rec.startedAt).count());
+            slotsArr.append(std::move(s));
+        }
+
+        for (const auto& cs : cachedSessions) {
+            if (slotNum > options.maxSessions) break;
+            const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
+            maxContextUsed = std::max(maxContextUsed, ctxUsed);
+            Json::Value s(Json::objectValue);
+            s["slot"] = Json::UInt(slotNum++);
+            s["state"] = "idle";
+            s["request_id"] = "";
+            s["mode"] = "cached";
+            s["live_tok_per_s"] = 0.0;
+            s["last_tok_per_s"] = lastDecodeTokPerS;
+            s["output_tokens"] = Json::UInt64(0);
+            s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(ctxUsed);
+            s["cached_tokens"] = Json::UInt64(ctxUsed);
+            s["context_used"] = Json::UInt64(ctxUsed);
+            s["context_capacity"] = chat.maxContextTokens;
+            s["cache_hit_pct"] = ctxUsed > 0 ? 100.0 : 0.0;
+            s["prefill_tok_per_s"] = lastPrefillTokPerS;
+            s["ttft_ms"] = lastTtftMs;
+            s["elapsed_ms"] = Json::Int64(0);
+            slotsArr.append(std::move(s));
+        }
+        while (slotNum <= options.maxSessions) {
+            Json::Value s(Json::objectValue);
+            s["slot"] = Json::UInt(slotNum++);
+            s["state"] = "idle";
+            s["request_id"] = "";
+            s["mode"] = "idle";
+            s["live_tok_per_s"] = 0.0;
+            s["last_tok_per_s"] = 0.0;
+            s["output_tokens"] = Json::UInt64(0);
+            s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(0);
+            s["cached_tokens"] = Json::UInt64(0);
+            s["context_used"] = Json::UInt64(0);
+            s["context_capacity"] = chat.maxContextTokens;
+            s["cache_hit_pct"] = 0.0;
+            s["prefill_tok_per_s"] = 0.0;
+            s["ttft_ms"] = 0.0;
+            s["elapsed_ms"] = Json::Int64(0);
+            slotsArr.append(std::move(s));
+        }
+
+        std::string modelState = "idle";
+        std::string phase = "idle";
+        if (initFailed) {
+            modelState = "error";
+        } else if (!isReady) {
+            modelState = "initializing";
+            phase = initStage;
+        } else if (anyGenerating) {
+            modelState = "generating";
+            phase = "generating";
+        } else if (anyReading) {
+            modelState = "reading";
+            phase = "prefilling";
+        }
+
+        auto& st = root["state"];
+        st["model_state"] = modelState;
+        st["phase"] = phase;
+        st["active_requests"] = Json::UInt64(activeRunning);
+        st["queued_requests"] = Json::UInt64(0);
+        st["active_tokens_generated"] = Json::UInt64(activeTokens);
+        st["active_prompt_tokens"] = Json::UInt64(activePrompt);
+        st["active_cached_tokens"] = Json::UInt64(activeCached);
+        st["active_max_new_tokens"] = Json::UInt64(activeMaxNew);
+        st["active_progress_pct"] = (activeMaxNew > 0 && activeTokens > 0)
+            ? std::min(100.0, 100.0 * static_cast<double>(activeTokens) / static_cast<double>(activeMaxNew))
+            : 0.0;
+        st["error_message"] = initFailed ? initDetail : "";
+
+        auto& spd = root["speed"];
+        spd["decode_tok_per_s"] = liveDecodeTps;
+        spd["last_decode_tok_per_s"] = lastDecodeTokPerS;
+        spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : lastPrefillTokPerS;
+        spd["last_ttft_ms"] = lastTtftMs;
+        spd["last_prompt_tokens"] = Json::UInt64(lastPromptTokens);
+        spd["last_cached_tokens"] = Json::UInt64(lastCachedTokens);
+        spd["total_requests_served"] = Json::UInt64(completed + failed);
+        spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated);
+
+        auto& hw = root["hardware"];
+        hw["gpu_name"] = latestHardware.gpuName;
+        hw["gpu_load_pct"] = latestHardware.gpuLoadPct ? Json::Value(*latestHardware.gpuLoadPct) : Json::Value();
+        uint64_t usmDevice = 0;
+        if (memoryInfo && memoryInfo->usage) {
+            usmDevice = memoryInfo->usage->deviceBytes;
+        } else if (model && model->Info().memory) {
+            usmDevice = model->Info().memory->residentDeviceBytes;
+        }
+        hw["vram_used_bytes"] = Json::UInt64(latestHardware.vramUsedBytes > 0 ? latestHardware.vramUsedBytes : usmDevice);
+        hw["vram_budget_bytes"] = Json::UInt64(latestHardware.vramBudgetBytes);
+        hw["vram_total_bytes"] = Json::UInt64(latestHardware.vramTotalBytes);
+        hw["usm_device_bytes"] = Json::UInt64(usmDevice);
+        hw["cpu_pct"] = latestHardware.cpuPct;
+        hw["cpu_physical_cores"] = latestHardware.cpuPhysicalCores;
+        hw["cpu_logical_cores"] = latestHardware.cpuLogicalCores;
+        hw["cpu_configured_threads"] = configuredCpuThreads;
+        hw["ram_used_bytes"] = Json::UInt64(latestHardware.ramUsedBytes);
+        hw["ram_total_bytes"] = Json::UInt64(latestHardware.ramTotalBytes);
+        hw["ram_avail_bytes"] = Json::UInt64(latestHardware.ramAvailBytes);
+        hw["disk_read_mb_s"] = latestHardware.diskReadMbS ? Json::Value(*latestHardware.diskReadMbS) : Json::Value();
+        hw["disk_write_mb_s"] = latestHardware.diskWriteMbS ? Json::Value(*latestHardware.diskWriteMbS) : Json::Value();
+
+        auto& eng = root["engine"];
+        eng["is_moe"] = engineTelemetry.isMoe;
+        eng["experts_vram"] = Json::Int64(engineTelemetry.expertsVram);
+        eng["experts_ram"] = Json::Int64(engineTelemetry.expertsRam);
+        eng["experts_total"] = Json::Int64(engineTelemetry.expertsTotal);
+        eng["experts_ram_gib"] = engineTelemetry.expertsRamGib;
+        eng["vram_hit_rate"] = engineTelemetry.vramHitRate ? Json::Value(*engineTelemetry.vramHitRate) : Json::Value();
+        eng["ple_host_ram"] = engineTelemetry.pleHostRam;
+        eng["ple_ram_gib"] = engineTelemetry.pleRamGib;
+        eng["mtp_enabled"] = engineTelemetry.mtpEnabled;
+        eng["mtp_width"] = engineTelemetry.mtpWidth;
+        eng["mtp_draft_slots"] = engineTelemetry.mtpDraftSlots;
+        eng["mtp_accept_rate"] = engineTelemetry.mtpAcceptRate ? Json::Value(*engineTelemetry.mtpAcceptRate) : Json::Value();
+        eng["mtp_avg_window"] = engineTelemetry.mtpAvgWindow ? Json::Value(*engineTelemetry.mtpAvgWindow) : Json::Value();
+        eng["layers"] = engineTelemetry.layers;
+        eng["linear_layers"] = engineTelemetry.linearLayers;
+        eng["prefix_cache_enabled"] = options.reuseSessions;
+        eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
+        eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
+        eng["prefix_cache_idle_sessions"] = Json::UInt64(cachedSessions.size());
+        eng["context_used_tokens"] = Json::UInt64(maxContextUsed);
+        eng["context_capacity_tokens"] = chat.maxContextTokens;
+
+        root["slots"] = std::move(slotsArr);
+
+        auto& hist = root["history"];
+        hist["interval_ms"] = 1000;
+        Json::Value hDecode(Json::arrayValue), hPrefill(Json::arrayValue), hGpu(Json::arrayValue);
+        Json::Value hVram(Json::arrayValue), hCpu(Json::arrayValue), hRam(Json::arrayValue);
+        Json::Value hDiskR(Json::arrayValue), hDiskW(Json::arrayValue);
+        for (const auto& pt : telemetryHistory) {
+            hDecode.append(pt.decodeTps);
+            hPrefill.append(pt.prefillTps);
+            hGpu.append(pt.gpuLoadPct ? Json::Value(*pt.gpuLoadPct) : Json::Value());
+            hVram.append(pt.vramUsedGb);
+            hCpu.append(pt.cpuPct);
+            hRam.append(pt.ramUsedGb);
+            hDiskR.append(pt.diskReadMbs ? Json::Value(*pt.diskReadMbs) : Json::Value());
+            hDiskW.append(pt.diskWriteMbs ? Json::Value(*pt.diskWriteMbs) : Json::Value());
+        }
+        hist["decode_tps"] = std::move(hDecode);
+        hist["prefill_tps"] = std::move(hPrefill);
+        hist["gpu_load_pct"] = std::move(hGpu);
+        hist["vram_used_gb"] = std::move(hVram);
+        hist["cpu_pct"] = std::move(hCpu);
+        hist["ram_used_gb"] = std::move(hRam);
+        hist["disk_read_mbs"] = std::move(hDiskR);
+        hist["disk_write_mbs"] = std::move(hDiskW);
+
+        Json::Value recArr(Json::arrayValue);
+        for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+            recArr.append(it->ToJson());
+        }
+        root["recent_requests"] = std::move(recArr);
+
+        if (latestLog) {
+            auto& lg = root["latest_log"];
+            lg["seq"] = Json::UInt64(latestLog->seq);
+            lg["timestamp"] = latestLog->timestamp;
+            lg["level"] = latestLog->level;
+            lg["source"] = latestLog->source;
+            lg["message"] = latestLog->message;
+        } else {
+            root["latest_log"] = Json::Value();
+        }
+        return root;
+    }
+
     struct ModelListState {
         std::string llmId;
         std::string asrId;
@@ -1312,6 +1869,18 @@ private:
     PersistentServerConfig savedConfig;
     bool persistentLoaded = false;
     bool restartPending = false;
+    Clock::time_point serviceStartedAt{};
+    std::thread telemetryThread;
+    std::condition_variable telemetryChanged;
+    bool telemetryStopRequested = false, telemetrySamplingStopped = true;
+    HardwareSnapshot latestHardware;
+    EngineTelemetryState engineTelemetry;
+    std::deque<TelemetryHistoryPoint> telemetryHistory;
+    int configuredCpuThreads = 0;
+    uint64_t totalTokensGenerated = 0;
+    uint64_t lastPromptTokens = 0, lastCachedTokens = 0;
+    double lastDecodeTokPerS = 0.0, lastPrefillTokPerS = 0.0, lastTtftMs = 0.0;
+    double pendingPrefillPeakTps = 0.0;
 };
 
 RequestRun::RequestRun(std::shared_ptr<Service> service, const trantor::TcpConnectionPtr& connection,
@@ -1970,6 +2539,7 @@ void RequestRun::Execute() noexcept {
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
             prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
         service->ObserveCache(this, cachedPromptTokens);
+        service->ObserveRequestStart(this, totalPromptTokens, cachedPromptTokens, prepared.options.generation.maxNewTokens);
         const auto submitBudget = RemainingBudget();
         request = session->Submit(std::move(prepared.promptIds), prepared.options, submitBudget);
         TouchActivity();
@@ -2017,6 +2587,7 @@ void RequestRun::Execute() noexcept {
                 break;
             }
             if (service->options.reuseSessions && !hasVisionRequest) completedTokens.push_back(next.event->tokenId);
+            service->ObserveToken(this);
             auto frames = output->PushToken(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming) {
                 if (!frames.empty()) {
@@ -2135,7 +2706,7 @@ void RequestRun::Execute() noexcept {
     } else {
         DefaultServerLog().Warn("http", logLine.str());
     }
-    if (service) service->Outcome(this, std::move(outcome), generated);
+    if (service) service->Outcome(this, std::move(outcome), generated, finishReason, durationMs);
     JobFinished();
 }
 
@@ -2638,7 +3209,7 @@ int RunHttpServer(const ServerOptions& options,
         const auto& path = request->path();
         const bool allowWebUiAsset = service->options.enableWebUi && IsWebUiPath(path);
         const bool allowWebUiApi = service->options.enableWebUi &&
-            (path == "/api/config" || path == "/api/logs" || path == "/api/restart");
+            (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry");
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
@@ -2975,9 +3546,13 @@ int RunHttpServer(const ServerOptions& options,
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/app.js", "/favicon.ico"}) {
+        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/monitor.js", "/app.js", "/favicon.ico"}) {
             app.registerHandler(route, serveWebUi, {drogon::Get});
         }
+        app.registerHandler("/api/telemetry", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+            DefaultServerLog().Verbose("http", "GET /api/telemetry");
+            reply(JsonResponse(JsonText(service->TelemetryReport())));
+        }, {drogon::Get});
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
             DefaultServerLog().Debug("http", "GET /api/config");
             Json::Value report = service->GetConfigReport();
@@ -3097,6 +3672,7 @@ int RunHttpServer(const ServerOptions& options,
     std::thread initThread;
     std::thread shutdownThread;
     try {
+        service->StartTelemetrySampling();
         initThread = std::thread([&] {
             auto finishInitSignal = [&] {
                 service->initDone.store(true);

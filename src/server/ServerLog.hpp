@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -71,6 +72,10 @@ public:
 
     void Clear() noexcept;
 
+    using Observer = std::function<void(const ServerLogEntry&)>;
+    void SetObserver(Observer observer);
+    std::optional<ServerLogEntry> LatestEntry() const;
+
 private:
     const size_t maxEntries_;
     mutable std::mutex mutex_;
@@ -80,6 +85,7 @@ private:
     std::ofstream file_;
     std::deque<ServerLogEntry> entries_;
     uint64_t nextSeq_ = 1;
+    Observer observer_;
 };
 
 ServerLog& DefaultServerLog();

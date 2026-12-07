@@ -186,6 +186,7 @@ set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/i18n.js"
     "${AILA_WEBUI_INPUT_DIR}/markdown.js"
     "${AILA_WEBUI_INPUT_DIR}/extras.js"
+    "${AILA_WEBUI_INPUT_DIR}/monitor.js"
     "${AILA_WEBUI_INPUT_DIR}/app.js")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")
 set(AILA_WEBUI_GENERATED_CPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.cpp")
@@ -203,6 +204,7 @@ add_custom_command(
 add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/ServerConfig.cpp"
     "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
+    "${AILA_REPO_ROOT}/src/server/SystemTelemetry.cpp"
     "${AILA_REPO_ROOT}/src/server/MediaWorkerClient.cpp"
     "${AILA_REPO_ROOT}/src/server/EnvCatalog.cpp"
     "${AILA_REPO_ROOT}/src/utils/ModelSpec.cpp")

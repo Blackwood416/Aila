@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,6 +8,7 @@
   <script defer src="/i18n.js"></script>
   <script defer src="/markdown.js"></script>
   <script defer src="/extras.js"></script>
+  <script defer src="/monitor.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -57,9 +58,48 @@
               <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>
             </svg>
           </button>
+          <div class="topbar-brand" aria-label="Aila">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+            </svg>
+            <span class="brand-name">Aila</span>
+          </div>
+          <nav class="nav-segmented" aria-label="Primary navigation">
+            <button id="nav-chat-btn" class="nav-pill is-active" type="button" data-i18n-title="navChatTitle">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+              </svg>
+              <span data-i18n="navChat">Chat</span>
+            </button>
+            <button id="nav-monitor-btn" class="nav-pill" type="button" data-i18n-title="navMonitorTitle">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+              </svg>
+              <span data-i18n="navMonitor">Monitor</span>
+            </button>
+            <button id="media-btn" class="nav-pill" type="button" data-i18n-title="mediaBtnTitle">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+              </svg>
+              <span data-i18n="mediaBtn">Media Lab</span>
+            </button>
+            <button id="config-btn" class="nav-pill" type="button" data-i18n-title="configBtnTitle">
+              <span id="config-restart-dot" class="restart-dot hidden"></span>
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+              <span data-i18n="navConfig">Config</span>
+            </button>
+            <button id="logs-btn" class="nav-pill" type="button" data-i18n-title="logsBtnTitle">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+              </svg>
+              <span data-i18n="logsBtn">Logs</span>
+            </button>
+          </nav>
           <div class="title-group">
             <h1 id="session-title" class="session-title">New Chat</h1>
-            <span id="model-badge" class="badge">loading...</span>
+            <span id="model-badge" class="badge mono">loading...</span>
             <span id="vision-badge" class="badge badge-ok hidden" data-i18n="visionBadge">VL</span>
           </div>
         </div>
@@ -70,11 +110,6 @@
               <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
             </svg>
             <span id="view-mode-label" data-i18n="viewConcurrent">Concurrent</span>
-          </button>
-          <button id="health-pill" class="health-pill" type="button" data-i18n-title="healthTitle">
-            <span class="status-dot"></span>
-            <span id="health-pill-text">Connecting</span>
-            <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
           </button>
           <div id="media-quick-bar" class="media-quick-bar" role="group" aria-label="Multimodal quick launch">
             <button class="btn btn-sm media-quick-btn" type="button" data-media-tab="asr" data-i18n-title="openAsrLab">
@@ -90,12 +125,10 @@
               <span class="mod-dot"></span><span>YOLO</span>
             </button>
           </div>
-          <button id="media-btn" class="btn btn-sm" type="button" data-i18n-title="mediaBtnTitle">
-            <span data-i18n="mediaBtn">Media Lab</span>
-          </button>
-          <button id="config-btn" class="btn btn-sm" type="button" data-i18n-title="configBtnTitle">
-            <span id="config-restart-dot" class="restart-dot hidden"></span>
-            <span data-i18n="configBtn">Server Config</span>
+          <button id="health-pill" class="health-pill" type="button" data-i18n-title="navMonitorTitle">
+            <span class="status-dot"></span>
+            <span id="health-pill-text" class="mono">Connecting</span>
+            <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
           </button>
           <div id="topbar-more-wrap" class="topbar-more-wrap">
             <button id="topbar-more-btn" class="btn btn-sm topbar-more-btn" type="button" aria-haspopup="true" aria-expanded="false" data-i18n-title="topbarMoreTitle">
@@ -103,24 +136,21 @@
               <span aria-hidden="true">&#9662;</span>
             </button>
             <div id="topbar-more-menu" class="topbar-more-menu">
+              <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
+                <span data-i18n="apiBtn">API</span>
+              </button>
               <button id="auth-btn" class="btn btn-sm" type="button" data-i18n-title="authBtnTitle">
                 <span id="auth-btn-dot" class="restart-dot hidden"></span>
                 <span data-i18n="authBtn">API Key</span>
-              </button>
-              <button id="logs-btn" class="btn btn-sm" type="button" data-i18n-title="logsBtnTitle">
-                <span data-i18n="logsBtn">Logs</span>
-              </button>
-              <button id="api-btn" class="btn btn-sm" type="button" data-i18n-title="apiBtnTitle">
-                <span data-i18n="apiBtn">API</span>
               </button>
               <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
                 <span data-i18n="langLabel">中文</span>
               </button>
               <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme">
-                <svg id="theme-icon-sun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg id="theme-icon-sun" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
                 </svg>
-                <svg id="theme-icon-moon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg id="theme-icon-moon" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
                 </svg>
                 <span class="topbar-theme-label" data-i18n="themeBtnLabel">Theme</span>
@@ -221,6 +251,284 @@
           <button id="broadcast-stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="broadcastStopAll">Stop All</button>
         </div>
         <div id="concurrent-grid" class="concurrent-grid"></div>
+      </section>
+
+      <section id="monitor-view" class="monitor-view hidden" aria-label="Engine Telemetry Monitor">
+        <div class="mon-scroll">
+          <div class="mon-container">
+            <div class="mon-header-strip">
+              <div class="mon-header-left">
+                <span id="mon-model-id" class="mon-model-title mono">--</span>
+                <span id="mon-model-backend" class="badge mono">--</span>
+                <span id="mon-model-kv" class="badge mono">--</span>
+                <span id="mon-model-addr" class="badge mono">--</span>
+              </div>
+              <div class="mon-header-right">
+                <span id="mon-uptime" class="muted mono">--</span>
+                <button id="mon-raw-health-btn" class="btn btn-xs" type="button" data-i18n="monRawHealthBtn" data-i18n-title="monRawHealthTitle">Raw /health</button>
+              </div>
+            </div>
+
+            <div id="mon-fallback-banner" class="mon-fallback-banner hidden" data-i18n="monFallbackBanner">
+              Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.
+            </div>
+
+            <div class="mon-card mon-state-strip" id="mon-state-strip">
+              <div class="mon-state-top">
+                <div class="mon-state-left">
+                  <span class="mon-section-label" data-i18n="monStateTitle">Model state</span>
+                  <div class="mon-state-pills" id="mon-state-pills">
+                    <span class="mon-state-pill" data-state="idle"><span class="mon-dot"></span><span data-i18n="monStateIdle">Idle</span></span>
+                    <span class="mon-state-pill" data-state="reading"><span class="mon-dot"></span><span data-i18n="monStateReading">Reading</span></span>
+                    <span class="mon-state-pill" data-state="generating"><span class="mon-dot"></span><span data-i18n="monStateGenerating">Generating</span></span>
+                    <span class="mon-state-pill" data-state="queued"><span class="mon-dot"></span><span data-i18n="monStateQueued">Queued</span></span>
+                    <span class="mon-state-pill" data-state="error"><span class="mon-dot"></span><span data-i18n="monStateError">Error</span></span>
+                  </div>
+                </div>
+                <span id="mon-state-error-msg" class="mon-state-err mono hidden"></span>
+              </div>
+              <div class="mon-state-mid">
+                <span id="mon-phase-label" class="mon-phase-label" data-i18n="monPhaseIdle">Idle</span>
+                <span id="mon-phase-metrics" class="mon-phase-metrics mono">--</span>
+              </div>
+              <div class="mon-progress-track">
+                <div id="mon-progress-bar" class="mon-progress-bar" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div class="mon-kpi-grid">
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>
+                  </svg>
+                  <span data-i18n="monKpiSpeed">Speed</span>
+                </div>
+                <div class="mon-kpi-dual">
+                  <div class="mon-kpi-col">
+                    <div class="mon-kpi-val mono"><span id="mon-speed-decode">--</span><span class="mon-kpi-unit"> t/s</span></div>
+                    <div class="mon-kpi-sub" id="mon-speed-decode-sub" data-i18n="monDecodeNow">Decode now</div>
+                  </div>
+                  <div class="mon-kpi-col">
+                    <div class="mon-kpi-val mon-kpi-val-sec mono"><span id="mon-speed-prefill">--</span><span class="mon-kpi-unit"> t/s</span></div>
+                    <div class="mon-kpi-sub" data-i18n="monPrefillLbl">Prefill</div>
+                  </div>
+                </div>
+                <svg id="mon-spark-speed" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
+                  </svg>
+                  <span data-i18n="monKpiGpuLoad">GPU load</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-gpu-load">--</span><span class="mon-kpi-unit"> %</span></div>
+                <div class="mon-kpi-sub mono" id="mon-gpu-name">--</div>
+                <svg id="mon-spark-gpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+                  </svg>
+                  <span data-i18n="monKpiVram">VRAM</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-vram-used">--</span><span class="mon-kpi-unit" id="mon-vram-total"> / -- GB</span></div>
+                <div class="mon-kpi-sub mono" id="mon-vram-sub">--</div>
+                <svg id="mon-spark-vram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/>
+                  </svg>
+                  <span data-i18n="monKpiCpu">CPU</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-cpu-pct">--</span><span class="mon-kpi-unit"> %</span></div>
+                <div class="mon-kpi-sub mono" id="mon-cpu-sub">--</div>
+                <svg id="mon-spark-cpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/>
+                  </svg>
+                  <span data-i18n="monKpiRam">System RAM</span>
+                  <span id="mon-ple-badge" class="mon-mini-badge mon-badge-sky hidden">PLE RAM</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-ram-used">--</span><span class="mon-kpi-unit" id="mon-ram-total"> / -- GB</span></div>
+                <div class="mon-kpi-sub mono" id="mon-ram-sub">--</div>
+                <svg id="mon-spark-ram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="15" x2="17" y2="15"/>
+                  </svg>
+                  <span data-i18n="monKpiDisk">Disk I/O</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-disk-read">--</span><span class="mon-kpi-unit"> MB/s</span></div>
+                <div class="mon-kpi-sub mono" id="mon-disk-write">--</div>
+                <svg id="mon-spark-disk" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/>
+                  </svg>
+                  <span id="mon-experts-title" data-i18n="monKpiExperts">MoE experts</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-experts-val">--</span><span class="mon-kpi-unit" id="mon-experts-pct"></span></div>
+                <div class="mon-kpi-sub mono" id="mon-experts-sub">--</div>
+                <div class="mon-mini-bar-wrap">
+                  <div class="mon-mini-bar-track">
+                    <div id="mon-experts-bar-vram" class="mon-mini-bar-fill is-emerald" style="width:0%"></div>
+                    <div id="mon-experts-bar-ram" class="mon-mini-bar-fill is-amber" style="width:0%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mon-card mon-kpi-card">
+                <div class="mon-kpi-head">
+                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                  </svg>
+                  <span data-i18n="monKpiPrefixMtp">Prefix cache &amp; MTP</span>
+                </div>
+                <div class="mon-kpi-val mono"><span id="mon-prefix-reused">--</span><span class="mon-kpi-unit" id="mon-prefix-unit"> tok</span></div>
+                <div class="mon-kpi-sub-row">
+                  <span class="mon-kpi-sub mono" id="mon-prefix-hits">--</span>
+                  <span id="mon-mtp-badge" class="mon-mini-badge mono">--</span>
+                </div>
+                <div class="mon-kpi-sub mono" id="mon-mtp-detail"></div>
+              </div>
+            </div>
+
+            <div class="mon-mid-grid">
+              <div class="mon-card mon-context-card">
+                <div class="mon-card-head">
+                  <h3 data-i18n="monContextFill">Context fill</h3>
+                  <span id="mon-ctx-ratio-badge" class="muted mono">--</span>
+                </div>
+                <div class="mon-ring-wrap">
+                  <svg class="mon-ring-svg" viewBox="0 0 140 140" aria-hidden="true">
+                    <circle class="mon-ring-track" cx="70" cy="70" r="54"></circle>
+                    <circle id="mon-ring-fill" class="mon-ring-fill" cx="70" cy="70" r="54" stroke-dasharray="339.292" stroke-dashoffset="339.292"></circle>
+                  </svg>
+                  <div class="mon-ring-center">
+                    <div id="mon-ring-pct" class="mon-ring-pct mono">0%</div>
+                    <div id="mon-ring-sub" class="mon-ring-sub mono">0 / 0</div>
+                  </div>
+                </div>
+                <div class="mon-res-bars" id="mon-res-bars">
+                  <div class="mon-res-row hidden" id="mon-res-experts-row">
+                    <div class="mon-res-meta">
+                      <span data-i18n="monBarExpertsVram">Experts in VRAM</span>
+                      <span id="mon-res-experts-val" class="mono">--</span>
+                    </div>
+                    <div class="mon-res-track"><div id="mon-res-experts-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                  </div>
+                  <div class="mon-res-row">
+                    <div class="mon-res-meta">
+                      <span data-i18n="monBarVramUsage">VRAM usage</span>
+                      <span id="mon-res-vram-val" class="mono">--</span>
+                    </div>
+                    <div class="mon-res-track"><div id="mon-res-vram-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                  </div>
+                  <div class="mon-res-row">
+                    <div class="mon-res-meta">
+                      <span data-i18n="monBarSystemRam">System RAM</span>
+                      <span id="mon-res-ram-val" class="mono">--</span>
+                    </div>
+                    <div class="mon-res-track"><div id="mon-res-ram-fill" class="mon-res-fill is-sky" style="width:0%"></div></div>
+                  </div>
+                  <div class="mon-res-row">
+                    <div class="mon-res-meta">
+                      <span data-i18n="monBarCpuLoad">CPU load</span>
+                      <span id="mon-res-cpu-val" class="mono">--</span>
+                    </div>
+                    <div class="mon-res-track"><div id="mon-res-cpu-fill" class="mon-res-fill is-amber" style="width:0%"></div></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mon-mid-right">
+                <div class="mon-card mon-hex-card hidden" id="mon-hex-card">
+                  <div class="mon-hex-head">
+                    <span class="mon-section-label" data-i18n="monHexTitle">EXPERTS</span>
+                    <div class="mon-hex-legends">
+                      <div class="mon-hex-legend-item">
+                        <span class="mon-hex-swatch is-vram"></span>
+                        <span class="muted" data-i18n="monHexVramLegend">VRAM resident</span>
+                        <strong id="mon-hex-vram-pct" class="mono">--%</strong>
+                      </div>
+                      <div class="mon-hex-legend-item">
+                        <span class="mon-hex-swatch is-ram"></span>
+                        <span class="muted" data-i18n="monHexRamLegend">Host RAM · CPU</span>
+                        <strong id="mon-hex-ram-pct" class="mono">--%</strong>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="mon-hex-canvas-wrap">
+                    <canvas id="mon-hex-canvas" aria-label="MoE Expert Residency Grid"></canvas>
+                  </div>
+                  <div class="mon-hex-foot">
+                    <span id="mon-hex-caption" class="muted mono">--</span>
+                    <span id="mon-hex-hit-rate" class="muted mono"></span>
+                  </div>
+                </div>
+
+                <div class="mon-card mon-slots-card">
+                  <div class="mon-card-head">
+                    <h3 data-i18n="monSlotsTitle">Slots</h3>
+                    <span id="mon-slots-summary" class="badge mono">0/0</span>
+                  </div>
+                  <div id="mon-slots-grid" class="mon-slots-grid"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="mon-card mon-recent-card">
+              <div class="mon-card-head">
+                <h3 data-i18n="monRecentTitle">Recent requests</h3>
+                <button id="mon-recent-toggle" class="btn btn-xs hidden" type="button">Show all (0)</button>
+              </div>
+              <div class="mon-table-wrap">
+                <table class="mon-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="monColTime">TIME</th>
+                      <th data-i18n="monColStatus">STATUS</th>
+                      <th class="num" data-i18n="monColPrompt">PROMPT</th>
+                      <th class="num" data-i18n="monColReused">REUSED</th>
+                      <th class="num" data-i18n="monColOutput">OUTPUT</th>
+                      <th class="num" data-i18n="monColPrefill">PREFILL</th>
+                      <th class="num" data-i18n="monColDecodeTps">DECODE TOK/S</th>
+                      <th class="num" data-i18n="monColDuration">DURATION</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mon-recent-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button id="mon-log-ticker" class="mon-log-ticker" type="button" data-i18n-title="monTickerOpenLogsTitle">
+          <div class="mon-ticker-left">
+            <span id="mon-ticker-ts" class="mon-ticker-ts mono">--:--:--</span>
+            <span id="mon-ticker-src" class="mon-ticker-src mono">server</span>
+            <span id="mon-ticker-msg" class="mon-ticker-msg mono" data-i18n="monTickerEmpty">Waiting for server logs...</span>
+          </div>
+          <span id="mon-ticker-stats" class="mon-ticker-stats mono">--</span>
+        </button>
       </section>
     </main>
 

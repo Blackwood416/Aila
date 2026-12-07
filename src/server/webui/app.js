@@ -67,12 +67,14 @@
     paneEditIndex: new Map(), // paneIdx -> msgIdx
     searchQuery: '',
     apiTab: 'curl',
+    workspace: 'chat', // 'chat' | 'monitor'
     viewMode: 'single', // 'single' | 'grid'
     gridCount: 2,
     sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
     healthTimer: null,
     lastHealth: null,
+    lastTelemetry: null,
     healthReachable: false,
     modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
     pendingImages: [], // [{ dataUrl, name }]
@@ -245,11 +247,14 @@
   }
 
   function applyTheme(theme) {
-    const th = theme === 'dark' ? 'dark' : 'light';
+    const th = theme === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', th);
     $('theme-icon-sun').classList.toggle('hidden', th === 'light');
     $('theme-icon-moon').classList.toggle('hidden', th === 'dark');
     try { localStorage.setItem(STORAGE_THEME, th); } catch { /* ignore */ }
+    if (window.AilaMonitor && typeof window.AilaMonitor.onThemeChange === 'function') {
+      window.AilaMonitor.onThemeChange();
+    }
   }
 
   function initTheme() {
@@ -258,8 +263,7 @@
     if (saved === 'light' || saved === 'dark') {
       applyTheme(saved);
     } else {
-      const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-      applyTheme(dark ? 'dark' : 'light');
+      applyTheme('dark');
     }
   }
 
@@ -1235,11 +1239,32 @@
   }
 
   function renderViewToggle() {
+    const isMonitor = state.workspace === 'monitor';
     const isGrid = state.viewMode === 'grid';
-    $('single-view').classList.toggle('hidden', isGrid);
-    $('concurrent-view').classList.toggle('hidden', !isGrid);
+    const appEl = $('app');
+    if (appEl) appEl.classList.toggle('is-monitor-mode', isMonitor);
+    if ($('monitor-view')) $('monitor-view').classList.toggle('hidden', !isMonitor);
+    $('single-view').classList.toggle('hidden', isMonitor || isGrid);
+    $('concurrent-view').classList.toggle('hidden', isMonitor || !isGrid);
     $('view-mode-btn').classList.toggle('btn-active', isGrid);
     $('view-mode-label').textContent = t(isGrid ? 'viewSingle' : 'viewConcurrent');
+    if ($('nav-chat-btn')) $('nav-chat-btn').classList.toggle('is-active', !isMonitor);
+    if ($('nav-monitor-btn')) $('nav-monitor-btn').classList.toggle('is-active', isMonitor);
+  }
+
+  function setWorkspace(ws) {
+    const next = ws === 'monitor' ? 'monitor' : 'chat';
+    state.workspace = next;
+    renderViewToggle();
+    if (next === 'chat') {
+      if (state.viewMode === 'grid') renderConcurrentGrid();
+      else renderSingleMessages(true);
+    } else {
+      $('backdrop').classList.add('hidden');
+    }
+    if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
+      window.AilaMonitor.setActive(next === 'monitor');
+    }
   }
 
   function renderAll() {
@@ -1464,6 +1489,9 @@
     renderComposerState();
     updateModelUi();
     scheduleHealthPoll();
+    if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
+      window.AilaMonitor.onStreamingChange();
+    }
     setTimeout(() => refreshHealth(), 150);
 
     streamCtx.liveTimer = setInterval(() => {
@@ -1603,6 +1631,9 @@
       updateModelUi();
       scheduleHealthPoll();
       refreshHealth();
+      if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
+        window.AilaMonitor.onStreamingChange();
+      }
     }
   }
 
@@ -1975,26 +2006,54 @@
 
   function updateHealthPillDisplay() {
     const pill = $('health-pill');
+    const textEl = $('health-pill-text');
     const h = state.lastHealth;
+    const tel = state.lastTelemetry;
+    pill.classList.remove('ok', 'err', 'is-generating', 'is-reading', 'is-queued');
+
     if (!state.healthReachable || !h) {
-      pill.classList.remove('ok');
       pill.classList.add('err');
-      $('health-pill-text').textContent = state.lastHealth === null && state.server.status === 'connecting'
+      textEl.textContent = state.lastHealth === null && state.server.status === 'connecting'
         ? t('healthConnecting')
         : t('healthOffline');
     } else if (h.status === 'initializing' || h.initializing === true) {
-      pill.classList.remove('ok');
-      pill.classList.remove('err');
-      $('health-pill-text').textContent = translateStatus('initializing');
+      textEl.textContent = translateStatus('initializing');
+    } else if (h.status !== 'ok') {
+      pill.classList.add('err');
+      textEl.textContent = translateStatus(h.status);
+    } else if (tel && tel.state) {
+      const ms = String(tel.state.model_state || 'idle').toLowerCase();
+      const spd = tel.speed || {};
+      if (ms === 'generating') {
+        pill.classList.add('ok', 'is-generating');
+        const tps = Number(spd.decode_tok_per_s || spd.last_decode_tok_per_s || 0);
+        textEl.textContent = tps > 0
+          ? t('monPillGeneratingFmt', { tps: tps.toFixed(1) })
+          : t('monStateGenerating');
+      } else if (ms === 'reading') {
+        pill.classList.add('is-reading');
+        textEl.textContent = t('monPillReading');
+      } else if (ms === 'queued') {
+        pill.classList.add('is-queued');
+        textEl.textContent = t('monPillQueuedFmt', { n: Number(tel.state.queued_requests) || 1 });
+      } else if (ms === 'error') {
+        pill.classList.add('err');
+        textEl.textContent = t('monPillError');
+      } else {
+        pill.classList.add('ok');
+        textEl.textContent = t('monPillReadyIdle');
+      }
     } else {
       const ok = h.status === 'ok';
       pill.classList.toggle('ok', ok);
       pill.classList.toggle('err', !ok);
-      $('health-pill-text').textContent = t('healthActiveFmt', {
-        status: translateStatus(h.status),
-        active: h.active_requests ?? 0,
-        max: state.server.maxSessions,
-      });
+      textEl.textContent = (h.active_requests > 0)
+        ? t('healthActiveFmt', {
+            status: translateStatus(h.status),
+            active: h.active_requests ?? 0,
+            max: state.server.maxSessions,
+          })
+        : t('monPillReadyIdle');
     }
     const pending = Boolean(state.server.restartPending);
     $('health-restart-tag').classList.toggle('hidden', !pending);
@@ -2860,6 +2919,7 @@
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/speech</span><span class="muted">' + esc(t('apiEpTtsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/vision/detections</span><span class="muted">' + esc(t('apiEpYoloDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET / POST</span><span class="api-ep-path">/api/config</span><span class="muted">' + esc(t('apiEpConfigDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/api/telemetry</span><span class="muted">' + esc(t('apiEpTelemetryDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/api/logs</span><span class="muted">' + esc(t('apiEpLogsDesc')) + '</span></div>' +
       '</div>' +
       '</section>';
@@ -3091,6 +3151,9 @@
       renderApiModal();
     }
     if (window.AilaExtras) window.AilaExtras.onLangChange();
+    if (window.AilaMonitor && typeof window.AilaMonitor.onLangChange === 'function') {
+      window.AilaMonitor.onLangChange();
+    }
   }
 
   function bindEvents() {
@@ -3147,7 +3210,7 @@
       }
     });
     window.addEventListener('resize', () => {
-      if (window.innerWidth >= 1180) closeTopbarMoreMenu();
+      if (window.innerWidth >= 1260) closeTopbarMoreMenu();
       updateBackdrop();
     });
 
@@ -3503,7 +3566,14 @@
       updateModelUi();
     });
 
-    $('health-pill').addEventListener('click', () => openHealthModal(true));
+    if ($('nav-chat-btn')) {
+      $('nav-chat-btn').addEventListener('click', () => setWorkspace('chat'));
+    }
+    if ($('nav-monitor-btn')) {
+      $('nav-monitor-btn').addEventListener('click', () => setWorkspace('monitor'));
+    }
+
+    $('health-pill').addEventListener('click', () => setWorkspace('monitor'));
     $('health-close-btn').addEventListener('click', () => openHealthModal(false));
     $('health-refresh-btn').addEventListener('click', refreshHealth);
     $('health-modal').addEventListener('click', (e) => {
@@ -3609,6 +3679,9 @@
       if (!$('api-modal').classList.contains('hidden')) renderApiModal();
       if (window.AilaExtras && $('logs-modal') && !$('logs-modal').classList.contains('hidden')) {
         window.AilaExtras.openLogsModal(true);
+      }
+      if (window.AilaMonitor && typeof window.AilaMonitor.onAuthUpdated === 'function') {
+        window.AilaMonitor.onAuthUpdated();
       }
     };
     if ($('auth-save-btn')) $('auth-save-btn').addEventListener('click', submitAuthKey);
@@ -3736,6 +3809,22 @@
     }
     updateModelUi();
     scheduleHealthPoll();
+    if (window.AilaMonitor && typeof window.AilaMonitor.init === 'function') {
+      window.AilaMonitor.init({
+        onTelemetryUpdate(data) {
+          state.lastTelemetry = data;
+          updateHealthPillDisplay();
+        },
+        openLogsModal(open) {
+          if (window.AilaExtras && typeof window.AilaExtras.openLogsModal === 'function') {
+            window.AilaExtras.openLogsModal(open);
+          }
+        },
+        openHealthModal,
+        getLastHealth: () => state.lastHealth,
+        isStreaming: anyStreaming,
+      });
+    }
     if (state.viewMode === 'grid') renderConcurrentGrid();
   }
 

@@ -23,6 +23,7 @@ aila_encode_asset("app.css" "kAppCssBytes" app_css_decl)
 aila_encode_asset("i18n.js" "kI18nJsBytes" i18n_js_decl)
 aila_encode_asset("markdown.js" "kMarkdownJsBytes" markdown_js_decl)
 aila_encode_asset("extras.js" "kExtrasJsBytes" extras_js_decl)
+aila_encode_asset("monitor.js" "kMonitorJsBytes" monitor_js_decl)
 aila_encode_asset("app.js" "kAppJsBytes" app_js_decl)
 
 file(WRITE "${OUTPUT_DIR}/WebUiAssets.hpp"
@@ -53,6 +54,7 @@ ${app_css_decl}
 ${i18n_js_decl}
 ${markdown_js_decl}
 ${extras_js_decl}
+${monitor_js_decl}
 ${app_js_decl}
 } // namespace
 
@@ -72,6 +74,9 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     static const WebUiAsset kExtrasJs{
         \"application/javascript; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kExtrasJsBytes), sizeof(kExtrasJsBytes))};
+    static const WebUiAsset kMonitorJs{
+        \"application/javascript; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kMonitorJsBytes), sizeof(kMonitorJsBytes))};
     static const WebUiAsset kAppJs{
         \"application/javascript; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kAppJsBytes), sizeof(kAppJsBytes))};
@@ -81,6 +86,7 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     if (path == \"/i18n.js\") return &kI18nJs;
     if (path == \"/markdown.js\") return &kMarkdownJs;
     if (path == \"/extras.js\") return &kExtrasJs;
+    if (path == \"/monitor.js\") return &kMonitorJs;
     if (path == \"/app.js\") return &kAppJs;
     return nullptr;
 }

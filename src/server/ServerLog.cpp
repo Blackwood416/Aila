@@ -220,31 +220,45 @@ void ServerLog::Log(aila::LogLevel level, std::string_view source, std::string_v
     formatted.append(cleanMsg);
     formatted.push_back('\n');
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (static_cast<int>(level) < static_cast<int>(minLevel_)) {
-        return;
-    }
+    ServerLogEntry observedCopy;
+    Observer observerCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<int>(level) < static_cast<int>(minLevel_)) {
+            return;
+        }
 
-    ServerLogEntry entry;
-    entry.seq = nextSeq_++;
-    entry.timestamp = ts;
-    entry.level = levelLower;
-    entry.source = cleanSrc;
-    entry.message = cleanMsg;
-    entry.numericLevel = static_cast<int>(level);
+        ServerLogEntry entry;
+        entry.seq = nextSeq_++;
+        entry.timestamp = ts;
+        entry.level = levelLower;
+        entry.source = cleanSrc;
+        entry.message = cleanMsg;
+        entry.numericLevel = static_cast<int>(level);
 
-    if (entries_.size() >= maxEntries_) {
-        entries_.pop_front();
-    }
-    entries_.push_back(std::move(entry));
+        if (observer_) {
+            observedCopy = entry;
+            observerCopy = observer_;
+        }
 
-    if (stderrEnabled_) {
-        std::cerr.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
-        std::cerr.flush();
+        if (entries_.size() >= maxEntries_) {
+            entries_.pop_front();
+        }
+        entries_.push_back(std::move(entry));
+
+        if (stderrEnabled_) {
+            std::cerr.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+            std::cerr.flush();
+        }
+        if (file_.is_open()) {
+            file_.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+            file_.flush();
+        }
     }
-    if (file_.is_open()) {
-        file_.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
-        file_.flush();
+    if (observerCopy) {
+        try {
+            observerCopy(observedCopy);
+        } catch (...) {}
     }
 }
 
@@ -299,6 +313,17 @@ Json::Value ServerLog::QueryJson(uint64_t sinceSeq,
 void ServerLog::Clear() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
+}
+
+void ServerLog::SetObserver(Observer observer) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    observer_ = std::move(observer);
+}
+
+std::optional<ServerLogEntry> ServerLog::LatestEntry() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (entries_.empty()) return std::nullopt;
+    return entries_.back();
 }
 
 ServerLog& DefaultServerLog() {

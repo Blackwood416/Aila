@@ -189,7 +189,8 @@
       setTimeout(() => { if (toast.parentNode) toast.remove(); }, 200);
     };
     toast.addEventListener('click', dismiss);
-    requestAnimationFrame(() => toast.classList.add('is-visible'));
+    void toast.offsetWidth;
+    toast.classList.add('is-visible');
     const ms = Math.max(800, Number(durationMs) || 2400);
     setTimeout(dismiss, ms);
   }
