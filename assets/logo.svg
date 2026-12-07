@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Aila Logo">
+  <title>Aila</title>
+  <defs>
+    <!-- Spacious octagonal prism shield silhouette -->
+    <polygon id="shield" points="110,34 402,34 478,110 478,402 402,478 110,478 34,402 34,110"/>
+
+    <!-- Bipolar split clip regions along diagonal through (256, 322), slope -0.44 -->
+    <clipPath id="clip-dark">
+      <polygon points="-20,-20 532,-20 532,200.56 -20,443.44"/>
+    </clipPath>
+    <clipPath id="clip-light">
+      <polygon points="-20,443.44 532,200.56 532,532 -20,532"/>
+    </clipPath>
+    <clipPath id="clip-shield">
+      <use href="#shield"/>
+    </clipPath>
+
+    <!-- Core razor-geometric 'A' with a clean, unified stylized 'X' (Xe architecture) inside -->
+    <g id="aila-mark">
+      <!-- Outer razor-apex 'A' with generous breathing room from the shield border -->
+      <path d="M 256 94
+               L 398 404
+               L 352 404
+               L 256 194
+               L 160 404
+               L 114 404 Z"/>
+
+      <!-- Clean stylized 'X' (Xe): unified tapered blades with subtle sweeping curve, zero clutter -->
+      <!-- Primary slash (top-left to bottom-right): straight tapered wedge -->
+      <path d="M 226 284
+               L 246 284
+               L 324 396
+               L 292 396 Z"/>
+      <!-- Secondary counter-blade (bottom-left to top-right): crisp sweeping arc blade -->
+      <path d="M 266 284
+               L 286 284
+               Q 262 340 220 396
+               L 188 396
+               Q 236 336 266 284 Z"/>
+    </g>
+
+    <!-- Precision matrix/speed slices confined strictly to the A's outer right leg -->
+    <mask id="matrix-slice-mask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <g stroke="#000000" stroke-linecap="butt">
+        <line x1="316" y1="332" x2="386" y2="301.2" stroke-width="6"/>
+        <line x1="328" y1="356" x2="398" y2="325.2" stroke-width="4.5"/>
+        <line x1="339" y1="378" x2="409" y2="347.2" stroke-width="3"/>
+      </g>
+    </mask>
+  </defs>
+
+  <!-- ===================================================================== -->
+  <!-- UPPER-LEFT DARK HEMISPHERE (sheared upward-right along the rift axis) -->
+  <!-- ===================================================================== -->
+  <g transform="translate(5.5, -2.42)">
+    <g clip-path="url(#clip-dark)">
+      <!-- Pure-black shield fill -->
+      <use href="#shield" fill="#000000"/>
+
+      <!-- Inner technical corner accents (white on black) -->
+      <g clip-path="url(#clip-shield)">
+        <g stroke="#FFFFFF" stroke-width="3" fill="none">
+          <polyline points="56,128 56,112 112,56 128,56"/>
+          <line x1="64" y1="176" x2="86" y2="176"/>
+          <line x1="75" y1="165" x2="75" y2="187"/>
+        </g>
+        <g fill="#FFFFFF">
+          <polygon points="150,54 190,54 182,62 142,62"/>
+          <polygon points="198,54 214,54 206,62 190,62"/>
+        </g>
+      </g>
+
+      <!-- Solid pure-white razor 'A' + upper 'X' -->
+      <use href="#aila-mark" fill="#FFFFFF"/>
+
+      <!-- Crisp white shield outline -->
+      <use href="#shield" fill="none" stroke="#FFFFFF" stroke-width="5"/>
+    </g>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- LOWER-RIGHT LIGHT HEMISPHERE (sheared downward-left along rift axis)   -->
+  <!-- ====================================================================== -->
+  <g transform="translate(-5.5, 2.42)">
+    <g clip-path="url(#clip-light)">
+      <!-- Pure-white shield fill -->
+      <use href="#shield" fill="#FFFFFF"/>
+
+      <!-- Inner technical corner accents (black on white) -->
+      <g clip-path="url(#clip-shield)">
+        <g stroke="#000000" stroke-width="3" fill="none">
+          <polyline points="456,384 456,400 400,456 384,456"/>
+          <line x1="426" y1="336" x2="448" y2="336"/>
+          <line x1="437" y1="325" x2="437" y2="347"/>
+        </g>
+        <g fill="#000000">
+          <polygon points="362,458 322,458 330,450 370,450"/>
+          <polygon points="314,458 298,458 306,450 322,450"/>
+        </g>
+      </g>
+
+      <!-- Matrix-sliced pure-black 'A' + lower 'X' -->
+      <g mask="url(#matrix-slice-mask)">
+        <use href="#aila-mark" fill="#000000"/>
+      </g>
+
+      <!-- Crisp black shield outline -->
+      <use href="#shield" fill="none" stroke="#000000" stroke-width="5"/>
+    </g>
+  </g>
+</svg>

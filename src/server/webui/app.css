@@ -122,6 +122,7 @@ html, body {
 }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
 .brand svg, .topbar-brand svg { color: var(--sem-emerald); }
+.brand-logo { width: 24px; height: 24px; display: block; flex-shrink: 0; border-radius: 4px; }
 .sidebar-search {
   padding: 8px 10px 6px;
   display: flex;

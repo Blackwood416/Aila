@@ -1,0 +1,228 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="Aila — An inference engine leveraging Arc graphics">
+  <title>Aila — An inference engine leveraging Arc graphics</title>
+  <defs>
+    <!-- Banner chamfered octagonal frame -->
+    <polygon id="banner-frame" points="58,16 1222,16 1264,58 1264,302 1222,344 58,344 16,302 16,58"/>
+
+    <!-- Main banner bipolar split along diagonal through (928, 180), slope -0.88 -->
+    <!-- y=-20 -> x=1155.3, y=380 -> x=700.7 -->
+    <clipPath id="banner-clip-dark">
+      <polygon points="-20,-20 1155.3,-20 700.7,380 -20,380"/>
+    </clipPath>
+    <clipPath id="banner-clip-light">
+      <polygon points="1155.3,-20 1300,-20 1300,380 700.7,380"/>
+    </clipPath>
+    <clipPath id="banner-clip-frame">
+      <use href="#banner-frame"/>
+    </clipPath>
+
+    <!-- ================================================================ -->
+    <!-- EMBEDDED AILA LOGO (exact geometry from assets/logo.svg v8)      -->
+    <!-- ================================================================ -->
+    <polygon id="logo-shield" points="110,34 402,34 478,110 478,402 402,478 110,478 34,402 34,110"/>
+    <clipPath id="logo-clip-dark">
+      <polygon points="-20,-20 532,-20 532,200.56 -20,443.44"/>
+    </clipPath>
+    <clipPath id="logo-clip-light">
+      <polygon points="-20,443.44 532,200.56 532,532 -20,532"/>
+    </clipPath>
+    <clipPath id="logo-clip-shield">
+      <use href="#logo-shield"/>
+    </clipPath>
+    <g id="logo-mark">
+      <path d="M 256 94 L 398 404 L 352 404 L 256 194 L 160 404 L 114 404 Z"/>
+      <path d="M 226 284 L 246 284 L 324 396 L 292 396 Z"/>
+      <path d="M 266 284 L 286 284 Q 262 340 220 396 L 188 396 Q 236 336 266 284 Z"/>
+    </g>
+    <mask id="logo-slice-mask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <g stroke="#000000" stroke-linecap="butt">
+        <line x1="316" y1="332" x2="386" y2="301.2" stroke-width="6"/>
+        <line x1="328" y1="356" x2="398" y2="325.2" stroke-width="4.5"/>
+        <line x1="339" y1="378" x2="409" y2="347.2" stroke-width="3"/>
+      </g>
+    </mask>
+
+    <!-- ================================================================ -->
+    <!-- CUSTOM RAZOR-GEOMETRIC WORDMARK 'AILA' (optically kerned paths)  -->
+    <!-- Height: 112px (y = 92..204), x = 368..804                        -->
+    <!-- ================================================================ -->
+    <g id="wordmark-aila">
+      <!-- 'A' (x = 368..486, center 427) -->
+      <path d="M 427 92 L 486 204 L 460 204 L 427 140 L 394 204 L 368 204 Z"/>
+      <polygon points="410,172 444,172 451,188 403,188"/>
+
+      <!-- 'I' (x = 516..542, visual gap 30px) -->
+      <path d="M 516 106 L 530 92 L 542 92 L 542 204 L 516 204 Z"/>
+
+      <!-- 'L' (x = 576..670, visual gap 34px) -->
+      <path d="M 576 106 L 590 92 L 602 92 L 602 180 L 670 180 L 656 204 L 576 204 Z"/>
+
+      <!-- 'A' (x = 686..804, optically kerned 16px from L foot, center 745) -->
+      <path d="M 745 92 L 804 204 L 778 204 L 745 140 L 712 204 L 686 204 Z"/>
+      <polygon points="728,172 762,172 769,188 721,188"/>
+    </g>
+  </defs>
+
+  <!-- ====================================================================== -->
+  <!-- LEFT DARK HEMISPHERE (sheared downward-left along rift slope -0.88)    -->
+  <!-- ====================================================================== -->
+  <g transform="translate(-3.5, 3.08)">
+    <g clip-path="url(#banner-clip-dark)">
+      <!-- Pure-black banner field -->
+      <use href="#banner-frame" fill="#000000"/>
+
+      <g clip-path="url(#banner-clip-frame)">
+        <!-- Crisp corner technical accents (white on black) -->
+        <g stroke="#FFFFFF" stroke-width="2" fill="none">
+          <polyline points="36,84 36,62 62,36 84,36"/>
+          <polyline points="36,276 36,298 62,324 84,324"/>
+          <!-- Precision crosshair in upper-right dark negative space -->
+          <line x1="992" y1="54" x2="1012" y2="54"/>
+          <line x1="1002" y1="44" x2="1002" y2="64"/>
+        </g>
+        <!-- Top telemetry diagonal bars -->
+        <g fill="#FFFFFF">
+          <polygon points="368,36 420,36 412,42 360,42"/>
+          <polygon points="430,36 452,36 444,42 422,42"/>
+          <polygon points="462,36 472,36 464,42 454,42"/>
+        </g>
+
+        <!-- Embedded Aila Emblem on the left -->
+        <g transform="translate(66, 55) scale(0.488)">
+          <g transform="translate(5.5, -2.42)">
+            <g clip-path="url(#logo-clip-dark)">
+              <use href="#logo-shield" fill="#000000"/>
+              <g clip-path="url(#logo-clip-shield)">
+                <g stroke="#FFFFFF" stroke-width="3" fill="none">
+                  <polyline points="56,128 56,112 112,56 128,56"/>
+                  <line x1="64" y1="176" x2="86" y2="176"/>
+                  <line x1="75" y1="165" x2="75" y2="187"/>
+                </g>
+                <g fill="#FFFFFF">
+                  <polygon points="150,54 190,54 182,62 142,62"/>
+                  <polygon points="198,54 214,54 206,62 190,62"/>
+                </g>
+              </g>
+              <use href="#logo-mark" fill="#FFFFFF"/>
+              <use href="#logo-shield" fill="none" stroke="#FFFFFF" stroke-width="5"/>
+            </g>
+          </g>
+          <g transform="translate(-5.5, 2.42)">
+            <g clip-path="url(#logo-clip-light)">
+              <use href="#logo-shield" fill="#FFFFFF"/>
+              <g clip-path="url(#logo-clip-shield)">
+                <g stroke="#000000" stroke-width="3" fill="none">
+                  <polyline points="456,384 456,400 400,456 384,456"/>
+                  <line x1="426" y1="336" x2="448" y2="336"/>
+                  <line x1="437" y1="325" x2="437" y2="347"/>
+                </g>
+                <g fill="#000000">
+                  <polygon points="362,458 322,458 330,450 370,450"/>
+                  <polygon points="314,458 298,458 306,450 322,450"/>
+                </g>
+              </g>
+              <g mask="url(#logo-slice-mask)">
+                <use href="#logo-mark" fill="#000000"/>
+              </g>
+              <use href="#logo-shield" fill="none" stroke="#000000" stroke-width="5"/>
+            </g>
+          </g>
+        </g>
+
+        <!-- Vertical technical divider rule between emblem and wordmark -->
+        <line x1="338" y1="88" x2="338" y2="274" stroke="#FFFFFF" stroke-width="1.5"/>
+        <rect x="335" y="88" width="6" height="14" fill="#FFFFFF"/>
+        <rect x="335" y="260" width="6" height="14" fill="#FFFFFF"/>
+
+        <!-- Pure-white custom wordmark 'AILA' -->
+        <use href="#wordmark-aila" fill="#FFFFFF"/>
+
+        <!-- Tagline cleanly inside the dark field with generous right margin -->
+        <text x="368" y="242" fill="#FFFFFF" font-family="'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'SFMono-Regular', ui-monospace, monospace" font-size="13" font-weight="600" letter-spacing="1.9">AN INFERENCE ENGINE LEVERAGING ARC GRAPHICS</text>
+
+        <!-- High-contrast technical pill badges -->
+        <g font-family="'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.5">
+          <!-- Solid white badge: Xe / XMX -->
+          <polygon points="368,266 462,266 454,290 368,290" fill="#FFFFFF"/>
+          <text x="380" y="282" fill="#000000">Xe / XMX</text>
+
+          <!-- Outlined badge: SYCL -->
+          <polygon points="476,266 548,266 540,290 468,290" fill="none" stroke="#FFFFFF" stroke-width="1.5"/>
+          <text x="488" y="282" fill="#FFFFFF">SYCL</text>
+
+          <!-- Outlined badge: LEVEL ZERO -->
+          <polygon points="562,266 680,266 672,290 554,290" fill="none" stroke="#FFFFFF" stroke-width="1.5"/>
+          <text x="574" y="282" fill="#FFFFFF">LEVEL ZERO</text>
+
+          <!-- Outlined badge: NF4 -->
+          <polygon points="694,266 746,266 738,290 686,290" fill="none" stroke="#FFFFFF" stroke-width="1.5"/>
+          <text x="703" y="282" fill="#FFFFFF">NF4</text>
+        </g>
+
+        <!-- Bottom-left serial tag -->
+        <text x="102" y="328" fill="#FFFFFF" font-family="'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace" font-size="10.5" letter-spacing="2.4">AILA // GPU INFERENCE RUNTIME</text>
+      </g>
+
+      <!-- Crisp white outline on dark hemisphere -->
+      <use href="#banner-frame" fill="none" stroke="#FFFFFF" stroke-width="4"/>
+    </g>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- RIGHT LIGHT HEMISPHERE (sheared upward-right along rift slope -0.88)   -->
+  <!-- ====================================================================== -->
+  <g transform="translate(3.5, -3.08)">
+    <g clip-path="url(#banner-clip-light)">
+      <!-- Pure-white banner field -->
+      <use href="#banner-frame" fill="#FFFFFF"/>
+
+      <g clip-path="url(#banner-clip-frame)">
+        <!-- Clean architectural corner brackets around the Xe emblem centerpiece (all 4 corners cleanly inside light field) -->
+        <g stroke="#000000" stroke-width="2" fill="none">
+          <!-- Four symmetrical open framing brackets around (1086, 168) -->
+          <polyline points="1014,122 1014,102 1034,102"/>
+          <polyline points="1138,102 1158,102 1158,122"/>
+          <polyline points="1014,214 1014,234 1034,234"/>
+          <polyline points="1138,234 1158,234 1158,214"/>
+
+          <!-- Outer banner corner brackets (black on white) -->
+          <polyline points="1244,84 1244,62 1218,36 1196,36"/>
+          <polyline points="1244,276 1244,298 1218,324 1196,324"/>
+
+          <!-- Precision crosshair -->
+          <line x1="1196" y1="208" x2="1216" y2="208"/>
+          <line x1="1206" y1="198" x2="1206" y2="218"/>
+        </g>
+
+        <!-- Bold solid pure-black Stylized 'X' (Xe architecture echo, matching logo's curved X) -->
+        <g fill="#000000">
+          <!-- Primary straight tapered wedge -->
+          <path d="M 1044 118 L 1068 118 L 1132 218 L 1102 218 Z"/>
+          <!-- Secondary sweeping arc blade -->
+          <path d="M 1102 118 L 1126 118 Q 1094 170 1066 218 L 1036 218 Q 1072 164 1102 118 Z"/>
+
+          <!-- Progressive diagonal matrix speed bars cleanly separated from corner bracket -->
+          <polygon points="1166,112 1222,62.7 1222,74.7 1166,124"/>
+          <polygon points="1184,126 1232,83.8 1232,92.3 1184,134.5"/>
+          <polygon points="1200,138 1238,104.6 1238,110.6 1200,144"/>
+
+          <!-- Opposing parallel speed bars tucked cleanly along lower-left diagonal -->
+          <polygon points="818,322 910,241 910,251 818,332"/>
+          <polygon points="846,322 924,253.4 924,260.4 846,329"/>
+
+          <!-- Bottom-right micro telemetry bars -->
+          <polygon points="1182,318 1128,318 1136,324 1190,324"/>
+          <polygon points="1118,318 1096,318 1104,324 1126,324"/>
+          <polygon points="1086,318 1076,318 1084,324 1094,324"/>
+        </g>
+
+        <!-- Right-side architecture readout with generous clearance below the Xe bracket -->
+        <text x="1190" y="298" text-anchor="end" fill="#000000" font-family="'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="2.2">ARCH // Xe-HPG · DG2</text>
+      </g>
+
+      <!-- Crisp black outline on light hemisphere -->
+      <use href="#banner-frame" fill="none" stroke="#000000" stroke-width="4"/>
+    </g>
+  </g>
+</svg>

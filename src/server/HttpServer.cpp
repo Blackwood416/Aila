@@ -71,7 +71,8 @@ constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
            path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
-           path == "/monitor.js" || path == "/app.js" || path == "/favicon.ico";
+           path == "/monitor.js" || path == "/app.js" ||
+           path == "/logo.svg" || path == "/favicon.svg" || path == "/favicon.ico";
 }
 
 int64_t NowUnixMs() noexcept {
@@ -3546,7 +3547,7 @@ int RunHttpServer(const ServerOptions& options,
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/monitor.js", "/app.js", "/favicon.ico"}) {
+        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/monitor.js", "/app.js", "/logo.svg", "/favicon.svg", "/favicon.ico"}) {
             app.registerHandler(route, serveWebUi, {drogon::Get});
         }
         app.registerHandler("/api/telemetry", [service](const drogon::HttpRequestPtr&, Reply&& reply) {

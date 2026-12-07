@@ -42,6 +42,7 @@ if (-not $SkipBuild) {
     Write-Host ':: Building Worker / CLI / Shared Libraries ::' -ForegroundColor Cyan
     & (Join-Path $repoRoot 'build.ps1') `
         -BuildDir $workerBuildPath `
+        -Profile Release `
         -Config Release `
         -OneApiStack $OneApiStack `
         -OneApiStacksFile $OneApiStacksFile `

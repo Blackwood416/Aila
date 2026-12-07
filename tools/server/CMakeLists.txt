@@ -187,7 +187,8 @@ set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/markdown.js"
     "${AILA_WEBUI_INPUT_DIR}/extras.js"
     "${AILA_WEBUI_INPUT_DIR}/monitor.js"
-    "${AILA_WEBUI_INPUT_DIR}/app.js")
+    "${AILA_WEBUI_INPUT_DIR}/app.js"
+    "${AILA_REPO_ROOT}/assets/logo.svg")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")
 set(AILA_WEBUI_GENERATED_CPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.cpp")
 
@@ -196,6 +197,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}"
         "-DINPUT_DIR=${AILA_WEBUI_INPUT_DIR}"
         "-DOUTPUT_DIR=${AILA_WEBUI_OUTPUT_DIR}"
+        "-DLOGO_PATH=${AILA_REPO_ROOT}/assets/logo.svg"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedWebUi.cmake"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/EmbedWebUi.cmake" ${AILA_WEBUI_ASSETS}
     COMMENT "Embedding offline WebUI assets into AilaServer"
