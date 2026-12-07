@@ -19,7 +19,7 @@
 - **⚡ Aurex ESIMD XMX 与原生 Level Zero 管线** — 零寄存器溢出（`0 B` spill）的 ESIMD XMX（`dpasw`）GEMM/SwiGLU、融合 NF4/W8A16 解码 GEMV、ESIMD XMX QSA/GDN Prefill 算子，以及单次提交的原生 Level Zero 解码图（覆盖 `Qwen3`、`Qwen3.5` 与 `Qwen4Exp` 全栈）。
 - **🧠 262K 超长上下文 MoE Hybrid（`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next`）** — 两级 GPU `AdaptiveCache` + 大页 `HostArena` 异构 CPU/GPU 协同计算、超过 64K 自动切换 INT8 KV（`--kv-type auto`）与 QSA KV 流式卸载、无损投机多 Token 预测（`--mtp`，支持贪心与 `--sample` 拒绝采样）、可选 PLE N-gram 查表卸载至主机内存（`--ple-host-ram`），以及低发热默认 CPU 调度（`--cpu-threads`，默认 `clamp(cores/2, 1, 8)`、`500 µs` 自旋）。
 - **🌐 隔离式 HTTP/SSE 服务（`AilaServer.exe`）与 Obsidian 监控 WebUI** — 纯 MSVC C++17 Drogon 服务（零 GPU/oneAPI DLL 依赖），通过 Win32 命名管道（IPC v2）隔离驱动 `aila_runtime/AilaWorker.exe`。内置 OpenAI 兼容 `/v1/chat/completions`（SSE 流式、思考预算、工具调用、LCP 前缀会话复用、连续批处理解码）、多模态 `/v1/audio/*` 与 `/v1/vision/detections`，以及零 GPU 负担的离线 **Obsidian WebUI**（内置全屏 **Monitor** 面板与 `GET /api/telemetry`：1 Hz 主机侧 DXGI/PDH 采集 GPU 负载、整卡显存、CPU、内存、磁盘吞吐、实时 Decode/Prefill 折线、MoE 专家蜂窝驻留热力图、每槽位上下文进度与请求历史，全程零 `backdrop-filter` 与零 60fps 动画循环）。
-- **🎙️ 全栈多模态能力** — Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、DiffusionGemma-26B-A4B 块扩散（CLI）以及 NMS-free YOLO26 目标检测。
+- **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
 - **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/C_API.md](docs/C_API.md)。
 
 ---
@@ -28,11 +28,11 @@
 
 | 模型 | 架构 | 量化 | 视觉 | 语音 (ASR / TTS) |
 |------|------|------|------|------------------|
-| **Qwen4-35B-A3B** (`qwen4exp_nf4`) | MoE Hybrid（30 GDN + 10 QSA，256E，PLE） | BNB NF4 | ❌ | ❌ |
-| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid（36 GDN + 12 QSA，512E，PLE） | BNB NF4 | ❌ | ❌ |
+| [Qwen4-35B-A3B](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) (`qwen4exp_nf4`) | MoE Hybrid（30 GDN + 10 QSA，256E，PLE） | BNB NF4 | ✅ | ❌ |
+| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid（36 GDN + 12 QSA，512E，PLE） | BNB NF4 | ✅ | ❌ |
 | [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid（GQA + DeltaNet） | BNB NF4, BF16 | ✅ | ❌ |
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense（GQA） | BNB NF4, BF16 | ❌ | ❌ |
-| DiffusionGemma-26B-A4B-it | 块扩散（Gemma 4 + MoE） | BNB NF4 | ✅（CLI） | ❌ |
+| DiffusionGemma-26B-A4B-it | 块扩散（Gemma 4 + MoE） | BNB NF4 | ✅ | ❌ |
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder（Base / CustomVoice / VoiceDesign） | BF16 | ❌ | ✅ TTS |

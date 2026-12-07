@@ -19,7 +19,7 @@
 - **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
 - **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
 - **🌐 Isolated HTTP/SSE Server (`AilaServer.exe`) & Obsidian Monitor WebUI** — Pure MSVC C++17 Drogon server (zero GPU/oneAPI DLL linkage) communicating with `aila_runtime/AilaWorker.exe` over Win32 named pipes (IPC v2). Includes OpenAI-compatible `/v1/chat/completions` (SSE streaming, reasoning budget, tool calling, LCP prefix session reuse, continuous decode batching), multimodal `/v1/audio/*` & `/v1/vision/detections`, and a lightweight offline **Obsidian WebUI** with a dedicated **Monitor** dashboard (`GET /api/telemetry`: 1 Hz host-side DXGI/PDH GPU load, VRAM, CPU, RAM, Disk I/O, live decode/prefill sparklines, MoE residency hex-grid, per-slot context gauges, and request history—zero `backdrop-filter` or GPU compositor overhead).
-- **🎙️ Full Multimodal Suite** — Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion (CLI), and NMS-free YOLO26 detection.
+- **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
 - **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
 
 ---
@@ -28,11 +28,11 @@
 
 | Model | Architecture | Quantization | Vision | Audio (ASR / TTS) |
 |-------|-------------|--------------|--------|-------------------|
-| **Qwen4-35B-A3B** (`qwen4exp_nf4`) | MoE Hybrid (30 GDN + 10 QSA, 256E, PLE) | BNB NF4 | ❌ | ❌ |
-| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (36 GDN + 12 QSA, 512E, PLE) | BNB NF4 | ❌ | ❌ |
+| [Qwen4-35B-A3B](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) (`qwen4exp_nf4`) | MoE Hybrid (30 GDN + 10 QSA, 256E, PLE) | BNB NF4 | ✅ | ❌ |
+| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (36 GDN + 12 QSA, 512E, PLE) | BNB NF4 | ✅ | ❌ |
 | [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid (GQA + DeltaNet) | BNB NF4, BF16 | ✅ | ❌ |
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, BF16 | ❌ | ❌ |
-| DiffusionGemma-26B-A4B-it | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ (CLI) | ❌ |
+| DiffusionGemma-26B-A4B-it | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ | ❌ |
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder (Base / CustomVoice / VoiceDesign) | BF16 | ❌ | ✅ TTS |
