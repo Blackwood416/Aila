@@ -132,7 +132,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     // Distinct cache lines keep the reader and writer polling independent.
     alignas(64) std::atomic<bool> pendingSignal{false};
     alignas(64) std::atomic<bool> doneSignal{false};
-    const int spinUs = std::clamp(aila::env::read_int_raw("AILA_Q4E_CPU_HANDOFF_SPIN_US", 20000), 0, 50000);
+    const int spinUs = std::clamp(aila::env::read_int_raw("AILA_Q4E_CPU_HANDOFF_SPIN_US", 500), 0, 50000);
     Job jobs[2];
     int active_job_idx = 0;
     Result result;
@@ -184,7 +184,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             AILA_LOG_DEBUG("[Q4E CpuTilePool] threads=%d caller_participates=1 claim_tiles=%d bounded_spin_us=%d "
                           "pinned=1 coordinator_core=2 worker_core_begin=3 physical_cores=%d",
                 threads, std::clamp(aila::env::read_int_raw("AILA_Q4E_CPU_POOL_CLAIM", 1), 1, 16),
-                std::clamp(aila::env::read_int_raw("AILA_Q4E_CPU_POOL_SPIN_US", 20000), 0, 100000),
+                ops::cpu::TilePoolSpinMicroseconds(),
                 ops::cpu::PhysicalCoreCount());
         }
         if (spinUs) AILA_LOG_DEBUG("[Q4E CpuHandoffSpin] spin_us=%d mutex_publication=1 bounded_idle=1", spinUs);

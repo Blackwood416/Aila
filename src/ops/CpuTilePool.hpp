@@ -94,7 +94,7 @@ inline int TilePoolWorkerCore(int worker_index, int first_core) {
 
 inline int DefaultTilePoolThreads() {
     const int total = PhysicalCoreCount();
-    return std::clamp(total - 3, 1, 15);
+    return std::clamp(total / 2, 1, 8);
 }
 
 // Single source for the worker count: the pool, the executor job width, and the
@@ -139,7 +139,7 @@ inline bool TilePoolPinningEnabled() {
 
 inline int TilePoolSpinMicroseconds() {
     static const int spin_us = std::clamp(
-        aila::env::read_int_raw("AILA_Q4E_CPU_POOL_SPIN_US", 20000), 0, 100000);
+        aila::env::read_int_raw("AILA_Q4E_CPU_POOL_SPIN_US", 500), 0, 100000);
     return spin_us;
 }
 
@@ -191,7 +191,7 @@ public:
         Complete();
         const int spin_us = TilePoolSpinMicroseconds();
         auto deadline = std::chrono::steady_clock::now() +
-            std::chrono::microseconds(std::max(1000, spin_us));
+            std::chrono::microseconds(std::max(150, spin_us));
         unsigned wait_iter = 0;
         while (remaining_.load(std::memory_order_acquire)) {
             _mm_pause();

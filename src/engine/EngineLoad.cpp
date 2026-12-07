@@ -509,8 +509,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
         }
         if (q4e_warmup_backend && weights_) {
-            std::vector<std::string> keep_prefixes{
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."};
+            std::vector<std::string> keep_prefixes;
+            if (!q4e_warmup_backend->HasResidentPleShards()) {
+                keep_prefixes.emplace_back(
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+            }
             if (mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e_warmup_backend->HasResidentEmbedding()) {
                 keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");

@@ -172,6 +172,14 @@ int main(int argc, char** argv) {
     if (opts.mtp_max_context > 0) {
         set_process_env("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(opts.mtp_max_context));
     }
+    if (opts.cpu_threads > 0) {
+        set_process_env("AILA_Q4E_CPU_THREADS", std::to_string(opts.cpu_threads));
+    }
+    if (opts.ple_host_ram == 1) {
+        set_process_env("AILA_Q4E_PLE_HOST_RAM", "1");
+    } else if (opts.ple_host_ram == 0) {
+        set_process_env("AILA_Q4E_PLE_HOST_RAM", "0");
+    }
 
     // Check GPU device
     CheckDevice();

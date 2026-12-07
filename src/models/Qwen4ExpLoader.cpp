@@ -592,7 +592,7 @@ bool Qwen4ExpBnb4Backend::load(
         std::max(8192, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
     const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
     AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
-    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim)) {
+    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
         return false;
     }
 
@@ -955,6 +955,9 @@ bool Qwen4ExpBnb4Backend::load(
         host_arena_.ResidentExperts(),host_arena_.TotalAllocatedBytes()/double(1ULL<<30),adaptive_cache_.NumGpuSlots());
     if (!host_arena_.LoadFromModelWeights(weights,error_message)) return false;
     load_mark("host_arena.LoadFromModelWeights");
+    if (ple_.maybe_offload_shards_to_host_ram()) {
+        load_mark("ple.offload_shards_to_host_ram");
+    }
     adaptive_cache_.FinishInitialLoad(ctx.queue());
     load_mark("FinishInitialLoad");
     copy_q_=std::make_unique<sycl::queue>(ctx.queue().get_context(),ctx.queue().get_device(),

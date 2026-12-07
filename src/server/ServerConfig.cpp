@@ -1287,6 +1287,10 @@ constexpr CliOptionDef kCliOptions[] = {
      "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
      "Maximum context tracked by MTP, 2..262144 (262144)"},
+    {"--cpu-threads", {}, CliArgKind::Required, "--cpu-threads N",
+     "Qwen4Exp CPU cold-expert thread limit, 1..18 (clamp(cores/2, 1, 8))"},
+    {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
+     "Offload Qwen4Exp PLE N-gram lookup table into host RAM (off)"},
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
@@ -1542,7 +1546,30 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
                     result.cliProvided.mtp = true;
                     continue;
                 }
+                if (name == "--ple-host-ram") {
+                    if (inlineValue == "1" || inlineValue == "on" || inlineValue == "true") {
+                        result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "1";
+                        result.cliProvided.env = true;
+                        continue;
+                    }
+                    if (inlineValue == "0" || inlineValue == "off" || inlineValue == "false") {
+                        result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "0";
+                        result.cliProvided.env = true;
+                        continue;
+                    }
+                    throw std::invalid_argument("Invalid --ple-host-ram (expected on/off or 1/0)");
+                }
                 throw std::invalid_argument("Option " + std::string(name) + " does not accept a value");
+            }
+            if (name == "--ple-host-ram") {
+                result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "1";
+                result.cliProvided.env = true;
+                continue;
+            }
+            if (name == "--no-ple-host-ram") {
+                result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "0";
+                result.cliProvided.env = true;
+                continue;
             }
             (void)TryApplyNoValueCliFlag(name, options, result.cliProvided);
             continue;
@@ -1642,6 +1669,10 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--mtp-max-context") {
             options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
             result.cliProvided.mtpMaxContext = true;
+        } else if (name == "--cpu-threads") {
+            const uint64_t threads = ParseCliUnsigned(value, 1, 18, name);
+            result.cliEnvOverrides["AILA_Q4E_CPU_THREADS"] = std::to_string(threads);
+            result.cliProvided.env = true;
         } else if (name == "--reuse-sessions") {
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
             result.cliProvided.reuseSessions = true;

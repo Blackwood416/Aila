@@ -1397,8 +1397,11 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend), *loaded->weights, mtpCapacity);
         if (qwen4exp && loaded->weights) {
             const auto& q4e = static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend);
-            std::vector<std::string> keep_prefixes{
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."};
+            std::vector<std::string> keep_prefixes;
+            if (!q4e.HasResidentPleShards()) {
+                keep_prefixes.emplace_back(
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+            }
             if (enableMtp) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e.HasResidentEmbedding()) {
                 keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");

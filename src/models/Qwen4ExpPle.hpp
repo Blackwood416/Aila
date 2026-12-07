@@ -121,7 +121,12 @@ public:
               int max_tokens = 2048,
               float eps = 1e-6f,
               std::string* error_message = nullptr,
-              int embed_dim = EMBED_DIM);
+              int embed_dim = EMBED_DIM,
+              bool defer_host_ram_offload = false);
+
+    // Optional host-RAM offload for the N-gram lookup shards (AILA_Q4E_PLE_HOST_RAM=1).
+    // Safe to call after Qwen4ExpHostArena allocation so physical RAM headroom reflects actual free memory.
+    bool maybe_offload_shards_to_host_ram();
 
     // Compute n-gram IDs from token history.
     // token_history: full sequence including initial context tokens [prev_tokens, input_ids]
@@ -264,6 +269,7 @@ public:
         const std::array<int64_t, 16>& offsets);
 
     bool is_initialized() const { return initialized_; }
+    bool has_resident_host_shards() const noexcept { return resident_host_shards_; }
     uint64_t workspace_generation() const noexcept { return workspace_generation_; }
     int embed_dim() const noexcept { return embed_dim_; }
     int head_dim() const noexcept { return head_dim_; }
@@ -335,6 +341,9 @@ private:
 
     std::vector<PleShardRef> shards_;
     int64_t rows_per_shard_ = 0;
+    void* host_shard_arena_ = nullptr;
+    size_t host_shard_arena_bytes_ = 0;
+    bool resident_host_shards_ = false;
 
     Bnb4BitLinear key_proj_;
     Bnb4BitLinear value_proj_;

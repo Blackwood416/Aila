@@ -560,6 +560,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--log-level") return "info";
         if (flag == "--host" || flag == "--cors-origin") return "127.0.0.1";
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
+        if (flag == "--cpu-threads") return "4";
         if (flag == "--default-temperature") return "0.6";
         if (flag == "--max-body-bytes" || flag == "--max-output-bytes" || flag == "--stream-buffer-bytes") return "65536";
         if (flag == "--stream-stall-ms" || flag == "--request-timeout-ms") return "1000";
@@ -580,7 +581,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
             continue;
         }
         if (flag == "--mtp" || flag == "--no-mtp" || flag == "--no-webui" ||
-            flag == "--no-warmup" || flag == "--open") {
+            flag == "--no-warmup" || flag == "--open" ||
+            flag == "--ple-host-ram" || flag == "--no-ple-host-ram") {
             ServerOptions opts;
             (void)ParseServerCliArgs(std::vector<std::string>{flag}, opts);
             continue;

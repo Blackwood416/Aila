@@ -272,7 +272,10 @@ Options:
   --kv-type <type>         KV cache type: auto (default), bf16, or int8
   --kv-quant               Enable KV cache quantization (FP8, E4M3)
   --mtp / --no-mtp         Enable or disable speculative MTP draft decoding (Qwen4Exp)
-  --mtp-max-context <N>    Maximum context tracked by MTP (default: 32768)
+  --mtp-max-context <N>    Maximum context tracked by MTP (default: 262144)
+  --cpu-threads <N>        Qwen4Exp CPU cold-expert thread limit, 1..18 (default: clamp(cores/2, 1, 8))
+  --ple-host-ram           Offload Qwen4Exp PLE N-gram lookup table into host RAM (0 SSD faults)
+  --no-ple-host-ram        Keep Qwen4Exp PLE N-gram lookup table file-backed via mmap (default)
   -h, --help               Show this help message
   -v, --version            Show version
 
@@ -502,6 +505,22 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
                 std::cerr << "Error: --mtp-max-context must be >= 2" << std::endl;
                 return false;
             }
+            continue;
+        }
+        if (arg == "--cpu-threads" && i + 1 < argc) {
+            opts.cpu_threads = std::atoi(argv[++i]);
+            if (opts.cpu_threads < 1 || opts.cpu_threads > 18) {
+                std::cerr << "Error: --cpu-threads must be in 1..18" << std::endl;
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--ple-host-ram") {
+            opts.ple_host_ram = 1;
+            continue;
+        }
+        if (arg == "--no-ple-host-ram") {
+            opts.ple_host_ram = 0;
             continue;
         }
         if (arg == "--rep-penalty" && i + 1 < argc) {

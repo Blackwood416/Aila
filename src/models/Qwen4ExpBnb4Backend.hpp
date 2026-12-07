@@ -522,6 +522,7 @@ public:
     const aila::Qwen4ExpAdaptiveCache& adaptive_cache() const noexcept { return adaptive_cache_; }
     aila::Qwen4ExpAdaptiveCache& adaptive_cache() noexcept { return adaptive_cache_; }
     bool HasResidentEmbedding() const noexcept { return embed_host_.valid() && resident_embedding_ != nullptr; }
+    bool HasResidentPleShards() const noexcept { return ple_.has_resident_host_shards(); }
 
 private:
     bool decodeHcReferenceForTest_ = false;

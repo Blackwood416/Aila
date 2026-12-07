@@ -1,8 +1,12 @@
 #include "Qwen4ExpPle.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../utils/EnvUtils.hpp"
+#include "../profile/Profiling.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -49,6 +53,12 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
 
     shards_ = std::move(other.shards_);
     rows_per_shard_ = other.rows_per_shard_;
+    host_shard_arena_ = other.host_shard_arena_;
+    host_shard_arena_bytes_ = other.host_shard_arena_bytes_;
+    resident_host_shards_ = other.resident_host_shards_;
+    other.host_shard_arena_ = nullptr;
+    other.host_shard_arena_bytes_ = 0;
+    other.resident_host_shards_ = false;
 
     key_proj_ = std::move(other.key_proj_);
     value_proj_ = std::move(other.value_proj_);
@@ -127,6 +137,16 @@ void Qwen4ExpPle::cleanup() {
     staging_embed_bytes_ = 0;
     shards_.clear();
     rows_per_shard_ = 0;
+    if (host_shard_arena_) {
+#ifdef _WIN32
+        VirtualFree(host_shard_arena_, 0, MEM_RELEASE);
+#else
+        std::free(host_shard_arena_);
+#endif
+        host_shard_arena_ = nullptr;
+    }
+    host_shard_arena_bytes_ = 0;
+    resident_host_shards_ = false;
     dev_embed_ = Tensor();
     key_buf_ = Tensor();
     value_buf_ = Tensor();
@@ -189,7 +209,8 @@ bool Qwen4ExpPle::init(Context& ctx,
                        int max_tokens,
                        float eps,
                        std::string* error_message,
-                       int embed_dim) {
+                       int embed_dim,
+                       bool defer_host_ram_offload) {
     cleanup();
 
     const int eff_embed_dim = embed_dim > 0 ? embed_dim : EMBED_DIM;
@@ -272,6 +293,10 @@ bool Qwen4ExpPle::init(Context& ctx,
     }
     if (!shards_.empty()) {
         rows_per_shard_ = shards_[0].rows;
+    }
+
+    if (!defer_host_ram_offload) {
+        maybe_offload_shards_to_host_ram();
     }
 
     // 5. Linear projections key_proj & value_proj
@@ -380,7 +405,119 @@ bool Qwen4ExpPle::init(Context& ctx,
     return true;
 }
 
+bool Qwen4ExpPle::maybe_offload_shards_to_host_ram() {
+    if (resident_host_shards_) return true;
+    if (!aila::env::read_flag("AILA_Q4E_PLE_HOST_RAM", false) || shards_.empty()) return false;
+
+    auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
+    struct ShardLayout {
+        size_t packed_off = 0, packed_bytes = 0;
+        size_t absmax_off = 0, absmax_bytes = 0;
+        size_t qmap_off = 0, qmap_bytes = 0;
+    };
+    std::vector<ShardLayout> layouts(shards_.size());
+    size_t total_bytes = 0;
+    for (size_t s = 0; s < shards_.size(); ++s) {
+        const auto& sh = shards_[s];
+        auto& lay = layouts[s];
+        lay.packed_bytes = static_cast<size_t>(std::max<int64_t>(0, sh.rows)) *
+                           static_cast<size_t>(row_packed_bytes_);
+        lay.absmax_bytes = sh.absmax
+            ? (static_cast<size_t>(std::max<int64_t>(0, sh.rows)) *
+               static_cast<size_t>(row_scales_count_) * sizeof(float))
+            : 0u;
+        lay.qmap_bytes = sh.quant_map ? (16u * sizeof(float)) : 0u;
+        lay.packed_off = total_bytes;
+        total_bytes = align64(total_bytes + lay.packed_bytes);
+        lay.absmax_off = total_bytes;
+        total_bytes = align64(total_bytes + lay.absmax_bytes);
+        lay.qmap_off = total_bytes;
+        total_bytes = align64(total_bytes + lay.qmap_bytes);
+    }
+    if (total_bytes == 0) return false;
+
+#ifdef _WIN32
+    constexpr size_t kMinHeadroomBytes = size_t(4) << 30; // Keep >= 4 GiB physical RAM free
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem)) {
+        if (mem.ullAvailPhys < total_bytes + kMinHeadroomBytes) {
+            AILA_LOG_WARN(
+                "[Qwen4ExpPle] AILA_Q4E_PLE_HOST_RAM=1 needs %.2f GiB (+4.0 GiB headroom), "
+                "only %.2f GiB physical RAM available; keeping file-backed mmap",
+                double(total_bytes) / double(1ULL << 30),
+                double(mem.ullAvailPhys) / double(1ULL << 30));
+            return false;
+        }
+    }
+#endif
+
+    void* arena = nullptr;
+#ifdef _WIN32
+    arena = VirtualAlloc(nullptr, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    arena = std::malloc(total_bytes);
+#endif
+    if (!arena) {
+        AILA_LOG_WARN("[Qwen4ExpPle] Failed to allocate %.2f GiB host RAM for N-gram table; keeping mmap",
+                      double(total_bytes) / double(1ULL << 30));
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto* base = static_cast<uint8_t*>(arena);
+    std::atomic<size_t> next_shard{0};
+    const int copy_threads = std::clamp(ops::cpu::PhysicalCoreCount() / 4, 1, 4);
+    auto copy_worker = [&]() {
+        while (true) {
+            const size_t s = next_shard.fetch_add(1, std::memory_order_relaxed);
+            if (s >= shards_.size()) break;
+            const auto& src = shards_[s];
+            const auto& lay = layouts[s];
+            if (lay.packed_bytes && src.packed_weight) {
+                std::memcpy(base + lay.packed_off, src.packed_weight, lay.packed_bytes);
+            }
+            if (lay.absmax_bytes && src.absmax) {
+                std::memcpy(base + lay.absmax_off, src.absmax, lay.absmax_bytes);
+            }
+            if (lay.qmap_bytes && src.quant_map) {
+                std::memcpy(base + lay.qmap_off, src.quant_map, lay.qmap_bytes);
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(std::max(0, copy_threads - 1)));
+    for (int t = 1; t < copy_threads; ++t) threads.emplace_back(copy_worker);
+    copy_worker();
+    for (auto& th : threads) th.join();
+
+    for (size_t s = 0; s < shards_.size(); ++s) {
+        const auto& lay = layouts[s];
+        if (lay.packed_bytes) shards_[s].packed_weight = base + lay.packed_off;
+        if (lay.absmax_bytes) shards_[s].absmax = reinterpret_cast<const float*>(base + lay.absmax_off);
+        if (lay.qmap_bytes) shards_[s].quant_map = reinterpret_cast<const float*>(base + lay.qmap_off);
+    }
+    host_shard_arena_ = arena;
+    host_shard_arena_bytes_ = total_bytes;
+    resident_host_shards_ = true;
+    const double sec = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Qwen4ExpPle] Offloaded %zu N-gram shards into host RAM (%.2f GiB in %.2f s)",
+                  shards_.size(), double(total_bytes) / double(1ULL << 30), sec);
+    return true;
+}
+
 void Qwen4ExpPle::set_shards(const std::vector<PleShardRef>& shards, int64_t rows_per_shard) {
+    if (host_shard_arena_) {
+#ifdef _WIN32
+        VirtualFree(host_shard_arena_, 0, MEM_RELEASE);
+#else
+        std::free(host_shard_arena_);
+#endif
+        host_shard_arena_ = nullptr;
+    }
+    host_shard_arena_bytes_ = 0;
+    resident_host_shards_ = false;
     shards_ = shards;
     rows_per_shard_ = rows_per_shard;
 }
@@ -553,6 +690,7 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
 }
 
 void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) const {
+    if (resident_host_shards_) return;
 #ifdef _WIN32
     // File-backed SafeTensors pages are demand-paged; one 4096-token chunk
     // faults ~131k random pages serially. Prefetching them in batches lets the

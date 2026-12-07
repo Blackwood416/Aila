@@ -174,6 +174,9 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
       - **8K Prefill (`p8k.json`, 7,627 tok)**: `4,106.4 ms` (`1,857.4 tok/s`) -> **`3,047.2 ms` (`2,503.0 tok/s`, `+34.8%`, `1.35×`)**; peak DXGI free VRAM **`1,033 -> 1,927 MB`**.
       - **Decode B1 (`code.json`)**: `14.80 ms` (`67.6 tok/s`) -> **`13.30 ms` (`75.2 tok/s`, `+11.2%`)** with Q8 LM head, or **`12.70 ms` (`78.7 tok/s`, `+16.5%`)** with `AILA_Q4E_LM_HEAD_NF4=1`.
       - **Decode MTP `T=2` (`code.json`)**: `22.17 ms` (`dr=3.01`, `86.7 tok/s`) -> **`20.52 ms` (`dr=2.05`, `88.2 tok/s`)** with Q8 LM head, or **`19.63 ms` (`dr=1.61`, `92.8 tok/s`, `102 tok/s` @ em=2)** with `AILA_Q4E_LM_HEAD_NF4=1`.
+    - **CPU Thermal/Load Optimization & Optional PLE Host-RAM Offload**:
+      - Measured CPU cold-expert overlap vs GPU PCIe 3.0 DMA staging (`AILA_Q4E_CPU_OVERLAP=0`) on `Qwen4-35B-A3B`: CPU AVX2 overlap remains ~1.6–2.1× faster than PCIe staging (`90.1` / `73.8 tok/s` vs `32.5` / `24.2 tok/s`), while lowering defaults to `AILA_Q4E_CPU_THREADS = clamp(cores/2, 1, 8)` (8 threads on 18C Xeon, adjustable via `--cpu-threads 1..18`) and `AILA_Q4E_CPU_POOL_SPIN_US = AILA_Q4E_CPU_HANDOFF_SPIN_US = 500` cuts decode-phase CPU utilization from **`88.2%` (15.9 cores) to `32–36%` (5.9–6.6 cores)** at 96–98% of peak speed (`88.1 tok/s` `mtp-code`, faster on B1).
+      - Added optional `AILA_Q4E_PLE_HOST_RAM=1` (`--ple-host-ram` / `--no-ple-host-ram`) offloading the 128 PLE N-gram shards (~11.92 GiB on 35B) into anonymous host RAM after `Qwen4ExpHostArena` allocation (guarded by `>= 4 GiB` physical RAM headroom), skipping `PrefetchVirtualMemory` and unmapping all PLE SafeTensors shards post-load.
 
 ---
 
