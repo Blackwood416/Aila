@@ -1,0 +1,26 @@
+[Unit]
+# Copy this file to ~/.config/systemd/user/aila.service and edit the paths.
+Description=Aila local chat server
+Documentation=https://github.com/Blackwood416/Aila
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Environment=AILA_MODEL=%h/models/Qwen4-35B-A3B-BNB-NF4
+Environment=AILA_LIBRARY=%h/Projects/Aila/build-dg2/libAilaShared.so
+# Set this when the host has more than one GPU. Find the Arc index with sycl-ls.
+#Environment=AILA_DEVICE=level_zero:1
+Environment=AILA_PORT=8081
+Environment=AILA_MAX_SEQ=131072
+ExecStart=%h/Projects/Aila/tools/server/run-linux-server.sh
+# The socket is ready before the model finishes loading. Wait for an HTTP reply.
+ExecStartPost=/usr/bin/curl --noproxy * --fail --silent --output /dev/null --retry 90 --retry-all-errors --retry-delay 2 --max-time 10 http://127.0.0.1:${AILA_PORT}/v1/models
+# Loading the model takes longer than the default start timeout.
+TimeoutStartSec=300
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
