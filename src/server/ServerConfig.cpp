@@ -1666,6 +1666,9 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--prefill-chunk-size") {
             options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
             result.cliProvided.prefillChunkSize = true;
+            // Mirror into AILA_Q35_PREFILL_CHUNK so Qwen4ExpLoader sizes prefill workspace to match (like --cpu-threads).
+            result.cliEnvOverrides["AILA_Q35_PREFILL_CHUNK"] = std::to_string(options.prefillChunkSize);
+            result.cliProvided.env = true;
         } else if (name == "--mtp-max-context") {
             options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
             result.cliProvided.mtpMaxContext = true;
