@@ -24,6 +24,107 @@ struct Qwen4ExpMtpRuntime::RecurrentCheckpointPtrs {
     int ple_head;
 };
 
+struct Qwen4ExpMtpRuntime::L0CopyCapture {
+    aurex::Context* actx = nullptr;
+    ze_command_queue_handle_t copy_q = nullptr;
+    ze_command_list_handle_t cl = nullptr;
+    std::unique_ptr<aurex::EventPool> events;
+    uint64_t session_id = 0;
+    uint64_t session_gen = 0;
+    const void* ckpt_ptr = nullptr;
+    const void* state_ptr0 = nullptr;
+    const void* ple_ptr = nullptr;
+    bool pending = false;
+
+    void wait_pending() {
+        if (pending && events) {
+            const ze_result_t r = zeEventHostSynchronize(events->event(0), UINT64_MAX);
+            pending = false;
+            if (r != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("MTP L0 copy-engine capture sync failed (ze_result=" +
+                                         std::to_string(static_cast<int>(r)) + ")");
+            }
+        }
+    }
+
+    void destroy() noexcept {
+        if (pending && events) {
+            (void)zeEventHostSynchronize(events->event(0), 5000000000ULL);
+            pending = false;
+        }
+        if (copy_q) {
+            (void)zeCommandQueueSynchronize(copy_q, 5000000000ULL);
+        }
+        if (cl) {
+            (void)zeCommandListDestroy(cl);
+            cl = nullptr;
+        }
+        events.reset();
+        if (copy_q) {
+            (void)zeCommandQueueDestroy(copy_q);
+            copy_q = nullptr;
+        }
+        actx = nullptr;
+    }
+
+    ~L0CopyCapture() noexcept { destroy(); }
+};
+
+struct Qwen4ExpMtpRuntime::L0RollbackCache {
+    aurex::Context* actx = nullptr;
+    uint64_t session_id = 0;
+    uint64_t session_gen = 0;
+    const void* ckpt_ptr = nullptr;
+    const void* lin_in_ptr = nullptr;
+    const void* state_ptr0 = nullptr;
+    const void* ple_ptr = nullptr;
+    const void* dummy_out_ptr = nullptr;
+    int* h_conv_heads = nullptr; // [kMaxMtpLinearLayers] pinned host
+    int* d_conv_heads = nullptr; // [kMaxMtpLinearLayers] device
+    std::array<ze_command_list_handle_t, 3> gdn_cl{}; // emitted = 1, 2, 3
+    std::array<ze_command_list_handle_t, 9> ple_row_cl{}; // rows 0..8
+    ze_command_list_handle_t signal_cl = nullptr;
+    std::unique_ptr<aurex::EventPool> events;
+    bool pending = false;
+
+    void wait_pending() {
+        if (pending && events) {
+            const ze_result_t r = zeEventHostSynchronize(events->event(0), UINT64_MAX);
+            pending = false;
+            if (r != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("MTP L0 rollback sync failed (ze_result=" +
+                                         std::to_string(static_cast<int>(r)) + ")");
+            }
+        }
+    }
+
+    void destroy_cls() noexcept {
+        if (actx) {
+            try { actx->sync_compute(); } catch (...) {}
+        }
+        pending = false;
+        for (auto& c : gdn_cl) {
+            if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
+        }
+        for (auto& c : ple_row_cl) {
+            if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
+        }
+        if (signal_cl) { (void)zeCommandListDestroy(signal_cl); signal_cl = nullptr; }
+    }
+
+    void destroy() noexcept {
+        destroy_cls();
+        events.reset();
+        if (actx && actx->ze_context()) {
+            if (h_conv_heads) { (void)zeMemFree(actx->ze_context(), h_conv_heads); h_conv_heads = nullptr; }
+            if (d_conv_heads) { (void)zeMemFree(actx->ze_context(), d_conv_heads); d_conv_heads = nullptr; }
+        }
+        actx = nullptr;
+    }
+
+    ~L0RollbackCache() noexcept { destroy(); }
+};
+
 Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
     ModelWeights& weights, int cap) : ctx(c), target(b), capacity(cap) {
     try {
@@ -85,6 +186,11 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& c, Qwen4ExpBnb4Backend& b,
     }
 }
 Qwen4ExpMtpRuntime::~Qwen4ExpMtpRuntime() {
+    try { WaitPendingL0Capture(); } catch (...) {}
+    try { WaitPendingL0Rollback(); } catch (...) {}
+    try { if (draft) draft->FlushAsyncL0Kv(); } catch (...) {}
+    l0Rollback_.reset();
+    l0Capture_.reset();
     try { ctx.synchronize(); } catch (...) {}
     if (greedyResultHost) { ctx.free_host(greedyResultHost); greedyResultHost = nullptr; }
     if (sampleIdsHost_) { ctx.free_host(sampleIdsHost_); sampleIdsHost_ = nullptr; }
@@ -117,6 +223,10 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
 }
 void Qwen4ExpMtpRuntime::SuspendState(State& state) {
     if (state.gpuSuspended) return;
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    if (draft) draft->FlushAsyncL0Kv();
+    state.syclQueueIdleAfterTail = false;
     if (state.lastHidden.valid() && state.length > 0) {
         state.suspendedLastHidden.resize(static_cast<size_t>(hcHidden_));
         ctx.memcpy_d2h(state.suspendedLastHidden.data(), state.lastHidden.data(),
@@ -145,6 +255,9 @@ void Qwen4ExpMtpRuntime::ResumeState(State& state) {
 }
 void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
     if (!state.valid || state.length <= 0 || state.gpuSuspended || !state.lastHidden.valid()) return;
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    if (draft) draft->FlushAsyncL0Kv();
     constexpr size_t kMaxMtpSnapshots = 8;
     State::Snapshot* slot = nullptr;
     for (auto& snap : state.snapshots) {
@@ -175,6 +288,10 @@ void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
     }
 }
 bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    if (draft) draft->FlushAsyncL0Kv();
+    state.syclQueueIdleAfterTail = false;
     if (targetLen == 0) {
         state.length = 0;
         state.maxValidDraftLength = 0;
@@ -245,6 +362,10 @@ bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
     return true;
 }
 void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector<int>& tokens) {
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    if (draft) draft->FlushAsyncL0Kv();
+    state.syclQueueIdleAfterTail = false;
     if (!state.valid || state.length != start) { state.valid = false; return; }
     const size_t count = tokens.size();
     if (start < 0 || int64_t(start) + int64_t(count) > int64_t(capacity)) {
@@ -407,9 +528,300 @@ void Qwen4ExpMtpRuntime::SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs
     });
 }
 
-void Qwen4ExpMtpRuntime::Capture(Qwen4ExpBnb4Backend::Session& s) {
+bool Qwen4ExpMtpRuntime::TrySubmitL0CopyCapture(
+    Qwen4ExpBnb4Backend::Session& s, const RecurrentCheckpointPtrs& ptrs) {
+    static const bool s_l0_copy_capture = aila::env::read_flag("AILA_Q4E_MTP_L0_COPY_CAPTURE", true);
+    if (!s_l0_copy_capture) return false;
+    auto& actx = ctx.aurex();
+    if (!actx.device_info().has_dedicated_copy_engine) return false;
+    if (!l0Capture_) {
+        l0Capture_ = std::make_unique<L0CopyCapture>();
+        l0Capture_->actx = &actx;
+        ze_command_queue_desc_t qd{
+            ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr,
+            actx.copy_ordinal(), 0, 0,
+            ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
+            ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
+        if (zeCommandQueueCreate(actx.ze_context(), actx.ze_device(), &qd, &l0Capture_->copy_q) != ZE_RESULT_SUCCESS) {
+            l0Capture_.reset();
+            return false;
+        }
+        l0Capture_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+    }
+    auto& cap = *l0Capture_;
+    cap.wait_pending();
+    // Ensure any prior async L0 rollback on ordinal 0 has finished writing
+    // linear_state / linear_conv_state / ple_conv before ordinal 1 reads them.
+    WaitPendingL0Rollback();
+    float* ckpt = checkpoint.data_as<float>();
+    const bool valid_cl = cap.cl != nullptr &&
+        cap.session_id == s.session_instance_id() &&
+        cap.session_gen == s.generation() &&
+        cap.ckpt_ptr == ckpt &&
+        cap.state_ptr0 == ptrs.linear_state[0] &&
+        cap.ple_ptr == ptrs.ple_conv;
+    if (!valid_cl) {
+        if (cap.cl) {
+            (void)zeCommandQueueSynchronize(cap.copy_q, UINT64_MAX);
+            (void)zeCommandListDestroy(cap.cl);
+            cap.cl = nullptr;
+        }
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.copy_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cap.cl) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
+        const size_t stateBytes = static_cast<size_t>(stateFloats_) * sizeof(float);
+        const size_t convBytes = static_cast<size_t>(convFloats_) * sizeof(float);
+        const size_t pleBytes = static_cast<size_t>(pleFloats_) * sizeof(float);
+        for (int l = 0; l < numLinearLayers_; ++l) {
+            float* dst_state = ckpt + static_cast<size_t>(l) * static_cast<size_t>(layerChunks_) * 4u;
+            float* dst_conv = dst_state + static_cast<size_t>(stateChunks_) * 4u;
+            if (zeCommandListAppendMemoryCopy(cap.cl, dst_state, ptrs.linear_state[l], stateBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(cap.cl, dst_conv, ptrs.linear_conv[l], convBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(cap.cl);
+                cap.cl = nullptr;
+                return false;
+            }
+        }
+        float* dst_ple = ckpt + static_cast<size_t>(numLinearLayers_) * static_cast<size_t>(layerChunks_) * 4u;
+        if (zeCommandListAppendMemoryCopy(cap.cl, dst_ple, ptrs.ple_conv, pleBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListAppendBarrier(cap.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(cap.cl) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(cap.cl);
+            cap.cl = nullptr;
+            return false;
+        }
+        cap.session_id = s.session_instance_id();
+        cap.session_gen = s.generation();
+        cap.ckpt_ptr = ckpt;
+        cap.state_ptr0 = ptrs.linear_state[0];
+        cap.ple_ptr = ptrs.ple_conv;
+    }
+    cap.events->reset(0);
+    if (zeCommandQueueExecuteCommandLists(cap.copy_q, 1, &cap.cl, nullptr) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    cap.pending = true;
+    return true;
+}
+
+void Qwen4ExpMtpRuntime::WaitPendingL0Capture() {
+    if (l0Capture_) {
+        l0Capture_->wait_pending();
+    }
+}
+
+void Qwen4ExpMtpRuntime::WaitPendingL0Rollback() {
+    if (l0Rollback_) {
+        l0Rollback_->wait_pending();
+    }
+}
+
+bool Qwen4ExpMtpRuntime::TrySubmitL0Rollback(Qwen4ExpBnb4Backend::Session& s, int emitted) {
+    static const bool s_l0_rollback = aila::env::read_flag("AILA_Q4E_MTP_L0_ROLLBACK", true);
+    if (!s_l0_rollback || emitted < 1 || emitted > 3) return false;
+    if (s.ple_state_.conv_head_dev.valid() || s.graph_gdn_state_enabled_) return false;
+
+    size_t max_gdn_v_dim = 0;
+    for (size_t l = 0; l < target.layers_.size(); ++l) {
+        const auto& layer = target.layers_[l];
+        if (!layer.is_linear) continue;
+        if (!ops::supports_default_grouped_linear_delta_fastpath(
+                layer.geom.q_heads, layer.geom.v_heads,
+                layer.geom.head_k_dim, layer.geom.head_v_dim,
+                layer.geom.kernel, layer.geom.conv_rows)) {
+            return false;
+        }
+        max_gdn_v_dim = std::max(max_gdn_v_dim,
+                                 static_cast<size_t>(layer.geom.v_heads) * static_cast<size_t>(layer.geom.head_v_dim));
+    }
+    const size_t per_layer_dummy_elems = 3u * max_gdn_v_dim;
+    const size_t total_dummy_bytes = static_cast<size_t>(numLinearLayers_) * per_layer_dummy_elems * sizeof(bf16);
+    if (!target.buf_.logits.valid() || target.buf_.logits.size_bytes() < total_dummy_bytes) {
+        return false;
+    }
+
+    RecurrentCheckpointPtrs ptrs{};
+    BindRecurrentCheckpoint(s, ptrs);
+    auto& actx = ctx.aurex();
+    if (!l0Rollback_) {
+        l0Rollback_ = std::make_unique<L0RollbackCache>();
+        l0Rollback_->actx = &actx;
+        ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+        ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+        const size_t hbytes = static_cast<size_t>(kMaxMtpLinearLayers) * sizeof(int);
+        if (zeMemAllocHost(actx.ze_context(), &hdesc, hbytes, 64,
+                           reinterpret_cast<void**>(&l0Rollback_->h_conv_heads)) != ZE_RESULT_SUCCESS ||
+            zeMemAllocDevice(actx.ze_context(), &mdesc, hbytes, 64, actx.ze_device(),
+                             reinterpret_cast<void**>(&l0Rollback_->d_conv_heads)) != ZE_RESULT_SUCCESS) {
+            l0Rollback_.reset();
+            return false;
+        }
+        l0Rollback_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+    }
+    auto& rb = *l0Rollback_;
+    float* ckpt = checkpoint.data_as<float>();
+    bf16* dummy_base = target.buf_.logits.data_as<bf16>();
+    const bool valid_cache =
+        rb.session_id == s.session_instance_id() &&
+        rb.session_gen == s.generation() &&
+        rb.ckpt_ptr == ckpt &&
+        rb.lin_in_ptr == linearInputs.data() &&
+        rb.state_ptr0 == ptrs.linear_state[0] &&
+        rb.ple_ptr == ptrs.ple_conv &&
+        rb.dummy_out_ptr == dummy_base &&
+        rb.ple_row_cl[0] != nullptr;
+    if (!valid_cache) {
+        rb.destroy_cls();
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        const size_t pleRowBytes = static_cast<size_t>(hcHidden_) * sizeof(float);
+        const float* ckpt_ple = ckpt + static_cast<size_t>(numLinearLayers_) * static_cast<size_t>(layerChunks_) * 4u;
+        for (int r = 0; r < 9; ++r) {
+            if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(
+                    rb.ple_row_cl[r],
+                    ptrs.ple_conv + static_cast<size_t>(r) * static_cast<size_t>(hcHidden_),
+                    ckpt_ple + static_cast<size_t>(r) * static_cast<size_t>(hcHidden_),
+                    pleRowBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListClose(rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
+                rb.destroy_cls();
+                return false;
+            }
+        }
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.signal_cl) != ZE_RESULT_SUCCESS ||
+            zeCommandListAppendBarrier(rb.signal_cl, rb.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(rb.signal_cl) != ZE_RESULT_SUCCESS) {
+            rb.destroy_cls();
+            return false;
+        }
+        rb.session_id = s.session_instance_id();
+        rb.session_gen = s.generation();
+        rb.ckpt_ptr = ckpt;
+        rb.lin_in_ptr = linearInputs.data();
+        rb.state_ptr0 = ptrs.linear_state[0];
+        rb.ple_ptr = ptrs.ple_conv;
+        rb.dummy_out_ptr = dummy_base;
+    }
+
+    ze_command_list_handle_t& gcl = rb.gdn_cl[emitted - 1];
+    if (!gcl) {
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &gcl) != ZE_RESULT_SUCCESS) {
+            gcl = nullptr;
+            return false;
+        }
+        const size_t convBytes = static_cast<size_t>(convFloats_) * sizeof(float);
+        const size_t headBytes = static_cast<size_t>(numLinearLayers_) * sizeof(int);
+        if (zeCommandListAppendMemoryCopy(gcl, rb.d_conv_heads, rb.h_conv_heads, headBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+        for (int li = 0; li < numLinearLayers_; ++li) {
+            const float* src_conv = ckpt + static_cast<size_t>(li * layerChunks_ + stateChunks_) * 4u;
+            if (zeCommandListAppendMemoryCopy(gcl, ptrs.linear_conv[li], src_conv, convBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+            }
+        }
+        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+        int li = 0;
+        for (size_t l = 0; l < target.layers_.size(); ++l) {
+            const auto& layer = target.layers_[l];
+            if (!layer.is_linear) continue;
+            const float* ckpt_state = ckpt + static_cast<size_t>(li) * static_cast<size_t>(layerChunks_) * 4u;
+            const bf16* lin_in = linearInputs.data_as<bf16>() + l * 4u * static_cast<size_t>(linearAllDim_);
+            bf16* dummy_out = dummy_base + static_cast<size_t>(li) * per_layer_dummy_elems;
+            if (emitted == 1) {
+                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    ptrs.linear_state[li], ptrs.linear_conv[li], dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            } else if (emitted == 2) {
+                aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    ptrs.linear_state[li], ptrs.linear_conv[li], dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            } else {
+                aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    ptrs.linear_state[li], ptrs.linear_conv[li], dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            }
+            ++li;
+        }
+        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(gcl) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+    }
+
+    // Update host-side session rollback metadata (identical to Restore + GDN loop).
+    s.InvalidateMtpRestoreState();
+    int li = 0;
+    for (size_t l = 0; l < s.layerCaches_.size(); ++l) {
+        auto& c = s.layerCaches_[l];
+        if (target.layers_[l].is_linear) {
+            rb.h_conv_heads[li++] = convHeads[l] % 3;
+            c.linear_conv_head = (convHeads[l] + emitted) % 3;
+            c.device_state_dirty = true;
+            if (c.linear_conv_head_dev != nullptr) {
+                c.linear_conv_head_device_authority = false;
+                c.linear_conv_head_device_synced = false;
+            }
+        } else {
+            if (c.indexer_k_tail_only) {
+                c.num_compressed_blocks = std::min(c.num_compressed_blocks, (length + emitted) / 4);
+            } else {
+                c.num_compressed_blocks = blocks[l];
+            }
+        }
+    }
+    s.ple_state_.prev_tokens = pleTokens;
+    s.ple_state_.conv_head = (pleHead + emitted) % 9;
+
+    ze_command_list_handle_t batch[11]{};
+    uint32_t batch_n = 0;
+    batch[batch_n++] = gcl;
+    for (int k = emitted; k < 9; ++k) {
+        batch[batch_n++] = rb.ple_row_cl[(pleHead + k) % 9];
+    }
+    batch[batch_n++] = rb.signal_cl;
+    rb.events->reset(0);
+    if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), batch_n, batch, nullptr) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    rb.pending = true;
+    return true;
+}
+
+bool Qwen4ExpMtpRuntime::Capture(Qwen4ExpBnb4Backend::Session& s, bool syclAlreadyIdle) {
     length = s.currentLength_; noMiss = s.consecutive_no_miss_layers_;
     pleTokens = s.ple_state_.prev_tokens; pleHead = s.ple_state_.conv_head;
+    const bool has_dev_heads = s.ple_state_.conv_head_dev.valid() || s.graph_gdn_state_enabled_;
     if (s.ple_state_.conv_head_dev.valid()) {
         ctx.memcpy_d2h(&pleHead, s.ple_state_.conv_head_dev.data(),
                        sizeof(pleHead));
@@ -420,7 +832,11 @@ void Qwen4ExpMtpRuntime::Capture(Qwen4ExpBnb4Backend::Session& s) {
     }
     RecurrentCheckpointPtrs ptrs{};
     BindRecurrentCheckpoint(s, ptrs);
+    if (syclAlreadyIdle && !has_dev_heads && TrySubmitL0CopyCapture(s, ptrs)) {
+        return true;
+    }
     SubmitRecurrentCheckpoint(ptrs, true);
+    return false;
 }
 void Qwen4ExpMtpRuntime::Restore(Qwen4ExpBnb4Backend::Session& s, int keepPleRows,
                                  bool skipLinearState, bool publishGdnHeads) {
@@ -480,14 +896,18 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         Qwen4ExpMtpRuntime* self;
         Qwen4ExpBnb4Backend::Session* session;
         bool captured = false;
+        bool used_l0_copy = false;
         static void Run(void* p) {
             auto* h = static_cast<CaptureHook*>(p);
             if (!h->captured) {
-                h->self->Capture(*h->session);
+                // Inside TryStepL0, ctx.queue() is already idle (synced before submitting draft_cl),
+                // so Capture can safely launch on L0 Main Copy Engine (ordinal 1) in true hardware
+                // parallel with draft_cl on Compute Engine (ordinal 0).
+                h->used_l0_copy = h->self->Capture(*h->session, /*syclAlreadyIdle=*/true);
                 h->captured = true;
             }
         }
-    } captureHook{this, &s, false};
+    } captureHook{this, &s, false, false};
 
     const int vocab = target.vocab_size();
     const std::vector<int>* banned = (sampling && sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
@@ -502,9 +922,17 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     std::array<int, 4> proposal{};
     proposal[0] = pending;
     int l0DraftArgmax = -1;
-    const bool useL0DraftArgmax = (!do_sample && !banned && width == 2);
+    float l0DraftMargin = -1.0f;
+    const bool useL0DraftArgmax = (!do_sample && !banned);
+    const bool entrySyclIdle = state.syclQueueIdleAfterTail;
+    state.syclQueueIdleAfterTail = false;
     draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, false,
-                &CaptureHook::Run, &captureHook, useL0DraftArgmax ? &l0DraftArgmax : nullptr);
+                &CaptureHook::Run, &captureHook,
+                useL0DraftArgmax ? &l0DraftArgmax : nullptr,
+                useL0DraftArgmax ? &l0DraftMargin : nullptr,
+                entrySyclIdle);
+    bool allDraftL0 = draft->LastStepUsedL0();
+    if (allDraftL0 && l0Rollback_) l0Rollback_->pending = false;
     float margin1 = -1.0f;
     float margin2 = -1.0f;
     float margin3 = -1.0f;
@@ -522,6 +950,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             throw std::runtime_error("MTP sampled invalid draft token");
     } else if (useL0DraftArgmax && l0DraftArgmax >= 0 && l0DraftArgmax < vocab) {
         proposal[1] = l0DraftArgmax;
+        margin1 = l0DraftMargin;
     } else {
         const ops::GreedyResult sel1 = Select(1)[0];
         proposal[1] = sel1.index;
@@ -530,7 +959,14 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     const int savedDraftBlocksAfterStep1 = state.draft->cache.num_compressed_blocks;
     if (apply_margin_gates && width >= 3 && s_margin_th1 > 0.0f && margin1 < s_margin_th1) width = 2;
     for (int d = 2; d < width; ++d) {
-        draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>(), proposal[d - 1], start + d - 2, false);
+        int l0ArgD = -1;
+        float l0MarginD = -1.0f;
+        draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>(), proposal[d - 1], start + d - 2, false,
+                    nullptr, nullptr,
+                    useL0DraftArgmax ? &l0ArgD : nullptr,
+                    useL0DraftArgmax ? &l0MarginD : nullptr,
+                    allDraftL0);
+        allDraftL0 = allDraftL0 && draft->LastStepUsedL0();
         if (banned) {
             ops::mask_banned_logits_bf16(ctx, target.buf_.logits, 1, vocab, *banned);
         }
@@ -545,9 +981,15 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             if (proposal[d] < 0 || proposal[d] >= vocab)
                 throw std::runtime_error("MTP sampled invalid draft token");
         } else {
-            const ops::GreedyResult selD = Select(1)[0];
-            proposal[d] = selD.index;
-            const float mD = ops::greedy_margin(selD);
+            float mD = -1.0f;
+            if (useL0DraftArgmax && l0ArgD >= 0 && l0ArgD < vocab) {
+                proposal[d] = l0ArgD;
+                mD = l0MarginD;
+            } else {
+                const ops::GreedyResult selD = Select(1)[0];
+                proposal[d] = selD.index;
+                mD = ops::greedy_margin(selD);
+            }
             if (d == 2) {
                 margin2 = mD;
                 if (apply_margin_gates && width >= 4 && s_margin_th2 > 0.0f && margin2 < s_margin_th2) width = 3;
@@ -557,7 +999,10 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     if (apply_margin_gates && width == 3 && s_verify_margin_th2 > 0.0f && margin2 >= 0.0f && margin2 < s_verify_margin_th2) width = 2;
     if (apply_margin_gates && width == 4 && s_verify_margin_th3 > 0.0f && margin3 >= 0.0f && margin3 < s_verify_margin_th3) width = 3;
-    if (!captureHook.captured) Capture(s);
+    if (!captureHook.captured) {
+        captureHook.used_l0_copy = Capture(s, /*syclAlreadyIdle=*/false);
+    }
+    WaitPendingL0Capture();
     const auto t_draft = s_work_summary ? Clock::now() : Clock::time_point{};
     struct DeferSwapGuard {
         Qwen4ExpBnb4Backend& backend;
@@ -573,9 +1018,13 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     {
         struct CaptureInputs {
             Qwen4ExpBnb4Backend& b;
-            ~CaptureInputs() { b.verification_linear_inputs_for_test_ = nullptr; }
+            ~CaptureInputs() {
+                b.verification_linear_inputs_for_test_ = nullptr;
+                b.mtp_sycl_idle_for_l0_ = false;
+            }
         } captureInputs{target};
         target.verification_linear_inputs_for_test_ = linearInputs.data_as<bf16>();
+        target.mtp_sycl_idle_for_l0_ = (captureHook.used_l0_copy && allDraftL0 && !do_sample && !banned);
         ForwardOptions options{SnapshotPolicy::None, true}; options.decode_verification = true;
         options.host_token_ids = proposal.data();
         target.ForwardImpl(ctx, s, ids.data_as<int>(), width, false, options);
@@ -678,7 +1127,17 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         }
     } else {
         std::array<ops::GreedyResult, 4> selected{};
-        if (width >= 2 && width <= 4 && greedyResultHost != nullptr) {
+        if (!banned && target.last_l0_argmax_rows_ == width) {
+            for (int r = 0; r < width; ++r) {
+                const auto& lr = target.last_l0_argmax_[static_cast<size_t>(r)];
+                if (lr.nonfinite || lr.index < 0 || lr.index >= vocab)
+                    throw std::runtime_error("MTP nonfinite/invalid L0 greedy logits");
+                selected[r].index = lr.index;
+                selected[r].value = lr.top1;
+                selected[r].nonfinite = lr.nonfinite;
+            }
+            target.RunPendingAdaptiveSwap(ctx);
+        } else if (width >= 2 && width <= 4 && greedyResultHost != nullptr) {
             ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
                                size_t(width) * hcStride * sizeof(bf16));
             sycl::event verifyGreedyEv = ops::greedy_bf16(
@@ -714,6 +1173,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
             }
         }
     }
+    bool zeroSyclTailUsed = false;
     if (kvOnlyPreSubmitted) {
         ctx.queue().memcpy(state.lastHidden.data(),
                            hiddenRows.data_as<bf16>() + size_t(emitted - 1) * hcStride,
@@ -721,112 +1181,156 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         if (emitted == 1) {
             state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
         }
+    } else if (!do_sample && !banned && target.last_l0_argmax_rows_ == width &&
+               draft->TryCopyHiddenL0Async(
+                   state.lastHidden.data_as<bf16>(),
+                   target.buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * hcStride,
+                   hcStride)) {
+        state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
+        zeroSyclTailUsed = true;
     } else {
         ctx.queue().memcpy(state.lastHidden.data(),
                            target.buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * hcStride,
                            hcStride * sizeof(bf16));
-        if (emitted > 2) {
-            ctx.queue().memcpy(hiddenRows.data(), target.buf_.hidden4.data(),
-                               size_t(emitted - 1) * hcStride * sizeof(bf16));
-        }
         state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
     }
     if (emitted < width) {
         static const bool verifyOrder = aila::env::read_flag("AILA_Q4E_VERIFY_GDN_ORDER", false);
-        Restore(s, emitted, !verifyOrder, /*publishGdnHeads=*/false);
-        const float* ckpt_base = checkpoint.data_as<float>();
-        int linear_idx = 0;
-        for (size_t l = 0; l < target.layers_.size(); ++l) {
-            auto& layer = target.layers_[l]; auto& c = s.layerCaches_[l];
-            if (!layer.is_linear) continue;
-            const float* ckpt_state = !verifyOrder
-                ? (ckpt_base + static_cast<size_t>(linear_idx) * static_cast<size_t>(layerChunks_) * 4)
-                : nullptr;
-            ++linear_idx;
-            const bf16* lin_in = linearInputs.data_as<bf16>() + l * 4 * static_cast<size_t>(linearAllDim_);
-            if (!verifyOrder && (emitted == 1 || emitted == 2) &&
-                ops::supports_default_grouped_linear_delta_fastpath(
-                    layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.head_k_dim, layer.geom.head_v_dim,
-                    layer.geom.kernel, layer.geom.conv_rows)) {
-                if (emitted == 1) {
-                    aurex::gdn_decode_esimd_bf16(
-                        ctx.aurex(), lin_in,
-                        layer.linear_conv1d_weight->data_as<bf16>(),
-                        layer.linear_norm_weight->data_as<float>(),
-                        layer.linear_A_log->data_as<float>(),
-                        layer.linear_dt_bias->data_as<bf16>(),
-                        c.linear_state.data_as<float>(),
-                        c.linear_conv_state.data_as<float>(),
-                        target.buf_.attn_out.data_as<bf16>(),
-                        c.linear_conv_head, nullptr,
+        const bool l0RollbackOk = !verifyOrder && TrySubmitL0Rollback(s, emitted);
+        if (!l0RollbackOk) {
+            zeroSyclTailUsed = false;
+            Restore(s, emitted, !verifyOrder, /*publishGdnHeads=*/false);
+            const float* ckpt_base = checkpoint.data_as<float>();
+            int linear_idx = 0;
+            for (size_t l = 0; l < target.layers_.size(); ++l) {
+                auto& layer = target.layers_[l]; auto& c = s.layerCaches_[l];
+                if (!layer.is_linear) continue;
+                const float* ckpt_state = !verifyOrder
+                    ? (ckpt_base + static_cast<size_t>(linear_idx) * static_cast<size_t>(layerChunks_) * 4)
+                    : nullptr;
+                ++linear_idx;
+                const bf16* lin_in = linearInputs.data_as<bf16>() + l * 4 * static_cast<size_t>(linearAllDim_);
+                if (!verifyOrder && (emitted >= 1 && emitted <= 3) &&
+                    ops::supports_default_grouped_linear_delta_fastpath(
                         layer.geom.q_heads, layer.geom.v_heads,
-                        layer.geom.eps, layer.geom.scale,
-                        /*sigmoid_gate=*/true, /*commit_history=*/true,
-                        /*state_in=*/ckpt_state);
+                        layer.geom.head_k_dim, layer.geom.head_v_dim,
+                        layer.geom.kernel, layer.geom.conv_rows)) {
+                    if (emitted == 1) {
+                        aurex::gdn_decode_esimd_bf16(
+                            ctx.aurex(), lin_in,
+                            layer.linear_conv1d_weight->data_as<bf16>(),
+                            layer.linear_norm_weight->data_as<float>(),
+                            layer.linear_A_log->data_as<float>(),
+                            layer.linear_dt_bias->data_as<bf16>(),
+                            c.linear_state.data_as<float>(),
+                            c.linear_conv_state.data_as<float>(),
+                            target.buf_.attn_out.data_as<bf16>(),
+                            c.linear_conv_head, nullptr,
+                            layer.geom.q_heads, layer.geom.v_heads,
+                            layer.geom.eps, layer.geom.scale,
+                            /*sigmoid_gate=*/true, /*commit_history=*/true,
+                            /*state_in=*/ckpt_state);
+                    } else if (emitted == 2) {
+                        aurex::gdn_decode_2step_esimd_bf16(
+                            ctx.aurex(), lin_in,
+                            layer.linear_conv1d_weight->data_as<bf16>(),
+                            layer.linear_norm_weight->data_as<float>(),
+                            layer.linear_A_log->data_as<float>(),
+                            layer.linear_dt_bias->data_as<bf16>(),
+                            c.linear_state.data_as<float>(),
+                            c.linear_conv_state.data_as<float>(),
+                            target.buf_.attn_out.data_as<bf16>(),
+                            c.linear_conv_head, nullptr,
+                            layer.geom.q_heads, layer.geom.v_heads,
+                            layer.geom.eps, layer.geom.scale,
+                            /*sigmoid_gate=*/true, /*commit_history=*/true,
+                            /*state_in=*/ckpt_state);
+                    } else {
+                        aurex::gdn_decode_3step_esimd_bf16(
+                            ctx.aurex(), lin_in,
+                            layer.linear_conv1d_weight->data_as<bf16>(),
+                            layer.linear_norm_weight->data_as<float>(),
+                            layer.linear_A_log->data_as<float>(),
+                            layer.linear_dt_bias->data_as<bf16>(),
+                            c.linear_state.data_as<float>(),
+                            c.linear_conv_state.data_as<float>(),
+                            target.buf_.attn_out.data_as<bf16>(),
+                            c.linear_conv_head, nullptr,
+                            layer.geom.q_heads, layer.geom.v_heads,
+                            layer.geom.eps, layer.geom.scale,
+                            /*sigmoid_gate=*/true, /*commit_history=*/true,
+                            /*state_in=*/ckpt_state);
+                    }
+                    c.linear_conv_head = (c.linear_conv_head + emitted) % 3;
+                    c.device_state_dirty = true;
                 } else {
-                    aurex::gdn_decode_2step_esimd_bf16(
-                        ctx.aurex(), lin_in,
-                        layer.linear_conv1d_weight->data_as<bf16>(),
-                        layer.linear_norm_weight->data_as<float>(),
-                        layer.linear_A_log->data_as<float>(),
-                        layer.linear_dt_bias->data_as<bf16>(),
-                        c.linear_state.data_as<float>(),
-                        c.linear_conv_state.data_as<float>(),
-                        target.buf_.attn_out.data_as<bf16>(),
-                        c.linear_conv_head, nullptr,
-                        layer.geom.q_heads, layer.geom.v_heads,
-                        layer.geom.eps, layer.geom.scale,
-                        /*sigmoid_gate=*/true, /*commit_history=*/true,
-                        /*state_in=*/ckpt_state);
+                    ops::DeltaNetWeights weights{layer.linear_conv1d_weight->data_as<bf16>(), layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(), layer.linear_dt_bias->data_as<bf16>()};
+                    ops::DeltaNetState stateView{c.linear_state.data_as<float>(), c.linear_conv_state.data_as<float>(), c.linear_conv_head, true};
+                    ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, weights, stateView,
+                        lin_in, target.buf_.attn_out.data_as<bf16>(),
+                        emitted, verifyOrder, false, false, ckpt_state);
+                    c.linear_conv_head = stateView.conv_head; c.device_state_dirty = stateView.device_state_dirty;
                 }
-                c.linear_conv_head = (c.linear_conv_head + emitted) % 3;
-                c.device_state_dirty = true;
-            } else {
-                ops::DeltaNetWeights weights{layer.linear_conv1d_weight->data_as<bf16>(), layer.linear_norm_weight->data_as<float>(),
-                    layer.linear_A_log->data_as<float>(), layer.linear_dt_bias->data_as<bf16>()};
-                ops::DeltaNetState stateView{c.linear_state.data_as<float>(), c.linear_conv_state.data_as<float>(), c.linear_conv_head, true};
-                ops::run_linear_delta_prefill_gpu_batched(ctx, layer.geom, weights, stateView,
-                    lin_in, target.buf_.attn_out.data_as<bf16>(),
-                    emitted, verifyOrder, false, false, ckpt_state);
-                c.linear_conv_head = stateView.conv_head; c.device_state_dirty = stateView.device_state_dirty;
+                if (c.linear_conv_head_dev != nullptr) {
+                    c.linear_conv_head_device_authority = false;
+                    c.linear_conv_head_device_synced = false;
+                }
             }
-            if (c.linear_conv_head_dev != nullptr) {
-                c.linear_conv_head_device_authority = false;
-                c.linear_conv_head_device_synced = false;
+            s.ple_state_.conv_head = (pleHead + emitted) % 9;
+            if (s.ple_state_.conv_head_dev.valid()) {
+                ctx.memcpy_h2d(s.ple_state_.conv_head_dev.data(), &s.ple_state_.conv_head,
+                               sizeof(s.ple_state_.conv_head));
             }
-        }
-        s.ple_state_.conv_head = (pleHead + emitted) % 9;
-        if (s.ple_state_.conv_head_dev.valid()) {
-            ctx.memcpy_h2d(s.ple_state_.conv_head_dev.data(), &s.ple_state_.conv_head,
-                           sizeof(s.ple_state_.conv_head));
         }
         std::array<int64_t, 64> ngrams{}; std::array<int, 2> prev{};
         target.ple_.compute_ngram_ids_pure(s.ple_state_, proposal.data(), emitted, ngrams.data(), prev);
         s.ple_state_.prev_tokens = prev; s.currentLength_ = start + emitted; s.consecutive_no_miss_layers_ = 0;
     }
     target.CommitStreamedIndexerTail(ctx, s, start, start + emitted);
+    bool streamedTailUsedSycl = false;
+    {
+        const int ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
+        const int committedLen = start + emitted;
+        if ((committedLen / ratio) > (start / ratio) && (committedLen % ratio) > 0) {
+            for (const auto& lc : s.layerCaches_) {
+                if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
+                    streamedTailUsedSycl = true;
+                    break;
+                }
+            }
+        }
+    }
     if (kvOnlyPreSubmitted) {
         for (int j = 1; j + 1 < emitted; ++j) {
             draft->Step(*state.draft, hiddenRows.data_as<bf16>() + size_t(j) * hcStride,
                         proposal[j + 1], start + j, true);
         }
-    } else {
-        const bf16* kvOnlyHiddenBase = (emitted == 2)
-            ? target.buf_.hidden4.data_as<bf16>()
-            : hiddenRows.data_as<bf16>();
+    } else if (zeroSyclTailUsed) {
+        bool allKvL0 = true;
         for (int j = 0; j + 1 < emitted; ++j) {
-            draft->Step(*state.draft, kvOnlyHiddenBase + size_t(j) * hcStride,
+            draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>() + size_t(j) * hcStride,
+                        proposal[j + 1], start + j, true,
+                        nullptr, nullptr, nullptr, nullptr,
+                        /*syclQueueIdle=*/(allKvL0 && !streamedTailUsedSycl), /*asyncKvSlot=*/j);
+            allKvL0 = allKvL0 && draft->LastStepUsedL0();
+        }
+        state.syclQueueIdleAfterTail = allKvL0 && !streamedTailUsedSycl;
+    } else if (emitted >= 2) {
+        for (int j = 0; j + 1 < emitted; ++j) {
+            draft->Step(*state.draft, target.buf_.hidden4.data_as<bf16>() + size_t(j) * hcStride,
                         proposal[j + 1], start + j, true);
         }
     }
     state.length = s.currentLength_;
     state.maxValidDraftLength = state.length;
     ++windows; accepted += (emitted > 1 ? 1 : 0);
-    try {
-        (void)ctx.queue().ext_oneapi_submit_barrier()
-            .get_info<sycl::info::event::command_execution_status>();
-    } catch (...) {}
+    if (!state.syclQueueIdleAfterTail) {
+        try {
+            (void)ctx.queue().ext_oneapi_submit_barrier()
+                .get_info<sycl::info::event::command_execution_status>();
+        } catch (...) {}
+    }
     if (s_work_summary) {
         const auto t_end = Clock::now();
         auto ms = [](Clock::time_point a, Clock::time_point b) {

@@ -1029,14 +1029,20 @@ private:
                     ops::mask_banned_logits_bf16(context, logits, 1, VocabSize(), *sampling->bannedTokenIds);
                 }
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                    ops::greedy_bf16(context, logits.data_as<sycl::ext::oneapi::bfloat16>(),
-                        VocabSize(), slot.greedyPartials.data_as<ops::GreedyResult>(),
-                        slot.greedyResult.data_as<ops::GreedyResult>());
-                    ops::GreedyResult selected{};
-                    context.memcpy_d2h(&selected, slot.greedyResult.data(), sizeof(selected));
-                    if (selected.nonfinite || selected.index < 0 || selected.index >= VocabSize())
-                        throw std::runtime_error("Qwen4Exp returned nonfinite or invalid greedy logits");
-                    result.tokenId = selected.index;
+                    int precomputed = -1;
+                    if (!hasBanned &&
+                        static_cast<Qwen4ExpBnb4Backend*>(model->backend.get())->ConsumeLastL0Argmax(&precomputed)) {
+                        result.tokenId = precomputed;
+                    } else {
+                        ops::greedy_bf16(context, logits.data_as<sycl::ext::oneapi::bfloat16>(),
+                            VocabSize(), slot.greedyPartials.data_as<ops::GreedyResult>(),
+                            slot.greedyResult.data_as<ops::GreedyResult>());
+                        ops::GreedyResult selected{};
+                        context.memcpy_d2h(&selected, slot.greedyResult.data(), sizeof(selected));
+                        if (selected.nonfinite || selected.index < 0 || selected.index >= VocabSize())
+                            throw std::runtime_error("Qwen4Exp returned nonfinite or invalid greedy logits");
+                        result.tokenId = selected.index;
+                    }
                 } else {
                     int precomputed = 0;
                     if (context.consume_precomputed_argmax(logits.data(), VocabSize(), &precomputed)) {

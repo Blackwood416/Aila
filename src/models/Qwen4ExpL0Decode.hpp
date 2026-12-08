@@ -29,6 +29,8 @@ struct Qwen4ExpL0DecodePlan {
     bool kv_stream_enabled = false;
     bool kv_int8 = false;
     bool tail_only = false;
+    bool head_argmax_enabled = false;
+    bool monolithic_enabled = false; // single-submit full_cl synchronized via L0 hardware events
     bool compiled = false;
 
     uint64_t resident_desc_gen = 0;
@@ -74,12 +76,17 @@ struct Qwen4ExpL0DecodePlan {
     std::array<ze_command_list_handle_t, kMaxLayers> acc_cl{};
     std::array<ze_command_list_handle_t, kMaxLayers> dyn_hot_cl{};
     ze_command_list_handle_t head_cl = nullptr;
+    // Monolithic single-submit command list (embed + all layers + PLE + head + argmax)
+    // synchronized with host CPU cold experts via L0 hardware events (WaitOnEvents / HostSignal).
+    ze_command_list_handle_t full_cl = nullptr;
 
     // Device control blocks updated once per token via static embed_cl (zero graph rebuild).
     aurex::GraphControl* d_ctrl = nullptr;
     int* d_conv_heads = nullptr; // [rows * 48] s32
     int* d_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* d_resident_slots = nullptr; // [num_resident_slots]
+    int32_t* d_argmax_scratch = nullptr;                     // [rows * 320] s32
+    aurex::ArgmaxMarginResult* d_argmax_out = nullptr;       // [rows]
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
     aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;  // [num_full_layers] (streamed KV only)
     float* d_sdpa_partials = nullptr;                        // fallback only if buf_.decode_attn_partials too small
@@ -89,6 +96,7 @@ struct Qwen4ExpL0DecodePlan {
     int* h_conv_heads = nullptr; // [rows * 48] s32
     int* h_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* h_resident_slots = nullptr;
+    aurex::ArgmaxMarginResult* h_argmax_out = nullptr;       // [rows] pinned D2H mirror
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
 
     // Static Level Zero Event Pool (host-visible, zero cross-queue events).
@@ -98,11 +106,13 @@ struct Qwen4ExpL0DecodePlan {
     static constexpr uint32_t kEvRouteBase = 0;
     static constexpr uint32_t kEvL0Done = 48;
     static constexpr uint32_t kEvHeadDone = 49;
-    static constexpr uint32_t kTotalEvents = 56;
+    static constexpr uint32_t kEvCpuDoneBase = 56;
+    static constexpr uint32_t kTotalEvents = 112;
 
     std::unique_ptr<aurex::EventPool> events;
 
     ze_event_handle_t ev_route(int L) const { return events->event(kEvRouteBase + static_cast<uint32_t>(L)); }
+    ze_event_handle_t ev_cpu_done(int L) const { return events->event(kEvCpuDoneBase + static_cast<uint32_t>(L)); }
     ze_event_handle_t ev_l0_done() const { return events->event(kEvL0Done); }
     ze_event_handle_t ev_head_done() const { return events->event(kEvHeadDone); }
 
@@ -126,6 +136,7 @@ struct Qwen4ExpL0DecodePlan {
         for (auto& cl : acc_cl) destroy_cl(cl);
         for (auto& cl : dyn_hot_cl) destroy_cl(cl);
         destroy_cl(head_cl);
+        destroy_cl(full_cl);
         events.reset();
         if (actx && actx->ze_context()) {
             auto free_mem = [zctx = actx->ze_context()](auto*& ptr) {
@@ -138,6 +149,8 @@ struct Qwen4ExpL0DecodePlan {
             free_mem(d_conv_heads);
             free_mem(d_ple_conv_head);
             free_mem(d_resident_slots);
+            free_mem(d_argmax_scratch);
+            free_mem(d_argmax_out);
             free_mem(d_kv_segs);
             free_mem(d_kv_maps);
             free_mem(d_sdpa_partials);
@@ -145,6 +158,7 @@ struct Qwen4ExpL0DecodePlan {
             free_mem(h_conv_heads);
             free_mem(h_ple_conv_head);
             free_mem(h_resident_slots);
+            free_mem(h_argmax_out);
             free_mem(h_kv_segs);
         }
         compiled = false;

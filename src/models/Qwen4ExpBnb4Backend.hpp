@@ -416,6 +416,18 @@ public:
     void ResumeSession(Context& ctx, Session& session);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
+    bool ConsumeLastL0Argmax(int* outToken) {
+        if (last_l0_argmax_rows_ == 1) {
+            const auto& lr = last_l0_argmax_[0];
+            last_l0_argmax_rows_ = 0;
+            if (lr.nonfinite || lr.index < 0 || lr.index >= cfg_.vocab_size) {
+                throw std::runtime_error("Qwen4Exp returned nonfinite or invalid L0 greedy logits");
+            }
+            if (outToken) *outToken = static_cast<int>(lr.index);
+            return true;
+        }
+        return false;
+    }
 
     void init_for_testing(Context& ctx, int num_layers = 4, int max_seq_len = 64) {
         context_ = &ctx;
@@ -742,6 +754,9 @@ private:
     std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     bool last_forward_was_l0_ = false;
     int consecutive_b1_decode_steps_ = 0;
+    int last_l0_argmax_rows_ = 0;
+    std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
+    bool mtp_sycl_idle_for_l0_ = false;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the

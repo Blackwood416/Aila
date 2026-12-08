@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -321,6 +322,9 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->sdpa_split = 64;
     plan->lm_head_q8 = lmHeadQ8Enabled_;
     plan->lm_head_nf4 = lmHeadNf4Enabled_;
+    static const bool s_head_argmax = aila::env::read_flag("AILA_Q4E_L0_HEAD_ARGMAX", true);
+    static const bool s_monolithic = aila::env::read_flag("AILA_Q4E_L0_MONOLITHIC", true);
+    plan->head_argmax_enabled = s_head_argmax;
     const bool ple_l0_ok = ple_.is_initialized() &&
         ple_.embed_dim() == hidden_size_ &&
         ple_.hc_hidden_size() == 4 * hidden_size_ &&
@@ -337,6 +341,12 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         ple_.ensure_l0_compute_capacity(ctx, rows);
     }
     plan->ple_l0_enabled = ple_l0_ok;
+    plan->monolithic_enabled = s_monolithic && ple_l0_ok &&
+        expert_executor_.cpu_overlap_enabled() &&
+        expert_executor_.max_cpu_credits() >= cfg_.num_experts_per_tok &&
+        rows * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
+        cold_split_num_ == 0 &&
+        (rows == 1 || expert_executor_.CanExecuteArenaColdRows(rows));
     plan->ple_conv_state_ptr = ple_l0_ok ? session.ple_state_.conv_state.data() : nullptr;
     plan->ple_workspace_gen = ple_l0_ok ? ple_.workspace_generation() : 0;
     plan->sparse_phase = sparse_phase;
@@ -396,6 +406,14 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->d_ple_conv_head = static_cast<int*>(alloc_dev(64, "zeMemAllocDevice(d_ple_conv_head)"));
     plan->d_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
         alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_slots)"));
+    if (plan->head_argmax_enabled) {
+        plan->d_argmax_scratch = static_cast<int32_t*>(
+            alloc_dev(static_cast<size_t>(rows) * 320u * sizeof(int32_t), "zeMemAllocDevice(d_argmax_scratch)"));
+        plan->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
+            alloc_dev(static_cast<size_t>(rows) * sizeof(aurex::ArgmaxMarginResult), "zeMemAllocDevice(d_argmax_out)"));
+        plan->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
+            alloc_host(static_cast<size_t>(rows) * sizeof(aurex::ArgmaxMarginResult), "zeMemAllocHost(h_argmax_out)"));
+    }
     plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(ctrl_bytes, "zeMemAllocHost(h_ctrl)"));
     plan->h_conv_heads = static_cast<int*>(alloc_host(conv_bytes, "zeMemAllocHost(h_conv_heads)"));
     plan->h_ple_conv_head = static_cast<int*>(alloc_host(64, "zeMemAllocHost(h_ple_conv_head)"));
@@ -459,10 +477,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_check(zeCommandListClose(cl), "zeCommandListClose(sync_slots_cl)");
     }
 
-    // 1. Static embed_cl: uploads 4x repeated embedding row(s) + d_ctrl + d_conv_heads (+ d_kv_segs).
-    {
-        ze_command_list_handle_t cl = create_regular_cl(actx);
-        plan->embed_cl = cl;
+    // 1. Embed H2D upload helper (4x repeated embedding row(s) + d_ctrl + d_conv_heads (+ d_kv_segs)).
+    auto append_embed_body = [&](ze_command_list_handle_t cl) {
         const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
         bf16* hidden4_dst = buf_.hidden4.data_as<bf16>();
         for (int r = 0; r < rows; ++r) {
@@ -492,6 +508,12 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                      "embed_cl copy d_kv_segs");
         }
         l0_barrier(cl);
+    };
+
+    if (!plan->monolithic_enabled) {
+        ze_command_list_handle_t cl = create_regular_cl(actx);
+        plan->embed_cl = cl;
+        append_embed_body(cl);
         l0_check(zeCommandListClose(cl), "zeCommandListClose(embed_cl)");
     }
 
@@ -543,8 +565,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_barrier(pcl);
     };
 
-    // 1b. Static ple_cl: native L0 Layer-1 PLE.
-    if (plan->ple_l0_enabled) {
+    // 1b. Static ple_cl: native L0 Layer-1 PLE (inlined in full_cl when monolithic_enabled).
+    if (plan->ple_l0_enabled && !plan->monolithic_enabled) {
         ze_command_list_handle_t pcl = create_regular_cl(actx);
         plan->ple_cl = pcl;
         append_ple_body(pcl, /*copy_embed_here=*/true);
@@ -625,6 +647,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_barrier(cl);
     };
 
+    ze_command_list_handle_t full_cl = nullptr;
+    if (plan->monolithic_enabled) {
+        full_cl = create_regular_cl(actx);
+        plan->full_cl = full_cl;
+        append_embed_body(full_cl);
+    }
+
     for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
         auto& layer = layers_[L];
         auto& cache = session.layerCaches_[L];
@@ -632,8 +661,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         const bf16* pending_y = has_pending_mlp ? buf_.y.data_as<bf16>() : nullptr;
         const float* pending_inj = has_pending_mlp ? buf_.hc_inject_f32.data_as<float>() : nullptr;
 
-        ze_command_list_handle_t cl = create_regular_cl(actx);
-        plan->layer_cl[L] = cl;
+        ze_command_list_handle_t cl = plan->monolithic_enabled ? full_cl : create_regular_cl(actx);
+        if (!plan->monolithic_enabled) plan->layer_cl[L] = cl;
         append_hc_l0(actx, cl, layer.attn_hc, buf_,
                      pending_y, pending_inj,
                      /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
@@ -696,6 +725,45 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     cache.linear_conv_state.data_as<float>(),
                     0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads, /*steps=*/1);
+            } else if (rows == 3 || rows == 4) {
+                if (rows == 3) {
+                    aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                        actx, cl,
+                        buf_.linear_all.data_as<bf16>(),
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        cache.linear_state.data_as<float>(),
+                        cache.linear_conv_state.data_as<float>(),
+                        buf_.attn_out.data_as<bf16>(),
+                        0, &plan->d_conv_heads[0 * 48 + L],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/false);
+                } else {
+                    aurex::detail::append_gdn_decode_4step_esimd_bf16_l0(
+                        actx, cl,
+                        buf_.linear_all.data_as<bf16>(),
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        cache.linear_state.data_as<float>(),
+                        cache.linear_conv_state.data_as<float>(),
+                        buf_.attn_out.data_as<bf16>(),
+                        0, &plan->d_conv_heads[0 * 48 + L],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/false);
+                }
+                l0_barrier(cl);
+                // Overlap conv-history commit (3 rows max) with linear_o_proj!
+                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                    actx, cl, buf_.linear_all.data_as<bf16>(),
+                    cache.linear_conv_state.data_as<float>(),
+                    0, &plan->d_conv_heads[0 * 48 + L],
+                    layer.geom.q_heads, layer.geom.v_heads, /*steps=*/rows);
             } else {
                 for (int r = 0; r < rows; ++r) {
                     aurex::detail::append_gdn_decode_esimd_bf16_l0(
@@ -817,17 +885,16 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         }
         l0_barrier(cl);
         record_post_attn(cl, L);
-        l0_check(zeCommandListClose(cl), "zeCommandListClose(layer_cl)");
 
-        // Static acc_cl[L]: fixed-address moe_ordered_accumulate reading per-layer pinned r2r/weights.
-        {
-            ze_command_list_handle_t acl = create_regular_cl(actx);
-            plan->acc_cl[L] = acl;
+        if (plan->monolithic_enabled) {
+            ze_event_handle_t ev_cpu = plan->ev_cpu_done(L);
+            l0_check(zeCommandListAppendWaitOnEvents(full_cl, 1, &ev_cpu),
+                     "append WaitOnEvents(ev_cpu_done)");
             for (int r = 0; r < rows; ++r) {
                 const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                 const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                 aurex::detail::append_moe_ordered_accumulate_bf16_l0(
-                    actx, acl,
+                    actx, full_cl,
                     down_base + static_cast<size_t>(r) * top_k * hidden_size_,
                     cpu_out_host, r2r_ptr, w_ptr,
                     sh_out_base + static_cast<size_t>(r) * hidden_size_,
@@ -835,22 +902,46 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     y_base + static_cast<size_t>(r) * hidden_size_,
                     top_k, hidden_size_);
             }
-            l0_barrier(acl, (L == 0 && !plan->ple_l0_enabled) ? plan->ev_l0_done() : nullptr);
-            l0_check(zeCommandListClose(acl), "zeCommandListClose(acc_cl)");
-        }
+            l0_barrier(full_cl);
+            if (L == 0) {
+                append_ple_body(full_cl, /*copy_embed_here=*/true);
+            }
+        } else {
+            l0_check(zeCommandListClose(cl), "zeCommandListClose(layer_cl)");
 
-        // Recyclable dyn_hot_cl[L] (for rare GPU cold staging overflow only).
-        {
-            ze_command_list_handle_t dcl = create_regular_cl(actx);
-            plan->dyn_hot_cl[L] = dcl;
-            l0_check(zeCommandListClose(dcl), "zeCommandListClose(dyn_hot_cl init)");
+            // Static acc_cl[L]: fixed-address moe_ordered_accumulate reading per-layer pinned r2r/weights.
+            {
+                ze_command_list_handle_t acl = create_regular_cl(actx);
+                plan->acc_cl[L] = acl;
+                for (int r = 0; r < rows; ++r) {
+                    const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
+                    const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
+                    aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                        actx, acl,
+                        down_base + static_cast<size_t>(r) * top_k * hidden_size_,
+                        cpu_out_host, r2r_ptr, w_ptr,
+                        sh_out_base + static_cast<size_t>(r) * hidden_size_,
+                        sh_gate_base + r,
+                        y_base + static_cast<size_t>(r) * hidden_size_,
+                        top_k, hidden_size_);
+                }
+                l0_barrier(acl, (L == 0 && !plan->ple_l0_enabled) ? plan->ev_l0_done() : nullptr);
+                l0_check(zeCommandListClose(acl), "zeCommandListClose(acc_cl)");
+            }
+
+            // Recyclable dyn_hot_cl[L] (for rare GPU cold staging overflow only).
+            {
+                ze_command_list_handle_t dcl = create_regular_cl(actx);
+                plan->dyn_hot_cl[L] = dcl;
+                l0_check(zeCommandListClose(dcl), "zeCommandListClose(dyn_hot_cl init)");
+            }
         }
     }
 
-    // Tail head_cl: final mixer HC (consuming last-layer pending MLP residual) + Q8/NF4 LM Head.
+    // Tail head_cl (or inline end of full_cl): final mixer HC + Q8/NF4 LM Head + optional Argmax+Margin.
     {
-        ze_command_list_handle_t cl = create_regular_cl(actx);
-        plan->head_cl = cl;
+        ze_command_list_handle_t cl = plan->monolithic_enabled ? full_cl : create_regular_cl(actx);
+        if (!plan->monolithic_enabled) plan->head_cl = cl;
         append_hc_l0(actx, cl, mixer_, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
                      /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
@@ -880,15 +971,27 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
             aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
         }
+        if (plan->head_argmax_enabled) {
+            l0_barrier(cl);
+            aurex::detail::append_argmax_margin_rows_bf16_l0(
+                actx, cl,
+                buf_.logits.data_as<bf16>(),
+                plan->d_argmax_scratch,
+                plan->d_argmax_out,
+                plan->h_argmax_out,
+                rows, cfg_.vocab_size);
+        }
         l0_barrier(cl, plan->ev_head_done());
         l0_check(zeCommandListClose(cl), "zeCommandListClose(head)");
     }
 
     plan->compiled = true;
+    const bool dbg_mono = plan->monolithic_enabled;
     l0_decode_plans_[static_cast<size_t>(rows - 1)] = std::move(plan);
     AILA_LOG_DEBUG("[Q4E L0Decode] compiled %d-layer rows=%d single-queue native L0 decode plan "
-                   "(hidden=%d, experts=%d, q8_head=1, sparse=%d, kv_stream=%d, kv_i8=%d, tail_only=%d, capacity=%d)",
+                   "(hidden=%d, experts=%d, q8_head=1, monolithic=%d, sparse=%d, kv_stream=%d, kv_i8=%d, tail_only=%d, capacity=%d)",
                    cfg_.num_hidden_layers, rows, hidden_size_, cfg_.num_experts,
+                   dbg_mono ? 1 : 0,
                    sparse_phase ? 1 : 0, any_kv_stream ? 1 : 0, any_kv_int8 ? 1 : 0,
                    any_tail_only ? 1 : 0, session.Capacity());
     return true;
@@ -983,6 +1086,12 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->kv_stream_enabled == cur_kv_stream &&
         plan_slot->kv_int8 == cur_kv_i8 &&
         plan_slot->tail_only == cur_tail_only &&
+        (!plan_slot->monolithic_enabled ||
+         (expert_executor_.cpu_overlap_enabled() &&
+          expert_executor_.max_cpu_credits() >= cfg_.num_experts_per_tok &&
+          count * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
+          cold_split_num_ == 0 &&
+          (count == 1 || expert_executor_.CanExecuteArenaColdRows(count)))) &&
         plan_slot->session_id == session.session_instance_id() &&
         plan_slot->session_gen == session.generation() &&
         plan_slot->runtime_gen == runtime_generation_ &&
@@ -1065,7 +1174,9 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         }
     }
 
-    if (count > 1 || !last_forward_was_l0_ || compressed_catchup) {
+    const bool skip_sycl_wait =
+        (count == 1 && last_forward_was_l0_) || (count > 1 && mtp_sycl_idle_for_l0_);
+    if (!skip_sycl_wait || compressed_catchup) {
         ctx.queue().wait_and_throw();
     }
     if (embed_h2d_event_ != sycl::event{}) {
@@ -1131,7 +1242,16 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     }
     cold_split_this_forward_ = (count == 1) && cold_split_num_ > 0 && direct_arena_stage_ && copy_q_ != nullptr;
 
-    plan.events->reset_all();
+    for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
+        plan.events->reset(Qwen4ExpL0DecodePlan::kEvRouteBase + static_cast<uint32_t>(L));
+        if (plan.monolithic_enabled) {
+            plan.events->reset(Qwen4ExpL0DecodePlan::kEvCpuDoneBase + static_cast<uint32_t>(L));
+        }
+    }
+    if (!plan.monolithic_enabled) {
+        plan.events->reset(Qwen4ExpL0DecodePlan::kEvL0Done);
+    }
+    plan.events->reset(Qwen4ExpL0DecodePlan::kEvHeadDone);
 
     for (int r = 0; r < count; ++r) {
         plan.h_ctrl[r] = aurex::GraphControl{};
@@ -1165,8 +1285,33 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
 
     ze_command_queue_handle_t comp_q = actx.ze_compute_queue();
 
-    // 2. Submit static {[sync_slots_cl], embed_cl, layer_cl[0]} in ONE single WDDM submit.
-    {
+    struct L0MonolithicGuard {
+        int num_layers = 0;
+        Qwen4ExpL0DecodePlan* plan_ptr = nullptr;
+        ze_event_handle_t ev_done = nullptr;
+        bool active = false;
+        ~L0MonolithicGuard() noexcept {
+            if (active && plan_ptr) {
+                for (int l = 0; l < num_layers; ++l) {
+                    (void)zeEventHostSignal(plan_ptr->ev_cpu_done(l));
+                }
+                if (ev_done) {
+                    (void)zeEventHostSynchronize(ev_done, 5000000000ULL);
+                }
+            }
+        }
+    } mono_guard{cfg_.num_hidden_layers, &plan, plan.ev_head_done(), false};
+
+    // 2. Submit command list(s) in ONE WDDM submit.
+    if (plan.monolithic_enabled) {
+        ze_command_list_handle_t init_batch[2]{};
+        uint32_t init_n = 0;
+        if (need_sync_slots) init_batch[init_n++] = plan.sync_slots_cl;
+        init_batch[init_n++] = plan.full_cl;
+        l0_check(zeCommandQueueExecuteCommandLists(comp_q, init_n, init_batch, nullptr),
+                 "exec {[sync_slots_cl], full_cl}");
+        mono_guard.active = true;
+    } else {
         ze_command_list_handle_t init_batch[3]{};
         uint32_t init_n = 0;
         if (need_sync_slots) init_batch[init_n++] = plan.sync_slots_cl;
@@ -1186,7 +1331,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
 
     for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
         // Wait for router_softmax_topk (+ x_host mirror). GPU immediately continues running
-        // shared expert + device-routed MoE hot experts inside layer_cl[L] with zero host bubble!
+        // shared expert + device-routed MoE hot experts with zero host bubble!
         {
             const auto t_r0 = prof_clock::now();
             l0_check(zeEventHostSynchronize(plan.ev_route(L), UINT64_MAX), "sync ev_route");
@@ -1313,6 +1458,12 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         }
         cpu_guard.active = (total_cpu_count > 0);
 
+        if (plan.monolithic_enabled && gpu_cold_count > 0) {
+            throw std::runtime_error(
+                "Qwen4Exp L0 monolithic unexpected GPU cold staging overflow at layer=" +
+                std::to_string(L) + " gpu_cold_count=" + std::to_string(gpu_cold_count));
+        }
+
         StagingBatch staging{};
         if (gpu_cold_count > 0) {
             sycl::queue& dma_q = copy_q_ ? *copy_q_ : ctx.queue();
@@ -1393,8 +1544,21 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
             }
         }
 
-        // 3e. Submit static acc_cl[L] + NEXT layer (or head_cl) in ONE WDDM batch.
-        if (staging.count > 0) {
+        // 3e. Signal GPU (monolithic full_cl) or submit static acc_cl[L] + NEXT CL.
+        if (plan.monolithic_enabled) {
+            if (L == 0) {
+                const auto t_ple0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
+                ple_.wait_host_prepared(ple_ticket_);
+                ple_.commit(ple_ticket_, session.ple_state_);
+                session.ple_state_.conv_head = (session.ple_state_.conv_head + count) % Qwen4ExpPle::CONV_STATE_LEN;
+                if (s_work_summary) prof_ple_ms += prof_ms(t_ple0, prof_clock::now());
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+            _mm_sfence();
+#endif
+            l0_check(zeEventHostSignal(plan.ev_cpu_done(L)), "zeEventHostSignal(ev_cpu_done)");
+        } else if (staging.count > 0) {
             l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.acc_cl[L], nullptr), "exec acc_cl[L] staging");
             l0_check(zeCommandQueueSynchronize(comp_q, UINT64_MAX), "sync staging acc_cl");
             adaptive_cache_.RecordStagingConsumer(staging.ping_pong_index, sycl::event{});
@@ -1480,6 +1644,13 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     }
 
     l0_check(zeEventHostSynchronize(plan.ev_head_done(), UINT64_MAX), "sync ev_head_done");
+    mono_guard.active = false;
+    if (plan.head_argmax_enabled && plan.h_argmax_out != nullptr) {
+        for (int r = 0; r < count; ++r) {
+            last_l0_argmax_[static_cast<size_t>(r)] = plan.h_argmax_out[r];
+        }
+        last_l0_argmax_rows_ = count;
+    }
     if (s_work_summary) prof_head_ms += prof_ms(t_head0, prof_clock::now());
 
     lastTokenLogits_ = Tensor::view(ctx, buf_.logits.data(),

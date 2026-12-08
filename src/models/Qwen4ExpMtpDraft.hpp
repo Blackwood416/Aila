@@ -59,9 +59,14 @@ public:
     void Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
               int position, bool kvOnly = false,
               void (*onBeforeCpuCold)(void*) = nullptr, void* onBeforeCpuColdCtx = nullptr,
-              int* greedyOutToken = nullptr);
+              int* greedyOutToken = nullptr, float* greedyOutMargin = nullptr,
+              bool syclQueueIdle = false, int asyncKvSlot = -1);
     void StepBatchKvOnly(State& state, const sycl::ext::oneapi::bfloat16* hidden,
                          const int* tokens, int count, int startPosition);
+    bool TryCopyHiddenL0Async(sycl::ext::oneapi::bfloat16* dst,
+                              const sycl::ext::oneapi::bfloat16* src, size_t elems);
+    void FlushAsyncL0Kv();
+    bool LastStepUsedL0() const noexcept;
     int NumExpertSlots() const noexcept { return num_slots_; }
 
 private:
@@ -183,7 +188,8 @@ private:
     bool TryStepL0(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                    int position, bool kvOnly,
                    void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
-                   int* greedyOutToken);
+                   int* greedyOutToken, float* greedyOutMargin,
+                   bool syclQueueIdle, int asyncKvSlot);
     void ReleaseL0DraftCache() noexcept;
 
     std::array<ops::MoeExpertSlotDev, kMaxMtpExpertsPerStep> slots_{};

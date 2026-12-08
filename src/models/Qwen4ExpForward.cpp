@@ -618,6 +618,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     const int* tokenIdsDevice, int count, bool lastTokenOnly,
     const ForwardOptions& options) {
     ValidateSession(session);
+    last_l0_argmax_rows_ = 0;
     if (count <= 0) return buf_.logits;
     session.EnsureKvHostCapacity(ctx, session.CurrentLength() + count);
     ValidateGdnHeadPath(session, count);

@@ -36,6 +36,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
         const void* qsa_active_ptr = nullptr;
         int capacity = 0;
         int ring_bank = 0;
+        int kv_slot = -1;
         bool kv_only = false;
         bool sparse_phase = false;
         bool kv_stream = false;
@@ -47,24 +48,35 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
         ze_command_list_handle_t cl = nullptr;
     };
 
+    struct CopyEntry {
+        void* dst = nullptr;
+        const void* src = nullptr;
+        size_t bytes = 0;
+        ze_command_list_handle_t cl = nullptr;
+    };
+
     aurex::Context* actx = nullptr;
     std::unique_ptr<aurex::EventPool> events;
     aurex::GraphControl* d_ctrl = nullptr;
     aurex::GraphControl* h_ctrl = nullptr;
     bf16* h_embed_row = nullptr;
+    std::array<aurex::GraphControl*, 3> h_ctrl_kv{};
+    std::array<bf16*, 3> h_embed_row_kv{};
+    std::array<aurex::detail::KvStreamWriteDesc*, 3> h_kv_segs_kv{};
     int32_t* d_router_ids = nullptr;
     float* d_router_weights = nullptr;
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
     aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
     float* d_sdpa_partials = nullptr;
-    int32_t* d_argmax_keys = nullptr;
-    int32_t* d_argmax_ids = nullptr;
-    int32_t* d_argmax_out = nullptr;
-    int32_t* h_argmax_out = nullptr;
+    int32_t* d_argmax_scratch = nullptr;
+    aurex::ArgmaxMarginResult* d_argmax_out = nullptr;
+    aurex::ArgmaxMarginResult* h_argmax_out = nullptr;
     int sdpa_split = 64;
     bool last_step_was_l0 = false;
+    int last_async_ev = -1;
     std::vector<Entry> entries;
+    std::vector<CopyEntry> copy_entries;
 
     void destroy() noexcept {
         if (actx) {
@@ -77,6 +89,13 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
             }
         }
         entries.clear();
+        for (auto& c : copy_entries) {
+            if (c.cl) {
+                (void)zeCommandListDestroy(c.cl);
+                c.cl = nullptr;
+            }
+        }
+        copy_entries.clear();
         events.reset();
         if (actx && actx->ze_context()) {
             auto free_m = [zctx = actx->ze_context()](auto*& p) {
@@ -85,19 +104,22 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
             free_m(d_ctrl);
             free_m(h_ctrl);
             free_m(h_embed_row);
+            for (auto& p : h_ctrl_kv) free_m(p);
+            for (auto& p : h_embed_row_kv) free_m(p);
+            for (auto& p : h_kv_segs_kv) free_m(p);
             free_m(d_router_ids);
             free_m(d_router_weights);
             free_m(d_kv_segs);
             free_m(h_kv_segs);
             free_m(d_kv_maps);
             free_m(d_sdpa_partials);
-            free_m(d_argmax_keys);
-            free_m(d_argmax_ids);
+            free_m(d_argmax_scratch);
             free_m(d_argmax_out);
             free_m(h_argmax_out);
         }
         actx = nullptr;
         last_step_was_l0 = false;
+        last_async_ev = -1;
     }
 
     ~L0DraftCache() noexcept { destroy(); }
@@ -738,6 +760,7 @@ void Qwen4ExpMtpDraft::EnsureKvHostCapacity(State& state, int requiredTokens) {
 
 void Qwen4ExpMtpDraft::SuspendState(State& state, int validTokenCount) {
     if (state.gpu_suspended) return;
+    FlushAsyncL0Kv();
     auto& cache = state.cache;
     const int valid_toks = std::clamp(validTokenCount, 0, state.capacity);
     state.suspended_token_count = valid_toks;
@@ -852,10 +875,13 @@ void Qwen4ExpMtpDraft::ResumeState(State& state) {
 void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                             int position, bool kvOnly,
                             void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
-                            int* greedyOutToken) {
-    if (TryStepL0(state, hidden, token, position, kvOnly, onBeforeCpuCold, onBeforeCpuColdCtx, greedyOutToken)) {
+                            int* greedyOutToken, float* greedyOutMargin,
+                            bool syclQueueIdle, int asyncKvSlot) {
+    if (TryStepL0(state, hidden, token, position, kvOnly, onBeforeCpuCold, onBeforeCpuColdCtx,
+                  greedyOutToken, greedyOutMargin, syclQueueIdle, asyncKvSlot)) {
         return;
     }
+    FlushAsyncL0Kv();
     if (l0_cache_) l0_cache_->last_step_was_l0 = false;
     auto& cache = state.cache;
     const int capacity = state.capacity > 0 ? state.capacity : static_cast<int>(cache.k.shape(1));
@@ -1198,6 +1224,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
 void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                                        const int* tokens, int count, int startPosition) {
     if (count <= 0) return;
+    FlushAsyncL0Kv();
     if (l0_cache_) l0_cache_->last_step_was_l0 = false;
     const size_t hc_stride = static_cast<size_t>(hc_hidden_);
     const size_t h_stride = static_cast<size_t>(hidden_);
@@ -1508,13 +1535,76 @@ void Qwen4ExpMtpDraft::ReleaseL0DraftCache() noexcept {
     }
 }
 
+void Qwen4ExpMtpDraft::FlushAsyncL0Kv() {
+    if (l0_cache_ && l0_cache_->last_async_ev >= 0 && l0_cache_->events) {
+        draft_l0_check(
+            zeEventHostSynchronize(
+                l0_cache_->events->event(static_cast<uint32_t>(l0_cache_->last_async_ev)),
+                UINT64_MAX),
+            "sync draft async kvOnly");
+        l0_cache_->last_async_ev = -1;
+    }
+}
+
+bool Qwen4ExpMtpDraft::LastStepUsedL0() const noexcept {
+    return l0_cache_ && l0_cache_->last_step_was_l0;
+}
+
+bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t elems) {
+    if (!l0_cache_ || !l0_cache_->actx || !l0_cache_->events || !dst || !src || elems == 0) {
+        return false;
+    }
+    auto& dc = *l0_cache_;
+    auto& actx = *dc.actx;
+    const size_t bytes = elems * sizeof(bf16);
+    L0DraftCache::CopyEntry* found = nullptr;
+    for (auto& c : dc.copy_entries) {
+        if (c.dst == dst && c.src == src && c.bytes == bytes) {
+            found = &c;
+            break;
+        }
+    }
+    if (!found) {
+        if (dc.copy_entries.size() >= 16) {
+            actx.sync_compute();
+            for (auto& c : dc.copy_entries) {
+                if (c.cl) (void)zeCommandListDestroy(c.cl);
+            }
+            dc.copy_entries.clear();
+        }
+        L0DraftCache::CopyEntry ce{};
+        ce.dst = dst;
+        ce.src = src;
+        ce.bytes = bytes;
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        draft_l0_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &ce.cl),
+                       "draft copy_hidden cl create");
+        draft_l0_check(zeCommandListAppendMemoryCopy(ce.cl, dst, src, bytes, nullptr, 0, nullptr),
+                       "draft copy_hidden append");
+        draft_l0_barrier(ce.cl, dc.events->event(1));
+        draft_l0_check(zeCommandListClose(ce.cl), "draft copy_hidden close");
+        dc.copy_entries.push_back(ce);
+        found = &dc.copy_entries.back();
+    }
+    dc.events->reset(1);
+    draft_l0_check(
+        zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &found->cl, nullptr),
+        "exec draft copy_hidden");
+    dc.last_async_ev = 1;
+    return true;
+}
+
 bool Qwen4ExpMtpDraft::TryStepL0(
     State& state, const bf16* hidden, int token, int position, bool kvOnly,
     void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
-    int* greedyOutToken) {
+    int* greedyOutToken, float* greedyOutMargin,
+    bool syclQueueIdle, int asyncKvSlot) {
     static const bool s_l0_draft = aila::env::read_flag("AILA_Q4E_MTP_L0_DRAFT", true);
-    // Keep kvOnly async on ctx_.queue() so verify tail never blocks waiting for prior SYCL events.
-    if (kvOnly || !s_l0_draft || !d_draft_slots_ || !d_draft_slot_map_ || num_slots_ != num_experts_) {
+    // Keep legacy SYCL overlapped kvOnly (asyncKvSlot < 0) on ctx_.queue(); use native L0 for
+    // full draft steps and async L0 kvOnly tail slots (0..2).
+    if ((kvOnly && (asyncKvSlot < 0 || asyncKvSlot >= 3)) ||
+        (!kvOnly && asyncKvSlot >= 0) ||
+        !s_l0_draft || !d_draft_slots_ || !d_draft_slot_map_ || num_slots_ != num_experts_) {
         return false;
     }
     const bool dims_ok =
@@ -1561,7 +1651,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     if (!l0_cache_) {
         l0_cache_ = std::make_unique<L0DraftCache>();
         l0_cache_->actx = &actx;
-        l0_cache_->events = std::make_unique<aurex::EventPool>(actx, 4, true, false);
+        l0_cache_->events = std::make_unique<aurex::EventPool>(actx, 8, true, false);
         l0_cache_->sdpa_split = std::clamp(aila::env::read_int("AILA_Q4E_L0_SDPA_SPLIT", 64), 32, 128);
         ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
         ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
@@ -1578,15 +1668,20 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         l0_cache_->d_ctrl = static_cast<aurex::GraphControl*>(alloc_d(sizeof(aurex::GraphControl)));
         l0_cache_->h_ctrl = static_cast<aurex::GraphControl*>(alloc_h(sizeof(aurex::GraphControl)));
         l0_cache_->h_embed_row = static_cast<bf16*>(alloc_h(static_cast<size_t>(hidden_) * sizeof(bf16)));
+        for (int ks = 0; ks < 3; ++ks) {
+            l0_cache_->h_ctrl_kv[ks] = static_cast<aurex::GraphControl*>(alloc_h(sizeof(aurex::GraphControl)));
+            l0_cache_->h_embed_row_kv[ks] = static_cast<bf16*>(alloc_h(static_cast<size_t>(hidden_) * sizeof(bf16)));
+            l0_cache_->h_kv_segs_kv[ks] = static_cast<aurex::detail::KvStreamWriteDesc*>(
+                alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
+        }
         l0_cache_->d_router_ids = static_cast<int32_t*>(alloc_d(64));
         l0_cache_->d_router_weights = static_cast<float*>(alloc_d(64));
         l0_cache_->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_d(sizeof(aurex::detail::KvStreamWriteDesc)));
         l0_cache_->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
         l0_cache_->d_kv_maps = static_cast<aurex::detail::QsaKvStreamMapDesc*>(alloc_d(sizeof(aurex::detail::QsaKvStreamMapDesc)));
-        l0_cache_->d_argmax_keys = static_cast<int32_t*>(alloc_d(64 * sizeof(int32_t)));
-        l0_cache_->d_argmax_ids = static_cast<int32_t*>(alloc_d(64 * sizeof(int32_t)));
-        l0_cache_->d_argmax_out = static_cast<int32_t*>(alloc_d(sizeof(int32_t)));
-        l0_cache_->h_argmax_out = static_cast<int32_t*>(alloc_h(sizeof(int32_t)));
+        l0_cache_->d_argmax_scratch = static_cast<int32_t*>(alloc_d(320 * sizeof(int32_t)));
+        l0_cache_->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_d(sizeof(aurex::ArgmaxMarginResult)));
+        l0_cache_->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_h(sizeof(aurex::ArgmaxMarginResult)));
     }
 
     auto& dc = *l0_cache_;
@@ -1622,6 +1717,12 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     const void* sc_ptr = sparse_phase ? b.qsa_tile_block_scores.data() : nullptr;
     const void* ab_ptr = sparse_phase ? b.qsa_tile_active_blocks.data() : nullptr;
 
+    const int kv_slot = kvOnly ? asyncKvSlot : -1;
+    bf16* h_embed_ptr = (kv_slot >= 0) ? dc.h_embed_row_kv[kv_slot] : dc.h_embed_row;
+    aurex::GraphControl* h_ctrl_ptr = (kv_slot >= 0) ? dc.h_ctrl_kv[kv_slot] : dc.h_ctrl;
+    aurex::detail::KvStreamWriteDesc* h_kv_segs_ptr = (kv_slot >= 0) ? dc.h_kv_segs_kv[kv_slot] : dc.h_kv_segs;
+    const uint32_t sig_ev_idx = (kv_slot >= 0) ? static_cast<uint32_t>(2 + kv_slot) : 0u;
+
     L0DraftCache::Entry* found = nullptr;
     for (auto& e : dc.entries) {
         if (e.hidden_ptr == hidden && e.k_ptr == k_ptr && e.v_ptr == v_ptr &&
@@ -1631,7 +1732,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             e.y_ptr == b.y.data() && e.logits_ptr == b.logits.data() &&
             e.partials_ptr == sdpa_partials_ptr && e.qsa_scores_ptr == sc_ptr &&
             e.qsa_active_ptr == ab_ptr && e.capacity == capacity &&
-            e.ring_bank == ring_bank && e.kv_only == kvOnly &&
+            e.ring_bank == ring_bank && e.kv_slot == kv_slot && e.kv_only == kvOnly &&
             e.sparse_phase == sparse_phase && e.kv_stream == kv_stream &&
             e.kv_int8 == kv_int8 && e.tail_only == tail_only &&
             e.lm_head_nf4 == target_.lmHeadNf4Enabled_ && e.lm_head_q8 == target_.lmHeadQ8Enabled_ &&
@@ -1642,7 +1743,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     }
 
     if (!found) {
-        if (dc.entries.size() >= 12) {
+        if (dc.entries.size() >= 24) {
             actx.sync_compute();
             for (auto& e : dc.entries) {
                 if (e.cl) (void)zeCommandListDestroy(e.cl);
@@ -1682,6 +1783,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         entry.qsa_active_ptr = ab_ptr;
         entry.capacity = capacity;
         entry.ring_bank = ring_bank;
+        entry.kv_slot = kv_slot;
         entry.kv_only = kvOnly;
         entry.sparse_phase = sparse_phase;
         entry.kv_stream = kv_stream;
@@ -1697,16 +1799,16 @@ bool Qwen4ExpMtpDraft::TryStepL0(
 
         // 1. Upload staged embedding row + GraphControl (+ KvStreamWriteDesc if streamed).
         draft_l0_check(zeCommandListAppendMemoryCopy(
-                           cl, embed_.data(), dc.h_embed_row, static_cast<size_t>(hidden_) * sizeof(bf16),
+                           cl, embed_.data(), h_embed_ptr, static_cast<size_t>(hidden_) * sizeof(bf16),
                            nullptr, 0, nullptr),
                        "draft copy embed");
         draft_l0_check(zeCommandListAppendMemoryCopy(
-                           cl, dc.d_ctrl, dc.h_ctrl, sizeof(aurex::GraphControl),
+                           cl, dc.d_ctrl, h_ctrl_ptr, sizeof(aurex::GraphControl),
                            nullptr, 0, nullptr),
                        "draft copy d_ctrl");
         if (kv_stream) {
             draft_l0_check(zeCommandListAppendMemoryCopy(
-                               cl, dc.d_kv_segs, dc.h_kv_segs, sizeof(aurex::detail::KvStreamWriteDesc),
+                               cl, dc.d_kv_segs, h_kv_segs_ptr, sizeof(aurex::detail::KvStreamWriteDesc),
                                nullptr, 0, nullptr),
                            "draft copy d_kv_segs");
         }
@@ -1779,7 +1881,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             /*rotary_dim=*/64, kv_stride, target_.cfg_.rope.rope_theta, eps_);
 
         if (kvOnly) {
-            draft_l0_barrier(cl, dc.events->event(0));
+            draft_l0_barrier(cl, dc.events->event(sig_ev_idx));
             draft_l0_check(zeCommandListClose(cl), "draft cl close (kvOnly)");
         } else {
             draft_l0_barrier(cl);
@@ -1905,12 +2007,13 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             }
             if (with_argmax) {
                 draft_l0_barrier(cl);
-                const auto lg_v = aurex::TensorView::make_1d(
-                    b.logits.data(), target_.cfg_.vocab_size, aurex::DType::BF16);
-                const auto pk_v = aurex::TensorView::make_1d(dc.d_argmax_keys, 64, aurex::DType::I32);
-                const auto pi_v = aurex::TensorView::make_1d(dc.d_argmax_ids, 64, aurex::DType::I32);
-                const auto po_v = aurex::TensorView::make_1d(dc.d_argmax_out, 1, aurex::DType::I32);
-                aurex::detail::append_argmax_bf16_l0(actx, cl, lg_v, pk_v, pi_v, po_v, dc.h_argmax_out);
+                aurex::detail::append_argmax_margin_rows_bf16_l0(
+                    actx, cl,
+                    b.logits.data_as<bf16>(),
+                    dc.d_argmax_scratch,
+                    dc.d_argmax_out,
+                    dc.h_argmax_out,
+                    1, target_.cfg_.vocab_size);
             }
             draft_l0_barrier(cl, dc.events->event(0));
             draft_l0_check(zeCommandListClose(cl), "draft cl close (full)");
@@ -1921,19 +2024,19 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     }
 
     // Ensure prior SYCL writes to `hidden` (e.g. lastHidden or hiddenRows) are visible on L0 compute queue.
-    if (!(dc.last_step_was_l0 && hidden == b.hidden4.data())) {
+    if (!syclQueueIdle && !(dc.last_step_was_l0 && hidden == b.hidden4.data())) {
         ctx_.queue().wait_and_throw();
     }
 
-    std::memcpy(dc.h_embed_row,
+    std::memcpy(h_embed_ptr,
                 embeddingTable_.ptr + static_cast<size_t>(token) * static_cast<size_t>(hidden_) * sizeof(bf16),
                 static_cast<size_t>(hidden_) * sizeof(bf16));
-    dc.h_ctrl[0] = aurex::GraphControl{};
-    dc.h_ctrl[0].step = position;
-    dc.h_ctrl[0].seq_len = position + 1;
+    h_ctrl_ptr[0] = aurex::GraphControl{};
+    h_ctrl_ptr[0].step = position;
+    h_ctrl_ptr[0].seq_len = position + 1;
     if (kv_stream) {
         const auto segs = cache.KvHostSegments(capacity);
-        auto& dst = dc.h_kv_segs[0];
+        auto& dst = h_kv_segs_ptr[0];
         dst = aurex::detail::KvStreamWriteDesc{};
         for (int s = 0; s < segs.num_segments && s < 16; ++s) {
             dst.host_k[s] = segs.k[s];
@@ -1948,27 +2051,44 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         dst.num_segments = segs.num_segments;
     }
 
-    dc.events->reset_all();
+    dc.events->reset(sig_ev_idx);
     draft_l0_check(
         zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &found->cl, nullptr),
-        "exec draft_cl");
+        kvOnly ? "exec draft_cl (kvOnly)" : "exec draft_cl");
 
-    // Overlap target recurrent checkpoint capture on SYCL queue while draft_cl runs on L0 compute queue!
-    if (!kvOnly && onBeforeCpuCold) {
+    if (kvOnly) {
+        dc.last_async_ev = static_cast<int>(sig_ev_idx);
+        if ((position + 1) % 4 == 0) {
+            cache.num_compressed_blocks = (position + 1) / 4;
+        }
+        dc.last_step_was_l0 = true;
+        return true;
+    }
+
+    // Overlap target recurrent checkpoint capture (on L0 Main Copy Engine ordinal 1) while draft_cl runs on ordinal 0!
+    if (onBeforeCpuCold) {
         onBeforeCpuCold(onBeforeCpuColdCtx);
     }
 
     draft_l0_check(zeEventHostSynchronize(dc.events->event(0), UINT64_MAX), "sync draft_cl");
+    dc.last_async_ev = -1;
     if (with_argmax) {
-        *greedyOutToken = static_cast<int>(dc.h_argmax_out[0]);
+        const auto& res = dc.h_argmax_out[0];
+        if (res.nonfinite) {
+            *greedyOutToken = -1;
+        } else {
+            *greedyOutToken = static_cast<int>(res.index);
+            if (greedyOutMargin != nullptr) {
+                const float m = res.top1 - res.top2;
+                *greedyOutMargin = std::isfinite(m) ? std::max(0.0f, m) : 0.0f;
+            }
+        }
     }
     if ((position + 1) % 4 == 0) {
         cache.num_compressed_blocks = (position + 1) / 4;
     }
-    if (!kvOnly) {
-        ++target_.lmHeadQ8ForwardCount_;
-        target_.lmHeadQ8RowCount_ += 1;
-    }
+    ++target_.lmHeadQ8ForwardCount_;
+    target_.lmHeadQ8RowCount_ += 1;
     dc.last_step_was_l0 = true;
     return true;
 }

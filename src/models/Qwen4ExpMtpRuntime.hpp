@@ -19,6 +19,7 @@ public:
         int maxValidDraftLength = 0;
         bool valid = true;
         bool gpuSuspended = false;
+        bool syclQueueIdleAfterTail = false;
         std::vector<sycl::ext::oneapi::bfloat16> suspendedLastHidden;
         std::vector<Snapshot> snapshots;
     };
@@ -78,12 +79,20 @@ private:
     // Device pointers of the recurrent checkpoint layout: 36 DeltaNet layers
     // (state then conv ring, layer-major) followed by the PLE conv ring.
     struct RecurrentCheckpointPtrs;
+    struct L0CopyCapture;
+    struct L0RollbackCache;
+    std::unique_ptr<L0CopyCapture> l0Capture_;
+    std::unique_ptr<L0RollbackCache> l0Rollback_;
     void BindRecurrentCheckpoint(Qwen4ExpBnb4Backend::Session&, RecurrentCheckpointPtrs&);
     // One kernel launch for the whole 118 MB recurrent checkpoint instead of
     // 73 in-order queue copies. capture=true copies session -> checkpoint.
     void SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs&, bool capture, int keepPleRows = 1,
                                    bool skipLinearState = false);
-    void Capture(Qwen4ExpBnb4Backend::Session&);
+    bool TrySubmitL0CopyCapture(Qwen4ExpBnb4Backend::Session&, const RecurrentCheckpointPtrs&);
+    bool TrySubmitL0Rollback(Qwen4ExpBnb4Backend::Session&, int emitted);
+    void WaitPendingL0Capture();
+    void WaitPendingL0Rollback();
+    bool Capture(Qwen4ExpBnb4Backend::Session&, bool syclAlreadyIdle = false);
     void Restore(Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1, bool skipLinearState = false,
                  bool publishGdnHeads = true);
 };
