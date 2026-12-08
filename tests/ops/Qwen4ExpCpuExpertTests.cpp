@@ -973,19 +973,19 @@ void test_cpu_gpu_equivalence(Context& ctx) {
     SyntheticExpertData synth;
 
     // Allocate GPU buffers for expert weights
-    Tensor gu_packed_dev = Tensor::allocate(ctx, {synth.gu_packed_bytes}, aila::DType::u8);
-    Tensor gu_codes_dev = Tensor::allocate(ctx, {synth.gu_absmax_count}, aila::DType::u8);
-    Tensor gu_nested_absmax_dev = Tensor::allocate(ctx, {synth.gu_nested_absmax.size()}, aila::DType::f32);
-    Tensor gu_nested_qmap_dev = Tensor::allocate(ctx, {synth.gu_nested_qmap.size()}, aila::DType::f32);
-    Tensor gu_absmax_unnested_dev = Tensor::allocate(ctx, {synth.gu_absmax_unnested.size()}, aila::DType::f32);
+    Tensor gu_packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.gu_packed_bytes)}, aila::DType::u8);
+    Tensor gu_codes_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.gu_absmax_count)}, aila::DType::u8);
+    Tensor gu_nested_absmax_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.gu_nested_absmax.size())}, aila::DType::f32);
+    Tensor gu_nested_qmap_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.gu_nested_qmap.size())}, aila::DType::f32);
+    Tensor gu_absmax_unnested_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.gu_absmax_unnested.size())}, aila::DType::f32);
 
-    Tensor dn_packed_dev = Tensor::allocate(ctx, {synth.down_packed_bytes}, aila::DType::u8);
-    Tensor dn_codes_dev = Tensor::allocate(ctx, {synth.dn_codes.size()}, aila::DType::u8);
-    Tensor dn_nested_absmax_dev = Tensor::allocate(ctx, {synth.dn_nested_absmax.size()}, aila::DType::f32);
-    Tensor dn_nested_qmap_dev = Tensor::allocate(ctx, {synth.dn_nested_qmap.size()}, aila::DType::f32);
-    Tensor dn_absmax_unnested_dev = Tensor::allocate(ctx, {synth.dn_absmax_unnested.size()}, aila::DType::f32);
+    Tensor dn_packed_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.down_packed_bytes)}, aila::DType::u8);
+    Tensor dn_codes_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.dn_codes.size())}, aila::DType::u8);
+    Tensor dn_nested_absmax_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.dn_nested_absmax.size())}, aila::DType::f32);
+    Tensor dn_nested_qmap_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.dn_nested_qmap.size())}, aila::DType::f32);
+    Tensor dn_absmax_unnested_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.dn_absmax_unnested.size())}, aila::DType::f32);
 
-    Tensor qmap_dev = Tensor::allocate(ctx, {synth.qmap.size()}, aila::DType::f32);
+    Tensor qmap_dev = Tensor::allocate(ctx, {static_cast<int64_t>(synth.qmap.size())}, aila::DType::f32);
 
     ctx.memcpy_h2d(gu_packed_dev.data(), synth.gu_packed.data(), synth.gu_packed_bytes);
     ctx.memcpy_h2d(gu_codes_dev.data(), synth.gu_codes.data(), synth.gu_absmax_count);

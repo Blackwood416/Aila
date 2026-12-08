@@ -2,6 +2,7 @@
 #include <stdexcept>            // 具体的实现逻辑需要用到的库在这里引入
 #include "MemoryMappedFile.hpp" // 必须包含自己的头文件
 
+#ifdef _WIN32
 // 1. 实现构造函数 (注意这里的初始化列表)
 MemoryMappedFile::MemoryMappedFile(const std::string& filepath) 
     : hFile(INVALID_HANDLE_VALUE), hMapping(NULL), mappedData(nullptr), fileSize(0) 
@@ -64,3 +65,38 @@ void MemoryMappedFile::cleanup() noexcept {
         hFile = INVALID_HANDLE_VALUE;
     }
 }
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+MemoryMappedFile::MemoryMappedFile(const std::string& path)
+    : mappedData(nullptr), fileSize(0) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), path);
+    struct stat st{};
+    if (fstat(fd, &st) < 0) {
+        const int error = errno;
+        close(fd);
+        throw std::system_error(error, std::generic_category(), path);
+    }
+    fileSize = st.st_size;
+    if (fileSize) {
+        mappedData = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    const int error = errno;
+    close(fd);
+    if (mappedData == MAP_FAILED) throw std::system_error(error, std::generic_category(), path);
+}
+
+MemoryMappedFile::MemoryMappedFile(MemoryMappedFile&& other) noexcept
+    : mappedData(std::exchange(other.mappedData, nullptr)), fileSize(std::exchange(other.fileSize, 0)) {}
+
+MemoryMappedFile::~MemoryMappedFile() {
+    if (mappedData) munmap(const_cast<void*>(mappedData), fileSize);
+}
+#endif

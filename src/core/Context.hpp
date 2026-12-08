@@ -1,8 +1,12 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <unordered_map>
 #include <memory>
@@ -144,7 +148,7 @@ public:
                 } catch (...) {}
             }
 #endif
-            aila::memory::FreeLargePages(ptr);
+            aila::memory::FreeLargePages(ptr, bytes);
             throw;
         }
     }
@@ -201,7 +205,7 @@ public:
                 } catch (...) {}
             }
 #endif
-            aila::memory::FreeLargePages(ptr);
+            aila::memory::FreeLargePages(ptr, fields.bytes);
             break;
         case AllocationKind::UncachedHost:
             aila::memory::FreeUncachedHost(native_context, ptr);
@@ -337,7 +341,40 @@ public:
     void memcpy_h2d(void* dst, const void* src, size_t bytes) {
         clear_cached_device_token();
         TraceScope stage(trace_, TraceStage::CopyH2DWait);
-        queue().memcpy(dst, src, bytes).wait_and_throw();
+#ifdef __linux__
+        // Linux Intel Level Zero (both V1 and V2 for >4 MiB) silently shifts
+        // unaligned host->device copies from read-only mmap ranges. Stage any
+        // unaligned source through a 64-byte-aligned bounce buffer.
+        if (bytes > 0 && src && (reinterpret_cast<std::uintptr_t>(src) & 63u) != 0) {
+            auto& q = queue();
+            constexpr size_t kStackChunk = 4096;
+            if (bytes <= kStackChunk) {
+                alignas(64) std::uint8_t stack_bounce[kStackChunk];
+                std::memcpy(stack_bounce, src, bytes);
+                q.memcpy(dst, stack_bounce, bytes).wait_and_throw();
+            } else {
+                constexpr size_t kHeapChunk = 4u << 20;
+                const size_t buf_size = std::min(bytes, kHeapChunk);
+                struct AlignedDeleter {
+                    void operator()(void* p) const noexcept {
+                        ::operator delete(p, std::align_val_t{64});
+                    }
+                };
+                std::unique_ptr<void, AlignedDeleter> bounce(
+                    ::operator new(buf_size, std::align_val_t{64}));
+                const auto* src_bytes = static_cast<const std::uint8_t*>(src);
+                auto* dst_bytes = static_cast<std::uint8_t*>(dst);
+                for (size_t off = 0; off < bytes; off += buf_size) {
+                    const size_t n = std::min(buf_size, bytes - off);
+                    std::memcpy(bounce.get(), src_bytes + off, n);
+                    q.memcpy(dst_bytes + off, bounce.get(), n).wait_and_throw();
+                }
+            }
+        } else
+#endif
+        {
+            queue().memcpy(dst, src, bytes).wait_and_throw();
+        }
         async_errors_->Rethrow();
         if (bytes == sizeof(int) && dst && src) {
             set_cached_device_token(dst, *static_cast<const int*>(src));

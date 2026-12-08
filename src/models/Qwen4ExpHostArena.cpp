@@ -5,6 +5,8 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <filesystem>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -12,6 +14,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -40,6 +45,19 @@ void prefetch_source_range(const uint8_t* base, size_t bytes, size_t chunk_bytes
         }
     }
     if (count) PrefetchVirtualMemory(process, count, ranges, 0);
+}
+#elif defined(__linux__)
+void prefetch_source_range(const uint8_t* base, size_t bytes, size_t chunk_bytes) {
+    if (!base || !bytes) return;
+    static const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    const auto address = reinterpret_cast<uintptr_t>(base);
+    const size_t prefix = address % static_cast<size_t>(page);
+    const auto start = address - prefix;
+    const size_t chunk = std::max<size_t>(1, chunk_bytes / page) * page;
+    for (size_t off = 0; off < bytes + prefix; off += chunk)
+        madvise(reinterpret_cast<void*>(start + off),
+                std::min(chunk, bytes + prefix - off), MADV_WILLNEED);
 }
 #else
 void prefetch_source_range(const uint8_t*, size_t, size_t) {}
@@ -135,7 +153,14 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
         // Default: native large pages. AILA_Q4E_HOST_ARENA_PINNED=1 switches
         // the complement to the pinned host allocator so the two can be
         // compared on CPU TLB pressure versus large-page availability.
-        const bool pinned_arena = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PINNED", false);
+        // Linux hugetlb requires a pre-reserved pool. Use SYCL host USM
+        // by default when a runtime context owns the arena.
+#ifdef __linux__
+        constexpr bool default_pinned = true;
+#else
+        constexpr bool default_pinned = false;
+#endif
+        const bool pinned_arena = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PINNED", default_pinned);
         for (size_t n=0;n<resident_experts_;) {
             const size_t count=std::min(per_chunk,resident_experts_-n);
             const size_t bytes=memory::LargePageAllocationSize(count*geom_.slot_bytes);
@@ -201,8 +226,9 @@ void Qwen4ExpHostArena::Release() noexcept {
     if (load_staging_) {
         try { if (ctx_) ctx_->free_host(load_staging_); else sycl::free(load_staging_,Queue()); } catch (...) {}
     }
-    for (auto* p:chunks_) {
-        try { if (ctx_) ctx_->free_host(p); else memory::FreeLargePages(p); } catch (...) {}
+    for (size_t i = 0; i < chunks_.size(); ++i) {
+        auto* p = chunks_[i];
+        try { if (ctx_) ctx_->free_host(p); else memory::FreeLargePages(p, memory::LargePageAllocationSize(chunk_sizes_[i] * geom_.slot_bytes)); } catch (...) {}
     }
     chunks_.clear(); chunk_sizes_.clear(); expert_ptrs_.clear(); initial_gpu_owners_.clear();
     layer_nested_.clear(); layer_nested_dev_allocs_.clear();
@@ -497,7 +523,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
         bool read_fallback_logged = false;
         auto read_range = [](const std::string& path, uint64_t offset, uint8_t* dst,
                              size_t bytes, int threads) -> bool {
-            const auto wide = std::filesystem::u8path(path).wstring();
+            const auto filename = std::filesystem::u8path(path);
             std::vector<std::thread> pool;
             std::atomic<bool> ok{true};
             pool.reserve(static_cast<size_t>(threads));
@@ -508,31 +534,12 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                     const size_t begin = std::min(bytes, per * static_cast<size_t>(t));
                     const size_t end = std::min(bytes, begin + per);
                     if (begin >= end) return;
-                    HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                           OPEN_EXISTING,
-                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                                           nullptr);
-                    if (h == INVALID_HANDLE_VALUE) {
+                    std::ifstream input(filename, std::ios::binary);
+                    input.seekg(static_cast<std::streamoff>(offset + begin));
+                    if (!input.read(reinterpret_cast<char*>(dst + begin),
+                                    static_cast<std::streamsize>(end - begin))) {
                         ok = false;
-                        return;
                     }
-                    LARGE_INTEGER pos{};
-                    pos.QuadPart = static_cast<LONGLONG>(offset + begin);
-                    bool good = SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) != 0;
-                    uint8_t* p = dst + begin;
-                    size_t left = end - begin;
-                    while (good && left > 0) {
-                        DWORD got = 0;
-                        const DWORD want = static_cast<DWORD>(std::min<size_t>(left, 4u << 20));
-                        if (!ReadFile(h, p, want, &got, nullptr) || got == 0) {
-                            good = false;
-                            break;
-                        }
-                        p += got;
-                        left -= got;
-                    }
-                    if (!good) ok = false;
-                    CloseHandle(h);
                 });
             }
             for (auto& th : pool) th.join();

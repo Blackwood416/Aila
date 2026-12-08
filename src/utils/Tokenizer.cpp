@@ -515,6 +515,7 @@ bool Tokenizer::load(const std::string& model_dir) {
             std::string line;
             int rank = 0;
             while (std::getline(mf, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
                 // '#' is a legitimate merge-rule character (e.g. "## ##",
                 // "# include"); only the optional "#version" header is a comment.

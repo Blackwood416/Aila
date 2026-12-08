@@ -1,15 +1,19 @@
 // MemoryMappedFile.hpp
 #pragma once // 极其重要：防止头文件在同一个编译单元中被重复包含
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <string>
 #include <cstdint>
 #include <iostream>
 
 class MemoryMappedFile {
 private:
+#ifdef _WIN32
     HANDLE hFile;
     HANDLE hMapping;
+#endif
     const void* mappedData;
     size_t fileSize;
 
