@@ -1,4 +1,5 @@
 #include "models/Qwen4ExpHostArena.hpp"
+#include "utils/EnvUtils.hpp"
 #include "memory/LargePages.hpp"
 #include <cstring>
 #include <iostream>
@@ -23,7 +24,13 @@ int main() {
         require(arena.TotalAllocatedBytes()==aila::memory::LargePageAllocationSize(8*arena.SlotBytes()),"rounded native accounting");
         require(ctx.current_pinned_host_bytes()==initial_host+arena.TotalAllocatedBytes()+arena.SlotBytes(),"Context accounting");
         auto* source=arena.GetExpertPointer(1,3);
-        const auto expected_usm_kind = ctx.is_large_host_registered(source)
+#ifdef __linux__
+        constexpr bool default_pinned = true;
+#else
+        constexpr bool default_pinned = false;
+#endif
+        const bool pinned_arena = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PINNED", default_pinned);
+        const auto expected_usm_kind = (pinned_arena || ctx.is_large_host_registered(source))
             ? sycl::usm::alloc::host
             : sycl::usm::alloc::unknown;
         require(sycl::get_pointer_type(source,ctx.queue().get_context())==expected_usm_kind,"arena USM registration state mismatch");

@@ -1,3 +1,4 @@
+#include "../TestEnvUtils.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #include "ops/GdnChunkOps.hpp"
 #include "utils/EnvUtils.hpp"
@@ -294,12 +295,12 @@ void scan_parity(Context& ctx) {
                                 std::vector<float>& hist,std::vector<bf16>& out) {
             const char* prev=std::getenv("AILA_Q4E_GDN_FUSED_SCAN");
             const std::string saved=prev?prev:"";
-            _putenv_s("AILA_Q4E_GDN_FUSED_SCAN",fused?"1":"0");
+            aila::test::set_env("AILA_Q4E_GDN_FUSED_SCAN",fused?"1":"0");
             auto s=f.reset();
             ops::try_linear_delta_prefill_chunked(ctx,f.g,w,s,f.scratch,f.in.data_as<bf16>(),
                 f.out.data_as<bf16>(),n,false);
             ctx.synchronize();
-            _putenv_s("AILA_Q4E_GDN_FUSED_SCAN",saved.c_str());
+            aila::test::set_env("AILA_Q4E_GDN_FUSED_SCAN",saved.c_str());
             st.resize(f.initial.size()); hist.resize(f.history.size()); out.resize(f.out.numel());
             ctx.memcpy_d2h(st.data(),f.state.data(),f.state.size_bytes());
             ctx.memcpy_d2h(hist.data(),f.conv_state.data(),f.conv_state.size_bytes());

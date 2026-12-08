@@ -1,3 +1,4 @@
+#include "../TestEnvUtils.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
@@ -990,8 +991,8 @@ void test_snapshot_capture_and_truncate(Context& ctx) {
 
 void test_graph_gdn_device_head_state(Context& ctx) {
     std::cout << "[Test] Graph GDN device-head ownership and fail-closed transitions...\n";
-    _putenv("AILA_Q4E_GRAPH_GDN_STATE=1");
-    _putenv("AILA_Q4E_GDN_HISTORY_FUSED=0");
+    aila::test::set_env("AILA_Q4E_GRAPH_GDN_STATE", "1");
+    aila::test::set_env("AILA_Q4E_GDN_HISTORY_FUSED", "0");
 
     Qwen4ExpBnb4Backend backend;
     backend.init_for_testing(ctx, 4);
@@ -1103,8 +1104,8 @@ void test_graph_gdn_device_head_state(Context& ctx) {
            !caches[1].linear_conv_head_device_authority,
            "Reset must restore host authority");
 
-    _putenv("AILA_Q4E_GRAPH_GDN_STATE=");
-    _putenv("AILA_Q4E_GDN_HISTORY_FUSED=");
+    aila::test::unset_env("AILA_Q4E_GRAPH_GDN_STATE");
+    aila::test::unset_env("AILA_Q4E_GDN_HISTORY_FUSED");
     std::cout << "[PASS] Graph GDN device-head ownership verified.\n";
 }
 
@@ -1112,20 +1113,20 @@ void test_supports_interior_checkpoint_whitelist(Context& ctx) {
     std::cout << "[Test] X2 interior checkpoint eligibility and opt-out...\n";
     Qwen4ExpBnb4Backend backend;
     backend.init_for_testing(ctx, 4);
-    _putenv("AILA_Q4E_INLINE_CHECKPOINT=");
-    _putenv("AILA_Q4E_LONG_INLINE_CHECKPOINT=");
+    aila::test::unset_env("AILA_Q4E_INLINE_CHECKPOINT");
+    aila::test::unset_env("AILA_Q4E_LONG_INLINE_CHECKPOINT");
     expect(backend.supports_interior_checkpoint(30, 26), "Valid text anchor must default on");
     expect(backend.supports_interior_checkpoint(30, 28), "Valid text anchor must default on");
     expect(backend.supports_interior_checkpoint(30, 16), "General valid anchors must default on");
-    _putenv("AILA_Q4E_INLINE_CHECKPOINT=1");
+    aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", "1");
     for (int anchor : {2, 16, 26, 28})
         expect(backend.supports_interior_checkpoint(30, anchor), "Valid text anchors must support opt-in");
     expect(backend.supports_interior_checkpoint(64, 32), "Largest dense chunk must support opt-in");
     for (int anchor : {-1, 0, 1, 29, 30, 31})
         expect(!backend.supports_interior_checkpoint(30, anchor), "Invalid sides must be rejected");
-    _putenv("AILA_Q4E_LONG_INLINE_CHECKPOINT=0");
+    aila::test::set_env("AILA_Q4E_LONG_INLINE_CHECKPOINT", "0");
     expect(!backend.supports_interior_checkpoint(65, 26), "count > 64 must be rejected when long inline is disabled");
-    _putenv("AILA_Q4E_LONG_INLINE_CHECKPOINT=");
+    aila::test::unset_env("AILA_Q4E_LONG_INLINE_CHECKPOINT");
     expect(!backend.supports_interior_checkpoint(65, 26), "count > capacity must be rejected");
     backend.set_embedding_overrides({0}, {bf16(0)}, 1);
     expect(!backend.supports_interior_checkpoint(30, 26), "Vision override must fall back");
@@ -1133,9 +1134,9 @@ void test_supports_interior_checkpoint_whitelist(Context& ctx) {
     backend.set_mrope_positions(ctx, {0}, {0}, {0}, 0);
     expect(!backend.supports_interior_checkpoint(30, 26), "Mrope override must fall back");
     backend.clear_mrope_positions();
-    _putenv("AILA_Q4E_INLINE_CHECKPOINT=0");
+    aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", "0");
     expect(!backend.supports_interior_checkpoint(30, 26), "Explicit opt-out must retain split prefill");
-    _putenv("AILA_Q4E_INLINE_CHECKPOINT=");
+    aila::test::unset_env("AILA_Q4E_INLINE_CHECKPOINT");
     expect(backend.supports_interior_checkpoint(30, 26), "Clearing override restores default");
     Qwen4ExpBnb4Backend large;
     large.init_for_testing(ctx, 4, 4096);
@@ -1145,13 +1146,13 @@ void test_supports_interior_checkpoint_whitelist(Context& ctx) {
     expect(Qwen4ExpGenerationTestAccess::CanCapture(large, *session, 30, 26), "2051 must remain valid");
     session->current_length_for_testing() = 2022;
     expect(Qwen4ExpGenerationTestAccess::CanCapture(large, *session, 30, 26), "Long inline checkpoint defaults on for sparse positions");
-    _putenv("AILA_Q4E_LONG_INLINE_CHECKPOINT=0");
+    aila::test::set_env("AILA_Q4E_LONG_INLINE_CHECKPOINT", "0");
     expect(!Qwen4ExpGenerationTestAccess::CanCapture(large, *session, 30, 26), "2052 is sparse and must be rejected when long inline is disabled");
     bool rejected = false;
     try { large.Forward(ctx, *session, nullptr, 30, {SnapshotPolicy::ReusablePrefix, true, false, 26}); }
     catch (const std::invalid_argument&) { rejected = true; }
     expect(rejected && session->CurrentLength() == 2022, "Direct forward must reject sparse capture when long inline is disabled");
-    _putenv("AILA_Q4E_LONG_INLINE_CHECKPOINT=");
+    aila::test::unset_env("AILA_Q4E_LONG_INLINE_CHECKPOINT");
     auto single_slot = large.CreateSession(ctx, 1);
     expect(!Qwen4ExpGenerationTestAccess::CanCapture(large, *single_slot, 30, 26), "Capture needs two slots");
     session->current_length_for_testing() = 4090;
@@ -2015,7 +2016,28 @@ void test_qsa_indexer_end_to_end_pipeline(Context& ctx) {
         float diff = std::abs(scores_gpu[i] - scores_ref[i]);
         if (diff > max_score_diff) max_score_diff = diff;
     }
-    expect(max_score_diff < 1e-3f, "Pipeline: QSA block scores mismatch vs host, max_diff=" + std::to_string(max_score_diff));
+    std::vector<bf16> q_gpu_h(num_q_heads * index_head_dim);
+    ctx.memcpy_d2h(q_gpu_h.data(), q_out_dev.data(), q_gpu_h.size() * sizeof(bf16));
+    int q_ulp_diff_count = 0, q_max_ulp = 0;
+    for (size_t i = 0; i < q_gpu_h.size(); ++i) {
+        uint16_t a, b;
+        std::memcpy(&a, &q_gpu_h[i], 2);
+        std::memcpy(&b, &q_ref[i], 2);
+        int d = std::abs(int(a) - int(b));
+        if (d > 0) ++q_ulp_diff_count;
+        if (d > q_max_ulp) q_max_ulp = d;
+    }
+    std::vector<float> scores_from_q_gpu(num_complete_blocks);
+    ops::qsa_compute_block_scores_host(
+        q_gpu_h.data(), k_cache_h.data(), k_norm_w_h.data(), scores_from_q_gpu.data(),
+        num_complete_blocks, cached_len, rope_theta);
+    float max_score_diff_same_q = 0.0f;
+    for (int i = 0; i < num_complete_blocks; ++i) {
+        max_score_diff_same_q = std::max(max_score_diff_same_q, std::abs(scores_gpu[i] - scores_from_q_gpu[i]));
+    }
+    expect(q_max_ulp <= 1, "Pipeline: QSA prepared Q bf16 ULP mismatch vs host, max_ulp=" + std::to_string(q_max_ulp));
+    expect(max_score_diff_same_q < 1e-3f, "Pipeline: QSA block scores mismatch for identical Q, max_diff=" + std::to_string(max_score_diff_same_q));
+    expect(max_score_diff < 5e-3f, "Pipeline: QSA end-to-end block scores mismatch vs host, max_diff=" + std::to_string(max_score_diff));
 
     std::vector<int> tokens_ref(num_active);
     int ref_count = ops::qsa_select_topk_and_expand_tokens_host(
@@ -2062,7 +2084,7 @@ void test_qsa_indexer_end_to_end_pipeline(Context& ctx) {
     }
 
     std::cout << "[PASS] QSA Indexer End-to-End Pipeline (>2048) fully verified: scores diff="
-              << max_score_diff << " < 1e-3, 0 token mismatches, attention outputs finite & valid." << std::endl;
+              << max_score_diff << " (same_q=" << max_score_diff_same_q << " < 1e-3), 0 token mismatches, attention outputs finite & valid." << std::endl;
 }
 
 void test_qsa_block_native_decode_alignment(Context& ctx) {

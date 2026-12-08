@@ -10,12 +10,24 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+
+int current_pid() {
+#ifdef _WIN32
+    return current_pid();
+#else
+    return static_cast<int>(::getpid());
+#endif
+}
 
 void write_file(const std::filesystem::path& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary);
@@ -28,7 +40,7 @@ void write_file(const std::filesystem::path& path, const std::string& content) {
 // Byte-level pieces: space -> U+0120 (Ġ); '*'/'-'/'#'/'a' map to themselves.
 std::filesystem::path make_fixture() {
     const auto dir = std::filesystem::temp_directory_path() /
-                     ("aila-tokenizer-regression-" + std::to_string(::_getpid()));
+                     ("aila-tokenizer-regression-" + std::to_string(current_pid()));
     std::filesystem::create_directories(dir);
     write_file(dir / "vocab.json",
                "{\"#\":0,\"##\":1,\"###\":2,\"*\":3,\"**\":4,\"-\":5,"
@@ -130,7 +142,7 @@ int main() {
         // (e.g. <tool_response>, <|fim_prefix|>, <tool_call>), while true
         // special tokens (e.g. <|im_end|>) remain skipped unless <think>/<asr_text>.
         dir = std::filesystem::temp_directory_path() /
-              ("aila-tokenizer-added-" + std::to_string(::_getpid()));
+              ("aila-tokenizer-added-" + std::to_string(current_pid()));
         std::filesystem::create_directories(dir);
         write_file(dir / "vocab.json", "{\"a\":0,\"b\":1}");
         write_file(dir / "merges.txt", "#version: 0.2\n");

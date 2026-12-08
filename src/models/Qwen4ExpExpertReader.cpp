@@ -466,9 +466,9 @@ public:
     }
 
     void cancel() override {
-#ifdef _WIN32
         stats_.cancel_calls.fetch_add(1, std::memory_order_relaxed);
         cancelled_.store(true, std::memory_order_release);
+#ifdef _WIN32
         for (HANDLE h : shard_handles_) {
             if (h != INVALID_HANDLE_VALUE) {
                 CancelIoEx(h, NULL);

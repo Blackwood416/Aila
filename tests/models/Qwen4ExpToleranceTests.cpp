@@ -1,3 +1,4 @@
+#include "../TestEnvUtils.hpp"
 #include "engine/Engine.hpp"
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sycl/ext/oneapi/dot_product.hpp>

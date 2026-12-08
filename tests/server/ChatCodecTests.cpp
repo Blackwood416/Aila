@@ -1,3 +1,4 @@
+#include "../TestEnvUtils.hpp"
 #include "server/ChatCodec.hpp"
 #include "utils/Tokenizer.hpp"
 
@@ -2973,9 +2974,9 @@ void Batch3IncrementalXmlToolStreaming() {
 
 void Batch3AutoThinkingBudgetReserve(const Fixture& fixture) {
     struct EnvRestore {
-        ~EnvRestore() { _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", ""); }
+        ~EnvRestore() { aila::test::set_env("AILA_SERVER_AUTO_THINKING_RESERVE", ""); }
     } envRestore;
-    _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "");
+    aila::test::set_env("AILA_SERVER_AUTO_THINKING_RESERVE", "");
 
     auto longSettings = fixture.settings;
     longSettings.maxContextTokens = 131072;
@@ -3081,14 +3082,14 @@ void Batch3AutoThinkingBudgetReserve(const Fixture& fixture) {
 
     // 7. AILA_SERVER_AUTO_THINKING_RESERVE=0 disables auto reserve.
     {
-        _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "0");
+        aila::test::set_env("AILA_SERVER_AUTO_THINKING_RESERVE", "0");
         auto body = Request();
         body["max_tokens"] = 16384;
         body["reasoning_effort"] = "xhigh";
         const auto prep = PrepareChat(Serialize(body), fixture.tokenizer, longSettings);
         Expect(!prep.autoThinkingReserve && !prep.options.thinkingBudget.has_value(),
                "AILA_SERVER_AUTO_THINKING_RESERVE=0 did not disable auto reserve");
-        _putenv_s("AILA_SERVER_AUTO_THINKING_RESERVE", "1");
+        aila::test::set_env("AILA_SERVER_AUTO_THINKING_RESERVE", "1");
     }
 
     // 8. Tokenizer without <think>/</think> special tokens skips auto reserve cleanly without 400.

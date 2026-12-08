@@ -138,7 +138,7 @@ void test_checkpoint_acceptance(const std::string& directory) {
         for (int pair = 0; pair < 3; ++pair) {
             for (int order = 0; order < 2; ++order) {
                 const bool interior = ((pair + order) % 2) != 0;
-                _putenv_s("AILA_Q4E_INLINE_CHECKPOINT", interior ? "" : "0");
+                aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", interior ? "" : "0");
                 engine.reset_context();
                 expect(backend.supports_interior_checkpoint(30, 26) == interior, "Engine dispatch default/opt-out mismatch");
                 double ttft = 0;
@@ -235,7 +235,7 @@ void test_checkpoint_acceptance(const std::string& directory) {
     std::vector<float> long_ref;
     for (bool enabled : {false, true}) {
         engine.reset_context();
-        _putenv_s("AILA_Q4E_INLINE_CHECKPOINT", enabled ? "1" : "0");
+        aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", enabled ? "1" : "0");
         expect(!backend.supports_interior_checkpoint(256, 252), "Long prefill must keep split fallback");
         const auto start = Clock::now();
         auto* output = engine.forward_prompt_tokens(long_ids, 0, 256, 252);
@@ -246,7 +246,7 @@ void test_checkpoint_acceptance(const std::string& directory) {
         std::cout << "[X2 LONG] tokens=256 inline_optin=" << enabled << " fallback=252+4 ms="
                   << std::chrono::duration<double, std::milli>(Clock::now() - start).count() << '\n';
     }
-    _putenv_s("AILA_Q4E_INLINE_CHECKPOINT", "");
+    aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", "");
     std::cout << "[X2 PASS] State semantics verified; numerical warnings above are canary observations, not general quality certification\n";
 }
 

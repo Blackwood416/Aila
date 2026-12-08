@@ -33,7 +33,7 @@ void test_qwen38_window_quality(const std::string& directory) {
         const int chunk=(tile||compact)?2048:(mode?2048:512);
         if(compact) Access::CompactMoe(backend,mode?compact:0);
         else if(tile) Access::AttentionTile(backend,mode?tile:0);
-        _putenv_s("AILA_Q35_PREFILL_CHUNK",std::to_string(chunk).c_str());backend.reset();
+        aila::test::set_env("AILA_Q35_PREFILL_CHUNK",std::to_string(chunk).c_str());backend.reset();
         expect(engine.forward_prompt_tokens(prompt,0,int(prompt.size()),int(prompt.size())-4)!=nullptr,"R1 prefill");
         for(int step=0;step<48;++step) {
             const auto values=extract_bf16_to_f32(ctx,Access::Logits(backend));
@@ -69,7 +69,7 @@ void test_qwen38_preset_checkpoint(const std::string& directory) {
     struct Drain { Context& ctx; ~Drain() { try { ctx.synchronize(); } catch (...) {} } } drain{ctx};
     auto prefill = [&](const std::vector<int>& input, bool enabled) {
         backend.reset();
-        _putenv_s("AILA_Q4E_INLINE_CHECKPOINT", enabled ? "1" : "0");
+        aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", enabled ? "1" : "0");
         expect(backend.supports_interior_checkpoint(41, 37) == enabled, "R0 dispatch");
         const auto begin = std::chrono::steady_clock::now();
         auto* logits = engine.forward_prompt_tokens(input, 0, 41, 37);
@@ -125,7 +125,7 @@ void test_qwen38_preset_checkpoint(const std::string& directory) {
         const double ms = prefill(prompt, enabled);
         std::cout << "[R0 TIME] pair=" << pair << " inline=" << enabled << " prefill_ms=" << ms << "\n";
     }
-    _putenv_s("AILA_Q4E_INLINE_CHECKPOINT", "1");
+    aila::test::set_env("AILA_Q4E_INLINE_CHECKPOINT", "1");
     std::cout << "[R0 STATE PASS] prompt=41 anchor=37 teacher_rows=48 future_independent=1 restore_exact=1 replay_exact=1\n";
     expect(quality_gate, "R0 48-step KL/NLL canary gate 0.01 not met");
     std::cout << "[R0 PASS] state_and_quality=1\n";
