@@ -2337,6 +2337,44 @@ void Qwen35HybridBackend::ClearMropePositions(Session& session) {
     session.mropePosW_ = Tensor();
     session.mropePromptLength_ = 0;
     session.mropeTextPositionDelta_ = 0;
+    session.graphNeedsSyclSync_ = true;
+}
+
+void Qwen35HybridBackend::TrimVisionStateToLength(
+    Session& session, int newLength, int newTextPosDelta) {
+    ValidateSession(session);
+    if (newLength <= 0) {
+        ClearEmbeddingOverrides(session);
+        ClearMropePositions(session);
+        return;
+    }
+    if (!session.embeddingOverridePositions_.empty() ||
+        session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
+        session.context_->synchronize();
+    }
+    if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ > 0) {
+        const size_t stride = static_cast<size_t>(session.embeddingOverrideHiddenSize_);
+        std::vector<int> keptPositions;
+        std::vector<sycl::ext::oneapi::bfloat16> keptValues;
+        keptPositions.reserve(session.embeddingOverridePositions_.size());
+        keptValues.reserve(session.embeddingOverrideValues_.size());
+        for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
+            if (session.embeddingOverridePositions_[i] < newLength) {
+                keptPositions.push_back(session.embeddingOverridePositions_[i]);
+                const auto* src = session.embeddingOverrideValues_.data() + i * stride;
+                keptValues.insert(keptValues.end(), src, src + stride);
+            }
+        }
+        session.embeddingOverridePositions_ = std::move(keptPositions);
+        session.embeddingOverrideValues_ = std::move(keptValues);
+        if (session.embeddingOverridePositions_.empty()) {
+            session.embeddingOverrideHiddenSize_ = 0;
+        }
+    }
+    if (session.mropePromptLength_ > newLength) {
+        session.mropePromptLength_ = newLength;
+    }
+    session.mropeTextPositionDelta_ = newTextPosDelta;
 }
 
 void Qwen35HybridBackend::set_embedding_overrides(

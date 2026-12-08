@@ -449,6 +449,7 @@ public:
                            const std::vector<int>& pos_w,
                            int text_pos_delta);
     void ClearMropePositions(Session& session);
+    void TrimVisionStateToLength(Session& session, int newLength, int newTextPosDelta);
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
                                  int hidden_size) override;

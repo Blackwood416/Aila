@@ -146,9 +146,10 @@ void SessionState::ApplyVisionPrompt(const std::vector<int>& promptIds) {
     try {
         std::lock_guard<std::mutex> lock(operationMutex);
         ValidateTokens(promptIds, vocabSize);
-        if (CheckedContextLength(*backend, capacity) != 0) {
+        const int currentLength = CheckedContextLength(*backend, capacity);
+        if (static_cast<size_t>(currentLength) > promptIds.size()) {
             throw Error(ErrorCode::InvalidArgument,
-                        "Vision prompt application requires an empty session context");
+                        "Cached session context exceeds vision prompt length");
         }
         if (promptIds.size() > static_cast<size_t>(capacity)) {
             throw Error(ErrorCode::ContextOverflow,

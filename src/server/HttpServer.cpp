@@ -397,9 +397,12 @@ public:
     struct CachedSession {
         std::shared_ptr<host::InferenceSession> session;
         std::vector<int32_t> tokens;
+        std::vector<VisionTokenSpan> imageSpans;
     };
     struct TakeSessionResult {
         std::shared_ptr<host::InferenceSession> session;
+        std::vector<int32_t> cachedTokenIds;
+        std::vector<VisionTokenSpan> cachedImageSpans;
         size_t cachedTokens = 0;
         size_t commonPrefix = 0;
     };
@@ -512,6 +515,8 @@ public:
         chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
         chat.maxBodyBytes = EffectiveMaxBodyBytes(options.maxBodyBytes, chat.maxContextTokens);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
+        visionTokenCountCache.clear();
+        visionTokenCountOrder.clear();
     }
 
     void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
@@ -527,6 +532,8 @@ public:
         chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
         chat.maxBodyBytes = EffectiveMaxBodyBytes(options.maxBodyBytes, chat.maxContextTokens);
         chat.maxOutputBytes = EffectiveMaxOutputBytes(options.maxOutputBytes, chat.maxNewTokens);
+        visionTokenCountCache.clear();
+        visionTokenCountOrder.clear();
     }
 
     void PublishMediaWorker(const std::string& modality, std::shared_ptr<MediaWorkerClient> worker) {
@@ -661,19 +668,53 @@ public:
         }
     }
 
+    std::vector<std::optional<uint32_t>> LookupVisionTokenCounts(const std::vector<std::string>& hashes) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::vector<std::optional<uint32_t>> out;
+        out.reserve(hashes.size());
+        for (const auto& h : hashes) {
+            const auto it = visionTokenCountCache.find(h);
+            if (it != visionTokenCountCache.end()) out.push_back(it->second);
+            else out.push_back(std::nullopt);
+        }
+        return out;
+    }
+
+    void RememberVisionTokenCounts(const std::vector<std::string>& hashes, const std::vector<uint32_t>& counts) {
+        if (hashes.size() != counts.size()) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        constexpr size_t kMaxCachedVisionImages = 256;
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            if (hashes[i].empty() || counts[i] == 0) continue;
+            const auto [it, inserted] = visionTokenCountCache.emplace(hashes[i], counts[i]);
+            if (inserted) {
+                visionTokenCountOrder.push_back(hashes[i]);
+                while (visionTokenCountOrder.size() > kMaxCachedVisionImages) {
+                    visionTokenCountCache.erase(visionTokenCountOrder.front());
+                    visionTokenCountOrder.pop_front();
+                }
+            } else {
+                it->second = counts[i];
+            }
+        }
+    }
+
     // Remove a reusable session lease under the CPU lock; all RPC, reset,
     // truncate, and teardown work stays on the request job.
-    TakeSessionResult TakeSession(const std::vector<int32_t>& prompt) {
+    TakeSessionResult TakeSession(const std::vector<int32_t>& prompt,
+                                  const std::vector<VisionTokenSpan>& promptSpans = {},
+                                  bool allowFullMatch = false) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!options.reuseSessions || cachedSessions.empty()) return {};
-        const size_t maxPrefix = prompt.size() > 1 ? prompt.size() - 1 : 0;
+        const size_t maxPrefix = allowFullMatch
+            ? prompt.size()
+            : (prompt.size() > 1 ? prompt.size() - 1 : 0);
         size_t selected = 0, bestLcp = 0;
         bool bestExact = false;
         for (size_t i = 0; i < cachedSessions.size(); ++i) {
             const auto& tokens = cachedSessions[i].tokens;
-            const size_t limit = std::min(tokens.size(), maxPrefix);
-            size_t lcp = 0;
-            while (lcp < limit && tokens[lcp] == prompt[lcp]) ++lcp;
+            const auto& spans = cachedSessions[i].imageSpans;
+            const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
             const bool exact = (lcp == tokens.size());
             if (lcp > bestLcp || (lcp > 0 && lcp == bestLcp && exact && !bestExact)) {
                 selected = i;
@@ -687,24 +728,27 @@ public:
         if (prefix_diag_enabled()) {
             for (size_t i = 0; i < cachedSessions.size(); ++i) {
                 const auto& tokens = cachedSessions[i].tokens;
+                const auto& spans = cachedSessions[i].imageSpans;
                 const size_t diagCommon = std::min(tokens.size(), prompt.size());
                 size_t diverge = 0;
                 while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
-                const size_t slotLcp = std::min(diverge, maxPrefix);
+                const size_t slotLcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
                 const bool slotExact = (slotLcp == tokens.size());
-                AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu prompt_len=%zu "
+                AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu prompt_len=%zu prompt_imgs=%zu "
                               "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
-                    i, tokens.size(), prompt.size(), diverge, slotLcp, slotExact ? 1 : 0,
+                    i, tokens.size(), spans.size(), prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
                     diverge < tokens.size() ? (long long)tokens[diverge] : -1,
                     diverge < prompt.size() ? (long long)prompt[diverge] : -1);
             }
-            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu idle=%zu selected_slot=%zu selected_len=%zu lcp=%zu exact=%d",
-                prompt.size(), cachedSessions.size(), selected,
+            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected_slot=%zu selected_len=%zu lcp=%zu exact=%d",
+                prompt.size(), promptSpans.size(), cachedSessions.size(), selected,
                 cachedSessions[selected].tokens.size(), bestLcp, bestExact ? 1 : 0);
         }
         TakeSessionResult result;
         result.session = std::move(cachedSessions[selected].session);
         result.cachedTokens = cachedSessions[selected].tokens.size();
+        result.cachedTokenIds = std::move(cachedSessions[selected].tokens);
+        result.cachedImageSpans = std::move(cachedSessions[selected].imageSpans);
         result.commonPrefix = bestLcp;
         cachedSessions.erase(cachedSessions.begin() + selected);
         return result;
@@ -726,8 +770,8 @@ public:
                 }
             }
             if (prefix_diag_enabled()) {
-                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
-                    value.tokens.size(), cachedSessions.size() + evictedCount, options.maxSessions,
+                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
+                    value.tokens.size(), value.imageSpans.size(), cachedSessions.size() + evictedCount, options.maxSessions,
                     evictedCount, keep ? 1 : 0);
             }
             if (keep) {
@@ -1849,6 +1893,8 @@ private:
     std::map<const RequestRun*, Active> active;
     std::deque<Record> recent;
     std::vector<CachedSession> cachedSessions;
+    std::unordered_map<std::string, uint32_t> visionTokenCountCache;
+    std::deque<std::string> visionTokenCountOrder;
     uint64_t prefixHits = 0, cachedPromptTokens = 0;
     std::atomic<uint64_t> nextId{0};
     uint64_t admitted = 0, rejected = 0, completed = 0, failed = 0, cancelled = 0;
@@ -2269,6 +2315,7 @@ void RequestRun::Execute() noexcept {
     std::unique_ptr<ChatOutput> output;
     std::optional<uint64_t> generated;
     std::vector<int32_t> completedTokens;
+    std::vector<VisionTokenSpan> completedImageSpans;
     uint64_t cachedPromptTokens = 0;
     size_t lcpTokens = 0;
     size_t truncRestored = 0;
@@ -2278,24 +2325,27 @@ void RequestRun::Execute() noexcept {
     std::string errorReason;
     bool unclosedThinking = false;
     bool hasVisionRequest = false;
+    bool keepableSession = false;
     auto releaseInference = [&] {
         // Release stays on the request job, never the HTTP loop. Publish the
         // reusable session before the terminal tells the agent to continue.
         if (request) { request->Release(); request.reset(); }
-        if (session && service && service->options.reuseSessions && !hasVisionRequest &&
+        if (session && service && keepableSession &&
             outcome == "completed" && !cancelled.load() && !ioFailed.load()) {
             try {
                 const auto state = session->Query(5s);
                 const bool keep = !state.busy && state.contextLength &&
                                   *state.contextLength == completedTokens.size();
                 if (prefix_diag_enabled()) {
-                    AILA_LOG_WARN("[PfxDiag] release busy=%d ctx_len=%lld completed=%zu keep=%d",
+                    AILA_LOG_WARN("[PfxDiag] release busy=%d ctx_len=%lld completed=%zu imgs=%zu keep=%d",
                         state.busy ? 1 : 0,
                         state.contextLength ? (long long)*state.contextLength : -1LL,
-                        completedTokens.size(), keep ? 1 : 0);
+                        completedTokens.size(), completedImageSpans.size(), keep ? 1 : 0);
                 }
-                if (keep)
-                    service->KeepSession({std::move(session), std::move(completedTokens)});
+                if (keep) {
+                    service->KeepSession({std::move(session), std::move(completedTokens),
+                                          std::move(completedImageSpans)});
+                }
             } catch (...) { /* A cache miss does not invalidate generated output. */ }
         }
         if (session) { session->Release(); session.reset(); }
@@ -2428,44 +2478,108 @@ void RequestRun::Execute() noexcept {
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
         hasVisionRequest = !prepared.images.empty();
+        std::vector<std::string> imageHashes;
+        std::vector<VisionTokenSpan> requestImageSpans;
+        bool visionMetaAllCached = false;
+        std::vector<uint32_t> cachedVisionCounts;
+        std::vector<int32_t> visionProbeIds;
+        std::vector<VisionTokenSpan> visionProbeSpans;
+        auto buildRequestImageSpans = [&] {
+            requestImageSpans.clear();
+            if (prepared.visionTokenSpans.size() == imageHashes.size()) {
+                requestImageSpans.reserve(imageHashes.size());
+                for (size_t i = 0; i < imageHashes.size(); ++i) {
+                    requestImageSpans.push_back(VisionTokenSpan{
+                        prepared.visionTokenSpans[i].first,
+                        prepared.visionTokenSpans[i].second,
+                        imageHashes[i]
+                    });
+                }
+            }
+        };
+        if (hasVisionRequest) {
+            imageHashes.reserve(prepared.images.size());
+            for (const auto& img : prepared.images) {
+                imageHashes.push_back(ComputeSha256Hex(img.bytes));
+            }
+            const auto cachedOpt = service->LookupVisionTokenCounts(imageHashes);
+            visionMetaAllCached = !cachedOpt.empty();
+            cachedVisionCounts.reserve(cachedOpt.size());
+            for (const auto& c : cachedOpt) {
+                if (c.has_value() && *c > 0) {
+                    cachedVisionCounts.push_back(*c);
+                } else {
+                    visionMetaAllCached = false;
+                }
+            }
+            if (visionMetaAllCached) {
+                FinalizeVisionChat(prepared, cachedVisionCounts, *service->tokenizer, configSnap.chat);
+                buildRequestImageSpans();
+            } else {
+                (void)ExtractVisionProbePrefix(prepared, imageHashes, cachedOpt, *service->tokenizer,
+                                               visionProbeIds, visionProbeSpans);
+            }
+        }
+        auto alignSessionPrefix = [&](size_t cachedLen, size_t lcp, bool preservePendingVision,
+                                      std::chrono::milliseconds budget) {
+            lcpTokens = lcp;
+            if (lcp == 0) {
+                if (preservePendingVision) (void)session->Truncate(0, budget);
+                else session->Reset(budget);
+                cachedPromptTokens = 0;
+                truncRestored = 0;
+            } else if (lcp == cachedLen) {
+                cachedPromptTokens = lcp;
+                truncRestored = lcp;
+            } else {
+                const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
+                size_t restored = 0;
+                if (truncated.contextLength && *truncated.contextLength <= lcp) {
+                    restored = *truncated.contextLength;
+                } else {
+                    if (preservePendingVision) (void)session->Truncate(0, budget);
+                    else session->Reset(budget);
+                }
+                if (prefix_diag_enabled()) {
+                    AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
+                        cachedLen, lcp, restored);
+                }
+                cachedPromptTokens = restored;
+                truncRestored = restored;
+            }
+        };
+        Service::TakeSessionResult deferredVisionCached;
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
         const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
         while (!session && Alive()) {
             try {
                 const auto budget = RemainingBudget();
-                if (hasVisionRequest) {
-                    auto cached = service->TakeSession({});
-                    session = std::move(cached.session);
-                    if (session) {
-                        session->Reset(budget);
-                    }
-                    cachedPromptTokens = 0;
-                } else {
+                if (!hasVisionRequest) {
                     auto cached = service->TakeSession(prepared.promptIds);
                     session = std::move(cached.session);
                     if (session) {
-                        lcpTokens = cached.commonPrefix;
+                        alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
+                    }
+                } else if (visionMetaAllCached) {
+                    auto cached = service->TakeSession(prepared.promptIds, requestImageSpans);
+                    session = std::move(cached.session);
+                    if (session) {
+                        alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
+                    }
+                } else {
+                    // Defer Truncate until EncodeVision + FinalizeVisionChat produce
+                    // exact promptIds so we match the full pre-image prefix cleanly.
+                    auto cached = visionProbeIds.empty()
+                        ? service->TakeSession({})
+                        : service->TakeSession(visionProbeIds, visionProbeSpans, true);
+                    session = std::move(cached.session);
+                    if (session) {
                         if (cached.commonPrefix == 0) {
                             session->Reset(budget);
                             cachedPromptTokens = 0;
-                        } else if (cached.commonPrefix == cached.cachedTokens) {
-                            cachedPromptTokens = cached.commonPrefix;
-                            truncRestored = cached.commonPrefix;
                         } else {
-                            const auto truncated = session->Truncate(static_cast<uint32_t>(cached.commonPrefix), budget);
-                            size_t restored = 0;
-                            if (truncated.contextLength && *truncated.contextLength <= cached.commonPrefix) {
-                                restored = *truncated.contextLength;
-                            } else {
-                                session->Reset(budget);
-                            }
-                            if (prefix_diag_enabled()) {
-                                AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
-                                    cached.cachedTokens, cached.commonPrefix, restored);
-                            }
-                            cachedPromptTokens = restored;
-                            truncRestored = restored;
+                            deferredVisionCached = std::move(cached);
                         }
                     }
                 }
@@ -2481,51 +2595,91 @@ void RequestRun::Execute() noexcept {
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
         TouchActivity();
         if (hasVisionRequest) {
-            ScopedVisionTempFiles tempFiles;
-            static std::atomic<uint64_t> sVisionTmpSeq{0};
-            const auto tmpDir = std::filesystem::temp_directory_path();
-            const DWORD pid = GetCurrentProcessId();
-            tempFiles.paths.reserve(prepared.images.size());
-            tempFiles.utf8Paths.reserve(prepared.images.size());
-            for (size_t i = 0; i < prepared.images.size(); ++i) {
-                auto& img = prepared.images[i];
-                const uint64_t seq = ++sVisionTmpSeq;
-                const auto filePath = tmpDir / ("aila_vchat_" + std::to_string(pid) + "_" +
-                                                std::to_string(seq) + img.ext);
-                std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
-                if (!ofs.is_open()) {
-                    throw ApiError(500, "vision_temp_file_failed", "Could not stage image for vision encoder");
+            bool allImagesAlreadyCached = false;
+            if (visionMetaAllCached && !requestImageSpans.empty() &&
+                requestImageSpans.size() == prepared.images.size() && cachedPromptTokens > 0) {
+                allImagesAlreadyCached = true;
+                for (const auto& span : requestImageSpans) {
+                    if (span.endToken > cachedPromptTokens) {
+                        allImagesAlreadyCached = false;
+                        break;
+                    }
                 }
-                ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()));
-                ofs.close();
-                if (!ofs) {
-                    throw ApiError(500, "vision_temp_file_failed", "Could not write staged image for vision encoder");
+            }
+            if (allImagesAlreadyCached) {
+                for (auto& img : prepared.images) {
+                    img.bytes.clear();
+                    img.bytes.shrink_to_fit();
                 }
-                img.bytes.clear();
-                img.bytes.shrink_to_fit();
-                tempFiles.paths.push_back(filePath);
-                tempFiles.utf8Paths.push_back(filePath.u8string());
+                if (prefix_diag_enabled()) {
+                    AILA_LOG_WARN("[PfxDiag] vision_fast_path=1 skipped_encode=1 imgs=%zu cached_tokens=%llu prompt_len=%zu",
+                        requestImageSpans.size(), static_cast<unsigned long long>(cachedPromptTokens),
+                        prepared.promptIds.size());
+                }
+            } else {
+                ScopedVisionTempFiles tempFiles;
+                static std::atomic<uint64_t> sVisionTmpSeq{0};
+                const auto tmpDir = std::filesystem::temp_directory_path();
+                const DWORD pid = GetCurrentProcessId();
+                tempFiles.paths.reserve(prepared.images.size());
+                tempFiles.utf8Paths.reserve(prepared.images.size());
+                for (size_t i = 0; i < prepared.images.size(); ++i) {
+                    auto& img = prepared.images[i];
+                    const uint64_t seq = ++sVisionTmpSeq;
+                    const auto filePath = tmpDir / ("aila_vchat_" + std::to_string(pid) + "_" +
+                                                    std::to_string(seq) + img.ext);
+                    std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
+                    if (!ofs.is_open()) {
+                        throw ApiError(500, "vision_temp_file_failed", "Could not stage image for vision encoder");
+                    }
+                    ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()));
+                    ofs.close();
+                    if (!ofs) {
+                        throw ApiError(500, "vision_temp_file_failed", "Could not write staged image for vision encoder");
+                    }
+                    img.bytes.clear();
+                    img.bytes.shrink_to_fit();
+                    tempFiles.paths.push_back(filePath);
+                    tempFiles.utf8Paths.push_back(filePath.u8string());
+                }
+                const auto encodeBudget = RemainingBudget();
+                const auto encoded = session->EncodeVision(tempFiles.utf8Paths, encodeBudget);
+                tempFiles.Cleanup();
+                TouchActivity();
+                std::vector<uint32_t> tokenCounts;
+                tokenCounts.reserve(encoded.segments.size());
+                for (const auto& seg : encoded.segments) {
+                    tokenCounts.push_back(seg.tokenCount);
+                }
+                service->RememberVisionTokenCounts(imageHashes, tokenCounts);
+                if (!visionMetaAllCached) {
+                    FinalizeVisionChat(prepared, tokenCounts, *service->tokenizer, configSnap.chat);
+                    buildRequestImageSpans();
+                    if (deferredVisionCached.cachedTokens > 0) {
+                        const size_t maxPrefix = prepared.promptIds.size() > 1 ? prepared.promptIds.size() - 1 : 0;
+                        const size_t exactLcp = ComputeMultimodalPrefixLcp(
+                            deferredVisionCached.cachedTokenIds, deferredVisionCached.cachedImageSpans,
+                            prepared.promptIds, requestImageSpans, maxPrefix);
+                        alignSessionPrefix(deferredVisionCached.cachedTokens, exactLcp, true, RemainingBudget());
+                    }
+                } else if (tokenCounts != cachedVisionCounts) {
+                    throw ApiError(500, "vision_segment_mismatch",
+                                   "Re-encoded vision token count diverged from cached vision metadata");
+                }
+                if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
+                if (!Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before vision apply");
+                const auto applyBudget = RemainingBudget();
+                session->ApplyVision(prepared.promptIds, applyBudget);
+                TouchActivity();
             }
-            const auto encodeBudget = RemainingBudget();
-            const auto encoded = session->EncodeVision(tempFiles.utf8Paths, encodeBudget);
-            tempFiles.Cleanup();
-            TouchActivity();
-            std::vector<uint32_t> tokenCounts;
-            tokenCounts.reserve(encoded.segments.size());
-            for (const auto& seg : encoded.segments) {
-                tokenCounts.push_back(seg.tokenCount);
-            }
-            FinalizeVisionChat(prepared, tokenCounts, *service->tokenizer, configSnap.chat);
-            if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
-            if (!Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before vision apply");
-            const auto applyBudget = RemainingBudget();
-            session->ApplyVision(prepared.promptIds, applyBudget);
-            TouchActivity();
         }
         const size_t totalPromptTokens = prepared.promptIds.size();
-        if (service->options.reuseSessions && !hasVisionRequest) {
+        keepableSession = service->options.reuseSessions &&
+            (!hasVisionRequest || requestImageSpans.size() == prepared.images.size());
+        if (keepableSession) {
             completedTokens = prepared.promptIds;
             completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
+            completedImageSpans = std::move(requestImageSpans);
         }
         DefaultServerLog().Info("http",
             "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
@@ -2587,7 +2741,7 @@ void RequestRun::Execute() noexcept {
                 else SendJson(std::move(completion.json), completion.httpStatus);
                 break;
             }
-            if (service->options.reuseSessions && !hasVisionRequest) completedTokens.push_back(next.event->tokenId);
+            if (keepableSession) completedTokens.push_back(next.event->tokenId);
             service->ObserveToken(this);
             auto frames = output->PushToken(DecodeChatToken(*service->tokenizer, prepared, next.event->tokenId));
             if (streaming) {
@@ -2635,7 +2789,7 @@ void RequestRun::Execute() noexcept {
                         else SendJson(std::move(completion.json), completion.httpStatus);
                         break;
                     }
-                    if (service->options.reuseSessions && !hasVisionRequest) {
+                    if (keepableSession) {
                         completedTokens.push_back(tail.event->tokenId);
                     }
                 }

@@ -1,3 +1,4 @@
+#include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
 #include "server/MediaWorkerClient.hpp"
@@ -885,6 +886,68 @@ void TestCliUsageAlignmentModelIdAndResolution() {
             Expect(opts.modelId == "Qwen3-ASR-0.6B-BNB-NF4", "Expected ASR dir-derived modelId");
         }
 
+        // 4e. --prefill-chunk-size and aila-server.json prefill_chunk_size propagate to AILA_Q35_PREFILL_CHUNK
+        // without polluting options.env, while explicit --env / config env still takes precedence.
+        {
+            const auto q4eDir = base / "Qwen4-35B-A3B-BNB-NF4";
+
+            // CLI --prefill-chunk-size 4096 -> AILA_Q35_PREFILL_CHUNK=4096, options.env clean
+            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
+            {
+                ServerOptions opts;
+                const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                    "--worker", fakeWorker.u8string(),
+                    "--config", (base / "none.json").u8string(),
+                    "--model", q4eDir.u8string(),
+                    "--prefill-chunk-size", "4096"
+                }, opts);
+                ResolveServerStartupOptions(parsed, opts);
+                Expect(opts.prefillChunkSize == 4096, "Expected prefillChunkSize=4096");
+                Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "4096",
+                       "CLI --prefill-chunk-size must propagate to AILA_Q35_PREFILL_CHUNK");
+                Expect(opts.env.count("AILA_Q35_PREFILL_CHUNK") == 0,
+                       "CLI --prefill-chunk-size must not pollute options.env");
+            }
+
+            // CLI --prefill-chunk-size 4096 + explicit --env AILA_Q35_PREFILL_CHUNK=2048 -> --env wins
+            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
+            {
+                ServerOptions opts;
+                const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                    "--worker", fakeWorker.u8string(),
+                    "--config", (base / "none.json").u8string(),
+                    "--model", q4eDir.u8string(),
+                    "--prefill-chunk-size", "4096",
+                    "--env", "AILA_Q35_PREFILL_CHUNK=2048"
+                }, opts);
+                ResolveServerStartupOptions(parsed, opts);
+                Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "2048",
+                       "Explicit --env AILA_Q35_PREFILL_CHUNK must override --prefill-chunk-size");
+            }
+
+            // aila-server.json prefill_chunk_size=3072 -> propagates to AILA_Q35_PREFILL_CHUNK
+            const auto chunkCfgPath = base / "chunk-cfg.json";
+            {
+                std::ofstream out(chunkCfgPath, std::ios::binary | std::ios::trunc);
+                out << R"({"immediate":{},"restart_required":{"model":")"
+                    << q4eDir.generic_u8string()
+                    << R"(","prefill_chunk_size":3072}})";
+            }
+            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"8192");
+            {
+                ServerOptions opts;
+                const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                    "--worker", fakeWorker.u8string(),
+                    "--config", chunkCfgPath.u8string()
+                }, opts);
+                ResolveServerStartupOptions(parsed, opts);
+                Expect(opts.prefillChunkSize == 3072, "Expected prefillChunkSize=3072 from config file");
+                Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "3072",
+                       "aila-server.json prefill_chunk_size must propagate to AILA_Q35_PREFILL_CHUNK");
+            }
+            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
+        }
+
         std::filesystem::current_path(prevCwd);
     } catch (...) {
         std::filesystem::current_path(prevCwd);
@@ -892,12 +955,92 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         throw;
     }
 
+    _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
     _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
     _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
     _wputenv_s(L"AILA_Q4E_MTP_MAX_CONTEXT", L"");
     _wputenv_s(L"AILA_INIT_WARMUP", L"");
     _wputenv_s(L"AILA_INIT_WARMUP_BATCH", L"");
     std::filesystem::remove_all(base, ec);
+}
+
+void TestMultimodalPrefixReuseHelpers() {
+    using namespace aila::server;
+
+    // FIPS 180-4 test vectors for SHA-256.
+    Expect(ComputeSha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+           "SHA-256 empty string mismatch");
+    Expect(ComputeSha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+           "SHA-256 'abc' mismatch");
+    const std::string hashA = ComputeSha256Hex("fake-png-image-A");
+    const std::string hashB = ComputeSha256Hex("fake-png-image-B");
+    Expect(hashA != hashB && hashA.size() == 64 && hashB.size() == 64, "Distinct image hashes expected");
+
+    constexpr int32_t kVisStart = 151652;
+    constexpr int32_t kImgPad = 151655;
+    constexpr int32_t kVisEnd = 151653;
+
+    // 1. Text-only cache reused by text + new image request (Turn 2 -> Turn 3).
+    {
+        const std::vector<int32_t> cached = {1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 9};
+        const std::vector<VisionTokenSpan> promptSpans = {{5, 8, hashA}};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, {}, prompt, promptSpans, prompt.size() - 1);
+        Expect(lcp == 4, "Text->Image should reuse all 4 matching pre-image text tokens");
+    }
+
+    // 2. Vision cache reused by follow-up turn with same image (Turn 3 -> Turn 4).
+    {
+        const std::vector<int32_t> cached = {1, 2, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 10, 11};
+        const std::vector<VisionTokenSpan> cachedSpans = {{3, 6, hashA}};
+        const std::vector<int32_t> prompt = {1, 2, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 10, 11, 12, 13};
+        const std::vector<VisionTokenSpan> promptSpans = {{3, 6, hashA}};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, cachedSpans, prompt, promptSpans, prompt.size() - 1);
+        Expect(lcp == cached.size(), "Image->Followup with same image must achieve exact prefix hit");
+    }
+
+    // 3. Same dimensions & identical <|image_pad|> tokens, but DIFFERENT image bytes -> stop before image!
+    {
+        const std::vector<int32_t> cached = {1, 2, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 10, 11};
+        const std::vector<VisionTokenSpan> cachedSpans = {{3, 6, hashA}};
+        const std::vector<int32_t> prompt = {1, 2, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 10, 11, 12};
+        const std::vector<VisionTokenSpan> promptSpans = {{3, 6, hashB}};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, cachedSpans, prompt, promptSpans, prompt.size() - 1);
+        Expect(lcp == 3, "Different image with same token count must stop before <|image_pad|> span");
+    }
+
+    // 4. Never split in the middle of an image span (even if raw tokens match partially).
+    {
+        const std::vector<int32_t> cached = {1, 2, kVisStart, kImgPad, kImgPad, kImgPad, kVisEnd, 10};
+        const std::vector<VisionTokenSpan> cachedSpans = {{3, 6, hashA}};
+        const std::vector<int32_t> prompt = {1, 2, kVisStart, kImgPad, kImgPad, 99};
+        const std::vector<VisionTokenSpan> promptSpans = {{3, 6, hashA}};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, cachedSpans, prompt, promptSpans, prompt.size() - 1);
+        Expect(lcp == 3, "Partial match inside image span must clamp before image start");
+    }
+
+    // 5. Plain-text request reusing a vision session stops before the cached image span.
+    {
+        const std::vector<int32_t> cached = {1, 2, kVisStart, kImgPad, kImgPad, kVisEnd, 10};
+        const std::vector<VisionTokenSpan> cachedSpans = {{3, 5, hashA}};
+        const std::vector<int32_t> prompt = {1, 2, kVisStart, kImgPad, kImgPad, kVisEnd, 20};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, cachedSpans, prompt, {}, prompt.size() - 1);
+        Expect(lcp == 3, "Plain-text request must not match across cached vision image span");
+    }
+
+    // 6. Multi-image: Image A matches, Image B differs -> keeps Image A + intermediate text, stops before Image B!
+    {
+        const std::vector<int32_t> cached = {
+            1, 2, kVisStart, kImgPad, kImgPad, kVisEnd, 10, 11, kVisStart, kImgPad, kImgPad, kVisEnd, 20
+        };
+        const std::vector<VisionTokenSpan> cachedSpans = {{3, 5, hashA}, {9, 11, hashA}};
+        const std::vector<int32_t> prompt = {
+            1, 2, kVisStart, kImgPad, kImgPad, kVisEnd, 10, 11, kVisStart, kImgPad, kImgPad, kVisEnd, 20, 21
+        };
+        const std::vector<VisionTokenSpan> promptSpans = {{3, 5, hashA}, {9, 11, hashB}};
+        const size_t lcp = ComputeMultimodalPrefixLcp(cached, cachedSpans, prompt, promptSpans, prompt.size() - 1);
+        Expect(lcp == 9, "Multi-image should keep matching first image + text and stop before mismatched second image");
+    }
 }
 
 } // namespace
@@ -912,6 +1055,7 @@ int main() {
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
+        TestMultimodalPrefixReuseHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

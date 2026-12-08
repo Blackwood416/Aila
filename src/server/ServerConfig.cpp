@@ -1666,9 +1666,6 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--prefill-chunk-size") {
             options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
             result.cliProvided.prefillChunkSize = true;
-            // Mirror into AILA_Q35_PREFILL_CHUNK so Qwen4ExpLoader sizes prefill workspace to match (like --cpu-threads).
-            result.cliEnvOverrides["AILA_Q35_PREFILL_CHUNK"] = std::to_string(options.prefillChunkSize);
-            result.cliProvided.env = true;
         } else if (name == "--mtp-max-context") {
             options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
             result.cliProvided.mtpMaxContext = true;
@@ -1986,6 +1983,19 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
 
     if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && options.backend == "qwen4exp_nf4") {
         options.prefillChunkSize = 8192;
+    }
+    {
+        // Propagate --prefill-chunk-size / aila-server.json prefill_chunk_size to
+        // AILA_Q35_PREFILL_CHUNK so Qwen4ExpLoader sizes its prefill workspace to match,
+        // while keeping explicit --env / config env overrides higher precedence and
+        // avoiding synthetic pollution of options.env.
+        const bool explicitCliChunkEnv = parsed.cliEnvOverrides.count("AILA_Q35_PREFILL_CHUNK") > 0;
+        const bool explicitFileChunkEnv = fileConfig.restartRequired.env.count("AILA_Q35_PREFILL_CHUNK") > 0;
+        if (cliProvided.prefillChunkSize && !explicitCliChunkEnv) {
+            _putenv_s("AILA_Q35_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
+        } else if (filePresence.prefillChunkSize && !explicitCliChunkEnv && !explicitFileChunkEnv) {
+            _putenv_s("AILA_Q35_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
+        }
     }
     if (!cliProvided.kvType && !filePresence.kvType) {
         if (const auto envKv = ReadProcessEnvUtf8("AILA_SERVER_KV_TYPE"); envKv && !envKv->empty()) {

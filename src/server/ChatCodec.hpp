@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class Tokenizer;
@@ -49,12 +51,19 @@ struct ChatVisionImage {
     std::string ext;
 };
 
+struct VisionTokenSpan {
+    size_t startToken = 0; // First <|image_pad|> token index in the rendered prompt.
+    size_t endToken = 0;   // One past the last <|image_pad|> token index.
+    std::string sha256;    // Hex SHA-256 of the raw image bytes.
+};
+
 struct PreparedChat {
     bool stream = false;
     bool includeUsage = false;
     bool parallelToolCalls = true;
     std::vector<int32_t> promptIds;
     std::vector<ChatVisionImage> images;
+    std::vector<std::pair<size_t, size_t>> visionTokenSpans;
     std::vector<std::string> stopSequences;
     std::vector<std::string> allowedTools;
     std::string renderedPromptTemplate;
@@ -96,6 +105,28 @@ std::string BuildDiffusionMessagesJson(const PreparedChat& prepared,
 // + <|vision_end|>, tokenizes, and checks context limits.
 void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
                         const Tokenizer& tokenizer, const ChatSettings& settings);
+
+// Lowercase hex SHA-256 digest of raw bytes (used for vision image identity in prefix reuse).
+std::string ComputeSha256Hex(std::string_view data);
+
+// Compute the longest common reusable prefix between a cached session and a new
+// prompt, validating that every image span overlapping the prefix has matching
+// position, length, and raw content hash, and never splitting inside an image span.
+size_t ComputeMultimodalPrefixLcp(const std::vector<int32_t>& cachedTokens,
+                                  const std::vector<VisionTokenSpan>& cachedSpans,
+                                  const std::vector<int32_t>& promptTokens,
+                                  const std::vector<VisionTokenSpan>& promptSpans,
+                                  size_t maxPrefix);
+
+// Tokenize the prefix of a pending multimodal chat up to the first image whose
+// encoded token count is not yet cached, expanding any earlier cached images so
+// session selection can match the pre-image prefix before EncodeVision runs.
+bool ExtractVisionProbePrefix(const PreparedChat& prepared,
+                              const std::vector<std::string>& imageHashes,
+                              const std::vector<std::optional<uint32_t>>& cachedTokenCounts,
+                              const Tokenizer& tokenizer,
+                              std::vector<int32_t>& outPromptIds,
+                              std::vector<VisionTokenSpan>& outSpans);
 
 // Tool markers can be added-token IDs that legacy Tokenizer::decode hides.
 // Preserve them only for an HTTP request that actually offers function tools.

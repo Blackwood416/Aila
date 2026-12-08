@@ -352,6 +352,7 @@ public:
         model->device->CheckUsable();
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
         ClearPendingVision();
+        appliedVisionSpans.clear();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
         stage.Complete();
@@ -440,8 +441,10 @@ public:
             if (!model->visionEnabled || model->visionImageTokenId < 0) {
                 throw Error(ErrorCode::UnsupportedModel, "Loaded model does not have an active vision encoder");
             }
-            if (cache->CurrentLength() != 0) {
-                throw Error(ErrorCode::InvalidArgument, "Vision prompt requires an empty session context");
+            const int curLen = cache->CurrentLength();
+            if (curLen < 0 || static_cast<size_t>(curLen) > promptIds.size()) {
+                throw Error(ErrorCode::InvalidArgument,
+                            "Cached session length exceeds multimodal prompt length");
             }
             if (pendingVisionSegments.empty() || pendingVisionEmbeddings.empty() || pendingVisionHiddenSize <= 0) {
                 throw Error(ErrorCode::InvalidArgument, "No encoded vision images pending for this session");
@@ -466,6 +469,8 @@ public:
             std::vector<int> posT(promptIds.size(), 0);
             std::vector<int> posH(promptIds.size(), 0);
             std::vector<int> posW(promptIds.size(), 0);
+            std::vector<AppliedVisionSpan> newSpans;
+            newSpans.reserve(pendingVisionSegments.size());
             size_t nextSegment = 0;
             int currentPos = 0;
             for (size_t i = 0; i < promptIds.size();) {
@@ -497,6 +502,9 @@ public:
                     throw Error(ErrorCode::InvalidArgument,
                                 "Vision grid metadata does not match rendered image token count");
                 }
+                newSpans.push_back(AppliedVisionSpan{
+                    static_cast<int>(i), seqLen, gridT, gridH, gridW
+                });
                 size_t outIdx = i;
                 for (int t = 0; t < gridT; ++t) {
                     for (int h = 0; h < gridH; ++h) {
@@ -515,6 +523,29 @@ public:
                 throw Error(ErrorCode::InvalidArgument,
                             "Not all encoded vision segments were placed in the prompt");
             }
+            if (curLen > 0) {
+                std::vector<AppliedVisionSpan> prefixSpans;
+                for (const auto& span : newSpans) {
+                    if (span.startPos < curLen) {
+                        if (span.startPos + span.tokenCount > curLen) {
+                            throw Error(ErrorCode::InvalidArgument,
+                                        "Cached session boundary falls inside a vision image span");
+                        }
+                        prefixSpans.push_back(span);
+                    }
+                }
+                bool matches = (prefixSpans.size() == appliedVisionSpans.size());
+                for (size_t s = 0; matches && s < prefixSpans.size(); ++s) {
+                    const auto& a = prefixSpans[s];
+                    const auto& b = appliedVisionSpans[s];
+                    matches = (a.startPos == b.startPos && a.tokenCount == b.tokenCount &&
+                               a.gridT == b.gridT && a.gridH == b.gridH && a.gridW == b.gridW);
+                }
+                if (!matches) {
+                    throw Error(ErrorCode::InvalidArgument,
+                                "Cached session prefix does not match vision prompt layout");
+                }
+            }
             int maxPos = 0;
             for (size_t i = 0; i < promptIds.size(); ++i) {
                 maxPos = std::max(maxPos, std::max({posT[i], posH[i], posW[i]}));
@@ -525,12 +556,18 @@ public:
                 ModelBackend().SetEmbeddingOverrides(*cache, imagePositions,
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
                 ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
+                appliedVisionSpans = std::move(newSpans);
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     if (mtpState) mtpState->valid = false;
                 }
             } catch (const aila::memory::AllocationLimitExceeded& error) {
-                ModelBackend().ClearEmbeddingOverrides(*cache);
-                ModelBackend().ClearMropePositions(*cache);
+                if (curLen > 0 && !appliedVisionSpans.empty()) {
+                    ModelBackend().Reset(*cache);
+                    appliedVisionSpans.clear();
+                } else {
+                    ModelBackend().ClearEmbeddingOverrides(*cache);
+                    ModelBackend().ClearMropePositions(*cache);
+                }
                 device.DrainNoThrow();
                 device.CheckUsable();
                 throw Error(ErrorCode::ResourceLimit, error.what());
@@ -558,6 +595,36 @@ public:
         MutateCache([&] {
             if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
             restored = ModelBackend().Truncate(*cache, length);
+            if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
+                          std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                // Never leave a restored checkpoint stranded in the middle of an image span.
+                for (const auto& span : appliedVisionSpans) {
+                    if (restored > span.startPos && restored < span.startPos + span.tokenCount) {
+                        restored = ModelBackend().Truncate(*cache, span.startPos);
+                        break;
+                    }
+                }
+                const size_t beforeCount = appliedVisionSpans.size();
+                appliedVisionSpans.erase(
+                    std::remove_if(appliedVisionSpans.begin(), appliedVisionSpans.end(),
+                                   [restored](const AppliedVisionSpan& span) {
+                                       return span.startPos >= restored;
+                                   }),
+                    appliedVisionSpans.end());
+                const bool removedAny = (appliedVisionSpans.size() != beforeCount);
+                if (restored == 0 || appliedVisionSpans.empty()) {
+                    if (removedAny || restored == 0) {
+                        ModelBackend().ClearEmbeddingOverrides(*cache);
+                        ModelBackend().ClearMropePositions(*cache);
+                    }
+                } else if (removedAny) {
+                    int newDelta = 0;
+                    for (const auto& span : appliedVisionSpans) {
+                        newDelta += std::max({span.gridT, span.gridH, span.gridW}) - span.tokenCount;
+                    }
+                    ModelBackend().TrimVisionStateToLength(*cache, restored, newDelta);
+                }
+            }
         });
         if (model->mtp && mtpState) {
             model->mtp->RestoreSnapshot(*mtpState, restored);
@@ -755,6 +822,7 @@ private:
             device.CheckUsable();
             {
                 ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
+                appliedVisionSpans.clear();
                 MutateCache([&] { ModelBackend().Reset(*cache); });
                 reset.Complete();
             }
@@ -1038,6 +1106,14 @@ private:
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtpState;
     std::atomic<bool> leased{false};
     bool gpuSuspended = false;
+    struct AppliedVisionSpan {
+        int startPos = 0;
+        int tokenCount = 0;
+        int gridT = 1;
+        int gridH = 1;
+        int gridW = 1;
+    };
+    std::vector<AppliedVisionSpan> appliedVisionSpans;
     std::vector<VisionSegmentMeta> pendingVisionSegments;
     std::vector<sycl::ext::oneapi::bfloat16> pendingVisionEmbeddings;
     int pendingVisionHiddenSize = 0;

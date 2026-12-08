@@ -171,6 +171,7 @@ public:
                            const std::vector<int>& pos_w,
                            int text_pos_delta);
     void ClearMropePositions(Session& session);
+    void TrimVisionStateToLength(Session& session, int newLength, int newTextPosDelta);
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
