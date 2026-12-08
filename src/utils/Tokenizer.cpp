@@ -1024,8 +1024,9 @@ std::string Tokenizer::decode(int token_id) const {
     const std::string& token = id_to_token_[token_id];
 
     if (true_special_token_ids_.count(token_id)) {
-        // Keep think markers and ASR text tags visible so users and downstreams can parse them.
-        if (token == "<think>" || token == "</think>" || token == "<asr_text>") {
+        // The chat parser needs the delimiters even when the model marks them special.
+        if (token == "<think>" || token == "</think>" || token == "<asr_text>" ||
+            token == "<tool_call>" || token == "</tool_call>") {
             return token;
         }
         return "";
