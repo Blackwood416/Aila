@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "ForceAlignerPostProcess.hpp"
 #include <algorithm>
 #include <cctype>

@@ -1,5 +1,6 @@
 #include "memory/LargePages.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <limits>
 #include <stdexcept>
@@ -64,8 +65,39 @@ void* AllocateLargePages(size_t rounded_bytes) {
     return ptr;
 }
 
-void FreeLargePages(void* ptr) noexcept {
+void FreeLargePages(void* ptr, size_t) noexcept {
     if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
 }
 
 } // namespace aila::memory
+
+#else
+#include <sys/mman.h>
+#include <linux/mman.h>
+#include <cerrno>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+
+namespace aila::memory {
+size_t LargePageAllocationSize(size_t bytes) {
+    constexpr size_t page = 2u << 20;
+    if (!bytes || bytes > std::numeric_limits<size_t>::max() - (page - 1))
+        throw std::invalid_argument("Invalid huge page allocation size");
+    return (bytes + page - 1) / page * page;
+}
+
+void* AllocateLargePages(size_t bytes) {
+    if (LargePageAllocationSize(bytes) != bytes)
+        throw std::invalid_argument("Huge page allocation is not page aligned");
+    void* ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+    if (ptr == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "mmap huge pages");
+    return ptr;
+}
+
+void FreeLargePages(void* ptr, size_t bytes) noexcept {
+    if (ptr) munmap(ptr, bytes);
+}
+}
+#endif

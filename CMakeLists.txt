@@ -519,9 +519,7 @@ if(WIN32)
 endif()
 
 find_package(Threads REQUIRED)
-if(WIN32)
-    find_package(TBB CONFIG REQUIRED)
-endif()
+find_package(TBB CONFIG REQUIRED)
 
 # ============================================================
 # Split Static Libraries: AilaCore (CPU) -> AilaCoreOps (SYCL Ops) -> Family Models -> AilaEngine
@@ -543,9 +541,7 @@ target_include_directories(AilaCore PUBLIC
 add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
-if(WIN32)
-    target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
-endif()
+target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
 endif()
@@ -681,8 +677,13 @@ if(WIN32)
     target_link_directories(AilaShared PRIVATE "${AILA_COMPILER_ROOT}/lib")
     target_link_libraries(AilaShared PRIVATE simdjson_proxy AilaBuildIdentity)
 else()
+    set_target_properties(aurex simdjson soxr PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(AilaShared SHARED ${LIB_SOURCES})
-    target_link_libraries(AilaShared PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions)
+    target_link_libraries(AilaShared PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions
+        TBB::tbb Threads::Threads)
+    if(TARGET AilaLevelZero)
+        target_link_libraries(AilaShared PRIVATE AilaLevelZero)
+    endif()
 endif()
 target_compile_definitions(AilaShared PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_BUILDING_DLL)
 target_include_directories(AilaShared PUBLIC
