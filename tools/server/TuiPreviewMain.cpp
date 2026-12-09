@@ -22,9 +22,24 @@ void PrintUsage() {
         << "  --view NAME              Initial tab: 1/overview | 2/requests | 3/logs | 4/config\n"
         << "  --compact                Use compact 2-row bipolar header\n"
         << "  --plain                  Disable ANSI colors and Unicode box drawing\n"
+        << "  --seam MODE              Diagonal seam: block (default), smooth (Powerline), tri\n"
         << "  --dump WxH               Render single snapshot frame at WxH and exit\n"
         << "  --refresh-ms N           Refresh interval in ms, 50..5000 (default: 250)\n"
         << "  --help, -h               Show this help\n";
+}
+
+std::string ReadEnvOrEmpty(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+#endif
 }
 
 bool ParseWxH(std::string_view spec, int& cols, int& rows) {
@@ -44,8 +59,8 @@ int main(int argc, char** argv) {
     aila::server::tui::TuiAppOptions opts;
     opts.demo = true;
     bool explicitDemo = false;
-    if (const char* envKey = std::getenv("AILA_SERVER_API_KEY")) {
-        if (*envKey != '\0') opts.apiKey = envKey;
+    if (std::string envKey = ReadEnvOrEmpty("AILA_SERVER_API_KEY"); !envKey.empty()) {
+        opts.apiKey = std::move(envKey);
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -73,6 +88,12 @@ int main(int argc, char** argv) {
             opts.compactBanner = true;
         } else if (arg == "--plain") {
             opts.plainMode = true;
+        } else if (arg == "--seam" || arg == "--tui-seam") {
+            const auto v = needVal(arg);
+            if (v == "block") opts.seamMode = aila::server::tui::TuiSeamMode::Block;
+            else if (v == "smooth" || v == "powerline") opts.seamMode = aila::server::tui::TuiSeamMode::Powerline;
+            else if (v == "tri" || v == "triangle") opts.seamMode = aila::server::tui::TuiSeamMode::Triangle;
+            else { std::cerr << "Unknown --seam: " << v << "\n"; return 2; }
         } else if (arg == "--refresh-ms") {
             opts.refreshMs = std::clamp(std::atoi(std::string(needVal(arg)).c_str()), 50, 5000);
         } else if (arg == "--scenario") {

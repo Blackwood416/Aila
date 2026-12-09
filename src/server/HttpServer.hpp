@@ -44,6 +44,7 @@ struct ServerOptions {
     bool tui = false;
     bool tuiCompact = false;
     bool tuiPlain = false;
+    std::string tuiSeam = "block";
     int tuiRefreshMs = 250;
     std::string attachUrl;
     uint32_t maxSessions = 4;

@@ -26,6 +26,12 @@ enum class TuiDemoScenario {
     Alert = 3,
 };
 
+enum class TuiSeamMode {
+    Block = 0,     // U+259F / U+259B universal zero-gap block elements
+    Powerline = 1, // U+E0BA / U+E0BC Nerd Font / Powerline smooth diagonal
+    Triangle = 2,  // U+25E2 / U+25E4 geometric triangle (kitty)
+};
+
 struct TuiSlotInfo {
     uint32_t slot = 0;
     std::string state = "idle";
@@ -197,6 +203,7 @@ struct TuiViewState {
     bool paused = false;
     bool compactBanner = false;
     bool plainMode = false;
+    TuiSeamMode seamMode = TuiSeamMode::Block;
     TuiDemoScenario demoScenario = TuiDemoScenario::Generating;
     int logFilterMinLevel = 0; // 0=all(Verbose/Debug/Info/Warn/Err), 1=Info+, 2=Warn+, 3=Err+
     int logScrollOffset = 0;   // lines scrolled up from bottom
@@ -218,6 +225,7 @@ struct TuiAppOptions {
     TuiTab initialTab = TuiTab::Overview;
     bool compactBanner = false;
     bool plainMode = false;
+    TuiSeamMode seamMode = TuiSeamMode::Block;
     bool dumpSnapshot = false;
     int dumpCols = 120;
     int dumpRows = 36;

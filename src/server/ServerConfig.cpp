@@ -1327,6 +1327,8 @@ constexpr CliOptionDef kCliOptions[] = {
      "Start TUI monitor with compact 2-row bipolar header"},
     {"--tui-plain", {}, CliArgKind::None, "--tui-plain",
      "Start TUI monitor in plain ASCII mode without ANSI escapes"},
+    {"--tui-seam", {}, CliArgKind::Required, "--tui-seam MODE",
+     "TUI diagonal seam style: block (zero-gap), smooth (Nerd Powerline), tri"},
     {"--tui-refresh-ms", {}, CliArgKind::Required, "--tui-refresh-ms N",
      "TUI telemetry poll interval ms, 50..5000 (250)"},
     {"--attach", {}, CliArgKind::Required, "--attach URL",
@@ -1861,6 +1863,11 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--report") {
             if (value.empty()) throw std::invalid_argument("Invalid --report");
             options.reportFile = std::filesystem::u8path(std::string(value));
+        } else if (name == "--tui-seam") {
+            if (value != "block" && value != "smooth" && value != "powerline" && value != "tri" && value != "triangle") {
+                throw std::invalid_argument("Invalid --tui-seam (expected block, smooth, or tri)");
+            }
+            options.tuiSeam = std::string(value);
         } else if (name == "--tui-refresh-ms") {
             options.tuiRefreshMs = static_cast<int>(ParseCliUnsigned(value, 50, 5000, name));
         } else if (name == "--attach") {
@@ -2358,7 +2365,8 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      bool tui,
                                      bool tuiCompact,
                                      bool tuiPlain,
-                                     int tuiRefreshMs) {
+                                     int tuiRefreshMs,
+                                     std::string_view tuiSeam) {
     std::wstring cmd = QuoteWin32CommandLineArg(exePath.wstring());
     cmd += L" --worker ";
     cmd += QuoteWin32CommandLineArg(workerExecutable.wstring());
@@ -2376,6 +2384,7 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
         cmd += L" --tui";
         if (tuiCompact) cmd += L" --tui-compact";
         if (tuiPlain) cmd += L" --tui-plain";
+        if (!tuiSeam.empty() && tuiSeam != "block") cmd += L" --tui-seam " + std::wstring(tuiSeam.begin(), tuiSeam.end());
         if (tuiRefreshMs != 250) cmd += L" --tui-refresh-ms " + std::to_wstring(tuiRefreshMs);
     }
     return cmd;
@@ -2405,7 +2414,8 @@ std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exeP
                                                bool tui,
                                                bool tuiCompact,
                                                bool tuiPlain,
-                                               int tuiRefreshMs) {
+                                               int tuiRefreshMs,
+                                               std::string_view tuiSeam) {
     std::vector<std::string> args{exePath.string(), "--worker", workerExecutable.string(),
                                   "--config", configFile.string()};
     if (!shutdownFile.empty()) {
@@ -2420,6 +2430,10 @@ std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exeP
         args.push_back("--tui");
         if (tuiCompact) args.push_back("--tui-compact");
         if (tuiPlain) args.push_back("--tui-plain");
+        if (!tuiSeam.empty() && tuiSeam != "block") {
+            args.push_back("--tui-seam");
+            args.emplace_back(tuiSeam);
+        }
         if (tuiRefreshMs != 250) {
             args.push_back("--tui-refresh-ms");
             args.push_back(std::to_string(tuiRefreshMs));

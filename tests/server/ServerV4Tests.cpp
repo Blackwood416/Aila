@@ -648,6 +648,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
             flag == "--max-session-host-bytes") return "0";
         if (flag == "--memory-sample-ms") return "100";
         if (flag == "--tui-refresh-ms") return "250";
+        if (flag == "--tui-seam") return "smooth";
         if (flag == "--attach") return "http://127.0.0.1:8080";
         if (flag == "--asr-max-seq" || flag == "--align-max-seq" || flag == "--tts-max-seq" ||
             flag == "--context" || flag == "--prefill-chunk-size" || flag == "--max-new-tokens" ||

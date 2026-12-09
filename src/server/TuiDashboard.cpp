@@ -602,15 +602,44 @@ static constexpr BilevelCell kAilaBilevel[3][26] = {
 };
 
 static constexpr BilevelCell kXeBilevel[4][8] = {
-    {{" ", 255, 0}, {"▝", 255, 0}, {" ", 255, 255}, {"▛", 255, 0}, {"▘", 255, 0}, {" ", 255, 0}, {"◢", 255, 0}, {" ", 255, 255}},
-    {{"◣", 255, 0}, {" ", 255, 0}, {" ", 255, 0}, {" ", 255, 0}, {" ", 255, 0}, {"▘", 0, 255}, {" ", 255, 255}, {" ", 255, 255}},
-    {{" ", 255, 255}, {"▘", 255, 0}, {" ", 255, 0}, {" ", 255, 0}, {"▝", 255, 0}, {" ", 255, 255}, {" ", 255, 255}, {" ", 255, 255}},
-    {{" ", 255, 0}, {" ", 255, 0}, {"◢", 255, 0}, {"▖", 255, 0}, {" ", 255, 0}, {"▝", 255, 0}, {"▖", 0, 255}, {" ", 255, 255}},
+    {{"◥", 0, 255}, {" ", 0, 0}, {"◣", 0, 255}, {" ", 0, 255}, {" ", 0, 255}, {"◢", 0, 255}, {" ", 0, 0}, {"◤", 0, 255}},
+    {{" ", 0, 255}, {"◥", 0, 255}, {" ", 0, 0}, {"◣", 0, 255}, {"◢", 0, 255}, {" ", 0, 0}, {"◤", 0, 255}, {" ", 0, 255}},
+    {{" ", 0, 255}, {"◢", 0, 255}, {" ", 0, 0}, {"◤", 0, 255}, {"◥", 0, 255}, {" ", 0, 0}, {"◣", 0, 255}, {" ", 0, 255}},
+    {{"◢", 0, 255}, {" ", 0, 0}, {"◤", 0, 255}, {" ", 0, 255}, {" ", 0, 255}, {"◥", 0, 255}, {" ", 0, 0}, {"◣", 0, 255}},
 };
 
 
+struct SeamGlyphs {
+    const char* lowerRight; // ◢
+    const char* lowerLeft;  // ◣
+    const char* upperLeft;  // ◤
+    const char* upperRight; // ◥
+};
+
+SeamGlyphs GetSeamGlyphs(TuiSeamMode mode, bool plain) noexcept {
+    if (plain) return {"/", "\\", "/", "\\"};
+    switch (mode) {
+    case TuiSeamMode::Powerline:
+        return {"\xee\x82\xba", "\xee\x82\xb8", "\xee\x82\xbc", "\xee\x82\xbe"}; //    
+    case TuiSeamMode::Triangle:
+        return {"\xe2\x97\xa2", "\xe2\x97\xa3", "\xe2\x97\xa4", "\xe2\x97\xa5"}; // ◢ ◣ ◤ ◥
+    case TuiSeamMode::Block:
+    default:
+        return {"\xe2\x96\x9f", "\xe2\x96\x99", "\xe2\x96\x9b", "\xe2\x96\x9c"}; // ▟ ▙ ▛ ▜
+    }
+}
+
+const char* MapSpriteGlyph(const char* glyph, const SeamGlyphs& sg) noexcept {
+    const std::string_view sv(glyph);
+    if (sv == "\xe2\x97\xa2") return sg.lowerRight;
+    if (sv == "\xe2\x97\xa3") return sg.lowerLeft;
+    if (sv == "\xe2\x97\xa4") return sg.upperLeft;
+    if (sv == "\xe2\x97\xa5") return sg.upperRight;
+    return glyph;
+}
+
 template <size_t W>
-std::string RenderBilevelSpriteRow(const BilevelCell (&row)[W], bool plain) {
+std::string RenderBilevelSpriteRow(const BilevelCell (&row)[W], TuiSeamMode seamMode, bool plain) {
     if (plain) {
         std::string out;
         out.reserve(W);
@@ -623,6 +652,7 @@ std::string RenderBilevelSpriteRow(const BilevelCell (&row)[W], bool plain) {
         }
         return out;
     }
+    const SeamGlyphs sg = GetSeamGlyphs(seamMode, false);
     std::string out;
     out.reserve(W * 26u);
     for (size_t c = 0; c < W; ++c) {
@@ -632,7 +662,7 @@ std::string RenderBilevelSpriteRow(const BilevelCell (&row)[W], bool plain) {
             out += Bg(bgCol, false) + " ";
         } else {
             const Rgb fgCol{cell.fg, cell.fg, cell.fg};
-            out += Fg(fgCol, false) + Bg(bgCol, false) + cell.glyph;
+            out += Fg(fgCol, false) + Bg(bgCol, false) + MapSpriteGlyph(cell.glyph, sg);
         }
     }
     out += Reset(false);
@@ -667,6 +697,7 @@ std::string MakeSectionRuleRow(std::string_view title,
 }
 
 std::string BuildMonochromeNavPills(const TuiViewState& state, bool shortNames, bool hollowInactive, bool plain) {
+    const SeamGlyphs seam = GetSeamGlyphs(state.seamMode, plain);
     struct TabDef { TuiTab tab; const char* key; const char* full; const char* brief; };
     static constexpr TabDef kTabs[4] = {
         {TuiTab::Overview, "1", "OVERVIEW", "OVR"},
@@ -682,15 +713,15 @@ std::string BuildMonochromeNavPills(const TuiViewState& state, bool shortNames, 
             out += active ? (" [*" + std::string(td.key) + ":" + lbl + "*]")
                           : (" [" + std::string(td.key) + ":" + lbl + "]");
         } else if (active) {
-            out += Bg(kColPureBlack, false) + Fg(kColPureWhite, false) + "◢"
+            out += Bg(kColPureBlack, false) + Fg(kColPureWhite, false) + seam.lowerRight
                  + Bg(kColPureWhite, false) + Fg(kColPureBlack, false) + Bold(false)
                  + " " + td.key + ":" + lbl + " "
-                 + Reset(false) + Bg(kColPureBlack, false) + Fg(kColPureWhite, false) + "◤";
+                 + Reset(false) + Bg(kColPureBlack, false) + Fg(kColPureWhite, false) + seam.upperLeft;
         } else if (hollowInactive) {
-            out += Bg(kColPureBlack, false) + Fg(Rgb{96, 108, 124}, false) + "╱"
+            out += Bg(kColPureBlack, false) + Fg(kColSurfaceAlt, false) + seam.lowerRight
                  + Bg(kColSurfaceAlt, false) + Fg(Rgb{188, 198, 212}, false)
                  + " " + td.key + ":" + lbl + " "
-                 + Reset(false) + Bg(kColPureBlack, false) + Fg(Rgb{96, 108, 124}, false) + "╱";
+                 + Reset(false) + Bg(kColPureBlack, false) + Fg(kColSurfaceAlt, false) + seam.upperLeft;
         } else {
             out += Bg(kColSurfaceAlt, false) + Fg(Rgb{182, 192, 206}, false)
                  + " " + td.key + ":" + lbl + " "
@@ -777,16 +808,16 @@ std::vector<std::string> BuildBannerLeftRows(const TuiSnapshot& snap,
         const std::string div = Fg(kColPureWhite, plain) + (plain ? ((ir == 0 || ir == 6) ? "*" : "|") : ((ir == 0 || ir == 6) ? "▪" : "│"));
         std::string l = Bg(kColObsidianBg, plain) + " " + Bg(kColPureBlack, plain)
                       + Fg(Rgb{180, 190, 204}, plain) + (plain ? "| " : "│ ")
-                      + RenderBilevelSpriteRow(kShieldBilevel[ir], plain)
+                      + RenderBilevelSpriteRow(kShieldBilevel[ir], state.seamMode, plain)
                       + Bg(kColPureBlack, plain) + " " + div + " ";
 
         if (ir == 0) {
-            if (showFullWordmark) l += std::string(27, ' ');
+            if (showFullWordmark) l += std::string(28, ' ');
             l += Fg(kColMuted, plain) + "AILA // GPU RUNTIME  "
                + Fg(kColPureWhite, plain) + Bold(plain) + (snap.isDemo ? "[DEMO]" : "[LIVE]");
         } else if (ir >= 1 && ir <= 3) {
             if (showFullWordmark) {
-                l += RenderBilevelSpriteRow(kAilaBilevel[ir - 1], plain) + Bg(kColPureBlack, plain) + "  ";
+                l += RenderBilevelSpriteRow(kAilaBilevel[ir - 1], state.seamMode, plain) + Bg(kColPureBlack, plain) + "  ";
             }
             if (ir == 1) {
                 const bool showBk = (w - Utf8DisplayWidth(l) - Utf8DisplayWidth(snap.modelId)) > static_cast<int>(snap.backend.size()) + 4;
@@ -803,7 +834,7 @@ std::vector<std::string> BuildBannerLeftRows(const TuiSnapshot& snap,
                 l += Fg(kColPureWhite, plain) + conciseSpec + Fg(kColMuted, plain) + " · " + snap.kvType + " · " + ctxK;
             }
         } else if (ir == 4) {
-            l += Fg(Rgb{96, 108, 126}, plain) + "AN INFERENCE ENGINE LEVERAGING ARC GRAPHICS";
+            l += Fg(Rgb{140, 152, 170}, plain) + "AN INFERENCE ENGINE LEVERAGING ARC GRAPHICS";
         } else if (ir == 5) {
             l += BuildMonochromeNavPills(state, w < 82, true, plain);
         } else {
@@ -875,20 +906,17 @@ std::vector<std::string> BuildBannerRightRows(const TuiSnapshot& snap,
         std::string rx = Bg(kColPureWhite, plain);
         const Rgb brk{110, 120, 136};
         if (showBrackets) {
-            if (ir == 0) rx += Fg(brk, plain) + (plain ? "+        +" : "┌        ┐") + Fg(kColPureBlack, plain) + (plain ? "//" : "╱╱");
+            if (ir == 0) rx += Fg(brk, plain) + (plain ? "+-      -+" : "┌─      ─┐") + Fg(kColPureBlack, plain) + (plain ? "//" : "╱╱");
             else if (ir >= 1 && ir <= 4) {
-                std::string side = (ir == 1) ? (Fg(kColPureBlack, plain) + (plain ? "//" : "╱╱"))
-                                 : (ir == 2) ? (Fg(brk, plain) + (plain ? "/ " : "╱ "))
-                                 : (ir == 3) ? (Fg(brk, plain) + " +") : "  ";
-                rx += " " + RenderBilevelSpriteRow(kXeBilevel[ir - 1], plain) + Bg(kColPureWhite, plain) + " " + side;
+                rx += " " + RenderBilevelSpriteRow(kXeBilevel[ir - 1], state.seamMode, plain) + Bg(kColPureWhite, plain) + "   ";
             } else if (ir == 5) {
-                rx += Fg(brk, plain) + (plain ? "+        +  " : "└        ┘  ");
+                rx += Fg(brk, plain) + (plain ? "+-      -+  " : "└─      ─┘  ");
             } else {
                 rx += Fg(kColLightDivider, plain) + RepeatStr(plain ? "-" : "─", 12);
             }
         } else {
             if (ir >= 1 && ir <= 4) {
-                rx += RenderBilevelSpriteRow(kXeBilevel[ir - 1], plain) + Bg(kColPureWhite, plain) + " ";
+                rx += RenderBilevelSpriteRow(kXeBilevel[ir - 1], state.seamMode, plain) + Bg(kColPureWhite, plain) + " ";
             } else if (ir == 0) {
                 rx += std::string(7, ' ') + Fg(kColPureBlack, plain) + (plain ? "//" : "╱╱");
             } else if (ir == 6) {
@@ -1442,7 +1470,7 @@ std::string RenderDiagonalBipolarFrame(const TuiSnapshot& snap, const TuiViewSta
         bodyPair = BuildConfigDiagonalBody(snap, state, bLw, bRw, bodyH);
     }
 
-    const char* riftGlyph = plain ? "/" : "◢";
+    const char* riftGlyph = GetSeamGlyphs(state.seamMode, plain).lowerRight;
     std::string frame;
     frame.reserve(static_cast<size_t>(cols) * static_cast<size_t>(rows) * 4u);
 
@@ -1478,6 +1506,7 @@ std::string RenderDiagonalBipolarFrame(const TuiSnapshot& snap, const TuiViewSta
         fLeft += Fg(kColPureWhite, plain) + "[1-4]" + Fg(kColMuted, plain) + "Tab "
                + Fg(kColPureWhite, plain) + "[Spc]" + Fg(kColMuted, plain) + (state.paused ? "Run " : "Pause ")
                + Fg(kColPureWhite, plain) + "[b]" + Fg(kColMuted, plain) + "Bar "
+               + (!plain ? (Fg(kColPureWhite, plain) + "[s]" + Fg(kColMuted, plain) + "Seam ") : std::string())
                + (snap.isDemo ? (Fg(kColPureWhite, plain) + "[d]" + Fg(kColMuted, plain) + "Demo ") : std::string())
                + (!snap.isDemo && state.activeTab == TuiTab::Config
                       ? (Fg(kColPureWhite, plain) + "[+/-]" + Fg(kColMuted, plain) + "Edit "
@@ -1508,7 +1537,7 @@ std::vector<std::string> RenderCompactHeader(const TuiSnapshot& snap, const TuiV
     const int rightW = std::clamp(cols / 3, 25, 36);
     const int leftW0 = std::max(16, cols - rightW - 1);
     const int leftW1 = std::max(15, leftW0 - 1);
-    const char* riftChar = plain ? "/" : "◢";
+    const char* riftChar = GetSeamGlyphs(state.seamMode, plain).lowerRight;
 
     std::string shortState = "IDLE";
     if (!snap.connected && !snap.isDemo) shortState = "OFFLINE";
@@ -2370,6 +2399,18 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
         state.compactBanner = !state.compactBanner;
         state.statusNotice = state.compactBanner ? "Compact banner" : "Prism banner";
         return true;
+    case 's':
+    case 'S': {
+        const int next = (static_cast<int>(state.seamMode) + 1) % 3;
+        state.seamMode = static_cast<TuiSeamMode>(next);
+        static constexpr const char* kSeamNames[3] = {
+            "Seam: Block (\xe2\x96\x9f zero-gap)",
+            "Seam: Smooth (\xee\x82\xba Powerline)",
+            "Seam: Triangle (\xe2\x97\xa2)",
+        };
+        state.statusNotice = kSeamNames[next];
+        return true;
+    }
     case 'd':
     case 'D': {
         const int next = (static_cast<int>(state.demoScenario) + 1) % 4;
@@ -2622,6 +2663,7 @@ int RunTuiApp(const TuiAppOptions& options) {
     state.activeTab = options.initialTab;
     state.compactBanner = options.compactBanner;
     state.plainMode = options.plainMode;
+    state.seamMode = options.seamMode;
     state.demoScenario = options.demoScenario;
 
     const bool liveMode = !options.demo;
@@ -2653,8 +2695,8 @@ int RunTuiApp(const TuiAppOptions& options) {
         return 0;
     }
 
-    const bool ownSignals = (options.externalStopRequested == nullptr);
 #ifndef _WIN32
+    const bool ownSignals = (options.externalStopRequested == nullptr);
     if (ownSignals) {
         gSigStop = 0;
         std::signal(SIGINT, OnTuiSig);

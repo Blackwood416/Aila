@@ -210,7 +210,8 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      bool tui = false,
                                      bool tuiCompact = false,
                                      bool tuiPlain = false,
-                                     int tuiRefreshMs = 250);
+                                     int tuiRefreshMs = 250,
+                                     std::string_view tuiSeam = "block");
 std::vector<wchar_t> CaptureEnvironmentBlock();
 #else
 // argv for re-executing the server after a restart request.
@@ -222,7 +223,8 @@ std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exeP
                                                bool tui = false,
                                                bool tuiCompact = false,
                                                bool tuiPlain = false,
-                                               int tuiRefreshMs = 250);
+                                               int tuiRefreshMs = 250,
+                                               std::string_view tuiSeam = "block");
 // "NAME=value" entries of the process environment at startup.
 std::vector<std::string> CaptureEnvironmentBlock();
 #endif

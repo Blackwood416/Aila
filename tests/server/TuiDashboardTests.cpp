@@ -159,6 +159,10 @@ void TestGeometryAcrossViewsAndSizes() {
         TuiViewState st;
         CheckFrameExactGeometry(offline, st, 136, 38);
         CheckFrameExactGeometry(offline, st, 80, 24);
+        st.seamMode = TuiSeamMode::Powerline;
+        CheckFrameExactGeometry(offline, st, 136, 38);
+        st.seamMode = TuiSeamMode::Triangle;
+        CheckFrameExactGeometry(offline, st, 136, 38);
     }
 }
 
@@ -171,6 +175,9 @@ void TestKeyHandling() {
     assert(HandleTuiKey('4', st, &snap) && st.activeTab == TuiTab::Config);
     assert(HandleTuiKey('j', st, &snap) && st.configSelectedIndex == 1);
     assert(HandleTuiKey('b', st, &snap) && st.compactBanner);
+    assert(HandleTuiKey('s', st, &snap) && st.seamMode == TuiSeamMode::Powerline);
+    assert(HandleTuiKey('s', st, &snap) && st.seamMode == TuiSeamMode::Triangle);
+    assert(HandleTuiKey('s', st, &snap) && st.seamMode == TuiSeamMode::Block);
     assert(HandleTuiKey(' ', st, &snap) && st.paused);
     assert(HandleTuiKey('d', st, &snap) && st.demoScenario == TuiDemoScenario::Prefilling);
     assert(!HandleTuiKey('q', st, &snap));

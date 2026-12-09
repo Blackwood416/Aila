@@ -64,10 +64,32 @@ void PrintTopUsage() {
         "  --view NAME               Initial tab: 1/overview, 2/requests, 3/logs, 4/config\n"
         "  --compact, --tui-compact  Use compact 2-row bipolar header\n"
         "  --plain, --tui-plain      Disable ANSI colors & Unicode box drawing\n"
+        "  --seam, --tui-seam MODE   Diagonal seam: block (default), smooth (Powerline), tri\n"
         "  --refresh-ms, --tui-refresh-ms N  Poll interval in ms, 50..5000 (250)\n"
         "  --demo                    Preview with synthetic telemetry instead of live attach\n"
         "  --dump WxH                Render single static snapshot frame and exit\n"
         "  --help, -h                Show this help\n";
+}
+
+std::string ReadEnvOrEmpty(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+#endif
+}
+
+aila::server::tui::TuiSeamMode ParseSeamModeOrThrow(std::string_view v) {
+    if (v == "block") return aila::server::tui::TuiSeamMode::Block;
+    if (v == "smooth" || v == "powerline") return aila::server::tui::TuiSeamMode::Powerline;
+    if (v == "tri" || v == "triangle") return aila::server::tui::TuiSeamMode::Triangle;
+    throw std::invalid_argument("Unknown seam mode (expected block, smooth, or tri): " + std::string(v));
 }
 
 bool ParseWxH(std::string_view spec, int& cols, int& rows) {
@@ -87,8 +109,8 @@ int RunTopSubcommand(int argc, char** argv) {
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     bool explicitUrl = false;
-    if (const char* envKey = std::getenv("AILA_SERVER_API_KEY")) {
-        if (*envKey != '\0') tuiOpts.apiKey = envKey;
+    if (std::string envKey = ReadEnvOrEmpty("AILA_SERVER_API_KEY"); !envKey.empty()) {
+        tuiOpts.apiKey = std::move(envKey);
     }
 
     for (int i = 2; i < argc; ++i) {
@@ -119,6 +141,8 @@ int RunTopSubcommand(int argc, char** argv) {
             tuiOpts.compactBanner = true;
         } else if (name == "--plain" || name == "--tui-plain") {
             tuiOpts.plainMode = true;
+        } else if (name == "--seam" || name == "--tui-seam") {
+            tuiOpts.seamMode = ParseSeamModeOrThrow(nextVal(name));
         } else if (name == "--attach" || name == "--url") {
             tuiOpts.serverUrl = std::string(nextVal(name));
             explicitUrl = true;
@@ -184,6 +208,7 @@ int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, boo
     tuiOpts.apiKey = options.apiKey;
     tuiOpts.compactBanner = options.tuiCompact;
     tuiOpts.plainMode = options.tuiPlain;
+    tuiOpts.seamMode = ParseSeamModeOrThrow(options.tuiSeam);
     tuiOpts.refreshMs = options.tuiRefreshMs;
     tuiOpts.externalStopRequested = &stopRequested;
     tuiOpts.stopServerOnQuit = true;
@@ -233,6 +258,7 @@ int main(int argc, char** argv) {
             tuiOpts.apiKey = options.apiKey;
             tuiOpts.compactBanner = options.tuiCompact;
             tuiOpts.plainMode = options.tuiPlain;
+            tuiOpts.seamMode = ParseSeamModeOrThrow(options.tuiSeam);
             tuiOpts.refreshMs = options.tuiRefreshMs;
             return aila::server::tui::RunTuiApp(tuiOpts);
         }
@@ -250,7 +276,7 @@ int main(int argc, char** argv) {
             auto args = aila::server::BuildRestartArguments(
                 exePath, options.workerExecutable, options.configFile,
                 options.shutdownFile, options.reportFile,
-                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs);
+                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs, options.tuiSeam);
             std::vector<char*> argvRestart;
             for (auto& arg : args) argvRestart.push_back(arg.data());
             argvRestart.push_back(nullptr);
@@ -279,7 +305,7 @@ int main(int argc, char** argv) {
             std::wstring cmdLine = aila::server::BuildRestartCommandLine(
                 exePath, options.workerExecutable, options.configFile,
                 options.shutdownFile, options.reportFile,
-                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs);
+                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs, options.tuiSeam);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
