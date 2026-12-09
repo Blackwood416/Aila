@@ -199,6 +199,8 @@ pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 pwsh -NoProfile -File tools/package-release.ps1
 ```
 
+> **Manual `AilaServer` CMake commands need an MSVC developer shell.** `tools/server/build.ps1` imports the x64 MSVC environment (`VsDevCmd.bat -arch=x64 -host_arch=x64`) only inside its own process, so those variables do not persist in your shell. If you run `cmake` / `cmake --build build-refactor-server ...` manually (for example to rebuild a single target), do it from an **x64 Native Tools Command Prompt** or a shell where `VsDevCmd.bat` has already been sourced. Otherwise the build fails with a missing `INCLUDE` (`fatal error C1083: cannot open include file: 'cstddef'`) or a missing Windows SDK resource compiler (`rc.exe`). The recommended way to rebuild the server is to re-run `pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies` (or `tools/package-release.ps1`, which orchestrates the worker, server, staging and packaging steps).
+
 ---
 
 ## 🙏 Credits & License
