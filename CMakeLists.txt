@@ -2100,9 +2100,19 @@ foreach(search_dir IN LISTS search_dirs)
     endforeach()
 endforeach()
 
+set(pre_exclude_regexes "api-ms-win-.*" "ext-ms-.*")
+if(NOT HOST_ONLY)
+    # ze_loader.dll is installed by the Intel GPU driver. Level Zero SDK archives
+    # ship include/ and lib/ only (no bin/), and a 32-bit cmake.exe such as the one
+    # bundled with Visual Studio Build Tools cannot see the 64-bit system copy in
+    # C:\Windows\System32 because of WOW64 redirection. Excluding the driver-owned
+    # loader from GPU targets keeps runtime dependency resolution from aborting the
+    # build; HOST_ONLY targets keep the strict GPU-runtime check below.
+    list(APPEND pre_exclude_regexes "^[Zz][Ee]_[Ll][Oo][Aa][Dd][Ee][Rr]\\.[Dd][Ll][Ll]$")
+endif()
 set(common_dependency_args
     DIRECTORIES ${search_dirs}
-    PRE_EXCLUDE_REGEXES "api-ms-win-.*" "ext-ms-.*"
+    PRE_EXCLUDE_REGEXES ${pre_exclude_regexes}
     POST_EXCLUDE_REGEXES ".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\].*"
 )
 
