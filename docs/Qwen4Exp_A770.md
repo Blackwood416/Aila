@@ -228,7 +228,7 @@ pwsh -NoProfile -File tools/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk
 
 ## 6. DFlash 2 Block-Parallel Speculative Decoding (Round 18, A770 Verified)
 
-For greedy text-only generation (CLI `--dflash2-model` and `AilaServer --dflash2-model`), `DFlash2Runtime` replaces built-in `T=2` MTP with an external 5-layer parallel block drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, `B=8`, causal, `sliding_window=2048`, 5 target tap layers, low-rank `CandidateSelector` with `rank=256, top_k=16`):
+For greedy text-only generation (CLI `--dflash2-model` and `AilaServer --dflash2-model`), `DFlash2Runtime` replaces built-in `T=2` MTP with an external 5-layer parallel block drafter ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2), `B=8`, causal, `sliding_window=2048`, 5 target tap layers, low-rank `CandidateSelector` with `rank=256, top_k=16`):
 
 - **Online NF4 (`Q2/nf4`, default) + Host Codebooks**: Quantizes 5-layer backbone + `fc` to standard NF4 (`gs=64`, compact BF16 absmax scales) at load time while keeping `conv` / `selector` / norms in BF16 and codebooks in host mmap (`151.4 MB` draft weights + `82.1 MB` runtime scratch + `10.0 MB` session KV, saving `359.8 MB` VRAM vs `Q0/bf16`). Strictly disables built-in MTP (`MTP = 0.0 MB`, freeing `545 MB` VRAM -> **`7,224` GPU-resident experts** vs `7,124` under MTP).
 - **Monolithic Native L0 Drafter Graph (`DFlash2DraftModel::TryRunDraftAndSelectL0`, `DFlash2L0Ops`)**:

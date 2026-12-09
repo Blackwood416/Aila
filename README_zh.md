@@ -38,6 +38,8 @@
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder（Base / CustomVoice / VoiceDesign） | BF16 | ❌ | ✅ TTS |
 | [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | 端到端 NMS-Free 目标检测（640×640） | FP16 | ✅ 检测 | ❌ |
+| **DFlash 2 草稿模型（Qwen4-35B-A3B）** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 层因果块并行草稿器（`B=8`，`sw=2048`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
+| **DFlash 2 草稿模型（Qwen3.5-4B）** — [Hugging Face](https://huggingface.co/nchapman/Qwen3.5-4B-DFlash2) / [vLLM 镜像](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2) | 5 层双向块并行草稿器（`B=16`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
 
 > YOLO26 权重需先转换为 Aila 稳定格式，详见 [docs/YOLO26.md](docs/YOLO26.md)。
 
