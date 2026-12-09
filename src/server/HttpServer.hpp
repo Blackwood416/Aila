@@ -41,6 +41,11 @@ struct ServerOptions {
     std::string apiKey;
     bool enableWebUi = true;
     bool openBrowser = false;
+    bool tui = false;
+    bool tuiCompact = false;
+    bool tuiPlain = false;
+    int tuiRefreshMs = 250;
+    std::string attachUrl;
     uint32_t maxSessions = 4;
     uint32_t maxDecodeBatchSize = 1;
     uint32_t contextTokens = 4096;

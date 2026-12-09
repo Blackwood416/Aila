@@ -1321,6 +1321,16 @@ constexpr CliOptionDef kCliOptions[] = {
      "Disable built-in WebUI routes and /api/{config,logs,restart}"},
     {"--open", {}, CliArgKind::None, "--open",
      "Open WebUI in default browser once HTTP listener is bound"},
+    {"--tui", {}, CliArgKind::None, "--tui",
+     "Launch interactive Obsidian monochrome TUI monitor alongside HTTP server"},
+    {"--tui-compact", {}, CliArgKind::None, "--tui-compact",
+     "Start TUI monitor with compact 2-row bipolar header"},
+    {"--tui-plain", {}, CliArgKind::None, "--tui-plain",
+     "Start TUI monitor in plain ASCII mode without ANSI escapes"},
+    {"--tui-refresh-ms", {}, CliArgKind::Required, "--tui-refresh-ms N",
+     "TUI telemetry poll interval ms, 50..5000 (250)"},
+    {"--attach", {}, CliArgKind::Required, "--attach URL",
+     "Attach standalone TUI monitor to a running AilaServer HTTP URL"},
     {"--no-warmup", {}, CliArgKind::None, "--no-warmup",
      "Skip worker init warmup during startup"},
     {"--context", {}, CliArgKind::Required, "--context N",
@@ -1439,6 +1449,9 @@ bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, Confi
     if (name == "--no-webui") { options.enableWebUi = false; cliProvided.enableWebUi = true; return true; }
     if (name == "--no-warmup") { options.warmup = false; cliProvided.warmup = true; return true; }
     if (name == "--open") { options.openBrowser = true; return true; }
+    if (name == "--tui") { options.tui = true; return true; }
+    if (name == "--tui-compact") { options.tuiCompact = true; return true; }
+    if (name == "--tui-plain") { options.tuiPlain = true; return true; }
     return false;
 }
 
@@ -1542,6 +1555,7 @@ ModelSamplingDefaults ResolveModelSamplingDefaults(const std::filesystem::path& 
 std::string ServerCliUsage() {
     std::string out =
         "AilaServer --model <model_dir> [--worker <" AILA_WORKER_TEXT ">] [options]\n"
+        "AilaServer top [http://host:port] [--api-key KEY] [--tui-compact] [--tui-plain]\n"
         "  Value flags accept \"--<option> value\" and \"--<option>=value\"; multimodal-only mode uses --asr-model/--align-model/--tts-model/--yolo-model.\n";
     constexpr size_t kLabelWidth = 28;
     for (const auto& def : kCliOptions) {
@@ -1847,6 +1861,11 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--report") {
             if (value.empty()) throw std::invalid_argument("Invalid --report");
             options.reportFile = std::filesystem::u8path(std::string(value));
+        } else if (name == "--tui-refresh-ms") {
+            options.tuiRefreshMs = static_cast<int>(ParseCliUnsigned(value, 50, 5000, name));
+        } else if (name == "--attach") {
+            if (value.empty()) throw std::invalid_argument("Invalid --attach URL");
+            options.attachUrl = std::string(value);
         } else {
             throw std::invalid_argument("Unknown option " + std::string(name));
         }
@@ -1867,6 +1886,17 @@ CliParseResult ParseServerCliArgs(int argc, const char* const* argv, ServerOptio
 
 void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& options) {
     const ConfigPresence& cliProvided = parsed.cliProvided;
+    if (!options.attachUrl.empty()) {
+        if (!cliProvided.apiKey) {
+            if (const auto envKey = ReadProcessEnvUtf8("AILA_SERVER_API_KEY"); envKey && !envKey->empty()) {
+                if (!IsValidApiKey(*envKey)) {
+                    throw std::invalid_argument("Invalid AILA_SERVER_API_KEY");
+                }
+                options.apiKey = *envKey;
+            }
+        }
+        return;
+    }
 
     options.configFile = parsed.configProvided ? parsed.cliConfigPath : DefaultConfigPath();
     options.configFile = std::filesystem::absolute(options.configFile).lexically_normal();
@@ -2003,6 +2033,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
 
+    if (options.tui && !options.enableWebUi) {
+        throw std::invalid_argument("--tui cannot be combined with --no-webui (requires /api/{telemetry,logs,config})");
+    }
     if (options.workerExecutable.empty()) {
         options.workerExecutable = DefaultWorkerExecutable();
     }
@@ -2321,7 +2354,11 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      const std::filesystem::path& workerExecutable,
                                      const std::filesystem::path& configFile,
                                      const std::filesystem::path& shutdownFile,
-                                     const std::filesystem::path& reportFile) {
+                                     const std::filesystem::path& reportFile,
+                                     bool tui,
+                                     bool tuiCompact,
+                                     bool tuiPlain,
+                                     int tuiRefreshMs) {
     std::wstring cmd = QuoteWin32CommandLineArg(exePath.wstring());
     cmd += L" --worker ";
     cmd += QuoteWin32CommandLineArg(workerExecutable.wstring());
@@ -2334,6 +2371,12 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
     if (!reportFile.empty()) {
         cmd += L" --report ";
         cmd += QuoteWin32CommandLineArg(reportFile.wstring());
+    }
+    if (tui) {
+        cmd += L" --tui";
+        if (tuiCompact) cmd += L" --tui-compact";
+        if (tuiPlain) cmd += L" --tui-plain";
+        if (tuiRefreshMs != 250) cmd += L" --tui-refresh-ms " + std::to_wstring(tuiRefreshMs);
     }
     return cmd;
 }
@@ -2358,7 +2401,11 @@ std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exeP
                                                const std::filesystem::path& workerExecutable,
                                                const std::filesystem::path& configFile,
                                                const std::filesystem::path& shutdownFile,
-                                               const std::filesystem::path& reportFile) {
+                                               const std::filesystem::path& reportFile,
+                                               bool tui,
+                                               bool tuiCompact,
+                                               bool tuiPlain,
+                                               int tuiRefreshMs) {
     std::vector<std::string> args{exePath.string(), "--worker", workerExecutable.string(),
                                   "--config", configFile.string()};
     if (!shutdownFile.empty()) {
@@ -2368,6 +2415,15 @@ std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exeP
     if (!reportFile.empty()) {
         args.push_back("--report");
         args.push_back(reportFile.string());
+    }
+    if (tui) {
+        args.push_back("--tui");
+        if (tuiCompact) args.push_back("--tui-compact");
+        if (tuiPlain) args.push_back("--tui-plain");
+        if (tuiRefreshMs != 250) {
+            args.push_back("--tui-refresh-ms");
+            args.push_back(std::to_string(tuiRefreshMs));
+        }
     }
     return args;
 }

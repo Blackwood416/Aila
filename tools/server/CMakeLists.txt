@@ -248,7 +248,7 @@ add_executable(AilaServer
     "${AILA_WEBUI_GENERATED_CPP}")
 target_include_directories(AilaServer PRIVATE "${AILA_WEBUI_OUTPUT_DIR}")
 target_compile_definitions(AilaServer PRIVATE AILA_WORKER_BUILD_ID="${AILA_WORKER_BUILD_ID}")
-target_link_libraries(AilaServer PRIVATE AilaServerCore)
+target_link_libraries(AilaServer PRIVATE AilaServerCore AilaServerTui)
 
 enable_testing()
 if(WIN32)
@@ -283,6 +283,23 @@ add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.c
 target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
 add_test(NAME AilaServerV4Tests COMMAND AilaServerV4Tests)
 set_tests_properties(AilaServerV4Tests PROPERTIES LABELS "cpu;server;v4" TIMEOUT 30)
+
+add_library(AilaServerTui STATIC
+    "${AILA_REPO_ROOT}/src/server/TuiDashboard.cpp"
+    "${AILA_REPO_ROOT}/src/server/TuiHttpClient.cpp")
+target_include_directories(AilaServerTui PUBLIC "${AILA_REPO_ROOT}/src")
+target_link_libraries(AilaServerTui PUBLIC AilaServerBuildOptions JsonCpp::JsonCpp Threads::Threads)
+if(WIN32)
+    target_link_libraries(AilaServerTui PUBLIC ws2_32)
+endif()
+
+add_executable(AilaTuiPreview "${AILA_REPO_ROOT}/tools/server/TuiPreviewMain.cpp")
+target_link_libraries(AilaTuiPreview PRIVATE AilaServerTui)
+
+add_executable(AilaTuiDashboardTests "${AILA_REPO_ROOT}/tests/server/TuiDashboardTests.cpp")
+target_link_libraries(AilaTuiDashboardTests PRIVATE AilaServerTui)
+add_test(NAME AilaTuiDashboardTests COMMAND AilaTuiDashboardTests)
+set_tests_properties(AilaTuiDashboardTests PROPERTIES LABELS "cpu;server;tui" TIMEOUT 30)
 
 if(NOT WIN32)
     # Host-only fake inference Worker: exercises the POSIX pipe transport and

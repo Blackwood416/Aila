@@ -1,0 +1,335 @@
+#undef NDEBUG
+#include "server/TuiDashboard.hpp"
+#include "server/TuiHttpClient.hpp"
+
+#include <json/json.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <WinSock2.h>
+#include <WS2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace aila::server::tui;
+
+std::vector<std::string> SplitLines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+void CheckFrameExactGeometry(const TuiSnapshot& snap, const TuiViewState& state, int cols, int rows) {
+    const std::string frame = RenderTuiFrame(snap, state, cols, rows);
+    const auto lines = SplitLines(frame);
+    if (static_cast<int>(lines.size()) != rows) {
+        std::cerr << "Row mismatch for " << cols << "x" << rows << ": got " << lines.size() << "\n";
+        assert(static_cast<int>(lines.size()) == rows);
+    }
+    for (int r = 0; r < rows; ++r) {
+        const int w = Utf8DisplayWidth(lines[static_cast<size_t>(r)]);
+        if (w != cols) {
+            std::cerr << "Col width mismatch at row " << r << " (" << cols << "x" << rows
+                      << "): got " << w << ", stripped=[" << StripAnsi(lines[static_cast<size_t>(r)]) << "]\n";
+            assert(w == cols);
+        }
+    }
+}
+
+void TestUtf8DisplayWidth() {
+    assert(Utf8DisplayWidth("hello") == 5);
+    assert(Utf8DisplayWidth("\x1b[38;2;52;211;153m● GEN\x1b[0m") == 5);
+    assert(Utf8DisplayWidth("中文ab") == 6);
+    assert(Utf8DisplayWidth("╭─╮│") == 4);
+    assert(Utf8DisplayWidth("⣿⣶⣤") == 3);
+    assert(FitDisplayWidth("abcdef", 4, true) == "abc~");
+    assert(FitDisplayWidth("ab", 5, true) == "ab   ");
+}
+
+void TestTelemetryJsonParsing() {
+    Json::Value root(Json::objectValue);
+    root["timestamp_ms"] = Json::Int64(1765280001000LL);
+    root["uptime_s"] = Json::Int64(3661);
+    root["model"]["id"] = "Qwen4-35B-A3B-BNB-NF4";
+    root["model"]["backend"] = "qwen4exp_nf4";
+    root["model"]["kv_type"] = "int8";
+    root["model"]["context_tokens"] = 8192;
+    root["model"]["max_sessions"] = 4;
+    root["model"]["host"] = "127.0.0.1";
+    root["model"]["port"] = 8080;
+
+    root["state"]["model_state"] = "generating";
+    root["state"]["active_requests"] = 1;
+
+    root["speed"]["decode_tok_per_s"] = 125.4;
+    root["speed"]["prefill_tok_per_s"] = 1890.0;
+    root["speed"]["last_ttft_ms"] = 48.2;
+    root["speed"]["total_requests_served"] = 17;
+
+    root["hardware"]["gpu_name"] = "Intel(R) Arc(TM) A770 Graphics";
+    root["hardware"]["gpu_load_pct"] = 98.5;
+    root["hardware"]["vram_used_bytes"] = Json::UInt64(14000ULL * 1024ULL * 1024ULL);
+    root["hardware"]["vram_total_bytes"] = Json::UInt64(16384ULL * 1024ULL * 1024ULL);
+
+    root["engine"]["is_moe"] = true;
+    root["engine"]["experts_vram"] = 7224;
+    root["engine"]["experts_ram"] = 3016;
+    root["engine"]["experts_total"] = 10240;
+
+    Json::Value slot(Json::objectValue);
+    slot["slot"] = 1;
+    slot["state"] = "generating";
+    slot["mode"] = "chat";
+    slot["live_tok_per_s"] = 125.4;
+    slot["context_used"] = 2048;
+    slot["context_capacity"] = 8192;
+    root["slots"].append(slot);
+
+    TuiSnapshot snap;
+    assert(ParseTelemetryJson(root, snap));
+    assert(snap.connected && !snap.isDemo);
+    assert(snap.modelId == "Qwen4-35B-A3B-BNB-NF4");
+    assert(snap.decodeTokPerS > 125.0);
+    assert(snap.isMoe && snap.expertsVram == 7224);
+    assert(snap.slots.size() == 1 && snap.slots[0].state == "generating");
+
+    Json::Value logs(Json::objectValue);
+    logs["latest_seq"] = 12;
+    Json::Value entry(Json::objectValue);
+    entry["seq"] = 12;
+    entry["timestamp"] = "2026-12-09 19:50:00.123";
+    entry["level"] = "warning";
+    entry["source"] = "http";
+    entry["message"] = "test warning";
+    entry["numeric_level"] = 2;
+    logs["entries"].append(entry);
+    uint64_t latest = 0;
+    assert(ParseLogsJson(logs, snap.logs, &latest));
+    assert(latest == 12 && snap.logs.size() == 1 && snap.logs[0].numericLevel == 2);
+    (void)latest;
+}
+
+void TestGeometryAcrossViewsAndSizes() {
+    TuiSnapshot snap = GenerateDemoSnapshot(7, TuiDemoScenario::Generating);
+    for (TuiTab tab : {TuiTab::Overview, TuiTab::Requests, TuiTab::Logs, TuiTab::Config}) {
+        for (bool plain : {false, true}) {
+            for (bool compact : {false, true}) {
+                TuiViewState st;
+                st.activeTab = tab;
+                st.plainMode = plain;
+                st.compactBanner = compact;
+                st.tick = 7;
+                CheckFrameExactGeometry(snap, st, 80, 24);
+                CheckFrameExactGeometry(snap, st, 120, 36);
+                CheckFrameExactGeometry(snap, st, 136, 38);
+                CheckFrameExactGeometry(snap, st, 160, 44);
+            }
+        }
+    }
+
+    // Disconnected & initializing edge snapshots must also preserve exact geometry
+    {
+        TuiSnapshot offline;
+        offline.connected = false;
+        offline.isDemo = false;
+        offline.endpointLabel = "127.0.0.1:8080";
+        offline.modelState = "error";
+        offline.errorMessage = "Waiting for AilaServer...";
+        TuiViewState st;
+        CheckFrameExactGeometry(offline, st, 136, 38);
+        CheckFrameExactGeometry(offline, st, 80, 24);
+    }
+}
+
+void TestKeyHandling() {
+    TuiViewState st;
+    TuiSnapshot snap = GenerateDemoSnapshot(0, st.demoScenario);
+    assert(HandleTuiKey('2', st, &snap) && st.activeTab == TuiTab::Requests);
+    assert(HandleTuiKey('j', st, &snap) && st.requestSelectedIndex == 1);
+    assert(HandleTuiKey('3', st, &snap) && st.activeTab == TuiTab::Logs);
+    assert(HandleTuiKey('4', st, &snap) && st.activeTab == TuiTab::Config);
+    assert(HandleTuiKey('j', st, &snap) && st.configSelectedIndex == 1);
+    assert(HandleTuiKey('b', st, &snap) && st.compactBanner);
+    assert(HandleTuiKey(' ', st, &snap) && st.paused);
+    assert(HandleTuiKey('d', st, &snap) && st.demoScenario == TuiDemoScenario::Prefilling);
+    assert(!HandleTuiKey('q', st, &snap));
+}
+
+void TestUrlParsingAndAttachHelpers() {
+    assert(NormalizeConnectHost("0.0.0.0") == "127.0.0.1");
+    assert(NormalizeConnectHost("::") == "::1");
+    assert(NormalizeConnectHost("[::1]") == "::1");
+
+    TuiHttpEndpoint ep;
+    assert(ParseHttpBaseUrl("http://127.0.0.1:8081", ep));
+    assert(ep.host == "127.0.0.1" && ep.port == 8081 && ep.url == "http://127.0.0.1:8081");
+
+    assert(ParseHttpBaseUrl("127.0.0.1:9090/", ep));
+    assert(ep.host == "127.0.0.1" && ep.port == 9090);
+
+    assert(ParseHttpBaseUrl("http://[::1]:8082", ep));
+    assert(ep.host == "::1" && ep.port == 8082);
+
+    std::string err;
+    assert(!ParseHttpBaseUrl("https://127.0.0.1:8080", ep, &err) && !err.empty());
+
+    const auto built = MakeServerAttachEndpoint("0.0.0.0", 8085, "tok123");
+    assert(built.url == "http://127.0.0.1:8085" && built.apiKey == "tok123");
+}
+
+void TestLiveLoopbackHttpPoller() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    ::WSAStartup(MAKEWORD(2, 2), &wsa);
+    using SockT = SOCKET;
+    constexpr SockT kBad = INVALID_SOCKET;
+    auto closeFd = [](SockT s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+    using SockT = int;
+    constexpr SockT kBad = -1;
+    auto closeFd = [](SockT s) { if (s >= 0) ::close(s); };
+#endif
+
+    SockT listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(listenFd != kBad);
+    int yes = 1;
+#ifdef _WIN32
+    ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#else
+    ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(listenFd, 16) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stopSrv{false};
+    std::atomic<int> seenAuthCount{0};
+    std::atomic<bool> updatedLogLevel{false};
+    std::thread srvThread([&] {
+        while (!stopSrv.load()) {
+            sockaddr_in cli{};
+            socklen_t clen = sizeof(cli);
+            SockT cfd = ::accept(listenFd, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cfd == kBad) break;
+            if (stopSrv.load()) {
+                closeFd(cfd);
+                break;
+            }
+            char buf[4096];
+            const int n = static_cast<int>(::recv(cfd, buf, sizeof(buf) - 1, 0));
+            if (n > 0) {
+                buf[n] = '\0';
+                const std::string req(buf, static_cast<size_t>(n));
+                if (req.find("Authorization: Bearer secret-key") != std::string::npos ||
+                    req.find("authorization: Bearer secret-key") != std::string::npos) {
+                    ++seenAuthCount;
+                }
+                std::string status = "200 OK";
+                std::string body = "{}";
+                if (req.find("GET /api/telemetry ") == 0) {
+                    body = R"({"timestamp_ms":1765280001000,"uptime_s":42,"model":{"id":"MockQwen","backend":"qwen4exp_nf4","kv_type":"bf16","context_tokens":8192,"max_sessions":4,"host":"127.0.0.1","port":)" + std::to_string(port) + R"(},"state":{"model_state":"generating","phase":"generating","active_requests":1},"speed":{"decode_tok_per_s":111.5,"prefill_tok_per_s":1800.0,"last_ttft_ms":35.0,"total_requests_served":5},"hardware":{"gpu_name":"Intel Arc A770","gpu_load_pct":95.0,"vram_used_bytes":14000000000,"vram_total_bytes":17179869184,"cpu_pct":20.0,"cpu_logical_cores":32,"ram_used_bytes":8000000000,"ram_total_bytes":68719476736},"engine":{"is_moe":true,"experts_vram":7224,"experts_ram":3016,"experts_total":10240,"mtp_enabled":false},"slots":[],"history":{"decode_tps":[110.0,111.5],"prefill_tps":[1800.0]},"recent_requests":[]})";
+                } else if (req.find("GET /api/logs") == 0) {
+                    if (req.find("since=5") != std::string::npos) {
+                        body = R"({"latest_seq":6,"entries":[{"seq":6,"timestamp":"2026-12-09 21:00:01.000","level":"info","source":"worker:llm","message":"[DFlash2] step=10","numeric_level":1}]})";
+                    } else {
+                        body = R"({"latest_seq":5,"entries":[{"seq":5,"timestamp":"2026-12-09 21:00:00.000","level":"info","source":"http","message":"Listening","numeric_level":1}]})";
+                    }
+                } else if (req.find("GET /api/config ") == 0) {
+                    body = std::string(R"({"config_path":"aila-server.json","restart_pending":false,"initializing":false,"active":{"immediate":{"log_level":")")
+                         + (updatedLogLevel.load() ? "debug" : "info")
+                         + R"("},"restart_required":{"sessions":4}},"saved":{"immediate":{"log_level":")"
+                         + (updatedLogLevel.load() ? "debug" : "info")
+                         + R"("},"restart_required":{"sessions":4}}})";
+                } else if (req.find("POST /api/config ") == 0) {
+                    updatedLogLevel.store(true);
+                    body = R"({"config_path":"aila-server.json","restart_pending":false,"initializing":false,"active":{"immediate":{"log_level":"debug"},"restart_required":{"sessions":4}},"saved":{"immediate":{"log_level":"debug"},"restart_required":{"sessions":4}}})";
+                } else if (req.find("POST /api/restart ") == 0) {
+                    status = "202 Accepted";
+                    body = R"({"status":"restarting"})";
+                }
+                const std::string resp =
+                    "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                    + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(cfd, resp.data(), static_cast<int>(resp.size()), 0);
+            }
+            closeFd(cfd);
+        }
+    });
+
+    const auto ep = MakeServerAttachEndpoint("127.0.0.1", port, "secret-key");
+    TuiServerPoller poller(ep);
+    TuiSnapshot snap;
+    assert(poller.Poll(snap, true, 1500));
+    assert(snap.connected && !snap.isDemo);
+    assert(snap.modelId == "MockQwen");
+    assert(snap.decodeTokPerS > 111.0);
+    assert(snap.logs.size() == 1 && snap.logs[0].seq == 5);
+    assert(snap.config.valid && snap.config.items.size() >= 2);
+    assert(seenAuthCount.load() >= 3);
+
+    // Second poll fetches incremental since=5 and picks up [DFlash2] log badge
+    assert(poller.Poll(snap, false, 1500));
+    assert(snap.logs.size() == 2 && snap.logs[1].seq == 6);
+    assert(snap.speculativeLabel == "DFlash 2");
+
+    // Test POST /api/config
+    Json::Value patch(Json::objectValue);
+    patch["immediate"]["log_level"] = "debug";
+    std::string notice;
+    assert(poller.PostConfigPatch(patch, snap, notice, 1500));
+    assert(updatedLogLevel.load());
+    assert(!snap.config.restartPending);
+
+    // Test POST /api/restart
+    assert(poller.PostRestart(notice, 1500));
+
+    // Cleanly wake & join mock server
+    stopSrv.store(true);
+    TuiHttpRequest(ep, "GET", "/api/telemetry", {}, 200);
+    srvThread.join();
+    closeFd(listenFd);
+
+    // Polling closed port cleanly marks disconnected instead of throwing
+    assert(!poller.Poll(snap, false, 300));
+    assert(!snap.connected && !snap.errorMessage.empty());
+}
+
+} // namespace
+
+int main() {
+    TestUtf8DisplayWidth();
+    TestTelemetryJsonParsing();
+    TestGeometryAcrossViewsAndSizes();
+    TestKeyHandling();
+    TestUrlParsingAndAttachHelpers();
+    TestLiveLoopbackHttpPoller();
+    std::cout << "AilaTuiDashboardTests: ALL PASS\n";
+    return 0;
+}

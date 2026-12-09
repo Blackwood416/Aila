@@ -3297,6 +3297,9 @@ int RunHttpServer(const ServerOptions& options,
     }
     InstallAilaLogBridge();
     InstallTrantorLogBridge();
+    if (options.tui) {
+        DefaultServerLog().SetStderrEnabled(false);
+    }
     SyncLogLevelsToRuntime(initialLogLevel);
 
     const bool hasLlm = !options.modelDirectory.empty();
@@ -4030,7 +4033,9 @@ int RunHttpServer(const ServerOptions& options,
                 DefaultServerLog().Info("server",
                     "HTTP server listening on http://" + ready["address"].asString() + ":" +
                     std::to_string(ready["port"].asUInt()) + " (ready)");
-                std::cout << JsonText(ready) << std::endl;
+                if (!options.tui) {
+                    std::cout << JsonText(ready) << std::endl;
+                }
                 finishInitSignal();
             } catch (const std::exception& error) {
                 if (loadedClient) {
@@ -4120,7 +4125,9 @@ int RunHttpServer(const ServerOptions& options,
     DefaultServerLog().Info("server",
         std::string("AilaServer shutdown ") + (shutdownSucceeded.load() ? "complete" : "failed"));
     DefaultServerLog().CloseFile();
-    std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
+    if (!options.tui) {
+        std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
+    }
     if (restartRequested) {
         *restartRequested = service->restartRequested.load();
     }

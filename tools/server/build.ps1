@@ -343,7 +343,7 @@ $configureArguments = @('--fresh', '-S', $PSScriptRoot, '-B', $BuildRoot,
 Invoke-ServerBuildCommand $cmake $configureArguments 'configure-server'
 Invoke-ServerBuildCommand $cmake @('--build', $BuildRoot, '--config', 'Release',
     '--parallel', "$Parallelism", '--target', 'AilaServer', 'AilaServerChatTests',
-    'AilaServerClientTests', 'AilaServerPipeTests', 'AilaServerChannelTests', 'AilaServerV4Tests') 'build-server'
+    'AilaServerClientTests', 'AilaServerPipeTests', 'AilaServerChannelTests', 'AilaServerV4Tests', 'AilaTuiPreview', 'AilaTuiDashboardTests') 'build-server'
 $compilerDependencies = Assert-ServerHeaderDependencies
 
 $manifest = [ordered]@{

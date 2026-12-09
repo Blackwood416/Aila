@@ -1,0 +1,57 @@
+#pragma once
+
+#include "server/TuiDashboard.hpp"
+
+#include <json/json.h>
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace aila::server::tui {
+
+struct TuiHttpEndpoint {
+    std::string url;
+    std::string host;
+    uint16_t port = 8080;
+    std::string basePath;
+    std::string apiKey;
+};
+
+struct TuiHttpResponse {
+    int status = 0;
+    std::string body;
+    std::string error;
+};
+
+std::string NormalizeConnectHost(std::string_view host);
+TuiHttpEndpoint MakeServerAttachEndpoint(std::string_view host, uint16_t port, std::string_view apiKey = {});
+bool ParseHttpBaseUrl(std::string_view url, TuiHttpEndpoint& out, std::string* errorOut = nullptr);
+
+TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
+                               std::string_view method,
+                               std::string_view pathAndQuery,
+                               std::string_view jsonBody = {},
+                               int timeoutMs = 1500);
+
+class TuiServerPoller {
+public:
+    explicit TuiServerPoller(TuiHttpEndpoint endpoint);
+
+    const TuiHttpEndpoint& Endpoint() const noexcept { return endpoint_; }
+    void ResetSession() noexcept;
+
+    bool Poll(TuiSnapshot& snap, bool forceConfig = false, int timeoutMs = 1500);
+    bool PostConfigPatch(const Json::Value& patch, TuiSnapshot& snap, std::string& noticeOut, int timeoutMs = 2000);
+    bool PostRestart(std::string& noticeOut, int timeoutMs = 2000);
+
+private:
+    TuiHttpEndpoint endpoint_;
+    uint64_t latestSeq_ = 0;
+    uint64_t pollCounter_ = 0;
+    bool hasLogsBaseline_ = false;
+    bool hasConfig_ = false;
+    bool detectedDFlash2_ = false;
+};
+
+} // namespace aila::server::tui

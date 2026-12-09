@@ -136,7 +136,7 @@ Aila-v0.4.0-win64/
     --yolo-model .\models\yolo26\aila\n --port 8080
 ```
 
-Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telemetry dashboard), **Media Lab**, **Config**, and **Logs** workbench. See [docs/inference-server.md](docs/inference-server.md) for all endpoints and options (`--api-key`, `--cors-origin`, `--config`, `--no-webui`).
+Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telemetry dashboard), **Media Lab**, **Config**, and **Logs** workbench, or run headless in the terminal with the **Obsidian Monochrome TUI** (`--tui` alongside the server, or `AilaServer top [http://host:port]` / `AilaServer --attach URL` to monitor a running instance, supporting `[1-4]` tabs, MoE residency honeycomb, live config hot-patching, and `[r]x2` restart). See [docs/inference-server.md](docs/inference-server.md) for all endpoints and options (`--api-key`, `--cors-origin`, `--config`, `--no-webui`, `--tui`).
 
 ### ⌨️ Standalone CLI (`aila_runtime\Aila.exe`)
 
@@ -166,6 +166,7 @@ Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/En
 - `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy; sampling/vision transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
+- `--tui`, `--tui-compact`, `--tui-plain`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`).
 
 ---
 

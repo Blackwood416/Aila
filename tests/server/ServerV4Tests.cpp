@@ -647,6 +647,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--max-device-bytes" || flag == "--max-pinned-host-bytes" ||
             flag == "--max-session-host-bytes") return "0";
         if (flag == "--memory-sample-ms") return "100";
+        if (flag == "--tui-refresh-ms") return "250";
+        if (flag == "--attach") return "http://127.0.0.1:8080";
         if (flag == "--asr-max-seq" || flag == "--align-max-seq" || flag == "--tts-max-seq" ||
             flag == "--context" || flag == "--prefill-chunk-size" || flag == "--max-new-tokens" ||
             flag == "--mtp-max-context") return "64";
@@ -662,6 +664,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         }
         if (flag == "--mtp" || flag == "--no-mtp" || flag == "--no-webui" ||
             flag == "--no-warmup" || flag == "--open" ||
+            flag == "--tui" || flag == "--tui-compact" || flag == "--tui-plain" ||
             flag == "--ple-host-ram" || flag == "--no-ple-host-ram" ||
             flag == "--dflash2-gpu-codebooks" || flag == "--no-dflash2-gpu-codebooks") {
             ServerOptions opts;

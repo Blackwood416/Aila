@@ -73,6 +73,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--api-key` | 空 | 可选 Bearer 鉴权密钥（拒绝控制字符/换行/NUL）。生效规则见下文鉴权表：命令行显式传 `--api-key ""` 会强制关闭鉴权并阻止回退到 `AILA_SERVER_API_KEY`；省略 `--api-key` 且配置文件 `api_key` 为空时，仍会回退读取启动环境中的 `AILA_SERVER_API_KEY`（通过 WebUI 清除后重启若原启动环境存在 `AILA_SERVER_API_KEY`，重启后会再次生效） |
 | `--no-webui` | 关闭=false（默认启用） | 禁用内置离线 WebUI 路由、`/api/config`、`/api/logs` 与 `/api/restart`（使相关端点返回 404） |
 | `--open` | false | 绑定 HTTP 监听端口后立即调用默认浏览器打开 WebUI（仅 CLI 生效，不写入 `aila-server.json`；`0.0.0.0` / `::` 自动映射为 `127.0.0.1`） |
+| `--tui` | false | 同宿主直接启动终端交互式监控看板（禁用 stderr 控制台刷屏，保持零外部 TUI 依赖；不可与 `--no-webui` 同时使用；自重启时自动保留该参数） |
+| `--tui-compact` / `--tui-plain` | false | 以紧凑双行双极头栏或纯 ASCII 无 ANSI 字符模式渲染 TUI 看板（也可在界面内按 `b` 切换紧凑顶栏） |
+| `--tui-refresh-ms` | 250 | TUI 遥测轮询周期（50–5000 ms） |
+| `--attach` / `top [URL]` | 空 | 以独立监控客户端附着到运行中的 `AilaServer`（支持 `--api-key` / `AILA_SERVER_API_KEY`、`--view 1..4`、`--demo`、`--dump WxH`） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–262144 token |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
@@ -119,6 +123,12 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | `POST /v1/audio/alignments` | Qwen3-ForcedAligner 强制时间戳对齐（支持 `multipart/form-data` `file`+`text`+`language` 或 JSON `audio_base64`，返回字/词级毫秒 `start_ms`/`end_ms` 列表） |
 | `POST /v1/audio/speech` | OpenAI 兼容语音合成（`application/json` `input`，支持 `speaker`/`voice`、`instruct`、`reference_audio_base64`/`voice_clone_mode` 声音克隆与采样参数，返回 `audio/wav` 或原始 `pcm`） |
 | `POST /v1/vision/detections` | YOLO26 目标检测（支持 `multipart/form-data` `image`/`file` 或 JSON `image_base64`/`image_url`，返回边界框、置信度与类别） |
+
+### 终端交互监控（`--tui` / `AilaServer top`）
+
+- **同宿主直启**：`AilaServer --model <path> --tui` 在后台线程运行 HTTP/SSE 服务、主线程运行黑白双极斜切监控界面（左暗右明对角布局、SVG 还原盾牌 `AILA X` 徽章、5 阶灰度 MoE 蜂窝图），退出按 `q` / `Ctrl-C` / `Esc` 即优雅关闭服务端与 Worker。
+- **独立附着 / 静态快照**：`AilaServer top [http://127.0.0.1:8080]` 或 `AilaServer --attach URL` 通过明文 HTTP/1.1 轮询 `/api/telemetry`、增量 `/api/logs?since=` 与 `/api/config`（支持 `--api-key` 或 `AILA_SERVER_API_KEY`；也提供 `--dump WxH` 与离线演示工具 `AilaTuiPreview --demo`）。
+- **快捷键**：`1–4` 切换总览 / 请求 / 日志 / 配置视图，`j/k` 或方向键选择与滚动，`Enter`/`+`/`-` 热修改即时配置项（`log_level`、`default_temperature`、`max_new_tokens`、`stream_stall_ms`、`request_timeout_ms`），连按两次 `r` 触发 `/api/restart`，`b` 切换紧凑顶栏，`Space`/`p` 暂停刷新，`f`/`a` 过滤或锁定日志尾行。
 
 当启用 `--api-key`（或 `AILA_SERVER_API_KEY` / `aila-server.json` 中的 `restart_required.api_key`）时：
 

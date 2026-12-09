@@ -1,5 +1,8 @@
 #include "server/HttpServer.hpp"
 #include "server/ServerConfig.hpp"
+#include "server/ServerLog.hpp"
+#include "server/TuiDashboard.hpp"
+#include "server/TuiHttpClient.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -7,9 +10,15 @@
 #include <csignal>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #ifndef AILA_WORKER_BUILD_ID
@@ -43,10 +52,166 @@ BOOL WINAPI ConsoleControl(DWORD event) {
 }
 #endif
 
+void PrintTopUsage() {
+    std::cout <<
+        "AilaServer top [http://host:port] [options]\n"
+        "Attach interactive Obsidian Monochrome TUI monitor to a running AilaServer.\n"
+        "  [URL]                     Optional target URL (default: http://127.0.0.1:8080)\n"
+        "  --attach, --url URL       Target AilaServer HTTP URL\n"
+        "  --host ADDR               Target host (default: 127.0.0.1)\n"
+        "  --port N                  Target port (default: 8080)\n"
+        "  --api-key KEY             Bearer API key (or AILA_SERVER_API_KEY env)\n"
+        "  --view NAME               Initial tab: 1/overview, 2/requests, 3/logs, 4/config\n"
+        "  --compact, --tui-compact  Use compact 2-row bipolar header\n"
+        "  --plain, --tui-plain      Disable ANSI colors & Unicode box drawing\n"
+        "  --refresh-ms, --tui-refresh-ms N  Poll interval in ms, 50..5000 (250)\n"
+        "  --demo                    Preview with synthetic telemetry instead of live attach\n"
+        "  --dump WxH                Render single static snapshot frame and exit\n"
+        "  --help, -h                Show this help\n";
+}
+
+bool ParseWxH(std::string_view spec, int& cols, int& rows) {
+    const size_t x = spec.find('x');
+    if (x == std::string_view::npos) return false;
+    const int w = std::atoi(std::string(spec.substr(0, x)).c_str());
+    const int h = std::atoi(std::string(spec.substr(x + 1)).c_str());
+    if (w < 40 || h < 16 || w > 400 || h > 200) return false;
+    cols = w;
+    rows = h;
+    return true;
+}
+
+int RunTopSubcommand(int argc, char** argv) {
+    aila::server::tui::TuiAppOptions tuiOpts;
+    tuiOpts.demo = false;
+    std::string host = "127.0.0.1";
+    uint16_t port = 8080;
+    bool explicitUrl = false;
+    if (const char* envKey = std::getenv("AILA_SERVER_API_KEY")) {
+        if (*envKey != '\0') tuiOpts.apiKey = envKey;
+    }
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg(argv[i] ? argv[i] : "");
+        std::string_view name = arg;
+        std::string_view inlineVal;
+        bool hasInline = false;
+        if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+            const size_t eq = arg.find('=');
+            if (eq != std::string_view::npos) {
+                name = arg.substr(0, eq);
+                inlineVal = arg.substr(eq + 1);
+                hasInline = true;
+            }
+        }
+        auto nextVal = [&](std::string_view flag) -> std::string_view {
+            if (hasInline) return inlineVal;
+            if (i + 1 >= argc) throw std::invalid_argument("Missing value for " + std::string(flag));
+            return argv[++i] ? argv[i] : "";
+        };
+
+        if (name == "--help" || name == "-h") {
+            PrintTopUsage();
+            return 0;
+        } else if (name == "--demo") {
+            tuiOpts.demo = true;
+        } else if (name == "--compact" || name == "--tui-compact") {
+            tuiOpts.compactBanner = true;
+        } else if (name == "--plain" || name == "--tui-plain") {
+            tuiOpts.plainMode = true;
+        } else if (name == "--attach" || name == "--url") {
+            tuiOpts.serverUrl = std::string(nextVal(name));
+            explicitUrl = true;
+        } else if (name == "--host") {
+            host = std::string(nextVal(name));
+        } else if (name == "--port") {
+            const long p = std::atol(std::string(nextVal(name)).c_str());
+            if (p < 1 || p > 65535) throw std::invalid_argument("Invalid --port (expected 1..65535)");
+            port = static_cast<uint16_t>(p);
+        } else if (name == "--api-key") {
+            tuiOpts.apiKey = std::string(nextVal(name));
+        } else if (name == "--refresh-ms" || name == "--tui-refresh-ms") {
+            tuiOpts.refreshMs = std::clamp(std::atoi(std::string(nextVal(name)).c_str()), 50, 5000);
+        } else if (name == "--view") {
+            const auto v = nextVal(name);
+            if (v == "1" || v == "overview") tuiOpts.initialTab = aila::server::tui::TuiTab::Overview;
+            else if (v == "2" || v == "requests") tuiOpts.initialTab = aila::server::tui::TuiTab::Requests;
+            else if (v == "3" || v == "logs") tuiOpts.initialTab = aila::server::tui::TuiTab::Logs;
+            else if (v == "4" || v == "config") tuiOpts.initialTab = aila::server::tui::TuiTab::Config;
+            else throw std::invalid_argument("Unknown --view: " + std::string(v));
+        } else if (name == "--dump") {
+            const auto v = nextVal(name);
+            if (!ParseWxH(v, tuiOpts.dumpCols, tuiOpts.dumpRows)) {
+                throw std::invalid_argument("Invalid --dump geometry (expected WxH, e.g. 136x38)");
+            }
+            tuiOpts.dumpSnapshot = true;
+        } else if (!arg.empty() && arg[0] != '-' && !explicitUrl) {
+            tuiOpts.serverUrl = std::string(arg);
+            explicitUrl = true;
+        } else {
+            throw std::invalid_argument("Unknown option for 'top': " + std::string(arg));
+        }
+    }
+
+    if (!explicitUrl) {
+        tuiOpts.serverUrl = aila::server::tui::MakeServerAttachEndpoint(host, port, tuiOpts.apiKey).url;
+    }
+    return aila::server::tui::RunTuiApp(tuiOpts);
+}
+
+int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, bool* restartRequested) {
+    if (!options.tui) {
+        return aila::server::RunHttpServer(options, stopRequested, restartRequested);
+    }
+
+    aila::server::DefaultServerLog().SetStderrEnabled(false);
+    int serverRc = 0;
+    std::exception_ptr serverExc;
+    bool localRestart = false;
+
+    std::thread serverThread([&] {
+        try {
+            serverRc = aila::server::RunHttpServer(options, stopRequested, &localRestart);
+        } catch (...) {
+            serverExc = std::current_exception();
+        }
+        stopRequested.store(true);
+    });
+
+    aila::server::tui::TuiAppOptions tuiOpts;
+    tuiOpts.demo = false;
+    tuiOpts.serverUrl = aila::server::tui::MakeServerAttachEndpoint(options.host, options.port, options.apiKey).url;
+    tuiOpts.apiKey = options.apiKey;
+    tuiOpts.compactBanner = options.tuiCompact;
+    tuiOpts.plainMode = options.tuiPlain;
+    tuiOpts.refreshMs = options.tuiRefreshMs;
+    tuiOpts.externalStopRequested = &stopRequested;
+    tuiOpts.stopServerOnQuit = true;
+
+    (void)aila::server::tui::RunTuiApp(tuiOpts);
+    stopRequested.store(true);
+    if (serverThread.joinable()) serverThread.join();
+
+    if (serverExc) {
+        std::rethrow_exception(serverExc);
+    }
+    if (restartRequested) {
+        *restartRequested = localRestart;
+    }
+    if (!localRestart) {
+        std::cout << "AilaServer shutdown " << (serverRc == 0 ? "complete" : "failed") << std::endl;
+    }
+    return serverRc;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string_view(argv[1] ? argv[1] : "") == "top") {
+            return RunTopSubcommand(argc, argv);
+        }
+
         const auto pristineEnv = aila::server::CaptureEnvironmentBlock();
         aila::server::ServerOptions options;
         options.expectedBuildId = AILA_WORKER_BUILD_ID;
@@ -56,12 +221,26 @@ int main(int argc, char** argv) {
             std::cout << aila::server::ServerCliUsage();
             return 0;
         }
+        if (options.tui) {
+            aila::server::DefaultServerLog().SetStderrEnabled(false);
+        }
         aila::server::ResolveServerStartupOptions(parsed, options);
+
+        if (!options.attachUrl.empty()) {
+            aila::server::tui::TuiAppOptions tuiOpts;
+            tuiOpts.demo = false;
+            tuiOpts.serverUrl = options.attachUrl;
+            tuiOpts.apiKey = options.apiKey;
+            tuiOpts.compactBanner = options.tuiCompact;
+            tuiOpts.plainMode = options.tuiPlain;
+            tuiOpts.refreshMs = options.tuiRefreshMs;
+            return aila::server::tui::RunTuiApp(tuiOpts);
+        }
 
         bool restartRequested = false;
 #ifndef _WIN32
         InstallSignalHandlers();
-        const int result = aila::server::RunHttpServer(options, stopRequested, &restartRequested);
+        const int result = RunHttpServerWithOptionalTui(options, &restartRequested);
         if (restartRequested && result == 0) {
             const auto exePath = aila::server::CurrentServerExecutablePath();
             if (exePath.empty()) {
@@ -70,7 +249,8 @@ int main(int argc, char** argv) {
             }
             auto args = aila::server::BuildRestartArguments(
                 exePath, options.workerExecutable, options.configFile,
-                options.shutdownFile, options.reportFile);
+                options.shutdownFile, options.reportFile,
+                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs);
             std::vector<char*> argvRestart;
             for (auto& arg : args) argvRestart.push_back(arg.data());
             argvRestart.push_back(nullptr);
@@ -87,7 +267,7 @@ int main(int argc, char** argv) {
         return result;
 #else
         SetConsoleCtrlHandler(ConsoleControl, TRUE);
-        const int result = aila::server::RunHttpServer(options, stopRequested, &restartRequested);
+        const int result = RunHttpServerWithOptionalTui(options, &restartRequested);
         SetConsoleCtrlHandler(ConsoleControl, FALSE);
 
         if (restartRequested && result == 0) {
@@ -98,7 +278,8 @@ int main(int argc, char** argv) {
             }
             std::wstring cmdLine = aila::server::BuildRestartCommandLine(
                 exePath, options.workerExecutable, options.configFile,
-                options.shutdownFile, options.reportFile);
+                options.shutdownFile, options.reportFile,
+                options.tui, options.tuiCompact, options.tuiPlain, options.tuiRefreshMs);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
