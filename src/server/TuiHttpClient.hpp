@@ -10,6 +10,8 @@
 
 namespace aila::server::tui {
 
+inline constexpr size_t kMaxTuiHttpBodyBytes = 16u * 1024u * 1024u;
+
 struct TuiHttpEndpoint {
     std::string url;
     std::string host;
@@ -49,6 +51,7 @@ private:
     TuiHttpEndpoint endpoint_;
     uint64_t latestSeq_ = 0;
     uint64_t pollCounter_ = 0;
+    int64_t lastUptimeS_ = -1;
     bool hasLogsBaseline_ = false;
     bool hasConfig_ = false;
     bool detectedDFlash2_ = false;

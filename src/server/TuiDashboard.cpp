@@ -173,7 +173,36 @@ int CodepointWidth(uint32_t cp) noexcept {
     return 1;
 }
 
-// Truncates visible text (ignoring ANSI CSI sequences) to at most maxWidth columns.
+bool SkipAnsiCsi(std::string_view s, size_t& i) noexcept {
+    if (i + 1 >= s.size() || s[i] != '\x1b' || s[i + 1] != '[') return false;
+    size_t j = i + 2;
+    while (j < s.size() && static_cast<uint8_t>(s[j]) >= 0x30 && static_cast<uint8_t>(s[j]) <= 0x3F) ++j;
+    while (j < s.size() && static_cast<uint8_t>(s[j]) >= 0x20 && static_cast<uint8_t>(s[j]) <= 0x2F) ++j;
+    if (j < s.size() && static_cast<uint8_t>(s[j]) >= 0x40 && static_cast<uint8_t>(s[j]) <= 0x7E) {
+        i = j + 1;
+        return true;
+    }
+    return false;
+}
+
+std::string SanitizeTuiText(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (SkipAnsiCsi(s, i)) continue;
+        const size_t charStart = i;
+        const uint32_t cp = DecodeUtf8(s, i);
+        if (cp < 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu)) {
+            out.push_back(' ');
+        } else {
+            out.append(s.substr(charStart, i - charStart));
+        }
+    }
+    return out;
+}
+
+// Truncates visible text (ignoring valid ANSI CSI sequences) to at most maxWidth columns.
 std::string TruncatePlainWidth(std::string_view s, int maxWidth, bool ellipsis, int* outWidth = nullptr) {
     if (maxWidth <= 0) {
         if (outWidth) *outWidth = 0;
@@ -192,13 +221,12 @@ std::string TruncatePlainWidth(std::string_view s, int maxWidth, bool ellipsis, 
     out.reserve(s.size());
     int cur = 0;
     size_t i = 0;
+    bool sawAnsi = false;
     while (i < s.size()) {
-        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
-            const size_t start = i;
-            i += 2;
-            while (i < s.size() && static_cast<uint8_t>(s[i]) >= 0x20 && static_cast<uint8_t>(s[i]) <= 0x3F) ++i;
-            if (i < s.size()) ++i;
-            out.append(s.substr(start, i - start));
+        const size_t csiStart = i;
+        if (SkipAnsiCsi(s, i)) {
+            out.append(s.substr(csiStart, i - csiStart));
+            sawAnsi = true;
             continue;
         }
         const size_t charStart = i;
@@ -208,6 +236,7 @@ std::string TruncatePlainWidth(std::string_view s, int maxWidth, bool ellipsis, 
         out.append(s.substr(charStart, i - charStart));
         cur += w;
     }
+    if (sawAnsi) out.append("\x1b[0m");
     if (!ell.empty()) {
         out.append(ell);
         cur += ellWidth;
@@ -269,6 +298,7 @@ std::string PadStyledRow(std::string_view styledContent, int targetWidth, const 
     std::string out = Bg(bgCol, plain);
     out.append(clipped);
     if (visW < targetWidth) {
+        out.append(Reset(plain));
         out.append(Bg(bgCol, plain));
         out.append(static_cast<size_t>(targetWidth - visW), ' ');
     }
@@ -1534,9 +1564,9 @@ std::vector<std::string> RenderCompactHeader(const TuiSnapshot& snap, const TuiV
     const double vramTotG = static_cast<double>(snap.vramTotalBytes > 0 ? snap.vramTotalBytes : snap.vramBudgetBytes) / (1024.0 * 1024.0 * 1024.0);
     const double activeTps = (snap.decodeTokPerS > 0.0) ? snap.decodeTokPerS : snap.lastDecodeTokPerS;
 
-    const int rightW = std::clamp(cols / 3, 25, 36);
-    const int leftW0 = std::max(16, cols - rightW - 1);
-    const int leftW1 = std::max(15, leftW0 - 1);
+    const int rightW = std::clamp(cols / 3, 12, 36);
+    const int leftW0 = std::max(12, cols - rightW - 1);
+    const int leftW1 = std::max(11, leftW0 - 1);
     const char* riftChar = GetSeamGlyphs(state.seamMode, plain).lowerRight;
 
     std::string shortState = "IDLE";
@@ -1728,16 +1758,18 @@ std::string RenderCompactFooterBar(const TuiSnapshot& snap, const TuiViewState& 
 std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewState& state, int cols, int rows) {
     const auto header = RenderCompactHeader(snap, state, cols);
     const std::string footer = RenderCompactFooterBar(snap, state, cols);
-    const int bodyH = std::max(8, rows - static_cast<int>(header.size()) - 1);
+    const int bodyH = std::max(4, rows - static_cast<int>(header.size()) - 1);
     std::vector<std::string> body;
 
     if (state.activeTab == TuiTab::Overview) {
         if (cols >= 104) {
-            const int topH = std::clamp(bodyH * 28 / 100, 6, 8);
+            const int topH = std::min(bodyH, std::clamp(bodyH * 28 / 100, 5, 8));
             const int moeH = (snap.isMoe && snap.expertsTotal > 0 && bodyH >= topH + 12) ? std::clamp(bodyH * 28 / 100, 5, 7) : 0;
-            const int remH = std::max(4, bodyH - topH - moeH);
-            const int slotsH = std::clamp(static_cast<int>(snap.slots.size()) + 3, 4, std::max(4, remH - 3));
-            const int logH = std::max(3, remH - slotsH);
+            const int remH = std::max(0, bodyH - topH - moeH);
+            const int slotsH = (remH >= 7)
+                ? std::clamp(static_cast<int>(snap.slots.size()) + 3, 4, remH - 3)
+                : remH;
+            const int logH = std::max(0, remH - slotsH);
             const int leftW = cols / 2;
             const int rightW = cols - leftW - 1;
             body = MergeHorizontalPanels(RenderCompactHardwareBox(snap, leftW, topH, state),
@@ -1747,28 +1779,34 @@ std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewStat
                 auto m = RenderCompactMoeBox(snap, cols, moeH, state);
                 body.insert(body.end(), m.begin(), m.end());
             }
-            auto s = RenderCompactSlotsBox(snap, cols, slotsH, state);
-            body.insert(body.end(), s.begin(), s.end());
-            std::vector<std::string> logLines;
-            for (const auto& entry : snap.logs) {
-                if (entry.numericLevel >= state.logFilterMinLevel) logLines.push_back(FormatLogEntryLine(entry, cols - 4, kColSurface, state.plainMode));
+            if (slotsH >= 3) {
+                auto s = RenderCompactSlotsBox(snap, cols, slotsH, state);
+                body.insert(body.end(), s.begin(), s.end());
             }
-            if (static_cast<int>(logLines.size()) > logH - 2) {
-                logLines.erase(logLines.begin(), logLines.end() - (logH - 2));
+            if (logH >= 3) {
+                std::vector<std::string> logLines;
+                for (const auto& entry : snap.logs) {
+                    if (entry.numericLevel >= state.logFilterMinLevel) logLines.push_back(FormatLogEntryLine(entry, cols - 4, kColSurface, state.plainMode));
+                }
+                if (static_cast<int>(logLines.size()) > logH - 2) {
+                    logLines.erase(logLines.begin(), logLines.end() - (logH - 2));
+                }
+                auto l = RenderBoxedPanel(cols, logH, "LIVE LOGS", "[3] Fullscreen", logLines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
+                body.insert(body.end(), l.begin(), l.end());
             }
-            auto l = RenderBoxedPanel(cols, logH, "LIVE LOGS", "[3] Fullscreen", logLines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
-            body.insert(body.end(), l.begin(), l.end());
         } else {
-            const int hwH = (bodyH >= 22) ? 6 : 5;
-            const int tpH = (bodyH >= 23) ? 5 : 4;
-            const int moeH = (snap.isMoe && snap.expertsTotal > 0 && bodyH >= hwH + tpH + 7) ? std::clamp(bodyH - hwH - tpH - 7, 4, 5) : 0;
-            const int remH = std::max(4, bodyH - hwH - tpH - moeH);
-            const int slotsH = std::clamp(static_cast<int>(snap.slots.size()) + 3, 4, std::max(4, remH - 3));
+            const int hwH = (bodyH >= 22) ? 6 : (bodyH >= 13 ? 5 : 4);
+            const int tpH = (bodyH >= 23) ? 5 : (bodyH >= 13 ? 4 : 3);
+            const int moeH = (snap.isMoe && snap.expertsTotal > 0 && bodyH >= hwH + tpH + 8) ? std::clamp(bodyH - hwH - tpH - 7, 4, 5) : 0;
+            const int remH = std::max(0, bodyH - hwH - tpH - moeH);
+            const int slotsH = (remH >= 7)
+                ? std::clamp(static_cast<int>(snap.slots.size()) + 3, 4, remH - 3)
+                : remH;
             const int logH = std::max(0, remH - slotsH);
             for (auto& x : RenderCompactHardwareBox(snap, cols, hwH, state)) body.push_back(std::move(x));
             for (auto& x : RenderCompactThroughputBox(snap, cols, tpH, state)) body.push_back(std::move(x));
             if (moeH > 0) for (auto& x : RenderCompactMoeBox(snap, cols, moeH, state)) body.push_back(std::move(x));
-            for (auto& x : RenderCompactSlotsBox(snap, cols, slotsH, state)) body.push_back(std::move(x));
+            if (slotsH >= 3) for (auto& x : RenderCompactSlotsBox(snap, cols, slotsH, state)) body.push_back(std::move(x));
             if (logH >= 3) {
                 std::vector<std::string> logLines;
                 for (const auto& entry : snap.logs) {
@@ -1780,20 +1818,37 @@ std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewStat
             }
         }
     } else if (state.activeTab == TuiTab::Requests) {
+        const int nReq = static_cast<int>(snap.recentRequests.size());
+        const int sel = (nReq > 0) ? std::clamp(state.requestSelectedIndex, 0, nReq - 1) : 0;
+        const int visH = std::max(1, bodyH - 2);
+        const int start = (sel >= visH) ? (sel - visH + 1) : 0;
+        const int end = std::min(nReq, start + visH);
         std::vector<std::string> lines;
-        for (const auto& r : snap.recentRequests) {
-            lines.push_back(" " + Fg(kColPureWhite, state.plainMode) + FitDisplayWidth(r.id, 19, true) + " "
+        for (int i = start; i < end; ++i) {
+            const auto& r = snap.recentRequests[static_cast<size_t>(i)];
+            const bool isSel = (i == sel);
+            lines.push_back((isSel ? (Fg(kColPureWhite, state.plainMode) + Bold(state.plainMode) + "> ") : "  ")
+                            + Fg(kColPureWhite, state.plainMode) + FitDisplayWidth(r.id, 18, true) + " "
                             + Fg(kColMuted, state.plainMode) + FitDisplayWidth(r.status, 10, false) + " "
                             + Fg(kColPureWhite, state.plainMode) + FmtDouble(r.tokPerS, 1) + " t/s");
         }
-        body = RenderBoxedPanel(cols, bodyH, "RECENT REQUESTS", "Bipolar Monochrome", lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
+        body = RenderBoxedPanel(cols, bodyH, "RECENT REQUESTS", "j/k Nav", lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
     } else if (state.activeTab == TuiTab::Logs) {
-        std::vector<std::string> lines;
+        std::vector<const TuiLogEntry*> filtered;
         for (const auto& entry : snap.logs) {
-            if (entry.numericLevel >= state.logFilterMinLevel) lines.push_back(FormatLogEntryLine(entry, cols - 4, kColSurface, state.plainMode));
+            if (entry.numericLevel >= state.logFilterMinLevel) filtered.push_back(&entry);
         }
-        if (static_cast<int>(lines.size()) > bodyH - 2) lines.erase(lines.begin(), lines.end() - (bodyH - 2));
-        body = RenderBoxedPanel(cols, bodyH, "SERVER LOG STREAM", "TAIL", lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
+        const int n = static_cast<int>(filtered.size());
+        const int visH = std::max(1, bodyH - 2);
+        const int maxScroll = std::max(0, n - visH);
+        const int scrollUp = state.logFollowTail ? 0 : std::clamp(state.logScrollOffset, 0, maxScroll);
+        const int end = std::max(0, n - scrollUp);
+        const int start = std::max(0, end - visH);
+        std::vector<std::string> lines;
+        for (int i = start; i < end; ++i) {
+            lines.push_back(FormatLogEntryLine(*filtered[static_cast<size_t>(i)], cols - 4, kColSurface, state.plainMode));
+        }
+        body = RenderBoxedPanel(cols, bodyH, "SERVER LOG STREAM", state.logFollowTail ? "TAIL" : "HOLD", lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
     } else {
         const int nCfg = static_cast<int>(snap.config.items.size());
         const int sel = (nCfg > 0) ? std::clamp(state.configSelectedIndex, 0, nCfg - 1) : 0;
@@ -1838,7 +1893,7 @@ std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewStat
 std::string JsonToDisplayString(const Json::Value& v) {
     if (v.isNull()) return "null";
     if (v.isBool()) return v.asBool() ? "true" : "false";
-    if (v.isString()) return v.asString();
+    if (v.isString()) return SanitizeTuiText(v.asString());
     if (v.isInt64()) return std::to_string(v.asInt64());
     if (v.isUInt64()) return std::to_string(v.asUInt64());
     if (v.isDouble()) return FmtDouble(v.asDouble(), 2);
@@ -1855,12 +1910,7 @@ std::string StripAnsi(std::string_view s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
-        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
-            i += 2;
-            while (i < s.size() && static_cast<uint8_t>(s[i]) >= 0x20 && static_cast<uint8_t>(s[i]) <= 0x3F) ++i;
-            if (i < s.size()) ++i;
-            continue;
-        }
+        if (SkipAnsiCsi(s, i)) continue;
         out.push_back(s[i++]);
     }
     return out;
@@ -1870,12 +1920,7 @@ int Utf8DisplayWidth(std::string_view s) noexcept {
     int width = 0;
     size_t i = 0;
     while (i < s.size()) {
-        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
-            i += 2;
-            while (i < s.size() && static_cast<uint8_t>(s[i]) >= 0x20 && static_cast<uint8_t>(s[i]) <= 0x3F) ++i;
-            if (i < s.size()) ++i;
-            continue;
-        }
+        if (SkipAnsiCsi(s, i)) continue;
         const uint32_t cp = DecodeUtf8(s, i);
         width += CodepointWidth(cp);
     }
@@ -1903,21 +1948,21 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
     out.uptimeS = root.get("uptime_s", Json::Int64(0)).asInt64();
 
     if (const auto& m = root["model"]; m.isObject()) {
-        out.modelId = m.get("id", out.modelId).asString();
-        out.backend = m.get("backend", out.backend).asString();
-        out.kvType = m.get("kv_type", out.kvType).asString();
+        out.modelId = SanitizeTuiText(m.get("id", out.modelId).asString());
+        out.backend = SanitizeTuiText(m.get("backend", out.backend).asString());
+        out.kvType = SanitizeTuiText(m.get("kv_type", out.kvType).asString());
         out.contextTokens = m.get("context_tokens", out.contextTokens).asUInt();
         out.maxSessions = m.get("max_sessions", out.maxSessions).asUInt();
         out.maxDecodeBatchSize = m.get("max_decode_batch_size", out.maxDecodeBatchSize).asUInt();
         out.prefillChunkSize = m.get("prefill_chunk_size", out.prefillChunkSize).asUInt();
-        out.host = m.get("host", out.host).asString();
+        out.host = SanitizeTuiText(m.get("host", out.host).asString());
         out.port = static_cast<uint16_t>(m.get("port", Json::UInt(out.port)).asUInt());
         out.endpointLabel = out.host + ":" + std::to_string(out.port);
     }
 
     if (const auto& st = root["state"]; st.isObject()) {
-        out.modelState = st.get("model_state", "idle").asString();
-        out.phase = st.get("phase", "idle").asString();
+        out.modelState = SanitizeTuiText(st.get("model_state", "idle").asString());
+        out.phase = SanitizeTuiText(st.get("phase", "idle").asString());
         out.activeRequests = st.get("active_requests", Json::UInt64(0)).asUInt64();
         out.queuedRequests = st.get("queued_requests", Json::UInt64(0)).asUInt64();
         out.activeTokensGenerated = st.get("active_tokens_generated", Json::UInt64(0)).asUInt64();
@@ -1925,7 +1970,7 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         out.activeCachedTokens = st.get("active_cached_tokens", Json::UInt64(0)).asUInt64();
         out.activeMaxNewTokens = st.get("active_max_new_tokens", Json::UInt64(0)).asUInt64();
         out.activeProgressPct = st.get("active_progress_pct", 0.0).asDouble();
-        out.errorMessage = st.get("error_message", "").asString();
+        out.errorMessage = SanitizeTuiText(st.get("error_message", "").asString());
     }
 
     if (const auto& sp = root["speed"]; sp.isObject()) {
@@ -1940,7 +1985,7 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
     }
 
     if (const auto& hw = root["hardware"]; hw.isObject()) {
-        out.gpuName = hw.get("gpu_name", out.gpuName).asString();
+        out.gpuName = SanitizeTuiText(hw.get("gpu_name", out.gpuName).asString());
         out.hasGpuLoad = hw["gpu_load_pct"].isNumeric();
         out.gpuLoadPct = out.hasGpuLoad ? hw["gpu_load_pct"].asDouble() : 0.0;
         out.vramUsedBytes = hw.get("vram_used_bytes", Json::UInt64(0)).asUInt64();
@@ -2010,9 +2055,9 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
             if (!s.isObject()) continue;
             TuiSlotInfo info;
             info.slot = s.get("slot", 0u).asUInt();
-            info.state = s.get("state", "idle").asString();
-            info.requestId = s.get("request_id", "").asString();
-            info.mode = s.get("mode", "idle").asString();
+            info.state = SanitizeTuiText(s.get("state", "idle").asString());
+            info.requestId = SanitizeTuiText(s.get("request_id", "").asString());
+            info.mode = SanitizeTuiText(s.get("mode", "idle").asString());
             info.liveTokPerS = s.get("live_tok_per_s", 0.0).asDouble();
             info.lastTokPerS = s.get("last_tok_per_s", 0.0).asDouble();
             info.outputTokens = s.get("output_tokens", Json::UInt64(0)).asUInt64();
@@ -2034,10 +2079,10 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         for (const auto& r : recs) {
             if (!r.isObject()) continue;
             TuiRequestRecord rec;
-            rec.id = r.get("id", "").asString();
-            rec.status = r.get("status", "").asString();
-            rec.finishReason = r.get("finish_reason", "").asString();
-            rec.error = r.get("error", "").asString();
+            rec.id = SanitizeTuiText(r.get("id", "").asString());
+            rec.status = SanitizeTuiText(r.get("status", "").asString());
+            rec.finishReason = SanitizeTuiText(r.get("finish_reason", "").asString());
+            rec.error = SanitizeTuiText(r.get("error", "").asString());
             rec.promptTokens = r.get("prompt_tokens", Json::UInt64(0)).asUInt64();
             rec.cachedPromptTokens = r.get("cached_prompt_tokens", Json::UInt64(0)).asUInt64();
             rec.generatedTokens = r.get("generated_tokens", Json::UInt64(0)).asUInt64();
@@ -2063,10 +2108,10 @@ bool ParseLogsJson(const Json::Value& root, std::vector<TuiLogEntry>& out, uint6
         if (!e.isObject()) continue;
         TuiLogEntry entry;
         entry.seq = e.get("seq", Json::UInt64(0)).asUInt64();
-        entry.timestamp = e.get("timestamp", "").asString();
-        entry.level = e.get("level", "info").asString();
-        entry.source = e.get("source", "").asString();
-        entry.message = e.get("message", "").asString();
+        entry.timestamp = SanitizeTuiText(e.get("timestamp", "").asString());
+        entry.level = SanitizeTuiText(e.get("level", "info").asString());
+        entry.source = SanitizeTuiText(e.get("source", "").asString());
+        entry.message = SanitizeTuiText(e.get("message", "").asString());
         entry.numericLevel = e.get("numeric_level", 1).asInt();
         out.push_back(std::move(entry));
     }
@@ -2078,7 +2123,7 @@ bool ParseConfigJson(const Json::Value& root, TuiConfigSnapshot& out) {
     out.valid = true;
     out.restartPending = root.get("restart_pending", false).asBool();
     out.initializing = root.get("initializing", false).asBool();
-    out.configPath = root.get("config_path", "").asString();
+    out.configPath = SanitizeTuiText(root.get("config_path", "").asString());
     out.items.clear();
 
     const auto& active = root["active"];
@@ -2091,7 +2136,7 @@ bool ParseConfigJson(const Json::Value& root, TuiConfigSnapshot& out) {
         for (const auto& key : aSec.getMemberNames()) {
             TuiConfigItem item;
             item.section = sectionName;
-            item.key = key;
+            item.key = SanitizeTuiText(key);
             item.activeValue = JsonToDisplayString(aSec[key]);
             item.savedValue = sSec.isObject() && sSec.isMember(key) ? JsonToDisplayString(sSec[key]) : item.activeValue;
             item.differs = (item.activeValue != item.savedValue);
@@ -2315,7 +2360,7 @@ TuiSnapshot GenerateDemoSnapshot(uint64_t tick, TuiDemoScenario scenario) {
         {111, "2026-12-09 19:56:27.950", "info", "worker:llm", "[DFlash2] step=64 EAL=4.84 decode=125.8 tok/s", 1},
     };
     if (scenario == TuiDemoScenario::Alert) {
-        s.logs.push_back({107, "2026-12-09 19:56:25.004", "error", "telemetry", s.errorMessage, 3});
+        s.logs.push_back({112, "2026-12-09 19:56:25.004", "error", "telemetry", s.errorMessage, 3});
     }
 
     // Config preview items
@@ -2342,8 +2387,8 @@ TuiSnapshot GenerateDemoSnapshot(uint64_t tick, TuiDemoScenario scenario) {
 // Full Frame Composer
 // ---------------------------------------------------------------------------
 std::string RenderTuiFrame(const TuiSnapshot& snap, const TuiViewState& state, int cols, int rows) {
-    cols = std::max(64, cols);
-    rows = std::max(18, rows);
+    cols = std::max(40, cols);
+    rows = std::max(16, rows);
     const bool useGlobalDiagonal = (!state.compactBanner && cols >= 114 && rows >= 26);
     if (useGlobalDiagonal) {
         return RenderDiagonalBipolarFrame(snap, state, cols, rows);
@@ -2362,6 +2407,9 @@ enum SpecialKeys {
 };
 
 bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
+    if (keyCode != 'r' && keyCode != 'R') {
+        state.confirmRestartPending = false;
+    }
     switch (keyCode) {
     case 'q':
     case 'Q':
@@ -2434,12 +2482,12 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
     case 'k':
     case 'K':
     case kKeyUp:
-        state.confirmRestartPending = false;
         if (state.activeTab == TuiTab::Requests) {
             state.requestSelectedIndex = std::max(0, state.requestSelectedIndex - 1);
         } else if (state.activeTab == TuiTab::Logs) {
             state.logFollowTail = false;
             ++state.logScrollOffset;
+            if (demoTarget) state.logScrollOffset = std::min(state.logScrollOffset, static_cast<int>(demoTarget->logs.size()));
         } else if (state.activeTab == TuiTab::Config) {
             state.configSelectedIndex = std::max(0, state.configSelectedIndex - 1);
         }
@@ -2447,20 +2495,26 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
     case 'j':
     case 'J':
     case kKeyDown:
-        state.confirmRestartPending = false;
         if (state.activeTab == TuiTab::Requests) {
             ++state.requestSelectedIndex;
+            if (demoTarget && !demoTarget->recentRequests.empty()) {
+                state.requestSelectedIndex = std::min(state.requestSelectedIndex, static_cast<int>(demoTarget->recentRequests.size()) - 1);
+            }
         } else if (state.activeTab == TuiTab::Logs) {
             state.logScrollOffset = std::max(0, state.logScrollOffset - 1);
             if (state.logScrollOffset == 0) state.logFollowTail = true;
         } else if (state.activeTab == TuiTab::Config) {
             ++state.configSelectedIndex;
+            if (demoTarget && !demoTarget->config.items.empty()) {
+                state.configSelectedIndex = std::min(state.configSelectedIndex, static_cast<int>(demoTarget->config.items.size()) - 1);
+            }
         }
         return true;
     case kKeyPageUp:
         if (state.activeTab == TuiTab::Logs) {
             state.logFollowTail = false;
             state.logScrollOffset += 10;
+            if (demoTarget) state.logScrollOffset = std::min(state.logScrollOffset, static_cast<int>(demoTarget->logs.size()));
         }
         return true;
     case kKeyPageDown:
@@ -2476,7 +2530,29 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
 
 namespace {
 
-#ifndef _WIN32
+#ifdef _WIN32
+std::atomic<bool> gWinCtrlStop{false};
+BOOL WINAPI OnWinTuiCtrl(DWORD event) {
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT || event == CTRL_CLOSE_EVENT ||
+        event == CTRL_SHUTDOWN_EVENT) {
+        gWinCtrlStop.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+struct ScopedWinCtrlGuard {
+    explicit ScopedWinCtrlGuard(bool enable) : active_(enable) {
+        if (active_) {
+            gWinCtrlStop.store(false);
+            SetConsoleCtrlHandler(OnWinTuiCtrl, TRUE);
+        }
+    }
+    ~ScopedWinCtrlGuard() {
+        if (active_) SetConsoleCtrlHandler(OnWinTuiCtrl, FALSE);
+    }
+    bool active_ = false;
+};
+#else
 volatile std::sig_atomic_t gSigStop = 0;
 void OnTuiSig(int) { gSigStop = 1; }
 #endif
@@ -2562,10 +2638,27 @@ public:
         }
         return -1;
 #else
+        if (stdinEof_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 50)));
+            return -1;
+        }
         pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        if (::poll(&pfd, 1, timeoutMs) <= 0) return -1;
+        const int prc = ::poll(&pfd, 1, timeoutMs);
+        if (prc <= 0) return -1;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 ||
+            ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLIN) == 0)) {
+            stdinEof_ = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 50)));
+            return -1;
+        }
         unsigned char c = 0;
-        if (::read(STDIN_FILENO, &c, 1) != 1) return -1;
+        const ssize_t nread = ::read(STDIN_FILENO, &c, 1);
+        if (nread == 0) {
+            stdinEof_ = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 50)));
+            return -1;
+        }
+        if (nread < 0) return -1;
         if (c == 0x1b) {
             pollfd p2{STDIN_FILENO, POLLIN, 0};
             if (::poll(&p2, 1, 15) <= 0) return 27; // bare Esc
@@ -2593,6 +2686,7 @@ private:
 #else
     termios origTerm_{};
     bool hasOrigTerm_ = false;
+    mutable bool stdinEof_ = false;
 #endif
 };
 
@@ -2640,14 +2734,19 @@ bool TryBuildConfigEditPatch(const TuiConfigItem& item, int dir, Json::Value& pa
     }
     if (item.key == "stream_stall_ms") {
         const long long cur = std::strtoll(item.activeValue.c_str(), nullptr, 10);
-        const long long next = std::clamp<long long>(cur + (dir >= 0 ? 5000 : -5000), 1000, 300000);
+        const long long next = std::clamp<long long>(cur + (dir >= 0 ? 5000 : -5000), 100, 300000);
         imm["stream_stall_ms"] = Json::UInt64(static_cast<uint64_t>(next));
         patchOut["immediate"] = imm;
         return true;
     }
     if (item.key == "request_timeout_ms") {
         const long long cur = std::strtoll(item.activeValue.c_str(), nullptr, 10);
-        const long long next = std::clamp<long long>(cur + (dir >= 0 ? 30000 : -30000), 5000, 3600000);
+        long long next = cur;
+        if (dir >= 0) {
+            next = (cur == 0) ? 30000 : std::clamp<long long>(cur + 30000, 1000, 86400000);
+        } else {
+            next = (cur <= 30000) ? 0 : std::clamp<long long>(cur - 30000, 1000, 86400000);
+        }
         imm["request_timeout_ms"] = Json::UInt64(static_cast<uint64_t>(next));
         patchOut["immediate"] = imm;
         return true;
@@ -2684,7 +2783,11 @@ int RunTuiApp(const TuiAppOptions& options) {
     if (liveMode) {
         snap.isDemo = false;
         snap.endpointLabel = endpoint.host + ":" + std::to_string(endpoint.port);
-        poller->Poll(snap, true, 1500);
+        snap.modelState = "initializing";
+        snap.errorMessage = "Connecting to " + snap.endpointLabel + "...";
+        if (options.dumpSnapshot) {
+            poller->Poll(snap, true, 1500);
+        }
     }
 
     if (options.dumpSnapshot) {
@@ -2695,8 +2798,10 @@ int RunTuiApp(const TuiAppOptions& options) {
         return 0;
     }
 
-#ifndef _WIN32
     const bool ownSignals = (options.externalStopRequested == nullptr);
+#ifdef _WIN32
+    ScopedWinCtrlGuard winCtrlGuard(ownSignals);
+#else
     if (ownSignals) {
         gSigStop = 0;
         std::signal(SIGINT, OnTuiSig);
@@ -2705,7 +2810,9 @@ int RunTuiApp(const TuiAppOptions& options) {
 #endif
     auto shouldStop = [&]() -> bool {
         if (options.externalStopRequested && options.externalStopRequested->load()) return true;
-#ifndef _WIN32
+#ifdef _WIN32
+        if (ownSignals && gWinCtrlStop.load()) return true;
+#else
         if (ownSignals && gSigStop) return true;
 #endif
         return false;
@@ -2713,9 +2820,9 @@ int RunTuiApp(const TuiAppOptions& options) {
 
     std::mutex mu;
     std::condition_variable cv;
-    std::atomic<bool> stopPoller{false};
+    bool stopPoller = false;
     bool pausedFlag = false;
-    bool forcePollNow = false;
+    bool forcePollNow = liveMode;
     bool hasPendingAction = false;
     bool pendingRestart = false;
     Json::Value pendingPatch;
@@ -2725,10 +2832,26 @@ int RunTuiApp(const TuiAppOptions& options) {
     uint64_t noticeVersion = 0;
     std::thread pollerThread;
 
+    struct PollerGuard {
+        std::mutex& m;
+        std::condition_variable& c;
+        bool& stop;
+        std::thread& t;
+        ~PollerGuard() {
+            {
+                std::lock_guard<std::mutex> lk(m);
+                stop = true;
+            }
+            c.notify_all();
+            if (t.joinable()) t.join();
+        }
+    } pollerGuard{mu, cv, stopPoller, pollerThread};
+
     if (liveMode) {
         pollerThread = std::thread([&] {
             TuiSnapshot scratch = snap;
-            while (!stopPoller.load()) {
+            bool isFirstPoll = true;
+            while (true) {
                 Json::Value patchCopy;
                 bool doPatch = false;
                 bool doRestart = false;
@@ -2737,9 +2860,9 @@ int RunTuiApp(const TuiAppOptions& options) {
                 {
                     std::unique_lock<std::mutex> lk(mu);
                     cv.wait_for(lk, std::chrono::milliseconds(std::clamp(options.refreshMs, 50, 5000)), [&] {
-                        return stopPoller.load() || forcePollNow || hasPendingAction;
+                        return stopPoller || forcePollNow || hasPendingAction;
                     });
-                    if (stopPoller.load()) break;
+                    if (stopPoller) break;
                     if (hasPendingAction) {
                         doRestart = pendingRestart;
                         doPatch = !pendingRestart;
@@ -2754,19 +2877,32 @@ int RunTuiApp(const TuiAppOptions& options) {
 
                 std::string notice;
                 bool noticeUpdated = false;
-                if (doRestart) {
-                    poller->PostRestart(notice, 2000);
+                try {
+                    if (doRestart) {
+                        poller->PostRestart(notice, 2000);
+                        noticeUpdated = true;
+                    } else if (doPatch) {
+                        poller->PostConfigPatch(patchCopy, scratch, notice, 2000);
+                        noticeUpdated = true;
+                    }
+                    if (!pausedCopy || forceCfgCopy || doPatch || isFirstPoll) {
+                        poller->Poll(scratch, isFirstPoll || forceCfgCopy || doPatch, 1500);
+                        isFirstPoll = false;
+                    }
+                } catch (const std::exception& ex) {
+                    scratch.connected = false;
+                    scratch.errorMessage = SanitizeTuiText(ex.what());
+                    notice = "Poller error: " + scratch.errorMessage;
                     noticeUpdated = true;
-                } else if (doPatch) {
-                    poller->PostConfigPatch(patchCopy, scratch, notice, 2000);
+                } catch (...) {
+                    scratch.connected = false;
+                    scratch.errorMessage = "Unexpected poller error";
+                    notice = scratch.errorMessage;
                     noticeUpdated = true;
-                }
-                if (!pausedCopy || forceCfgCopy || doPatch) {
-                    poller->Poll(scratch, forceCfgCopy || doPatch, 1500);
                 }
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    if (!pausedCopy || doPatch) {
+                    if (!pausedCopy || doPatch || isFirstPoll == false) {
                         sharedSnap = scratch;
                         ++publishedVersion;
                     }
@@ -2825,6 +2961,9 @@ int RunTuiApp(const TuiAppOptions& options) {
 
         const int key = term.ReadKey(50);
         if (key >= 0) {
+            if (key != 'r' && key != 'R') {
+                state.confirmRestartPending = false;
+            }
             if (liveMode && (key == 'r' || key == 'R')) {
                 if (!state.confirmRestartPending) {
                     state.confirmRestartPending = true;
@@ -2870,25 +3009,24 @@ int RunTuiApp(const TuiAppOptions& options) {
             if (!HandleTuiKey(key, state, liveMode ? nullptr : &snap)) break;
             if (liveMode) {
                 const int nCfg = static_cast<int>(snap.config.items.size());
-                if (nCfg > 0) state.configSelectedIndex = std::clamp(state.configSelectedIndex, 0, nCfg - 1);
+                state.configSelectedIndex = nCfg > 0 ? std::clamp(state.configSelectedIndex, 0, nCfg - 1) : 0;
                 const int nReq = static_cast<int>(snap.recentRequests.size());
-                if (nReq > 0) state.requestSelectedIndex = std::clamp(state.requestSelectedIndex, 0, nReq - 1);
+                state.requestSelectedIndex = nReq > 0 ? std::clamp(state.requestSelectedIndex, 0, nReq - 1) : 0;
+                if (!state.logFollowTail) {
+                    state.logScrollOffset = std::min(state.logScrollOffset, static_cast<int>(snap.logs.size()));
+                }
+                const bool wakeNow = (key == '4' || key == ' ' || key == 'p' || key == 'P');
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     pausedFlag = state.paused;
-                    if (key == '4' || key == ' ') forcePollNow = !state.paused;
+                    if (wakeNow) forcePollNow = !state.paused;
                 }
-                if (key == '4' || key == ' ') cv.notify_all();
+                if (wakeNow) cv.notify_all();
             }
             dirty = true;
         }
     }
 
-    if (liveMode) {
-        stopPoller.store(true);
-        cv.notify_all();
-        if (pollerThread.joinable()) pollerThread.join();
-    }
     return 0;
 }
 

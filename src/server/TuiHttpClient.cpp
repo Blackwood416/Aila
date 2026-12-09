@@ -21,8 +21,9 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cctype>
+#include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -34,10 +35,24 @@ namespace {
 
 std::string TrimSv(std::string_view s) {
     size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
     size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return std::string(s.substr(a, b - a));
+}
+
+bool HasControlOrWhitespace(std::string_view s) noexcept {
+    for (unsigned char ch : s) {
+        if (ch <= 0x20u || ch == 0x7Fu) return true;
+    }
+    return false;
+}
+
+bool HasControlChars(std::string_view s) noexcept {
+    for (unsigned char ch : s) {
+        if (ch < 0x20u || ch == 0x7Fu) return true;
+    }
+    return false;
 }
 
 std::string LowerAscii(std::string_view s) {
@@ -103,25 +118,37 @@ bool IsConnectInProgress(int err) {
 }
 
 bool WaitSockEvent(NativeSock s, bool forWrite, int timeoutMs) {
-    if (timeoutMs <= 0) timeoutMs = 1;
+    if (timeoutMs <= 0) return false;
 #ifdef _WIN32
     WSAPOLLFD pfd{};
     pfd.fd = s;
     pfd.events = forWrite ? POLLWRNORM : POLLRDNORM;
     const int rc = ::WSAPoll(&pfd, 1, timeoutMs);
     if (rc <= 0) return false;
-    return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 &&
-           (pfd.revents & (forWrite ? POLLWRNORM : (POLLRDNORM | POLLHUP))) != 0;
-#else
-    pollfd pfd{};
-    pfd.fd = s;
-    pfd.events = forWrite ? POLLOUT : POLLIN;
-    const int rc = ::poll(&pfd, 1, timeoutMs);
-    if (rc <= 0) return false;
     if (forWrite) {
-        return (pfd.revents & (POLLERR | POLLNVAL)) == 0 && (pfd.revents & POLLOUT) != 0;
+        return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 && (pfd.revents & POLLWRNORM) != 0;
     }
-    return (pfd.revents & (POLLIN | POLLHUP)) != 0;
+    return (pfd.revents & (POLLERR | POLLNVAL)) == 0 && (pfd.revents & (POLLRDNORM | POLLHUP)) != 0;
+#else
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (true) {
+        const auto rem = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+        if (rem <= 0) return false;
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = forWrite ? POLLOUT : POLLIN;
+        const int rc = ::poll(&pfd, 1, rem);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        if (forWrite) {
+            return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 && (pfd.revents & POLLOUT) != 0;
+        }
+        return (pfd.revents & (POLLERR | POLLNVAL)) == 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0;
+    }
 #endif
 }
 
@@ -130,6 +157,10 @@ bool ConnectWithTimeout(const std::string& host, uint16_t port, int timeoutMs, N
     EnsureWinsock();
 #endif
     sockOut = kInvalidSock;
+    if (timeoutMs <= 0) {
+        errOut = "HTTP connect timeout";
+        return false;
+    }
 
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -147,7 +178,8 @@ bool ConnectWithTimeout(const std::string& host, uint16_t port, int timeoutMs, N
     for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
         const auto elapsed = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
-        const int rem = std::max(50, timeoutMs - elapsed);
+        const int rem = timeoutMs - elapsed;
+        if (rem <= 0) break;
 
         NativeSock s = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (s == kInvalidSock) continue;
@@ -218,29 +250,159 @@ bool SendAll(NativeSock s, std::string_view data, int timeoutMs, std::string& er
     return true;
 }
 
-bool DecodeChunked(std::string_view raw, std::string& decodedOut) {
-    decodedOut.clear();
+bool ParseStrictDecSize(std::string_view s, uint64_t& out) noexcept {
+    std::string trimmed = TrimSv(s);
+    if (trimmed.empty()) return false;
+    uint64_t val = 0;
+    for (unsigned char ch : trimmed) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (val > (kMaxTuiHttpBodyBytes - digit) / 10u) return false;
+        val = val * 10u + digit;
+    }
+    out = val;
+    return true;
+}
+
+bool ParseStrictHexSize(std::string_view s, uint64_t& out) noexcept {
+    if (const size_t semi = s.find(';'); semi != std::string_view::npos) {
+        s = s.substr(0, semi);
+    }
+    std::string trimmed = TrimSv(s);
+    if (trimmed.empty()) return false;
+    uint64_t val = 0;
+    for (unsigned char ch : trimmed) {
+        uint64_t digit = 0;
+        if (ch >= '0' && ch <= '9') digit = static_cast<uint64_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = static_cast<uint64_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') digit = static_cast<uint64_t>(ch - 'A' + 10);
+        else return false;
+        if (val > (kMaxTuiHttpBodyBytes - digit) / 16u) return false;
+        val = val * 16u + digit;
+    }
+    out = val;
+    return true;
+}
+
+// Single authoritative incremental/full chunked parser.
+// Returns false on malformed chunked framing or oversized payload; sets *completeOut when the final zero chunk arrives.
+bool TryDecodeChunked(std::string_view raw, std::string* decodedOut, bool& completeOut) {
+    completeOut = false;
+    if (decodedOut) decodedOut->clear();
     size_t pos = 0;
+    size_t totalDecoded = 0;
     while (pos < raw.size()) {
         const size_t crlf = raw.find("\r\n", pos);
-        if (crlf == std::string_view::npos) return false;
-        std::string sizeHex(raw.substr(pos, crlf - pos));
-        const size_t semi = sizeHex.find(';');
-        if (semi != std::string::npos) sizeHex.resize(semi);
-        sizeHex = TrimSv(sizeHex);
-        if (sizeHex.empty()) return false;
-        char* endPtr = nullptr;
-        const unsigned long long chunkLen = std::strtoull(sizeHex.c_str(), &endPtr, 16);
-        if (endPtr == sizeHex.c_str()) return false;
+        if (crlf == std::string_view::npos) {
+            return true; // Need more bytes
+        }
+        uint64_t chunkLen = 0;
+        if (!ParseStrictHexSize(raw.substr(pos, crlf - pos), chunkLen)) {
+            return false;
+        }
         pos = crlf + 2;
         if (chunkLen == 0) {
-            return true;
+            if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') {
+                completeOut = true;
+                return true;
+            }
+            if (raw.find("\r\n\r\n", pos) != std::string_view::npos) {
+                completeOut = true;
+                return true;
+            }
+            return true; // Need trailer terminator
         }
-        if (pos + chunkLen + 2 > raw.size()) return false;
-        decodedOut.append(raw.substr(pos, static_cast<size_t>(chunkLen)));
-        pos += static_cast<size_t>(chunkLen) + 2;
+        if (chunkLen > kMaxTuiHttpBodyBytes || totalDecoded > kMaxTuiHttpBodyBytes - chunkLen) {
+            return false;
+        }
+        const size_t chunkSz = static_cast<size_t>(chunkLen);
+        if (raw.size() - pos < chunkSz + 2u) {
+            return true; // Need more bytes
+        }
+        if (raw[pos + chunkSz] != '\r' || raw[pos + chunkSz + 1] != '\n') {
+            return false;
+        }
+        if (decodedOut) {
+            decodedOut->append(raw.substr(pos, chunkSz));
+        }
+        totalDecoded += chunkSz;
+        pos += chunkSz + 2u;
     }
-    return false;
+    return true;
+}
+
+bool ParseHttpResponseHeaders(std::string_view hdrBlock,
+                              int& statusOut,
+                              int64_t& contentLengthOut,
+                              bool& chunkedOut,
+                              std::string& errOut) {
+    statusOut = 0;
+    contentLengthOut = -1;
+    chunkedOut = false;
+
+    const size_t firstCr = hdrBlock.find("\r\n");
+    const std::string_view statusLine = (firstCr == std::string_view::npos) ? hdrBlock : hdrBlock.substr(0, firstCr);
+    if (statusLine.rfind("HTTP/1.", 0) != 0) {
+        errOut = "Unsupported HTTP response status line";
+        return false;
+    }
+    const size_t sp1 = statusLine.find(' ');
+    if (sp1 == std::string_view::npos || sp1 + 1 >= statusLine.size()) {
+        errOut = "Malformed HTTP status line";
+        return false;
+    }
+    const std::string_view codeSv = statusLine.substr(sp1 + 1);
+    int code = 0;
+    const auto rc = std::from_chars(codeSv.data(), codeSv.data() + codeSv.size(), code);
+    if (rc.ec != std::errc{} || code < 100 || code > 599) {
+        errOut = "Invalid HTTP status code";
+        return false;
+    }
+    if (firstCr == std::string_view::npos) {
+        statusOut = code;
+        return true;
+    }
+    size_t pos = firstCr + 2;
+    while (pos < hdrBlock.size()) {
+        const size_t nextCr = hdrBlock.find("\r\n", pos);
+        const std::string_view line = (nextCr == std::string_view::npos)
+            ? hdrBlock.substr(pos)
+            : hdrBlock.substr(pos, nextCr - pos);
+        pos = (nextCr == std::string_view::npos) ? hdrBlock.size() : (nextCr + 2);
+        if (line.empty()) continue;
+
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string name = LowerAscii(TrimSv(line.substr(0, colon)));
+        const std::string val = TrimSv(line.substr(colon + 1));
+
+        if (name == "transfer-encoding") {
+            size_t tpos = 0;
+            while (tpos < val.size()) {
+                const size_t comma = val.find(',', tpos);
+                const std::string tok = LowerAscii(TrimSv(
+                    comma == std::string::npos ? std::string_view(val).substr(tpos)
+                                               : std::string_view(val).substr(tpos, comma - tpos)));
+                if (tok == "chunked") chunkedOut = true;
+                if (comma == std::string::npos) break;
+                tpos = comma + 1;
+            }
+        } else if (name == "content-length") {
+            uint64_t parsedLen = 0;
+            if (!ParseStrictDecSize(val, parsedLen)) {
+                errOut = "Invalid or oversized Content-Length";
+                return false;
+            }
+            const int64_t signedLen = static_cast<int64_t>(parsedLen);
+            if (contentLengthOut >= 0 && contentLengthOut != signedLen) {
+                errOut = "Conflicting Content-Length headers";
+                return false;
+            }
+            contentLengthOut = signedLen;
+        }
+    }
+    statusOut = code;
+    return true;
 }
 
 bool ParseHttpJson(std::string_view body, Json::Value& out, std::string& errOut) {
@@ -302,6 +464,10 @@ bool ParseHttpBaseUrl(std::string_view url, TuiHttpEndpoint& out, std::string* e
     };
     std::string s = TrimSv(url);
     if (s.empty()) return setErr("Server URL cannot be empty");
+    if (HasControlOrWhitespace(s)) return setErr("Server URL cannot contain whitespace or control characters");
+    if (s.find('?') != std::string::npos || s.find('#') != std::string::npos) {
+        return setErr("Server base URL cannot contain query (?) or fragment (#)");
+    }
 
     bool explicitScheme = false;
     if (const size_t schemePos = s.find("://"); schemePos != std::string::npos) {
@@ -335,10 +501,12 @@ bool ParseHttpBaseUrl(std::string_view url, TuiHttpEndpoint& out, std::string* e
         const std::string rest = authority.substr(closeBr + 1);
         if (!rest.empty()) {
             if (rest.front() != ':' || rest.size() == 1) return setErr("Invalid port after IPv6 host");
-            char* endp = nullptr;
-            const long p = std::strtol(rest.c_str() + 1, &endp, 10);
-            if (*endp != '\0' || p < 1 || p > 65535) return setErr("Invalid HTTP port (expected 1..65535)");
-            port = static_cast<uint16_t>(p);
+            uint16_t parsedPort = 0;
+            const auto rc = std::from_chars(rest.data() + 1, rest.data() + rest.size(), parsedPort);
+            if (rc.ec != std::errc{} || rc.ptr != rest.data() + rest.size() || parsedPort < 1) {
+                return setErr("Invalid HTTP port (expected 1..65535)");
+            }
+            port = parsedPort;
         }
     } else {
         const size_t colonPos = authority.rfind(':');
@@ -346,10 +514,12 @@ bool ParseHttpBaseUrl(std::string_view url, TuiHttpEndpoint& out, std::string* e
             host = authority.substr(0, colonPos);
             const std::string pStr = authority.substr(colonPos + 1);
             if (pStr.empty()) return setErr("Empty port in URL");
-            char* endp = nullptr;
-            const long p = std::strtol(pStr.c_str(), &endp, 10);
-            if (*endp != '\0' || p < 1 || p > 65535) return setErr("Invalid HTTP port (expected 1..65535)");
-            port = static_cast<uint16_t>(p);
+            uint16_t parsedPort = 0;
+            const auto rc = std::from_chars(pStr.data(), pStr.data() + pStr.size(), parsedPort);
+            if (rc.ec != std::errc{} || rc.ptr != pStr.data() + pStr.size() || parsedPort < 1) {
+                return setErr("Invalid HTTP port (expected 1..65535)");
+            }
+            port = parsedPort;
         } else {
             host = authority;
         }
@@ -357,6 +527,9 @@ bool ParseHttpBaseUrl(std::string_view url, TuiHttpEndpoint& out, std::string* e
 
     host = NormalizeConnectHost(host);
     if (host.empty()) return setErr("Missing host in URL");
+    if (HasControlOrWhitespace(host) || HasControlOrWhitespace(basePath)) {
+        return setErr("URL contains invalid characters");
+    }
 
     out.host = host;
     out.port = port;
@@ -371,8 +544,10 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
                                std::string_view jsonBody,
                                int timeoutMs) {
     TuiHttpResponse resp;
-    if (endpoint.host.empty() || endpoint.port == 0) {
-        resp.error = "Invalid HTTP endpoint";
+    if (endpoint.host.empty() || endpoint.port == 0 ||
+        HasControlOrWhitespace(endpoint.host) || HasControlOrWhitespace(endpoint.basePath) ||
+        HasControlChars(endpoint.apiKey) || HasControlOrWhitespace(method) || HasControlOrWhitespace(pathAndQuery)) {
+        resp.error = "Invalid HTTP endpoint or request parameter";
         return resp;
     }
 
@@ -406,11 +581,12 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
     const std::string reqStr = req.str();
     const auto elapsedSend = static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
-    if (!SendAll(sock, reqStr, std::max(50, timeoutMs - elapsedSend), resp.error)) {
+    if (!SendAll(sock, reqStr, timeoutMs - elapsedSend, resp.error)) {
         CloseSock(sock);
         return resp;
     }
 
+    constexpr size_t kMaxHeaderBytes = 64u * 1024u;
     std::string raw;
     raw.reserve(4096);
     char buf[8192];
@@ -418,17 +594,14 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
     int64_t contentLength = -1;
     bool chunked = false;
     bool headersParsed = false;
+    bool completeBody = false;
 
     while (true) {
         const auto elapsed = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
         const int rem = timeoutMs - elapsed;
-        if (rem <= 0) {
-            if (!headersParsed) resp.error = "HTTP response timeout";
-            break;
-        }
-        if (!WaitSockEvent(sock, false, rem)) {
-            if (!headersParsed) resp.error = "HTTP response timeout";
+        if (rem <= 0 || !WaitSockEvent(sock, false, rem)) {
+            if (resp.error.empty()) resp.error = "HTTP response timeout";
             break;
         }
 #ifdef _WIN32
@@ -436,37 +609,53 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
 #else
         const ssize_t nr = ::recv(sock, buf, sizeof(buf), 0);
 #endif
+        auto failRead = [&](std::string msg) {
+            resp.status = 0;
+            resp.body.clear();
+            resp.error = std::move(msg);
+            CloseSock(sock);
+            return resp;
+        };
         if (nr > 0) {
+            if (raw.size() + static_cast<size_t>(nr) > kMaxHeaderBytes + kMaxTuiHttpBodyBytes + 65536u) {
+                return failRead("HTTP response exceeds maximum allowed size");
+            }
             raw.append(buf, static_cast<size_t>(nr));
             if (!headersParsed) {
                 const size_t sep = raw.find("\r\n\r\n");
                 if (sep != std::string::npos) {
+                    if (sep > kMaxHeaderBytes) {
+                        return failRead("HTTP headers too large");
+                    }
                     headersParsed = true;
                     hdrEnd = sep + 4;
-                    const std::string hdrBlock = LowerAscii(std::string_view(raw).substr(0, sep));
-                    const size_t firstCr = raw.find("\r\n");
-                    const std::string statusLine = raw.substr(0, firstCr);
-                    const size_t sp1 = statusLine.find(' ');
-                    if (sp1 != std::string::npos) {
-                        resp.status = std::atoi(statusLine.c_str() + sp1 + 1);
+                    if (!ParseHttpResponseHeaders(std::string_view(raw).substr(0, sep),
+                                                  resp.status, contentLength, chunked, resp.error)) {
+                        resp.status = 0;
+                        resp.body.clear();
+                        CloseSock(sock);
+                        return resp;
                     }
-                    if (hdrBlock.find("transfer-encoding: chunked") != std::string::npos) {
-                        chunked = true;
-                    } else if (const size_t clPos = hdrBlock.find("content-length:"); clPos != std::string::npos) {
-                        contentLength = std::strtoll(hdrBlock.c_str() + clPos + 15, nullptr, 10);
-                    }
+                } else if (raw.size() > kMaxHeaderBytes) {
+                    return failRead("HTTP headers too large");
                 }
             }
             if (headersParsed) {
-                if (!chunked && contentLength >= 0 &&
-                    static_cast<int64_t>(raw.size() - hdrEnd) >= contentLength) {
-                    break;
-                }
-                if (chunked && raw.find("\r\n0\r\n\r\n", hdrEnd) != std::string::npos) {
+                const std::string_view bodyView = std::string_view(raw).substr(hdrEnd);
+                if (chunked) {
+                    if (!TryDecodeChunked(bodyView, nullptr, completeBody)) {
+                        return failRead("Malformed chunked HTTP body");
+                    }
+                    if (completeBody) break;
+                } else if (contentLength >= 0 && bodyView.size() >= static_cast<size_t>(contentLength)) {
+                    completeBody = true;
                     break;
                 }
             }
         } else if (nr == 0) {
+            if (headersParsed && !chunked && contentLength < 0) {
+                completeBody = true;
+            }
             break;
         } else {
             const int err = LastSockError();
@@ -475,7 +664,7 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
 #else
             if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) continue;
 #endif
-            if (!headersParsed) resp.error = "HTTP read failed";
+            if (resp.error.empty()) resp.error = "HTTP read failed";
             break;
         }
     }
@@ -488,12 +677,24 @@ TuiHttpResponse TuiHttpRequest(const TuiHttpEndpoint& endpoint,
 
     const std::string_view bodyView = std::string_view(raw).substr(hdrEnd);
     if (chunked) {
-        if (!DecodeChunked(bodyView, resp.body)) {
-            resp.error = "Malformed chunked HTTP body";
+        bool done = false;
+        if (!TryDecodeChunked(bodyView, &resp.body, done) || !done) {
+            if (resp.error.empty()) resp.error = "Malformed or truncated chunked HTTP body";
             resp.body.clear();
+            resp.status = 0;
         }
-    } else if (contentLength >= 0 && bodyView.size() >= static_cast<size_t>(contentLength)) {
-        resp.body.assign(bodyView.substr(0, static_cast<size_t>(contentLength)));
+    } else if (contentLength >= 0) {
+        if (bodyView.size() < static_cast<size_t>(contentLength)) {
+            if (resp.error.empty()) resp.error = "Truncated HTTP response";
+            resp.body.clear();
+            resp.status = 0;
+        } else {
+            resp.body.assign(bodyView.substr(0, static_cast<size_t>(contentLength)));
+        }
+    } else if (!completeBody) {
+        if (resp.error.empty()) resp.error = "Incomplete HTTP response";
+        resp.body.clear();
+        resp.status = 0;
     } else {
         resp.body.assign(bodyView);
     }
@@ -506,6 +707,7 @@ TuiServerPoller::TuiServerPoller(TuiHttpEndpoint endpoint)
 void TuiServerPoller::ResetSession() noexcept {
     latestSeq_ = 0;
     pollCounter_ = 0;
+    lastUptimeS_ = -1;
     hasLogsBaseline_ = false;
     hasConfig_ = false;
     detectedDFlash2_ = false;
@@ -535,6 +737,15 @@ bool TuiServerPoller::Poll(TuiSnapshot& snap, bool forceConfig, int timeoutMs) {
         return false;
     }
     snap.endpointLabel = FormatAuthorityHost(endpoint_.host) + ":" + std::to_string(endpoint_.port);
+
+    if (lastUptimeS_ >= 0 && snap.uptimeS < lastUptimeS_) {
+        // Target server uptime regressed (restarted): clear stale log ring & re-baseline.
+        snap.logs.clear();
+        snap.speculativeLabel.clear();
+        ResetSession();
+    }
+    lastUptimeS_ = snap.uptimeS;
+
     if (detectedDFlash2_ && snap.speculativeLabel.empty()) {
         snap.speculativeLabel = "DFlash 2";
     }
@@ -552,8 +763,9 @@ bool TuiServerPoller::Poll(TuiSnapshot& snap, bool forceConfig, int timeoutMs) {
             uint64_t nextSeq = latestSeq_;
             if (ParseLogsJson(logRoot, delta, &nextSeq)) {
                 if (hasLogsBaseline_ && delta.empty() && nextSeq < latestSeq_) {
-                    // Server restarted with fresh sequence numbers: reset ring buffer and refetch.
+                    // Fallback: sequence numbers regressed within same uptime second.
                     snap.logs.clear();
+                    snap.speculativeLabel.clear();
                     latestSeq_ = 0;
                     hasLogsBaseline_ = false;
                     detectedDFlash2_ = false;
@@ -561,6 +773,9 @@ bool TuiServerPoller::Poll(TuiSnapshot& snap, bool forceConfig, int timeoutMs) {
                     if (retryResp.status == 200 && ParseHttpJson(retryResp.body, logRoot, logErr)) {
                         ParseLogsJson(logRoot, delta, &nextSeq);
                     }
+                }
+                if (!hasLogsBaseline_) {
+                    snap.logs.clear();
                 }
                 const uint64_t maxExisting = snap.logs.empty() ? 0 : snap.logs.back().seq;
                 for (auto& entry : delta) {

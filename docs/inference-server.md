@@ -77,7 +77,8 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--tui-compact` / `--tui-plain` | false | 以紧凑双行双极头栏或纯 ASCII 无 ANSI 字符模式渲染 TUI 看板（也可在界面内按 `b` 切换紧凑顶栏） |
 | `--tui-seam` | `block` | 对角斜线分界与 Banner 徽章样式：`block`（`▟`/`▛` 通用零接缝方块）、`smooth`（Nerd Font / Powerline ``/`` 平滑斜线）、`tri`（`◢`/`◤`） |
 | `--tui-refresh-ms` | 250 | TUI 遥测轮询周期（50–5000 ms） |
-| `--attach` / `top [URL]` | 空 | 以独立监控客户端附着到运行中的 `AilaServer`（支持 `--api-key` / `AILA_SERVER_API_KEY`、`--view 1..4`、`--demo`、`--dump WxH`） |
+| `--attach` | 空 | 以独立监控客户端附着到运行中的 `AilaServer`（沿用主 CLI `--api-key`、`--tui-compact`、`--tui-plain`、`--tui-seam`、`--tui-refresh-ms`） |
+| `top [URL]` | 子命令 | 独立监控子命令（另支持 `--host`/`--port`、`--view 1..4`、`--demo`、`--dump WxH` 等快捷参数） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
 | `--context` | 4096 | 32–262144 token |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |

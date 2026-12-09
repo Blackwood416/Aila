@@ -12,6 +12,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -92,12 +93,39 @@ aila::server::tui::TuiSeamMode ParseSeamModeOrThrow(std::string_view v) {
     throw std::invalid_argument("Unknown seam mode (expected block, smooth, or tri): " + std::string(v));
 }
 
+uint64_t ParseStrictUnsigned(std::string_view v, uint64_t minVal, uint64_t maxVal, std::string_view flag) {
+    if (v.empty()) throw std::invalid_argument("Empty value for " + std::string(flag));
+    uint64_t out = 0;
+    const auto rc = std::from_chars(v.data(), v.data() + v.size(), out);
+    if (rc.ec != std::errc{} || rc.ptr != v.data() + v.size() || out < minVal || out > maxVal) {
+        throw std::invalid_argument("Invalid " + std::string(flag) + " (expected " + std::to_string(minVal) + ".." + std::to_string(maxVal) + ")");
+    }
+    return out;
+}
+
+void ValidateCliApiKey(std::string_view key, std::string_view source) {
+    if (key.size() > 512) throw std::invalid_argument(std::string(source) + " exceeds 512 bytes");
+    for (unsigned char ch : key) {
+        if (ch < 0x20u || ch == 0x7Fu) {
+            throw std::invalid_argument(std::string(source) + " cannot contain control characters");
+        }
+    }
+}
+
 bool ParseWxH(std::string_view spec, int& cols, int& rows) {
     const size_t x = spec.find('x');
     if (x == std::string_view::npos) return false;
-    const int w = std::atoi(std::string(spec.substr(0, x)).c_str());
-    const int h = std::atoi(std::string(spec.substr(x + 1)).c_str());
-    if (w < 40 || h < 16 || w > 400 || h > 200) return false;
+    const auto wSv = spec.substr(0, x);
+    const auto hSv = spec.substr(x + 1);
+    if (wSv.empty() || hSv.empty()) return false;
+    int w = 0, h = 0;
+    const auto rw = std::from_chars(wSv.data(), wSv.data() + wSv.size(), w);
+    const auto rh = std::from_chars(hSv.data(), hSv.data() + hSv.size(), h);
+    if (rw.ec != std::errc{} || rw.ptr != wSv.data() + wSv.size() ||
+        rh.ec != std::errc{} || rh.ptr != hSv.data() + hSv.size() ||
+        w < 40 || h < 16 || w > 400 || h > 200) {
+        return false;
+    }
     cols = w;
     rows = h;
     return true;
@@ -110,6 +138,7 @@ int RunTopSubcommand(int argc, char** argv) {
     uint16_t port = 8080;
     bool explicitUrl = false;
     if (std::string envKey = ReadEnvOrEmpty("AILA_SERVER_API_KEY"); !envKey.empty()) {
+        ValidateCliApiKey(envKey, "AILA_SERVER_API_KEY");
         tuiOpts.apiKey = std::move(envKey);
     }
 
@@ -149,13 +178,13 @@ int RunTopSubcommand(int argc, char** argv) {
         } else if (name == "--host") {
             host = std::string(nextVal(name));
         } else if (name == "--port") {
-            const long p = std::atol(std::string(nextVal(name)).c_str());
-            if (p < 1 || p > 65535) throw std::invalid_argument("Invalid --port (expected 1..65535)");
-            port = static_cast<uint16_t>(p);
+            port = static_cast<uint16_t>(ParseStrictUnsigned(nextVal(name), 1, 65535, name));
         } else if (name == "--api-key") {
-            tuiOpts.apiKey = std::string(nextVal(name));
+            const auto k = nextVal(name);
+            ValidateCliApiKey(k, "--api-key");
+            tuiOpts.apiKey = std::string(k);
         } else if (name == "--refresh-ms" || name == "--tui-refresh-ms") {
-            tuiOpts.refreshMs = std::clamp(std::atoi(std::string(nextVal(name)).c_str()), 50, 5000);
+            tuiOpts.refreshMs = static_cast<int>(ParseStrictUnsigned(nextVal(name), 50, 5000, name));
         } else if (name == "--view") {
             const auto v = nextVal(name);
             if (v == "1" || v == "overview") tuiOpts.initialTab = aila::server::tui::TuiTab::Overview;
@@ -202,6 +231,15 @@ int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, boo
         stopRequested.store(true);
     });
 
+    struct ServerThreadGuard {
+        std::thread& t;
+        ~ServerThreadGuard() {
+            stopRequested.store(true);
+            aila::server::DefaultServerLog().SetStderrEnabled(true);
+            if (t.joinable()) t.join();
+        }
+    } srvGuard{serverThread};
+
     aila::server::tui::TuiAppOptions tuiOpts;
     tuiOpts.demo = false;
     tuiOpts.serverUrl = aila::server::tui::MakeServerAttachEndpoint(options.host, options.port, options.apiKey).url;
@@ -211,10 +249,10 @@ int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, boo
     tuiOpts.seamMode = ParseSeamModeOrThrow(options.tuiSeam);
     tuiOpts.refreshMs = options.tuiRefreshMs;
     tuiOpts.externalStopRequested = &stopRequested;
-    tuiOpts.stopServerOnQuit = true;
 
     (void)aila::server::tui::RunTuiApp(tuiOpts);
     stopRequested.store(true);
+    aila::server::DefaultServerLog().SetStderrEnabled(true);
     if (serverThread.joinable()) serverThread.join();
 
     if (serverExc) {
@@ -325,6 +363,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             CloseHandle(pi.hThread);
+            if (options.tui) {
+                // Keep parent alive waiting on interactive child so shell ReadLine does not contend for the console.
+                SetConsoleCtrlHandler(nullptr, TRUE);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD childCode = 0;
+                GetExitCodeProcess(pi.hProcess, &childCode);
+                CloseHandle(pi.hProcess);
+                return static_cast<int>(childCode);
+            }
             CloseHandle(pi.hProcess);
             Sleep(100);
         }

@@ -2384,7 +2384,7 @@ std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
         cmd += L" --tui";
         if (tuiCompact) cmd += L" --tui-compact";
         if (tuiPlain) cmd += L" --tui-plain";
-        if (!tuiSeam.empty() && tuiSeam != "block") cmd += L" --tui-seam " + std::wstring(tuiSeam.begin(), tuiSeam.end());
+        if (!tuiSeam.empty() && tuiSeam != "block") cmd += L" --tui-seam " + QuoteWin32CommandLineArg(std::wstring(tuiSeam.begin(), tuiSeam.end()));
         if (tuiRefreshMs != 250) cmd += L" --tui-refresh-ms " + std::to_wstring(tuiRefreshMs);
     }
     return cmd;

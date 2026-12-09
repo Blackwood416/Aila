@@ -231,7 +231,6 @@ struct TuiAppOptions {
     int dumpRows = 36;
     int refreshMs = 250;
     const std::atomic<bool>* externalStopRequested = nullptr;
-    bool stopServerOnQuit = false;
 };
 
 int Utf8DisplayWidth(std::string_view s) noexcept;

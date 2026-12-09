@@ -290,6 +290,18 @@ void TestCliOpenAndRestartHelpers() {
     Expect(cmd.find(L"--port") == std::wstring::npos && cmd.find(L"--host") == std::wstring::npos &&
            cmd.find(L"--model") == std::wstring::npos && cmd.find(L"--open") == std::wstring::npos,
            "Restart command line must omit --port/--host/--model/--open so saved config is authoritative");
+    const std::wstring tuiCmd = BuildRestartCommandLine(
+        LR"(C:\Program Files\Aila\AilaServer.exe)",
+        LR"(C:\Program Files\Aila\aila_runtime\AilaWorker.exe)",
+        LR"(C:\Aila\aila-server.json)",
+        {}, {},
+        true, true, true, 300, "smooth");
+    Expect(tuiCmd.find(L"--tui ") != std::wstring::npos &&
+           tuiCmd.find(L"--tui-compact") != std::wstring::npos &&
+           tuiCmd.find(L"--tui-plain") != std::wstring::npos &&
+           tuiCmd.find(L"--tui-refresh-ms 300") != std::wstring::npos &&
+           tuiCmd.find(L"--tui-seam smooth") != std::wstring::npos,
+           "Restart command line must preserve --tui flags and --tui-seam");
 
     _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"keep_me");
     _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
@@ -326,6 +338,24 @@ void TestCliOpenAndRestartHelpers() {
     for (const auto& arg : args)
         Expect(arg != "--port" && arg != "--host" && arg != "--model" && arg != "--open",
                "Restart argv must omit --port/--host/--model/--open so saved config is authoritative");
+    const auto tuiArgs = BuildRestartArguments(
+        "/opt/Aila/AilaServer",
+        "/opt/Aila/AilaWorker",
+        "/srv/aila/aila-server.json",
+        {}, {},
+        true, true, true, 300, "smooth");
+    auto hasFlag = [&](const std::string& f) {
+        for (const auto& a : tuiArgs) if (a == f) return true;
+        return false;
+    };
+    auto hasTuiPair = [&](const std::string& flag, const std::string& value) {
+        for (size_t i = 0; i + 1 < tuiArgs.size(); ++i)
+            if (tuiArgs[i] == flag && tuiArgs[i + 1] == value) return true;
+        return false;
+    };
+    Expect(hasFlag("--tui") && hasFlag("--tui-compact") && hasFlag("--tui-plain") &&
+           hasTuiPair("--tui-refresh-ms", "300") && hasTuiPair("--tui-seam", "smooth"),
+           "Restart argv must preserve --tui flags and --tui-seam");
 
     _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"keep_me");
     _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
@@ -341,6 +371,18 @@ void TestCliOpenAndRestartHelpers() {
 #endif
     _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"");
     _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
+
+    {
+        ServerOptions mutexOpts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--tui", "--no-webui"}, mutexOpts);
+        bool threw = false;
+        try {
+            ResolveServerStartupOptions(parsed, mutexOpts);
+        } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()).find("--tui") != std::string::npos;
+        }
+        Expect(threw, "--tui + --no-webui must fail validation in ResolveServerStartupOptions");
+    }
 }
 
 void TestCorsAndApiKeyAuth() {

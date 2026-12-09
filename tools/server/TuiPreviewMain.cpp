@@ -2,6 +2,7 @@
 #include "server/TuiHttpClient.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -42,14 +43,27 @@ std::string ReadEnvOrEmpty(const char* name) {
 #endif
 }
 
+bool ParseStrictUnsignedRange(std::string_view v, uint64_t minVal, uint64_t maxVal, uint64_t& out) {
+    if (v.empty()) return false;
+    const auto rc = std::from_chars(v.data(), v.data() + v.size(), out);
+    return rc.ec == std::errc{} && rc.ptr == v.data() + v.size() && out >= minVal && out <= maxVal;
+}
+
+bool HasControlChars(std::string_view s) noexcept {
+    for (unsigned char ch : s) {
+        if (ch < 0x20u || ch == 0x7Fu) return true;
+    }
+    return false;
+}
+
 bool ParseWxH(std::string_view spec, int& cols, int& rows) {
     const size_t x = spec.find('x');
     if (x == std::string_view::npos) return false;
-    const int w = std::atoi(std::string(spec.substr(0, x)).c_str());
-    const int h = std::atoi(std::string(spec.substr(x + 1)).c_str());
-    if (w < 40 || h < 16 || w > 400 || h > 200) return false;
-    cols = w;
-    rows = h;
+    uint64_t w = 0, h = 0;
+    if (!ParseStrictUnsignedRange(spec.substr(0, x), 40, 400, w) ||
+        !ParseStrictUnsignedRange(spec.substr(x + 1), 16, 200, h)) return false;
+    cols = static_cast<int>(w);
+    rows = static_cast<int>(h);
     return true;
 }
 
@@ -60,12 +74,27 @@ int main(int argc, char** argv) {
     opts.demo = true;
     bool explicitDemo = false;
     if (std::string envKey = ReadEnvOrEmpty("AILA_SERVER_API_KEY"); !envKey.empty()) {
+        if (HasControlChars(envKey) || envKey.size() > 512) {
+            std::cerr << "Invalid AILA_SERVER_API_KEY\n";
+            return 2;
+        }
         opts.apiKey = std::move(envKey);
     }
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i] ? argv[i] : "");
+        std::string_view name = arg;
+        std::string_view inlineVal;
+        bool hasInline = false;
+        if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+            if (const size_t eq = arg.find('='); eq != std::string_view::npos) {
+                name = arg.substr(0, eq);
+                inlineVal = arg.substr(eq + 1);
+                hasInline = true;
+            }
+        }
         auto needVal = [&](std::string_view flag) -> std::string_view {
+            if (hasInline) return inlineVal;
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for " << flag << "\n";
                 std::exit(2);
@@ -73,31 +102,41 @@ int main(int argc, char** argv) {
             return argv[++i] ? argv[i] : "";
         };
 
-        if (arg == "--help" || arg == "-h") {
+        if (name == "--help" || name == "-h") {
             PrintUsage();
             return 0;
-        } else if (arg == "--demo") {
+        } else if (name == "--demo") {
             opts.demo = true;
             explicitDemo = true;
-        } else if (arg == "--attach" || arg == "--url") {
-            opts.serverUrl = std::string(needVal(arg));
+        } else if (name == "--attach" || name == "--url") {
+            opts.serverUrl = std::string(needVal(name));
             if (!explicitDemo) opts.demo = false;
-        } else if (arg == "--api-key") {
-            opts.apiKey = std::string(needVal(arg));
-        } else if (arg == "--compact") {
+        } else if (name == "--api-key") {
+            const auto k = needVal(name);
+            if (HasControlChars(k) || k.size() > 512) {
+                std::cerr << "Invalid --api-key\n";
+                return 2;
+            }
+            opts.apiKey = std::string(k);
+        } else if (name == "--compact" || name == "--tui-compact") {
             opts.compactBanner = true;
-        } else if (arg == "--plain") {
+        } else if (name == "--plain" || name == "--tui-plain") {
             opts.plainMode = true;
-        } else if (arg == "--seam" || arg == "--tui-seam") {
-            const auto v = needVal(arg);
+        } else if (name == "--seam" || name == "--tui-seam") {
+            const auto v = needVal(name);
             if (v == "block") opts.seamMode = aila::server::tui::TuiSeamMode::Block;
             else if (v == "smooth" || v == "powerline") opts.seamMode = aila::server::tui::TuiSeamMode::Powerline;
             else if (v == "tri" || v == "triangle") opts.seamMode = aila::server::tui::TuiSeamMode::Triangle;
             else { std::cerr << "Unknown --seam: " << v << "\n"; return 2; }
-        } else if (arg == "--refresh-ms") {
-            opts.refreshMs = std::clamp(std::atoi(std::string(needVal(arg)).c_str()), 50, 5000);
-        } else if (arg == "--scenario") {
-            const auto v = needVal(arg);
+        } else if (name == "--refresh-ms" || name == "--tui-refresh-ms") {
+            uint64_t ms = 0;
+            if (!ParseStrictUnsignedRange(needVal(name), 50, 5000, ms)) {
+                std::cerr << "Invalid --refresh-ms (expected 50..5000)\n";
+                return 2;
+            }
+            opts.refreshMs = static_cast<int>(ms);
+        } else if (name == "--scenario") {
+            const auto v = needVal(name);
             if (v == "generating") opts.demoScenario = aila::server::tui::TuiDemoScenario::Generating;
             else if (v == "prefilling") opts.demoScenario = aila::server::tui::TuiDemoScenario::Prefilling;
             else if (v == "idle") opts.demoScenario = aila::server::tui::TuiDemoScenario::Idle;
@@ -106,8 +145,8 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --scenario: " << v << "\n";
                 return 2;
             }
-        } else if (arg == "--view") {
-            const auto v = needVal(arg);
+        } else if (name == "--view") {
+            const auto v = needVal(name);
             if (v == "1" || v == "overview") opts.initialTab = aila::server::tui::TuiTab::Overview;
             else if (v == "2" || v == "requests") opts.initialTab = aila::server::tui::TuiTab::Requests;
             else if (v == "3" || v == "logs") opts.initialTab = aila::server::tui::TuiTab::Logs;
@@ -116,8 +155,8 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --view: " << v << "\n";
                 return 2;
             }
-        } else if (arg == "--dump") {
-            if (!ParseWxH(needVal(arg), opts.dumpCols, opts.dumpRows)) {
+        } else if (name == "--dump") {
+            if (!ParseWxH(needVal(name), opts.dumpCols, opts.dumpRows)) {
                 std::cerr << "Invalid --dump geometry (expected WxH, e.g. 136x38)\n";
                 return 2;
             }

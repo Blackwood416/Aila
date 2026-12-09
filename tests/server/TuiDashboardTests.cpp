@@ -128,6 +128,38 @@ void TestTelemetryJsonParsing() {
     assert(ParseLogsJson(logs, snap.logs, &latest));
     assert(latest == 12 && snap.logs.size() == 1 && snap.logs[0].numericLevel == 2);
     (void)latest;
+
+    // CSI / control-character sanitization (P1 #1)
+    Json::Value dirty = root;
+    dirty["model"]["id"] = "\x1b[2J\x1b]0;pwn\x07Qwen\r\n4\x1b[31mX";
+    dirty["hardware"]["gpu_name"] = "Arc\x1b[1mA770\tPro\x7f";
+    TuiSnapshot cleanSnap;
+    assert(ParseTelemetryJson(dirty, cleanSnap));
+    for (unsigned char c : cleanSnap.modelId) {
+        assert(c >= 0x20 && c != 0x7f && c != 0x1b);
+    }
+    assert(cleanSnap.modelId.find("[2J") == std::string::npos);
+    assert(cleanSnap.modelId.find("Qwen") != std::string::npos);
+    for (unsigned char c : cleanSnap.gpuName) {
+        assert(c >= 0x20 && c != 0x7f && c != 0x1b);
+    }
+    Json::Value dirtyLogs(Json::objectValue);
+    dirtyLogs["latest_seq"] = 1;
+    Json::Value dirtyEntry(Json::objectValue);
+    dirtyEntry["seq"] = 1;
+    dirtyEntry["timestamp"] = "2026-12-09 19:50:00";
+    dirtyEntry["level"] = "info";
+    dirtyEntry["source"] = "worker\r\n";
+    dirtyEntry["message"] = "\x1b[2Jline1\nline2\x07\x1b[0m";
+    dirtyLogs["entries"].append(dirtyEntry);
+    std::vector<TuiLogEntry> cleanLogs;
+    assert(ParseLogsJson(dirtyLogs, cleanLogs));
+    assert(cleanLogs.size() == 1);
+    for (unsigned char c : cleanLogs[0].message) {
+        assert(c >= 0x20 && c != 0x7f && c != 0x1b);
+    }
+    assert(cleanLogs[0].message.find("[2J") == std::string::npos);
+    assert(cleanLogs[0].message.find("line1") != std::string::npos);
 }
 
 void TestGeometryAcrossViewsAndSizes() {
@@ -140,6 +172,8 @@ void TestGeometryAcrossViewsAndSizes() {
                 st.plainMode = plain;
                 st.compactBanner = compact;
                 st.tick = 7;
+                CheckFrameExactGeometry(snap, st, 40, 16);
+                CheckFrameExactGeometry(snap, st, 80, 19);
                 CheckFrameExactGeometry(snap, st, 80, 24);
                 CheckFrameExactGeometry(snap, st, 120, 36);
                 CheckFrameExactGeometry(snap, st, 136, 38);
@@ -180,6 +214,16 @@ void TestKeyHandling() {
     assert(HandleTuiKey('s', st, &snap) && st.seamMode == TuiSeamMode::Block);
     assert(HandleTuiKey(' ', st, &snap) && st.paused);
     assert(HandleTuiKey('d', st, &snap) && st.demoScenario == TuiDemoScenario::Prefilling);
+    st.confirmRestartPending = true;
+    assert(HandleTuiKey('p', st, &snap) && !st.confirmRestartPending);
+    st.confirmRestartPending = true;
+    assert(HandleTuiKey('b', st, &snap) && !st.confirmRestartPending);
+    st.confirmRestartPending = true;
+    assert(HandleTuiKey(' ', st, &snap) && !st.confirmRestartPending);
+    assert(HandleTuiKey('2', st, &snap) && st.activeTab == TuiTab::Requests);
+    assert(HandleTuiKey('j', st, &snap));
+    assert(HandleTuiKey('k', st, &snap) && st.requestSelectedIndex == 1);
+    assert(HandleTuiKey('k', st, &snap) && st.requestSelectedIndex == 0);
     assert(!HandleTuiKey('q', st, &snap));
 }
 
@@ -201,8 +245,22 @@ void TestUrlParsingAndAttachHelpers() {
     std::string err;
     assert(!ParseHttpBaseUrl("https://127.0.0.1:8080", ep, &err) && !err.empty());
 
+    assert(!ParseHttpBaseUrl("http://127.0.0.1:8080\r\nX: 1", ep, &err));
+    assert(ParseHttpBaseUrl("http://127.0.0.1:8080/prefix", ep, &err) && ep.basePath == "/prefix");
+    assert(!ParseHttpBaseUrl("http://127.0.0.1:8080/bad path", ep, &err));
+    assert(!ParseHttpBaseUrl("http://127.0.0.1:8080?a=1", ep, &err));
+    assert(!ParseHttpBaseUrl("http://127.0.0.1:8080#frag", ep, &err));
+
     const auto built = MakeServerAttachEndpoint("0.0.0.0", 8085, "tok123");
     assert(built.url == "http://127.0.0.1:8085" && built.apiKey == "tok123");
+
+    // CRLF header injection guard in TuiHttpRequest
+    TuiHttpEndpoint badKeyEp = built;
+    badKeyEp.apiKey = "tok\r\nInjected: 1";
+    const auto r1 = TuiHttpRequest(badKeyEp, "GET", "/api/telemetry", {}, 200);
+    assert(r1.status == 0 && !r1.error.empty());
+    const auto r2 = TuiHttpRequest(built, "GET", "/api/telemetry\r\nBad: 1", {}, 200);
+    assert(r2.status == 0 && !r2.error.empty());
 }
 
 void TestLiveLoopbackHttpPoller() {
@@ -239,6 +297,7 @@ void TestLiveLoopbackHttpPoller() {
     std::atomic<bool> stopSrv{false};
     std::atomic<int> seenAuthCount{0};
     std::atomic<bool> updatedLogLevel{false};
+    std::atomic<int64_t> serverUptimeS{42};
     std::thread srvThread([&] {
         while (!stopSrv.load()) {
             sockaddr_in cli{};
@@ -261,9 +320,11 @@ void TestLiveLoopbackHttpPoller() {
                 std::string status = "200 OK";
                 std::string body = "{}";
                 if (req.find("GET /api/telemetry ") == 0) {
-                    body = R"({"timestamp_ms":1765280001000,"uptime_s":42,"model":{"id":"MockQwen","backend":"qwen4exp_nf4","kv_type":"bf16","context_tokens":8192,"max_sessions":4,"host":"127.0.0.1","port":)" + std::to_string(port) + R"(},"state":{"model_state":"generating","phase":"generating","active_requests":1},"speed":{"decode_tok_per_s":111.5,"prefill_tok_per_s":1800.0,"last_ttft_ms":35.0,"total_requests_served":5},"hardware":{"gpu_name":"Intel Arc A770","gpu_load_pct":95.0,"vram_used_bytes":14000000000,"vram_total_bytes":17179869184,"cpu_pct":20.0,"cpu_logical_cores":32,"ram_used_bytes":8000000000,"ram_total_bytes":68719476736},"engine":{"is_moe":true,"experts_vram":7224,"experts_ram":3016,"experts_total":10240,"mtp_enabled":false},"slots":[],"history":{"decode_tps":[110.0,111.5],"prefill_tps":[1800.0]},"recent_requests":[]})";
+                    body = R"({"timestamp_ms":1765280001000,"uptime_s":)" + std::to_string(serverUptimeS.load()) + R"(,"model":{"id":"MockQwen","backend":"qwen4exp_nf4","kv_type":"bf16","context_tokens":8192,"max_sessions":4,"host":"127.0.0.1","port":)" + std::to_string(port) + R"(},"state":{"model_state":"generating","phase":"generating","active_requests":1},"speed":{"decode_tok_per_s":111.5,"prefill_tok_per_s":1800.0,"last_ttft_ms":35.0,"total_requests_served":5},"hardware":{"gpu_name":"Intel Arc A770","gpu_load_pct":95.0,"vram_used_bytes":14000000000,"vram_total_bytes":17179869184,"cpu_pct":20.0,"cpu_logical_cores":32,"ram_used_bytes":8000000000,"ram_total_bytes":68719476736},"engine":{"is_moe":true,"experts_vram":7224,"experts_ram":3016,"experts_total":10240,"mtp_enabled":false},"slots":[],"history":{"decode_tps":[110.0,111.5],"prefill_tps":[1800.0]},"recent_requests":[]})";
                 } else if (req.find("GET /api/logs") == 0) {
-                    if (req.find("since=5") != std::string::npos) {
+                    if (serverUptimeS.load() < 10) {
+                        body = R"({"latest_seq":1,"entries":[{"seq":1,"timestamp":"2026-12-09 21:05:00.000","level":"info","source":"http","message":"Restarted","numeric_level":1}]})";
+                    } else if (req.find("since=5") != std::string::npos) {
                         body = R"({"latest_seq":6,"entries":[{"seq":6,"timestamp":"2026-12-09 21:00:01.000","level":"info","source":"worker:llm","message":"[DFlash2] step=10","numeric_level":1}]})";
                     } else {
                         body = R"({"latest_seq":5,"entries":[{"seq":5,"timestamp":"2026-12-09 21:00:00.000","level":"info","source":"http","message":"Listening","numeric_level":1}]})";
@@ -317,6 +378,11 @@ void TestLiveLoopbackHttpPoller() {
     // Test POST /api/restart
     assert(poller.PostRestart(notice, 1500));
 
+    // Uptime regression resets log session cleanly (P1 #9)
+    serverUptimeS.store(1);
+    assert(poller.Poll(snap, false, 1500));
+    assert(snap.logs.size() == 1 && snap.logs[0].seq == 1 && snap.logs[0].message == "Restarted");
+
     // Cleanly wake & join mock server
     stopSrv.store(true);
     TuiHttpRequest(ep, "GET", "/api/telemetry", {}, 200);
@@ -328,6 +394,89 @@ void TestLiveLoopbackHttpPoller() {
     assert(!snap.connected && !snap.errorMessage.empty());
 }
 
+void TestHttpWireProtocolEdgeCases() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    ::WSAStartup(MAKEWORD(2, 2), &wsa);
+    using SockT = SOCKET;
+    constexpr SockT kBad = INVALID_SOCKET;
+    auto closeFd = [](SockT s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+    using SockT = int;
+    constexpr SockT kBad = -1;
+    auto closeFd = [](SockT s) { if (s >= 0) ::close(s); };
+#endif
+
+    SockT listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(listenFd != kBad);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(listenFd, 16) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+
+    const std::string embeddedPayload = "before\r\n0\r\n\r\nafter";
+    std::ostringstream oss;
+    oss << std::hex << embeddedPayload.size();
+    const std::string embeddedHexLen = oss.str();
+
+    std::vector<std::string> rawResponses = {
+        // 0: empty chunked body
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        // 1: chunk containing literal \r\n0\r\n\r\n + X-Content-Length + multi-space Transfer-Encoding + trailer
+        "HTTP/1.1 200 OK\r\nX-Content-Length: 0\r\nTransfer-Encoding:   CHUNKED\r\nConnection: close\r\n\r\n"
+            + embeddedHexLen + "\r\n" + embeddedPayload + "\r\n0\r\nX-Trailer: done\r\n\r\n",
+        // 2: malformed huge chunk size
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffffffff0\r\nabc\r\n",
+        // 3: truncated Content-Length
+        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+        // 4: conflicting duplicate Content-Length
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    };
+
+    std::thread srv([&] {
+        for (const auto& raw : rawResponses) {
+            sockaddr_in cli{};
+            socklen_t clen = sizeof(cli);
+            SockT cfd = ::accept(listenFd, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cfd == kBad) break;
+            char reqBuf[1024];
+            (void)::recv(cfd, reqBuf, sizeof(reqBuf), 0);
+            ::send(cfd, raw.data(), static_cast<int>(raw.size()), 0);
+            closeFd(cfd);
+        }
+    });
+
+    const auto ep = MakeServerAttachEndpoint("127.0.0.1", port);
+    {
+        const auto r = TuiHttpRequest(ep, "GET", "/case0", {}, 1500);
+        assert(r.error.empty() && r.status == 200 && r.body.empty());
+    }
+    {
+        const auto r = TuiHttpRequest(ep, "GET", "/case1", {}, 1500);
+        assert(r.error.empty() && r.status == 200 && r.body == embeddedPayload);
+    }
+    {
+        const auto r = TuiHttpRequest(ep, "GET", "/case2", {}, 1500);
+        assert(r.status == 0 && !r.error.empty());
+    }
+    {
+        const auto r = TuiHttpRequest(ep, "GET", "/case3", {}, 1500);
+        assert(r.status == 0 && !r.error.empty());
+    }
+    {
+        const auto r = TuiHttpRequest(ep, "GET", "/case4", {}, 1500);
+        assert(r.status == 0 && !r.error.empty());
+    }
+
+    srv.join();
+    closeFd(listenFd);
+}
+
 } // namespace
 
 int main() {
@@ -337,6 +486,7 @@ int main() {
     TestKeyHandling();
     TestUrlParsingAndAttachHelpers();
     TestLiveLoopbackHttpPoller();
+    TestHttpWireProtocolEdgeCases();
     std::cout << "AilaTuiDashboardTests: ALL PASS\n";
     return 0;
 }
