@@ -50,6 +50,15 @@ function(aila_detect_msvc_include_prefix)
     set(probe_prefix "${CMAKE_MATCH_2}")
     string(SHA256 probe_hash "${probe_prefix}")
     file(WRITE "${probe_dir}/prefix.bin" "${probe_prefix}")
+    # CMake 4.x Ninja generator requires CMAKE_CL_SHOWINCLUDES_PREFIX to be valid UTF-8
+    # (non-UTF-8 MBCS bytes such as CP936 cause CMakeFiles/rules.ninja to be omitted).
+    file(READ "${probe_dir}/prefix.bin" probe_hex HEX)
+    string(TOLOWER "${probe_hex}" probe_hex)
+    if(NOT probe_hex MATCHES "^([0-7][0-9a-f]|(c[2-9a-f]|d[0-9a-f])[89ab][0-9a-f]|e[0-9a-f][89ab][0-9a-f][89ab][0-9a-f]|f[0-4][89ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f])*$")
+        message(FATAL_ERROR
+            "MSVC /showIncludes emitted non-UTF-8 bytes (${probe_hex}) under the active console code page. "
+            "Run 'chcp 65001' before manual cmake/ninja commands, or build via tools/server/build.ps1.")
+    endif()
     file(WRITE "${probe_dir}/prefix.sha256" "${probe_hash}\n")
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${probe_prefix}" PARENT_SCOPE)
     set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "${probe_prefix}" PARENT_SCOPE)

@@ -88,6 +88,19 @@ $workerBuildId = if ($workerInfo.PSObject.Properties['buildId'] -and -not [strin
     "aila-$workerVersion-abi1-$workerCommit"
 }
 
+function Get-FileSha256 {
+    param([string]$Path)
+    $digest = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return [BitConverter]::ToString($digest.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $stream.Dispose()
+        $digest.Dispose()
+    }
+}
+
 function Get-LfSha256 {
     param([string]$Path)
     $patchText = [IO.File]::ReadAllText($Path)
@@ -172,7 +185,7 @@ function Assert-ServerDependencies {
         })
         if ($actual.Count -ne 1 -or -not (Test-Path -LiteralPath $artifactPath -PathType Leaf) -or
             $actual[0].sha256 -notmatch '^[0-9a-fA-F]{64}$' -or
-            (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash -ne $actual[0].sha256) {
+            (Get-FileSha256 $artifactPath) -ne $actual[0].sha256.ToLowerInvariant()) {
             throw "Installed dependency changed or is incomplete: $artifactPath"
         }
     }
@@ -233,12 +246,45 @@ New-Item -ItemType Directory -Force -Path (Join-Path $BuildRoot 'logs') | Out-Nu
 function Invoke-ServerBuildCommand {
     param([string]$Program, [string[]]$Arguments, [string]$LogName)
     $log = Join-Path $BuildRoot "logs/$LogName.txt"
+    $errLog = Join-Path $BuildRoot "logs/$LogName.err.txt"
     Write-Host "Running $LogName; log: $log"
-    & $Program @Arguments 2>&1 | Out-File -LiteralPath $log -Encoding utf8
-    $commandExitCode = $LASTEXITCODE
+    # Redirect with cmd.exe under UTF-8 (chcp 65001) rather than PowerShell pipelines:
+    # (1) native stderr (e.g. CMake Warning) must not abort under PS 5.1 Stop preference;
+    # (2) inherited pipe handles from cmake/ninja/mspdbsrv otherwise block EOF or hang;
+    # (3) localized cl.exe /showIncludes output on non-UTF-8 code pages (e.g. CP936)
+    #     breaks CMake Ninja rules.ninja generation and header dependency matching.
+    $formatCmdArgument = {
+        param([string]$Value)
+        if ([string]::IsNullOrEmpty($Value)) { return '""' }
+        if ($Value -match '[\s"&|<>()^%;!,=]') {
+            return '"' + ($Value -replace '"', '\"') + '"'
+        }
+        return $Value
+    }
+    $quotedProgram = & $formatCmdArgument $Program
+    $quotedArguments = ($Arguments | ForEach-Object { & $formatCmdArgument $_ }) -join ' '
+    $redirect = ' > "' + $log + '" 2> "' + $errLog + '"'
+    $cmdLine = '/d /s /c "chcp 65001 >nul && ' + $quotedProgram + ' ' + $quotedArguments + $redirect + '"'
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $env:ComSpec
+    $startInfo.Arguments = $cmdLine
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $process.WaitForExit()
+        $commandExitCode = $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
     if ($commandExitCode -ne 0) {
-        Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Host $_ }
-        throw "$Program failed with exit $commandExitCode; see $log"
+        if (Test-Path -LiteralPath $errLog) {
+            Get-Content -LiteralPath $errLog -Tail 40 | ForEach-Object { Write-Host $_ }
+        }
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 40 | ForEach-Object { Write-Host $_ }
+        }
+        throw "$Program failed with exit $commandExitCode; see $log and $errLog"
     }
 }
 
@@ -249,7 +295,7 @@ function Assert-ServerHeaderDependencies {
         ForEach-Object { if ($_ -match '^(.+\.obj): CXX_COMPILER__\S+$') { $matches[1] } } |
         Select-Object -Unique)
     if ($compileTargets.Count -eq 0) { throw 'Ninja did not report any Server C++ compile targets' }
-    Invoke-ServerBuildCommand $ninja (@('-C', $BuildRoot, '-t', 'deps') + $compileTargets) 'server-header-dependencies'
+    Invoke-ServerBuildCommand $ninja @('-C', $BuildRoot, '-t', 'deps') 'server-header-dependencies'
     $dependencies = @{}
     foreach ($line in (Get-Content -LiteralPath (Join-Path $BuildRoot 'logs/server-header-dependencies.txt'))) {
         if ($line -match '^(.+\.obj): #deps ([0-9]+), deps mtime [0-9]+ \(([^)]+)\)$') {
@@ -266,7 +312,7 @@ function Assert-ServerHeaderDependencies {
     $prefixPath = Join-Path $probeDirectory 'prefix.bin'
     $prefixHash = (Get-Content -LiteralPath (Join-Path $probeDirectory 'prefix.sha256') -Raw).Trim()
     if ($prefixHash -notmatch '^[0-9a-f]{64}$' -or
-        (Get-FileHash -LiteralPath $prefixPath -Algorithm SHA256).Hash -ne $prefixHash) {
+        (Get-FileSha256 $prefixPath) -ne $prefixHash) {
         throw 'The MSVC include-prefix probe fingerprint is missing or inconsistent'
     }
     Write-Host "Verified nonempty Ninja header dependencies for $($compileTargets.Count) C++ objects"
@@ -314,13 +360,13 @@ $manifest = [ordered]@{
         buildId = $workerBuildId
         buildInfo = $workerInfoPath
         executable = $workerExecutable
-        executableSha256 = (Get-FileHash -LiteralPath $workerExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
+        executableSha256 = Get-FileSha256 $workerExecutable
         fakeExecutable = $fakeWorkerExecutable
-        fakeExecutableSha256 = (Get-FileHash -LiteralPath $fakeWorkerExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
+        fakeExecutableSha256 = Get-FileSha256 $fakeWorkerExecutable
     }
     dependencies = [ordered]@{
         lock = Join-Path $DependencyRoot 'dependency-lock.json'
-        lockSha256 = (Get-FileHash -LiteralPath (Join-Path $DependencyRoot 'dependency-lock.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+        lockSha256 = Get-FileSha256 (Join-Path $DependencyRoot 'dependency-lock.json')
         prefix = $prefix
         vcpkgPrefix = $vcpkgPrefix
     }
