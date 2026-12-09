@@ -46,6 +46,12 @@ $env:AILA_VLM_KV_QUANT = '0'
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen4exp_nf4 --model <QWEN38_MODEL_DIR> --context 12288 --prefill-chunk-size 8192 --kv-type auto --sessions 1 --decode-batch-size 1 --port 8080
 ```
 
+启用 DFlash 2 块并行投机解码（`Qwen4-35B-A3B` 推荐配置，默认在线 NF4 量化并自动关闭内置 MTP；Prefill 复用 8192 分块且按滑窗尾部自动裁剪捕获显存至 ≤40.2 MB）：
+
+```powershell
+./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --model <QWEN4_35B_MODEL_DIR> --dflash2-model <QWEN4_DFLASH2_DIR> --context 8192 --port 8080
+```
+
 加载完成后，stdout 输出包含 `event=ready`、端口、模型名、backend、`kv_type`、`context_tokens`、`max_new_tokens`、`modalities`（含 `vision`）、`reasoning_effort_*` 和 Worker epoch 的 JSON（与 `/health` 对齐）；`/health` 与最终 report 也提供相同字段。所有值参数同时支持 `--flag value` 与 `--flag=value` 写法（`--mtp` 亦支持 `--mtp=auto|on|off`）。后端与模型配置不匹配时启动失败，不自动切换。Ctrl+C 停止接入新请求、取消活动请求、关闭 socket，并等待 Worker 退出。也可指定 `--shutdown-file PATH`，由受控启动程序创建该文件触发关闭；`--report PATH` 将最终状态写成 JSON。没有 HTTP 关闭端点。
 
 主要选项：
@@ -71,7 +77,12 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--context` | 4096 | 32–262144 token |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
 | `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（支持 `--mtp` / `--no-mtp` / `--mtp=auto|on|off`，适用于 `qwen4exp_nf4`） |
-| `--mtp-max-context` | 32768 | MTP 追踪的最大上下文长度 |
+| `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–262144） |
+| `--cpu-threads` | `clamp(cores/2,1,8)` | `Qwen4Exp` 冷专家 CPU 线程池上限（1–18） |
+| `--ple-host-ram` / `--no-ple-host-ram` | `off` | 将 `Qwen4Exp` PLE N-gram 表拷入匿名主机内存，消除磁盘缺页抖动 |
+| `--dflash2-model` | 空 | 启用 DFlash 2 外部块并行草稿器目录（支持 `qwen4exp_nf4` 与 `qwen35_*`，仅纯文本 greedy 请求走多 token 窗口；sampling/penalties/vision 自动透明回退单 token 解码；启用时与内置 `--mtp` 严格互斥，自动将 MTP 显存置零） |
+| `--dflash2-quant` | `nf4` | DFlash 2 草稿器权重精度：`nf4`/`q2`（默认在线 NF4，省 ~360–725 MB 显存）、`bf16`、`q1`、`q3` |
+| `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` | `off` | 将 DFlash 2 选择器码本（约 242.5 MB）保留在显存而非主机 mmap（默认关闭） |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
 | `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |

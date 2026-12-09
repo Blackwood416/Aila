@@ -18,6 +18,7 @@
 
 - **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
 - **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
+- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Uses online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, confidence-gated adaptive 2/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
 - **🌐 Isolated HTTP/SSE Server (`AilaServer.exe`) & Obsidian Monitor WebUI** — Pure MSVC C++17 Drogon server (zero GPU/oneAPI DLL linkage) communicating with `aila_runtime/AilaWorker.exe` over Win32 named pipes (IPC v2). Includes OpenAI-compatible `/v1/chat/completions` (SSE streaming, reasoning budget, tool calling, LCP prefix session reuse, continuous decode batching), multimodal `/v1/audio/*` & `/v1/vision/detections`, and a lightweight offline **Obsidian WebUI** with a dedicated **Monitor** dashboard (`GET /api/telemetry`: 1 Hz host-side DXGI/PDH GPU load, VRAM, CPU, RAM, Disk I/O, live decode/prefill sparklines, MoE residency hex-grid, per-slot context gauges, and request history—zero `backdrop-filter` or GPU compositor overhead).
 - **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
 - **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
@@ -60,6 +61,7 @@
 | **Qwen4-35B-A3B BNB NF4** | 8K Prefill (`7,627 tok`, `chunk=8192`) | **2,503 tok/s** | `3.05 s`, XMX MoE + ESIMD XMX QSA + GDN XMX |
 | **Qwen4-35B-A3B BNB NF4** | Decode B1 (`Q8 LM Head`) | **75.2 tok/s** | Native L0 Replay + HC W8A16 |
 | **Qwen4-35B-A3B BNB NF4** | Decode MTP `T=2` (`Q8 LM Head`, default 8T/500µs) | **88.1 tok/s** | `code` (~32% CPU load); `70.6 tok/s` on `zh` |
+| **Qwen4-35B-A3B BNB NF4** | Decode **DFlash 2** (`--dflash2-model`, NF4 default, greedy) | **126.9 tok/s** | `code` `1.82×` / `math` `123.5 tok/s` (`1.90×`) / `qa` `95.6 tok/s` (`1.35×`); `PP=8192` `2,138 tok/s` (Linux A770) |
 | **Qwen4-35B-A3B BNB NF4** | 262K Sparse QSA + INT8 Streamed KV (`--mtp --sample`) | **72.5 tok/s** | Lossless speculative rejection sampling on native L0 |
 | **Qwen3.8-Flash-Next BNB NF4** | 8K Prefill (`7,764 tok`, `chunk=8192`) | **678.2 tok/s** | `11.45 s` (48L, 512E, 62 GB experts) |
 | **Qwen3.8-Flash-Next BNB NF4** | Decode B1 / MTP `T=2` | **28.4 / 30.4 tok/s** | 2-tier GPU `AdaptiveCache` + large-page `HostArena` |
@@ -116,6 +118,9 @@ Aila-v0.4.0-win64/
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --kv-type auto --mtp --ple-host-ram --open
 
+# Qwen4-35B-A3B with DFlash 2 block-parallel speculative decoding (online NF4 default, text-only greedy; auto-disables built-in MTP)
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --context 8192 --open
+
 # Lower CPU thermal load (limit cold-expert CPU pool to 6 threads; default is clamp(cores/2, 1, 8))
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --mtp --ple-host-ram --cpu-threads 6
 
@@ -140,6 +145,9 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 # Qwen4-35B-A3B / Qwen3.8-Flash-Next with 262K auto INT8 KV, MTP & PLE host-RAM offload
 .\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 -s 262144 --kv-type auto --mtp --ple-host-ram
 
+# Qwen4-35B-A3B with DFlash 2 speculative decoding (online NF4 default, greedy)
+.\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --greedy
+
 # Benchmark prefill & decode throughput
 .\aila_runtime\Aila.exe -m .\models\Qwen3.5-4B-BNB-NF4-with-vision -s 4096 --bench --bench-pp 2048 --bench-tg 1024
 
@@ -153,6 +161,7 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
 - `--kv-type auto|bf16|int8` — Auto selects INT8 KV + streaming above 64K on `Qwen4Exp`.
 - `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
+- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy; sampling/vision transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
 

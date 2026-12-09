@@ -21,3 +21,14 @@ ONEAPI_DEVICE_SELECTOR=level_zero:1 build-dg2/Aila \
 ```
 
 The Linux expert arena uses SYCL host allocations by default. The optional explicit 2 MiB huge-page allocator uses Linux hugetlb and needs a reserved pool. Leave the PLE table file-backed on machines with limited RAM.
+
+To enable opt-in **DFlash 2** block-parallel speculative decoding on greedy text-only workloads (defaults to online `nf4` quantization and host-mmap codebooks, strictly disables built-in MTP so `MTP = 0.0 MB`, and aligns prefill chunking to `8192` with sliding-window tail capture):
+
+```bash
+ONEAPI_DEVICE_SELECTOR=level_zero:1 build-dg2/Aila \
+    --model /path/to/Qwen4-35B-A3B-BNB-NF4 \
+    --dflash2-model /path/to/Qwen4-35B-A3B-Dflash2 \
+    --max-seq 8192 --greedy
+```
+
+See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) for full `Qwen4Exp` architecture, memory accounting, and A770 benchmark details.

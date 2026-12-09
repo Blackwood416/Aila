@@ -1,6 +1,6 @@
-# Qwen3.8-Flash-Next (`qwen4_exp`) on Intel Arc A770 — Architecture & Handoff
+# Qwen4Exp (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`) on Intel Arc A770 — Architecture & Performance Reference
 
-> **Status:** Post-Round-17 Architecture Reference (262K Native L0 + Device-Routed MoE + HC W8A16 + Native L0 PLE/MTP-Draft + Compact XMX MoE / ESIMD XMX QSA & GDN Prefill).
+> **Status:** Post-Round-18 Architecture Reference (262K Native L0 + Device-Routed MoE + HC W8A16 + Native L0 PLE/MTP-Draft + Compact XMX MoE / ESIMD XMX QSA & GDN Prefill + **DFlash 2 Block-Parallel Speculative Decoding**).
 > `docs/plans/` intermediate logs and the legacy `Qwen4ExpExpertCache` / `Qwen4ExpLayerStage` / `Qwen4ExpLayerMajor` / `L0HostImport` / `Qwen4ExpTokenGraph*` / `Qwen4ExpWholeTokenGraph` modules have been retired.
 > Environment variable reference: [`docs/Environment_Variables.md`](Environment_Variables.md).
 
@@ -194,6 +194,7 @@ The following decode and experimental subsystems are actively maintained and cov
 - **Adaptive Resident Decode (`RunResidentDecode`)**: Single-token and small-window decode over `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena`, backed by Aurex ESIMD decode operators, fused router + shared gate (`moe_front_fused`), pending MLP residual deferral into the next layer's HC RMSNorm, and dynamic hotset swaps.
 - **Single-Queue Native Level Zero Per-Layer Decode Replay (`Qwen4ExpL0Decode`, `AILA_Q4E_L0_DECODE=1`)**: Pre-records closed Level Zero Regular Command Lists per layer (`sync_slots_cl`, `embed_cl`, `layer_cl`, `acc_cl`, `head_cl`) on `actx.ze_compute_queue()` with `GraphControl` indirect replay, device-routed resident MoE experts inside `layer_cl[L]`, and per-layer `ev_route` host-CPU cold-expert overlap across both dense (`<= 2051`) and sparse QSA (`> 2051`) context, BF16/INT8 KV, direct/streamed KV, and `rows=1..4`.
 - **Multi-Token Prediction (`Qwen4ExpMtpDraft`, `Qwen4ExpMtpRuntime`)**: Speculative draft head (`mtp.layers.0`) with a self-contained 64-slot GPU expert LRU cache and multi-row verification alignment (`AILA_Q4E_MTP_DRAFT`).
+- **DFlash 2 Block-Parallel Speculative Decoding (`DFlash2DraftModel`, `DFlash2Runtime`, `DFlash2L0Ops`)**: Opt-in external 5-layer parallel block drafter (`--dflash2-model`, `B=8` causal `sw=2048` for `Qwen4-35B-A3B`; `B=16` bidirectional for `Qwen3.5-4B`) with online `Q2/nf4` quantization (`151.4 MB` VRAM + `242.5 MB` host codebooks), monolithic L0 Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, Copy Engine async GDN/PLE capture, confidence-gated adaptive 2/4-row verify chunking, 8192-aligned prefill with sliding-window tail capture, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`).
 - **CPU Heterogeneous Cold Expert Execution (`Qwen4ExpExpertExecutor`, `Qwen4ExpCpuExpertOps`)**: Bounded TBB/AVX2 worker executing cold experts directly from `Qwen4ExpHostArena` in parallel with GPU hotset execution (`StartArenaCold*`, `RunGraphColdPacket`, `StartArenaVerifyRows`).
 - **Kernel Variants (`src/ops/MoeExpertXmx.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
 
@@ -222,3 +223,34 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 # Full 3-point Prefill Scoreboard (2K / 5K / 8K)
 pwsh -NoProfile -File tools/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk 8192
 ```
+
+---
+
+## 6. DFlash 2 Block-Parallel Speculative Decoding (Round 18, A770 Verified)
+
+For greedy text-only generation (CLI `--dflash2-model` and `AilaServer --dflash2-model`), `DFlash2Runtime` replaces built-in `T=2` MTP with an external 5-layer parallel block drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, `B=8`, causal, `sliding_window=2048`, 5 target tap layers, low-rank `CandidateSelector` with `rank=256, top_k=16`):
+
+- **Online NF4 (`Q2/nf4`, default) + Host Codebooks**: Quantizes 5-layer backbone + `fc` to standard NF4 (`gs=64`, compact BF16 absmax scales) at load time while keeping `conv` / `selector` / norms in BF16 and codebooks in host mmap (`151.4 MB` draft weights + `82.1 MB` runtime scratch + `10.0 MB` session KV, saving `359.8 MB` VRAM vs `Q0/bf16`). Strictly disables built-in MTP (`MTP = 0.0 MB`, freeing `545 MB` VRAM -> **`7,224` GPU-resident experts** vs `7,124` under MTP).
+- **Monolithic Native L0 Drafter Graph (`DFlash2DraftModel::TryRunDraftAndSelectL0`, `DFlash2L0Ops`)**:
+  - Fuses `Add+RMSNorm`, parallel `q/k/v` NF4 GEMV, parallel `q/k` RoPE, fast `append_gemv_bf16_l0` for `conv.kernel_proj` / `selector_hidden_proj`, **single-pass 7/8-row ESIMD W8A16 LM Head** (`DFlash2LmHeadW8A16EsimdKernel`, halving 508.6 MB LM-head HBM reads), and **zero-barrier subgroup-16 Split-K FlashDecoding** (`K_SPLITS=16`, `1.02 MB` shared scratch, `0` workgroup barriers) into one persistent Level Zero command list.
+  - Cuts total Draft + LM Head + Top-K + Selector latency from `11.57 ms/step` to **`4.52–4.94 ms/step`** at short context and **`6.25 ms/step`** at `ctx=2048..8192` (down from `18.65 ms/step`).
+- **Async Copy Capture, Deferred Swap Throttling, Adaptive Verify Chunking & 8K Prefill Alignment**:
+  - Overlaps 60 MB GDN/PLE checkpoint capture on the dedicated L0 Copy Engine with Drafter compute; pre-caches `[B-1]` MASK embeddings on device (only 4 KB anchor H2D per step).
+  - Defers adaptive MoE swaps past verify chunks and throttles via `AILA_DFLASH2_SWAP_INTERVAL=32`.
+  - Uses free Top-K logit margins (`top1 - top2`) to shrink uncertain verify chunks from `4 -> 2` rows (`AILA_DFLASH2_ADAPTIVE_CHUNK=1`, default `m0=2.0, m1=1.5`), avoiding wasted cold CPU expert misses on low-EAL prompts.
+  - Aligns `PrefillQwen4Exp` with `AILA_Q35_PREFILL_CHUNK=8192` and caps `dflash2_capture_` (`aux_row_offset`) to the trailing `sliding_window + block_size` (`2056` rows = `40.2 MB` transient peak even on 8K single-chunk prefill).
+- **Server Safety**: Text-only greedy requests automatically use windowed `ForwardWindow` (up to 8 tokens/step); sampling, penalties, thinking budget, and vision requests transparently fall back to standard single-token decode while keeping `DFlash2` context synchronized.
+
+### A770 16 GB Linux Measured Scoreboard (`Qwen4-35B-A3B BNB NF4`, Greedy, No-Think)
+
+| Workload | Normal | MTP (`T=2`) | DFlash 2 NF4 (Default) | Speedup vs Normal | Notes |
+|---|---:|---:|---:|---:|---|
+| `Code` E2E (`128 tok`, len=33) | `69.9 tok/s` | — | **`126.9 tok/s`** | **`1.82×`** | `EAL=5.08`, `draft=4.75 ms/step` |
+| `Math` E2E (`128 tok`, len=58) | `65.0 tok/s` | — | **`123.5 tok/s`** | **`1.90×`** | `EAL=5.52`, `draft=4.94 ms/step`, 100% exact |
+| `QA` E2E (`128 tok`, len=28) | `70.8 tok/s` | — | **`95.6 tok/s`** | **`1.35×`** | `EAL=3.02`, `draft=4.52 ms/step` |
+| CLI 45-tok Code (`128 tok`) | `~69.3 tok/s` | `~85.3 tok/s` | **`117.8 tok/s`** | **`1.70×`** | `1.38×` vs MTP (`BF16` drafter: `116.0 tok/s`) |
+| `AilaServer` HTTP (`128 tok`, warm) | — | — | **`~112+ tok/s`** | — | `2192.7 ms` total HTTP incl. 45-tok prefill |
+| `PP=512` Prefill | `555.3 tok/s` (`922 ms`) | `527.1 tok/s` (`971 ms`) | **`533.5 tok/s` (`960 ms`)** | `-3.9%` | Faster than MTP (`-12 ms`) |
+| `PP=2048` Prefill / `tg16` | `1241.8` / `59.1 tok/s` | `1196.6` / `56.8 tok/s` | **`1177.8` / `111.4 tok/s`** | `-5.1%` / **`1.88×`** | `draft=6.25 ms/step` at `ctx=2048` |
+| `PP=4096` Prefill / `tg16` | `1907.6` / `54.6 tok/s` | — | **`1839.7` / `100.6 tok/s`** | `-3.6%` / **`1.84×`** | Single-chunk prefill + `2056`-row tail cap |
+| `PP=8192` Prefill / `tg16` | `2264.5` / `54.0 tok/s` | — | **`2138.0` / `87.9 tok/s`** | `-5.6%` / **`1.63×`** | `draft=6.26 ms/step`, `40.2 MB` peak aux tmp |

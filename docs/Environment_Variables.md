@@ -279,7 +279,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_Q4E_EXPERT_CACHE_MB` | int | `0` (auto) | GPU expert slot pool budget. Auto = device memory minus static weights, session KV/recurrent state for `max_seq_len`, and `AILA_Q4E_VRAM_RESERVE_MB` (floored at 1024 MB). |
-| `AILA_Q4E_VRAM_RESERVE_MB` | int | `1400` | Headroom kept free by the auto cache size for runtime buffers, scratchpad, and display (~1.2–1.4 GB free VRAM at peak 8K prefill). |
+| `AILA_Q4E_VRAM_RESERVE_MB` | int | `1400` (DFlash 2 auto: `1790`/`2090` NF4, `2150`/`2450` BF16) | Headroom kept free by the auto cache size for runtime buffers, scratchpad, and display (~1.2–1.4 GB free VRAM at peak 8K prefill). When `AILA_DFLASH2_MODEL` is set and `AILA_Q4E_VRAM_RESERVE_MB` is unset, CLI/Server raise this automatically to account for DFlash 2 weights + scratch. |
 | `AILA_Q4E_SKIP_VISION` | bool | `false` | Skip indexing and loading `model.visual.*` weights on Qwen4Exp models (~230 MB VRAM saved for text-only serving). |
 | `AILA_Q4E_MAX_GPU_SLOTS` | int | `3456` (non-MTP + Q8 head) / `3360` (non-MTP + BF16 head) / `3072` (MTP) | Upper bound on resident GPU expert slots (`num_gpu_slots = min(max_gpu_slots, floor(expert_cache_bytes / 2534400) - 2 * staging_slots)`). |
 | `AILA_Q4E_HOST_ARENA_PINNED` | bool | `0` (Windows) / `1` (Linux) | Allocate `Qwen4ExpHostArena` via pinned host USM (`1`) instead of large pages (`0`: Windows `MEM_LARGE_PAGES` or Linux `MAP_HUGETLB` 2 MiB huge pages). |
@@ -329,7 +329,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_ADAPTIVE_SWAP_MIN_POS` | int | `48` | Minimum sequence position before online decode expert swaps begin. |
 | `AILA_Q4E_ADAPTIVE_SWAP_DECAY` | bool | `1` | Multiply `Qwen4ExpAdaptiveCache` routing usage counters by `0.50` at end-of-prefill and `0.85` after each swap interval. |
 | `AILA_Q4E_VERIFY_LINEAR_REUSE` | int | `3` | Multi-row NF4 weight-reuse level for Qwen4Exp verification windows (`0` = off / per-row weight reads, `>0` = enable 2..4-row weight reuse). |
-| `AILA_Q4E_SERVER_MTP` | bool | `0` | Enable speculative MTP draft/verify runtime on `LoadedModel::LoadQwen4ExpNf4` (also enabled when `AILA_Q4E_MTP_DRAFT=1`). |
+| `AILA_Q4E_SERVER_MTP` | bool | `0` | Enable speculative MTP draft/verify runtime on `LoadedModel::LoadQwen4ExpNf4` (also enabled when `AILA_Q4E_MTP_DRAFT=1`). Strictly disabled whenever `AILA_DFLASH2_MODEL` is set (`MTP = 0.0 MB`). |
 | `AILA_Q4E_MTP_WIDTH` | int | `2` | Maximum MTP speculative window width (`2..4`). |
 | `AILA_Q4E_MTP_MARGIN_TH1` | float | `-1` (off) | Draft step-1 top-2 logit margin threshold (`> 0` to enable). If `margin1 < threshold`, the window stops drafting at `width = 2` instead of advancing to `d = 2`. |
 | `AILA_Q4E_MTP_MARGIN_TH2` | float | `-1` (off) | Draft step-2 top-2 logit margin threshold (`> 0` to enable). If `margin2 < threshold`, a `width = 4` window stops drafting at `width = 3`. |
@@ -338,6 +338,27 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_MTP_MAX_CONTEXT` | int | `262144` | Maximum sequence context length tracked by `Qwen4ExpMtpRuntime` before gracefully falling back to standard T1 decode. Above `16384` tokens, the draft layer automatically uses 16K-token streamed KV (matching INT8/BF16 target precision) + 2-block ring `indexer_k_tail_only` (~32.6 MB VRAM at 262K INT8). |
 | `AILA_Q4E_CPU_COMPLETION_SINGLE_PASS` | bool | `true` | Fuse CPU cold-expert `gate_up`, inline `h` quantization, and completion-ordered `down` tiles into a single `CpuTilePool::ParallelFor` pass per layer. |
 | `AILA_Q4E_DECODE_STRIDE_SNAPSHOT` | bool | `false` | Capture periodic `AILA_Q4E_PREFILL_STEP` recurrent snapshots during unforced single-token decode steps (off by default to avoid 64-token D2H stalls and preserve prompt checkpoints). |
+
+---
+
+## DFlash 2 Speculative Decoding (`AILA_DFLASH2_*`)
+
+Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) for architecture and A770 benchmark details.
+
+> **Mutual Exclusion with Built-In MTP**: Whenever `AILA_DFLASH2_MODEL` is non-empty, built-in `Qwen4Exp` MTP (`AILA_Q4E_MTP_DRAFT` / `AILA_Q4E_SERVER_MTP`) is strictly disabled in both VRAM admission (`MTP = 0.0 MB`) and runtime loading so DFlash 2 owns the speculative VRAM budget.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables opt-in DFlash 2 speculative decoding on text-only greedy requests (sampling, penalties, thinking budget, and vision requests automatically fall back to standard single-token decode). CLI/Server flag: `--dflash2-model <path>`. |
+| `AILA_DFLASH2_QUANT` | string | `"nf4"` | Online drafter weight quantization mode: `nf4`/`q2` (default — 5-layer backbone + `fc` quantized to NF4 `gs=64` with compact BF16 absmax scales; `conv`/`selector`/norms stay BF16, saving `359.8 MB` on Qwen4 and `725.2 MB` on Qwen3.5), `bf16`/`q0` (full BF16), `q1` (NF4 backbone only), `q3` (NF4 all linear including conv/selector). CLI/Server flag: `--dflash2-quant <mode>`. |
+| `AILA_DFLASH2_GPU_CODEBOOKS` | bool | `0` | Keep DFlash 2 predecessor/successor selector codebooks (`~242.5 MB`) in GPU VRAM (`1`) instead of host mmap (`0`, default). CLI/Server flag: `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks`. |
+| `AILA_DFLASH2_L0_DRAFT` | bool | `1` | Run the entire 5-layer Draft + single-pass 7/8-row ESIMD W8A16 LM Head + Row Top-K + Selector hidden projection inside one persistent native Level Zero Command List (`1`, default) vs. eager SYCL (`0`, debug/parity fallback). |
+| `AILA_DFLASH2_L0_COPY_CAPTURE` | bool | `1` | Capture `Qwen4Exp` GDN + PLE rollback checkpoints asynchronously on the dedicated Level Zero Copy Engine overlapped with Drafter compute (`1`, default). |
+| `AILA_DFLASH2_SWAP_INTERVAL` | int | `32` | Minimum sequence-position interval (tokens) between deferred `Qwen4Exp` adaptive MoE hot-expert swaps during DFlash 2 decoding (`0` disables swaps while DFlash 2 is active). |
+| `AILA_DFLASH2_ADAPTIVE_CHUNK` | int | `1` | Confidence-gated adaptive verification chunk width on `Qwen4Exp` (`1` = dynamically shrink uncertain verify chunks from `4 -> 2` rows using Top-K logit margins; `0` = fixed 4-row chunks). |
+| `AILA_DFLASH2_CHUNK2_M0` | float | `2.0` | Primary Top-1/Top-2 draft logit margin threshold for shrinking a verification chunk to `2` rows when `margin[off] < M0`. |
+| `AILA_DFLASH2_CHUNK2_M1` | float | `1.5` | Secondary draft logit margin threshold: shrinks to `2` rows when `margin[off] < 2 * M0` and `margin[off + 1] < M1`. |
+| `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins (`[DF2Margin]`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |

@@ -116,7 +116,7 @@ Artifacts produced in `build-refactor-server/`:
 ### Model Backends
 - `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
-- `Qwen4ExpBnb4Backend`: Qwen3.8-Flash-Next (48-layer Hybrid: 36 Gated DeltaNet + 12 Query-Sparse Attention, 512 routed NF4 experts top-8 + 1 shared expert, 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency). See `docs/Qwen38FlashNext_A770_Handoff.md`.
+- `Qwen4ExpBnb4Backend`: Qwen3.8-Flash-Next (48-layer Hybrid: 36 Gated DeltaNet + 12 Query-Sparse Attention, 512 routed NF4 experts top-8 + 1 shared expert, 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`). See `docs/Qwen4Exp_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
 - `Gemma4VisionEncoder` / `YOLO26`: Vision tower and object detection modules.
 
@@ -224,7 +224,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - Do not add new `tests/models/*Probe.hpp` or `*Acceptance.hpp` files included into `Qwen4ExpToleranceTests.cpp`. Add unit/operator tests to the canonical test binary for that subsystem.
    - Do not commit one-off `.py` or `.ps1` campaign wrappers into `perf/qwen4exp/`. Temporary scripts, CSVs, and logs belong exclusively in gitignored `tmp/`.
 5. **Single-Source Documentation (`docs/`)**:
-   - `docs/Qwen38FlashNext_A770_Handoff.md` is the **single authoritative architecture and performance reference** for `Qwen4Exp`.
+   - `docs/Qwen4Exp_A770.md` is the **single authoritative architecture and performance reference** for `Qwen4Exp`.
    - `docs/Environment_Variables.md` is the **single authoritative registry** of active environment variables.
    - Do not create chronological session diaries, process plans, or JSON result dumps in `docs/plans/`. Update the authoritative reference in place when architecture or scoreboard numbers change.
 6. **Environment Variable Precedence Discipline**:
