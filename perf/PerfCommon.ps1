@@ -356,12 +356,42 @@ function Get-AilaBoundedDiagnosticText {
     return $trimmed.Substring(0, $MaxLength) + "... <truncated $omitted characters>"
 }
 
+function Resolve-AilaVsVarsAllBat {
+    $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($programFilesX86)) {
+        $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $installPaths = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            foreach ($installPath in $installPaths) {
+                if (-not [string]::IsNullOrWhiteSpace($installPath)) {
+                    $candidates.Add((Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvarsall.bat'))
+                }
+            }
+        }
+    }
+    foreach ($fallback in @(
+        'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvarsall.bat',
+        'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat',
+        'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat',
+        'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat'
+    )) {
+        $candidates.Add($fallback)
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
 function Import-AilaBatchEnvironment {
     param([Parameter(Mandatory = $true)][string[]]$Scripts)
 
-    $vsDevCmd = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat'
-    if (-not (Test-Path -LiteralPath $vsDevCmd)) {
-        throw "Visual Studio environment script not found: $vsDevCmd"
+    $vsDevCmd = Resolve-AilaVsVarsAllBat
+    if (-not $vsDevCmd -or -not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
+        throw 'Visual Studio vcvarsall.bat not found via vswhere.exe or standard VS 18/2022 paths.'
     }
 
     $calls = New-Object System.Collections.Generic.List[string]
