@@ -32,11 +32,45 @@ foreach ($directory in @('', 'logs', 'downloads', 'sources', 'prefix', 'patches'
 function Invoke-DependencyCommand {
     param([string]$Program, [string[]]$Arguments, [string]$LogName)
     $log = Join-Path $DependencyRoot "logs/$LogName.txt"
+    $errLog = Join-Path $DependencyRoot "logs/$LogName.err.txt"
     Write-Host "Running $LogName; log: $log"
-    & $Program @Arguments 2>&1 | Out-File -LiteralPath $log -Encoding utf8
-    if ($LASTEXITCODE -ne 0) {
-        Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Host $_ }
-        throw "$Program failed with exit $LASTEXITCODE; see $log"
+    # Redirect with cmd.exe rather than PowerShell pipelines or Start-Process handles:
+    # (1) native stderr must not abort under $ErrorActionPreference = 'Stop';
+    # (2) inherited pipe handles from cmake/ninja grandchildren otherwise block EOF.
+    # cmd.exe tokenizes the command line itself, so every argument that could be
+    # reinterpreted (whitespace, quotes, or cmd metacharacters) must be quoted.
+    $formatCmdArgument = {
+        param([string]$Value)
+        if ([string]::IsNullOrEmpty($Value)) { return '""' }
+        if ($Value -match '[\s"&|<>()^%;!,=]') {
+            return '"' + ($Value -replace '"', '\"') + '"'
+        }
+        return $Value
+    }
+    $quotedProgram = & $formatCmdArgument $Program
+    $quotedArguments = ($Arguments | ForEach-Object { & $formatCmdArgument $_ }) -join ' '
+    $redirect = ' > "' + $log + '" 2> "' + $errLog + '"'
+    $cmdLine = '/d /s /c "' + $quotedProgram + ' ' + $quotedArguments + $redirect + '"'
+    # Start-Process -Wait also waits for descendant processes, so long-lived helpers
+    # such as mspdbsrv.exe (spawned by cl.exe) can keep it blocked for minutes.
+    # Wait only for the cmd.exe instance that performs the file redirection.
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $env:ComSpec
+    $startInfo.Arguments = $cmdLine
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
+    if ($exitCode -ne 0) {
+        if (Test-Path -LiteralPath $errLog) {
+            Get-Content -LiteralPath $errLog -Tail 40 | ForEach-Object { Write-Host $_ }
+        }
+        throw "$Program failed with exit $exitCode; see $log and $errLog"
     }
 }
 
@@ -63,10 +97,30 @@ function Install-DependencyPatch {
         Invoke-DependencyCommand 'git.exe' @('-C', $sourcePath, 'init',
             '--initial-branch=codex/server-dependency') "init-$SourceName-patch-root"
     }
-    & git.exe -C $sourcePath apply --reverse --check $canonicalPatch 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Invoke-DependencyCommand 'git.exe' @('-C', $sourcePath, 'apply', '--check',
-            $canonicalPatch) "check-$Name-patch"
+    # PS 5.1 + Stop preference: a failing native command writes stderr, which would
+    # terminate the script before we can inspect $LASTEXITCODE. Run it with Continue.
+    $savedErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git.exe -C $sourcePath apply --reverse --check $canonicalPatch 2>$null | Out-Null
+        $reverseCheckExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorActionPreference
+    }
+    if ($reverseCheckExitCode -ne 0) {
+        # Freshly extracted sources can be momentarily unreadable right after tar.exe
+        # releases them; retry the dry-run instead of failing the whole dependency step.
+        $checkSucceeded = $false
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            if ($attempt -gt 1) { Start-Sleep -Seconds 2 }
+            try {
+                Invoke-DependencyCommand 'git.exe' @('-C', $sourcePath, 'apply', '--check',
+                    $canonicalPatch) "check-$Name-patch"
+                $checkSucceeded = $true
+                break
+            } catch { Write-Host "  patch check attempt $attempt failed: $($_.Exception.Message.Split([Environment]::NewLine)[0])" }
+        }
+        if (-not $checkSucceeded) { throw "Patch $Name does not apply to $SourceName after 5 attempts" }
         Invoke-DependencyCommand 'git.exe' @('-C', $sourcePath, 'apply',
             $canonicalPatch) "apply-$Name-patch"
     }
