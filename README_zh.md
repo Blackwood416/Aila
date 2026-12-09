@@ -201,6 +201,18 @@ pwsh -NoProfile -File tools/package-release.ps1
 
 ---
 
+## 🤝 贡献者看板
+
+感谢所有向 **Aila** 提交并成功合并 PR 的贡献者：
+
+| 贡献者 | 已合并 PR | 主要贡献 |
+| :--- | :---: | :--- |
+| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | 维护者 ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3)) | 项目发起人与核心维护者（SYCL/Aurex 推理后端、DFlash 2、`AilaServer`、发行构建体系） |
+| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **5** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18)) | Linux Intel Arc 移植（`Qwen4Exp`、原生 Linux `AilaServer` 与 `AilaWorker`）、批量 PLE 预取（`process_madvise`）、服务端死锁修复 |
+| <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **5** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22)) | Windows 构建与服务端工具链修复（`dependencies.ps1` PS 5.1 stderr/死锁修复、`vswhere` 自动发现、32 位 CMake `ze_loader.dll` 兼容、`--prefill-chunk-size` 传递、构建文档） |
+
+---
+
 ## 🙏 致谢与许可
 
 - **[Aurex](https://github.com/Blackwood416/Aurex)** — ESIMD XMX（`dpasw`）算子库与原生 Level Zero 解码图运行时

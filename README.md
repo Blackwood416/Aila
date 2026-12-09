@@ -203,6 +203,18 @@ pwsh -NoProfile -File tools/package-release.ps1
 
 ---
 
+## 🤝 Contributors
+
+Thanks to everyone whose pull requests have been merged into **Aila**:
+
+| Contributor | Merged PRs | Key Contributions |
+| :--- | :---: | :--- |
+| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, release engineering) |
+| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **5** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock fix |
+| <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **5** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22)) | Windows build & server tooling fixes (PS 5.1 stderr/hang fix in `dependencies.ps1`, `vswhere` discovery, 32-bit CMake `ze_loader.dll`, `--prefill-chunk-size` propagation, build docs) |
+
+---
+
 ## 🙏 Credits & License
 
 - **[Aurex](https://github.com/Blackwood416/Aurex)** — ESIMD XMX (`dpasw`) compute kernels & native Level Zero Decode Graph runtime
