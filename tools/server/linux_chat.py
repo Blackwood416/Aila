@@ -61,6 +61,12 @@ def check_calls(calls, req):
 class ChatHandler(BaseHTTPRequestHandler):
     timeout = 30
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+
     def send_json(self, status, data):
         body = json.dumps(data).encode()
         self.send_response(status)
@@ -101,6 +107,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                     return self.error(400, f"{key} must be a positive integer within the context window")
             if req.get("stop") or req.get("response_format") not in (None, {"type": "text"}):
                 return self.error(400, "Custom stop sequences and structured output are unsupported")
+            if req.get("logprobs"):
+                return self.error(400, "Log probabilities are unsupported")
             tools = req.get("tools", [])
             if not isinstance(tools, list) or any(
                 not isinstance(t, dict) or t.get("type") != "function"
