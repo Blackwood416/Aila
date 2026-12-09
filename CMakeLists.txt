@@ -428,6 +428,8 @@ include_directories(${PROJECT_SOURCE_DIR}/src/bench)
 include_directories(${PROJECT_SOURCE_DIR}/src/lora)
 include_directories(${PROJECT_SOURCE_DIR}/src)
 include_directories(${PROJECT_SOURCE_DIR}/third_party/dr_libs)
+# stb_image：非 Windows 平台的视觉图像解码（PNG/JPEG/BMP/WebP）
+include_directories(${PROJECT_SOURCE_DIR}/third_party/stb)
 include_directories(${PROJECT_SOURCE_DIR}/src/templates/jinja)
 
 # Optional Level Zero SDK support for device-polled host USM. The Context API
