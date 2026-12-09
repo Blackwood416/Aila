@@ -1,6 +1,11 @@
 #include "server/ServerLog.hpp"
 
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <chrono>
+#include <ctime>
+#endif
 #include <json/json.h>
 #include <trantor/utils/Logger.h>
 
@@ -23,6 +28,19 @@ std::string LowerAscii(std::string_view value) {
 }
 
 std::string FormatLocalTimestamp() {
+#ifndef _WIN32
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count() % 1000;
+    std::tm local{};
+    localtime_r(&seconds, &local);
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                  local.tm_hour, local.tm_min, local.tm_sec, static_cast<int>(millis));
+    return std::string(buf);
+#else
     SYSTEMTIME st{};
     GetLocalTime(&st);
     char buf[32];
@@ -35,6 +53,7 @@ std::string FormatLocalTimestamp() {
                   static_cast<unsigned>(st.wSecond),
                   static_cast<unsigned>(st.wMilliseconds));
     return std::string(buf);
+#endif
 }
 
 std::string SanitizeLogText(std::string_view raw) {

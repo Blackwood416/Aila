@@ -1,6 +1,11 @@
 #include "runtime/ChildEnvironment.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cwctype>
+extern char** environ;
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -43,12 +48,22 @@ bool starts_with_case_insensitively(const std::wstring& value, std::wstring_view
         prefix.size() > static_cast<size_t>(INT_MAX)) {
         return false;
     }
+#ifdef _WIN32
     return CompareStringOrdinal(
                value.data(),
                static_cast<int>(prefix.size()),
                prefix.data(),
                static_cast<int>(prefix.size()),
                TRUE) == CSTR_EQUAL;
+#else
+    for (size_t index = 0; index < prefix.size(); ++index) {
+        if (std::towupper(static_cast<wint_t>(value[index])) !=
+            std::towupper(static_cast<wint_t>(prefix[index]))) {
+            return false;
+        }
+    }
+    return true;
+#endif
 }
 
 std::set<std::wstring, CaseInsensitiveLess> parse_passthrough_names(
@@ -81,6 +96,7 @@ std::set<std::wstring, CaseInsensitiveLess> parse_passthrough_names(
     return names;
 }
 
+#ifdef _WIN32
 struct EnvironmentStringsDeleter {
     void operator()(wchar_t* strings) const noexcept {
         if (strings != nullptr) {
@@ -90,6 +106,7 @@ struct EnvironmentStringsDeleter {
 };
 
 using EnvironmentStrings = std::unique_ptr<wchar_t, EnvironmentStringsDeleter>;
+#endif
 
 bool is_hidden_drive_name(const std::wstring& name) {
     return name.size() == 3 && name[0] == L'=' &&
@@ -127,6 +144,15 @@ fs::path absolute_normalized(const fs::path& path) {
 bool CaseInsensitiveLess::operator()(
     const std::wstring& left,
     const std::wstring& right) const noexcept {
+#ifndef _WIN32
+    const size_t shared = (std::min)(left.size(), right.size());
+    for (size_t index = 0; index < shared; ++index) {
+        const wint_t a = std::towupper(static_cast<wint_t>(left[index]));
+        const wint_t b = std::towupper(static_cast<wint_t>(right[index]));
+        if (a != b) return a < b;
+    }
+    return left.size() < right.size();
+#else
     if (left.size() <= static_cast<size_t>(INT_MAX) &&
         right.size() <= static_cast<size_t>(INT_MAX)) {
         const int result = CompareStringOrdinal(
@@ -151,6 +177,7 @@ bool CaseInsensitiveLess::operator()(
         }
     }
     return left.size() < right.size();
+#endif
 }
 
 EnvironmentMap parse_environment_block(const std::vector<wchar_t>& block) {
@@ -194,6 +221,18 @@ EnvironmentMap parse_environment_block(const std::vector<wchar_t>& block) {
 }
 
 EnvironmentMap current_environment() {
+#ifndef _WIN32
+    EnvironmentMap result;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        const std::string item(*entry);
+        const size_t separator = item.find('=');
+        if (separator == std::string::npos || separator == 0) continue;
+        const std::string name = item.substr(0, separator);
+        const std::string value = item.substr(separator + 1);
+        result.insert_or_assign(fs::path(name).wstring(), fs::path(value).wstring());
+    }
+    return result;
+#else
     EnvironmentStrings strings(GetEnvironmentStringsW());
     if (!strings) {
         throw std::system_error(
@@ -213,9 +252,13 @@ EnvironmentMap current_environment() {
         block.push_back(L'\0');
     }
     return parse_environment_block(block);
+#endif
 }
 
 fs::path system_root_directory() {
+#ifndef _WIN32
+    return fs::path("/");
+#else
     std::vector<wchar_t> buffer(MAX_PATH);
     for (;;) {
         const UINT copied = GetWindowsDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
@@ -233,6 +276,7 @@ fs::path system_root_directory() {
         }
         buffer.resize(static_cast<size_t>(copied) + 1);
     }
+#endif
 }
 
 bool is_scrubbed_runtime_variable(const std::wstring& name) noexcept {

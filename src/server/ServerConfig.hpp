@@ -198,11 +198,22 @@ bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, Confi
 bool TryApplyValueCliFlag(std::string_view name, std::string_view value,
                           ServerOptions& options, ConfigPresence& cliProvided);
 std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port);
+#ifdef _WIN32
 std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      const std::filesystem::path& workerExecutable,
                                      const std::filesystem::path& configFile,
                                      const std::filesystem::path& shutdownFile = {},
                                      const std::filesystem::path& reportFile = {});
 std::vector<wchar_t> CaptureEnvironmentBlock();
+#else
+// argv for re-executing the server after a restart request.
+std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exePath,
+                                               const std::filesystem::path& workerExecutable,
+                                               const std::filesystem::path& configFile,
+                                               const std::filesystem::path& shutdownFile = {},
+                                               const std::filesystem::path& reportFile = {});
+// "NAME=value" entries of the process environment at startup.
+std::vector<std::string> CaptureEnvironmentBlock();
+#endif
 
 } // namespace aila::server

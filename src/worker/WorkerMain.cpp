@@ -1,4 +1,6 @@
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "aila_api.h"
 #include "ipc/IpcProtocol.hpp"
@@ -29,6 +31,7 @@
 #error "AilaWorker requires the deterministic AILA_BUILD_ID compile definition"
 #endif
 
+#ifdef _WIN32
 namespace {
 
 namespace fs = std::filesystem;
@@ -517,3 +520,104 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
 }
+
+#else // POSIX: only the v2 inference protocol is available.
+
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+int parse_fd(const char* value) {
+    if (value == nullptr || *value == '\0' || *value == '-') {
+        throw std::runtime_error("missing or invalid inherited descriptor value");
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0' || parsed < 3 ||
+        parsed > (std::numeric_limits<int>::max)()) {
+        throw std::runtime_error("invalid inherited descriptor value");
+    }
+    const int fd = static_cast<int>(parsed);
+    if (fcntl(fd, F_GETFD) < 0) {
+        throw std::runtime_error("inherited descriptor is not valid in the worker process");
+    }
+    // Do not leak the protocol descriptors into anything the runtime spawns.
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+struct Descriptors {
+    int command_read = -1;
+    int response_write = -1;
+    int event_write = -1;
+};
+
+Descriptors parse_arguments(int argc, char** argv) {
+    if (argc != 8 || argv == nullptr || argv[1] == nullptr) {
+        throw std::runtime_error("invalid worker command line");
+    }
+    if (std::string_view(argv[1]) == "--ffi-worker") {
+        throw std::runtime_error("the v1 --ffi-worker protocol is not available on this platform");
+    }
+    if (std::string_view(argv[1]) != "--ffi-worker-v2") {
+        throw std::runtime_error("invalid worker command line");
+    }
+    Descriptors fds;
+    for (int index = 2; index < argc; index += 2) {
+        const std::string_view option(argv[index]);
+        int* target = nullptr;
+        if (option == "--command-read-handle") target = &fds.command_read;
+        else if (option == "--response-write-handle") target = &fds.response_write;
+        else if (option == "--event-write-handle") target = &fds.event_write;
+        else throw std::runtime_error("unknown worker option");
+        if (*target >= 0) throw std::runtime_error("duplicate worker descriptor option");
+        *target = parse_fd(argv[index + 1]);
+    }
+    if (fds.command_read < 0 || fds.response_write < 0 || fds.event_write < 0) {
+        throw std::runtime_error("worker did not receive all protocol descriptors");
+    }
+    if (fds.command_read == fds.response_write || fds.command_read == fds.event_write ||
+        fds.response_write == fds.event_write) {
+        throw std::runtime_error("worker protocol descriptors must be distinct");
+    }
+    return fds;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+    aila::env::configure_sycl_runtime_defaults();
+    if (aila::env::disable_persistent_sycl_cache()) {
+        std::fprintf(
+            stderr,
+            "[Aila] SYCL_CACHE_PERSISTENT was inherited enabled; forcing 0 "
+            "(known runtime crash; set AILA_KEEP_SYCL_CACHE_PERSISTENT=1 to keep)\n");
+    }
+    try {
+        const Descriptors fds = parse_arguments(argc, argv);
+        const fs::path executable = fs::read_symlink("/proc/self/exe").lexically_normal();
+        aila::ipc::v2::Hello hello;
+        hello.buildId = AILA_BUILD_ID;
+        hello.executable = executable.string();
+        hello.runtimeDirectory = executable.parent_path().string();
+        hello.currentDirectory = fs::current_path().lexically_normal().string();
+        const char* path = std::getenv("PATH");
+        hello.path = path ? path : "";
+        return aila::worker::RunInferenceWorker(fds.command_read, fds.response_write, fds.event_write,
+                                                 std::move(hello),
+                                                 aila::worker::MakeSharedInferenceModelFactory());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[AilaWorker] %s\n", error.what());
+        return 2;
+    } catch (...) {
+        return 2;
+    }
+}
+
+#endif // _WIN32

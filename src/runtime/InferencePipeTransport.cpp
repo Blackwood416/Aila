@@ -410,12 +410,419 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
 }
 } // namespace aila::runtime
 
-#else
+#else // POSIX
+
+#include "runtime/ChildEnvironment.hpp"
+#include "runtime/RuntimeDirectory.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <condition_variable>
+#include <csignal>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
 namespace aila::runtime {
+namespace {
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+std::string errno_text(const char* operation, int code) {
+    return std::string(operation) + " failed with errno " + std::to_string(code) + ": " + std::strerror(code);
+}
+
+class Fd {
+public:
+    Fd() = default;
+    explicit Fd(int value) : value_(value) {}
+    ~Fd() { Reset(); }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : value_(other.Release()) {}
+    Fd& operator=(Fd&& other) noexcept { if (this != &other) Reset(other.Release()); return *this; }
+    int Get() const noexcept { return value_; }
+    explicit operator bool() const noexcept { return value_ >= 0; }
+    int Release() noexcept { const int result = value_; value_ = -1; return result; }
+    void Reset(int value = -1) noexcept { if (value_ >= 0) ::close(value_); value_ = value; }
+private:
+    int value_ = -1;
+};
+
+void make_pipe(Fd& read, Fd& write) {
+    int fds[2] = {-1, -1};
+    if (::pipe2(fds, O_CLOEXEC) != 0) throw std::runtime_error(errno_text("pipe2", errno));
+    read.Reset(fds[0]);
+    write.Reset(fds[1]);
+#ifdef F_SETPIPE_SZ
+    (void)::fcntl(fds[1], F_SETPIPE_SZ, 256 * 1024);
+#endif
+}
+
+void set_nonblocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+        throw std::runtime_error(errno_text("fcntl(O_NONBLOCK)", errno));
+}
+
+// Move a child-side descriptor above the fixed target range so dup2 to 3..5
+// never aliases another descriptor and always clears FD_CLOEXEC.
+Fd lift(Fd& fd) {
+    const int lifted = ::fcntl(fd.Get(), F_DUPFD_CLOEXEC, 64);
+    if (lifted < 0) throw std::runtime_error(errno_text("fcntl(F_DUPFD_CLOEXEC)", errno));
+    fd.Reset();
+    return Fd(lifted);
+}
+
+struct LaunchPaths {
+    fs::path runtime;
+    fs::path worker;
+};
+
+LaunchPaths validate_paths(const fs::path& runtime, const fs::path& executable) {
+    std::error_code error;
+    LaunchPaths result;
+    result.runtime = fs::canonical(fs::absolute(runtime), error);
+    if (error || !fs::is_directory(result.runtime))
+        throw std::runtime_error("Runtime directory must be an existing directory");
+    result.worker = fs::canonical(fs::absolute(executable), error);
+    if (error) throw std::runtime_error("Worker executable does not exist: " + executable.string());
+    struct stat info {};
+    if (::stat(result.worker.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        throw std::runtime_error("Worker is not an ordinary file");
+    if (::access(result.worker.c_str(), X_OK) != 0)
+        throw std::runtime_error("Worker is not executable: " + result.worker.string());
+    if (result.worker.parent_path() != result.runtime)
+        throw std::runtime_error("Worker must reside directly in the isolated runtime directory");
+    return result;
+}
+
+// Inherit the host environment (the oneAPI runtime needs LD_LIBRARY_PATH,
+// ONEAPI_DEVICE_SELECTOR and friends) minus GPU instrumentation overrides,
+// mirroring ChildEnvironment's Windows scrub list and passthrough variable.
+std::vector<std::string> isolated_environment(std::string& path) {
+    std::vector<std::string> passthrough;
+    if (const char* configured = std::getenv("AILA_WORKER_ENV_PASSTHROUGH")) {
+        std::string_view value(configured);
+        while (!value.empty()) {
+            const size_t separator = value.find_first_of(";:");
+            std::string_view name = value.substr(0, separator);
+            while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.remove_prefix(1);
+            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
+            if (!name.empty()) passthrough.emplace_back(name);
+            if (separator == std::string_view::npos) break;
+            value.remove_prefix(separator + 1);
+        }
+    }
+    std::vector<std::string> result;
+    bool hasPath = false;
+    for (char** entry = environ; entry && *entry; ++entry) {
+        const std::string_view item(*entry);
+        const size_t separator = item.find('=');
+        if (separator == std::string_view::npos || separator == 0) continue;
+        const std::string name(item.substr(0, separator));
+        const std::wstring wideName(name.begin(), name.end());
+        if (is_scrubbed_runtime_variable(wideName) &&
+            std::find(passthrough.begin(), passthrough.end(), name) == passthrough.end()) {
+            continue;
+        }
+        if (name == "PATH") {
+            hasPath = true;
+            path = std::string(item.substr(separator + 1));
+        }
+        result.emplace_back(item);
+    }
+    if (!hasPath) {
+        path = "/usr/local/bin:/usr/bin:/bin";
+        result.push_back("PATH=" + path);
+    }
+    return result;
+}
+
+class PipeTransport final : public InferenceTransport {
+public:
+    Fd commandWrite;
+    Fd responseRead;
+    Fd eventRead;
+    pid_t pid = -1;
+
+    ~PipeTransport() override {
+        Stop(true);
+        std::string ignored;
+        (void)Reap(2000ms, ignored);
+    }
+
+    bool ReadResponse(ipc::Frame& frame, std::string& error) override {
+        const bool first = firstResponse;
+        const bool result = Read(responseRead.Get(), wire::Channel::Response, first, frame, error);
+        firstResponse = false;
+        return result;
+    }
+
+    bool ReadEvent(ipc::Frame& frame, std::string& error) override {
+        return Read(eventRead.Get(), wire::Channel::Event, false, frame, error);
+    }
+
+    bool WriteCommand(const ipc::Frame& frame, std::string& error) override {
+        wire::Limits limits;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (stopped) { error = "Inference pipe is closed"; return false; }
+            limits = limits_;
+        }
+        std::vector<std::byte> bytes;
+        wire::ValidationError validation;
+        if (!wire::encode_frame(frame, bytes, validation, wire::frame_bounds(wire::Channel::Command, limits))) {
+            error = validation.message;
+            return false;
+        }
+        std::lock_guard<std::mutex> writer(writeMutex);
+        size_t offset = 0;
+        while (offset < bytes.size()) {
+            if (IsStopped()) { error = "Inference pipe is closed"; return false; }
+            const ssize_t written = ::write(commandWrite.Get(), bytes.data() + offset, bytes.size() - offset);
+            if (written > 0) { offset += static_cast<size_t>(written); continue; }
+            if (written < 0 && errno == EINTR) continue;
+            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd descriptor{commandWrite.Get(), POLLOUT, 0};
+                (void)::poll(&descriptor, 1, 10);
+                continue;
+            }
+            error = written < 0 ? errno_text("write(command pipe)", errno) : "write(command pipe) wrote nothing";
+            return false;
+        }
+        return true;
+    }
+
+    void SetLimits(const wire::Limits& limits) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        limits_ = limits;
+    }
+
+    void Stop(bool force) noexcept override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopped = true;
+        }
+        changed.notify_all();
+        if (force) {
+            std::lock_guard<std::mutex> lock(processMutex);
+            if (pid > 0 && !reaped) {
+                (void)::kill(pid, SIGKILL);
+                const auto deadline = std::chrono::steady_clock::now() + 250ms;
+                for (;;) {
+                    const pid_t result = ::waitpid(pid, &status, WNOHANG);
+                    if (result == pid || (result < 0 && errno != EINTR)) {
+                        reaped = true;
+                        break;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) break;
+                    std::this_thread::sleep_for(5ms);
+                }
+            }
+        }
+    }
+
+    bool WaitForExit(std::chrono::milliseconds timeout, std::string& error) override {
+        if (!Reap(timeout, error)) return false;
+        std::lock_guard<std::mutex> lock(processMutex);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            error = WIFSIGNALED(status)
+                ? "Worker terminated by signal " + std::to_string(WTERMSIG(status))
+                : "Worker exit code " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool IsStopped() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return stopped;
+    }
+
+    bool Reap(std::chrono::milliseconds timeout, std::string& error) {
+        const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, 0ms);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(processMutex);
+                if (pid <= 0 || reaped) return true;
+                const pid_t result = ::waitpid(pid, &status, WNOHANG);
+                if (result == pid) { reaped = true; return true; }
+                if (result < 0 && errno != EINTR) {
+                    error = errno_text("waitpid", errno);
+                    reaped = true;
+                    return false;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                error = "Worker process exit timed out";
+                return false;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+    }
+
+    bool ReadAvailable(int fd, std::byte* destination, size_t count, std::string& error) {
+        size_t offset = 0;
+        while (offset != count) {
+            if (IsStopped()) { error = "Inference pipe is closed"; return false; }
+            const ssize_t received = ::read(fd, destination + offset, count - offset);
+            if (received > 0) { offset += static_cast<size_t>(received); continue; }
+            if (received == 0) { error = "read failed: unexpected end of pipe"; return false; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd descriptor{fd, POLLIN, 0};
+                (void)::poll(&descriptor, 1, 10);
+                continue;
+            }
+            error = errno_text("read(inference pipe)", errno);
+            return false;
+        }
+        return true;
+    }
+
+    bool Read(int fd, wire::Channel channel, bool bootstrap, ipc::Frame& frame, std::string& error) {
+        std::array<std::byte, 8> prefix{};
+        if (!ReadAvailable(fd, prefix.data(), prefix.size(), error)) return false;
+        wire::FrameBounds bounds;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            bounds = bootstrap ? wire::bootstrap_bounds() : wire::frame_bounds(channel, limits_);
+        }
+        wire::FrameSizes sizes;
+        wire::ValidationError validation;
+        if (!wire::inspect_prefix(prefix.data(), prefix.size(), sizes, validation, bounds)) {
+            throw InferenceClientError(ClientErrorCode::ProtocolError, validation.message, validation.code);
+        }
+        std::vector<std::byte> bytes(sizes.totalBytes);
+        std::copy(prefix.begin(), prefix.end(), bytes.begin());
+        if (!ReadAvailable(fd, bytes.data() + prefix.size(), bytes.size() - prefix.size(), error)) return false;
+        if (!wire::decode_frame(bytes, frame, validation, bounds)) {
+            throw InferenceClientError(validation.code == wire::ErrorCode::UnsupportedProtocol
+                    ? ClientErrorCode::RemoteError : ClientErrorCode::ProtocolError,
+                validation.message, validation.code);
+        }
+        return true;
+    }
+
+    std::mutex mutex;
+    std::mutex writeMutex;
+    std::mutex processMutex;
+    std::condition_variable changed;
+    wire::Limits limits_;
+    bool stopped = false;
+    bool firstResponse = true;
+    bool reaped = false;
+    int status = 0;
+};
+
+class SpawnActions {
+public:
+    SpawnActions() {
+        if (posix_spawn_file_actions_init(&value) != 0) throw std::runtime_error("posix_spawn_file_actions_init failed");
+    }
+    ~SpawnActions() { posix_spawn_file_actions_destroy(&value); }
+    posix_spawn_file_actions_t value;
+};
+
+class SpawnAttributes {
+public:
+    SpawnAttributes() {
+        if (posix_spawnattr_init(&value) != 0) throw std::runtime_error("posix_spawnattr_init failed");
+    }
+    ~SpawnAttributes() { posix_spawnattr_destroy(&value); }
+    posix_spawnattr_t value;
+};
+
+} // namespace
+
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
-    const std::filesystem::path&, const std::filesystem::path&,
-    const std::string&, ExpectedInferenceIdentity&) {
-    throw std::runtime_error("Isolated inference Worker launch requires Windows");
+    const fs::path& runtimeDirectory, const fs::path& workerExecutable,
+    const std::string& buildId, ExpectedInferenceIdentity& expected) {
+    const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
+    const auto validated = validate_paths(runtimeDirectory, selectedWorker);
+    std::string path;
+    const std::vector<std::string> environment = isolated_environment(path);
+    std::vector<char*> envp;
+    envp.reserve(environment.size() + 1);
+    for (const auto& entry : environment) envp.push_back(const_cast<char*>(entry.c_str()));
+    envp.push_back(nullptr);
+
+    auto transport = std::make_shared<PipeTransport>();
+    Fd commandRead, responseWrite, eventWrite;
+    make_pipe(commandRead, transport->commandWrite);
+    make_pipe(transport->responseRead, responseWrite);
+    make_pipe(transport->eventRead, eventWrite);
+    set_nonblocking(transport->commandWrite.Get());
+    set_nonblocking(transport->responseRead.Get());
+    set_nonblocking(transport->eventRead.Get());
+    commandRead = lift(commandRead);
+    responseWrite = lift(responseWrite);
+    eventWrite = lift(eventWrite);
+
+    constexpr int kCommandFd = 3, kResponseFd = 4, kEventFd = 5;
+    SpawnActions actions;
+    if (posix_spawn_file_actions_adddup2(&actions.value, commandRead.Get(), kCommandFd) != 0 ||
+        posix_spawn_file_actions_adddup2(&actions.value, responseWrite.Get(), kResponseFd) != 0 ||
+        posix_spawn_file_actions_adddup2(&actions.value, eventWrite.Get(), kEventFd) != 0 ||
+        posix_spawn_file_actions_addchdir_np(&actions.value, validated.runtime.c_str()) != 0) {
+        throw std::runtime_error("posix_spawn file actions failed");
+    }
+    // Reset signal handling the server installed (SIGPIPE ignore, signal
+    // masks) so the Worker starts with a default disposition.
+    SpawnAttributes attributes;
+    sigset_t defaults, empty;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGTERM);
+    sigemptyset(&empty);
+    posix_spawnattr_setsigdefault(&attributes.value, &defaults);
+    posix_spawnattr_setsigmask(&attributes.value, &empty);
+    // Own process group: a terminal Ctrl+C reaches the server, which shuts
+    // the Worker down through the protocol instead of killing it mid-request.
+    posix_spawnattr_setpgroup(&attributes.value, 0);
+    posix_spawnattr_setflags(&attributes.value,
+        POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP);
+
+    const std::string worker = validated.worker.string();
+    std::vector<std::string> arguments{
+        worker, "--ffi-worker-v2",
+        "--command-read-handle", std::to_string(kCommandFd),
+        "--response-write-handle", std::to_string(kResponseFd),
+        "--event-write-handle", std::to_string(kEventFd)};
+    std::vector<char*> argv;
+    for (auto& argument : arguments) argv.push_back(argument.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    const int spawned = posix_spawn(&pid, worker.c_str(), &actions.value, &attributes.value, argv.data(), envp.data());
+    if (spawned != 0) throw std::runtime_error(errno_text("posix_spawn(AilaWorker)", spawned));
+    transport->pid = pid;
+    commandRead.Reset();
+    responseWrite.Reset();
+    eventWrite.Reset();
+
+    expected.buildId = buildId;
+    expected.executable = worker;
+    expected.runtimeDirectory = expected.currentDirectory = validated.runtime.string();
+    expected.path = path;
+    return transport;
 }
-}
+} // namespace aila::runtime
+
 #endif

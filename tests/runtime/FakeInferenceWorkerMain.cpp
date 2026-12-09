@@ -1,8 +1,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <Windows.h>
 #include <timeapi.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "worker/InferenceWorkerMain.hpp"
 #include "core/ExecutionTrace.hpp"
@@ -58,6 +64,7 @@ bool FixtureLogsEnabled() {
     return enabled;
 }
 
+#ifdef _WIN32
 std::string Utf8(const std::wstring& value) {
     if (value.empty()) return {};
     if (value.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
@@ -144,6 +151,57 @@ void ParseArguments(int argc, wchar_t** argv, Handles& handles) {
         throw std::runtime_error("Missing protocol pipe");
 }
 
+#else
+fs::path ModulePath() {
+    return fs::read_symlink("/proc/self/exe").lexically_normal();
+}
+
+struct Handles {
+    int command = -1;
+    int response = -1;
+    int event = -1;
+    Handles() = default;
+    Handles(const Handles&) = delete;
+    Handles& operator=(const Handles&) = delete;
+    ~Handles() {
+        if (command >= 0) ::close(command);
+        if (response >= 0) ::close(response);
+        if (event >= 0) ::close(event);
+    }
+};
+
+void ParseArguments(int argc, char** argv, Handles& handles) {
+    if (argc != 8 || !argv || !argv[1] || std::string_view(argv[1]) != "--ffi-worker-v2")
+        throw std::runtime_error("Expected --ffi-worker-v2 and three inherited pipe descriptors");
+    for (int index = 2; index < argc; index += 2) {
+        if (!argv[index] || !argv[index + 1]) throw std::runtime_error("Missing pipe argument");
+        const std::string_view option(argv[index]);
+        int* destination = nullptr;
+        if (option == "--command-read-handle") destination = &handles.command;
+        else if (option == "--response-write-handle") destination = &handles.response;
+        else if (option == "--event-write-handle") destination = &handles.event;
+        else throw std::runtime_error("Unknown fake inference Worker argument");
+        if (*destination >= 0) throw std::runtime_error("Repeated pipe argument");
+        char* end = nullptr;
+        errno = 0;
+        const long value = std::strtol(argv[index + 1], &end, 10);
+        if (errno == ERANGE || end == argv[index + 1] || *end != '\0' || value < 3 || value > 1 << 20)
+            throw std::runtime_error("Invalid pipe descriptor integer");
+        struct stat info {};
+        if (::fstat(static_cast<int>(value), &info) != 0 || !S_ISFIFO(info.st_mode))
+            throw std::runtime_error("Inherited descriptor is not an open pipe");
+        const int fd = static_cast<int>(value);
+        if (fd == handles.command || fd == handles.response || fd == handles.event)
+            throw std::runtime_error("Protocol pipe descriptors must be distinct");
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        *destination = fd;
+    }
+    if (handles.command < 0 || handles.response < 0 || handles.event < 0)
+        throw std::runtime_error("Missing protocol pipe");
+}
+
+#endif
+
 class FakeBackend final : public core::SessionBackend {
 public:
     FakeBackend(int capacity, std::shared_ptr<void> owner, bool legacyText, bool httpTools)
@@ -191,7 +249,11 @@ public:
             // Give the accepted response a chance to cross its independent
             // pipe. Tests also keep a previously accepted peer request alive.
             std::this_thread::sleep_for(100ms);
+#ifdef _WIN32
             (void)TerminateProcess(GetCurrentProcess(), 79);
+#else
+            ::_exit(79);
+#endif
             std::abort();
         }
         history.insert(history.end(), ids.begin(), ids.end());
@@ -379,6 +441,7 @@ private:
 
 } // namespace
 
+#ifdef _WIN32
 struct TimerResolutionGuard {
     bool active = false;
     TimerResolutionGuard() {
@@ -408,3 +471,24 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
 }
+#else
+int main(int argc, char** argv) {
+    try {
+        Handles handles;
+        ParseArguments(argc, argv, handles);
+        const auto executable = ModulePath();
+        aila::ipc::v2::Hello identity;
+        identity.buildId = AILA_BUILD_ID;
+        identity.executable = executable.string();
+        identity.runtimeDirectory = executable.parent_path().string();
+        identity.currentDirectory = fs::current_path().lexically_normal().string();
+        const char* path = std::getenv("PATH");
+        identity.path = path ? path : "";
+        return worker::RunInferenceWorker(handles.command, handles.response, handles.event,
+                                           std::move(identity), std::make_unique<FakeFactory>());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[Fake inference Worker] %s\n", error.what());
+        return 3;
+    }
+}
+#endif

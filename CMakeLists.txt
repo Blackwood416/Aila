@@ -1908,6 +1908,21 @@ if(WIN32)
         "${AILA_WORKER_COMPILER_ROOT}/lib")
     add_test(NAME AilaProxyLoggingTests COMMAND AilaProxyLoggingTests)
     set_tests_properties(AilaProxyLoggingTests PROPERTIES LABELS "cpu;runtime" TIMEOUT 30)
+else()
+    # Linux isolated inference Worker for AilaServer: IPC v2 over inherited
+    # POSIX pipe descriptors. The legacy v1 whole-request protocol is Windows-only.
+    add_executable(AilaWorker
+        src/worker/WorkerMain.cpp
+        src/worker/InferenceWorkerMain.cpp
+        src/worker/SharedInferenceEngine.cpp
+        src/ipc/Win32Pipe.cpp)
+    target_compile_definitions(AilaWorker PRIVATE AILA_STATIC_LIB)
+    target_include_directories(AilaWorker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(AilaWorker PRIVATE
+        AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore Threads::Threads)
+    message(STATUS "AilaWorker build identity: ${AILA_BUILD_ID}")
 endif()
 
 # ============================================================

@@ -1,6 +1,18 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <Windows.h>
 #include <shellapi.h>
+#else
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+namespace {
+using DWORD = unsigned long;
+inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
+} // namespace
+#endif
 
 #include "server/HttpServer.hpp"
 #include "server/ChatCodec.hpp"
@@ -649,11 +661,8 @@ public:
             }
             std::lock_guard<std::mutex> lock(mutex);
             if (trimmed.empty()) {
-                std::error_code ec;
-                if (!std::filesystem::exists(options.configFile, ec)) {
-                    SaveConfigFileAtomic(options.configFile, savedConfig);
-                    persistentLoaded = true;
-                }
+                SaveConfigFileAtomic(options.configFile, savedConfig);
+                persistentLoaded = true;
             }
             restartRequested.store(true);
             Json::Value out(Json::objectValue);
@@ -1014,9 +1023,13 @@ public:
                 ++memorySamples;
                 if (error) {
                     ++memoryFailures;
-                    DefaultServerLog().Warn("worker:llm",
-                        std::string("Runtime memory query failed (") + error +
-                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")");
+                    // The log observer (ObserveLogLine) takes `mutex` for
+                    // worker:llm lines; logging while holding it self-deadlocks.
+                    const std::string warning = std::string("Runtime memory query failed (") + error +
+                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")";
+                    lock.unlock();
+                    DefaultServerLog().Warn("worker:llm", warning);
+                    lock.lock();
                     if (fatalClientError) {
                         break;
                     }
@@ -1075,8 +1088,14 @@ public:
 
     void SocketOptions(int descriptor) {
         const int requested = SocketSendBuffer;
-        int actual = 0, size = sizeof(actual);
+        int actual = 0;
+#ifdef _WIN32
+        int size = sizeof(actual);
         const auto socket = static_cast<SOCKET>(descriptor);
+#else
+        socklen_t size = sizeof(actual);
+        const int socket = descriptor;
+#endif
         const bool success = setsockopt(socket, SOL_SOCKET, SO_SNDBUF,
             reinterpret_cast<const char*>(&requested), sizeof(requested)) == 0 &&
             getsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&actual), &size) == 0;
@@ -3812,6 +3831,20 @@ int RunHttpServer(const ServerOptions& options,
             std::to_string(service->options.port) + " (initializing models)");
         if (service->options.openBrowser && service->options.enableWebUi) {
             const std::string urlUtf8 = BuildBrowserLaunchUrl(service->options.host, service->options.port);
+#ifndef _WIN32
+            // Best effort: hand the URL to the desktop's opener and reap it
+            // off the event loop so a missing xdg-open never blocks startup.
+            std::thread([urlUtf8] {
+                std::string program = "xdg-open";
+                std::string url = urlUtf8;
+                char* argv[] = {program.data(), url.data(), nullptr};
+                pid_t pid = -1;
+                if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, argv, environ) == 0) {
+                    int status = 0;
+                    (void)waitpid(pid, &status, 0);
+                }
+            }).detach();
+#else
             const int needed = MultiByteToWideChar(
                 CP_UTF8, 0, urlUtf8.data(), static_cast<int>(urlUtf8.size()), nullptr, 0);
             if (needed > 0) {
@@ -3820,6 +3853,7 @@ int RunHttpServer(const ServerOptions& options,
                     CP_UTF8, 0, urlUtf8.data(), static_cast<int>(urlUtf8.size()), urlW.data(), needed);
                 ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
+#endif
         }
     });
     app.addListener(options.host, options.port);
@@ -3830,7 +3864,10 @@ int RunHttpServer(const ServerOptions& options,
         service->StartTelemetrySampling();
         initThread = std::thread([&] {
             auto finishInitSignal = [&] {
-                service->initDone.store(true);
+                {
+                    std::lock_guard<std::mutex> lock(initSyncMutex);
+                    service->initDone.store(true);
+                }
                 initSyncCv.notify_all();
             };
             std::shared_ptr<host::InferenceClient> loadedClient;

@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <filesystem>
 #include <optional>
@@ -8,7 +10,9 @@
 
 namespace aila::runtime {
 
+#ifdef _WIN32
 std::filesystem::path proxy_module_path(HMODULE module);
+#endif
 
 std::optional<std::wstring> runtime_directory_override();
 

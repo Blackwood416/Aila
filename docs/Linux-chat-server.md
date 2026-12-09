@@ -1,56 +1,49 @@
-# Local chat server on Linux
+# Native HTTP/SSE server on Linux
 
-With the Linux port and Intel oneAPI environment set up, build the shared library
-and start the server. It keeps one model loaded and processes requests one at a
-time. Stop other models using the GPU first.
+`AilaServer` is the native C++ OpenAI-compatible HTTP/SSE server with the
+embedded WebUI and Monitor. It runs the model in an isolated `AilaWorker`
+process over three inherited POSIX pipes, so `AilaServer` itself links no SYCL
+or Level Zero libraries.
+
+## Build
+
+1. Build the pinned Drogon 1.9.11 and Trantor 1.5.24 dependencies once (requires
+   system JsonCpp, zlib, and libuuid):
 
 ```bash
-cmake --build build-dg2 --target AilaShared
-
-AILA_DEVICE=level_zero:1 \
-AILA_MODEL=/path/to/Qwen4-35B-A3B-BNB-NF4 \
-tools/server/run-linux-server.sh
+tools/server/dependencies-linux.sh
 ```
 
-`AILA_DEVICE` is only needed on a host with more than one GPU; use the Arc index
-shown by `sycl-ls`. The launcher also reads `AILA_LIBRARY`, `AILA_PORT` (default
-8081) and `AILA_MAX_SEQ` (default 131072).
+2. With the Intel oneAPI environment sourced and an existing Aila build
+   directory (for example `build-dg2`), build `AilaWorker` and `AilaServer`
+   with matching build identities:
 
-`GET /v1/models` lists the model. `POST /v1/chat/completions` accepts chat
-messages and function tools; set `stream: true` for server-sent events. Tool
-calls are delivered after validation; the client executes them. Token usage
-counts are unavailable from this interface. The server listens only on
-`127.0.0.1:8081` and does not require a key.
+```bash
+tools/server/build-linux.sh build-dg2
+```
 
-To run the server as a user service, copy `tools/server/aila.service` to
-`~/.config/systemd/user/aila.service`, edit the model, build and device paths,
-then enable it:
+## Run
+
+Replace `level_zero:1` with the Arc device index shown by `sycl-ls` if the host
+has more than one GPU:
+
+```bash
+ONEAPI_DEVICE_SELECTOR=level_zero:1 build-server/AilaServer \
+    --model /path/to/Qwen4-35B-A3B-BNB-NF4 \
+    --worker build-dg2/AilaWorker \
+    --model-id aila-qwen4 --port 8081 --context 131072 --mtp
+```
+
+`GET /v1/models` returns `503` while loading and `200` once ready.
+`POST /v1/chat/completions` supports streaming SSE, function tool calling,
+reasoning output, and token usage reporting. The WebUI and Monitor are served
+on the same port (`http://127.0.0.1:8081/`).
+
+To run as a systemd user service, copy `tools/server/aila.service` to
+`~/.config/systemd/user/aila.service`, edit the paths, and enable it:
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now aila.service
 journalctl --user -u aila.service -f
-```
-
-To select `aila/aila-qwen4` in OpenCode, merge this provider into your
-project's `opencode.jsonc`:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "model": "aila/aila-qwen4",
-  "providers": {
-    "aila": {
-      "name": "Aila (local A770)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {"baseURL": "http://127.0.0.1:8081/v1"},
-      "models": {
-        "aila-qwen4": {
-          "capabilities": {"tools": true},
-          "limit": {"context": 131072, "output": 8192}
-        }
-      }
-    }
-  }
-}
 ```

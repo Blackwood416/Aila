@@ -1,23 +1,26 @@
 [Unit]
 # Copy this file to ~/.config/systemd/user/aila.service and edit the paths.
-Description=Aila local chat server
+Description=Aila native HTTP/SSE inference server
 Documentation=https://github.com/Blackwood416/Aila
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
 Type=exec
-Environment=AILA_MODEL=%h/models/Qwen4-35B-A3B-BNB-NF4
-Environment=AILA_LIBRARY=%h/Projects/Aila/build-dg2/libAilaShared.so
-# Set this when the host has more than one GPU. Find the Arc index with sycl-ls.
-#Environment=AILA_DEVICE=level_zero:1
-Environment=AILA_PORT=8081
-Environment=AILA_MAX_SEQ=131072
-ExecStart=%h/Projects/Aila/tools/server/run-linux-server.sh
-# The socket is ready before the model finishes loading. Wait for an HTTP reply.
-ExecStartPost=/usr/bin/curl --noproxy * --fail --silent --output /dev/null --retry 90 --retry-all-errors --retry-delay 2 --max-time 10 http://127.0.0.1:${AILA_PORT}/v1/models
-# Loading the model takes longer than the default start timeout.
+# Set ONEAPI_DEVICE_SELECTOR when the host has more than one GPU (check sycl-ls).
+#Environment=ONEAPI_DEVICE_SELECTOR=level_zero:1
+ExecStart=%h/Projects/Aila/build-server/AilaServer \
+    --model %h/models/Qwen4-35B-A3B-BNB-NF4 \
+    --worker %h/Projects/Aila/build-dg2/AilaWorker \
+    --model-id aila-qwen4 --port 8081 --context 131072 --mtp
+# The socket binds before model loading finishes; /v1/models returns 503
+# until the model is ready. Wait for a successful HTTP reply.
+ExecStartPost=/usr/bin/curl --noproxy * --fail --silent --output /dev/null --retry 90 --retry-all-errors --retry-delay 2 --max-time 10 http://127.0.0.1:8081/v1/models
 TimeoutStartSec=300
+# Send SIGTERM only to AilaServer so it can drain requests and shut down
+# AilaWorker cleanly over IPC before systemd kills any remaining processes.
+KillMode=mixed
+KillSignal=SIGTERM
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=15

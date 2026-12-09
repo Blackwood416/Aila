@@ -2,7 +2,9 @@
 
 #include "ipc/IpcProtocol.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
@@ -14,18 +16,26 @@
 
 namespace aila::runtime {
 
+#ifdef _WIN32
+using WorkerExitCode = DWORD;
+#else
+using WorkerExitCode = int;
+#endif
+
 struct ExpectedHandshake {
     uint32_t protocol = ipc::kProtocolVersion;
     uint32_t abi = ipc::kPublicAbiVersion;
     std::string build_id;
 };
 
+#ifdef _WIN32
 namespace detail {
 
 bool worker_file_attributes_are_safe(DWORD attributes) noexcept;
 bool runtime_component_attributes_are_safe(DWORD attributes) noexcept;
 
 } // namespace detail
+#endif
 
 class WorkerProcess {
 public:
@@ -73,7 +83,7 @@ public:
     void shutdown(std::chrono::milliseconds timeout = std::chrono::seconds(2));
 
     bool healthy() const;
-    std::optional<DWORD> exit_code() const;
+    std::optional<WorkerExitCode> exit_code() const;
     std::string last_error() const;
 
 private:

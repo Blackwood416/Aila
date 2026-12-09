@@ -2,7 +2,9 @@
 
 #include "runtime/ChildEnvironment.hpp"
 
+#ifdef _WIN32
 #include <Windows.h>
+#endif
 #include <json/json.h>
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 namespace aila::server {
 namespace {
 
+#ifdef _WIN32
 std::wstring Utf8ToWide(std::string_view value) {
     if (value.empty()) return {};
     const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
@@ -35,6 +38,7 @@ std::string WideToUtf8(std::wstring_view value) {
                         static_cast<int>(value.size()), out.data(), needed, nullptr, nullptr);
     return out;
 }
+#endif
 
 std::string LowerAscii(std::string_view s) {
     std::string out;
@@ -249,6 +253,25 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
     return kCatalog;
 }
 
+#ifndef _WIN32
+bool IsScrubbedRuntimeEnvKey(std::string_view key) {
+    if (key.empty()) return false;
+    const std::wstring wkey(key.begin(), key.end());
+    return aila::runtime::is_scrubbed_runtime_variable(wkey);
+}
+
+std::optional<std::string> ReadProcessEnvUtf8(std::string_view key) {
+    if (key.empty()) return std::nullopt;
+    const char* value = std::getenv(std::string(key).c_str());
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+}
+
+bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
+    return ::setenv(std::string(key).c_str(), std::string(value).c_str(), 1) == 0;
+}
+#else
 bool IsScrubbedRuntimeEnvKey(std::string_view key) {
     const std::wstring wkey = Utf8ToWide(key);
     if (wkey.empty()) return false;
@@ -282,6 +305,7 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
     if (!value.empty() && wval.empty()) return false;
     return _wputenv_s(wkey.c_str(), wval.c_str()) == 0;
 }
+#endif
 
 Json::Value EnvCatalogToJson() {
     Json::Value arr(Json::arrayValue);

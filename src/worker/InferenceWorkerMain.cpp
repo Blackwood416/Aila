@@ -4,7 +4,13 @@
 #include "core/ExecutionTrace.hpp"
 #include "profile/Profiling.hpp"
 
+#ifdef _WIN32
 #include <bcrypt.h>
+#else
+#include <pthread.h>
+#include <csignal>
+#include <sys/random.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -29,8 +35,13 @@ int64_t NowMs() noexcept {
 
 std::string NewEpoch() {
     std::array<unsigned char, 16> bytes{};
+#ifdef _WIN32
     if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw std::runtime_error("Cannot generate Worker epoch");
+#else
+    if (getrandom(bytes.data(), bytes.size(), 0) != static_cast<ssize_t>(bytes.size()))
+        throw std::runtime_error("Cannot generate Worker epoch");
+#endif
     constexpr char hex[] = "0123456789abcdef";
     std::string result;
     result.reserve(32);
@@ -38,7 +49,7 @@ std::string NewEpoch() {
     return result;
 }
 
-bool ReadCommand(HANDLE pipe, InferenceWorker& worker, ipc::Frame& command, std::string& error) {
+bool ReadCommand(ipc::PipeHandle pipe, InferenceWorker& worker, ipc::Frame& command, std::string& error) {
     std::array<std::byte, 8> prefix{};
     if (!ipc::read_exact(pipe, prefix.data(), prefix.size(), error)) return false;
     // Obtain the selected limits AFTER reading the prefix. A reader already
@@ -56,7 +67,7 @@ bool ReadCommand(HANDLE pipe, InferenceWorker& worker, ipc::Frame& command, std:
     return true;
 }
 
-bool WriteFrame(HANDLE pipe, const ipc::Frame& frame, const wire::FrameBounds& bounds,
+bool WriteFrame(ipc::PipeHandle pipe, const ipc::Frame& frame, const wire::FrameBounds& bounds,
                 std::atomic<int64_t>& started, std::string& error) {
     std::vector<std::byte> bytes;
     wire::ValidationError validation;
@@ -77,13 +88,20 @@ struct LogRegistration {
 };
 
 void CancelIo(std::thread& thread) noexcept {
+#ifdef _WIN32
     if (thread.joinable()) CancelSynchronousIo(static_cast<HANDLE>(thread.native_handle()));
+#else
+    if (thread.joinable()) pthread_kill(thread.native_handle(), ipc::pipe_cancel_signal());
+#endif
 }
 
 } // namespace
 
-int RunInferenceWorker(HANDLE commandRead, HANDLE responseWrite, HANDLE eventWrite, wire::Hello hello,
-                       std::unique_ptr<InferenceModelFactory> factory) {
+int RunInferenceWorker(ipc::PipeHandle commandRead, ipc::PipeHandle responseWrite, ipc::PipeHandle eventWrite,
+                       wire::Hello hello, std::unique_ptr<InferenceModelFactory> factory) {
+#ifndef _WIN32
+    ipc::install_pipe_cancel_handler();
+#endif
     hello.epoch = NewEpoch();
     hello.capabilities = wire::supported_capabilities();
     hello.hardLimits = wire::hard_limits();

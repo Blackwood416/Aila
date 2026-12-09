@@ -5,7 +5,26 @@
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
 
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <cstdlib>
+#include <string>
+namespace {
+// Windows CRT semantics: an empty value removes the variable.
+inline int _putenv_s(const char* name, const char* value) {
+    return (value == nullptr || *value == '\0') ? ::unsetenv(name) : ::setenv(name, value, 1);
+}
+inline std::string NarrowAscii(const wchar_t* text) {
+    std::string out;
+    for (; text && *text; ++text) out.push_back(static_cast<char>(*text));
+    return out;
+}
+inline int _wputenv_s(const wchar_t* name, const wchar_t* value) {
+    return _putenv_s(NarrowAscii(name).c_str(), NarrowAscii(value).c_str());
+}
+} // namespace
+#endif
 #include <json/json.h>
 
 #include <algorithm>
@@ -21,6 +40,19 @@
 #include <vector>
 
 namespace {
+
+// Fixture paths are written Windows-style; map them to native separators.
+std::filesystem::path TestPath(const wchar_t* windowsPath) {
+#ifdef _WIN32
+    return std::filesystem::path(windowsPath);
+#else
+    std::string out;
+    const wchar_t* p = windowsPath;
+    if (p[0] && p[1] == L':') { out = "/"; p += 2; if (*p == L'\\') ++p; }
+    for (; *p; ++p) out.push_back(*p == L'\\' ? '/' : static_cast<char>(*p));
+    return std::filesystem::path(out);
+#endif
+}
 
 void Expect(bool condition, const std::string& message) {
     if (!condition) {
@@ -241,6 +273,7 @@ void TestCliOpenAndRestartHelpers() {
     Expect(BuildBrowserLaunchUrl("::1", 8080) == "http://[::1]:8080/", "::1 browser URL mismatch");
     Expect(BuildBrowserLaunchUrl("127.0.0.1", 9000) == "http://127.0.0.1:9000/", "loopback browser URL mismatch");
 
+#ifdef _WIN32
     const std::wstring cmd = BuildRestartCommandLine(
         LR"(C:\Program Files\Aila\AilaServer.exe)",
         LR"(C:\Program Files\Aila\aila_runtime\AilaWorker.exe)",
@@ -273,6 +306,39 @@ void TestCliOpenAndRestartHelpers() {
            "Captured environment block missing pre-existing variable");
     Expect(joined.find(L"AILA_TEST_PRISTINE_AFTER=") == std::wstring::npos,
            "Captured environment block must not reflect later _wputenv_s mutations");
+#else
+    const auto args = BuildRestartArguments(
+        "/opt/Aila Server/AilaServer",
+        "/opt/Aila Server/aila_runtime/AilaWorker",
+        "/srv/aila/aila-server.json",
+        "/srv/aila/shutdown.flag",
+        "/srv/aila/report.json");
+    Expect(!args.empty() && args[0] == "/opt/Aila Server/AilaServer", "argv[0] must be the server path");
+    auto hasPair = [&](const std::string& flag, const std::string& value) {
+        for (size_t i = 0; i + 1 < args.size(); ++i)
+            if (args[i] == flag && args[i + 1] == value) return true;
+        return false;
+    };
+    Expect(hasPair("--worker", "/opt/Aila Server/aila_runtime/AilaWorker"), "Restart argv must include --worker");
+    Expect(hasPair("--config", "/srv/aila/aila-server.json"), "Restart argv must include --config");
+    Expect(hasPair("--shutdown-file", "/srv/aila/shutdown.flag") && hasPair("--report", "/srv/aila/report.json"),
+           "Restart argv must preserve --shutdown-file and --report");
+    for (const auto& arg : args)
+        Expect(arg != "--port" && arg != "--host" && arg != "--model" && arg != "--open",
+               "Restart argv must omit --port/--host/--model/--open so saved config is authoritative");
+
+    _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"keep_me");
+    _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
+    const auto block = CaptureEnvironmentBlock();
+    _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"mutated_later");
+    bool sawBefore = false, sawAfter = false;
+    for (const auto& entry : block) {
+        if (entry == "AILA_TEST_PRISTINE_BEFORE=keep_me") sawBefore = true;
+        if (entry.rfind("AILA_TEST_PRISTINE_AFTER=", 0) == 0) sawAfter = true;
+    }
+    Expect(sawBefore, "Captured environment missing pre-existing variable");
+    Expect(!sawAfter, "Captured environment must not reflect later mutations");
+#endif
     _wputenv_s(L"AILA_TEST_PRISTINE_BEFORE", L"");
     _wputenv_s(L"AILA_TEST_PRISTINE_AFTER", L"");
 }
@@ -692,13 +758,13 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--request-timeout-ms", "86400001"}, "Invalid --request-timeout-ms", "Above-max request timeout rejected");
 
     // 3. Test DeriveDefaultModelId across directory shapes.
-    Expect(DeriveDefaultModelId(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)", "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
+    Expect(DeriveDefaultModelId(TestPath(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)"), "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
            "Canonical Qwen4 directory name");
-    Expect(DeriveDefaultModelId(LR"(models\qwen3-0.6B-bnb-nf4-offline\)", "qwen3_nf4") == "qwen3-0.6B-bnb-nf4-offline",
+    Expect(DeriveDefaultModelId(TestPath(LR"(models\qwen3-0.6B-bnb-nf4-offline\)"), "qwen3_nf4") == "qwen3-0.6B-bnb-nf4-offline",
            "Trailing backslash stripped before deriving model_id");
-    Expect(DeriveDefaultModelId(LR"(D:\Models\MyModel-VL\checkpoint\)", "qwen35_nf4") == "MyModel-VL",
+    Expect(DeriveDefaultModelId(TestPath(LR"(D:\Models\MyModel-VL\checkpoint\)"), "qwen35_nf4") == "MyModel-VL",
            "Generic leaf falls back to parent directory name");
-    Expect(DeriveDefaultModelId(LR"(models\yolo26\aila\n)", "yolo26") == "yolo26-n",
+    Expect(DeriveDefaultModelId(TestPath(LR"(models\yolo26\aila\n)"), "yolo26") == "yolo26-n",
            "YOLO26 short leaf prefixes yolo26-");
     Expect(DeriveDefaultModelId({}, "qwen3_asr") == "qwen3-asr", "Empty dir uses backend fallback");
 

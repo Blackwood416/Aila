@@ -1,5 +1,7 @@
 #include "runtime/RuntimeDirectory.hpp"
 
+#include <cstdlib>
+
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -11,8 +13,16 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr wchar_t kRuntimeDirectoryVariable[] = L"AILA_RUNTIME_DLL_DIR";
+#ifdef _WIN32
 constexpr wchar_t kWorkerExecutable[] = L"AilaWorker.exe";
+#else
+constexpr char kWorkerExecutable[] = "AilaWorker";
+#endif
 
+#ifndef _WIN32
+std::string utf8(const std::wstring&) = delete;
+std::string utf8(const std::string& value) { return value; }
+#else
 std::string utf8(const std::wstring& value) {
     if (value.empty()) {
         return {};
@@ -47,6 +57,7 @@ std::string utf8(const std::wstring& value) {
     }
     return result;
 }
+#endif
 
 fs::path absolute_normalized(const fs::path& path) {
     return fs::absolute(path).lexically_normal();
@@ -56,12 +67,13 @@ std::runtime_error invalid_runtime_directory(
     const fs::path& runtime_directory,
     const std::string& detail) {
     return std::runtime_error(
-        "AILA_RUNTIME_DLL_DIR resolved to '" + utf8(runtime_directory.wstring()) +
+        "AILA_RUNTIME_DLL_DIR resolved to '" + utf8(runtime_directory.native()) +
         "': " + detail);
 }
 
 } // namespace
 
+#ifdef _WIN32
 fs::path proxy_module_path(HMODULE module) {
     std::vector<wchar_t> buffer(MAX_PATH);
     for (;;) {
@@ -84,7 +96,15 @@ fs::path proxy_module_path(HMODULE module) {
     }
 }
 
+#endif
+
 std::optional<std::wstring> runtime_directory_override() {
+#ifndef _WIN32
+    const char* value = std::getenv("AILA_RUNTIME_DLL_DIR");
+    if (value == nullptr) return std::nullopt;
+    const std::string narrow(value);
+    return fs::path(narrow).wstring();
+#else
     DWORD capacity = GetEnvironmentVariableW(kRuntimeDirectoryVariable, nullptr, 0);
     if (capacity == 0) {
         const DWORD error = GetLastError();
@@ -119,6 +139,7 @@ std::optional<std::wstring> runtime_directory_override() {
         }
         capacity = copied;
     }
+#endif
 }
 
 fs::path resolve_runtime_directory(
@@ -153,7 +174,7 @@ fs::path require_worker_executable(const fs::path& runtime_directory) {
     if (error || !fs::is_regular_file(worker_status)) {
         throw invalid_runtime_directory(
             normalized_directory,
-            "expected a regular file at '" + utf8(worker.wstring()) + "'");
+            "expected a regular file at '" + utf8(worker.native()) + "'");
     }
     return worker;
 }
