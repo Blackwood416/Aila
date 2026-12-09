@@ -1,3 +1,4 @@
+#include "../TestEnvUtils.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2Runtime.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
@@ -157,12 +158,12 @@ int main(int argc, char** argv) {
     }
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.
-    setenv("AILA_Q4E_MTP_ENABLE", "0", 1);
+    aila::test::set_env("AILA_Q4E_MTP_ENABLE", "0");
     const int default_reserve = (quant_mode == aila::DFlash2QuantMode::BF16)
         ? (codebooks_on_host ? 2150 : 2450)
         : (codebooks_on_host ? 1750 : 2050);
     const int reserve_mb = (reserve_mb_override > 0) ? reserve_mb_override : default_reserve;
-    setenv("AILA_Q4E_VRAM_RESERVE_MB", std::to_string(reserve_mb).c_str(), 1);
+    aila::test::set_env("AILA_Q4E_VRAM_RESERVE_MB", std::to_string(reserve_mb));
 
     Context ctx;
     ModelSpec spec;
