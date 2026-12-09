@@ -424,23 +424,40 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
 
     Tensor* last_logits = nullptr;
     const int total = static_cast<int>(prompt_tokens.size());
-    for (int off = 0; off < total; off += kPrefillChunkCap) {
-        const int chunk = std::min(kPrefillChunkCap, total - off);
+    const int q35_chunk_cap = std::max(16, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 256));
+    const int max_q35_chunk = std::min(total, q35_chunk_cap);
+    Tensor q35_ids_tmp;
+    Tensor q35_aux_tmp;
+    int32_t* q35_ids_ptr = block_ids_dev_.data_as<int32_t>();
+    bf16* q35_aux_ptr = aux_capture_buf_.data_as<bf16>();
+    int q35_aux_cap = kPrefillChunkCap;
+    if (max_q35_chunk > kPrefillChunkCap) {
+        q35_ids_tmp = Tensor::allocate(ctx, {max_q35_chunk}, aila::DType::s32);
+        q35_aux_tmp = Tensor::allocate(ctx, {max_q35_chunk, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        q35_ids_ptr = q35_ids_tmp.data_as<int32_t>();
+        q35_aux_ptr = q35_aux_tmp.data_as<bf16>();
+        q35_aux_cap = max_q35_chunk;
+    }
+    for (int off = 0; off < total; off += q35_chunk_cap) {
+        const int chunk = std::min(q35_chunk_cap, total - off);
         const int start_pos = session.CurrentLength();
-        ctx.memcpy_h2d(block_ids_dev_.data(), prompt_tokens.data() + off,
+        ctx.memcpy_h2d(q35_ids_ptr, prompt_tokens.data() + off,
                        static_cast<size_t>(chunk) * sizeof(int32_t));
         target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
-        target.dflash2_capture_.aux_max_rows = kPrefillChunkCap;
+        target.dflash2_capture_.aux_hidden_concat_dev = q35_aux_ptr;
+        target.dflash2_capture_.aux_max_rows = q35_aux_cap;
         target.dflash2_capture_.linear_inputs_dev = nullptr;
         target.dflash2_capture_.linear_inputs_stride = 0;
 
-        last_logits = &target.Forward(ctx, session, block_ids_dev_.data_as<int>(), chunk,
+        last_logits = &target.Forward(ctx, session, q35_ids_ptr, chunk,
                                       prompt_tokens.data() + off);
 
         const auto tc0 = Clock::now();
-        draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(), start_pos, chunk);
+        draft_.AppendTargetContext(ctx, state, q35_aux_ptr, start_pos, chunk);
         stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
+    }
+    if (q35_aux_tmp.valid()) {
+        draft_.WaitPendingContextSync();
     }
 
     std::vector<int32_t> first_tok;
@@ -832,9 +849,12 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
 
     Tensor* last_logits = nullptr;
     const int total = static_cast<int>(prompt_tokens.size());
-    const int prefill_chunk_cap = std::clamp(
-        aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192), 64, 4096);
+    // Align with Qwen4ExpBnb4Backend default prefill chunk (8192 via AILA_Q35_PREFILL_CHUNK).
+    const int prefill_chunk_cap = std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192));
     const int max_needed_chunk = std::min(total, prefill_chunk_cap);
+    const int max_capture_rows = (cfg.sliding_window > 0 && state.kv_capacity > 0)
+        ? std::min(max_needed_chunk, state.kv_capacity)
+        : max_needed_chunk;
     Tensor prefill_ids_tmp;
     Tensor prefill_aux_tmp;
     int32_t* ids_dev_ptr = block_ids_dev_.data_as<int32_t>();
@@ -842,21 +862,28 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
     int aux_cap_rows = kPrefillChunkCap;
     if (max_needed_chunk > kPrefillChunkCap) {
         prefill_ids_tmp = Tensor::allocate(ctx, {max_needed_chunk}, aila::DType::s32);
-        prefill_aux_tmp = Tensor::allocate(ctx, {max_needed_chunk, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         ids_dev_ptr = prefill_ids_tmp.data_as<int32_t>();
+    }
+    if (max_capture_rows > kPrefillChunkCap) {
+        prefill_aux_tmp = Tensor::allocate(ctx, {max_capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         aux_dev_ptr = prefill_aux_tmp.data_as<bf16>();
-        aux_cap_rows = max_needed_chunk;
+        aux_cap_rows = max_capture_rows;
     }
 
     for (int off = 0; off < total; off += prefill_chunk_cap) {
         const int chunk = std::min(prefill_chunk_cap, total - off);
         const int start_pos = session.CurrentLength();
         const int remaining_after = total - (off + chunk);
+        const int capture_rows = (cfg.sliding_window > 0 && state.kv_capacity > 0)
+            ? std::min(chunk, state.kv_capacity)
+            : chunk;
+        const int capture_off = chunk - capture_rows;
         ctx.memcpy_h2d(ids_dev_ptr, prompt_tokens.data() + off,
                        static_cast<size_t>(chunk) * sizeof(int32_t));
         target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
         target.dflash2_capture_.aux_hidden_concat_dev = aux_dev_ptr;
         target.dflash2_capture_.aux_max_rows = aux_cap_rows;
+        target.dflash2_capture_.aux_row_offset = capture_off;
         target.dflash2_capture_.linear_inputs_dev = nullptr;
         target.dflash2_capture_.linear_inputs_stride = 0;
 
@@ -866,7 +893,7 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
         last_logits = &target.Forward(ctx, session, ids_dev_ptr, chunk, opts);
 
         const auto tc0 = Clock::now();
-        draft_.AppendTargetContext(ctx, state, aux_dev_ptr, start_pos, chunk);
+        draft_.AppendTargetContext(ctx, state, aux_dev_ptr, start_pos + capture_off, capture_rows);
         stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     }
     if (prefill_aux_tmp.valid()) {
@@ -1194,19 +1221,24 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
     const auto& cfg = draft_.Config();
+    const int sw_cap = (cfg.sliding_window > 0) ? (cfg.sliding_window + cfg.block_size) : count;
+    const int capture_rows = std::min(count, sw_cap);
+    const int capture_off = count - capture_rows;
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
-    if (count > cap) {
-        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+    if (capture_rows > cap) {
+        aux_capture_tmp_ = Tensor::allocate(ctx, {capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
-        cap = count;
+        cap = capture_rows;
     } else {
         aux_capture_tmp_ = Tensor{};
     }
     aux_capture_active_rows_ = count;
+    aux_capture_row_offset_ = capture_off;
     target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
     target.dflash2_capture_.aux_hidden_concat_dev = dst;
     target.dflash2_capture_.aux_max_rows = cap;
+    target.dflash2_capture_.aux_row_offset = capture_off;
     target.dflash2_capture_.linear_inputs_dev = nullptr;
     target.dflash2_capture_.linear_inputs_stride = 0;
 }
@@ -1228,6 +1260,7 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, 
         aux_capture_tmp_ = Tensor{};
     }
     aux_capture_active_rows_ = count;
+    aux_capture_row_offset_ = 0;
     target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
     target.dflash2_capture_.aux_hidden_concat_dev = dst;
     target.dflash2_capture_.aux_max_rows = cap;
@@ -1245,13 +1278,18 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
     const bf16* src = aux_capture_tmp_.valid() ? aux_capture_tmp_.data_as<bf16>()
                                                : aux_capture_buf_.data_as<bf16>();
     const auto tc0 = Clock::now();
-    draft_.AppendTargetContext(ctx, state, src, start_pos, count);
+    const int cap_off = std::clamp(aux_capture_row_offset_, 0, count);
+    const int cap_rows = count - cap_off;
+    if (cap_rows > 0) {
+        draft_.AppendTargetContext(ctx, state, src, start_pos + cap_off, cap_rows);
+    }
     if (aux_capture_tmp_.valid()) {
         draft_.WaitPendingContextSync();
         aux_capture_tmp_ = Tensor{};
     }
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     aux_capture_active_rows_ = 0;
+    aux_capture_row_offset_ = 0;
 }
 
 } // namespace aila

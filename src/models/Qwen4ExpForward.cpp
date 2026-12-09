@@ -1086,14 +1086,18 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             RunHyperConnection(ctx, layer.attn_hc, count, true);
         if (dflash2_capture_.aux_hidden_concat_dev &&
             dflash2_capture_.capture_layer_indices &&
-            count <= dflash2_capture_.aux_max_rows) {
+            dflash2_capture_.aux_row_offset >= 0 &&
+            dflash2_capture_.aux_row_offset < count &&
+            (count - dflash2_capture_.aux_row_offset) <= dflash2_capture_.aux_max_rows) {
+            const int cap_off = dflash2_capture_.aux_row_offset;
+            const int cap_rows = count - cap_off;
             const auto& caps = *dflash2_capture_.capture_layer_indices;
             for (int tap_idx = 0; tap_idx < static_cast<int>(caps.size()); ++tap_idx) {
                 if (caps[static_cast<size_t>(tap_idx)] == L) {
                     ::ops::dflash2_scatter_tap_bf16(
-                        ctx, buf_.x.data_as<bf16>(),
+                        ctx, buf_.x.data_as<bf16>() + static_cast<size_t>(cap_off) * static_cast<size_t>(hidden_size_),
                         dflash2_capture_.aux_hidden_concat_dev,
-                        count, hidden_size_,
+                        cap_rows, hidden_size_,
                         static_cast<int>(caps.size()), tap_idx);
                     break;
                 }

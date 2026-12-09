@@ -637,6 +637,7 @@ private:
         const std::vector<int>* capture_layer_indices = nullptr;
         bf16* aux_hidden_concat_dev = nullptr;
         int aux_max_rows = 0;
+        int aux_row_offset = 0;
         bf16* linear_inputs_dev = nullptr;
         int linear_inputs_stride = 0;
     };
