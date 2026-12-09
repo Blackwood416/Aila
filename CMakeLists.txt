@@ -284,6 +284,7 @@ set(CORE_OPS_SOURCES
     src/ops/Transpose.cpp
     src/ops/ConvOps.cpp
     src/ops/DFlash2Ops.cpp
+    src/ops/DFlash2L0Ops.cpp
     src/models/DFlash2DraftModel.cpp
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp

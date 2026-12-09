@@ -1,0 +1,911 @@
+#include "DFlash2L0Ops.hpp"
+#include <sycl/ext/intel/esimd.hpp>
+#include "DFlash2Ops.hpp"
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+namespace ops {
+
+namespace {
+
+constexpr int kTopkChunkSize = 1024;
+
+inline void l0_check(ze_result_t r, const char* what) {
+    if (r != ZE_RESULT_SUCCESS) {
+        std::ostringstream oss;
+        oss << "DFlash2L0Ops: " << what << " failed (ze_result=0x" << std::hex << r << ")";
+        throw std::runtime_error(oss.str());
+    }
+}
+
+struct CachedL0Kernel {
+    sycl::kernel_bundle<sycl::bundle_state::executable> bundle;
+    sycl::kernel sk;
+    ze_kernel_handle_t zk = nullptr;
+};
+
+struct KernelCacheKey {
+    ze_context_handle_t zctx = nullptr;
+    std::string name;
+    bool operator==(const KernelCacheKey& o) const {
+        return zctx == o.zctx && name == o.name;
+    }
+};
+
+struct KernelCacheHash {
+    size_t operator()(const KernelCacheKey& k) const {
+        return std::hash<void*>{}(k.zctx) ^ (std::hash<std::string>{}(k.name) << 1);
+    }
+};
+
+template <typename KernelT>
+ze_kernel_handle_t get_or_load_l0_kernel(aurex::Context& actx, const char* name, uint32_t expected_args) {
+    static std::mutex s_mu;
+    static std::unordered_map<KernelCacheKey, std::unique_ptr<CachedL0Kernel>, KernelCacheHash> s_cache;
+    KernelCacheKey key{actx.ze_context(), name};
+    std::lock_guard<std::mutex> lock(s_mu);
+    auto it = s_cache.find(key);
+    if (it != s_cache.end()) return it->second->zk;
+
+    auto kid = sycl::get_kernel_id<KernelT>();
+    auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(
+        actx.sycl_context(), {actx.sycl_device()}, {kid});
+    auto sk = bundle.get_kernel(kid);
+    ze_kernel_handle_t zk = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sk);
+    if (!zk) {
+        throw std::runtime_error(std::string("DFlash2L0Ops: failed to extract ze_kernel for ") + name);
+    }
+    ze_kernel_properties_t props{ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+    l0_check(zeKernelGetProperties(zk, &props), "zeKernelGetProperties");
+    if (props.numKernelArgs != expected_args) {
+        std::ostringstream oss;
+        oss << "DFlash2L0Ops: kernel ABI mismatch for " << name
+            << ": got " << props.numKernelArgs << " args, expected " << expected_args;
+        throw std::runtime_error(oss.str());
+    }
+    auto entry = std::make_unique<CachedL0Kernel>(CachedL0Kernel{std::move(bundle), std::move(sk), zk});
+    auto* raw = entry.get();
+    s_cache.emplace(std::move(key), std::move(entry));
+    return raw->zk;
+}
+
+// --- 1. RMSNorm BF16 (WG=128, subgroup-16 reduction, 1 WG per row) ---
+struct DFlash2RmsNormL0Kernel {
+    const bf16* x;
+    const bf16* w;
+    bf16* out;
+    int rows;
+    int H;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        float* smem = &((*smem_ptr)[0]);
+
+        const int row = static_cast<int>(item.get_group(0));
+        if (row >= rows) return;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        const bf16* xr = x + static_cast<size_t>(row) * static_cast<size_t>(H);
+        bf16* yr = out + static_cast<size_t>(row) * static_cast<size_t>(H);
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < H; d += 128) {
+            const float v = static_cast<float>(xr[d]);
+            sum_sq = sycl::fma(v, v, sum_sq);
+        }
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) smem[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+        float total = (lid < 8) ? smem[lid] : 0.0f;
+        if (sg_id == 0) {
+            total = sycl::reduce_over_group(sg, total, sycl::plus<float>{});
+            if (lane == 0) smem[0] = sycl::rsqrt(total / static_cast<float>(H) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = smem[0];
+        for (int d = lid; d < H; d += 128) {
+            yr[d] = bf16(static_cast<float>(xr[d]) * inv_rms * static_cast<float>(w[d]));
+        }
+    }
+};
+
+// --- 2. Fused Residual Add + RMSNorm BF16 (WG=128, subgroup-16) ---
+struct DFlash2AddRmsNormL0Kernel {
+    bf16* h_inout;
+    const bf16* delta;
+    const bf16* w;
+    bf16* norm_out;
+    int rows;
+    int H;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        float* smem = &((*smem_ptr)[0]);
+
+        const int row = static_cast<int>(item.get_group(0));
+        if (row >= rows) return;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        bf16* hr = h_inout + static_cast<size_t>(row) * static_cast<size_t>(H);
+        const bf16* dr = delta + static_cast<size_t>(row) * static_cast<size_t>(H);
+        bf16* nr = norm_out + static_cast<size_t>(row) * static_cast<size_t>(H);
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < H; d += 128) {
+            const bf16 hv = bf16(static_cast<float>(hr[d]) + static_cast<float>(dr[d]));
+            hr[d] = hv;
+            const float vf = static_cast<float>(hv);
+            sum_sq = sycl::fma(vf, vf, sum_sq);
+        }
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) smem[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+        float total = (lid < 8) ? smem[lid] : 0.0f;
+        if (sg_id == 0) {
+            total = sycl::reduce_over_group(sg, total, sycl::plus<float>{});
+            if (lane == 0) smem[0] = sycl::rsqrt(total / static_cast<float>(H) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = smem[0];
+        for (int d = lid; d < H; d += 128) {
+            nr[d] = bf16(static_cast<float>(hr[d]) * inv_rms * static_cast<float>(w[d]));
+        }
+    }
+};
+
+// --- 3. Grouped Causal Dynamic Depthwise Conv ---
+struct DFlash2GroupedConvL0Kernel {
+    const bf16* hidden;
+    const bf16* delta;
+    const bf16* base;
+    bf16* out;
+    int rows;
+    int H;
+    int block_size;
+    int taps;
+    int group_size;
+    int side;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(H);
+        const size_t idx = item.get_global_id(0);
+        if (idx >= total) return;
+        const int num_groups = H / group_size;
+        const int row = static_cast<int>(idx / static_cast<size_t>(H));
+        const int col = static_cast<int>(idx % static_cast<size_t>(H));
+        const int g = col / group_size;
+        const int pos = row % block_size;
+
+        const size_t delta_side_base =
+            (static_cast<size_t>(row) * 2u + static_cast<size_t>(side)) *
+            static_cast<size_t>(taps) * static_cast<size_t>(num_groups);
+        const size_t base_side_offset =
+            static_cast<size_t>(side) * static_cast<size_t>(taps) * static_cast<size_t>(H);
+
+        float acc = 0.0f;
+        for (int tap = 0; tap < taps; ++tap) {
+            const float b = static_cast<float>(
+                base[base_side_offset + static_cast<size_t>(tap) * static_cast<size_t>(H) + col]);
+            const float d = static_cast<float>(
+                delta[delta_side_base + static_cast<size_t>(tap) * static_cast<size_t>(num_groups) + g]);
+            const float coef = b + d;
+            if (tap == 0) {
+                acc = sycl::fma(coef, static_cast<float>(hidden[idx]), acc);
+            } else if (pos >= tap) {
+                const float x_prev = static_cast<float>(
+                    hidden[static_cast<size_t>(row - tap) * static_cast<size_t>(H) + col]);
+                acc = sycl::fma(coef, x_prev, acc);
+            }
+        }
+        out[idx] = bf16(acc);
+    }
+};
+
+// --- 4. Per-head RMSNorm + 1D NeoX RoPE reading *d_prefix_len ---
+struct DFlash2HeadRmsNormRopeCtrlL0Kernel {
+    const bf16* src;
+    const bf16* norm_weight;
+    bf16* dst;
+    const int32_t* d_prefix_len;
+    int rows;
+    int num_heads;
+    int head_dim;
+    float rope_theta;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        float* smem = &((*smem_ptr)[0]);
+
+        const size_t group = item.get_group(0);
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int row = static_cast<int>(group / static_cast<size_t>(num_heads));
+        if (row >= rows) return;
+        const int start_pos = d_prefix_len[0];
+        const int pos = start_pos + row;
+        const int half = head_dim / 2;
+
+        const bf16* x_row = src + group * static_cast<size_t>(head_dim);
+        bf16* y_row = dst + group * static_cast<size_t>(head_dim);
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < head_dim; d += 128) {
+            const float v = static_cast<float>(x_row[d]);
+            sum_sq = sycl::fma(v, v, sum_sq);
+        }
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) smem[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+        float total = (lid < 8) ? smem[lid] : 0.0f;
+        if (sg_id == 0) {
+            total = sycl::reduce_over_group(sg, total, sycl::plus<float>{});
+            if (lane == 0) smem[0] = sycl::rsqrt(total / static_cast<float>(head_dim) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = smem[0];
+        const float log_theta = sycl::log(rope_theta);
+
+        for (int i = lid; i < half; i += 128) {
+            const float n0 = static_cast<float>(bf16(
+                static_cast<float>(x_row[i]) * inv_rms * static_cast<float>(norm_weight[i])));
+            const float n1 = static_cast<float>(bf16(
+                static_cast<float>(x_row[i + half]) * inv_rms * static_cast<float>(norm_weight[i + half])));
+            const float inv_freq = sycl::exp(-log_theta * (2.0f * static_cast<float>(i) / static_cast<float>(head_dim)));
+            const float angle = static_cast<float>(pos) * inv_freq;
+            const float c = sycl::cos(angle);
+            const float s = sycl::sin(angle);
+            y_row[i] = bf16(n0 * c - n1 * s);
+            y_row[i + half] = bf16(n1 * c + n0 * s);
+        }
+    }
+};
+
+// --- 5. GQA Block Attention reading *d_prefix_len (fast subgroup-16 reduction!) ---
+struct DFlash2BlockAttentionCtrlL0Kernel {
+    const bf16* q;
+    const bf16* k_cur;
+    const bf16* v_cur;
+    const bf16* k_cache;
+    const bf16* v_cache;
+    bf16* out;
+    const int32_t* d_prefix_len;
+    int block_size;
+    int kv_capacity;
+    int num_heads;
+    int num_kv_heads;
+    int head_dim;
+    int is_causal;
+    int sliding_window;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        float* smem = &((*smem_ptr)[0]);
+
+        const size_t group = item.get_group(0);
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        const int q_idx = static_cast<int>(group / static_cast<size_t>(num_heads));
+        const int h = static_cast<int>(group % static_cast<size_t>(num_heads));
+        const int gqa_rep = num_heads / num_kv_heads;
+        const int kh = h / gqa_rep;
+        const int prefix_len = d_prefix_len[0];
+        const int q_pos = prefix_len + q_idx;
+        const float scale = sycl::rsqrt(static_cast<float>(head_dim));
+
+        const bf16* q_ptr = q + group * static_cast<size_t>(head_dim);
+        bf16* out_ptr = out + group * static_cast<size_t>(head_dim);
+
+        float q0 = (lid < head_dim) ? static_cast<float>(q_ptr[lid]) : 0.0f;
+        float q1 = (lid + 128 < head_dim) ? static_cast<float>(q_ptr[lid + 128]) : 0.0f;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float m_val = -1e30f;
+        float l_val = 0.0f;
+
+        int kv_start = 0;
+        if (sliding_window > 0) {
+            const int win_min = q_pos - sliding_window + 1;
+            if (win_min > kv_start) kv_start = win_min;
+        }
+        const int block_end = is_causal ? (q_idx + 1) : block_size;
+        const int prefix_count = (prefix_len > kv_start) ? (prefix_len - kv_start) : 0;
+        const int total_steps = prefix_count + block_end;
+
+        for (int step = 0; step < total_steps; ++step) {
+            const bf16* k_ptr = nullptr;
+            const bf16* v_ptr = nullptr;
+            if (step < prefix_count) {
+                const int kv_pos = kv_start + step;
+                const int slot = kv_pos % kv_capacity;
+                const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(num_kv_heads) + kh) *
+                                   static_cast<size_t>(head_dim);
+                k_ptr = k_cache + off;
+                v_ptr = v_cache + off;
+            } else {
+                const int b_idx = step - prefix_count;
+                const size_t off = (static_cast<size_t>(b_idx) * static_cast<size_t>(num_kv_heads) + kh) *
+                                   static_cast<size_t>(head_dim);
+                k_ptr = k_cur + off;
+                v_ptr = v_cur + off;
+            }
+
+            float dot = 0.0f;
+            if (lid < head_dim) dot = sycl::fma(q0, static_cast<float>(k_ptr[lid]), dot);
+            if (lid + 128 < head_dim) dot = sycl::fma(q1, static_cast<float>(k_ptr[lid + 128]), dot);
+            const float sg_dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
+            if (lane == 0) smem[sg_id] = sg_dot;
+            sycl::group_barrier(grp);
+            // Every thread reads the 8 subgroup partials directly (only 1 barrier per KV token instead of 8!)
+            float total_dot = smem[0] + smem[1] + smem[2] + smem[3] +
+                              smem[4] + smem[5] + smem[6] + smem[7];
+            const float score = total_dot * scale;
+            const float new_m = sycl::fmax(m_val, score);
+            const float exp_old = sycl::exp(m_val - new_m);
+            const float exp_cur = sycl::exp(score - new_m);
+            l_val = l_val * exp_old + exp_cur;
+            if (lid < head_dim) {
+                acc0 = acc0 * exp_old + exp_cur * static_cast<float>(v_ptr[lid]);
+            }
+            if (lid + 128 < head_dim) {
+                acc1 = acc1 * exp_old + exp_cur * static_cast<float>(v_ptr[lid + 128]);
+            }
+            m_val = new_m;
+            sycl::group_barrier(grp);
+        }
+
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        if (lid < head_dim) out_ptr[lid] = bf16(acc0 * inv_l);
+        if (lid + 128 < head_dim) out_ptr[lid + 128] = bf16(acc1 * inv_l);
+    }
+};
+
+// --- 6 & 7. Row-wise Top-K Stage 1 & Stage 2 ---
+struct DFlash2TopKStage1L0Kernel {
+    const bf16* logits;
+    float* scratch_vals;
+    int32_t* scratch_ids;
+    int rows;
+    int vocab_size;
+    int k;
+    int num_chunks;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[256]>(grp);
+        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[256]>(grp);
+        float* sm_val = &((*sm_val_ptr)[0]);
+        int32_t* sm_id = &((*sm_id_ptr)[0]);
+
+        const int group = static_cast<int>(item.get_group(0));
+        const int row = group / num_chunks;
+        if (row >= rows) return;
+        const int chunk = group % num_chunks;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int base_col = chunk * kTopkChunkSize;
+        const bf16* row_logits = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
+
+        float v[4];
+        int32_t id[4];
+        for (int j = 0; j < 4; ++j) {
+            const int col = base_col + lid + j * 256;
+            if (col < vocab_size) {
+                v[j] = static_cast<float>(row_logits[col]);
+                id[j] = col;
+            } else {
+                v[j] = -3.4e38f;
+                id[j] = vocab_size;
+            }
+        }
+
+        const size_t out_off = (static_cast<size_t>(row) * static_cast<size_t>(num_chunks) +
+                                static_cast<size_t>(chunk)) * static_cast<size_t>(k);
+
+        for (int t = 0; t < k; ++t) {
+            float best_v = -3.4e38f;
+            int32_t best_id = vocab_size;
+            for (int j = 0; j < 4; ++j) {
+                if (v[j] > best_v || (v[j] == best_v && id[j] < best_id)) {
+                    best_v = v[j];
+                    best_id = id[j];
+                }
+            }
+            sm_val[lid] = best_v;
+            sm_id[lid] = best_id;
+            sycl::group_barrier(grp);
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (lid < stride) {
+                    const float ov = sm_val[lid + stride];
+                    const int32_t oi = sm_id[lid + stride];
+                    if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
+                        sm_val[lid] = ov;
+                        sm_id[lid] = oi;
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+            const float win_v = sm_val[0];
+            const int32_t win_id = sm_id[0];
+            if (lid == 0) {
+                scratch_vals[out_off + t] = win_v;
+                scratch_ids[out_off + t] = win_id;
+            }
+            for (int j = 0; j < 4; ++j) {
+                if (id[j] == win_id) {
+                    v[j] = -3.4e38f;
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+    }
+};
+
+struct DFlash2TopKStage2L0Kernel {
+    float* scratch_vals;
+    int32_t* scratch_ids;
+    int32_t* out_ids_dev;
+    float* out_vals_dev;
+    int rows;
+    int vocab_size;
+    int k;
+    int num_chunks;
+    float output_multiplier;
+    float softcap;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[256]>(grp);
+        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[256]>(grp);
+        float* sm_val = &((*sm_val_ptr)[0]);
+        int32_t* sm_id = &((*sm_id_ptr)[0]);
+
+        const int row = static_cast<int>(item.get_group(0));
+        if (row >= rows) return;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int n_cand = num_chunks * k;
+        float* rv = scratch_vals + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
+        int32_t* ri = scratch_ids + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
+
+        for (int t = 0; t < k; ++t) {
+            float best_v = -3.4e38f;
+            int32_t best_id = vocab_size;
+            int best_pos = -1;
+            for (int idx = lid; idx < n_cand; idx += 256) {
+                const float cv = rv[idx];
+                const int32_t ci = ri[idx];
+                if (cv > best_v || (cv == best_v && ci < best_id)) {
+                    best_v = cv;
+                    best_id = ci;
+                    best_pos = idx;
+                }
+            }
+            sm_val[lid] = best_v;
+            sm_id[lid] = best_id;
+            sycl::group_barrier(grp);
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (lid < stride) {
+                    const float ov = sm_val[lid + stride];
+                    const int32_t oi = sm_id[lid + stride];
+                    if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
+                        sm_val[lid] = ov;
+                        sm_id[lid] = oi;
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+            const float win_v = sm_val[0];
+            const int32_t win_id = sm_id[0];
+            if (best_pos >= 0 && best_id == win_id) {
+                rv[best_pos] = -3.4e38f;
+            }
+            if (lid == 0) {
+                float x = win_v * output_multiplier;
+                if (softcap > 0.0f) {
+                    x = sycl::tanh(x / softcap) * softcap;
+                }
+                out_ids_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = win_id;
+                out_vals_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = x;
+            }
+            sycl::group_barrier(grp);
+        }
+    }
+};
+
+
+// --- 8. Elementwise SwiGLU (silu(gate) * up) ---
+struct DFlash2SwiGluL0Kernel {
+    const bf16* gate;
+    const bf16* up;
+    bf16* out;
+    int total;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const int idx = static_cast<int>(item.get_global_id(0));
+        if (idx >= total) return;
+        const float g = static_cast<float>(gate[idx]);
+        const float u = static_cast<float>(up[idx]);
+        const float silu = g / (1.0f + sycl::exp(-g));
+        out[idx] = bf16(silu * u);
+    }
+};
+
+
+// --- 9. Single-pass ESIMD 7-row / 8-row W8A16 (I8, gs=64, K%256==0) LM Head ---
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using df2_esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+
+constexpr int kDf2LmHeadW8WG = 64;
+
+template <bool ScaleBf16, int StaticRows>
+struct DFlash2LmHeadW8A16EsimdKernel {
+    const int8_t* W_q;
+    const void* scales;
+    const bf16* X;
+    bf16* Y;
+    int N;
+    int K;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int n = static_cast<int>(it.get_global_linear_id());
+        if (n >= N) return;
+
+        const int num_groups = K >> 6;
+        const int8_t* w_row = W_q + static_cast<size_t>(n) * static_cast<size_t>(K);
+        const size_t s_off = static_cast<size_t>(n) * static_cast<size_t>(num_groups);
+
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_x64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s16{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s8{
+            esimd::alignment<8>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        df2_esimd_simd<float, 32> acc[StaticRows];
+#pragma unroll
+        for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
+
+        auto load_w256 = [&](int k) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<int8_t, 256> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(w_row + k), props_w64);
+            return u.template bit_cast_view<int8_t>().read();
+        };
+        auto load_s4 = [&](int g) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<float, 4> {
+            if constexpr (ScaleBf16) {
+                return esimd::convert<float>(esimd::block_load<bf16, 4>(
+                    static_cast<const bf16*>(scales) + s_off + g, props_s8));
+            } else {
+                return esimd::block_load<float, 4>(
+                    static_cast<const float*>(scales) + s_off + g, props_s16);
+            }
+        };
+
+        auto process_256 = [&](df2_esimd_simd<int8_t, 256>& w256, int k_base,
+                               const df2_esimd_simd<float, 4>& sc4) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int k = k_base + (sub << 6);
+                const float s0 = sc4[sub];
+                df2_esimd_simd<float, 32> w_lo = esimd::convert<float>(w256.template select<32, 1>(sub * 64).read()) * s0;
+                df2_esimd_simd<float, 32> w_hi = esimd::convert<float>(w256.template select<32, 1>(sub * 64 + 32).read()) * s0;
+                // Stream X one row at a time from L1 cache to keep GRF footprint < 64 registers (zero spill!)
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    df2_esimd_simd<bf16, 64> xr = esimd::block_load<bf16, 64>(
+                        X + static_cast<size_t>(r) * static_cast<size_t>(K) + k, props_x64);
+                    df2_esimd_simd<float, 32> xl = esimd::convert<float>(xr.template select<32, 1>(0).read());
+                    df2_esimd_simd<float, 32> xh = esimd::convert<float>(xr.template select<32, 1>(32).read());
+                    acc[r] += w_lo * xl;
+                    acc[r] += w_hi * xh;
+                }
+            }
+        };
+
+        const int n256 = K >> 8;
+        df2_esimd_simd<int8_t, 256> w_cur = load_w256(0);
+        df2_esimd_simd<float, 4> s_cur = load_s4(0);
+        for (int b = 0; b < n256 - 1; ++b) {
+            df2_esimd_simd<int8_t, 256> w_nxt = load_w256((b + 1) << 8);
+            df2_esimd_simd<float, 4> s_nxt = load_s4((b + 1) << 2);
+            process_256(w_cur, b << 8, s_cur);
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+        process_256(w_cur, (n256 - 1) << 8, s_cur);
+
+#pragma unroll
+        for (int r = 0; r < StaticRows; ++r) {
+            df2_esimd_simd<float, 16> s16 = acc[r].template select<16, 1>(0) + acc[r].template select<16, 1>(16);
+            df2_esimd_simd<float, 8> s8 = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+            df2_esimd_simd<float, 4> s4 = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+            df2_esimd_simd<float, 2> s2 = s4.template select<2, 1>(0) + s4.template select<2, 1>(2);
+            Y[static_cast<size_t>(r) * static_cast<size_t>(N) + n] = bf16(s2[0] + s2[1]);
+        }
+    }
+};
+
+template <bool ScaleBf16, int StaticRows>
+void launch_lmhead_w8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                               const int8_t* wp, const void* sp,
+                               const bf16* xp, bf16* yp, int N, int K, const char* name) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(kDf2LmHeadW8WG), sycl::range<1>(kDf2LmHeadW8WG)),
+            DFlash2LmHeadW8A16EsimdKernel<ScaleBf16, StaticRows>{nullptr, nullptr, nullptr, nullptr, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2LmHeadW8A16EsimdKernel<ScaleBf16, StaticRows>>(actx, name, 6);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "df2_lmw8 arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "df2_lmw8 arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(xp), &xp), "df2_lmw8 arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "df2_lmw8 arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "df2_lmw8 arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "df2_lmw8 arg5");
+    l0_check(zeKernelSetGroupSize(zk, kDf2LmHeadW8WG, 1, 1), "df2_lmw8 setGroupSize");
+    const uint32_t wgs = static_cast<uint32_t>((N + kDf2LmHeadW8WG - 1) / kDf2LmHeadW8WG);
+    ze_group_count_t d{wgs, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_lmw8 launch");
+}
+
+} // namespace
+
+void append_dflash2_rmsnorm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* x, const bf16* w, bf16* out,
+    int rows, int hidden_size, float eps) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2RmsNormL0Kernel{nullptr, nullptr, nullptr, 0, 0, 0.0f});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2RmsNormL0Kernel>(actx, "dflash2_rmsnorm_bf16", 6);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(x), &x), "df2_rms arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(w), &w), "df2_rms arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(out), &out), "df2_rms arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(rows), &rows), "df2_rms arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(hidden_size), &hidden_size), "df2_rms arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(eps), &eps), "df2_rms arg5");
+    l0_check(zeKernelSetGroupSize(zk, 128, 1, 1), "df2_rms setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_rms launch");
+}
+
+void append_dflash2_add_rmsnorm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* h_inout, const bf16* delta, const bf16* w, bf16* norm_out,
+    int rows, int hidden_size, float eps) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2AddRmsNormL0Kernel{nullptr, nullptr, nullptr, nullptr, 0, 0, 0.0f});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2AddRmsNormL0Kernel>(actx, "dflash2_add_rmsnorm_bf16", 7);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(h_inout), &h_inout), "df2_addrms arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(delta), &delta), "df2_addrms arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(w), &w), "df2_addrms arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(norm_out), &norm_out), "df2_addrms arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(rows), &rows), "df2_addrms arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(hidden_size), &hidden_size), "df2_addrms arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(eps), &eps), "df2_addrms arg6");
+    l0_check(zeKernelSetGroupSize(zk, 128, 1, 1), "df2_addrms setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_addrms launch");
+}
+
+void append_dflash2_grouped_conv_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* hidden, const bf16* delta, const bf16* base, bf16* out,
+    int rows, int hidden_size, int block_size, int taps, int group_size, int side) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            DFlash2GroupedConvL0Kernel{nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2GroupedConvL0Kernel>(actx, "dflash2_grouped_conv_bf16", 10);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(hidden), &hidden), "df2_conv arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(delta), &delta), "df2_conv arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(base), &base), "df2_conv arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(out), &out), "df2_conv arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(rows), &rows), "df2_conv arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(hidden_size), &hidden_size), "df2_conv arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(block_size), &block_size), "df2_conv arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(taps), &taps), "df2_conv arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(group_size), &group_size), "df2_conv arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(side), &side), "df2_conv arg9");
+    l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "df2_conv setGroupSize");
+    const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(rows) * static_cast<size_t>(hidden_size) + 255u) / 256u);
+    ze_group_count_t d{wgs, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_conv launch");
+}
+
+void append_dflash2_head_rmsnorm_rope_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* src, const bf16* norm_weight, bf16* dst,
+    const int32_t* d_prefix_len,
+    int rows, int num_heads, int head_dim, float rope_theta, float eps) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2HeadRmsNormRopeCtrlL0Kernel{nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0.0f, 0.0f});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2HeadRmsNormRopeCtrlL0Kernel>(
+        actx, "dflash2_head_rmsnorm_rope_ctrl_bf16", 9);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(src), &src), "df2_rope arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(norm_weight), &norm_weight), "df2_rope arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(dst), &dst), "df2_rope arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(d_prefix_len), &d_prefix_len), "df2_rope arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(rows), &rows), "df2_rope arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_heads), &num_heads), "df2_rope arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(head_dim), &head_dim), "df2_rope arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(rope_theta), &rope_theta), "df2_rope arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(eps), &eps), "df2_rope arg8");
+    l0_check(zeKernelSetGroupSize(zk, 128, 1, 1), "df2_rope setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(rows * num_heads), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_rope launch");
+}
+
+void append_dflash2_block_attention_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int head_dim, int is_causal, int sliding_window) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2BlockAttentionCtrlL0Kernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                              nullptr, 0, 0, 0, 0, 0, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2BlockAttentionCtrlL0Kernel>(
+        actx, "dflash2_block_attention_ctrl_bf16", 14);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q), &q), "df2_attn arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_cur), &k_cur), "df2_attn arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_cur), &v_cur), "df2_attn arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(k_cache), &k_cache), "df2_attn arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(v_cache), &v_cache), "df2_attn arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(out), &out), "df2_attn arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_prefix_len), &d_prefix_len), "df2_attn arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(block_size), &block_size), "df2_attn arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(kv_capacity), &kv_capacity), "df2_attn arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads), &num_heads), "df2_attn arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(num_kv_heads), &num_kv_heads), "df2_attn arg10");
+    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(head_dim), &head_dim), "df2_attn arg11");
+    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(is_causal), &is_causal), "df2_attn arg12");
+    l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(sliding_window), &sliding_window), "df2_attn arg13");
+    l0_check(zeKernelSetGroupSize(zk, 128, 1, 1), "df2_attn setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(block_size * num_heads), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_attn launch");
+}
+
+void append_dflash2_row_topk_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* logits, int rows, int vocab_size, int k,
+    float output_multiplier, float softcap,
+    float* scratch_vals, int32_t* scratch_ids,
+    int32_t* out_ids_dev, float* out_vals_dev) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            DFlash2TopKStage1L0Kernel{nullptr, nullptr, nullptr, 0, 0, 0, 0});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            DFlash2TopKStage2L0Kernel{nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0.0f, 0.0f});
+    }
+    const int num_chunks = dflash2_topk_num_chunks(vocab_size);
+    ze_kernel_handle_t zk1 = get_or_load_l0_kernel<DFlash2TopKStage1L0Kernel>(
+        actx, "dflash2_topk_stage1_bf16", 7);
+    l0_check(zeKernelSetArgumentValue(zk1, 0, sizeof(logits), &logits), "df2_tk1 arg0");
+    l0_check(zeKernelSetArgumentValue(zk1, 1, sizeof(scratch_vals), &scratch_vals), "df2_tk1 arg1");
+    l0_check(zeKernelSetArgumentValue(zk1, 2, sizeof(scratch_ids), &scratch_ids), "df2_tk1 arg2");
+    l0_check(zeKernelSetArgumentValue(zk1, 3, sizeof(rows), &rows), "df2_tk1 arg3");
+    l0_check(zeKernelSetArgumentValue(zk1, 4, sizeof(vocab_size), &vocab_size), "df2_tk1 arg4");
+    l0_check(zeKernelSetArgumentValue(zk1, 5, sizeof(k), &k), "df2_tk1 arg5");
+    l0_check(zeKernelSetArgumentValue(zk1, 6, sizeof(num_chunks), &num_chunks), "df2_tk1 arg6");
+    l0_check(zeKernelSetGroupSize(zk1, 256, 1, 1), "df2_tk1 setGroupSize");
+    ze_group_count_t d1{static_cast<uint32_t>(rows * num_chunks), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk1, &d1, nullptr, 0, nullptr), "df2_tk1 launch");
+
+    l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "df2_tk barrier");
+
+    ze_kernel_handle_t zk2 = get_or_load_l0_kernel<DFlash2TopKStage2L0Kernel>(
+        actx, "dflash2_topk_stage2_bf16", 10);
+    l0_check(zeKernelSetArgumentValue(zk2, 0, sizeof(scratch_vals), &scratch_vals), "df2_tk2 arg0");
+    l0_check(zeKernelSetArgumentValue(zk2, 1, sizeof(scratch_ids), &scratch_ids), "df2_tk2 arg1");
+    l0_check(zeKernelSetArgumentValue(zk2, 2, sizeof(out_ids_dev), &out_ids_dev), "df2_tk2 arg2");
+    l0_check(zeKernelSetArgumentValue(zk2, 3, sizeof(out_vals_dev), &out_vals_dev), "df2_tk2 arg3");
+    l0_check(zeKernelSetArgumentValue(zk2, 4, sizeof(rows), &rows), "df2_tk2 arg4");
+    l0_check(zeKernelSetArgumentValue(zk2, 5, sizeof(vocab_size), &vocab_size), "df2_tk2 arg5");
+    l0_check(zeKernelSetArgumentValue(zk2, 6, sizeof(k), &k), "df2_tk2 arg6");
+    l0_check(zeKernelSetArgumentValue(zk2, 7, sizeof(num_chunks), &num_chunks), "df2_tk2 arg7");
+    l0_check(zeKernelSetArgumentValue(zk2, 8, sizeof(output_multiplier), &output_multiplier), "df2_tk2 arg8");
+    l0_check(zeKernelSetArgumentValue(zk2, 9, sizeof(softcap), &softcap), "df2_tk2 arg9");
+    l0_check(zeKernelSetGroupSize(zk2, 256, 1, 1), "df2_tk2 setGroupSize");
+    ze_group_count_t d2{static_cast<uint32_t>(rows), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk2, &d2, nullptr, 0, nullptr), "df2_tk2 launch");
+}
+
+
+void append_dflash2_swiglu_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* gate, const bf16* up, bf16* out, int total) {
+    if (total <= 0) return;
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            DFlash2SwiGluL0Kernel{nullptr, nullptr, nullptr, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2SwiGluL0Kernel>(
+        actx, "dflash2_swiglu_bf16", 4);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(gate), &gate), "df2_swiglu arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(up), &up), "df2_swiglu arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(out), &out), "df2_swiglu arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "df2_swiglu arg3");
+    l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "df2_swiglu setGroupSize");
+    const uint32_t wgs = static_cast<uint32_t>((total + 255) / 256);
+    ze_group_count_t d{wgs, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_swiglu launch");
+}
+
+
+bool append_dflash2_lmhead_w8a16_fast_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const void* W_q_i8, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int N, int K, int group_size) {
+    if (group_size != 64 || (K & 255) != 0 || N < 512) return false;
+    if (rows != 7 && rows != 8 && rows != 15) return false;
+    const auto* wp = static_cast<const int8_t*>(W_q_i8);
+    if (rows == 7) {
+        if (scale_is_bf16) launch_lmhead_w8_esimd_l0<true, 7>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sbf16_r7");
+        else               launch_lmhead_w8_esimd_l0<false, 7>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sf32_r7");
+        return true;
+    }
+    if (rows == 8) {
+        if (scale_is_bf16) launch_lmhead_w8_esimd_l0<true, 8>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sbf16_r8");
+        else               launch_lmhead_w8_esimd_l0<false, 8>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sf32_r8");
+        return true;
+    }
+    // rows == 15 -> 8 + 7 (2 passes instead of 4)
+    if (scale_is_bf16) {
+        launch_lmhead_w8_esimd_l0<true, 8>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sbf16_r8");
+        launch_lmhead_w8_esimd_l0<true, 7>(actx, cl, wp, scales, X + static_cast<size_t>(8) * K, Y + static_cast<size_t>(8) * N, N, K, "df2_lmw8_sbf16_r7");
+    } else {
+        launch_lmhead_w8_esimd_l0<false, 8>(actx, cl, wp, scales, X, Y, N, K, "df2_lmw8_sf32_r8");
+        launch_lmhead_w8_esimd_l0<false, 7>(actx, cl, wp, scales, X + static_cast<size_t>(8) * K, Y + static_cast<size_t>(8) * N, N, K, "df2_lmw8_sf32_r7");
+    }
+    return true;
+}
+
+} // namespace ops

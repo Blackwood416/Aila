@@ -1,0 +1,59 @@
+#pragma once
+
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+namespace ops {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+void append_dflash2_rmsnorm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* x, const bf16* w, bf16* out,
+    int rows, int hidden_size, float eps);
+
+void append_dflash2_add_rmsnorm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* h_inout, const bf16* delta, const bf16* w, bf16* norm_out,
+    int rows, int hidden_size, float eps);
+
+void append_dflash2_grouped_conv_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* hidden, const bf16* delta, const bf16* base, bf16* out,
+    int rows, int hidden_size, int block_size, int taps, int group_size, int side);
+
+void append_dflash2_head_rmsnorm_rope_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* src, const bf16* norm_weight, bf16* dst,
+    const int32_t* d_prefix_len,
+    int rows, int num_heads, int head_dim, float rope_theta, float eps);
+
+void append_dflash2_block_attention_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int head_dim, int is_causal, int sliding_window);
+
+void append_dflash2_row_topk_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* logits, int rows, int vocab_size, int k,
+    float output_multiplier, float softcap,
+    float* scratch_vals, int32_t* scratch_ids,
+    int32_t* out_ids_dev, float* out_vals_dev);
+
+void append_dflash2_swiglu_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* gate, const bf16* up, bf16* out, int total);
+
+// Single-pass ESIMD 7-row / 8-row W8A16 (I8, group_size=64, K%256==0) LM Head.
+// Returns true if appended; false if unsupported (caller falls back to 4-row chunks).
+bool append_dflash2_lmhead_w8a16_fast_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const void* W_q_i8, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int N, int K, int group_size);
+
+} // namespace ops

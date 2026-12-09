@@ -64,7 +64,7 @@ struct DFlash2StepResult {
 
 class DFlash2Runtime {
 public:
-    DFlash2Runtime() = default;
+    DFlash2Runtime();
     ~DFlash2Runtime();
 
     DFlash2Runtime(const DFlash2Runtime&) = delete;
@@ -144,8 +144,13 @@ private:
                                    Qwen35HybridBackend::Session& session,
                                    int commit_len);
 
+    struct Q4L0CopyCapture;
     void CaptureQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
-                              Qwen4ExpBnb4Backend::Session& session);
+                              Qwen4ExpBnb4Backend::Session& session,
+                              bool sycl_already_idle = false);
+    bool TrySubmitQ4L0CopyCapture(Context& ctx, Qwen4ExpBnb4Backend& target,
+                                  Qwen4ExpBnb4Backend::Session& session);
+    void WaitPendingQ4L0Capture();
     void RestoreAndReplayQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                                        Qwen4ExpBnb4Backend::Session& session,
                                        const int32_t* verify_tokens,
@@ -189,6 +194,12 @@ private:
     size_t q4_state_floats_ = 0;
     size_t q4_conv_floats_ = 0;
     size_t q4_ple_row_floats_ = 0;
+    uint8_t* q4_anchor_embed_host_ = nullptr;
+    bool q4_mask_embeds_cached_ = false;
+    bool q4_last_step_sycl_rollback_ = false;
+    sycl::event q4_rollback_ev_{};
+    std::unique_ptr<Q4L0CopyCapture> q4_l0_capture_;
+    int q4_last_swap_pos_ = 0;
 };
 
 } // namespace aila

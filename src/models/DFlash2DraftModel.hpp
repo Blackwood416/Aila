@@ -48,6 +48,16 @@ struct DFlash2LoadOptions {
     bool nf4_bf16_scales = true;
 };
 
+struct DFlash2LmHeadL0Desc {
+    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3 };
+    Kind kind = Kind::None;
+    const void* weight_ptr = nullptr;
+    const void* scale_ptr = nullptr;
+    bool weight_is_u8 = false;  // for W8A16 (false = I8, true = U8)
+    bool scale_is_bf16 = false;
+    int group_size = 64;
+};
+
 class DFlash2DraftModel {
 public:
     struct State {
@@ -63,7 +73,7 @@ public:
         void Reset() noexcept { prefix_len = 0; }
     };
 
-    DFlash2DraftModel() = default;
+    DFlash2DraftModel();
     ~DFlash2DraftModel();
 
     DFlash2DraftModel(const DFlash2DraftModel&) = delete;
@@ -119,6 +129,23 @@ public:
                               const float* unary_vals_dev,
                               int anchor_token_id,
                               std::vector<int32_t>& out_tokens);
+
+    // Monolithic Level Zero fused Draft + LM Head + TopK + Selector fast path.
+    // Returns true if executed on L0; false if caller should fall back to eager SYCL.
+    bool TryRunDraftAndSelectL0(Context& ctx,
+                                const State& state,
+                                const bf16* anchor_embed_host_src,
+                                const bf16* mask_embeds_dev,
+                                const bf16* block_embeds_dev_fallback,
+                                int start_pos,
+                                int anchor_token_id,
+                                const DFlash2LmHeadL0Desc& lm_head,
+                                bf16* logits_dev,
+                                std::vector<int32_t>& out_tokens,
+                                std::vector<float>* out_margins = nullptr);
+
+    // Wait for any pending SYCL AppendTargetContext barrier before issuing cross-queue L0 work.
+    void WaitPendingContextSync();
 
 private:
     struct Nf4LinearWeight {
@@ -209,6 +236,10 @@ private:
     Tensor topk_ids_dev_;      // [B-1, K] s32
     Tensor topk_vals_dev_;     // [B-1, K] f32
     Tensor selected_toks_dev_; // [B-1] s32
+    struct DraftL0Plan;
+    std::unique_ptr<DraftL0Plan> l0_plan_;
+    sycl::event last_ctx_ev_{};
+    bool has_pending_ctx_ev_ = false;
 };
 
 } // namespace aila

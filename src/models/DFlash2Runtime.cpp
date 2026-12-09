@@ -1,6 +1,8 @@
 #include "DFlash2Runtime.hpp"
 #include "../ops/DFlash2Ops.hpp"
 #include <aurex/ops_hc_moe.hpp>
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
 #include "../ops/GatedDeltaNetOps.hpp"
 #include "../profile/Profiling.hpp"
 #include <algorithm>
@@ -112,9 +114,43 @@ std::string DFlash2Stats::FormatSummary() const {
     return oss.str();
 }
 
+
+struct DFlash2Runtime::Q4L0CopyCapture {
+    aurex::Context* actx = nullptr;
+    ze_command_queue_handle_t copy_q = nullptr;
+    ze_command_list_handle_t cl = nullptr;
+    std::unique_ptr<aurex::EventPool> events;
+    uint64_t session_id = 0;
+    uint64_t session_gen = 0;
+    const void* state_ptr0 = nullptr;
+    const void* ple_ptr = nullptr;
+    bool pending = false;
+
+    void wait_pending() {
+        if (!pending) return;
+        if (events) (void)zeEventHostSynchronize(events->event(0), UINT64_MAX);
+        pending = false;
+    }
+
+    ~Q4L0CopyCapture() {
+        wait_pending();
+        if (copy_q) (void)zeCommandQueueSynchronize(copy_q, UINT64_MAX);
+        if (cl) (void)zeCommandListDestroy(cl);
+        events.reset();
+        if (copy_q) (void)zeCommandQueueDestroy(copy_q);
+    }
+};
+
+DFlash2Runtime::DFlash2Runtime() = default;
+
 DFlash2Runtime::~DFlash2Runtime() {
+    q4_l0_capture_.reset();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
+        if (q4_anchor_embed_host_) {
+            try { ctx_->free_host(q4_anchor_embed_host_); } catch (...) {}
+            q4_anchor_embed_host_ = nullptr;
+        }
         if (greedy_host_) {
             try { ctx_->free_host(greedy_host_); } catch (...) {}
             greedy_host_ = nullptr;
@@ -206,6 +242,23 @@ void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& ctx, Qwen4ExpBnb4Backend& ta
     q4_saved_conv_heads_.assign(static_cast<size_t>(num_layers), 0);
     q4_saved_compressed_blocks_.assign(static_cast<size_t>(num_layers), 0);
     target.ensure_runtime_buffers(ctx, std::max(B, 16));
+
+    const size_t row_bytes = static_cast<size_t>(draft_.Config().hidden_size) * sizeof(bf16);
+    if (!q4_anchor_embed_host_) {
+        q4_anchor_embed_host_ = static_cast<uint8_t*>(ctx.alloc_host(row_bytes));
+    }
+    q4_mask_embeds_cached_ = false;
+    const int mask_id = draft_.Config().mask_token_id;
+    if (target.embed_host_.valid() && mask_id >= 0 && mask_id < target.embed_host_.shape[0]) {
+        std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
+        const uint8_t* src_mask = target.embed_host_.ptr + static_cast<size_t>(mask_id) * row_bytes;
+        for (int r = 0; r < B - 1; ++r) {
+            std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, src_mask, row_bytes);
+        }
+        ctx.memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
+                       mask_rows.data(), mask_rows.size());
+        q4_mask_embeds_cached_ = true;
+    }
 }
 
 bool DFlash2Runtime::InitQwen35(Context& ctx,
@@ -498,26 +551,130 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen35(
 // Qwen4Exp Target Implementation
 // ============================================================================
 
+bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
+                                              Qwen4ExpBnb4Backend& target,
+                                              Qwen4ExpBnb4Backend::Session& session) {
+    static const bool s_l0_copy = aila::env::read_flag("AILA_DFLASH2_L0_COPY_CAPTURE", true);
+    if (!s_l0_copy) return false;
+    auto& actx = ctx.aurex();
+    if (!actx.device_info().has_dedicated_copy_engine) return false;
+    if (!q4_gdn_state_ckpt_.valid() || !q4_gdn_conv_ckpt_.valid() || !q4_ple_conv_ckpt_.valid()) return false;
+    if (!session.ple_state_.conv_state.valid()) return false;
+
+    const void* state_ptr0 = nullptr;
+    for (size_t l = 0; l < target.layers_.size(); ++l) {
+        if (target.layers_[l].is_linear) {
+            state_ptr0 = session.layerCaches_[l].linear_state.data();
+            break;
+        }
+    }
+    if (!state_ptr0) return false;
+
+    if (!q4_l0_capture_) {
+        q4_l0_capture_ = std::make_unique<Q4L0CopyCapture>();
+        q4_l0_capture_->actx = &actx;
+        ze_command_queue_desc_t qd{
+            ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr,
+            actx.copy_ordinal(), 0, 0,
+            ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
+            ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
+        if (zeCommandQueueCreate(actx.ze_context(), actx.ze_device(), &qd, &q4_l0_capture_->copy_q) != ZE_RESULT_SUCCESS) {
+            q4_l0_capture_.reset();
+            return false;
+        }
+        q4_l0_capture_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+    }
+    auto& cap = *q4_l0_capture_;
+    cap.wait_pending();
+
+    const bool valid_cl = cap.cl != nullptr &&
+        cap.session_id == session.session_instance_id() &&
+        cap.session_gen == session.generation() &&
+        cap.state_ptr0 == state_ptr0 &&
+        cap.ple_ptr == session.ple_state_.conv_state.data();
+    if (!valid_cl) {
+        if (cap.cl) {
+            (void)zeCommandQueueSynchronize(cap.copy_q, UINT64_MAX);
+            (void)zeCommandListDestroy(cap.cl);
+            cap.cl = nullptr;
+        }
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.copy_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cap.cl) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
+        const size_t state_bytes = q4_state_floats_ * sizeof(float);
+        const size_t conv_bytes = q4_conv_floats_ * sizeof(float);
+        int lin_idx = 0;
+        for (size_t l = 0; l < target.layers_.size(); ++l) {
+            if (!target.layers_[l].is_linear) continue;
+            auto& lc = session.layerCaches_[l];
+            float* dst_s = q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_;
+            float* dst_c = q4_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_;
+            if (zeCommandListAppendMemoryCopy(cap.cl, dst_s, lc.linear_state.data(), state_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(cap.cl, dst_c, lc.linear_conv_state.data(), conv_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(cap.cl);
+                cap.cl = nullptr;
+                return false;
+            }
+            ++lin_idx;
+        }
+        const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
+                                          q4_ple_conv_ckpt_.size_bytes());
+        if (zeCommandListAppendMemoryCopy(cap.cl, q4_ple_conv_ckpt_.data(), session.ple_state_.conv_state.data(),
+                                          ple_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListAppendBarrier(cap.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(cap.cl) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(cap.cl);
+            cap.cl = nullptr;
+            return false;
+        }
+        cap.session_id = session.session_instance_id();
+        cap.session_gen = session.generation();
+        cap.state_ptr0 = state_ptr0;
+        cap.ple_ptr = session.ple_state_.conv_state.data();
+    }
+    cap.events->reset(0);
+    if (zeCommandQueueExecuteCommandLists(cap.copy_q, 1, &cap.cl, nullptr) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    cap.pending = true;
+    return true;
+}
+
+void DFlash2Runtime::WaitPendingQ4L0Capture() {
+    if (q4_l0_capture_) q4_l0_capture_->wait_pending();
+}
+
 void DFlash2Runtime::CaptureQwen4ExpState(Context& ctx,
                                           Qwen4ExpBnb4Backend& target,
-                                          Qwen4ExpBnb4Backend::Session& session) {
+                                          Qwen4ExpBnb4Backend::Session& session,
+                                          bool sycl_already_idle) {
     q4_saved_len_ = session.currentLength_;
     q4_saved_no_miss_ = session.consecutive_no_miss_layers_;
     q4_saved_ple_tokens_ = session.ple_state_.prev_tokens;
     q4_saved_ple_head_ = session.ple_state_.conv_head;
+    const bool has_dev_heads = session.ple_state_.conv_head_dev.valid() || session.graph_gdn_state_enabled_;
     if (session.ple_state_.conv_head_dev.valid()) {
         ctx.memcpy_d2h(&q4_saved_ple_head_, session.ple_state_.conv_head_dev.data(),
                        sizeof(q4_saved_ple_head_));
     }
-    target.SynchronizeGdnDeviceHeadsToHost(ctx, session);
-
-    int lin_idx = 0;
+    if (has_dev_heads) {
+        target.SynchronizeGdnDeviceHeadsToHost(ctx, session);
+    }
     const size_t num_layers = target.layers_.size();
     for (size_t l = 0; l < num_layers; ++l) {
-        const auto& layer = target.layers_[l];
         auto& lc = session.layerCaches_[l];
         q4_saved_conv_heads_[l] = lc.linear_conv_head;
         q4_saved_compressed_blocks_[l] = lc.num_compressed_blocks;
+    }
+    if (sycl_already_idle && !has_dev_heads && TrySubmitQ4L0CopyCapture(ctx, target, session)) {
+        return;
+    }
+
+    int lin_idx = 0;
+    for (size_t l = 0; l < num_layers; ++l) {
+        const auto& layer = target.layers_[l];
+        auto& lc = session.layerCaches_[l];
         if (!layer.is_linear) continue;
         if (lc.linear_state.valid() && q4_gdn_state_ckpt_.valid()) {
             ctx.queue().memcpy(
@@ -665,6 +822,7 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
         throw std::invalid_argument("DFlash2Runtime::PrefillQwen4Exp: empty prompt_tokens");
     }
     state.Reset();
+    q4_last_swap_pos_ = 0;
     const auto& cfg = draft_.Config();
 
     struct CaptureGuard {
@@ -721,34 +879,102 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
     const int V = cfg.vocab_size;
     const int start_pos = session.CurrentLength();
 
-    // 1. Embed [anchor_token, MASK, ..., MASK] via shared target embedding into buf_.x
+    // 0. Kick off async Copy Engine GDN/PLE checkpoint capture BEFORE Drafter so it overlaps 100%!
     const auto t0 = Clock::now();
-    std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
-    block_ids_host[0] = anchor_token;
-    ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
-    target.ensure_runtime_buffers(ctx, B);
-    target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_ids_host.data(), nullptr, start_pos);
-    if (target.embed_h2d_event_ != sycl::event{}) {
-        target.embed_h2d_event_.wait_and_throw();
-        target.embed_h2d_event_ = sycl::event{};
+    if (q4_last_step_sycl_rollback_) {
+        if (q4_rollback_ev_ != sycl::event{}) {
+            q4_rollback_ev_.wait_and_throw();
+            q4_rollback_ev_ = sycl::event{};
+        } else {
+            ctx.synchronize();
+        }
+        q4_last_step_sycl_rollback_ = false;
     }
-    const auto t1 = Clock::now();
+    const bool pre_captured_chunk0 = (!session.ple_state_.conv_head_dev.valid() && !session.graph_gdn_state_enabled_);
+    if (pre_captured_chunk0) {
+        CaptureQwen4ExpState(ctx, target, session, /*sycl_already_idle=*/true);
+    }
 
-    // 2. Run parallel 5-layer DFlash 2 drafter
-    Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, target.buf_.x.data_as<bf16>(), start_pos);
-    const auto t2 = Clock::now();
-
-    // 3. Project proposal positions [1..B-1] via shared target LM head
-    bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
-    Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-    (void)target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
-    const auto t3 = Clock::now();
-
-    // 4. Low-rank CandidateSelector greedy path walk
+    // 1-4. Try Monolithic Level Zero Fused Draft + LM Head + TopK + Selector fast path!
     std::vector<int32_t> proposals;
-    draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
-                                  anchor_token, proposals);
-    const auto t4 = Clock::now();
+    std::vector<float> draft_margins;
+    bool used_l0_draft = false;
+    Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
+
+    {
+        DFlash2LmHeadL0Desc lm_desc{};
+        if (target.lmHeadNf4Enabled_) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
+            lm_desc.weight_ptr = target.lm_head_nf4_weight_.data();
+            lm_desc.scale_ptr = target.lm_head_nf4_absmax_.data();
+            lm_desc.scale_is_bf16 = (target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        } else if (target.lmHeadQ8Enabled_) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
+            lm_desc.weight_ptr = target.lm_head_q8_weight_.data();
+            lm_desc.scale_ptr = target.lm_head_q8_scale_.data();
+            lm_desc.weight_is_u8 = (target.lm_head_q8_weight_.dtype() == aila::DType::u8);
+            lm_desc.scale_is_bf16 = (target.lm_head_q8_scale_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        }
+
+        const bool has_host_anchor = (q4_mask_embeds_cached_ && target.embed_host_.valid() &&
+                                      anchor_token >= 0 && anchor_token < target.embed_host_.shape[0]);
+        if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
+                target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+            const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
+            t1 = Clock::now();
+            used_l0_draft = draft_.TryRunDraftAndSelectL0(
+                ctx, state, anchor_host_src, mask_dev, nullptr,
+                start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
+                proposals, &draft_margins);
+            if (used_l0_draft) {
+                t2 = Clock::now();
+                t3 = t2;
+                t4 = t2;
+            }
+        }
+    }
+
+    if (!used_l0_draft) {
+        // Fallback: eager SYCL Draft + LM Head + Selector
+        bf16* draft_input_embeds = nullptr;
+        if (q4_mask_embeds_cached_ && target.embed_host_.valid() && q4_anchor_embed_host_ &&
+            anchor_token >= 0 && anchor_token < target.embed_host_.shape[0]) {
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            std::memcpy(q4_anchor_embed_host_,
+                        target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                        row_bytes);
+            (void)ctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
+            draft_input_embeds = block_embeds_dev_.data_as<bf16>();
+        } else {
+            std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+            block_ids_host[0] = anchor_token;
+            ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+            target.ensure_runtime_buffers(ctx, B);
+            target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_ids_host.data(), nullptr, start_pos);
+            if (target.embed_h2d_event_ != sycl::event{}) {
+                target.embed_h2d_event_.wait_and_throw();
+                target.embed_h2d_event_ = sycl::event{};
+            }
+            draft_input_embeds = target.buf_.x.data_as<bf16>();
+        }
+        t1 = Clock::now();
+
+        Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, draft_input_embeds, start_pos);
+        t2 = Clock::now();
+
+        bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
+        Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+        (void)target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
+        t3 = Clock::now();
+
+        draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+                                      anchor_token, proposals);
+        t4 = Clock::now();
+    }
 
     for (int j = 0; j < B - 1; ++j) {
         if (proposals[static_cast<size_t>(j)] < 0 || proposals[static_cast<size_t>(j)] >= V) {
@@ -773,23 +999,74 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
     double step_rollback_ms = 0.0;
     double step_ctx_ms = 0.0;
 
+    struct DeferSwapGuard {
+        Qwen4ExpBnb4Backend& backend;
+        Qwen4ExpBnb4Backend::Session& session;
+        Context& ctx;
+        int& last_swap_pos;
+        DeferSwapGuard(Qwen4ExpBnb4Backend& b, Qwen4ExpBnb4Backend::Session& s, Context& c, int& last_pos)
+            : backend(b), session(s), ctx(c), last_swap_pos(last_pos) {
+            backend.defer_adaptive_swap_to_caller_ = true;
+        }
+        ~DeferSwapGuard() {
+            backend.defer_adaptive_swap_to_caller_ = false;
+            if (backend.pending_adaptive_swap_) {
+                static const int s_swap_interval = aila::env::read_int_raw("AILA_DFLASH2_SWAP_INTERVAL", 32);
+                const int cur_pos = session.CurrentLength();
+                if (s_swap_interval > 0 && (cur_pos < last_swap_pos || (cur_pos - last_swap_pos) >= s_swap_interval)) {
+                    last_swap_pos = cur_pos;
+                    try { backend.RunPendingAdaptiveSwap(ctx); } catch (...) {}
+                } else {
+                    backend.pending_adaptive_swap_ = false;
+                }
+            }
+        }
+    } deferSwapGuard(target, session, ctx, q4_last_swap_pos_);
+
     bool finished = false;
     constexpr int kVerifyChunk = 4;
+    static const int s_adaptive_chunk = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK", 1);
+    static const float s_chunk2_m0 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M0", 2.0f);
+    static const float s_chunk2_m1 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M1", 1.5f);
+    static const bool s_log_margins = aila::env::read_flag("AILA_DFLASH2_LOG_MARGINS", false);
     std::vector<int32_t> chunk_top1(kVerifyChunk, 0);
-    for (int off = 0; off < B && !finished; off += kVerifyChunk) {
-        const int chunk = std::min(kVerifyChunk, B - off);
+    for (int off = 0; off < B && !finished; ) {
+        const int rem_block = B - off;
+        const int rem_budget = max_emit_tokens - static_cast<int>(res.emitted_tokens.size());
+        int chunk = std::min(kVerifyChunk, rem_block);
+        // Clamp final budget tail to 2 rows (min rows supporting L0 dflash2_capture) when <= 2 tokens remain.
+        if (rem_budget <= 2 && rem_block >= 2 && (rem_block % 2 == 0)) {
+            chunk = 2;
+        } else if (s_adaptive_chunk > 0 && chunk == 4 && (rem_block % 2 == 0) &&
+                   static_cast<int>(draft_margins.size()) >= off + 2) {
+            const float m0 = draft_margins[static_cast<size_t>(off)];
+            const float m1 = draft_margins[static_cast<size_t>(off + 1)];
+            if (m0 < s_chunk2_m0 || (m0 < s_chunk2_m0 * 2.0f && m1 < s_chunk2_m1)) {
+                chunk = 2;
+            }
+        }
         const int chunk_start_pos = session.CurrentLength();
 
         const auto tv0 = Clock::now();
-        ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data() + off,
-                       static_cast<size_t>(chunk) * sizeof(int32_t));
-        CaptureQwen4ExpState(ctx, target, session);
+        if (!target.embed_host_.valid()) {
+            ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data() + off,
+                           static_cast<size_t>(chunk) * sizeof(int32_t));
+        }
+        if (off == 0 && pre_captured_chunk0) {
+            WaitPendingQ4L0Capture();
+        } else {
+            CaptureQwen4ExpState(ctx, target, session, /*sycl_already_idle=*/(off > 0));
+            WaitPendingQ4L0Capture();
+        }
 
         Tensor* verify_logits = nullptr;
         {
             struct CaptureGuard {
                 Qwen4ExpBnb4Backend& b;
-                ~CaptureGuard() { b.dflash2_capture_ = {}; }
+                ~CaptureGuard() {
+                    b.dflash2_capture_ = {};
+                    b.mtp_sycl_idle_for_l0_ = false;
+                }
             } guard{target};
 
             target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
@@ -797,6 +1074,7 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
             target.dflash2_capture_.aux_max_rows = B;
             target.dflash2_capture_.linear_inputs_dev = q4_linear_inputs_dev_.data_as<bf16>();
             target.dflash2_capture_.linear_inputs_stride = B;
+            target.mtp_sycl_idle_for_l0_ = (off == 0 && used_l0_draft && pre_captured_chunk0 && target.embed_host_.valid());
 
             ForwardOptions opts{SnapshotPolicy::None, true};
             opts.decode_verification = true;
@@ -844,6 +1122,8 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
         const auto tr0 = Clock::now();
         if (chunk_commit < chunk) {
             RestoreAndReplayQwen4ExpState(ctx, target, session, verify_ids_host.data() + off, chunk_commit);
+            q4_rollback_ev_ = ctx.queue().ext_oneapi_submit_barrier();
+            q4_last_step_sycl_rollback_ = true;
         }
         target.CommitStreamedIndexerTail(ctx, session, chunk_start_pos, chunk_start_pos + chunk_commit);
         const auto tr1 = Clock::now();
@@ -856,6 +1136,17 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
             const auto tc1 = Clock::now();
             step_ctx_ms += elapsed_ms(tc0, tc1);
         }
+        off += chunk;
+    }
+    if (s_log_margins && !draft_margins.empty()) {
+        std::ostringstream moss;
+        moss << "[DF2Margin] acc=" << res.accept_len << " m=[";
+        for (size_t i = 0; i < draft_margins.size(); ++i) {
+            if (i) moss << ",";
+            moss << std::fixed << std::setprecision(2) << draft_margins[i];
+        }
+        moss << "]";
+        AILA_LOG_INFO("%s", moss.str().c_str());
     }
 
     if (!res.emitted_tokens.empty()) {
