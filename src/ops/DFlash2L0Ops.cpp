@@ -679,6 +679,230 @@ void launch_lmhead_w8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_lmw8 launch");
 }
 
+
+// --- 10. Zero-Barrier Subgroup-16 Split-K FlashDecoding (HeadDim = 128 or 256) ---
+constexpr int kDf2AttnSplitKWgSgs = 8; // 8 subgroups x 16 lanes = 128 threads/WG
+
+template <int HeadDim>
+struct DFlash2BlockAttnSplitKStage1Kernel {
+    const bf16* q;
+    const bf16* k_cur;
+    const bf16* v_cur;
+    const bf16* k_cache;
+    const bf16* v_cache;
+    const int32_t* d_prefix_len;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    int block_size;
+    int kv_capacity;
+    int num_heads;
+    int num_kv_heads;
+    int is_causal;
+    int sliding_window;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        constexpr int kElems = HeadDim / 16;
+        auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int global_sg = static_cast<int>(item.get_group(0)) * kDf2AttnSplitKWgSgs + sg_id;
+        const int qh = global_sg / kDFlash2AttnSplitK;
+        const int split = global_sg % kDFlash2AttnSplitK;
+        if (qh >= block_size * num_heads) return;
+
+        const int q_idx = qh / num_heads;
+        const int h = qh % num_heads;
+        const int gqa_rep = num_heads / num_kv_heads;
+        const int kh = h / gqa_rep;
+        const int prefix_len = d_prefix_len[0];
+        const int q_pos = prefix_len + q_idx;
+
+        int kv_start = 0;
+        if (sliding_window > 0) {
+            const int win_min = q_pos - sliding_window + 1;
+            if (win_min > kv_start) kv_start = win_min;
+        }
+        const int block_end = is_causal ? (q_idx + 1) : block_size;
+        const int prefix_count = (prefix_len > kv_start) ? (prefix_len - kv_start) : 0;
+        const int total_steps = prefix_count + block_end;
+
+        const int chunk = (total_steps + kDFlash2AttnSplitK - 1) / kDFlash2AttnSplitK;
+        const int s_beg = split * chunk;
+        const int s_end = (s_beg + chunk < total_steps) ? (s_beg + chunk) : total_steps;
+        const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
+
+        if (s_beg >= s_end) {
+            if (lane == 0) {
+                partial_m[ml_idx] = -1e30f;
+                partial_l[ml_idx] = 0.0f;
+            }
+            return;
+        }
+
+        const float scale = sycl::rsqrt(static_cast<float>(HeadDim));
+        const bf16* q_ptr = q + static_cast<size_t>(qh) * HeadDim;
+        float q_reg[kElems];
+        float acc[kElems];
+#pragma unroll
+        for (int e = 0; e < kElems; ++e) {
+            q_reg[e] = static_cast<float>(q_ptr[e * 16 + lane]);
+            acc[e] = 0.0f;
+        }
+        float m_val = -1e30f;
+        float l_val = 0.0f;
+
+        for (int step = s_beg; step < s_end; ++step) {
+            const bf16* k_ptr = nullptr;
+            const bf16* v_ptr = nullptr;
+            if (step < prefix_count) {
+                const int kv_pos = kv_start + step;
+                const int slot = kv_pos % kv_capacity;
+                const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(num_kv_heads) + kh) *
+                                   static_cast<size_t>(HeadDim);
+                k_ptr = k_cache + off;
+                v_ptr = v_cache + off;
+            } else {
+                const int b_idx = step - prefix_count;
+                const size_t off = (static_cast<size_t>(b_idx) * static_cast<size_t>(num_kv_heads) + kh) *
+                                   static_cast<size_t>(HeadDim);
+                k_ptr = k_cur + off;
+                v_ptr = v_cur + off;
+            }
+
+            float dot = 0.0f;
+#pragma unroll
+            for (int e = 0; e < kElems; ++e) {
+                dot = sycl::fma(q_reg[e], static_cast<float>(k_ptr[e * 16 + lane]), dot);
+            }
+            const float total_dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
+            const float score = total_dot * scale;
+            const float new_m = sycl::fmax(m_val, score);
+            const float exp_old = sycl::exp(m_val - new_m);
+            const float exp_cur = sycl::exp(score - new_m);
+            l_val = l_val * exp_old + exp_cur;
+#pragma unroll
+            for (int e = 0; e < kElems; ++e) {
+                acc[e] = sycl::fma(exp_cur, static_cast<float>(v_ptr[e * 16 + lane]), acc[e] * exp_old);
+            }
+            m_val = new_m;
+        }
+
+        if (lane == 0) {
+            partial_m[ml_idx] = m_val;
+            partial_l[ml_idx] = l_val;
+        }
+        float* po = partial_o + ml_idx * static_cast<size_t>(HeadDim);
+#pragma unroll
+        for (int e = 0; e < kElems; ++e) {
+            po[e * 16 + lane] = acc[e];
+        }
+    }
+};
+
+template <int HeadDim>
+struct DFlash2BlockAttnSplitKStage2Kernel {
+    const float* partial_o;
+    const float* partial_m;
+    const float* partial_l;
+    bf16* out;
+    int total_qh;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        constexpr int kElems = HeadDim / 16;
+        auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(item.get_group(0)) * kDf2AttnSplitKWgSgs + sg_id;
+        if (qh >= total_qh) return;
+
+        const size_t base_ml = static_cast<size_t>(qh) * kDFlash2AttnSplitK;
+        const float m_s = partial_m[base_ml + lane];
+        const float l_s = partial_l[base_ml + lane];
+        const float g_max = sycl::reduce_over_group(sg, (l_s > 0.0f) ? m_s : -1e30f, sycl::maximum<float>{});
+        const float my_alpha = (l_s > 0.0f) ? sycl::exp(m_s - g_max) : 0.0f;
+        const float g_l = sycl::reduce_over_group(sg, l_s * my_alpha, sycl::plus<float>{});
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        float out_acc[kElems];
+#pragma unroll
+        for (int e = 0; e < kElems; ++e) out_acc[e] = 0.0f;
+
+        for (int s = 0; s < kDFlash2AttnSplitK; ++s) {
+            const float a = sycl::select_from_group(sg, my_alpha, s);
+            if (a == 0.0f) continue;
+            const float* po = partial_o + (base_ml + static_cast<size_t>(s)) * static_cast<size_t>(HeadDim);
+#pragma unroll
+            for (int e = 0; e < kElems; ++e) {
+                out_acc[e] = sycl::fma(a, po[e * 16 + lane], out_acc[e]);
+            }
+        }
+
+        bf16* out_ptr = out + static_cast<size_t>(qh) * static_cast<size_t>(HeadDim);
+#pragma unroll
+        for (int e = 0; e < kElems; ++e) {
+            out_ptr[e * 16 + lane] = bf16(out_acc[e] * inv_l);
+        }
+    }
+};
+
+template <int HeadDim>
+void launch_block_attn_splitk_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window,
+    const char* name1, const char* name2) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2BlockAttnSplitKStage1Kernel<HeadDim>{
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2BlockAttnSplitKStage2Kernel<HeadDim>{
+                nullptr, nullptr, nullptr, nullptr, 0});
+    }
+    const int total_qh = block_size * num_heads;
+    ze_kernel_handle_t zk1 = get_or_load_l0_kernel<DFlash2BlockAttnSplitKStage1Kernel<HeadDim>>(actx, name1, 15);
+    l0_check(zeKernelSetArgumentValue(zk1, 0, sizeof(q), &q), "df2_sk1 arg0");
+    l0_check(zeKernelSetArgumentValue(zk1, 1, sizeof(k_cur), &k_cur), "df2_sk1 arg1");
+    l0_check(zeKernelSetArgumentValue(zk1, 2, sizeof(v_cur), &v_cur), "df2_sk1 arg2");
+    l0_check(zeKernelSetArgumentValue(zk1, 3, sizeof(k_cache), &k_cache), "df2_sk1 arg3");
+    l0_check(zeKernelSetArgumentValue(zk1, 4, sizeof(v_cache), &v_cache), "df2_sk1 arg4");
+    l0_check(zeKernelSetArgumentValue(zk1, 5, sizeof(d_prefix_len), &d_prefix_len), "df2_sk1 arg5");
+    l0_check(zeKernelSetArgumentValue(zk1, 6, sizeof(partial_o), &partial_o), "df2_sk1 arg6");
+    l0_check(zeKernelSetArgumentValue(zk1, 7, sizeof(partial_m), &partial_m), "df2_sk1 arg7");
+    l0_check(zeKernelSetArgumentValue(zk1, 8, sizeof(partial_l), &partial_l), "df2_sk1 arg8");
+    l0_check(zeKernelSetArgumentValue(zk1, 9, sizeof(block_size), &block_size), "df2_sk1 arg9");
+    l0_check(zeKernelSetArgumentValue(zk1, 10, sizeof(kv_capacity), &kv_capacity), "df2_sk1 arg10");
+    l0_check(zeKernelSetArgumentValue(zk1, 11, sizeof(num_heads), &num_heads), "df2_sk1 arg11");
+    l0_check(zeKernelSetArgumentValue(zk1, 12, sizeof(num_kv_heads), &num_kv_heads), "df2_sk1 arg12");
+    l0_check(zeKernelSetArgumentValue(zk1, 13, sizeof(is_causal), &is_causal), "df2_sk1 arg13");
+    l0_check(zeKernelSetArgumentValue(zk1, 14, sizeof(sliding_window), &sliding_window), "df2_sk1 arg14");
+    l0_check(zeKernelSetGroupSize(zk1, 128, 1, 1), "df2_sk1 setGroupSize");
+    const uint32_t wgs1 = static_cast<uint32_t>((total_qh * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    ze_group_count_t d1{wgs1, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk1, &d1, nullptr, 0, nullptr), "df2_sk1 launch");
+
+    l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "df2_sk barrier");
+
+    ze_kernel_handle_t zk2 = get_or_load_l0_kernel<DFlash2BlockAttnSplitKStage2Kernel<HeadDim>>(actx, name2, 5);
+    l0_check(zeKernelSetArgumentValue(zk2, 0, sizeof(partial_o), &partial_o), "df2_sk2 arg0");
+    l0_check(zeKernelSetArgumentValue(zk2, 1, sizeof(partial_m), &partial_m), "df2_sk2 arg1");
+    l0_check(zeKernelSetArgumentValue(zk2, 2, sizeof(partial_l), &partial_l), "df2_sk2 arg2");
+    l0_check(zeKernelSetArgumentValue(zk2, 3, sizeof(out), &out), "df2_sk2 arg3");
+    l0_check(zeKernelSetArgumentValue(zk2, 4, sizeof(total_qh), &total_qh), "df2_sk2 arg4");
+    l0_check(zeKernelSetGroupSize(zk2, 128, 1, 1), "df2_sk2 setGroupSize");
+    const uint32_t wgs2 = static_cast<uint32_t>((total_qh + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    ze_group_count_t d2{wgs2, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk2, &d2, nullptr, 0, nullptr), "df2_sk2 launch");
+}
+
 } // namespace
 
 void append_dflash2_rmsnorm_bf16_l0(
@@ -906,6 +1130,38 @@ bool append_dflash2_lmhead_w8a16_fast_l0(
         launch_lmhead_w8_esimd_l0<false, 7>(actx, cl, wp, scales, X + static_cast<size_t>(8) * K, Y + static_cast<size_t>(8) * N, N, K, "df2_lmw8_sf32_r7");
     }
     return true;
+}
+
+
+void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int head_dim, int is_causal, int sliding_window) {
+    if (partial_o && partial_m && partial_l) {
+        if (head_dim == 128) {
+            launch_block_attn_splitk_l0<128>(
+                actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                partial_o, partial_m, partial_l,
+                block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                "df2_attn_sk1_d128", "df2_attn_sk2_d128");
+            return;
+        }
+        if (head_dim == 256) {
+            launch_block_attn_splitk_l0<256>(
+                actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                partial_o, partial_m, partial_l,
+                block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                "df2_attn_sk1_d256", "df2_attn_sk2_d256");
+            return;
+        }
+    }
+    append_dflash2_block_attention_ctrl_bf16_l0(
+        actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+        block_size, kv_capacity, num_heads, num_kv_heads, head_dim, is_causal, sliding_window);
 }
 
 } // namespace ops

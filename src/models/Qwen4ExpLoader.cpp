@@ -610,8 +610,10 @@ bool Qwen4ExpBnb4Backend::load(
                          aila::env::kv_quant_format_is_int8();
     const size_t kv_element_bytes = int8_kv ? 1 : sizeof(bf16);
     const int expert_cache_mb = aila::env::read_int("AILA_Q4E_EXPERT_CACHE_MB", 0);
-    const bool mtp_enabled = aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
-                             aila::env::read_flag("AILA_Q4E_SERVER_MTP", false);
+    const bool dflash2_enabled = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+    const bool mtp_enabled = !dflash2_enabled &&
+                             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                              aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_element_bytes);
     const bool dxgi_budget_enabled = aila::env::read_flag("AILA_Q4E_DXGI_BUDGET", true);
     const auto dxgi_info = dxgi_budget_enabled ? aila::QueryDxgiLocalVram() : aila::DxgiLocalVramInfo{};

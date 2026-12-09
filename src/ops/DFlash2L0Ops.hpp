@@ -56,4 +56,17 @@ bool append_dflash2_lmhead_w8a16_fast_l0(
     const void* W_q_i8, const void* scales, bool scale_is_bf16,
     const bf16* X, bf16* Y, int rows, int N, int K, int group_size);
 
+constexpr int kDFlash2AttnSplitK = 16;
+
+// Zero-barrier subgroup-16 Split-K FlashDecoding for head_dim in {128, 256}.
+// Falls back to single-WG kernel if head_dim is unsupported or scratch is null.
+void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int head_dim, int is_causal, int sliding_window);
+
 } // namespace ops

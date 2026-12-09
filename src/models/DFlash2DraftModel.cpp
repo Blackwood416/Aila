@@ -381,6 +381,9 @@ struct DFlash2DraftModel::DraftL0Plan {
     bf16* h_selector_proj = nullptr;
     int32_t* h_topk_ids = nullptr;
     float* h_topk_vals = nullptr;
+    float* attn_partial_o = nullptr;
+    float* attn_partial_m = nullptr;
+    float* attn_partial_l = nullptr;
 
     // Cache key fields
     const void* state_k0 = nullptr;
@@ -414,6 +417,9 @@ struct DFlash2DraftModel::DraftL0Plan {
             if (h_selector_proj) { sycl::free(h_selector_proj, q); h_selector_proj = nullptr; }
             if (h_topk_ids) { sycl::free(h_topk_ids, q); h_topk_ids = nullptr; }
             if (h_topk_vals) { sycl::free(h_topk_vals, q); h_topk_vals = nullptr; }
+            if (attn_partial_o) { sycl::free(attn_partial_o, q); attn_partial_o = nullptr; }
+            if (attn_partial_m) { sycl::free(attn_partial_m, q); attn_partial_m = nullptr; }
+            if (attn_partial_l) { sycl::free(attn_partial_l, q); attn_partial_l = nullptr; }
         }
     }
 };
@@ -796,7 +802,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     weight_device_bytes_ = dev_bytes;
     weight_host_bytes_ = host_bytes;
-    EnsureScratch(ctx, std::max(cfg.block_size, 64));
+    EnsureScratch(ctx, std::max(cfg.block_size, 256));
     ctx.synchronize();
     loaded_ = true;
 
@@ -1239,9 +1245,14 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         l0_plan_->h_selector_proj = sycl::malloc_host<bf16>(static_cast<size_t>(proposals) * static_cast<size_t>(R), q);
         l0_plan_->h_topk_ids = sycl::malloc_host<int32_t>(static_cast<size_t>(proposals) * static_cast<size_t>(K), q);
         l0_plan_->h_topk_vals = sycl::malloc_host<float>(static_cast<size_t>(proposals) * static_cast<size_t>(K), q);
+        const size_t sk_ml = static_cast<size_t>(B) * static_cast<size_t>(cfg_.num_attention_heads) * ::ops::kDFlash2AttnSplitK;
+        l0_plan_->attn_partial_o = sycl::malloc_device<float>(sk_ml * static_cast<size_t>(cfg_.head_dim), q);
+        l0_plan_->attn_partial_m = sycl::malloc_device<float>(sk_ml, q);
+        l0_plan_->attn_partial_l = sycl::malloc_device<float>(sk_ml, q);
         l0_plan_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
         if (!l0_plan_->d_prefix_len || !l0_plan_->h_prefix_len || !l0_plan_->h_anchor_embed ||
-            !l0_plan_->h_selector_proj || !l0_plan_->h_topk_ids || !l0_plan_->h_topk_vals) {
+            !l0_plan_->h_selector_proj || !l0_plan_->h_topk_ids || !l0_plan_->h_topk_vals ||
+            !l0_plan_->attn_partial_o || !l0_plan_->attn_partial_m || !l0_plan_->attn_partial_l) {
             l0_plan_.reset();
             return false;
         }
@@ -1381,11 +1392,13 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     plan.d_prefix_len, B, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.rope_theta, cfg_.rms_norm_eps);
                 barrier();
 
-                // 4. Fast subgroup-16 Block Attention
-                ::ops::append_dflash2_block_attention_ctrl_bf16_l0(
+                // 4. Zero-Barrier Subgroup-16 Split-K FlashDecoding Block Attention
+                ::ops::append_dflash2_block_attention_splitk_ctrl_bf16_l0(
                     actx, cl, q_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(),
                     kv.k.data_as<bf16>(), kv.v.data_as<bf16>(), attn_out_buf_.data_as<bf16>(),
-                    plan.d_prefix_len, B, state.kv_capacity,
+                    plan.d_prefix_len,
+                    plan.attn_partial_o, plan.attn_partial_m, plan.attn_partial_l,
+                    B, state.kv_capacity,
                     cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                     cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
                 barrier();

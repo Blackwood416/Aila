@@ -501,9 +501,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 5. Warmup to amortize first-run JIT/primitive costs
         auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
-        const bool enable_engine_mtp = q4e_warmup_backend != nullptr &&
+        const std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+        const bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
              aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+        if (requested_engine_mtp && !dflash2_dir.empty()) {
+            AILA_LOG_WARN("[DFlash2] Both --dflash2-model and --mtp were requested; prioritizing DFlash 2 and disabling built-in MTP");
+        }
+        const bool enable_engine_mtp = requested_engine_mtp && dflash2_dir.empty();
         if (enable_engine_mtp) {
             const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(backend_->max_seq_len());
             if (mtp_cap >= 2 && mtp_cap <= backend_->max_seq_len()) {
@@ -511,7 +516,6 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 mtp_state_ = mtp_->CreateState();
             }
         }
-        const std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
         if (!dflash2_dir.empty()) {
             aila::DFlash2LoadOptions df_opts;
             df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);

@@ -2151,10 +2151,11 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             } else if (const auto envCb = ReadProcessEnvUtf8("AILA_DFLASH2_GPU_CODEBOOKS"); envCb) {
                 gpuCodebooks = (*envCb == "1" || *envCb == "true" || *envCb == "on");
             }
-            if (options.mtp == "auto") {
-                _putenv_s("AILA_Q4E_SERVER_MTP", "0");
-                _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
+            if (options.mtp == "on") {
+                DefaultServerLog().Warn("server", "[DFlash2] Both --dflash2-model and --mtp=on were configured; disabling built-in MTP so DFlash 2 owns speculative decoding and VRAM budget");
             }
+            _putenv_s("AILA_Q4E_SERVER_MTP", "0");
+            _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
             const bool hasReserveEnv = (options.env.find("AILA_Q4E_VRAM_RESERVE_MB") != options.env.end()) ||
                                        (ReadProcessEnvUtf8("AILA_Q4E_VRAM_RESERVE_MB").has_value());
             if (!hasReserveEnv) {
