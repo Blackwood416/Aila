@@ -471,7 +471,7 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen35(
     }
     const auto t7 = Clock::now();
 
-    if (!res.stopped_eos && !res.stopped_budget) {
+    if (res.commit_len > 0) {
         draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
                                    start_pos, res.commit_len);
     }
@@ -849,7 +849,7 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
         const auto tr1 = Clock::now();
         step_rollback_ms += elapsed_ms(tr0, tr1);
 
-        if (!res.stopped_eos && !res.stopped_budget) {
+        if (chunk_commit > 0) {
             const auto tc0 = Clock::now();
             draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
                                        chunk_start_pos, chunk_commit);
@@ -877,6 +877,67 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
     stats_.ctx_append_ms += step_ctx_ms;
 
     return res;
+}
+
+
+void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
+    if (!IsReady() || count <= 0) return;
+    const auto& cfg = draft_.Config();
+    bf16* dst = aux_capture_buf_.data_as<bf16>();
+    int cap = std::max(kPrefillChunkCap, cfg.block_size);
+    if (count > cap) {
+        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        dst = aux_capture_tmp_.data_as<bf16>();
+        cap = count;
+    } else {
+        aux_capture_tmp_ = Tensor{};
+    }
+    aux_capture_active_rows_ = count;
+    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+    target.dflash2_capture_.aux_hidden_concat_dev = dst;
+    target.dflash2_capture_.aux_max_rows = cap;
+    target.dflash2_capture_.linear_inputs_dev = nullptr;
+    target.dflash2_capture_.linear_inputs_stride = 0;
+}
+
+void DFlash2Runtime::EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept {
+    target.dflash2_capture_ = {};
+}
+
+void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count) {
+    if (!IsReady() || count <= 0) return;
+    const auto& cfg = draft_.Config();
+    bf16* dst = aux_capture_buf_.data_as<bf16>();
+    int cap = std::max(kPrefillChunkCap, cfg.block_size);
+    if (count > cap) {
+        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        dst = aux_capture_tmp_.data_as<bf16>();
+        cap = count;
+    } else {
+        aux_capture_tmp_ = Tensor{};
+    }
+    aux_capture_active_rows_ = count;
+    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+    target.dflash2_capture_.aux_hidden_concat_dev = dst;
+    target.dflash2_capture_.aux_max_rows = cap;
+    target.dflash2_capture_.linear_inputs_dev = nullptr;
+    target.dflash2_capture_.linear_inputs_stride = 0;
+}
+
+void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
+    target.dflash2_capture_ = {};
+}
+
+void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state,
+                                      int start_pos, int count) {
+    if (!IsReady() || count <= 0 || aux_capture_active_rows_ < count) return;
+    const bf16* src = aux_capture_tmp_.valid() ? aux_capture_tmp_.data_as<bf16>()
+                                               : aux_capture_buf_.data_as<bf16>();
+    const auto tc0 = Clock::now();
+    draft_.AppendTargetContext(ctx, state, src, start_pos, count);
+    stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
+    aux_capture_tmp_ = Tensor{};
+    aux_capture_active_rows_ = 0;
 }
 
 } // namespace aila

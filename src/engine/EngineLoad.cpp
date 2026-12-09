@@ -515,6 +515,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (!dflash2_dir.empty()) {
             aila::DFlash2LoadOptions df_opts;
             df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
+            df_opts.quant_mode = aila::ParseDFlash2QuantMode(
+                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
+            df_opts.nf4_bf16_scales = true;
             std::string df_err;
             auto df_rt = std::make_unique<aila::DFlash2Runtime>();
             bool df_ok = false;
@@ -530,8 +533,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             dflash2_state_ = df_rt->CreateState(*ctx_, backend_->max_seq_len());
             dflash2_ = std::move(df_rt);
-            AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (codebooks_on_host=%d, block_size=%d)",
-                          dflash2_dir.c_str(), df_opts.codebooks_on_host ? 1 : 0,
+            AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
+                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
+                          df_opts.codebooks_on_host ? 1 : 0,
                           dflash2_->Draft().Config().block_size);
         }
         if (q4e_warmup_backend && weights_) {

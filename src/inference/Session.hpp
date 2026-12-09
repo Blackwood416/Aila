@@ -71,7 +71,8 @@ struct DecodeWindowResult {
     int consumedInputs = 1;
     int cacheLength = 0;
     bool firstTokenCached = false;
-    std::array<int, 2> extraBonusTokenIds{{-1, -1}};
+    static constexpr int kMaxExtraBonus = 16;
+    std::array<int, kMaxExtraBonus> extraBonusTokenIds{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     int extraBonusCount = 0;
 };
 using DecodeWindowSelector = std::function<bool(int)>;
@@ -128,6 +129,7 @@ public:
     // alone are insufficient. The key remains stable for this backend's life.
     virtual const void* DecodeBatchKey() const noexcept { return nullptr; }
     virtual bool SupportsDecodeWindow() const noexcept { return false; }
+    virtual int MaxDecodeWindowWidth() const noexcept { return SupportsDecodeWindow() ? 4 : 1; }
     virtual std::optional<DecodeWindowResult> ForwardWindow(int pendingToken,
         const DecodeWindowSelector& acceptFirst, int maxWidth = 0,
         const SamplingInput* sampling = nullptr) {
@@ -170,6 +172,7 @@ public:
     const void* DecodeBatchKey() const noexcept { return backend->DecodeBatchKey(); }
     bool Busy() const noexcept { return busy.load(); }
     bool SupportsDecodeWindow() const noexcept { return backend->SupportsDecodeWindow(); }
+    int MaxDecodeWindowWidth() const noexcept { return backend->MaxDecodeWindowWidth(); }
 
     void Reset();
     int Truncate(int length);

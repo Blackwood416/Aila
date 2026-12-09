@@ -228,7 +228,7 @@ std::optional<DecodeWindowResult> SessionState::ExecuteWindow(
         return result;
     }
     const auto& r = *result;
-    bool extraOk = (r.extraBonusCount >= 0 && r.extraBonusCount <= 2) &&
+    bool extraOk = (r.extraBonusCount >= 0 && r.extraBonusCount <= DecodeWindowResult::kMaxExtraBonus) &&
                    (r.extraBonusCount == 0 || r.bonusTokenId.has_value());
     for (int i = 0; i < r.extraBonusCount && extraOk; ++i) {
         if (r.extraBonusTokenIds[i] < 0 || r.extraBonusTokenIds[i] >= vocabSize) extraOk = false;

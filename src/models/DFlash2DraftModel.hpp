@@ -12,11 +12,40 @@
 
 namespace aila {
 
+enum class DFlash2QuantMode {
+    BF16 = 0,          // Q0: all weights BF16 (baseline)
+    NF4Backbone = 1,   // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
+    NF4BackboneFc = 2, // Q2: Q1 + feature projection fc NF4; conv/selector BF16
+    NF4AllLinear = 3,  // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
+};
+
+inline const char* DFlash2QuantModeName(DFlash2QuantMode mode) noexcept {
+    switch (mode) {
+        case DFlash2QuantMode::BF16:          return "Q0/bf16";
+        case DFlash2QuantMode::NF4Backbone:   return "Q1/nf4-backbone";
+        case DFlash2QuantMode::NF4BackboneFc: return "Q2/nf4-backbone-fc";
+        case DFlash2QuantMode::NF4AllLinear:  return "Q3/nf4-all-linear";
+    }
+    return "Q0/bf16";
+}
+
+inline DFlash2QuantMode ParseDFlash2QuantMode(const std::string& raw) {
+    if (raw.empty() || raw == "bf16" || raw == "q0" || raw == "Q0") return DFlash2QuantMode::BF16;
+    if (raw == "q1" || raw == "Q1" || raw == "nf4-backbone") return DFlash2QuantMode::NF4Backbone;
+    if (raw == "q2" || raw == "Q2" || raw == "nf4-backbone-fc" || raw == "nf4") return DFlash2QuantMode::NF4BackboneFc;
+    if (raw == "q3" || raw == "Q3" || raw == "nf4-all" || raw == "nf4-all-linear") return DFlash2QuantMode::NF4AllLinear;
+    throw std::invalid_argument("Unknown DFlash2 quant mode: " + raw + " (expected bf16|nf4|q1|q2|q3)");
+}
+
 struct DFlash2LoadOptions {
-    // Keep predecessor/successor codebooks ([vocab, rank] x 2, ~254 MB for 248k vocab)
+    // Keep predecessor/successor codebooks ([vocab, rank] x 2, ~242.5 MB for 248k vocab)
     // in host mmap memory rather than VRAM. Single-request greedy selector reads ~60 KB/step
-    // on CPU in <0.05 ms while saving ~254 MB VRAM for MoE target weights.
+    // on CPU in <0.05 ms while saving ~242.5 MB VRAM for MoE target weights.
     bool codebooks_on_host = false;
+    // Weight quantization ablation mode (default Q0/BF16).
+    DFlash2QuantMode quant_mode = DFlash2QuantMode::BF16;
+    // Use compact BF16 absmax scales instead of F32 scales for NF4 weights.
+    bool nf4_bf16_scales = true;
 };
 
 class DFlash2DraftModel {
@@ -49,6 +78,7 @@ public:
     const DFlash2Config& Config() const noexcept { return cfg_; }
     bool IsLoaded() const noexcept { return loaded_; }
     bool CodebooksOnHost() const noexcept { return codebooks_on_host_; }
+    DFlash2QuantMode QuantMode() const noexcept { return quant_mode_; }
     size_t WeightDeviceBytes() const noexcept { return weight_device_bytes_; }
     size_t WeightHostBytes() const noexcept { return weight_host_bytes_; }
 
@@ -91,10 +121,19 @@ public:
                               std::vector<int32_t>& out_tokens);
 
 private:
+    struct Nf4LinearWeight {
+        Tensor packed;   // [N, K/2] u8
+        Tensor absmax;   // [N, K/64] f32 or bf16
+        int out_features = 0;
+        int in_features = 0;
+        bool valid() const noexcept { return packed.valid() && absmax.valid(); }
+    };
+
     struct GroupedConvWeights {
         Tensor base_kernel;      // [2, taps, hidden_size] bf16
         Tensor kernel_proj_w;    // [2*taps*num_groups, hidden_size] bf16
         Linear kernel_proj;
+        Nf4LinearWeight kernel_proj_nf4;
     };
 
     struct LayerWeights {
@@ -104,19 +143,24 @@ private:
         GroupedConvWeights mlp_conv;
         Tensor q_proj_w, k_proj_w, v_proj_w, o_proj_w;
         Linear q_proj, k_proj, v_proj, o_proj;
+        Nf4LinearWeight q_proj_nf4, k_proj_nf4, v_proj_nf4, o_proj_nf4;
         Tensor q_norm_w, k_norm_w;
         Tensor gate_proj_w, up_proj_w, down_proj_w;
         Linear gate_proj, up_proj, down_proj;
+        Nf4LinearWeight gate_up_nf4; // fused [2*I, H/2] for gemv/gemm_nf4_gate_up_swiglu_bf16
+        Nf4LinearWeight down_proj_nf4;
     };
 
     void EnsureScratch(Context& ctx, int max_ctx_chunk);
     void RunLinear(Context& ctx, Linear& lin, const Tensor& raw_w,
+                   const Nf4LinearWeight& nf4_w,
                    Tensor& in, Tensor& out, int rows, int out_dim, int in_dim);
 
     Context* ctx_ = nullptr;
     DFlash2Config cfg_{};
     bool loaded_ = false;
     bool codebooks_on_host_ = false;
+    DFlash2QuantMode quant_mode_ = DFlash2QuantMode::BF16;
     size_t weight_device_bytes_ = 0;
     size_t weight_host_bytes_ = 0;
 
@@ -125,12 +169,14 @@ private:
 
     Tensor fc_w_;
     Linear fc_;
+    Nf4LinearWeight fc_nf4_;
     Tensor hidden_norm_w_;
     Tensor final_norm_w_;
     std::vector<LayerWeights> layers_;
 
     Tensor selector_hidden_proj_w_;
     Linear selector_hidden_proj_;
+    Nf4LinearWeight selector_hidden_proj_nf4_;
     Tensor pred_codebook_dev_;
     Tensor succ_codebook_dev_;
     const bf16* pred_codebook_host_ = nullptr;

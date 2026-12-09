@@ -8,6 +8,7 @@
 #include "models/Qwen3Backend.hpp"
 #include "models/Qwen35HybridBackend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
+#include "models/DFlash2Runtime.hpp"
 #include "models/Qwen4ExpMtpRuntime.hpp"
 #include "models/Qwen4ExpStateDigest.hpp"
 #include "ops/GreedyOps.hpp"
@@ -139,6 +140,7 @@ struct LoadedModelState {
     int visionImageTokenId = -1;
     std::unique_ptr<ExecutionWorkspace> workspace;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp;
+    std::unique_ptr<aila::DFlash2Runtime> dflash2;
     // Protected by device->mutex. Keeps at most one idle Qwen4Exp session
     // resident in GPU VRAM so multi-session prefix caches do not overflow DXGI.
     std::vector<SessionBackend*> q4eSessions;
@@ -151,6 +153,7 @@ struct LoadedModelState {
         ExecutionScope stage(device->trace.get(), ExecutionStage::ModelDestroy, {traceModelId});
         device->DrainNoThrow();
         workspace.reset();
+        dflash2.reset();
         mtp.reset();
         visionEncoder.reset();
         backend.reset();
@@ -185,6 +188,7 @@ public:
                 --model->q4eResidentCount;
             }
         }
+        dflash2State.reset();
         mtpState.reset();
         cache.reset();
         --model->activeSessions;
@@ -277,6 +281,7 @@ public:
                 initializedCache = ModelBackend().CreateSession(model->device->context);
             }
             if (model->mtp) mtpState = model->mtp->CreateState();
+            if (model->dflash2) dflash2State = model->dflash2->CreateState(model->device->context, model->options.maxSequenceLength);
         }, [&] { model->device->context.synchronize(); });
         // Count only a fully initialized, drained session. A failed final drain
         // must not leave a cache whose destructor decrements an unheld credit.
@@ -300,12 +305,95 @@ public:
     int Capacity() const override { return model->options.maxSequenceLength; }
     int VocabSize() const override { return model->vocabSize; }
     size_t CacheBytes() const override {
-        return cache->CacheBytes() + (model->mtp ? Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity()) : 0);
+        return cache->CacheBytes() + (model->mtp ? Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity()) : 0) + (dflash2State ? dflash2State->device_bytes : 0);
     }
-    bool SupportsDecodeWindow() const noexcept override { return model->mtp != nullptr; }
+    bool SupportsDecodeWindow() const noexcept override { return (model->dflash2 != nullptr) || (model->mtp != nullptr); }
+    int MaxDecodeWindowWidth() const noexcept override {
+        if (model->dflash2) return model->dflash2->Config().block_size;
+        if (model->mtp) return 4;
+        return 1;
+    }
     std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
                                                     int maxWidth = 0,
                                                     const SamplingInput* sampling = nullptr) override {
+        if (model->dflash2) {
+            if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                          !std::is_same_v<Backend, Qwen35HybridBackend>) {
+                (void)pending; (void)selector; (void)maxWidth; (void)sampling;
+                return std::nullopt;
+            } else {
+                // DFlash 2 is text-only greedy; seamlessly fall back on sampling.
+                if (sampling != nullptr) return std::nullopt;
+                auto& device = *model->device;
+                std::lock_guard<std::mutex> lock(device.mutex);
+                device.CheckUsable();
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    try {
+                        EnsureGpuResidentAndEvictIdlePeersLocked();
+                    } catch (const std::exception& error) {
+                        device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
+                        throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+                    } catch (...) {
+                        device.RecordFaultNoThrow("Unknown Qwen4Exp session resume failure"); device.DrainNoThrow();
+                        throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+                    }
+                }
+                const int curLen = cache->CurrentLength();
+                const int cap = model->options.maxSequenceLength;
+                const int blockSize = model->dflash2->Config().block_size;
+                if (!dflash2State || !dflash2Valid || dflash2State->prefix_len != curLen ||
+                    curLen < 1 || curLen + 2 > cap) {
+                    return std::nullopt;
+                }
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    if (cache->HasVisionOrMrope()) return std::nullopt;
+                } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                    if (!appliedVisionSpans.empty()) return std::nullopt;
+                }
+                const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
+                                              std::min(blockSize, cap - curLen));
+                if (effWidth < 2) return std::nullopt;
+                try {
+                    const auto isStop = [&](int32_t tok) {
+                        return selector ? !selector(static_cast<int>(tok)) : false;
+                    };
+                    aila::DFlash2StepResult step;
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                        step = model->dflash2->StepGreedyQwen4Exp(
+                            device.context, ModelBackend(), *cache, *dflash2State,
+                            pending, effWidth, isStop);
+                    } else {
+                        step = model->dflash2->StepGreedyQwen35(
+                            device.context, ModelBackend(), *cache, *dflash2State,
+                            pending, effWidth, isStop);
+                    }
+                    if (step.emitted_tokens.empty()) return std::nullopt;
+                    const int m = static_cast<int>(step.emitted_tokens.size());
+                    DecodeWindowResult r{};
+                    r.tokenId = step.emitted_tokens[0];
+                    if (m >= 2) {
+                        r.bonusTokenId = step.emitted_tokens[1];
+                        r.firstTokenCached = true;
+                        r.extraBonusCount = m - 2;
+                        for (int i = 0; i < r.extraBonusCount; ++i) {
+                            r.extraBonusTokenIds[static_cast<size_t>(i)] = step.emitted_tokens[static_cast<size_t>(2 + i)];
+                        }
+                    } else {
+                        r.firstTokenCached = false;
+                        r.extraBonusCount = 0;
+                    }
+                    r.consumedInputs = m;
+                    r.cacheLength = cache->CurrentLength();
+                    return r;
+                } catch (const std::exception& error) {
+                    device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
+                    throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+                } catch (...) {
+                    device.RecordFaultNoThrow("Unknown DFlash2 execution failure"); device.DrainNoThrow();
+                    throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+                }
+            }
+        }
         if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             (void)pending; (void)selector; (void)maxWidth; (void)sampling;
             return std::nullopt;
@@ -355,6 +443,7 @@ public:
         appliedVisionSpans.clear();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
+        if (dflash2State) { dflash2State->Reset(); dflash2Valid = false; }
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -629,6 +718,19 @@ public:
         if (model->mtp && mtpState) {
             model->mtp->RestoreSnapshot(*mtpState, restored);
         }
+        if (model->dflash2 && dflash2State) {
+            if (restored == 0) {
+                dflash2State->Reset();
+                dflash2Valid = false;
+            } else if (restored <= dflash2State->prefix_len &&
+                       (model->dflash2->Config().sliding_window <= 0 ||
+                        dflash2State->prefix_len - restored < dflash2State->kv_capacity)) {
+                dflash2State->prefix_len = restored;
+                dflash2Valid = true;
+            } else {
+                dflash2Valid = false;
+            }
+        }
         stage.Complete();
         model->device->CheckUsable();
         return restored;
@@ -734,6 +836,39 @@ private:
             }
             Tensor* forwardedLogits = nullptr;
             const auto backendStart = workSummary ? WorkClock::now() : WorkClock::time_point{};
+            const int dflash2StartPos = cache->CurrentLength();
+            bool dflash2Captured = false;
+            struct DFlash2CaptureGuard {
+                aila::DFlash2Runtime* rt = nullptr;
+                Backend* b = nullptr;
+                ~DFlash2CaptureGuard() {
+                    if (rt && b) {
+                        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                                      std::is_same_v<Backend, Qwen35HybridBackend>) {
+                            rt->EndAuxCapture(*b);
+                        }
+                    }
+                }
+            } dflash2Guard{};
+            if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                          std::is_same_v<Backend, Qwen35HybridBackend>) {
+                if (model->dflash2 && dflash2State) {
+                    bool visionActive = false;
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                        visionActive = cache->HasVisionOrMrope();
+                    } else {
+                        visionActive = !appliedVisionSpans.empty();
+                    }
+                    const bool contiguous = (dflash2StartPos == 0) ||
+                        (dflash2Valid && dflash2State->prefix_len == dflash2StartPos);
+                    if (!visionActive && contiguous && !(sampling && sampling->legacyPrefillLogits)) {
+                        model->dflash2->BeginAuxCapture(context, ModelBackend(), static_cast<int>(tokenIds.size()));
+                        dflash2Guard.rt = model->dflash2.get();
+                        dflash2Guard.b = &ModelBackend();
+                        dflash2Captured = true;
+                    }
+                }
+            }
             {
                 ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
                 if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
@@ -781,6 +916,16 @@ private:
 
             auto result = ReadOutput(logits, sampling, captureLogits);
             const auto sampleEnd = workSummary ? WorkClock::now() : WorkClock::time_point{};
+            if (model->dflash2 && dflash2State) {
+                if (dflash2Captured) {
+                    if (dflash2StartPos == 0) dflash2State->Reset();
+                    model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
+                                                     static_cast<int>(tokenIds.size()));
+                    dflash2Valid = true;
+                } else {
+                    dflash2Valid = false;
+                }
+            }
             if (model->mtp) {
                 model->mtp->AfterForward(*mtpState,
                     cache->CurrentLength() - static_cast<int>(tokenIds.size()), tokenIds);
@@ -1110,6 +1255,8 @@ private:
     uint64_t traceSessionId = 0;
     std::unique_ptr<typename Backend::Session> cache;
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtpState;
+    std::unique_ptr<aila::DFlash2DraftModel::State> dflash2State;
+    bool dflash2Valid = false;
     std::atomic<bool> leased{false};
     bool gpuSuspended = false;
     struct AppliedVisionSpan {
@@ -1233,9 +1380,11 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     }
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
-    static const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
-                                     aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
-    bool enableMtp = qwen4exp && requestedMtp;
+    const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+    const bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
+    const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
+                              aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
+    bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
     if (qwen4exp && options.allowQuantizedKv) {
 #ifdef _WIN32
         _putenv_s("AILA_KV_QUANT", "1");
@@ -1477,6 +1626,43 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         }
         if (enableMtp) loaded->mtp = std::make_unique<Qwen4ExpMtpRuntime>(context,
             static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend), *loaded->weights, mtpCapacity);
+        if (enableDFlash2) {
+            aila::DFlash2LoadOptions dfOpts;
+            dfOpts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
+            dfOpts.quant_mode = aila::ParseDFlash2QuantMode(
+                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
+            dfOpts.nf4_bf16_scales = true;
+            std::string dfErr;
+            auto dfRt = std::make_unique<aila::DFlash2Runtime>();
+            bool dfOk = false;
+            if (qwen4exp) {
+                dfOk = dfRt->InitQwen4Exp(
+                    context, static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend),
+                    dflash2Dir, dfOpts, &dfErr);
+            } else if (hybrid) {
+                dfOk = dfRt->InitQwen35(
+                    context, static_cast<Qwen35HybridBackend&>(*loaded->backend),
+                    dflash2Dir, dfOpts, &dfErr);
+            }
+            if (!dfOk) {
+                throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + dfErr);
+            }
+            const auto& dfCfg = dfRt->Config();
+            const int dfKvCap = (dfCfg.sliding_window > 0)
+                ? std::min(std::max(options.maxSequenceLength, dfCfg.block_size),
+                           dfCfg.sliding_window + dfCfg.block_size)
+                : std::max(options.maxSequenceLength, dfCfg.block_size);
+            const size_t dfSessionBytes = static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *
+                static_cast<size_t>(dfKvCap) * static_cast<size_t>(dfCfg.num_key_value_heads) *
+                static_cast<size_t>(dfCfg.head_dim) * sizeof(sycl::ext::oneapi::bfloat16);
+            loaded->sessionReservationBytes = aila::memory::checked_memory_sum(
+                loaded->sessionReservationBytes, dfSessionBytes);
+            AILA_LOG_INFO("[DFlash2] Server drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
+                          dflash2Dir.c_str(), aila::DFlash2QuantModeName(dfOpts.quant_mode),
+                          dfOpts.codebooks_on_host ? 1 : 0, dfCfg.block_size,
+                          static_cast<double>(dfSessionBytes) / (1024.0 * 1024.0));
+            loaded->dflash2 = std::move(dfRt);
+        }
         if (qwen4exp && loaded->weights) {
             const auto& q4e = static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend);
             std::vector<std::string> keep_prefixes;

@@ -175,12 +175,19 @@ int main(int argc, char** argv) {
     if (!opts.dflash2_model_dir.empty()) {
         set_process_env("AILA_DFLASH2_MODEL", opts.dflash2_model_dir);
         set_process_env("AILA_DFLASH2_GPU_CODEBOOKS", opts.dflash2_gpu_codebooks ? "1" : "0");
+        set_process_env("AILA_DFLASH2_QUANT", opts.dflash2_quant);
         if (opts.mtp_mode < 0) {
             set_process_env("AILA_Q4E_MTP_DRAFT", "0");
             set_process_env("AILA_Q4E_SERVER_MTP", "0");
         }
         if (!std::getenv("AILA_Q4E_VRAM_RESERVE_MB")) {
-            set_process_env("AILA_Q4E_VRAM_RESERVE_MB", opts.dflash2_gpu_codebooks ? "2450" : "2150");
+            const bool is_bf16 = (opts.dflash2_quant.empty() ||
+                                  opts.dflash2_quant == "bf16" || opts.dflash2_quant == "BF16" ||
+                                  opts.dflash2_quant == "q0" || opts.dflash2_quant == "Q0");
+            const char* reserve = is_bf16
+                ? (opts.dflash2_gpu_codebooks ? "2450" : "2150")
+                : (opts.dflash2_gpu_codebooks ? "2090" : "1790");
+            set_process_env("AILA_Q4E_VRAM_RESERVE_MB", reserve);
         }
     }
     if (opts.cpu_threads > 0) {

@@ -3,7 +3,9 @@
 #include "ops/DFlash2Ops.hpp"
 #include "simdjson.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -258,25 +260,159 @@ void test_validation_guards() {
           "Out-of-range capture layer rejected");
 }
 
+
+void run_quant_ablation(Context& ctx,
+                        const std::string& label,
+                        const std::string& model_dir,
+                        const std::string& golden_file) {
+    std::cout << "\n=== NF4 Drafter Offline Golden Ablation: " << label << " ===\n";
+    if (!fs::exists(model_dir) || !fs::exists(golden_file)) {
+        std::cout << "[SKIP] Missing model_dir or golden_file\n";
+        return;
+    }
+    auto raw = read_safetensors_raw(golden_file);
+    Tensor target_hidden_concat = upload_raw(ctx, raw.at("target_hidden_concat"), aila::DType::bf16);
+    Tensor block_embeds = upload_raw(ctx, raw.at("block_embeds"), aila::DType::bf16);
+    Tensor cand_ids = upload_raw(ctx, raw.at("cand_ids"), aila::DType::s32);
+    Tensor unary_vals = upload_raw(ctx, raw.at("unary_vals"), aila::DType::f32);
+    int32_t anchor_id = 0;
+    std::memcpy(&anchor_id, raw.at("anchor_token_id").data.data(), sizeof(int32_t));
+    const auto& exp_raw = raw.at("expected_selected_tokens");
+    const size_t n_toks = exp_raw.data.size() / sizeof(int32_t);
+    std::vector<int32_t> exp_toks(n_toks);
+    std::memcpy(exp_toks.data(), exp_raw.data.data(), exp_raw.data.size());
+    const auto& exp_h_raw = raw.at("expected_draft_hidden");
+    std::vector<bf16> expect_h(exp_h_raw.data.size() / sizeof(bf16));
+    std::memcpy(expect_h.data(), exp_h_raw.data.data(), exp_h_raw.data.size());
+
+    struct Case {
+        const char* tag;
+        aila::DFlash2QuantMode mode;
+        bool bf16_scales;
+    };
+    const std::vector<Case> cases = {
+        {"Q0-bf16",      aila::DFlash2QuantMode::BF16,          false},
+        {"Q1-nf4-f32s",  aila::DFlash2QuantMode::NF4Backbone,   false},
+        {"Q1-nf4-bf16s", aila::DFlash2QuantMode::NF4Backbone,   true},
+        {"Q2-nf4-f32s",  aila::DFlash2QuantMode::NF4BackboneFc, false},
+        {"Q2-nf4-bf16s", aila::DFlash2QuantMode::NF4BackboneFc, true},
+        {"Q3-nf4-f32s",  aila::DFlash2QuantMode::NF4AllLinear,  false},
+        {"Q3-nf4-bf16s", aila::DFlash2QuantMode::NF4AllLinear,  true},
+    };
+
+    std::cout << std::left << std::setw(14) << "Config"
+              << std::right << std::setw(9) << "VRAM(MB)"
+              << std::setw(10) << "Load(ms)"
+              << std::setw(10) << "Fwd(ms)"
+              << std::setw(11) << "cos_sim"
+              << std::setw(9) << "rmse"
+              << std::setw(10) << "max_abs"
+              << std::setw(10) << "TokMatch" << "\n";
+
+    for (const auto& c : cases) {
+        aila::DFlash2DraftModel draft;
+        aila::DFlash2LoadOptions opts;
+        opts.codebooks_on_host = true;
+        opts.quant_mode = c.mode;
+        opts.nf4_bf16_scales = c.bf16_scales;
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!draft.Load(ctx, model_dir, opts, &err)) {
+            std::cerr << "[FAIL] " << c.tag << " Load failed: " << err << "\n";
+            ++g_failures;
+            continue;
+        }
+        ctx.synchronize();
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        const auto& cfg = draft.Config();
+        const int P = static_cast<int>(target_hidden_concat.shape()[0]);
+        const int B = cfg.block_size;
+        const int H = cfg.hidden_size;
+        auto state = draft.CreateState(ctx, 2048);
+        draft.AppendTargetContext(ctx, *state, target_hidden_concat.data_as<bf16>(), 0, P);
+
+        Tensor& actual_hidden = draft.ForwardBlock(ctx, *state, block_embeds.data_as<bf16>(), P);
+        std::vector<bf16> actual_h(static_cast<size_t>(B) * H);
+        ctx.memcpy_d2h(actual_h.data(), actual_hidden.data(), actual_h.size() * sizeof(bf16));
+
+        double max_abs = 0.0, sum_sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < actual_h.size(); ++i) {
+            const double a = static_cast<double>(static_cast<float>(actual_h[i]));
+            const double b = static_cast<double>(static_cast<float>(expect_h[i]));
+            const double d = std::abs(a - b);
+            if (d > max_abs) max_abs = d;
+            sum_sq += d * d;
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        const double rmse = std::sqrt(sum_sq / static_cast<double>(actual_h.size()));
+        const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+
+        std::vector<int32_t> sel_e2e;
+        draft.SelectTokensFromTopK(
+            ctx, actual_hidden.data_as<bf16>() + H,
+            cand_ids.data_as<int32_t>(), unary_vals.data_as<float>(),
+            anchor_id, sel_e2e);
+        int tok_match = 0;
+        for (size_t i = 0; i < exp_toks.size() && i < sel_e2e.size(); ++i) {
+            if (sel_e2e[i] == exp_toks[i]) ++tok_match;
+        }
+
+        // Micro-benchmark ForwardBlock latency (5 warmup + 20 timed)
+        for (int w = 0; w < 5; ++w) {
+            draft.ForwardBlock(ctx, *state, block_embeds.data_as<bf16>(), P);
+        }
+        ctx.synchronize();
+        const auto f0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) {
+            draft.ForwardBlock(ctx, *state, block_embeds.data_as<bf16>(), P);
+        }
+        ctx.synchronize();
+        const double fwd_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - f0).count() / 20.0;
+
+        const double vram_mb = static_cast<double>(draft.WeightDeviceBytes()) / (1024.0 * 1024.0);
+        std::cout << std::left << std::setw(14) << c.tag
+                  << std::right << std::fixed
+                  << std::setw(9) << std::setprecision(1) << vram_mb
+                  << std::setw(10) << std::setprecision(0) << load_ms
+                  << std::setw(10) << std::setprecision(2) << fwd_ms
+                  << std::setw(11) << std::setprecision(6) << cos_sim
+                  << std::setw(9) << std::setprecision(4) << rmse
+                  << std::setw(10) << std::setprecision(4) << max_abs
+                  << std::setw(6) << tok_match << "/" << exp_toks.size() << "\n";
+        check(cos_sim > 0.70, std::string(c.tag) + " cos_sim sanity (>0.70)");
+    }
+}
+
 } // namespace
 
-int main() {
-    Context ctx;
-    test_validation_guards();
-    test_row_topk(ctx);
+int main(int argc, char** argv) {
+    bool quant_ablation = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--quant-ablation") quant_ablation = true;
+    }
 
+    Context ctx;
     const char* home = std::getenv("HOME");
     const std::string home_str = home ? home : "/home/axis";
-
     const std::string q4_model = home_str + "/models/Qwen4-35B-A3B-Dflash2";
     const std::string q4_golden = home_str + "/src/refs/dflash2/traces/qwen4_dflash2_ref/golden_io.safetensors";
-    test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
-    test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
-
     const std::string q35_model = home_str + "/models/Qwen3.5-4B-DFlash2";
     const std::string q35_golden = home_str + "/src/refs/dflash2/traces/qwen35_4b_dflash2_ref/golden_io.safetensors";
-    test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);
-    test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true);
+
+    if (quant_ablation) {
+        run_quant_ablation(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden);
+        run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden);
+    } else {
+        test_validation_guards();
+        test_row_topk(ctx);
+        test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
+        test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
+        test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);
+        test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true);
+    }
 
     if (g_failures > 0) {
         std::cerr << "\nDFlash2DraftTests FAILED with " << g_failures << " failure(s).\n";

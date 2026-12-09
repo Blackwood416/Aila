@@ -124,6 +124,13 @@ public:
                                          int max_emit_tokens,
                                          const std::function<bool(int32_t)>& is_eos);
 
+    // --- Server/External chunked forward aux-hidden capture helpers ---
+    void BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count);
+    void EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept;
+    void BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count);
+    void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
+    void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
+
 private:
     void EnsureCommonBuffers(Context& ctx);
     void EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& target);
@@ -149,8 +156,10 @@ private:
     DFlash2Stats stats_;
     size_t runtime_device_bytes_ = 0;
 
-    static constexpr int kPrefillChunkCap = 256;
+    static constexpr int kPrefillChunkCap = 512;
     Tensor aux_capture_buf_;    // [max(kPrefillChunkCap, B), num_taps * H] bf16
+    Tensor aux_capture_tmp_;    // transient buffer when external chunk > kPrefillChunkCap
+    int aux_capture_active_rows_ = 0;
     Tensor block_ids_dev_;      // [max(kPrefillChunkCap, B)] s32
     Tensor block_embeds_dev_;   // [B, H] bf16
     Tensor draft_logits_dev_;   // [B-1, V] bf16

@@ -132,11 +132,19 @@ int main(int argc, char** argv) {
     bool codebooks_on_host = true;
     int max_new_tokens_arg = 128;
     int num_prompts_arg = 3;
+    aila::DFlash2QuantMode quant_mode = aila::DFlash2QuantMode::BF16;
+    bool bf16_scales = false;
+    int reserve_mb_override = -1;
+    bool freeze_experts = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--gpu-codebooks") codebooks_on_host = false;
         else if (a == "--max-tokens" && i + 1 < argc) max_new_tokens_arg = std::atoi(argv[++i]);
         else if (a == "--prompts" && i + 1 < argc) num_prompts_arg = std::atoi(argv[++i]);
+        else if (a == "--quant" && i + 1 < argc) quant_mode = aila::ParseDFlash2QuantMode(argv[++i]);
+        else if (a == "--bf16-scales") bf16_scales = true;
+        else if (a == "--reserve-mb" && i + 1 < argc) reserve_mb_override = std::atoi(argv[++i]);
+        else if (a == "--freeze-experts") freeze_experts = true;
     }
 
     const std::string target_dir = "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4";
@@ -150,7 +158,11 @@ int main(int argc, char** argv) {
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.
     setenv("AILA_Q4E_MTP_ENABLE", "0", 1);
-    setenv("AILA_Q4E_VRAM_RESERVE_MB", codebooks_on_host ? "2150" : "2450", 1);
+    const int default_reserve = (quant_mode == aila::DFlash2QuantMode::BF16)
+        ? (codebooks_on_host ? 2150 : 2450)
+        : (codebooks_on_host ? 1750 : 2050);
+    const int reserve_mb = (reserve_mb_override > 0) ? reserve_mb_override : default_reserve;
+    setenv("AILA_Q4E_VRAM_RESERVE_MB", std::to_string(reserve_mb).c_str(), 1);
 
     Context ctx;
     ModelSpec spec;
@@ -180,6 +192,8 @@ int main(int argc, char** argv) {
     aila::DFlash2Runtime rt;
     aila::DFlash2LoadOptions opts;
     opts.codebooks_on_host = codebooks_on_host;
+    opts.quant_mode = quant_mode;
+    opts.nf4_bf16_scales = bf16_scales;
     if (!rt.InitQwen4Exp(ctx, backend, draft_dir, opts, &err)) {
         std::cerr << "Failed to init DFlash2Runtime for Qwen4Exp: " << err << "\n";
         return 1;
@@ -205,6 +219,10 @@ int main(int argc, char** argv) {
         uint64_t h = 0, m = 0;
         (void)run_normal_greedy(ctx, backend, *session, tok, warm_ids, 16, pm, dm, h, m);
         (void)run_dflash2_greedy(ctx, backend, *session, rt, *dflash_state, tok, warm_ids, 16, pm, dm, h, m);
+    }
+    if (freeze_experts) {
+        backend.SetColdEpochEnabled(false);
+        std::cout << "[Ablation] Frozen adaptive expert swaps (SetColdEpochEnabled(false)) for identical target trajectories.\n";
     }
 
     const int max_new_tokens = max_new_tokens_arg;

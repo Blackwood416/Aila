@@ -99,6 +99,7 @@ struct CLIOptions {
     int ple_host_ram = -1;           // --ple-host-ram / --no-ple-host-ram (-1 = env default)
     std::string dflash2_model_dir;   // --dflash2-model <path> (opt-in DFlash 2 drafter)
     bool dflash2_gpu_codebooks = false; // --dflash2-gpu-codebooks (keep 242MB codebooks in VRAM)
+    std::string dflash2_quant = "nf4";  // --dflash2-quant <nf4|bf16|q1|q2|q3> (default: nf4=q2)
 };
 
 // Parse command-line arguments

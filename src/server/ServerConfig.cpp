@@ -1335,6 +1335,12 @@ constexpr CliOptionDef kCliOptions[] = {
      "Qwen4Exp CPU cold-expert thread limit, 1..18 (clamp(cores/2, 1, 8))"},
     {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
      "Offload Qwen4Exp PLE N-gram lookup table into host RAM (off)"},
+    {"--dflash2-model", {}, CliArgKind::Required, "--dflash2-model PATH",
+     "Opt-in DFlash 2 speculative drafter directory (text-only greedy)"},
+    {"--dflash2-quant", {}, CliArgKind::Required, "--dflash2-quant MODE",
+     "DFlash 2 drafter weight precision: nf4/q2 (default), bf16, q1, q3"},
+    {"--dflash2-gpu-codebooks", "--no-dflash2-gpu-codebooks", CliArgKind::None, "--dflash2-gpu-codebooks / --no-dflash2-gpu-codebooks",
+     "Keep DFlash 2 selector codebooks in VRAM instead of host RAM (off)"},
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
@@ -1592,6 +1598,19 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
                     result.cliProvided.mtp = true;
                     continue;
                 }
+                if (name == "--dflash2-gpu-codebooks") {
+                    if (inlineValue == "1" || inlineValue == "on" || inlineValue == "true") {
+                        result.cliEnvOverrides["AILA_DFLASH2_GPU_CODEBOOKS"] = "1";
+                        result.cliProvided.env = true;
+                        continue;
+                    }
+                    if (inlineValue == "0" || inlineValue == "off" || inlineValue == "false") {
+                        result.cliEnvOverrides["AILA_DFLASH2_GPU_CODEBOOKS"] = "0";
+                        result.cliProvided.env = true;
+                        continue;
+                    }
+                    throw std::invalid_argument("Invalid --dflash2-gpu-codebooks (expected on/off or 1/0)");
+                }
                 if (name == "--ple-host-ram") {
                     if (inlineValue == "1" || inlineValue == "on" || inlineValue == "true") {
                         result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "1";
@@ -1614,6 +1633,16 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             }
             if (name == "--no-ple-host-ram") {
                 result.cliEnvOverrides["AILA_Q4E_PLE_HOST_RAM"] = "0";
+                result.cliProvided.env = true;
+                continue;
+            }
+            if (name == "--dflash2-gpu-codebooks") {
+                result.cliEnvOverrides["AILA_DFLASH2_GPU_CODEBOOKS"] = "1";
+                result.cliProvided.env = true;
+                continue;
+            }
+            if (name == "--no-dflash2-gpu-codebooks") {
+                result.cliEnvOverrides["AILA_DFLASH2_GPU_CODEBOOKS"] = "0";
                 result.cliProvided.env = true;
                 continue;
             }
@@ -1718,6 +1747,20 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--cpu-threads") {
             const uint64_t threads = ParseCliUnsigned(value, 1, 18, name);
             result.cliEnvOverrides["AILA_Q4E_CPU_THREADS"] = std::to_string(threads);
+            result.cliProvided.env = true;
+        } else if (name == "--dflash2-model") {
+            if (value.empty()) {
+                throw std::invalid_argument("--dflash2-model must not be empty");
+            }
+            result.cliEnvOverrides["AILA_DFLASH2_MODEL"] = std::string(value);
+            result.cliProvided.env = true;
+        } else if (name == "--dflash2-quant") {
+            if (value != "nf4" && value != "NF4" && value != "bf16" && value != "BF16" &&
+                value != "q0" && value != "Q0" && value != "q1" && value != "Q1" &&
+                value != "q2" && value != "Q2" && value != "q3" && value != "Q3") {
+                throw std::invalid_argument("Invalid --dflash2-quant (expected nf4, bf16, q1, q2 or q3)");
+            }
+            result.cliEnvOverrides["AILA_DFLASH2_QUANT"] = std::string(value);
             result.cliProvided.env = true;
         } else if (name == "--reuse-sessions") {
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
@@ -2084,6 +2127,43 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsedCtx);
         if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 262144) {
             options.mtpMaxContext = static_cast<uint32_t>(parsedCtx);
+        }
+    }
+    {
+        std::string dfModel;
+        if (const auto it = options.env.find("AILA_DFLASH2_MODEL"); it != options.env.end()) {
+            dfModel = it->second;
+        } else if (const auto envDf = ReadProcessEnvUtf8("AILA_DFLASH2_MODEL"); envDf && !envDf->empty()) {
+            dfModel = *envDf;
+        }
+        if (!dfModel.empty()) {
+            std::string dfQuant = "nf4";
+            if (const auto it = options.env.find("AILA_DFLASH2_QUANT"); it != options.env.end() && !it->second.empty()) {
+                dfQuant = it->second;
+            } else if (const auto envQ = ReadProcessEnvUtf8("AILA_DFLASH2_QUANT"); envQ && !envQ->empty()) {
+                dfQuant = *envQ;
+            } else {
+                _putenv_s("AILA_DFLASH2_QUANT", "nf4");
+            }
+            bool gpuCodebooks = false;
+            if (const auto it = options.env.find("AILA_DFLASH2_GPU_CODEBOOKS"); it != options.env.end()) {
+                gpuCodebooks = (it->second == "1" || it->second == "true" || it->second == "on");
+            } else if (const auto envCb = ReadProcessEnvUtf8("AILA_DFLASH2_GPU_CODEBOOKS"); envCb) {
+                gpuCodebooks = (*envCb == "1" || *envCb == "true" || *envCb == "on");
+            }
+            if (options.mtp == "auto") {
+                _putenv_s("AILA_Q4E_SERVER_MTP", "0");
+                _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
+            }
+            const bool hasReserveEnv = (options.env.find("AILA_Q4E_VRAM_RESERVE_MB") != options.env.end()) ||
+                                       (ReadProcessEnvUtf8("AILA_Q4E_VRAM_RESERVE_MB").has_value());
+            if (!hasReserveEnv) {
+                const bool isBf16 = (dfQuant == "bf16" || dfQuant == "BF16" || dfQuant == "q0" || dfQuant == "Q0");
+                const char* reserve = isBf16
+                    ? (gpuCodebooks ? "2450" : "2150")
+                    : (gpuCodebooks ? "2090" : "1790");
+                _putenv_s("AILA_Q4E_VRAM_RESERVE_MB", reserve);
+            }
         }
     }
     if (!options.warmup) {

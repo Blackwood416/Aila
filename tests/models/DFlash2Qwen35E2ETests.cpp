@@ -107,7 +107,16 @@ std::vector<int32_t> run_dflash2_greedy(Context& ctx,
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    aila::DFlash2QuantMode quant_mode = aila::DFlash2QuantMode::BF16;
+    bool bf16_scales = false;
+    bool host_codebooks = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--quant" && i + 1 < argc) quant_mode = aila::ParseDFlash2QuantMode(argv[++i]);
+        else if (a == "--bf16-scales") bf16_scales = true;
+        else if (a == "--host-codebooks") host_codebooks = true;
+    }
     const std::string target_dir = "/mnt/win-thinkplus/RiderProjects/Aila/models/qwen3.5-4B-bnb-nf4-offline-visiondense";
     const char* home = std::getenv("HOME");
     const std::string draft_dir = std::string(home ? home : "/home/axis") + "/models/Qwen3.5-4B-DFlash2";
@@ -144,7 +153,9 @@ int main() {
     std::cout << "Loading Qwen3.5-4B-DFlash2 drafter...\n";
     aila::DFlash2Runtime rt;
     aila::DFlash2LoadOptions opts;
-    opts.codebooks_on_host = false;
+    opts.codebooks_on_host = host_codebooks;
+    opts.quant_mode = quant_mode;
+    opts.nf4_bf16_scales = bf16_scales;
     if (!rt.InitQwen35(ctx, backend, draft_dir, opts, &err)) {
         std::cerr << "Failed to init DFlash2Runtime: " << err << "\n";
         return 1;

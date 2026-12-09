@@ -1,5 +1,8 @@
 #include "DFlash2DraftModel.hpp"
 #include "../ops/DFlash2Ops.hpp"
+#include "../utils/EnvUtils.hpp"
+#include <aurex/ops.hpp>
+#include <thread>
 #include "profile/Profiling.hpp"
 #include "simdjson.h"
 #include <algorithm>
@@ -475,6 +478,87 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
     }
 
+    // Multi-threaded host BF16 -> standard NF4 (group_size=64) quantizer matching Aurex kDevNf4Map.
+    static constexpr float kNf4Map[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+         0.07958029955625534f,  0.16093020141124725f,  0.24611230194568634f,  0.33791524171829224f,
+         0.44070982933044434f,  0.5626170039176941f,   0.7229568362236023f,   1.0f,
+    };
+    static constexpr float kNf4Mid[15] = {
+        0.5f * (kNf4Map[0]  + kNf4Map[1]),  0.5f * (kNf4Map[1]  + kNf4Map[2]),
+        0.5f * (kNf4Map[2]  + kNf4Map[3]),  0.5f * (kNf4Map[3]  + kNf4Map[4]),
+        0.5f * (kNf4Map[4]  + kNf4Map[5]),  0.5f * (kNf4Map[5]  + kNf4Map[6]),
+        0.5f * (kNf4Map[6]  + kNf4Map[7]),  0.5f * (kNf4Map[7]  + kNf4Map[8]),
+        0.5f * (kNf4Map[8]  + kNf4Map[9]),  0.5f * (kNf4Map[9]  + kNf4Map[10]),
+        0.5f * (kNf4Map[10] + kNf4Map[11]), 0.5f * (kNf4Map[11] + kNf4Map[12]),
+        0.5f * (kNf4Map[12] + kNf4Map[13]), 0.5f * (kNf4Map[13] + kNf4Map[14]),
+        0.5f * (kNf4Map[14] + kNf4Map[15]),
+    };
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(float));
+        return f;
+    };
+    auto quant_nf4_code = [](float v) -> uint8_t {
+        // Binary search on 15 midpoints -> exact nearest code in kNf4Map[0..15]
+        uint8_t lo = 0, hi = 15;
+        while (lo < hi) {
+            uint8_t mid = static_cast<uint8_t>((lo + hi) >> 1);
+            if (v > kNf4Mid[mid]) lo = static_cast<uint8_t>(mid + 1);
+            else hi = mid;
+        }
+        return lo;
+    };
+    auto quantize_rows_nf4 = [&](const uint16_t* src, int N, int K,
+                                 std::vector<uint8_t>& packed,
+                                 std::vector<float>& absmax) {
+        constexpr int kGs = 64;
+        const int half_k = K / 2;
+        const int ng = K / kGs;
+        packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+        absmax.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+        auto worker = [&](int row0, int row1) {
+            for (int n = row0; n < row1; ++n) {
+                const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+                uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+                float* s_row = absmax.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                for (int g = 0; g < ng; ++g) {
+                    const int k0 = g * kGs;
+                    float amax = 0.0f;
+                    for (int i = 0; i < kGs; ++i) {
+                        const float v = std::abs(bf16_to_f32(row[k0 + i]));
+                        if (v > amax) amax = v;
+                    }
+                    s_row[g] = amax;
+                    const float inv = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+                    uint8_t* pg = p_row + g * (kGs / 2);
+                    for (int b = 0; b < kGs / 2; ++b) {
+                        const uint8_t c0 = (amax > 0.0f) ? quant_nf4_code(bf16_to_f32(row[k0 + 2 * b]) * inv) : 7u;
+                        const uint8_t c1 = (amax > 0.0f) ? quant_nf4_code(bf16_to_f32(row[k0 + 2 * b + 1]) * inv) : 7u;
+                        pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            worker(0, N);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                int r0 = t * chunk;
+                int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) ts.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : ts) th.join();
+        }
+    };
+
     // All checks passed! Upload weights to GPU (keeping codebooks on host if requested).
     size_t dev_bytes = 0;
     size_t host_bytes = 0;
@@ -487,12 +571,82 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return t;
     };
 
+    const bool q_backbone = (options.quant_mode != DFlash2QuantMode::BF16);
+    const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
+                       options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+    const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+
+    auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
+        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
+        std::vector<uint8_t> packed;
+        std::vector<float> absmax_f32;
+        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+        Nf4LinearWeight out;
+        out.out_features = N;
+        out.in_features = K;
+        out.packed = Tensor::allocate(ctx, {N, K / 2}, aila::DType::u8);
+        ctx.memcpy_h2d(out.packed.data(), packed.data(), packed.size());
+        dev_bytes += packed.size();
+        if (options.nf4_bf16_scales) {
+            std::vector<bf16> absmax_bf16(absmax_f32.size());
+            for (size_t i = 0; i < absmax_f32.size(); ++i) absmax_bf16[i] = bf16(absmax_f32[i]);
+            out.absmax = Tensor::allocate(ctx, {N, K / 64}, aila::DType::bf16);
+            ctx.memcpy_h2d(out.absmax.data(), absmax_bf16.data(), absmax_bf16.size() * sizeof(bf16));
+            dev_bytes += absmax_bf16.size() * sizeof(bf16);
+        } else {
+            out.absmax = Tensor::allocate(ctx, {N, K / 64}, aila::DType::f32);
+            ctx.memcpy_h2d(out.absmax.data(), absmax_f32.data(), absmax_f32.size() * sizeof(float));
+            dev_bytes += absmax_f32.size() * sizeof(float);
+        }
+        return out;
+    };
+
+    auto upload_gate_up_nf4 = [&](const std::string& gate_name, const std::string& up_name,
+                                  int inter, int hidden) -> Nf4LinearWeight {
+        const HostTensorView g_hv = lazy_weights.host_view(norm_to_raw.at(gate_name));
+        const HostTensorView u_hv = lazy_weights.host_view(norm_to_raw.at(up_name));
+        std::vector<uint8_t> g_p, u_p;
+        std::vector<float> g_s, u_s;
+        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
+        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+        const size_t half_p = g_p.size();
+        const size_t half_s = g_s.size();
+        Nf4LinearWeight out;
+        out.out_features = 2 * inter;
+        out.in_features = hidden;
+        out.packed = Tensor::allocate(ctx, {2 * inter, hidden / 2}, aila::DType::u8);
+        ctx.memcpy_h2d(out.packed.data(), g_p.data(), half_p);
+        ctx.memcpy_h2d(static_cast<uint8_t*>(out.packed.data()) + half_p, u_p.data(), half_p);
+        dev_bytes += 2 * half_p;
+        if (options.nf4_bf16_scales) {
+            std::vector<bf16> s_bf16(2 * half_s);
+            for (size_t i = 0; i < half_s; ++i) s_bf16[i] = bf16(g_s[i]);
+            for (size_t i = 0; i < half_s; ++i) s_bf16[half_s + i] = bf16(u_s[i]);
+            out.absmax = Tensor::allocate(ctx, {2 * inter, hidden / 64}, aila::DType::bf16);
+            ctx.memcpy_h2d(out.absmax.data(), s_bf16.data(), s_bf16.size() * sizeof(bf16));
+            dev_bytes += s_bf16.size() * sizeof(bf16);
+        } else {
+            out.absmax = Tensor::allocate(ctx, {2 * inter, hidden / 64}, aila::DType::f32);
+            ctx.memcpy_h2d(out.absmax.data(), g_s.data(), half_s * sizeof(float));
+            ctx.memcpy_h2d(out.absmax.data_as<float>() + half_s, u_s.data(), half_s * sizeof(float));
+            dev_bytes += 2 * half_s * sizeof(float);
+        }
+        return out;
+    };
+
     ctx_ = &ctx;
     cfg_ = cfg;
     codebooks_on_host_ = options.codebooks_on_host;
+    quant_mode_ = options.quant_mode;
 
-    fc_w_ = upload_tensor("fc.weight");
-    fc_.init(ctx, fc_w_, fc_in, H, /*preprocessed=*/false, /*prepare_gemv=*/false);
+    fc_w_ = Tensor{};
+    fc_nf4_ = Nf4LinearWeight{};
+    if (q_fc && (fc_in % 64 == 0)) {
+        fc_nf4_ = upload_nf4("fc.weight", H, fc_in);
+    } else {
+        fc_w_ = upload_tensor("fc.weight");
+        fc_.init(ctx, fc_w_, fc_in, H, /*preprocessed=*/false, /*prepare_gemv=*/false);
+    }
     hidden_norm_w_ = upload_tensor("hidden_norm.weight");
     final_norm_w_ = upload_tensor("norm.weight");
 
@@ -505,34 +659,60 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.post_attn_ln_w = upload_tensor(p + "post_attention_layernorm.weight");
 
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
-        lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
-        lw.attn_conv.kernel_proj.init(ctx, lw.attn_conv.kernel_proj_w, H, conv_proj_out, false, false);
+        if (q_aux && (H % 64 == 0)) {
+            lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
+        } else {
+            lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
+            lw.attn_conv.kernel_proj.init(ctx, lw.attn_conv.kernel_proj_w, H, conv_proj_out, false, false);
+        }
 
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
-        lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
-        lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
+        if (q_aux && (H % 64 == 0)) {
+            lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
+        } else {
+            lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
+            lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
+        }
 
-        lw.q_proj_w = upload_tensor(p + "self_attn.q_proj.weight");
-        lw.k_proj_w = upload_tensor(p + "self_attn.k_proj.weight");
-        lw.v_proj_w = upload_tensor(p + "self_attn.v_proj.weight");
-        lw.o_proj_w = upload_tensor(p + "self_attn.o_proj.weight");
-        lw.q_proj.init(ctx, lw.q_proj_w, H, q_dim, false, false);
-        lw.k_proj.init(ctx, lw.k_proj_w, H, kv_dim, false, false);
-        lw.v_proj.init(ctx, lw.v_proj_w, H, kv_dim, false, false);
-        lw.o_proj.init(ctx, lw.o_proj_w, q_dim, H, false, false);
+        if (q_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
+            lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj.weight", q_dim, H);
+            lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj.weight", kv_dim, H);
+            lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj.weight", kv_dim, H);
+            lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj.weight", H, q_dim);
+        } else {
+            lw.q_proj_w = upload_tensor(p + "self_attn.q_proj.weight");
+            lw.k_proj_w = upload_tensor(p + "self_attn.k_proj.weight");
+            lw.v_proj_w = upload_tensor(p + "self_attn.v_proj.weight");
+            lw.o_proj_w = upload_tensor(p + "self_attn.o_proj.weight");
+            lw.q_proj.init(ctx, lw.q_proj_w, H, q_dim, false, false);
+            lw.k_proj.init(ctx, lw.k_proj_w, H, kv_dim, false, false);
+            lw.v_proj.init(ctx, lw.v_proj_w, H, kv_dim, false, false);
+            lw.o_proj.init(ctx, lw.o_proj_w, q_dim, H, false, false);
+        }
         lw.q_norm_w = upload_tensor(p + "self_attn.q_norm.weight");
         lw.k_norm_w = upload_tensor(p + "self_attn.k_norm.weight");
 
-        lw.gate_proj_w = upload_tensor(p + "mlp.gate_proj.weight");
-        lw.up_proj_w = upload_tensor(p + "mlp.up_proj.weight");
-        lw.down_proj_w = upload_tensor(p + "mlp.down_proj.weight");
-        lw.gate_proj.init(ctx, lw.gate_proj_w, H, I, false, false);
-        lw.up_proj.init(ctx, lw.up_proj_w, H, I, false, false);
-        lw.down_proj.init(ctx, lw.down_proj_w, I, H, false, false);
+        if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
+            lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H);
+            lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj.weight", H, I);
+        } else {
+            lw.gate_proj_w = upload_tensor(p + "mlp.gate_proj.weight");
+            lw.up_proj_w = upload_tensor(p + "mlp.up_proj.weight");
+            lw.down_proj_w = upload_tensor(p + "mlp.down_proj.weight");
+            lw.gate_proj.init(ctx, lw.gate_proj_w, H, I, false, false);
+            lw.up_proj.init(ctx, lw.up_proj_w, H, I, false, false);
+            lw.down_proj.init(ctx, lw.down_proj_w, I, H, false, false);
+        }
     }
 
-    selector_hidden_proj_w_ = upload_tensor("candidate_selector.hidden_projection.weight");
-    selector_hidden_proj_.init(ctx, selector_hidden_proj_w_, H, cfg.selector_rank, false, false);
+    selector_hidden_proj_w_ = Tensor{};
+    selector_hidden_proj_nf4_ = Nf4LinearWeight{};
+    if (q_aux && (H % 64 == 0)) {
+        selector_hidden_proj_nf4_ = upload_nf4("candidate_selector.hidden_projection.weight", cfg.selector_rank, H);
+    } else {
+        selector_hidden_proj_w_ = upload_tensor("candidate_selector.hidden_projection.weight");
+        selector_hidden_proj_.init(ctx, selector_hidden_proj_w_, H, cfg.selector_rank, false, false);
+    }
 
     const HostTensorView pred_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.predecessor_codebook"));
     const HostTensorView succ_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.successor_codebook"));
@@ -554,9 +734,11 @@ bool DFlash2DraftModel::Load(Context& ctx,
     ctx.synchronize();
     loaded_ = true;
 
-    AILA_LOG_INFO("[DFlash2] Loaded %zu tensors: layers=%d hidden=%d inter=%d heads=%d/%d head_dim=%d "
+    AILA_LOG_INFO("[DFlash2] Loaded %zu tensors (quant=%s, scales=%s): layers=%d hidden=%d inter=%d heads=%d/%d head_dim=%d "
                   "block=%d causal=%d sw=%d taps=%d selector=(rank=%d,topk=%d) vram=%.1fMB host=%.1fMB",
-                  expected.size(), cfg.num_hidden_layers, H, I,
+                  expected.size(), DFlash2QuantModeName(options.quant_mode),
+                  options.nf4_bf16_scales ? "bf16" : "f32",
+                  cfg.num_hidden_layers, H, I,
                   cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                   cfg.block_size, cfg.is_causal ? 1 : 0, cfg.sliding_window, cfg.num_taps(),
                   cfg.selector_rank, cfg.selector_top_k,
@@ -607,7 +789,42 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
 }
 
 void DFlash2DraftModel::RunLinear(Context& ctx, Linear& lin, const Tensor&,
-                                  Tensor& in, Tensor& out, int rows, int, int) {
+                                  const Nf4LinearWeight& nf4_w,
+                                  Tensor& in, Tensor& out, int rows, int out_dim, int in_dim) {
+    if (nf4_w.valid()) {
+        static const bool s_force_gemm = aila::env::read_flag("AILA_DFLASH2_NF4_GEMM", false);
+        const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+        if (!s_force_gemm && rows <= 8 && (in_dim % 256 == 0)) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto x_v = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          in.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(in_dim),
+                          in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          in.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(in_dim),
+                          chunk, in_dim, aurex::DType::BF16);
+                const auto y_v = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          out.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(out_dim),
+                          out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          out.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(out_dim),
+                          chunk, out_dim, aurex::DType::BF16);
+                aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+            }
+        } else {
+            const auto x_v = aurex::TensorView::make_2d(in.data(), rows, in_dim, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), rows, out_dim, aurex::DType::BF16);
+            aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+        }
+        return;
+    }
     lin.forward(ctx, in, out, rows);
 }
 
@@ -669,14 +886,14 @@ void DFlash2DraftModel::AppendTargetContext(Context& ctx,
         auto k_view = Tensor::view(ctx, ctx_k_buf_.data(), {chunk, kv_dim}, aila::DType::bf16);
         auto v_view = Tensor::view(ctx, ctx_v_buf_.data(), {chunk, kv_dim}, aila::DType::bf16);
 
-        RunLinear(ctx, fc_, fc_w_, in_view, proj_view, chunk, H, fc_in);
+        RunLinear(ctx, fc_, fc_w_, fc_nf4_, in_view, proj_view, chunk, H, fc_in);
         ::ops::rms_norm(ctx, proj_view, hidden_norm_w_, cfg_.rms_norm_eps, norm_view, chunk, H);
 
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& lw = layers_[static_cast<size_t>(l)];
             auto& kv = state.layers[static_cast<size_t>(l)];
-            RunLinear(ctx, lw.k_proj, lw.k_proj_w, norm_view, k_view, chunk, kv_dim, H);
-            RunLinear(ctx, lw.v_proj, lw.v_proj_w, norm_view, v_view, chunk, kv_dim, H);
+            RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, norm_view, k_view, chunk, kv_dim, H);
+            RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, norm_view, v_view, chunk, kv_dim, H);
             ::ops::dflash2_write_ctx_kv_bf16(
                 ctx,
                 ctx_k_buf_.data_as<bf16>(),
@@ -724,7 +941,7 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
         // 1. Input RMSNorm -> Attention Grouped Conv prepare
         ::ops::rms_norm(ctx, h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, normed_buf_, B, H);
         RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
-                  normed_buf_, conv_delta_buf_, B, conv_out, H);
+                  lw.attn_conv.kernel_proj_nf4, normed_buf_, conv_delta_buf_, B, conv_out, H);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             normed_buf_.data_as<bf16>(),
@@ -734,9 +951,9 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
 
         // 2. QKV projections + Q/K RMSNorm + 1D RoPE
-        RunLinear(ctx, lw.q_proj, lw.q_proj_w, conv_out_buf_, q_buf_, B, q_dim, H);
-        RunLinear(ctx, lw.k_proj, lw.k_proj_w, conv_out_buf_, k_cur_buf_, B, kv_dim, H);
-        RunLinear(ctx, lw.v_proj, lw.v_proj_w, conv_out_buf_, v_cur_buf_, B, kv_dim, H);
+        RunLinear(ctx, lw.q_proj, lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_, q_buf_, B, q_dim, H);
+        RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, conv_out_buf_, k_cur_buf_, B, kv_dim, H);
+        RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, conv_out_buf_, v_cur_buf_, B, kv_dim, H);
 
         ::ops::dflash2_head_rmsnorm_rope_bf16(
             ctx, q_buf_.data_as<bf16>(), lw.q_norm_w.data_as<bf16>(), q_buf_.data_as<bf16>(),
@@ -764,7 +981,7 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             cfg_.sliding_window);
 
         // 4. O projection -> Attention Grouped Conv finish -> Residual Add
-        RunLinear(ctx, lw.o_proj, lw.o_proj_w, attn_out_buf_, o_out_buf_, B, H, q_dim);
+        RunLinear(ctx, lw.o_proj, lw.o_proj_w, lw.o_proj_nf4, attn_out_buf_, o_out_buf_, B, H, q_dim);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             o_out_buf_.data_as<bf16>(),
@@ -778,7 +995,7 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
         // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare
         ::ops::rms_norm(ctx, h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, normed_buf_, B, H);
         RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
-                  normed_buf_, conv_delta_buf_, B, conv_out, H);
+                  lw.mlp_conv.kernel_proj_nf4, normed_buf_, conv_delta_buf_, B, conv_out, H);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             normed_buf_.data_as<bf16>(),
@@ -788,10 +1005,36 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
 
         // 6. SwiGLU MLP -> MLP Grouped Conv finish -> Residual Add
-        RunLinear(ctx, lw.gate_proj, lw.gate_proj_w, conv_out_buf_, gate_buf_, B, I, H);
-        RunLinear(ctx, lw.up_proj, lw.up_proj_w, conv_out_buf_, up_buf_, B, I, H);
-        ::ops::swiglu(ctx, gate_buf_, up_buf_, gate_buf_, B * I);
-        RunLinear(ctx, lw.down_proj, lw.down_proj_w, gate_buf_, mlp_out_buf_, B, H, I);
+        if (lw.gate_up_nf4.valid()) {
+            static const bool s_force_gemm = aila::env::read_flag("AILA_DFLASH2_NF4_GEMM", false);
+            const aurex::DType sc_dt = (lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_nf4.packed.data()), 2 * I, H / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_nf4.absmax.data()), 2 * I, H / 64, sc_dt);
+            if (!s_force_gemm && B <= 8 && (H % 256 == 0)) {
+                for (int off = 0; off < B; off += 4) {
+                    const int chunk = std::min(4, B - off);
+                    const auto x_v = aurex::TensorView::make_2d(
+                        conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(H),
+                        chunk, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(
+                        gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(I),
+                        chunk, I, aurex::DType::BF16);
+                    aurex::gemv_nf4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+                }
+            } else {
+                const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data(), B, H, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(gate_buf_.data(), B, I, aurex::DType::BF16);
+                aurex::gemm_nf4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+            }
+        } else {
+            RunLinear(ctx, lw.gate_proj, lw.gate_proj_w, lw.gate_up_nf4, conv_out_buf_, gate_buf_, B, I, H);
+            RunLinear(ctx, lw.up_proj, lw.up_proj_w, lw.gate_up_nf4, conv_out_buf_, up_buf_, B, I, H);
+            ::ops::swiglu(ctx, gate_buf_, up_buf_, gate_buf_, B * I);
+        }
+        RunLinear(ctx, lw.down_proj, lw.down_proj_w, lw.down_proj_nf4, gate_buf_, mlp_out_buf_, B, H, I);
 
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
@@ -820,7 +1063,7 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
     auto pred_view = Tensor::view(ctx, const_cast<bf16*>(pred_hidden_dev),
                                   {proposals, cfg_.hidden_size}, aila::DType::bf16);
     RunLinear(ctx, selector_hidden_proj_, selector_hidden_proj_w_,
-              pred_view, selector_proj_h_, proposals, R, cfg_.hidden_size);
+              selector_hidden_proj_nf4_, pred_view, selector_proj_h_, proposals, R, cfg_.hidden_size);
 
     out_tokens.resize(static_cast<size_t>(proposals));
     if (codebooks_on_host_) {

@@ -353,7 +353,7 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
             const bool sampleWindowOk = !g.do_sample ||
                 (effTopK > 0 && effTopK <= 64 && g.temperature > 0.0f && g.top_p > 0.0f &&
                  aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1) != 0);
-            size_t maxWindowLimit = std::min<size_t>(4, size_t(g.max_new_tokens) - snapshot.generatedIds.size());
+            size_t maxWindowLimit = std::min<size_t>(static_cast<size_t>(std::max(1, session->MaxDecodeWindowWidth())), size_t(g.max_new_tokens) - snapshot.generatedIds.size());
             bool thinkingWindowOk = !forcingThinkingClose && !closeExceedsRemaining;
             if (thinkingWindowOk && options.thinkingBudget && insideThinking &&
                 (!options.thinkingBudget->closeOnce || !thinkingCloseWasForced)) {
