@@ -6,14 +6,22 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 static constexpr float kDefaultNf4QuantMap[16] = {
@@ -690,34 +698,35 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
 }
 
 void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) const {
-    if (resident_host_shards_) return;
-#ifdef _WIN32
+    if (resident_host_shards_ || !ids || num_tokens <= 0 || row_packed_bytes_ <= 0) return;
+#if defined(_WIN32) || defined(__linux__)
     // File-backed SafeTensors pages are demand-paged; one 4096-token chunk
     // faults ~131k random pages serially. Prefetching them in batches lets the
-    // cache manager use real queue depth (measured 12.2x on the cold path).
+    // OS cache manager use real NVMe queue depth (measured 12.2x on Windows).
     static const bool s_enabled = aila::env::read_flag("AILA_Q4E_PLE_PREFETCH", true);
     // Decode gathers one token at a time; the historical 64-token floor left
-    // 16-32 demand faults per layer on the critical path (measured 9.05 ms
-    // slow mode vs 2.50 ms fast mode per token). Default 1 after the A/B/B/A:
-    // per-token ForwardWall 64.17 -> 60.14 ms (-6.3%), ple_host 6.55 -> 0.26.
+    // 16-32 demand faults per layer on the critical path. Default 1 eliminates
+    // per-token demand-fault stalls during decode.
     static const int s_min_tokens =
         std::max(1, aila::env::read_int_raw("AILA_Q4E_PLE_PREFETCH_MIN", 1));
     if (!s_enabled || num_tokens < s_min_tokens || shards_.empty() || rows_per_shard_ <= 0) return;
-
+#endif
+#ifdef _WIN32
     std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
     ranges.reserve(static_cast<size_t>(num_tokens) * NUM_HEADS * 2);
     for (int t = 0; t < num_tokens; ++t) {
         const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
         for (int h = 0; h < NUM_HEADS; ++h) {
-            int shard_idx = static_cast<int>(head_ids[h] / rows_per_shard_);
+            if (head_ids[h] < 0) continue;
+            int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
             const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
-            if (shard_idx >= static_cast<int>(shards_.size()))
-                shard_idx = static_cast<int>(shards_.size()) - 1;
-            const auto& shard = shards_[shard_idx];
-            if (!shard.packed_weight) continue;
+            if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
+                shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
+            const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
+            if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
             ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * row_packed_bytes_,
                               static_cast<SIZE_T>(row_packed_bytes_)});
-            if (shard.absmax)
+            if (shard.absmax && row_scales_count_ > 0)
                 ranges.push_back({const_cast<float*>(shard.absmax) + row_in_shard * row_scales_count_,
                                   static_cast<SIZE_T>(row_scales_count_) * sizeof(float)});
         }
@@ -728,6 +737,112 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
         const size_t count = std::min(kBatch, ranges.size() - i);
         PrefetchVirtualMemory(process, count, ranges.data() + i, 0);
     }
+#elif defined(__linux__)
+    static const size_t s_page_size = []() -> size_t {
+        const long p = ::sysconf(_SC_PAGESIZE);
+        return (p > 0 && (p & (p - 1)) == 0) ? static_cast<size_t>(p) : size_t{4096};
+    }();
+    const std::uintptr_t page_mask = static_cast<std::uintptr_t>(s_page_size - 1);
+
+    thread_local std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+    ranges.clear();
+    const size_t expected = static_cast<size_t>(num_tokens) * NUM_HEADS * 2;
+    if (ranges.capacity() < expected) ranges.reserve(expected);
+
+    const auto add_range = [&](const void* ptr, size_t len) {
+        if (!ptr || len == 0) return;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        const auto start = addr & ~page_mask;
+        const auto end = (addr + len + page_mask) & ~page_mask;
+        if (end > start) ranges.emplace_back(start, end);
+    };
+
+    for (int t = 0; t < num_tokens; ++t) {
+        const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+        for (int h = 0; h < NUM_HEADS; ++h) {
+            if (head_ids[h] < 0) continue;
+            int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
+            const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
+            if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
+                shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
+            const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
+            if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
+            add_range(shard.packed_weight + row_in_shard * row_packed_bytes_,
+                      static_cast<size_t>(row_packed_bytes_));
+            if (shard.absmax && row_scales_count_ > 0) {
+                add_range(shard.absmax + row_in_shard * row_scales_count_,
+                          static_cast<size_t>(row_scales_count_) * sizeof(float));
+            }
+        }
+    }
+    if (ranges.empty()) return;
+
+    std::sort(ranges.begin(), ranges.end());
+
+#if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
+    static const int s_self_pidfd = static_cast<int>(::syscall(SYS_pidfd_open, ::getpid(), 0u));
+    static std::atomic<bool> s_use_process_madvise{s_self_pidfd >= 0};
+    constexpr size_t kIovBatch = 512;
+    struct iovec iovs[kIovBatch];
+    size_t iov_count = 0;
+    const auto flush_batch = [&]() {
+        if (iov_count == 0) return;
+        size_t start_idx = 0;
+        if (s_use_process_madvise.load(std::memory_order_relaxed)) {
+            while (start_idx < iov_count) {
+                const long rc = ::syscall(SYS_process_madvise, s_self_pidfd,
+                                          iovs + start_idx, iov_count - start_idx,
+                                          MADV_WILLNEED, 0u);
+                if (rc <= 0) {
+                    s_use_process_madvise.store(false, std::memory_order_relaxed);
+                    break;
+                }
+                size_t advised = static_cast<size_t>(rc);
+                while (start_idx < iov_count && advised >= iovs[start_idx].iov_len) {
+                    advised -= iovs[start_idx].iov_len;
+                    ++start_idx;
+                }
+                if (start_idx < iov_count && advised > 0) {
+                    iovs[start_idx].iov_base =
+                        static_cast<uint8_t*>(iovs[start_idx].iov_base) + advised;
+                    iovs[start_idx].iov_len -= advised;
+                }
+            }
+            if (start_idx >= iov_count) {
+                iov_count = 0;
+                return;
+            }
+        }
+        for (size_t k = start_idx; k < iov_count; ++k) {
+            ::madvise(iovs[k].iov_base, iovs[k].iov_len, MADV_WILLNEED);
+        }
+        iov_count = 0;
+    };
+    const auto emit_range = [&](std::uintptr_t start, std::uintptr_t end) {
+        iovs[iov_count].iov_base = reinterpret_cast<void*>(start);
+        iovs[iov_count].iov_len = static_cast<size_t>(end - start);
+        if (++iov_count == kIovBatch) flush_batch();
+    };
+#else
+    const auto flush_batch = []() {};
+    const auto emit_range = [](std::uintptr_t start, std::uintptr_t end) {
+        ::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_WILLNEED);
+    };
+#endif
+
+    std::uintptr_t cur_start = ranges[0].first;
+    std::uintptr_t cur_end = ranges[0].second;
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first <= cur_end) {
+            if (ranges[i].second > cur_end) cur_end = ranges[i].second;
+        } else {
+            emit_range(cur_start, cur_end);
+            cur_start = ranges[i].first;
+            cur_end = ranges[i].second;
+        }
+    }
+    emit_range(cur_start, cur_end);
+    flush_batch();
 #else
     (void)ids;
     (void)num_tokens;
