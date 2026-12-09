@@ -97,6 +97,8 @@ struct CLIOptions {
     int mtp_max_context = 0;         // --mtp-max-context (0 = default)
     int cpu_threads = 0;             // --cpu-threads (0 = default, 1..18)
     int ple_host_ram = -1;           // --ple-host-ram / --no-ple-host-ram (-1 = env default)
+    std::string dflash2_model_dir;   // --dflash2-model <path> (opt-in DFlash 2 drafter)
+    bool dflash2_gpu_codebooks = false; // --dflash2-gpu-codebooks (keep 242MB codebooks in VRAM)
 };
 
 // Parse command-line arguments

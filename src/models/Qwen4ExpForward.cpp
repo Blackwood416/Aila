@@ -4,6 +4,7 @@
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
+#include "../ops/DFlash2Ops.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
@@ -303,6 +304,17 @@ sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
             : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
         if (rows <= 4) {
             aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+        } else if (rows <= 16) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto xc = (chunk == 1)
+                    ? aurex::TensorView::make_1d(input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_, hidden_size_, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_, chunk, hidden_size_, aurex::DType::BF16);
+                const auto yc = (chunk == 1)
+                    ? aurex::TensorView::make_1d(output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size, cfg_.vocab_size, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size, chunk, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64, nullptr);
+            }
         } else {
             aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
         }
@@ -322,6 +334,17 @@ sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
             output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
         if (rows <= 4) {
             aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+        } else if (rows <= 16) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto xc = aurex::TensorView::make_2d(
+                    input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                    chunk, hidden_size_, aurex::DType::BF16);
+                const auto yc = aurex::TensorView::make_2d(
+                    output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                    chunk, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64);
+            }
         } else {
             aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
         }
@@ -668,7 +691,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
     }
-    if (count == 1 && lastTokenOnly && TryForwardL0Decode(ctx, session, tokenIdsDevice, options, 1)) {
+    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0Decode(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
         return lastTokenLogits_;
     }
@@ -1061,6 +1084,21 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             RunHyperConnectionCombined(ctx, layer.attn_hc, count, true, nullptr, nullptr, &pending_mlp);
         else
             RunHyperConnection(ctx, layer.attn_hc, count, true);
+        if (dflash2_capture_.aux_hidden_concat_dev &&
+            dflash2_capture_.capture_layer_indices &&
+            count <= dflash2_capture_.aux_max_rows) {
+            const auto& caps = *dflash2_capture_.capture_layer_indices;
+            for (int tap_idx = 0; tap_idx < static_cast<int>(caps.size()); ++tap_idx) {
+                if (caps[static_cast<size_t>(tap_idx)] == L) {
+                    ::ops::dflash2_scatter_tap_bf16(
+                        ctx, buf_.x.data_as<bf16>(),
+                        dflash2_capture_.aux_hidden_concat_dev,
+                        count, hidden_size_,
+                        static_cast<int>(caps.size()), tap_idx);
+                    break;
+                }
+            }
+        }
         if (verification_attn_in_for_test_ && count <= verification_stage_rows_for_test_) {
             ctx.queue().memcpy(
                 verification_attn_in_for_test_ + size_t(L) * verification_stage_rows_for_test_ * hidden_size_,

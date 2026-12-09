@@ -172,6 +172,17 @@ int main(int argc, char** argv) {
     if (opts.mtp_max_context > 0) {
         set_process_env("AILA_Q4E_MTP_MAX_CONTEXT", std::to_string(opts.mtp_max_context));
     }
+    if (!opts.dflash2_model_dir.empty()) {
+        set_process_env("AILA_DFLASH2_MODEL", opts.dflash2_model_dir);
+        set_process_env("AILA_DFLASH2_GPU_CODEBOOKS", opts.dflash2_gpu_codebooks ? "1" : "0");
+        if (opts.mtp_mode < 0) {
+            set_process_env("AILA_Q4E_MTP_DRAFT", "0");
+            set_process_env("AILA_Q4E_SERVER_MTP", "0");
+        }
+        if (!std::getenv("AILA_Q4E_VRAM_RESERVE_MB")) {
+            set_process_env("AILA_Q4E_VRAM_RESERVE_MB", opts.dflash2_gpu_codebooks ? "2450" : "2150");
+        }
+    }
     if (opts.cpu_threads > 0) {
         set_process_env("AILA_Q4E_CPU_THREADS", std::to_string(opts.cpu_threads));
     }

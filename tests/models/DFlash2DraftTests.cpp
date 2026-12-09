@@ -1,0 +1,287 @@
+#include "core/Context.hpp"
+#include "models/DFlash2DraftModel.hpp"
+#include "ops/DFlash2Ops.hpp"
+#include "simdjson.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    } else {
+        std::cout << "[PASS] " << msg << "\n";
+    }
+}
+
+struct RawTensor {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> data;
+};
+
+std::unordered_map<std::string, RawTensor> read_safetensors_raw(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open " + path);
+    uint64_t header_len = 0;
+    ifs.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
+    std::string header(header_len, 0);
+    ifs.read(header.data(), static_cast<std::streamsize>(header_len));
+    const uint64_t data_base = 8 + header_len;
+
+    simdjson::dom::parser parser;
+    simdjson::dom::object root;
+    if (parser.parse(header).get_object().get(root) != simdjson::SUCCESS) {
+        throw std::runtime_error("Failed to parse safetensors header: " + path);
+    }
+    std::unordered_map<std::string, RawTensor> out;
+    for (auto [k, v] : root) {
+        std::string key(k);
+        if (key == "__metadata__") continue;
+        simdjson::dom::object obj;
+        if (v.get_object().get(obj) != simdjson::SUCCESS) continue;
+        RawTensor rt;
+        std::string_view dt;
+        obj.at_key("dtype").get_string().get(dt);
+        rt.dtype = std::string(dt);
+        simdjson::dom::array shape_arr;
+        obj.at_key("shape").get_array().get(shape_arr);
+        for (auto el : shape_arr) {
+            int64_t d = 0;
+            el.get_int64().get(d);
+            rt.shape.push_back(d);
+        }
+        simdjson::dom::array offs;
+        obj.at_key("data_offsets").get_array().get(offs);
+        int64_t s = 0, e = 0;
+        auto it = offs.begin();
+        (*it).get_int64().get(s); ++it;
+        (*it).get_int64().get(e);
+        rt.data.resize(static_cast<size_t>(e - s));
+        ifs.seekg(static_cast<std::streamoff>(data_base + static_cast<uint64_t>(s)));
+        ifs.read(reinterpret_cast<char*>(rt.data.data()), static_cast<std::streamsize>(e - s));
+        out.emplace(std::move(key), std::move(rt));
+    }
+    return out;
+}
+
+Tensor upload_raw(Context& ctx, const RawTensor& rt, aila::DType dtype) {
+    Tensor t = Tensor::allocate(ctx, rt.shape, dtype);
+    ctx.memcpy_h2d(t.data(), rt.data.data(), rt.data.size());
+    return t;
+}
+
+void test_row_topk(Context& ctx) {
+    std::cout << "\n=== Test 1: dflash2_row_topk_bf16 (vocab=248320, tie-break) ===\n";
+    const int rows = 7;
+    const int vocab = 248320;
+    const int k = 16;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 3.0f);
+    std::vector<bf16> host_logits(static_cast<size_t>(rows) * vocab);
+    for (auto& v : host_logits) v = bf16(dist(rng));
+    host_logits[12345] = bf16(25.0f);
+    host_logits[500] = bf16(25.0f);
+    host_logits[200000] = bf16(25.0f);
+
+    Tensor logits_dev = Tensor::allocate(ctx, {rows, vocab}, aila::DType::bf16);
+    ctx.memcpy_h2d(logits_dev.data(), host_logits.data(), host_logits.size() * sizeof(bf16));
+
+    const int chunks = ::ops::dflash2_topk_num_chunks(vocab);
+    Tensor sc_vals = Tensor::allocate(ctx, {rows * chunks * k}, aila::DType::f32);
+    Tensor sc_ids = Tensor::allocate(ctx, {rows * chunks * k}, aila::DType::s32);
+    Tensor out_ids = Tensor::allocate(ctx, {rows, k}, aila::DType::s32);
+    Tensor out_vals = Tensor::allocate(ctx, {rows, k}, aila::DType::f32);
+
+    ::ops::dflash2_row_topk_bf16(
+        ctx, logits_dev.data_as<bf16>(), rows, vocab, k, 1.0f, 0.0f,
+        sc_vals.data_as<float>(), sc_ids.data_as<int32_t>(),
+        out_ids.data_as<int32_t>(), out_vals.data_as<float>());
+
+    std::vector<int32_t> gpu_ids(rows * k);
+    std::vector<float> gpu_vals(rows * k);
+    ctx.memcpy_d2h(gpu_ids.data(), out_ids.data(), gpu_ids.size() * sizeof(int32_t));
+    ctx.memcpy_d2h(gpu_vals.data(), out_vals.data(), gpu_vals.size() * sizeof(float));
+
+    bool all_match = true;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<std::pair<float, int32_t>> ref;
+        ref.reserve(vocab);
+        for (int c = 0; c < vocab; ++c) {
+            ref.emplace_back(static_cast<float>(host_logits[static_cast<size_t>(r) * vocab + c]), c);
+        }
+        std::partial_sort(ref.begin(), ref.begin() + k, ref.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.first != b.first) return a.first > b.first;
+                              return a.second < b.second;
+                          });
+        for (int t = 0; t < k; ++t) {
+            if (gpu_ids[r * k + t] != ref[t].second || gpu_vals[r * k + t] != ref[t].first) {
+                all_match = false;
+                break;
+            }
+        }
+    }
+    check(all_match, "dflash2_row_topk_bf16 matches CPU reference across all rows & tie-breaks");
+    check(gpu_ids[0] == 500 && gpu_ids[1] == 12345 && gpu_ids[2] == 200000,
+          "dflash2_row_topk_bf16 tie-breaks strictly by lowest token id");
+}
+
+void test_golden_alignment(Context& ctx,
+                           const std::string& label,
+                           const std::string& model_dir,
+                           const std::string& golden_file,
+                           bool codebooks_on_host) {
+    std::cout << "\n=== Golden Alignment: " << label
+              << (codebooks_on_host ? " [host codebooks]" : " [gpu codebooks]") << " ===\n";
+    if (!fs::exists(model_dir) || !fs::exists(golden_file)) {
+        std::cout << "[SKIP] Missing model_dir or golden_file: " << model_dir << " / " << golden_file << "\n";
+        return;
+    }
+
+    aila::DFlash2DraftModel draft;
+    aila::DFlash2LoadOptions opts;
+    opts.codebooks_on_host = codebooks_on_host;
+    std::string err;
+    const bool ok = draft.Load(ctx, model_dir, opts, &err);
+    check(ok, label + " strict Load(): " + (ok ? "OK" : err));
+    if (!ok) return;
+
+    const auto& cfg = draft.Config();
+    auto raw = read_safetensors_raw(golden_file);
+
+    Tensor target_hidden_concat = upload_raw(ctx, raw.at("target_hidden_concat"), aila::DType::bf16);
+    Tensor block_embeds = upload_raw(ctx, raw.at("block_embeds"), aila::DType::bf16);
+    Tensor cand_ids = upload_raw(ctx, raw.at("cand_ids"), aila::DType::s32);
+    Tensor unary_vals = upload_raw(ctx, raw.at("unary_vals"), aila::DType::f32);
+    Tensor expected_hidden = upload_raw(ctx, raw.at("expected_draft_hidden"), aila::DType::bf16);
+
+    int32_t anchor_id = 0;
+    std::memcpy(&anchor_id, raw.at("anchor_token_id").data.data(), sizeof(int32_t));
+    std::vector<int32_t> exp_toks(static_cast<size_t>(cfg.block_size - 1));
+    std::memcpy(exp_toks.data(), raw.at("expected_selected_tokens").data.data(),
+                exp_toks.size() * sizeof(int32_t));
+
+    const int P = static_cast<int>(target_hidden_concat.shape()[0]);
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+
+    auto state = draft.CreateState(ctx, 2048);
+    draft.AppendTargetContext(ctx, *state, target_hidden_concat.data_as<bf16>(), 0, P);
+    check(state->prefix_len == P, label + " AppendTargetContext updated prefix_len");
+
+    Tensor& actual_hidden = draft.ForwardBlock(ctx, *state, block_embeds.data_as<bf16>(), P);
+
+    std::vector<bf16> actual_h(static_cast<size_t>(B) * H);
+    std::vector<bf16> expect_h(static_cast<size_t>(B) * H);
+    ctx.memcpy_d2h(actual_h.data(), actual_hidden.data(), actual_h.size() * sizeof(bf16));
+    std::memcpy(expect_h.data(), raw.at("expected_draft_hidden").data.data(), expect_h.size() * sizeof(bf16));
+
+    double max_abs = 0.0;
+    double sum_sq_err = 0.0;
+    double dot = 0.0, norm_a = 0.0, norm_b = 0.0;
+    for (size_t i = 0; i < actual_h.size(); ++i) {
+        const double a = static_cast<double>(static_cast<float>(actual_h[i]));
+        const double b = static_cast<double>(static_cast<float>(expect_h[i]));
+        const double d = std::abs(a - b);
+        if (d > max_abs) max_abs = d;
+        sum_sq_err += d * d;
+        dot += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
+    }
+    const double rmse = std::sqrt(sum_sq_err / static_cast<double>(actual_h.size()));
+    const double cos_sim = dot / (std::sqrt(norm_a) * std::sqrt(norm_b) + 1e-12);
+    std::cout << "  draft_hidden metrics: max_abs=" << max_abs
+              << " rmse=" << rmse << " cos_sim=" << cos_sim << "\n";
+    check(cos_sim > 0.9995 && rmse < 0.03,
+          label + " draft_hidden closely matches PyTorch/InferRef golden output");
+
+    std::vector<int32_t> sel_from_ref;
+    draft.SelectTokensFromTopK(
+        ctx,
+        expected_hidden.data_as<bf16>() + H,
+        cand_ids.data_as<int32_t>(),
+        unary_vals.data_as<float>(),
+        anchor_id,
+        sel_from_ref);
+
+    std::vector<int32_t> sel_e2e;
+    draft.SelectTokensFromTopK(
+        ctx,
+        actual_hidden.data_as<bf16>() + H,
+        cand_ids.data_as<int32_t>(),
+        unary_vals.data_as<float>(),
+        anchor_id,
+        sel_e2e);
+
+    std::cout << "  expected tokens: ";
+    for (auto t : exp_toks) std::cout << t << " ";
+    std::cout << "\n  actual (e2e)   : ";
+    for (auto t : sel_e2e) std::cout << t << " ";
+    std::cout << "\n";
+
+    check(sel_from_ref == exp_toks, label + " CandidateSelector (from ref hidden) exact token match");
+    check(sel_e2e == exp_toks, label + " Full Drafter + CandidateSelector E2E exact token match");
+}
+
+void test_validation_guards() {
+    std::cout << "\n=== Test: Target Compatibility Guards ===\n";
+    aila::DFlash2Config cfg{};
+    cfg.hidden_size = 2048;
+    cfg.vocab_size = 248320;
+    cfg.capture_layer_indices = {20, 24, 28, 32, 36};
+
+    std::string err;
+    check(aila::ValidateDFlash2AgainstTarget(cfg, 2048, 248320, 40, &err),
+          "Valid Qwen4-35B-A3B target geometry passes");
+    check(!aila::ValidateDFlash2AgainstTarget(cfg, 2560, 248320, 40, &err),
+          "Mismatched hidden_size rejected");
+    check(!aila::ValidateDFlash2AgainstTarget(cfg, 2048, 248320, 32, &err),
+          "Out-of-range capture layer rejected");
+}
+
+} // namespace
+
+int main() {
+    Context ctx;
+    test_validation_guards();
+    test_row_topk(ctx);
+
+    const char* home = std::getenv("HOME");
+    const std::string home_str = home ? home : "/home/axis";
+
+    const std::string q4_model = home_str + "/models/Qwen4-35B-A3B-Dflash2";
+    const std::string q4_golden = home_str + "/src/refs/dflash2/traces/qwen4_dflash2_ref/golden_io.safetensors";
+    test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
+    test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
+
+    const std::string q35_model = home_str + "/models/Qwen3.5-4B-DFlash2";
+    const std::string q35_golden = home_str + "/src/refs/dflash2/traces/qwen35_4b_dflash2_ref/golden_io.safetensors";
+    test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);
+    test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true);
+
+    if (g_failures > 0) {
+        std::cerr << "\nDFlash2DraftTests FAILED with " << g_failures << " failure(s).\n";
+        return 1;
+    }
+    std::cout << "\nALL DFlash2DraftTests PASSED!\n";
+    return 0;
+}

@@ -1,0 +1,169 @@
+#pragma once
+
+#include "../core/Context.hpp"
+#include "../core/Tensor.hpp"
+#include <cstdint>
+#include <vector>
+#include <sycl/sycl.hpp>
+
+namespace ops {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Grouped causal dynamic depthwise convolution matching sglang/speculators DFlash2:
+//   hidden: [rows, hidden_size] bf16
+//   delta:  [rows, 2, taps, num_groups] bf16 (projection output; side selects 0=in or 1=out)
+//   base:   [2, taps, hidden_size] bf16
+//   out:    [rows, hidden_size] bf16
+// Never crosses block_size boundary (position = row % block_size). FP32 accumulation, single bf16 round.
+void dflash2_grouped_conv_bf16(
+    Context& ctx,
+    const bf16* hidden,
+    const bf16* delta,
+    const bf16* base,
+    bf16* out,
+    int rows,
+    int hidden_size,
+    int block_size,
+    int taps,
+    int group_size,
+    int side);
+
+// Standard Qwen3 per-head RMSNorm (direct weight multiply, NOT 1+w) + 1D NeoX RoPE (full head_dim).
+//   src: [rows, num_heads, head_dim] bf16
+//   norm_weight: [head_dim] bf16
+//   dst: [rows, num_heads, head_dim] bf16 (can alias src for in-place)
+//   position for row r is start_pos + r.
+void dflash2_head_rmsnorm_rope_bf16(
+    Context& ctx,
+    const bf16* src,
+    const bf16* norm_weight,
+    bf16* dst,
+    int rows,
+    int num_heads,
+    int head_dim,
+    int start_pos,
+    float rope_theta,
+    float eps);
+
+// Write context K (with RMSNorm + RoPE) and V into a ring-addressed draft KV cache.
+//   k_in, v_in: [rows, num_kv_heads, head_dim] bf16
+//   k_norm_weight: [head_dim] bf16
+//   k_cache, v_cache: [kv_capacity, num_kv_heads, head_dim] bf16
+//   row r corresponds to logical position (start_pos + r), written to slot (start_pos + r) % kv_capacity.
+void dflash2_write_ctx_kv_bf16(
+    Context& ctx,
+    const bf16* k_in,
+    const bf16* v_in,
+    const bf16* k_norm_weight,
+    bf16* k_cache,
+    bf16* v_cache,
+    int rows,
+    int num_kv_heads,
+    int head_dim,
+    int start_pos,
+    int kv_capacity,
+    float rope_theta,
+    float eps);
+
+// GQA block attention over [cached prefix (0..prefix_len-1) | current block (0..block_size-1)].
+//   q: [block_size, num_heads, head_dim] bf16 (already normed + roped at start_pos + 0..block_size-1)
+//   k_cur, v_cur: [block_size, num_kv_heads, head_dim] bf16 (k_cur already normed + roped)
+//   k_cache, v_cache: [kv_capacity, num_kv_heads, head_dim] bf16 (ring-addressed by logical pos % kv_capacity)
+//   out: [block_size, num_heads, head_dim] bf16
+//   sliding_window <= 0 means unlimited prefix; > 0 enforces kv_pos > q_pos - sliding_window.
+//   is_causal == true: within current block, q_idx attends to j <= q_idx; false: bidirectional within block.
+void dflash2_block_attention_bf16(
+    Context& ctx,
+    const bf16* q,
+    const bf16* k_cur,
+    const bf16* v_cur,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    bf16* out,
+    int block_size,
+    int prefix_len,
+    int kv_capacity,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool is_causal,
+    int sliding_window);
+
+// Elementwise residual add: dst[i] = bf16(float(a[i]) + float(b[i])).
+void dflash2_add_bf16(
+    Context& ctx,
+    const bf16* a,
+    const bf16* b,
+    bf16* dst,
+    size_t count);
+
+// Row-wise Top-K over [rows, vocab_size] bf16 logits with FP32 comparison and lowest-ID tie-break.
+//   out_ids_host: [rows, k] int32 (pinned host or device accessible)
+//   out_vals_host: [rows, k] float32 (after optional output_multiplier and tanh softcap)
+//   scratch_vals: [rows, num_chunks * k] f32 device buffer (num_chunks = ceil(vocab_size / 1024))
+//   scratch_ids:  [rows, num_chunks * k] s32 device buffer
+//   out_ids_dev:  [rows, k] s32 device buffer
+//   out_vals_dev: [rows, k] f32 device buffer
+int dflash2_topk_num_chunks(int vocab_size);
+
+void dflash2_row_topk_bf16(
+    Context& ctx,
+    const bf16* logits,
+    int rows,
+    int vocab_size,
+    int k,
+    float output_multiplier,
+    float softcap, // <= 0 disables softcapping
+    float* scratch_vals,
+    int32_t* scratch_ids,
+    int32_t* out_ids_dev,
+    float* out_vals_dev);
+
+// Single-request greedy CandidateSelector walk on CPU (using host/mmap BF16 codebooks).
+//   proj_h_host: [slots, rank] bf16
+//   cand_ids_host: [slots, k] int32
+//   unary_vals_host: [slots, k] float32
+//   pred_codebook_host, succ_codebook_host: [vocab_size, rank] bf16
+//   Returns `slots` selected token IDs matching sglang/speculators greedy lattice walk.
+void dflash2_selector_greedy_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    int32_t* out_tokens_host);
+
+// Single-request greedy CandidateSelector walk on GPU (using device BF16 codebooks).
+void dflash2_selector_greedy_device(
+    Context& ctx,
+    const bf16* proj_h_dev,
+    const int32_t* cand_ids_dev,
+    const float* unary_vals_dev,
+    const bf16* pred_codebook_dev,
+    const bf16* succ_codebook_dev,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    int32_t* out_tokens_dev);
+
+
+// Copy one captured target layer hidden state [rows, hidden_size] bf16 into
+// concatenated buffer [rows, num_taps * hidden_size] bf16 at tap index `tap_idx`.
+void dflash2_scatter_tap_bf16(
+    Context& ctx,
+    const bf16* src_hidden,
+    bf16* dst_concat,
+    int rows,
+    int hidden_size,
+    int num_taps,
+    int tap_idx);
+
+} // namespace ops

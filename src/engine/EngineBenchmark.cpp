@@ -4,6 +4,23 @@ double InferenceEngine::benchmark_prefill(const std::vector<int>& token_ids) {
         if (backend_) backend_->reset();
         cached_ids_.clear();
         benchmark_seed_ready_ = false;
+        if (dflash2_ && dflash2_state_) {
+            dflash2_->ResetStats();
+            dflash2_state_->Reset();
+            std::vector<int32_t> ids_i32(token_ids.begin(), token_ids.end());
+            auto t0 = std::chrono::high_resolution_clock::now();
+            if (auto* q4e_df = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())) {
+                benchmark_seed_token_ = dflash2_->PrefillQwen4Exp(
+                    *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, ids_i32);
+            } else if (auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
+                benchmark_seed_token_ = dflash2_->PrefillQwen35(
+                    *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, ids_i32);
+            }
+            ctx_->synchronize();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            benchmark_seed_ready_ = true;
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
 
         int* device_ids = static_cast<int*>(ctx_->alloc_device(token_ids.size() * sizeof(int)));
         ctx_->memcpy_h2d(device_ids, token_ids.data(), token_ids.size() * sizeof(int));
@@ -43,6 +60,35 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
         }
         if (bench_gen_cfg.do_sample && bench_gen_cfg.use_fixed_seed) {
             ops::set_sampling_seed(bench_gen_cfg.sampling_seed);
+        }
+
+        if (dflash2_ && dflash2_state_ && !bench_gen_cfg.do_sample && !bench_gen_cfg.has_penalties()) {
+            dflash2_->ResetStats();
+            auto* q4e_df = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
+            auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(backend_.get());
+            auto never_eos = [](int32_t) { return false; };
+            int32_t anchor = benchmark_seed_token_;
+            int emitted = 0;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            while (emitted < num_tokens) {
+                const int rem = num_tokens - emitted;
+                aila::DFlash2StepResult step = q4e_df
+                    ? dflash2_->StepGreedyQwen4Exp(
+                          *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
+                          *dflash2_state_, anchor, rem, never_eos)
+                    : dflash2_->StepGreedyQwen35(
+                          *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
+                          *dflash2_state_, anchor, rem, never_eos);
+                emitted += static_cast<int>(step.emitted_tokens.size());
+                if (step.emitted_tokens.empty()) break;
+                anchor = step.next_anchor;
+            }
+            ctx_->synchronize();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            benchmark_seed_token_ = anchor;
+            benchmark_seed_ready_ = true;
+            AILA_LOG_INFO("[DFlash2 Bench] %s", dflash2_->Stats().FormatSummary().c_str());
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
         }
 
         auto t0 = std::chrono::high_resolution_clock::now();

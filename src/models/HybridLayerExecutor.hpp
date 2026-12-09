@@ -2,6 +2,7 @@
 
 #include "HybridLayerExecution.hpp"
 #include "ops/Ops.hpp"
+#include "ops/DFlash2Ops.hpp"
 #include "profile/Profiling.hpp"
 
 #include <algorithm>
@@ -129,6 +130,16 @@ struct HybridLayerExecutor {
                                                   buf.qkv, buf.z, buf.a, buf.b,
                                                   seq_len);
                             return;
+                        }
+                        if (model.dflash2_capture_.linear_inputs_dev &&
+                            seq_len <= model.dflash2_capture_.linear_inputs_stride) {
+                            bf16* dst_lin = model.dflash2_capture_.linear_inputs_dev +
+                                static_cast<size_t>(i) *
+                                static_cast<size_t>(model.dflash2_capture_.linear_inputs_stride) *
+                                static_cast<size_t>(model.linear_all_dim_);
+                            ctx.queue().memcpy(
+                                dst_lin, buf.linear_all.data(),
+                                static_cast<size_t>(seq_len) * static_cast<size_t>(model.linear_all_dim_) * sizeof(bf16));
                         }
                         model.run_linear_delta_prefill_gpu_batched(ctx, layer, cache,
                                                              buf.linear_all, buf.attn_out, seq_len);
@@ -407,6 +418,21 @@ struct HybridLayerExecutor {
             ops::fused_add_rms_norm(ctx, buf.hidden, buf.up, *plan.postMlpNormWeight,
                                     model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
         });
+        if (model.dflash2_capture_.aux_hidden_concat_dev &&
+            model.dflash2_capture_.capture_layer_indices &&
+            seq_len <= model.dflash2_capture_.aux_max_rows) {
+            const auto& caps = *model.dflash2_capture_.capture_layer_indices;
+            for (int tap_idx = 0; tap_idx < static_cast<int>(caps.size()); ++tap_idx) {
+                if (caps[static_cast<size_t>(tap_idx)] == i + 1) {
+                    ::ops::dflash2_scatter_tap_bf16(
+                        ctx, buf.hidden.template data_as<bf16>(),
+                        model.dflash2_capture_.aux_hidden_concat_dev,
+                        seq_len, model.hidden_size_,
+                        static_cast<int>(caps.size()), tap_idx);
+                    break;
+                }
+            }
+        }
         if (debug_this_layer && seq_len > 0) {
             char tag1[64];
             char tag2[64];

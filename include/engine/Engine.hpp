@@ -7,6 +7,7 @@
 #include "../src/models/DiffusionGemmaBnb4Backend.hpp"
 #include "../src/models/Qwen4ExpBnb4Backend.hpp"
 #include "../src/models/Qwen4ExpMtpRuntime.hpp"
+#include "../src/models/DFlash2Runtime.hpp"
 #include "../src/generation/DiffusionGemmaGenerator.hpp"
 #include "../src/models/Qwen3ASRBackend.hpp"
 #include "../src/models/Qwen3TTSBackend.hpp"
@@ -430,6 +431,9 @@ private:
     std::unique_ptr<IModelBackend> backend_;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp_;
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtp_state_;
+    std::unique_ptr<aila::DFlash2Runtime> dflash2_;
+    std::unique_ptr<aila::DFlash2DraftModel::State> dflash2_state_;
+    bool dflash2_fallback_logged_ = false;
     Tensor token_input_staging_;
     friend struct Qwen4ExpGenerationTestAccess;
     std::unique_ptr<aila::vision::Yolo26Detector> detector_;

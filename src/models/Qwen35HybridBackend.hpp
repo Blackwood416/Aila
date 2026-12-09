@@ -19,6 +19,8 @@
 #include <vector>
 #include <sycl/sycl.hpp>
 
+namespace aila { class DFlash2Runtime; }
+
 class Qwen35HybridBackend : public IModelBackend {
     struct SessionOwner {};
 
@@ -69,6 +71,7 @@ public:
     private:
         friend class Qwen35HybridBackend;
         friend struct aila::models::HybridDecodeBatchExecutor;
+        friend class aila::DFlash2Runtime;
         Session(Context& ctx, int capacity, std::shared_ptr<const SessionOwner> owner,
                 bool boundedSnapshots, std::size_t maxSnapshots);
 
@@ -178,6 +181,9 @@ public:
     bool HasHostEmbedding() const noexcept { return embed_host_.valid(); }
     bool LmHeadQ8Enabled() const noexcept { return lm_head_q8_enabled_; }
     bool KvOffloadEnabled() const noexcept { return kv_offload_enabled_; }
+    int num_hidden_layers() const noexcept { return cfg_.num_hidden_layers; }
+    int hidden_size() const noexcept { return hidden_size_; }
+    Session& DefaultSessionForSpeculative(Context& ctx) { return DefaultSession(ctx); }
 
     void set_embedding_overrides(const std::vector<int>& positions,
                                  const std::vector<sycl::ext::oneapi::bfloat16>& embeddings,
@@ -259,6 +265,16 @@ private:
 
     friend struct aila::models::HybridLayerExecutor;
     friend struct aila::models::HybridDecodeBatchExecutor;
+    friend class aila::DFlash2Runtime;
+
+    struct DFlash2CaptureHook {
+        const std::vector<int>* capture_layer_indices = nullptr;
+        bf16* aux_hidden_concat_dev = nullptr;
+        int aux_max_rows = 0;
+        bf16* linear_inputs_dev = nullptr;
+        int linear_inputs_stride = 0;
+    };
+    DFlash2CaptureHook dflash2_capture_{};
     using ExecutionPhase = aila::models::HybridExecutionPhase;
     using LayerKind = aila::models::HybridLayerKind;
     using LayerPlan = aila::models::HybridLayerPlan<Layer>;
@@ -275,6 +291,7 @@ private:
                         int count, bool lastTokenOnly, const int* hostTokenIds = nullptr);
     std::unique_ptr<Session> CreateSessionImpl(Context& ctx, bool quantizedKv,
                                               bool boundedSnapshots, std::size_t maxSnapshots);
+    friend class InferenceEngine;
     Session& DefaultSession(Context& ctx);
     void ValidateSession(const Session& session) const;
     void CaptureSnapshot(Context& ctx, Session& session, int nextLength, int tokenCount);

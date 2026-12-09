@@ -366,6 +366,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->cpu_out_host_ptr = expert_executor_.cpu_out_host_ptr();
     plan->verify_down_ptr = (rows > 1) ? verify_down_.data() : nullptr;
     plan->linear_inputs_ptr = (rows > 1) ? verification_linear_inputs_for_test_ : nullptr;
+    plan->dflash2_aux_ptr = (rows > 1) ? dflash2_capture_.aux_hidden_concat_dev : nullptr;
+    plan->dflash2_linear_ptr = (rows > 1) ? dflash2_capture_.linear_inputs_dev : nullptr;
     plan->slot_table_dev_ptr = adaptive_cache_.DeviceSlotTable();
     plan->qsa_scores_ptr = sparse_phase ? buf_.qsa_tile_block_scores.data() : nullptr;
     plan->qsa_active_ptr = sparse_phase ? buf_.qsa_tile_active_blocks.data() : nullptr;
@@ -654,6 +656,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         append_embed_body(full_cl);
     }
 
+    int dflash2_lin_idx = 0;
     for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
         auto& layer = layers_[L];
         auto& cache = session.layerCaches_[L];
@@ -667,6 +670,29 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                      pending_y, pending_inj,
                      /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
         l0_barrier(cl);
+        if (rows > 1 && dflash2_capture_.aux_hidden_concat_dev != nullptr &&
+            dflash2_capture_.capture_layer_indices != nullptr &&
+            rows <= dflash2_capture_.aux_max_rows) {
+            const auto& caps = *dflash2_capture_.capture_layer_indices;
+            const int num_taps = static_cast<int>(caps.size());
+            for (int tap_idx = 0; tap_idx < num_taps; ++tap_idx) {
+                if (caps[static_cast<size_t>(tap_idx)] == L) {
+                    for (int r = 0; r < rows; ++r) {
+                        bf16* dst = dflash2_capture_.aux_hidden_concat_dev +
+                                    (static_cast<size_t>(r) * static_cast<size_t>(num_taps) +
+                                     static_cast<size_t>(tap_idx)) * static_cast<size_t>(hidden_size_);
+                        const bf16* src = buf_.x.data_as<bf16>() +
+                                          static_cast<size_t>(r) * static_cast<size_t>(hidden_size_);
+                        l0_check(zeCommandListAppendMemoryCopy(
+                                     cl, dst, src,
+                                     static_cast<size_t>(hidden_size_) * sizeof(bf16),
+                                     nullptr, 0, nullptr),
+                                 "layer_cl copy dflash2_aux_tap");
+                    }
+                    break;
+                }
+            }
+        }
 
         if (layer.is_linear) {
             append_bnb4_gemv_l0(actx, cl, layer.linear_all_proj, buf_.x.data(), buf_.linear_all.data(), rows);
@@ -680,6 +706,19 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                              nullptr, 0, nullptr),
                          "layer_cl copy verification_linear_inputs");
             }
+            if (rows > 1 && dflash2_capture_.linear_inputs_dev != nullptr &&
+                rows <= dflash2_capture_.linear_inputs_stride) {
+                bf16* dst_lin = dflash2_capture_.linear_inputs_dev +
+                                static_cast<size_t>(dflash2_lin_idx) *
+                                static_cast<size_t>(dflash2_capture_.linear_inputs_stride) *
+                                static_cast<size_t>(linear_all_dim_);
+                l0_check(zeCommandListAppendMemoryCopy(
+                             cl, dst_lin, buf_.linear_all.data(),
+                             static_cast<size_t>(rows) * linear_all_dim_ * sizeof(bf16),
+                             nullptr, 0, nullptr),
+                         "layer_cl copy dflash2_linear_inputs");
+            }
+            ++dflash2_lin_idx;
             const int gdn_v_dim = layer.geom.v_heads * layer.geom.head_v_dim;
             if (rows == 2) {
                 aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
@@ -1072,6 +1111,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
 
     const void* expected_verify_down = (count > 1) ? verify_down_.data() : nullptr;
     const void* expected_linear_inputs = (count > 1) ? verification_linear_inputs_for_test_ : nullptr;
+    const void* expected_dflash2_aux = (count > 1) ? dflash2_capture_.aux_hidden_concat_dev : nullptr;
+    const void* expected_dflash2_linear = (count > 1) ? dflash2_capture_.linear_inputs_dev : nullptr;
     const void* expected_partials = buf_.decode_attn_partials.valid() ? buf_.decode_attn_partials.data() : nullptr;
     const void* expected_qsa_scores = (sparse_phase && buf_.qsa_tile_block_scores.valid())
         ? buf_.qsa_tile_block_scores.data() : nullptr;
@@ -1114,6 +1155,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->cpu_out_host_ptr == expert_executor_.cpu_out_host_ptr() &&
         plan_slot->verify_down_ptr == expected_verify_down &&
         plan_slot->linear_inputs_ptr == expected_linear_inputs &&
+        plan_slot->dflash2_aux_ptr == expected_dflash2_aux &&
+        plan_slot->dflash2_linear_ptr == expected_dflash2_linear &&
         plan_slot->qsa_scores_ptr == expected_qsa_scores &&
         plan_slot->qsa_active_ptr == expected_qsa_active &&
         plan_slot->qsa_resolved_ptr == expected_qsa_resolved &&

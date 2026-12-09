@@ -117,6 +117,8 @@ void Qwen4ExpBnb4Backend::PrepareDecodeVerification(Context& ctx) {
         verify_down_ = Tensor::allocate(ctx, {4LL * top_k * hidden_size_}, aila::DType::f32);
     if (!verify_weights_.valid())
         verify_weights_ = Tensor::allocate(ctx, {4LL * top_k}, aila::DType::f32);
+    if (!buf_.logits.valid() || buf_.logits.shape(0) < 4)
+        buf_.logits = Tensor::allocate(ctx, {4LL, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
 }
 
 void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {

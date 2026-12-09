@@ -140,6 +140,18 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             auto component_start = component_begin();
             project_prefill(layer.linear_all_proj, input, buf_.linear_all);
             component_end(0,component_start);
+            if (dflash2_capture_.linear_inputs_dev && count <= dflash2_capture_.linear_inputs_stride && !interior) {
+                int lin_idx = 0;
+                for (int k = 0; k < L; ++k) {
+                    if (layers_[k].is_linear) ++lin_idx;
+                }
+                bf16* dst = dflash2_capture_.linear_inputs_dev +
+                            static_cast<size_t>(lin_idx) *
+                            static_cast<size_t>(dflash2_capture_.linear_inputs_stride) *
+                            static_cast<size_t>(linear_all_dim_);
+                ctx.queue().memcpy(dst, buf_.linear_all.data(),
+                                   static_cast<size_t>(count) * linear_all_dim_ * sizeof(bf16));
+            }
             static const bool s_gdn_history_fused = aila::env::read_flag("AILA_Q4E_GDN_HISTORY_FUSED", true);
             static const bool verify_gdn_order = aila::env::read_flag("AILA_Q4E_VERIFY_GDN_ORDER", false);
             const bool defer_verify_history =

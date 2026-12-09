@@ -11,6 +11,9 @@ void InferenceEngine::reset_context() {
             mtp_state_->length = 0;
             mtp_state_->valid = true;
         }
+        if (dflash2_state_) {
+            dflash2_state_->Reset();
+        }
         AILA_LOG_INFO("[Context] Conversation reset");
     }
 

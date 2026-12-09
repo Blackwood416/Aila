@@ -28,6 +28,7 @@
 #include <vector>
 
 struct Qwen4ExpL0DecodePlan;
+namespace aila { class DFlash2Runtime; }
 
 struct Qwen4ExpHyperConnectionLayer {
     Tensor* hc_norm_weight = nullptr; // f32, preprocessed for grouped_rms_norm (1+w)
@@ -328,6 +329,7 @@ public:
         friend struct Qwen4ExpGenerationTestAccess;
         friend struct Qwen4ExpMtpProbe;
         friend class Qwen4ExpMtpRuntime;
+        friend class aila::DFlash2Runtime;
         Session(Context& ctx, int capacity,
                 std::shared_ptr<const SessionOwner> owner,
                 std::size_t maxSnapshots, uint64_t instanceId,
@@ -386,6 +388,8 @@ public:
     }
     int max_seq_len() const override { return max_seq_len_; }
     int vocab_size() const override { return cfg_.vocab_size; }
+    int hidden_size() const { return hidden_size_; }
+    int num_hidden_layers() const { return cfg_.num_hidden_layers; }
     ModelFamily family() const override { return ModelFamily::Qwen4Exp; }
     uint64_t runtime_generation() const noexcept { return runtime_generation_; }
     uint64_t residency_generation() const noexcept {
@@ -424,6 +428,21 @@ public:
                 throw std::runtime_error("Qwen4Exp returned nonfinite or invalid L0 greedy logits");
             }
             if (outToken) *outToken = static_cast<int>(lr.index);
+            return true;
+        }
+        return false;
+    }
+    bool ConsumeLastL0ArgmaxRows(int expectedRows, int32_t* outTokens) {
+        if (last_l0_argmax_rows_ == expectedRows && expectedRows >= 1 && expectedRows <= 4) {
+            for (int r = 0; r < expectedRows; ++r) {
+                const auto& lr = last_l0_argmax_[static_cast<size_t>(r)];
+                if (lr.nonfinite || lr.index < 0 || lr.index >= cfg_.vocab_size) {
+                    last_l0_argmax_rows_ = 0;
+                    throw std::runtime_error("Qwen4Exp returned nonfinite or invalid L0 greedy logits");
+                }
+                if (outTokens) outTokens[r] = static_cast<int32_t>(lr.index);
+            }
+            last_l0_argmax_rows_ = 0;
             return true;
         }
         return false;
@@ -612,6 +631,16 @@ private:
     friend struct Qwen4ExpMtpProbe;
     friend class Qwen4ExpMtpDraft;
     friend class Qwen4ExpMtpRuntime;
+    friend class aila::DFlash2Runtime;
+
+    struct DFlash2CaptureHook {
+        const std::vector<int>* capture_layer_indices = nullptr;
+        bf16* aux_hidden_concat_dev = nullptr;
+        int aux_max_rows = 0;
+        bf16* linear_inputs_dev = nullptr;
+        int linear_inputs_stride = 0;
+    };
+    DFlash2CaptureHook dflash2_capture_{};
     friend class InferenceEngine;
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void free_pinned_host_buffers();

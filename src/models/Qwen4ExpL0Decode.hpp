@@ -47,6 +47,8 @@ struct Qwen4ExpL0DecodePlan {
     const void* cpu_out_host_ptr = nullptr;
     const void* verify_down_ptr = nullptr;
     const void* linear_inputs_ptr = nullptr;
+    const void* dflash2_aux_ptr = nullptr;
+    const void* dflash2_linear_ptr = nullptr;
     const void* slot_table_dev_ptr = nullptr;
     const void* qsa_scores_ptr = nullptr;
     const void* qsa_active_ptr = nullptr;

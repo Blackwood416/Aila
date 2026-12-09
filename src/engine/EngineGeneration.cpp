@@ -952,6 +952,143 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             mtp_state_->valid = false;
         }
 
+        if (dflash2_ && dflash2_state_) {
+            const bool dflash2_eligible =
+                (total_vision_tokens == 0 && total_audio_tokens == 0) &&
+                (!tuned_cfg.do_sample && !tuned_cfg.has_penalties()) &&
+                (gen_config.thinking_budget_tokens <= 0) &&
+                (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
+            if (!dflash2_eligible) {
+                if (!dflash2_fallback_logged_) {
+                    AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only greedy without penalties or thinking budget)");
+                    dflash2_fallback_logged_ = true;
+                }
+            } else {
+                auto t_df_start = std::chrono::high_resolution_clock::now();
+                backend_->reset();
+                cached_ids_.clear();
+                dflash2_->ResetStats();
+                dflash2_state_->Reset();
+
+                std::vector<int32_t> prompt_i32(full_ids.begin(), full_ids.end());
+                auto* q4e_df = (model_spec_.family == ModelFamily::Qwen4Exp)
+                    ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get()) : nullptr;
+                auto* q35_df = (model_spec_.family == ModelFamily::Qwen35Hybrid)
+                    ? dynamic_cast<Qwen35HybridBackend*>(backend_.get()) : nullptr;
+
+                int32_t anchor_tok = 0;
+                if (q4e_df) {
+                    anchor_tok = dflash2_->PrefillQwen4Exp(
+                        *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32);
+                } else {
+                    anchor_tok = dflash2_->PrefillQwen35(
+                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32);
+                }
+                auto t_df_prefill = std::chrono::high_resolution_clock::now();
+
+                std::vector<int> generated_token_ids;
+                generated_token_ids.reserve(static_cast<size_t>(std::min(max_new_tokens, 4096)));
+                std::string output_text;
+                bool streaming = (token_callback != nullptr);
+                bool think_prefix_restored = false;
+                auto emit_stream_piece = [&](const std::string& piece) {
+                    if (generation_abort_requested_) return;
+                    if (restore_open_think_prefix && !think_prefix_restored) {
+                        think_prefix_restored = true;
+                        if (piece != "<think>") {
+                            output_text += "<think>\n";
+                            token_callback("<think>\n");
+                            if (generation_abort_requested_) return;
+                        }
+                    }
+                    output_text += piece;
+                    token_callback(piece);
+                };
+
+                int generated_count = 0;
+                bool hit_eos = false;
+                bool hit_loop_guard = false;
+                bool stop_decode = false;
+                int last_token = -1;
+                int same_token_run = 0;
+
+                auto emit_df_token = [&](int current_token) -> bool {
+                    if (tokenizer_.is_eos(current_token)) {
+                        hit_eos = true;
+                        stop_decode = true;
+                        return false;
+                    }
+                    if (current_token == last_token) same_token_run++;
+                    else { same_token_run = 1; last_token = current_token; }
+                    generated_token_ids.push_back(current_token);
+                    generated_count++;
+                    if (same_token_run >= 48) {
+                        AILA_LOG_WARN("[DFlash2] Loop guard triggered (token=%d run=%d)", current_token, same_token_run);
+                        hit_loop_guard = true;
+                        stop_decode = true;
+                        return false;
+                    }
+                    if (streaming) {
+                        emit_stream_piece(tokenizer_.decode(current_token));
+                        if (generation_abort_requested_) {
+                            stop_decode = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                auto is_eos_fn = [&](int32_t tok) { return tokenizer_.is_eos(tok); };
+                if (max_new_tokens > 0 && emit_df_token(anchor_tok)) {
+                    const int B = dflash2_->Draft().Config().block_size;
+                    while (generated_count < max_new_tokens && !stop_decode) {
+                        const int cur_len = backend_->get_current_context_len();
+                        if (cur_len + B > backend_->max_seq_len()) break;
+                        const int rem = max_new_tokens - generated_count;
+                        aila::DFlash2StepResult step = q4e_df
+                            ? dflash2_->StepGreedyQwen4Exp(
+                                  *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
+                                  *dflash2_state_, anchor_tok, rem, is_eos_fn)
+                            : dflash2_->StepGreedyQwen35(
+                                  *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
+                                  *dflash2_state_, anchor_tok, rem, is_eos_fn);
+                        for (int32_t t : step.emitted_tokens) {
+                            if (!emit_df_token(t)) break;
+                        }
+                        if (step.stopped_eos || step.stopped_budget || step.emitted_tokens.empty()) {
+                            break;
+                        }
+                        anchor_tok = step.next_anchor;
+                    }
+                }
+
+                auto t_df_end = std::chrono::high_resolution_clock::now();
+                const double prefill_ms = std::chrono::duration<double, std::milli>(t_df_prefill - t_df_start).count();
+                const double decode_ms = std::chrono::duration<double, std::milli>(t_df_end - t_df_prefill).count();
+                const int dec_n = std::max(0, generated_count - 1);
+                const double tps = decode_ms > 1e-3 ? (1000.0 * dec_n / decode_ms) : 0.0;
+                AILA_LOG_INFO("[DFlash2] Prompt=%d Generated=%zu prefill=%.1fms decode=%.1fms (%.1f tok/s) | %s",
+                              total_prompt_len, generated_token_ids.size(), prefill_ms, decode_ms, tps,
+                              dflash2_->Stats().FormatSummary().c_str());
+
+                bool hit_length = !hit_eos && !hit_loop_guard && (generated_count >= max_new_tokens);
+                last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
+                last_generation_finish_reason_ =
+                    aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
+                if (!streaming && !generated_token_ids.empty()) {
+                    output_text = tokenizer_.decode(generated_token_ids);
+                }
+                if (restore_open_think_prefix && !output_text.empty() &&
+                    output_text.compare(0, 7, "<think>") != 0) {
+                    output_text.insert(0, "<think>\n");
+                }
+                backend_->reset();
+                dflash2_state_->Reset();
+                cached_ids_.clear();
+                return output_text;
+            }
+        }
+
         auto t_start = std::chrono::high_resolution_clock::now();
         Tensor* logits_ptr = nullptr;
         bool tokenwise_prefill = (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) &&

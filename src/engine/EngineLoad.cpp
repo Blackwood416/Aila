@@ -3,6 +3,9 @@
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
         clear_error();
+        dflash2_state_.reset();
+        dflash2_.reset();
+        dflash2_fallback_logged_ = false;
         mtp_state_.reset();
         mtp_.reset();
         model_dir_ = model_dir;
@@ -507,6 +510,29 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 mtp_ = std::make_unique<Qwen4ExpMtpRuntime>(*ctx_, *q4e_warmup_backend, *weights_, mtp_cap);
                 mtp_state_ = mtp_->CreateState();
             }
+        }
+        const std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+        if (!dflash2_dir.empty()) {
+            aila::DFlash2LoadOptions df_opts;
+            df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
+            std::string df_err;
+            auto df_rt = std::make_unique<aila::DFlash2Runtime>();
+            bool df_ok = false;
+            if (q4e_warmup_backend != nullptr) {
+                df_ok = df_rt->InitQwen4Exp(*ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
+            } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
+                df_ok = df_rt->InitQwen35(*ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
+            } else {
+                df_err = "DFlash 2 is only supported for Qwen4Exp and Qwen35Hybrid target models";
+            }
+            if (!df_ok) {
+                throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);
+            }
+            dflash2_state_ = df_rt->CreateState(*ctx_, backend_->max_seq_len());
+            dflash2_ = std::move(df_rt);
+            AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (codebooks_on_host=%d, block_size=%d)",
+                          dflash2_dir.c_str(), df_opts.codebooks_on_host ? 1 : 0,
+                          dflash2_->Draft().Config().block_size);
         }
         if (q4e_warmup_backend && weights_) {
             std::vector<std::string> keep_prefixes;

@@ -1,0 +1,168 @@
+#pragma once
+
+#include "DFlash2Config.hpp"
+#include "../core/Context.hpp"
+#include "../core/Tensor.hpp"
+#include "../ops/Ops.hpp"
+#include "../utils/SafeTensors.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace aila {
+
+struct DFlash2LoadOptions {
+    // Keep predecessor/successor codebooks ([vocab, rank] x 2, ~254 MB for 248k vocab)
+    // in host mmap memory rather than VRAM. Single-request greedy selector reads ~60 KB/step
+    // on CPU in <0.05 ms while saving ~254 MB VRAM for MoE target weights.
+    bool codebooks_on_host = false;
+};
+
+class DFlash2DraftModel {
+public:
+    struct State {
+        struct LayerKv {
+            Tensor k; // [kv_capacity, num_kv_heads, head_dim] bf16
+            Tensor v; // [kv_capacity, num_kv_heads, head_dim] bf16
+        };
+        std::vector<LayerKv> layers;
+        int kv_capacity = 0;
+        int prefix_len = 0;
+        size_t device_bytes = 0;
+
+        void Reset() noexcept { prefix_len = 0; }
+    };
+
+    DFlash2DraftModel() = default;
+    ~DFlash2DraftModel();
+
+    DFlash2DraftModel(const DFlash2DraftModel&) = delete;
+    DFlash2DraftModel& operator=(const DFlash2DraftModel&) = delete;
+
+    // Load config + strictly validate all tensors in model_dir (rejecting missing/unexpected weights).
+    bool Load(Context& ctx,
+              const std::string& model_dir,
+              const DFlash2LoadOptions& options = {},
+              std::string* error_message = nullptr);
+
+    const DFlash2Config& Config() const noexcept { return cfg_; }
+    bool IsLoaded() const noexcept { return loaded_; }
+    bool CodebooksOnHost() const noexcept { return codebooks_on_host_; }
+    size_t WeightDeviceBytes() const noexcept { return weight_device_bytes_; }
+    size_t WeightHostBytes() const noexcept { return weight_host_bytes_; }
+
+    // Allocate per-session draft KV cache. When sliding_window > 0, ring capacity is
+    // min(max_seq_len, sliding_window + block_size) unless full_capacity_override > 0.
+    std::unique_ptr<State> CreateState(Context& ctx, int max_seq_len) const;
+
+    // Project target concatenated hidden states [count, num_taps * hidden_size] bf16
+    // into draft context hidden [count, hidden_size] and materialize per-layer K/V into
+    // state at logical positions [start_pos .. start_pos + count - 1].
+    // Updates state.prefix_len = start_pos + count.
+    void AppendTargetContext(Context& ctx,
+                             State& state,
+                             const bf16* target_hidden_concat_dev,
+                             int start_pos,
+                             int count);
+
+    // Run one parallel DFlash 2 block forward pass for `block_embeds_dev` [block_size, hidden_size] bf16
+    // at logical positions [start_pos .. start_pos + block_size - 1], attending over state prefix [0..start_pos).
+    // Returns a borrowed view [block_size, hidden_size] bf16 of final normed draft hidden states.
+    Tensor& ForwardBlock(Context& ctx,
+                         const State& state,
+                         const bf16* block_embeds_dev,
+                         int start_pos);
+
+    // Given unary logits [block_size - 1, vocab_size] bf16 computed by the shared target LM head
+    // from ForwardBlock()[1..block_size-1], run Top-K + low-rank CandidateSelector greedy path walk.
+    void SelectTokensFromLogits(Context& ctx,
+                                const bf16* pred_hidden_dev,
+                                const bf16* unary_logits_dev,
+                                int anchor_token_id,
+                                std::vector<int32_t>& out_tokens);
+
+    // Direct entry point from precomputed Top-K candidates (for unit testing & InferRef alignment).
+    void SelectTokensFromTopK(Context& ctx,
+                              const bf16* pred_hidden_dev,
+                              const int32_t* cand_ids_dev,
+                              const float* unary_vals_dev,
+                              int anchor_token_id,
+                              std::vector<int32_t>& out_tokens);
+
+private:
+    struct GroupedConvWeights {
+        Tensor base_kernel;      // [2, taps, hidden_size] bf16
+        Tensor kernel_proj_w;    // [2*taps*num_groups, hidden_size] bf16
+        Linear kernel_proj;
+    };
+
+    struct LayerWeights {
+        Tensor input_ln_w;
+        Tensor post_attn_ln_w;
+        GroupedConvWeights attn_conv;
+        GroupedConvWeights mlp_conv;
+        Tensor q_proj_w, k_proj_w, v_proj_w, o_proj_w;
+        Linear q_proj, k_proj, v_proj, o_proj;
+        Tensor q_norm_w, k_norm_w;
+        Tensor gate_proj_w, up_proj_w, down_proj_w;
+        Linear gate_proj, up_proj, down_proj;
+    };
+
+    void EnsureScratch(Context& ctx, int max_ctx_chunk);
+    void RunLinear(Context& ctx, Linear& lin, const Tensor& raw_w,
+                   Tensor& in, Tensor& out, int rows, int out_dim, int in_dim);
+
+    Context* ctx_ = nullptr;
+    DFlash2Config cfg_{};
+    bool loaded_ = false;
+    bool codebooks_on_host_ = false;
+    size_t weight_device_bytes_ = 0;
+    size_t weight_host_bytes_ = 0;
+
+    // Retains mmap alive when codebooks_on_host_ == true
+    ModelWeights backing_weights_;
+
+    Tensor fc_w_;
+    Linear fc_;
+    Tensor hidden_norm_w_;
+    Tensor final_norm_w_;
+    std::vector<LayerWeights> layers_;
+
+    Tensor selector_hidden_proj_w_;
+    Linear selector_hidden_proj_;
+    Tensor pred_codebook_dev_;
+    Tensor succ_codebook_dev_;
+    const bf16* pred_codebook_host_ = nullptr;
+    const bf16* succ_codebook_host_ = nullptr;
+
+    // Reusable GPU scratch buffers
+    int scratch_ctx_cap_ = 0;
+    Tensor ctx_proj_buf_;      // [scratch_ctx_cap, H] bf16
+    Tensor ctx_norm_buf_;      // [scratch_ctx_cap, H] bf16
+    Tensor ctx_k_buf_;         // [scratch_ctx_cap, kv_dim] bf16
+    Tensor ctx_v_buf_;         // [scratch_ctx_cap, kv_dim] bf16
+
+    Tensor h_buf_;             // [B, H] bf16
+    Tensor normed_buf_;        // [B, H] bf16
+    Tensor conv_delta_buf_;    // [B, 2*taps*num_groups] bf16
+    Tensor conv_out_buf_;      // [B, H] bf16
+    Tensor q_buf_;             // [B, q_dim] bf16
+    Tensor k_cur_buf_;         // [B, kv_dim] bf16
+    Tensor v_cur_buf_;         // [B, kv_dim] bf16
+    Tensor attn_out_buf_;      // [B, q_dim] bf16
+    Tensor o_out_buf_;         // [B, H] bf16
+    Tensor gate_buf_;          // [B, inter] bf16
+    Tensor up_buf_;            // [B, inter] bf16
+    Tensor mlp_out_buf_;       // [B, H] bf16
+    Tensor draft_hidden_out_;  // [B, H] bf16
+
+    Tensor selector_proj_h_;   // [B-1, rank] bf16
+    Tensor topk_scratch_vals_; // [(B-1) * num_chunks * K] f32
+    Tensor topk_scratch_ids_;  // [(B-1) * num_chunks * K] s32
+    Tensor topk_ids_dev_;      // [B-1, K] s32
+    Tensor topk_vals_dev_;     // [B-1, K] f32
+    Tensor selected_toks_dev_; // [B-1] s32
+};
+
+} // namespace aila

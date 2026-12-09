@@ -276,6 +276,8 @@ Options:
   --cpu-threads <N>        Qwen4Exp CPU cold-expert thread limit, 1..18 (default: clamp(cores/2, 1, 8))
   --ple-host-ram           Offload Qwen4Exp PLE N-gram lookup table into host RAM (0 SSD faults)
   --no-ple-host-ram        Keep Qwen4Exp PLE N-gram lookup table file-backed via mmap (default)
+  --dflash2-model <path>   Opt-in DFlash 2 speculative drafter directory (text-only greedy)
+  --dflash2-gpu-codebooks  Keep DFlash 2 selector codebooks in VRAM instead of host RAM
   -h, --help               Show this help message
   -v, --version            Show version
 
@@ -521,6 +523,14 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
         }
         if (arg == "--no-ple-host-ram") {
             opts.ple_host_ram = 0;
+            continue;
+        }
+        if (arg == "--dflash2-model" && i + 1 < argc) {
+            opts.dflash2_model_dir = argv[++i];
+            continue;
+        }
+        if (arg == "--dflash2-gpu-codebooks") {
+            opts.dflash2_gpu_codebooks = true;
             continue;
         }
         if (arg == "--rep-penalty" && i + 1 < argc) {

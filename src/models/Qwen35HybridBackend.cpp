@@ -350,6 +350,17 @@ void Qwen35HybridBackend::ForwardLmHead(
             output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
         if (rows <= 4) {
             aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+        } else if (rows <= 16) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto xc = aurex::TensorView::make_2d(
+                    input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                    chunk, hidden_size_, aurex::DType::BF16);
+                const auto yc = aurex::TensorView::make_2d(
+                    output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                    chunk, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64);
+            }
         } else {
             aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
         }
@@ -2986,7 +2997,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
 
     // Zero-rebuild native Level Zero single-token decode graph fast path (Aurex).
-    if (seq_len == 1 && CanUseDecodeGraph(session) && EnsureDecodeGraph(ctx, session)) {
+    if (seq_len == 1 && !dflash2_capture_.aux_hidden_concat_dev && CanUseDecodeGraph(session) && EnsureDecodeGraph(ctx, session)) {
         int conv_head = 0;
         for (const auto& plan : decoderPlan_->layers) {
             if (plan.kind == LayerKind::DeltaNet) {
@@ -3321,7 +3332,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     int output_rows = 1;
     time_stage(ProfileStage::LmHead, [&] {
         if (seq_len > 1) {
-            if (start_pos > 0 && seq_len <= 16) {
+            if (start_pos > 0 && (seq_len <= 16 || dflash2_capture_.linear_inputs_dev != nullptr)) {
                 output_rows = seq_len;
                 if (!buf_.logits.valid() || buf_.logits.shape(0) < seq_len) {
                     if (buf_.logits.valid()) ctx.synchronize();
