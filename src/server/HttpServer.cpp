@@ -452,6 +452,7 @@ public:
         chat.defaultTemperature = this->options.defaultTemperature;
         chat.defaultTopP = this->options.defaultTopP;
         chat.defaultTopK = this->options.defaultTopK;
+        chat.maxVisionImages = wire::kLegacyMaxVisionImages;
         chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
             ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
@@ -517,6 +518,7 @@ public:
             hasVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
         }
         chat.allowVision = hasVision;
+        chat.maxVisionImages = client ? client->MaxVisionImages() : wire::kLegacyMaxVisionImages;
         chat.reasoningEffort = tokenizer
             ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
             : chat::ReasoningEffortCapabilities{};
@@ -537,6 +539,7 @@ public:
         chat.maxContextTokens = maxSeq;
         chat.maxPromptTokens = maxSeq;
         chat.allowVision = visionEnabled;
+        chat.maxVisionImages = wire::kLegacyMaxVisionImages;
         maxNewTokensCeiling = maxSeq > 1 ? std::min<uint32_t>(maxNewTokensCeiling, maxSeq - 1) : 1;
         if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
             options.maxNewTokens = maxNewTokensCeiling;
@@ -578,7 +581,8 @@ public:
             ExtractRestartRequiredConfig(options)
         };
         return BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
-                                     activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+                                     activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens,
+                                     chat.maxVisionImages);
     }
 
     Json::Value UpdateConfig(std::string_view body) {
@@ -614,7 +618,8 @@ public:
             };
             restartPending = (savedConfig.restartRequired != activeConfig.restartRequired);
             payload = BuildApiConfigPayload(options.configFile, persistentLoaded, restartPending,
-                                            activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens);
+                                            activeConfig, savedConfig, maxNewTokensCeiling, chat.maxContextTokens,
+                                            chat.maxVisionImages);
             if (options.logLevel != prevLogLevel || root.isMember("immediate") && root["immediate"].isMember("log_level")) {
                 appliedLogLevel = options.logLevel;
                 llmClient = client;

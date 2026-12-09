@@ -43,6 +43,7 @@ struct ChatSettings {
     uint32_t defaultTopK = 20;
     ModelFamily family = ModelFamily::Qwen3Dense;
     bool allowVision = false;
+    uint32_t maxVisionImages = ipc::v2::kMaxVisionImages;
     chat::ReasoningEffortCapabilities reasoningEffort;
 };
 

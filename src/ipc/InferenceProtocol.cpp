@@ -639,6 +639,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("qwen4exp_nf4_bf16_kv");
     capabilities.emplace_back("qwen4exp_nf4_int8_kv");
     capabilities.emplace_back("vision_chat_v1");
+    capabilities.emplace_back("vision_images_16_v1");
     capabilities.emplace_back("qwen3_bf16_bf16_kv");
     return capabilities;
 }
@@ -1055,8 +1056,9 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             json.U64("contextLength", command.contextLength);
             break;
         case Method::SessionVisionEncode:
-            if (command.imagePaths.empty() || command.imagePaths.size() > 8) {
-                return Fail(error, ErrorCode::InvalidArgument, "imagePaths must contain between 1 and 8 paths");
+            if (command.imagePaths.empty() || command.imagePaths.size() > kMaxVisionImages) {
+                return Fail(error, ErrorCode::InvalidArgument,
+                            "imagePaths must contain between 1 and " + std::to_string(kMaxVisionImages) + " paths");
             }
             for (const auto& path : command.imagePaths) {
                 if (path.empty() || !SafeText(path, MaxModelPathBytes)) {
@@ -1199,8 +1201,9 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
                 !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
             simdjson::dom::array array;
             if (object.at_key("imagePaths").get_array().get(array) != simdjson::SUCCESS ||
-                array.size() == 0 || array.size() > 8) {
-                return Fail(error, code, "imagePaths must be an array of 1..8 paths");
+                array.size() == 0 || array.size() > kMaxVisionImages) {
+                return Fail(error, code,
+                            "imagePaths must be an array of 1.." + std::to_string(kMaxVisionImages) + " paths");
             }
             parsed.imagePaths.reserve(array.size());
             for (const auto element : array) {
@@ -1666,7 +1669,7 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             case Method::SessionVisionEncode: {
                 if (!PositiveId(response.vision.sessionId) ||
                     response.vision.imageTokenId < 0 ||
-                    response.vision.segments.empty() || response.vision.segments.size() > 8) {
+                    response.vision.segments.empty() || response.vision.segments.size() > kMaxVisionImages) {
                     return Fail(error, ErrorCode::InvalidArgument, "Invalid vision encode response payload");
                 }
                 json.U64("sessionId", response.vision.sessionId);
@@ -1860,8 +1863,9 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                 parsed.vision.imageTokenId = static_cast<int32_t>(imageTokenId);
                 simdjson::dom::array array;
                 if (object.at_key("segments").get_array().get(array) != simdjson::SUCCESS ||
-                    array.size() == 0 || array.size() > 8) {
-                    return Fail(error, code, "segments must be an array of 1..8 vision segments");
+                    array.size() == 0 || array.size() > kMaxVisionImages) {
+                    return Fail(error, code,
+                                "segments must be an array of 1.." + std::to_string(kMaxVisionImages) + " vision segments");
                 }
                 parsed.vision.segments.reserve(array.size());
                 for (const auto element : array) {

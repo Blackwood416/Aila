@@ -1081,7 +1081,8 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
                                   const PersistentServerConfig& active,
                                   const PersistentServerConfig& saved,
                                   uint32_t maxNewTokensCeiling,
-                                  uint32_t contextTokens) {
+                                  uint32_t contextTokens,
+                                  uint32_t maxVisionImages) {
     Json::Value value(Json::objectValue);
     value["config_path"] = configPath.u8string();
     value["persistent_loaded"] = persistentLoaded;
@@ -1098,7 +1099,15 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
     limits["effective_max_body_bytes"] = Json::UInt64(effMaxBody);
     limits["max_output_bytes_ceiling"] = Json::UInt64(kMaxOutputBytes);
     limits["effective_max_output_bytes"] = Json::UInt64(effMaxOut);
+    const uint32_t clampedVisionImages =
+        std::clamp<uint32_t>(maxVisionImages == 0 ? aila::ipc::v2::kLegacyMaxVisionImages : maxVisionImages,
+                             1u, aila::ipc::v2::kMaxVisionImages);
     limits["context_tokens"] = Json::UInt(contextTokens);
+    limits["max_vision_images"] = Json::UInt(clampedVisionImages);
+    limits["min_stream_stall_ms"] = Json::UInt64(kMinStreamStallMs);
+    limits["max_stream_stall_ms"] = Json::UInt64(kMaxStreamStallMs);
+    limits["min_stream_buffer_bytes"] = Json::UInt64(kMinStreamBufferBytes);
+    limits["max_stream_buffer_bytes"] = Json::UInt64(kMaxStreamBufferBytes);
     value["limits"] = std::move(limits);
     value["env_catalog"] = EnvCatalogToJson();
     value["active_env_effective"] = BuildActiveEnvEffectiveJson(active.restartRequired.env, saved.restartRequired.env);

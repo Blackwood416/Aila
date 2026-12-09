@@ -360,6 +360,7 @@ void TestModelCapabilities() {
     current.emplace_back("qwen4exp_nf4_bf16_kv");
     current.emplace_back("qwen4exp_nf4_int8_kv");
     current.emplace_back("vision_chat_v1");
+    current.emplace_back("vision_images_16_v1");
     current.emplace_back("qwen3_bf16_bf16_kv");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
@@ -1200,6 +1201,8 @@ void TestVisionChatExtension() {
     const auto caps = wire::supported_capabilities();
     Expect(std::find(caps.begin(), caps.end(), "vision_chat_v1") != caps.end(),
            "supported_capabilities must advertise vision_chat_v1");
+    Expect(std::find(caps.begin(), caps.end(), "vision_images_16_v1") != caps.end(),
+           "supported_capabilities must advertise vision_images_16_v1");
 
     // session.vision_encode command round-trip
     auto encCmd = Command(wire::Method::SessionVisionEncode);
@@ -1212,11 +1215,16 @@ void TestVisionChatExtension() {
     Expect(encParsed.sessionId == 7 && encParsed.imagePaths == encCmd.imagePaths,
            "session.vision_encode command fields changed");
 
-    // Reject empty or >8 imagePaths
+    // Accept up to kMaxVisionImages (16), reject empty or kMaxVisionImages + 1 (17)
+    encCmd.imagePaths.assign(wire::kMaxVisionImages, "C:/tmp/a.jpg");
+    Success(wire::make_command(encCmd, encFrame, error), error);
+    Success(wire::parse_command(encFrame, encParsed, error), error);
+    Expect(encParsed.imagePaths.size() == wire::kMaxVisionImages, "16 imagePaths round-trip mismatch");
+
     encCmd.imagePaths.clear();
     Expect(!wire::make_command(encCmd, encFrame, error), "Empty imagePaths accepted");
-    encCmd.imagePaths.assign(9, "C:/tmp/a.jpg");
-    Expect(!wire::make_command(encCmd, encFrame, error), "9 imagePaths accepted");
+    encCmd.imagePaths.assign(wire::kMaxVisionImages + 1, "C:/tmp/a.jpg");
+    Expect(!wire::make_command(encCmd, encFrame, error), "kMaxVisionImages + 1 imagePaths accepted");
 
     // session.vision_encode response round-trip
     auto encRes = Result(wire::Method::SessionVisionEncode);
@@ -1233,8 +1241,17 @@ void TestVisionChatExtension() {
            encResParsed.vision.segments[1].gridH == 4,
            "session.vision_encode response changed");
 
+    // Accept kMaxVisionImages (16) segments and reject kMaxVisionImages + 1 (17)
+    encRes.vision.segments.assign(wire::kMaxVisionImages, {16, 1, 4, 4});
+    Success(wire::make_response(encRes, encResFrame, error), error);
+    Success(wire::parse_response(encResFrame, encResParsed, error), error);
+    Expect(encResParsed.vision.segments.size() == wire::kMaxVisionImages, "16 vision segments round-trip mismatch");
+
+    encRes.vision.segments.assign(wire::kMaxVisionImages + 1, {16, 1, 4, 4});
+    Expect(!wire::make_response(encRes, encResFrame, error), "kMaxVisionImages + 1 vision segments accepted");
+
     // Reject mismatched tokenCount != gridT * gridH * gridW
-    encRes.vision.segments[0].tokenCount = 63;
+    encRes.vision.segments = {{63, 1, 8, 8}};
     Expect(!wire::make_response(encRes, encResFrame, error), "Mismatched vision grid accepted");
 
     // session.vision_apply command & response round-trip

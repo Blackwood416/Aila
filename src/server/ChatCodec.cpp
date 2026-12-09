@@ -35,7 +35,11 @@ namespace wire = ipc::v2;
 // in [64 KiB, 32 MiB].
 constexpr size_t kProtocolMaxBodyBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxVisionBodyBytes = 64 * 1024 * 1024;
-constexpr size_t kMaxVisionImages = 8;
+
+uint32_t EffectiveMaxVisionImages(const ChatSettings& settings) noexcept {
+    if (settings.maxVisionImages == 0) return wire::kLegacyMaxVisionImages;
+    return std::min<uint32_t>(settings.maxVisionImages, wire::kMaxVisionImages);
+}
 constexpr size_t kMaxSingleImageBytes = 16 * 1024 * 1024;
 constexpr size_t kMinimumBodyBytes = 64 * 1024;
 constexpr size_t kMaxMessages = 16384;
@@ -404,7 +408,7 @@ void ValidateImageUrlField(const Json::Value& imgField, std::string& uri, std::s
     }
 }
 
-void ValidateMessages(const Json::Value& messages, bool allowVision, ExtractedImages& extracted) {
+void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t maxVisionImages, ExtractedImages& extracted) {
     if (!messages.isArray() || messages.empty() || messages.size() > kMaxMessages) {
         Invalid("messages", "Expected between 1 and 16384 text messages");
     }
@@ -479,8 +483,10 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, ExtractedIm
                 if (role != "user") {
                     Invalid(parameter, "Only user messages may contain image parts");
                 }
-                if (extracted.images.size() >= kMaxVisionImages) {
-                    Invalid(parameter, "At most 8 images are supported per chat request");
+                if (extracted.images.size() >= maxVisionImages) {
+                    Invalid(parameter,
+                            "At most " + std::to_string(maxVisionImages) +
+                            " images are supported per chat request");
                 }
                 std::string uri;
                 std::string uriParam = parameter + ".image_url";
@@ -936,7 +942,7 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     const auto requestedModel = String(root["model"], "model", false, 256);
     if (requestedModel != settings.modelId) throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
     ParsedChatCore core;
-    ValidateMessages(root["messages"], settings.allowVision, core.extracted);
+    ValidateMessages(root["messages"], settings.allowVision, EffectiveMaxVisionImages(settings), core.extracted);
     const size_t nonImageBodyBytes = body.size() > core.extracted.totalUriBytes ? (body.size() - core.extracted.totalUriBytes) : 0;
     if ((core.extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
         (!core.extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {

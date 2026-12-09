@@ -421,6 +421,18 @@ void TestCorsAndApiKeyAuth() {
     const std::string apiJsonText = Json::writeString(writer, apiPayload);
     Expect(apiJsonText.find("super-secret-token-xyz") == std::string::npos,
            "BuildApiConfigPayload must never emit plaintext API key");
+    Expect(apiPayload["limits"]["max_vision_images"].asUInt() == 8u,
+           "Default BuildApiConfigPayload max_vision_images must conservatively be 8");
+    Expect(apiPayload["limits"]["min_stream_stall_ms"].asUInt64() == 100u &&
+           apiPayload["limits"]["max_stream_stall_ms"].asUInt64() == 300000u &&
+           apiPayload["limits"]["min_stream_buffer_bytes"].asUInt64() == 32768u &&
+           apiPayload["limits"]["max_stream_buffer_bytes"].asUInt64() == 16u * 1024u * 1024u,
+           "BuildApiConfigPayload must expose authoritative stream stall/buffer limits");
+    const Json::Value expandedVisionPayload = BuildApiConfigPayload(
+        std::filesystem::path(L"C:\\Aila\\aila-server.json"),
+        true, true, active, saved, 32768, 4096, 16u);
+    Expect(expandedVisionPayload["limits"]["max_vision_images"].asUInt() == 16u,
+           "BuildApiConfigPayload must expose negotiated max_vision_images=16");
 
     // Omitting api_key in patch must preserve existing key.
     const Json::Value preservePatch = ParseStrictConfigJson(R"({"immediate":{"max_new_tokens":512}})");

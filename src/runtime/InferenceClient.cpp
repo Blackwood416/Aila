@@ -428,6 +428,18 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             throw InferenceClientError(ClientErrorCode::RemoteError,
                     "Worker did not negotiate vision_chat_v1", wire::ErrorCode::UnsupportedCapability);
         }
+        if (command.method == wire::Method::SessionVisionEncode) {
+            const uint32_t negotiatedMaxImages =
+                std::find(capabilities.begin(), capabilities.end(), "vision_images_16_v1") != capabilities.end()
+                    ? wire::kMaxVisionImages
+                    : wire::kLegacyMaxVisionImages;
+            if (command.imagePaths.size() > negotiatedMaxImages) {
+                throw InferenceClientError(
+                    ClientErrorCode::RemoteError,
+                    "Worker supports at most " + std::to_string(negotiatedMaxImages) + " images per vision encode request",
+                    wire::ErrorCode::UnsupportedCapability);
+            }
+        }
         command.rpcId = 0;
     }
 
@@ -1281,6 +1293,15 @@ wire::WorkerInfo InferenceClient::Query(std::chrono::milliseconds timeout) {
     wire::Command command;
     command.method = wire::Method::WorkerQuery;
     return connection_->Call(std::move(command), timeout).worker;
+}
+
+uint32_t InferenceClient::MaxVisionImages() const noexcept {
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    const auto& caps = connection_->capabilities;
+    if (std::find(caps.begin(), caps.end(), "vision_images_16_v1") != caps.end()) {
+        return wire::kMaxVisionImages;
+    }
+    return wire::kLegacyMaxVisionImages;
 }
 
 InferenceClientSnapshot InferenceClient::Snapshot() const {

@@ -201,6 +201,9 @@ public:
     // reported as Busy, never as a zero or previously cached allocation count.
     wire::RuntimeMemoryInfo QueryMemory(std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     InferenceClientSnapshot Snapshot() const;
+    // Maximum images per request supported by the negotiated Worker capabilities.
+    // Older workers advertising only vision_chat_v1 remain capped at kLegacyMaxVisionImages (8).
+    uint32_t MaxVisionImages() const noexcept;
     // Bounded by limits.maxLogQueueBytes. Overflow drops new logs, never token
     // events. Poll with zero; queued logs remain readable after Shutdown/fault.
     InferenceLogReadResult ReadLog(std::chrono::milliseconds timeout);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ipc/InferenceProtocol.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -161,7 +163,8 @@ Json::Value BuildApiConfigPayload(const std::filesystem::path& configPath,
                                   const PersistentServerConfig& active,
                                   const PersistentServerConfig& saved,
                                   uint32_t maxNewTokensCeiling,
-                                  uint32_t contextTokens);
+                                  uint32_t contextTokens,
+                                  uint32_t maxVisionImages = aila::ipc::v2::kLegacyMaxVisionImages);
 
 ImmediateConfig ExtractImmediateConfig(const ServerOptions& options);
 RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options);

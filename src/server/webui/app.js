@@ -45,6 +45,7 @@
       contextLength: 4096,
       maxCompletionTokens: 1024,
       maxNewTokensCeiling: 4095,
+      maxVisionImages: 8,
       maxSessions: 4,
       maxDecodeBatchSize: 1,
       reuseSessions: true,
@@ -1342,36 +1343,56 @@
     el.style.height = Math.min(180, el.scrollHeight) + 'px';
   }
 
+  function getMaxVisionImages() {
+    const cfgLimit = state.configData && state.configData.limits && Number(state.configData.limits.max_vision_images);
+    if (Number.isFinite(cfgLimit) && cfgLimit >= 1) return Math.floor(cfgLimit);
+    const srvLimit = Number(state.server.maxVisionImages);
+    return (Number.isFinite(srvLimit) && srvLimit >= 1) ? Math.floor(srvLimit) : 8;
+  }
+
+  function countHistoryImages(messages, endExclusive) {
+    if (!Array.isArray(messages)) return 0;
+    const end = (endExclusive === null || endExclusive === undefined)
+      ? messages.length
+      : Math.max(0, Math.min(messages.length, endExclusive));
+    let total = 0;
+    for (let i = 0; i < end; i++) {
+      const m = messages[i];
+      if (m && m.role === 'user' && Array.isArray(m.images)) {
+        total += m.images.length;
+      }
+    }
+    return total;
+  }
+
+  function checkVisionImageLimit(messages, attachedCount, endExclusive) {
+    if (!state.modalities || !state.modalities.vision) return true;
+    const limit = getMaxVisionImages();
+    const history = countHistoryImages(messages, endExclusive);
+    const attached = Math.max(0, Number(attachedCount) || 0);
+    const total = history + attached;
+    if (total > limit) {
+      showToast(t('vlTotalImagesExceededErr', { total, history, attached, limit }), 'err', 5000);
+      return false;
+    }
+    return true;
+  }
+
   function buildPayload(messages) {
     clampSettings();
     const apiMessages = [];
     const sys = (state.settings.systemPrompt || '').trim();
     if (sys) apiMessages.push({ role: 'system', content: sys });
     const allowVision = Boolean(state.modalities && state.modalities.vision);
-    // Keep at most 8 images total across history (most recent first) to respect server limit.
-    let remainingImgSlots = 8;
-    const includeImageMask = new Array(messages.length).fill(0);
-    if (allowVision) {
-      for (let i = messages.length - 1; i >= 0 && remainingImgSlots > 0; i--) {
-        const m = messages[i];
-        if (m && m.role === 'user' && Array.isArray(m.images) && m.images.length) {
-          const take = Math.min(remainingImgSlots, m.images.length);
-          includeImageMask[i] = take;
-          remainingImgSlots -= take;
-        }
-      }
-    }
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
       if (m.role === 'assistant' && m.error && !String(m.content || '').trim()) {
         continue;
       }
       if (m.role === 'user' || m.role === 'assistant') {
-        const takeImgs = includeImageMask[i] || 0;
-        if (m.role === 'user' && takeImgs > 0 && Array.isArray(m.images) && m.images.length) {
+        if (allowVision && m.role === 'user' && Array.isArray(m.images) && m.images.length) {
           const parts = [];
-          const startIdx = m.images.length - takeImgs;
-          for (let j = startIdx; j < m.images.length; j++) {
+          for (let j = 0; j < m.images.length; j++) {
             parts.push({ type: 'image_url', image_url: { url: m.images[j] } });
           }
           const txt = String(m.content || '');
@@ -1650,6 +1671,7 @@
     let text = String(rawText || '').trim();
     if (!text && imgs.length) text = t('vlImageFallbackPrompt');
     if ((!text && !imgs.length) || !session || isSessionStreaming(session.id)) return;
+    if (!checkVisionImageLimit(session.messages, imgs.length)) return;
     if (isDefaultTitle(session.title) && session.messages.length === 0) {
       session.title = text.replace(/\s+/g, ' ').slice(0, 36) + (text.length > 36 ? '...' : '');
     }
@@ -1669,6 +1691,7 @@
       ? state.pendingImages.map((item) => item.dataUrl)
       : [];
     if (!text && !attached.length) return;
+    if (!checkVisionImageLimit(session.messages, attached.length, state.editIndex)) return;
 
     if (state.editIndex !== null) {
       session.messages = session.messages.slice(0, state.editIndex);
@@ -1705,6 +1728,7 @@
     const targetIdx = Number(idx);
     if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= session.messages.length) return;
     if (session.messages[targetIdx].role !== 'assistant') return;
+    if (!checkVisionImageLimit(session.messages, 0, targetIdx)) return;
     session.messages = session.messages.slice(0, targetIdx);
     if (!session.messages.length) return;
     if (state.viewMode === 'single' && state.activeId === session.id) {
@@ -1918,10 +1942,13 @@
     if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
     const list = Array.from(files || []).filter((f) => f && String(f.type || '').startsWith('image/'));
     if (!list.length) return;
+    const limit = getMaxVisionImages();
+    const activeSession = getActiveSession();
+    const historyCount = activeSession ? countHistoryImages(activeSession.messages, state.editIndex) : 0;
     let added = 0;
     for (const file of list) {
-      if (state.pendingImages.length >= 8) {
-        showToast(t('vlMaxImagesErr'), 'warn');
+      if (historyCount + state.pendingImages.length >= limit) {
+        showToast(t('vlMaxImagesErr', { limit, history: historyCount }), 'warn', 4000);
         break;
       }
       try {
@@ -2392,6 +2419,9 @@
     if (cfg.limits && cfg.limits.max_new_tokens_ceiling) {
       state.server.maxNewTokensCeiling = Number(cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling;
     }
+    if (cfg.limits && cfg.limits.max_vision_images) {
+      state.server.maxVisionImages = Number(cfg.limits.max_vision_images) || state.server.maxVisionImages;
+    }
     state.server.restartPending = Boolean(cfg.restart_pending);
     updateModelUi();
   }
@@ -2463,6 +2493,10 @@
     const ceiling = (cfg.limits && cfg.limits.max_new_tokens_ceiling) || state.server.maxNewTokensCeiling || 1024;
     const bodyBytesCeiling = (cfg.limits && cfg.limits.max_body_bytes_ceiling) || 33554432;
     const outputBytesCeiling = (cfg.limits && cfg.limits.max_output_bytes_ceiling) || 67108864;
+    const minStreamStallMs = (cfg.limits && cfg.limits.min_stream_stall_ms) || 100;
+    const maxStreamStallMs = (cfg.limits && cfg.limits.max_stream_stall_ms) || 300000;
+    const minStreamBufferBytes = (cfg.limits && cfg.limits.min_stream_buffer_bytes) || 32768;
+    const maxStreamBufferBytes = (cfg.limits && cfg.limits.max_stream_buffer_bytes) || 16777216;
 
     $('config-path-line').textContent = t('configPathFmt', {
       path: cfg.config_path || '',
@@ -2482,8 +2516,8 @@
       cfgInputField('immediate', 'max_body_bytes', 'int', 'cfgMaxBodyBytes', t('cfgMaxBodyBytesHint'), actImm.max_body_bytes, savImm.max_body_bytes, { min: 0, max: bodyBytesCeiling, step: 1024 }) +
       cfgInputField('immediate', 'max_output_bytes', 'int', 'cfgMaxOutputBytes', t('cfgMaxOutputBytesHint'), actImm.max_output_bytes, savImm.max_output_bytes, { min: 0, max: outputBytesCeiling, step: 1024 }) +
       cfgInputField('immediate', 'request_timeout_ms', 'int', 'cfgRequestTimeoutMs', t('cfgRequestTimeoutMsHint'), actImm.request_timeout_ms, savImm.request_timeout_ms, { min: 0, max: 86400000, step: 1000 }) +
-      cfgInputField('immediate', 'stream_stall_ms', 'int', 'cfgStreamStallMs', t('cfgStreamStallMsHint'), actImm.stream_stall_ms, savImm.stream_stall_ms, { min: 100, max: 60000, step: 100 }) +
-      cfgInputField('immediate', 'stream_buffer_bytes', 'int', 'cfgStreamBufferBytes', t('cfgStreamBufferBytesHint'), actImm.stream_buffer_bytes, savImm.stream_buffer_bytes, { min: 32768, max: 1048576, step: 1024 }) +
+      cfgInputField('immediate', 'stream_stall_ms', 'int', 'cfgStreamStallMs', t('cfgStreamStallMsHint'), actImm.stream_stall_ms, savImm.stream_stall_ms, { min: minStreamStallMs, max: maxStreamStallMs, step: 100 }) +
+      cfgInputField('immediate', 'stream_buffer_bytes', 'int', 'cfgStreamBufferBytes', t('cfgStreamBufferBytesHint'), actImm.stream_buffer_bytes, savImm.stream_buffer_bytes, { min: minStreamBufferBytes, max: maxStreamBufferBytes, step: 1024 }) +
       '</div></section>';
 
     html += '<section class="config-section">' +

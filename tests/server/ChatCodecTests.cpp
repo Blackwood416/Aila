@@ -3171,7 +3171,56 @@ int main() {
             {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes},
             {"batch 2 P1 OpenAI compatibility, stop sequences, MCP tools, cache hygiene and reasoning_tokens", [&] { Batch2P1OpenAiCompatibilityAndHygiene(fixture); }},
             {"batch 3 B3-1 incremental XML tool streaming and truncation safety", Batch3IncrementalXmlToolStreaming},
-            {"batch 3 B3-3 automatic answer-room thinking budget reserve", [&] { Batch3AutoThinkingBudgetReserve(fixture); }}
+            {"batch 3 B3-3 automatic answer-room thinking budget reserve", [&] { Batch3AutoThinkingBudgetReserve(fixture); }},
+            {"issue #13 unified vision image limits (16/17 and legacy 8/9)", [&] {
+                const std::string dataUri =
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+                auto makeMultiTurnBody = [&](size_t turn1, size_t turn2) {
+                    Json::Value b = Request();
+                    b["messages"] = Json::Value(Json::arrayValue);
+                    auto pushUser = [&](size_t n, const char* label) {
+                        Json::Value m(Json::objectValue);
+                        m["role"] = "user";
+                        m["content"] = Json::Value(Json::arrayValue);
+                        for (size_t i = 0; i < n; ++i) {
+                            Json::Value p(Json::objectValue);
+                            p["type"] = "image_url";
+                            p["image_url"]["url"] = dataUri;
+                            m["content"].append(p);
+                        }
+                        Json::Value t(Json::objectValue);
+                        t["type"] = "text";
+                        t["text"] = label;
+                        m["content"].append(t);
+                        b["messages"].append(m);
+                    };
+                    pushUser(turn1, "first turn");
+                    if (turn2 > 0) {
+                        Json::Value asst(Json::objectValue);
+                        asst["role"] = "assistant";
+                        asst["content"] = "ok";
+                        b["messages"].append(asst);
+                        pushUser(turn2, "second turn");
+                    }
+                    return b;
+                };
+                // Default 16-image limit: 8+8=16 passes, 8+9=17 returns 400.
+                ChatSettings s16 = fixture.settings;
+                s16.allowVision = true;
+                s16.maxVisionImages = 16;
+                const auto p16 = PrepareChat(Serialize(makeMultiTurnBody(8, 8)), fixture.hybridVision, s16);
+                Expect(p16.images.size() == 16, "Expected 16 images across two turns to be accepted");
+                ExpectError([&] { PrepareChat(Serialize(makeMultiTurnBody(8, 9)), fixture.hybridVision, s16); },
+                            400, "invalid_parameter", "messages[2].content[8]");
+                // Legacy 8-image worker compatibility: 4+4=8 passes, 5+4=9 returns 400.
+                ChatSettings s8 = fixture.settings;
+                s8.allowVision = true;
+                s8.maxVisionImages = 8;
+                const auto p8 = PrepareChat(Serialize(makeMultiTurnBody(4, 4)), fixture.hybridVision, s8);
+                Expect(p8.images.size() == 8, "Expected 8 images for legacy worker cap to be accepted");
+                ExpectError([&] { PrepareChat(Serialize(makeMultiTurnBody(5, 4)), fixture.hybridVision, s8); },
+                            400, "invalid_parameter", "messages[2].content[3]");
+            }}
         };
         size_t failed = 0;
         for (const auto& [name, test] : tests) {

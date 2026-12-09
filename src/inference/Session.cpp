@@ -1,4 +1,5 @@
 #include "inference/Session.hpp"
+#include "ipc/InferenceProtocol.hpp"
 #include "profile/Profiling.hpp"
 
 #include <algorithm>
@@ -128,8 +129,10 @@ VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::strin
     Acquire();
     try {
         std::lock_guard<std::mutex> lock(operationMutex);
-        if (imagePaths.empty() || imagePaths.size() > 8) {
-            throw Error(ErrorCode::InvalidArgument, "Vision encoding requires between 1 and 8 image paths");
+        if (imagePaths.empty() || imagePaths.size() > aila::ipc::v2::kMaxVisionImages) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "Vision encoding requires between 1 and " +
+                        std::to_string(aila::ipc::v2::kMaxVisionImages) + " image paths");
         }
         auto result = backend->EncodeVisionImages(imagePaths);
         Release();
