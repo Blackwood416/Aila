@@ -1014,9 +1014,13 @@ public:
                 ++memorySamples;
                 if (error) {
                     ++memoryFailures;
-                    DefaultServerLog().Warn("worker:llm",
-                        std::string("Runtime memory query failed (") + error +
-                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")");
+                    // The log observer (ObserveLogLine) takes `mutex` for
+                    // worker:llm lines; logging while holding it self-deadlocks.
+                    const std::string warning = std::string("Runtime memory query failed (") + error +
+                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")";
+                    lock.unlock();
+                    DefaultServerLog().Warn("worker:llm", warning);
+                    lock.lock();
                     if (fatalClientError) {
                         break;
                     }
