@@ -1,5 +1,6 @@
 #include "server/SystemTelemetry.hpp"
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -376,3 +377,480 @@ HardwareSnapshot SystemTelemetrySampler::Sample() {
 }
 
 } // namespace aila::server
+#else // Linux
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <dirent.h>
+#include <dlfcn.h>
+
+namespace aila::server {
+namespace {
+
+namespace fs = std::filesystem;
+using SteadyClock = std::chrono::steady_clock;
+
+std::string ReadFirstLine(const fs::path& path) {
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    return line;
+}
+
+int QueryPhysicalCoreCount() {
+    std::set<std::pair<std::string, std::string>> cores;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator("/sys/devices/system/cpu", error)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() < 4 || name.compare(0, 3, "cpu") != 0 ||
+            name.find_first_not_of("0123456789", 3) != std::string::npos) continue;
+        const auto topology = entry.path() / "topology";
+        const std::string package = ReadFirstLine(topology / "physical_package_id");
+        const std::string core = ReadFirstLine(topology / "core_id");
+        if (!core.empty()) cores.emplace(package, core);
+    }
+    if (!cores.empty()) return static_cast<int>(cores.size());
+    return static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+}
+
+// ---- Level Zero sysman (VRAM), dynamically loaded so the server links no GPU runtime.
+using ZeResult = uint32_t;
+using ZesHandle = void*;
+constexpr uint32_t kZesStructurePciProperties = 0x2;
+constexpr uint32_t kZesStructureMemProperties = 0xb;
+constexpr uint32_t kZesStructureMemState = 0x1e;
+constexpr uint32_t kZesMemLocationDevice = 1;
+
+struct ZesPciProperties {
+    uint32_t stype;
+    void* pNext;
+    uint32_t domain, bus, device, function;
+    int32_t gen, width;
+    int64_t maxBandwidth;
+    uint8_t haveBandwidthCounters, havePacketCounters, haveReplayCounters;
+};
+struct ZesMemProperties {
+    uint32_t stype;
+    void* pNext;
+    uint32_t type;
+    uint8_t onSubdevice;
+    uint32_t subdeviceId;
+    uint32_t location;
+    uint64_t physicalSize;
+    int32_t busWidth;
+    int32_t numChannels;
+};
+struct ZesMemState {
+    uint32_t stype;
+    void* pNext;
+    uint32_t health;
+    uint64_t free;
+    uint64_t size;
+};
+
+using FnZesInit = ZeResult (*)(uint32_t);
+using FnZesDriverGet = ZeResult (*)(uint32_t*, ZesHandle*);
+using FnZesDeviceGet = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnZesDevicePciGetProperties = ZeResult (*)(ZesHandle, ZesPciProperties*);
+using FnZesDeviceEnumMemoryModules = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
+using FnZesMemoryGetProperties = ZeResult (*)(ZesHandle, ZesMemProperties*);
+using FnZesMemoryGetState = ZeResult (*)(ZesHandle, ZesMemState*);
+
+struct GpuCandidate {
+    std::string pciAddress; // dddd:bb:dd.f
+    std::vector<ZesHandle> deviceMemory;
+    uint64_t totalBytes = 0;
+};
+
+std::string LookupPciName(const std::string& pciAddress) {
+    const fs::path device = fs::path("/sys/bus/pci/devices") / pciAddress;
+    std::string vendor = ReadFirstLine(device / "vendor");
+    std::string product = ReadFirstLine(device / "device");
+    if (vendor.rfind("0x", 0) == 0) vendor.erase(0, 2);
+    if (product.rfind("0x", 0) == 0) product.erase(0, 2);
+    std::string vendorName;
+    for (const char* database : {"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"}) {
+        std::ifstream in(database);
+        if (!in) continue;
+        std::string line;
+        bool inVendor = false;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            if (line[0] != '\t') {
+                if (inVendor) break;
+                if (line.compare(0, vendor.size(), vendor) == 0 && line.size() > vendor.size() + 2) {
+                    inVendor = true;
+                    vendorName = line.substr(vendor.size() + 2);
+                }
+                continue;
+            }
+            if (inVendor && line.size() > 1 && line[1] != '\t' &&
+                line.compare(1, product.size(), product) == 0 && line.size() > product.size() + 3) {
+                std::string name = line.substr(product.size() + 3);
+                if (vendorName.rfind("Intel", 0) == 0) return "Intel " + name;
+                return vendorName.empty() ? name : vendorName + " " + name;
+            }
+        }
+        break;
+    }
+    return vendor.empty() ? std::string{} : "PCI " + vendor + ":" + product;
+}
+
+struct EngineCounters {
+    uint64_t cycles = 0;
+    uint64_t totalCycles = 0;
+};
+
+} // namespace
+
+struct SystemTelemetrySampler::Impl {
+    // CPU
+    uint64_t prevBusy = 0;
+    uint64_t prevTotal = 0;
+    bool hasCpuPrev = false;
+    int physicalCores = 0;
+    int logicalCores = 0;
+
+    // Disk
+    uint64_t prevSectorsRead = 0;
+    uint64_t prevSectorsWritten = 0;
+    SteadyClock::time_point prevDiskTime{};
+    bool hasDiskPrev = false;
+
+    // GPU
+    void* zeModule = nullptr;
+    FnZesMemoryGetState memoryGetState = nullptr;
+    std::vector<ZesHandle> gpuMemory;
+    std::string gpuPci;
+    std::string gpuName;
+    uint64_t vramTotalBytes = 0;
+    // Per DRM client (pid:client-id) and engine class: last cycle counters.
+    std::map<std::string, std::map<std::string, EngineCounters>> prevEngines;
+    bool hasEnginePrev = false;
+
+    Impl() {
+        physicalCores = QueryPhysicalCoreCount();
+        logicalCores = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+        uint64_t busy = 0, total = 0;
+        if (ReadCpu(busy, total)) {
+            prevBusy = busy;
+            prevTotal = total;
+            hasCpuPrev = true;
+        }
+        if (ReadDisk(prevSectorsRead, prevSectorsWritten)) {
+            prevDiskTime = SteadyClock::now();
+            hasDiskPrev = true;
+        }
+        InitGpu();
+        std::map<std::string, std::map<std::string, EngineCounters>> engines;
+        if (!gpuPci.empty() && ReadEngines(engines)) {
+            prevEngines = std::move(engines);
+            hasEnginePrev = true;
+        }
+    }
+
+    ~Impl() {
+        // Keep the Level Zero loader resident: unloading a sysman driver at
+        // exit is not reliably supported, and the process is ending anyway.
+    }
+
+    static bool ReadCpu(uint64_t& busy, uint64_t& total) {
+        std::ifstream in("/proc/stat");
+        std::string label;
+        if (!(in >> label) || label != "cpu") return false;
+        uint64_t values[8] = {};
+        for (auto& value : values) {
+            if (!(in >> value)) return false;
+        }
+        // user nice system idle iowait irq softirq steal
+        total = 0;
+        for (const auto value : values) total += value;
+        const uint64_t idle = values[3] + values[4];
+        busy = total >= idle ? total - idle : 0;
+        return true;
+    }
+
+    static bool ReadDisk(uint64_t& sectorsRead, uint64_t& sectorsWritten) {
+        // Whole block devices only (partitions would double count); skip
+        // virtual and stacked devices whose I/O is already counted below them.
+        std::set<std::string> disks;
+        std::error_code error;
+        for (const auto& entry : fs::directory_iterator("/sys/block", error)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0 || name.rfind("zram", 0) == 0 ||
+                name.rfind("dm-", 0) == 0 || name.rfind("md", 0) == 0 || name.rfind("sr", 0) == 0) continue;
+            disks.insert(name);
+        }
+        std::ifstream in("/proc/diskstats");
+        if (!in || disks.empty()) return false;
+        sectorsRead = sectorsWritten = 0;
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream fields(line);
+            unsigned major = 0, minor = 0;
+            std::string name;
+            uint64_t readsDone = 0, readsMerged = 0, readSectors = 0, readMs = 0;
+            uint64_t writesDone = 0, writesMerged = 0, writeSectors = 0;
+            if (!(fields >> major >> minor >> name >> readsDone >> readsMerged >> readSectors >> readMs >>
+                  writesDone >> writesMerged >> writeSectors)) continue;
+            if (disks.count(name) == 0) continue;
+            sectorsRead += readSectors;
+            sectorsWritten += writeSectors;
+        }
+        return true;
+    }
+
+    void InitGpu() {
+        zeModule = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!zeModule) return;
+        const auto init = reinterpret_cast<FnZesInit>(dlsym(zeModule, "zesInit"));
+        const auto driverGet = reinterpret_cast<FnZesDriverGet>(dlsym(zeModule, "zesDriverGet"));
+        const auto deviceGet = reinterpret_cast<FnZesDeviceGet>(dlsym(zeModule, "zesDeviceGet"));
+        const auto pciGet = reinterpret_cast<FnZesDevicePciGetProperties>(dlsym(zeModule, "zesDevicePciGetProperties"));
+        const auto memoryEnum = reinterpret_cast<FnZesDeviceEnumMemoryModules>(dlsym(zeModule, "zesDeviceEnumMemoryModules"));
+        const auto memoryProperties = reinterpret_cast<FnZesMemoryGetProperties>(dlsym(zeModule, "zesMemoryGetProperties"));
+        memoryGetState = reinterpret_cast<FnZesMemoryGetState>(dlsym(zeModule, "zesMemoryGetState"));
+        if (!init || !driverGet || !deviceGet || !pciGet || !memoryEnum || !memoryProperties || !memoryGetState) return;
+        if (init(0) != 0) return;
+
+        uint32_t driverCount = 0;
+        if (driverGet(&driverCount, nullptr) != 0 || driverCount == 0) return;
+        std::vector<ZesHandle> drivers(driverCount);
+        if (driverGet(&driverCount, drivers.data()) != 0) return;
+
+        // Sysman enumerates devices in the same order as Level Zero core,
+        // so ONEAPI_DEVICE_SELECTOR=level_zero:N names candidate N.
+        std::vector<GpuCandidate> candidates;
+        for (const auto driver : drivers) {
+            uint32_t deviceCount = 0;
+            if (deviceGet(driver, &deviceCount, nullptr) != 0 || deviceCount == 0) continue;
+            std::vector<ZesHandle> devices(deviceCount);
+            if (deviceGet(driver, &deviceCount, devices.data()) != 0) continue;
+            for (const auto device : devices) {
+                GpuCandidate candidate;
+                ZesPciProperties pci{};
+                pci.stype = kZesStructurePciProperties;
+                if (pciGet(device, &pci) == 0) {
+                    char address[32];
+                    std::snprintf(address, sizeof(address), "%04x:%02x:%02x.%x",
+                                  pci.domain, pci.bus, pci.device, pci.function);
+                    candidate.pciAddress = address;
+                }
+                uint32_t moduleCount = 0;
+                if (memoryEnum(device, &moduleCount, nullptr) == 0 && moduleCount > 0) {
+                    std::vector<ZesHandle> modules(moduleCount);
+                    if (memoryEnum(device, &moduleCount, modules.data()) == 0) {
+                        for (const auto module : modules) {
+                            ZesMemProperties properties{};
+                            properties.stype = kZesStructureMemProperties;
+                            if (memoryProperties(module, &properties) == 0 &&
+                                properties.location != kZesMemLocationDevice) continue;
+                            ZesMemState state{};
+                            state.stype = kZesStructureMemState;
+                            if (memoryGetState(module, &state) != 0) continue;
+                            candidate.deviceMemory.push_back(module);
+                            candidate.totalBytes += state.size;
+                        }
+                    }
+                }
+                candidates.push_back(std::move(candidate));
+            }
+        }
+        if (candidates.empty()) return;
+
+        const GpuCandidate* selected = nullptr;
+        if (const char* pci = std::getenv("AILA_TELEMETRY_GPU_PCI")) {
+            for (const auto& candidate : candidates)
+                if (candidate.pciAddress == pci) selected = &candidate;
+        }
+        if (!selected) {
+            if (const char* selector = std::getenv("ONEAPI_DEVICE_SELECTOR")) {
+                const std::string value(selector);
+                const std::string prefix = "level_zero:";
+                if (value.rfind(prefix, 0) == 0 &&
+                    value.find_first_not_of("0123456789", prefix.size()) == std::string::npos &&
+                    value.size() > prefix.size()) {
+                    const size_t index = std::strtoul(value.c_str() + prefix.size(), nullptr, 10);
+                    if (index < candidates.size()) selected = &candidates[index];
+                }
+            }
+        }
+        if (!selected) {
+            for (const auto& candidate : candidates)
+                if (!selected || candidate.totalBytes > selected->totalBytes) selected = &candidate;
+        }
+        gpuPci = selected->pciAddress;
+        gpuMemory = selected->deviceMemory;
+        vramTotalBytes = selected->totalBytes;
+        gpuName = LookupPciName(gpuPci);
+        if (gpuName.empty()) gpuName = "GPU " + gpuPci;
+    }
+
+    // Sum DRM fdinfo engine counters for every readable client of the
+    // selected GPU. Processes of other users are not visible without
+    // privileges, so the load covers this user's GPU clients.
+    bool ReadEngines(std::map<std::string, std::map<std::string, EngineCounters>>& engines) const {
+        DIR* proc = opendir("/proc");
+        if (!proc) return false;
+        while (const dirent* process = readdir(proc)) {
+            const char* pid = process->d_name;
+            if (*pid < '0' || *pid > '9') continue;
+            const std::string fdinfoDir = std::string("/proc/") + pid + "/fdinfo";
+            DIR* fds = opendir(fdinfoDir.c_str());
+            if (!fds) continue;
+            while (const dirent* fd = readdir(fds)) {
+                if (fd->d_name[0] < '0' || fd->d_name[0] > '9') continue;
+                std::ifstream in(fdinfoDir + "/" + fd->d_name);
+                std::string line, pdev, clientId;
+                std::map<std::string, EngineCounters> counters;
+                bool isDrm = false;
+                while (std::getline(in, line)) {
+                    const auto colon = line.find(':');
+                    if (colon == std::string::npos) continue;
+                    const std::string key = line.substr(0, colon);
+                    size_t start = line.find_first_not_of(" \t", colon + 1);
+                    const std::string value = start == std::string::npos ? std::string{} : line.substr(start);
+                    if (key == "drm-driver") isDrm = true;
+                    else if (key == "drm-pdev") pdev = value;
+                    else if (key == "drm-client-id") clientId = value;
+                    else if (key.rfind("drm-total-cycles-", 0) == 0)
+                        counters[key.substr(17)].totalCycles = std::strtoull(value.c_str(), nullptr, 10);
+                    else if (key.rfind("drm-cycles-", 0) == 0)
+                        counters[key.substr(11)].cycles = std::strtoull(value.c_str(), nullptr, 10);
+                }
+                if (!isDrm || pdev != gpuPci || counters.empty()) continue;
+                // A client can be open through several fds; key by client id.
+                engines[clientId.empty() ? std::string(pid) + ":" + fd->d_name : clientId] = std::move(counters);
+            }
+            closedir(fds);
+        }
+        closedir(proc);
+        return true;
+    }
+
+    HardwareSnapshot Sample() {
+        HardwareSnapshot snap;
+        snap.gpuName = gpuName;
+        snap.vramTotalBytes = vramTotalBytes;
+        snap.cpuPhysicalCores = physicalCores;
+        snap.cpuLogicalCores = logicalCores;
+
+        uint64_t busy = 0, total = 0;
+        if (ReadCpu(busy, total)) {
+            if (hasCpuPrev && total > prevTotal) {
+                const uint64_t dTotal = total - prevTotal;
+                const uint64_t dBusy = busy >= prevBusy ? busy - prevBusy : 0;
+                snap.cpuPct = std::clamp(100.0 * static_cast<double>(dBusy) / static_cast<double>(dTotal), 0.0, 100.0);
+            }
+            prevBusy = busy;
+            prevTotal = total;
+            hasCpuPrev = true;
+        }
+
+        {
+            std::ifstream in("/proc/meminfo");
+            std::string key, unit;
+            uint64_t value = 0;
+            uint64_t memTotal = 0, memAvailable = 0;
+            while (in >> key >> value) {
+                std::getline(in, unit);
+                if (key == "MemTotal:") memTotal = value * 1024;
+                else if (key == "MemAvailable:") memAvailable = value * 1024;
+            }
+            snap.ramTotalBytes = memTotal;
+            snap.ramAvailBytes = memAvailable;
+            snap.ramUsedBytes = memTotal >= memAvailable ? memTotal - memAvailable : 0;
+        }
+
+        if (memoryGetState && !gpuMemory.empty()) {
+            uint64_t freeBytes = 0, sizeBytes = 0;
+            bool any = false;
+            for (const auto module : gpuMemory) {
+                ZesMemState state{};
+                state.stype = kZesStructureMemState;
+                if (memoryGetState(module, &state) != 0) continue;
+                freeBytes += state.free;
+                sizeBytes += state.size;
+                any = true;
+            }
+            if (any) {
+                snap.vramUsedBytes = sizeBytes >= freeBytes ? sizeBytes - freeBytes : 0;
+                snap.vramBudgetBytes = sizeBytes;
+                if (snap.vramTotalBytes == 0) snap.vramTotalBytes = sizeBytes;
+            }
+        }
+
+        if (!gpuPci.empty()) {
+            std::map<std::string, std::map<std::string, EngineCounters>> engines;
+            if (ReadEngines(engines)) {
+                if (hasEnginePrev) {
+                    // Per engine class: busy cycles across clients over the
+                    // elapsed GPU timestamp cycles; report the busiest class.
+                    std::map<std::string, std::pair<uint64_t, uint64_t>> perClass;
+                    for (const auto& [client, counters] : engines) {
+                        const auto previous = prevEngines.find(client);
+                        if (previous == prevEngines.end()) continue;
+                        for (const auto& [engine, now] : counters) {
+                            const auto before = previous->second.find(engine);
+                            if (before == previous->second.end()) continue;
+                            if (now.cycles < before->second.cycles || now.totalCycles <= before->second.totalCycles) continue;
+                            auto& slot = perClass[engine];
+                            slot.first += now.cycles - before->second.cycles;
+                            slot.second = std::max(slot.second, now.totalCycles - before->second.totalCycles);
+                        }
+                    }
+                    double load = 0.0;
+                    for (const auto& [engine, value] : perClass) {
+                        if (value.second == 0) continue;
+                        load = std::max(load, 100.0 * static_cast<double>(value.first) / static_cast<double>(value.second));
+                    }
+                    snap.gpuLoadPct = std::clamp(load, 0.0, 100.0);
+                }
+                prevEngines = std::move(engines);
+                hasEnginePrev = true;
+            }
+        }
+
+        uint64_t sectorsRead = 0, sectorsWritten = 0;
+        if (ReadDisk(sectorsRead, sectorsWritten)) {
+            const auto now = SteadyClock::now();
+            if (hasDiskPrev) {
+                const double seconds = std::chrono::duration<double>(now - prevDiskTime).count();
+                if (seconds > 0.05) {
+                    constexpr double kSectorBytes = 512.0;
+                    const double mib = 1024.0 * 1024.0;
+                    snap.diskReadMbS = std::max(0.0, static_cast<double>(sectorsRead - std::min(sectorsRead, prevSectorsRead)) * kSectorBytes / mib / seconds);
+                    snap.diskWriteMbS = std::max(0.0, static_cast<double>(sectorsWritten - std::min(sectorsWritten, prevSectorsWritten)) * kSectorBytes / mib / seconds);
+                }
+            }
+            prevSectorsRead = sectorsRead;
+            prevSectorsWritten = sectorsWritten;
+            prevDiskTime = now;
+            hasDiskPrev = true;
+        }
+        return snap;
+    }
+};
+
+SystemTelemetrySampler::SystemTelemetrySampler() : impl_(new Impl()) {}
+SystemTelemetrySampler::~SystemTelemetrySampler() { delete impl_; }
+
+HardwareSnapshot SystemTelemetrySampler::Sample() {
+    return impl_ ? impl_->Sample() : HardwareSnapshot{};
+}
+
+} // namespace aila::server
+
+#endif // _WIN32

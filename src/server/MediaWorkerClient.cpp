@@ -1,6 +1,11 @@
 #include "server/MediaWorkerClient.hpp"
 
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <cstdlib>
+#include <unistd.h>
+#endif
 #include <simdjson.h>
 
 #include <algorithm>
@@ -105,6 +110,16 @@ class ScopedTempFile final {
 public:
     explicit ScopedTempFile(std::string_view ext) {
         static std::atomic<uint64_t> counter{1};
+#ifndef _WIN32
+        std::error_code tempError;
+        const auto tempDir = std::filesystem::temp_directory_path(tempError);
+        if (tempError) {
+            throw MediaWorkerError(500, "temp_file_failed", "temp_directory_path failed");
+        }
+        const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
+        const long pid = static_cast<long>(::getpid());
+        path_ = tempDir / (L"aila_media_" + std::to_wstring(pid) + L"_" + std::to_wstring(id) + SanitizeExtensionW(ext));
+#else
         wchar_t tempDir[MAX_PATH + 1]{};
         const DWORD len = GetTempPathW(MAX_PATH + 1, tempDir);
         if (len == 0 || len > MAX_PATH) {
@@ -114,11 +129,17 @@ public:
         const DWORD pid = GetCurrentProcessId();
         path_ = std::filesystem::path(tempDir) /
                 (L"aila_media_" + std::to_wstring(pid) + L"_" + std::to_wstring(id) + SanitizeExtensionW(ext));
+#endif
     }
 
     ~ScopedTempFile() noexcept {
         if (!path_.empty()) {
+#ifdef _WIN32
             DeleteFileW(path_.c_str());
+#else
+            std::error_code ignored;
+            std::filesystem::remove(path_, ignored);
+#endif
         }
     }
 
@@ -470,6 +491,22 @@ void MediaWorkerClient::Start(int initialLogLevel) {
         logger_.Log(ClampWorkerLogLevel(level), logSource_, message);
     });
 
+#ifndef _WIN32
+    std::optional<std::string> savedWarmup;
+    if (modality_ == "tts") {
+        if (const char* previous = std::getenv("AILA_INIT_WARMUP")) savedWarmup = std::string(previous);
+        ::setenv("AILA_INIT_WARMUP", "0", 1);
+    }
+    struct WarmupRestore {
+        bool active = false;
+        std::optional<std::string> prev;
+        ~WarmupRestore() {
+            if (!active) return;
+            if (prev) ::setenv("AILA_INIT_WARMUP", prev->c_str(), 1);
+            else ::unsetenv("AILA_INIT_WARMUP");
+        }
+    } warmupRestore{modality_ == "tts", std::move(savedWarmup)};
+#else
     std::optional<std::wstring> savedWarmup;
     if (modality_ == "tts") {
         wchar_t buf[64]{};
@@ -488,6 +525,7 @@ void MediaWorkerClient::Start(int initialLogLevel) {
             else SetEnvironmentVariableW(L"AILA_INIT_WARMUP", nullptr);
         }
     } warmupRestore{modality_ == "tts", std::move(savedWarmup)};
+#endif
 
     const auto runtimeDir = workerExecutable_.parent_path();
     worker_.start(

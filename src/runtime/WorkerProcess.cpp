@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 namespace aila::runtime {
 
 bool detail::worker_file_attributes_are_safe(DWORD attributes) noexcept {
@@ -1448,7 +1449,7 @@ bool WorkerProcess::healthy() const {
     return impl_->is_active();
 }
 
-std::optional<DWORD> WorkerProcess::exit_code() const {
+std::optional<WorkerExitCode> WorkerProcess::exit_code() const {
     return impl_->query_exit_code();
 }
 
@@ -1458,3 +1459,41 @@ std::string WorkerProcess::last_error() const {
 }
 
 } // namespace aila::runtime
+#else // POSIX
+
+#include <stdexcept>
+
+namespace aila::runtime {
+
+// The legacy v1 whole-request Worker protocol (used by the media Workers:
+// diffusion, ASR, alignment, TTS, YOLO) has no POSIX transport. The LLM uses
+// the v2 InferenceClient transport instead.
+struct WorkerProcess::Impl {
+    std::string error = "The v1 media Worker protocol is not available on this platform";
+};
+
+namespace {
+[[noreturn]] void unsupported() {
+    throw std::runtime_error("The v1 media Worker protocol is not available on this platform");
+}
+} // namespace
+
+WorkerProcess::WorkerProcess() : impl_(std::make_unique<Impl>()) {}
+WorkerProcess::~WorkerProcess() noexcept = default;
+void WorkerProcess::start(const std::filesystem::path&, const std::filesystem::path&,
+                          const ExpectedHandshake&, std::chrono::milliseconds) { unsupported(); }
+ipc::Frame WorkerProcess::request(const ipc::Frame&, std::chrono::milliseconds) { unsupported(); }
+ipc::Frame WorkerProcess::request_stream(const ipc::Frame&, const StreamEventCallback&,
+                                         std::chrono::milliseconds, std::function<bool()>,
+                                         std::chrono::milliseconds, std::function<void()>) { unsupported(); }
+bool WorkerProcess::cancel(uint64_t, std::chrono::milliseconds) { return false; }
+std::vector<ipc::Frame> WorkerProcess::take_events() { return {}; }
+void WorkerProcess::set_log_handler(LogHandler) {}
+void WorkerProcess::shutdown(std::chrono::milliseconds) {}
+bool WorkerProcess::healthy() const { return false; }
+std::optional<WorkerExitCode> WorkerProcess::exit_code() const { return std::nullopt; }
+std::string WorkerProcess::last_error() const { return impl_->error; }
+
+} // namespace aila::runtime
+
+#endif // _WIN32

@@ -9,11 +9,18 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#endif
+
 namespace aila::ipc {
 namespace {
 
 constexpr size_t kFramePrefixBytes = 8;
 
+#ifdef _WIN32
 bool is_end_of_pipe_error(DWORD error_code) {
     return error_code == ERROR_BROKEN_PIPE || error_code == ERROR_HANDLE_EOF;
 }
@@ -88,6 +95,20 @@ std::string format_win32_error(const char* operation, DWORD error_code) {
     }
     return error;
 }
+#else
+thread_local volatile sig_atomic_t tls_pipe_cancelled = 0;
+
+void pipe_cancel_handler(int) { tls_pipe_cancelled = 1; }
+
+std::string format_errno(const char* operation, int error_code) {
+    std::string error = operation;
+    error += " failed with errno ";
+    error += std::to_string(error_code);
+    error += ": ";
+    error += std::strerror(error_code);
+    return error;
+}
+#endif
 
 bool validate_lengths(
     uint32_t header_bytes,
@@ -119,6 +140,7 @@ bool validate_lengths(
 
 } // namespace
 
+#ifdef _WIN32
 bool write_all(HANDLE handle, const void* data, size_t size, std::string& error) {
     error.clear();
     if (size != 0 && data == nullptr) {
@@ -185,7 +207,77 @@ bool read_exact(HANDLE handle, void* data, size_t size, std::string& error) {
     return true;
 }
 
-bool write_frame(HANDLE handle, const Frame& frame, std::string& error) {
+#else
+int pipe_cancel_signal() noexcept { return SIGRTMIN + 2; }
+
+void install_pipe_cancel_handler() {
+    struct sigaction action {};
+    action.sa_handler = pipe_cancel_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0; // no SA_RESTART: interrupt blocking read/write
+    sigaction(pipe_cancel_signal(), &action, nullptr);
+}
+
+bool pipe_io_cancelled() noexcept { return tls_pipe_cancelled != 0; }
+
+bool write_all(PipeHandle handle, const void* data, size_t size, std::string& error) {
+    error.clear();
+    if (size != 0 && data == nullptr) {
+        error = "write_all received a null buffer";
+        return false;
+    }
+    const auto* bytes = static_cast<const std::byte*>(data);
+    size_t offset = 0;
+    while (offset < size) {
+        if (tls_pipe_cancelled) {
+            error = "write cancelled";
+            return false;
+        }
+        const ssize_t written = ::write(handle, bytes + offset, size - offset);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            error = format_errno("write", errno);
+            return false;
+        }
+        if (written == 0) {
+            error = "write succeeded without writing data";
+            return false;
+        }
+        offset += static_cast<size_t>(written);
+    }
+    return true;
+}
+
+bool read_exact(PipeHandle handle, void* data, size_t size, std::string& error) {
+    error.clear();
+    if (size != 0 && data == nullptr) {
+        error = "read_exact received a null buffer";
+        return false;
+    }
+    auto* bytes = static_cast<std::byte*>(data);
+    size_t offset = 0;
+    while (offset < size) {
+        if (tls_pipe_cancelled) {
+            error = "read cancelled";
+            return false;
+        }
+        const ssize_t received = ::read(handle, bytes + offset, size - offset);
+        if (received < 0) {
+            if (errno == EINTR) continue;
+            error = format_errno("read", errno);
+            return false;
+        }
+        if (received == 0) {
+            error = "read failed: unexpected end of pipe";
+            return false;
+        }
+        offset += static_cast<size_t>(received);
+    }
+    return true;
+}
+#endif
+
+bool write_frame(PipeHandle handle, const Frame& frame, std::string& error) {
     error.clear();
     const std::vector<std::byte> encoded = encode_frame(frame);
     if (encoded.empty()) {
@@ -195,7 +287,7 @@ bool write_frame(HANDLE handle, const Frame& frame, std::string& error) {
     return write_all(handle, encoded.data(), encoded.size(), error);
 }
 
-bool read_frame(HANDLE handle, Frame& frame, std::string& error) {
+bool read_frame(PipeHandle handle, Frame& frame, std::string& error) {
     error.clear();
 
     std::array<std::byte, kFramePrefixBytes> prefix{};

@@ -7,7 +7,27 @@
 #include "server/ServerLog.hpp"
 #include "utils/ModelSpec.hpp"
 
+#ifdef _WIN32
 #include <Windows.h>
+#define AILA_WORKER_FILE_NAME L"AilaWorker.exe"
+#define AILA_WORKER_TEXT "AilaWorker.exe"
+#define AILA_SERVER_TEXT "AilaServer.exe"
+#define AILA_SPLIT_WORKER_TEXT "aila_runtime\\AilaWorker.exe"
+#else
+#include <cstdio>
+#include <unistd.h>
+extern char** environ;
+#define AILA_WORKER_FILE_NAME "AilaWorker"
+#define AILA_WORKER_TEXT "AilaWorker"
+#define AILA_SERVER_TEXT "AilaServer"
+#define AILA_SPLIT_WORKER_TEXT "aila_runtime/AilaWorker"
+namespace {
+// Windows CRT semantics: an empty value removes the variable.
+inline int _putenv_s(const char* name, const char* value) {
+    return (value == nullptr || *value == '\0') ? ::unsetenv(name) : ::setenv(name, value, 1);
+}
+} // namespace
+#endif
 #include <json/json.h>
 #include <simdjson.h>
 
@@ -190,6 +210,11 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
 }
 
 std::filesystem::path CurrentServerExecutablePath() {
+#ifndef _WIN32
+    std::error_code error;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::path{} : path.lexically_normal();
+#else
     std::vector<wchar_t> buffer(MAX_PATH);
     for (;;) {
         const DWORD copied = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -204,6 +229,7 @@ std::filesystem::path CurrentServerExecutablePath() {
         }
         buffer.resize(buffer.size() * 2);
     }
+#endif
 }
 
 std::filesystem::path DefaultConfigPath() {
@@ -944,7 +970,7 @@ void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentSer
     if (!parent.empty()) {
         std::filesystem::create_directories(parent);
     }
-    const auto tempPath = std::filesystem::path(path.native() + L".tmp");
+    const auto tempPath = std::filesystem::path(path.native() + std::filesystem::path(".tmp").native());
     {
         std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
         if (!file) {
@@ -961,12 +987,21 @@ void SaveConfigFileAtomic(const std::filesystem::path& path, const PersistentSer
             throw std::runtime_error("Failed writing temporary config file: " + tempPath.u8string());
         }
     }
+#ifndef _WIN32
+    if (std::rename(tempPath.c_str(), path.c_str()) != 0) {
+        const int err = errno;
+        std::error_code ec;
+        std::filesystem::remove(tempPath, ec);
+        throw std::runtime_error("Failed replacing config file (errno " + std::to_string(err) + ")");
+    }
+#else
     if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD err = GetLastError();
         std::error_code ec;
         std::filesystem::remove(tempPath, ec);
         throw std::runtime_error("Failed replacing config file (Win32 error " + std::to_string(err) + ")");
     }
+#endif
 }
 
 Json::Value ToJson(const ImmediateConfig& config) {
@@ -1182,12 +1217,12 @@ std::filesystem::path DefaultWorkerExecutable() {
         return {};
     }
     const auto exeDir = exePath.parent_path();
-    const auto splitWorker = (exeDir / L"aila_runtime" / L"AilaWorker.exe").lexically_normal();
+    const auto splitWorker = (exeDir / L"aila_runtime" / AILA_WORKER_FILE_NAME).lexically_normal();
     std::error_code ec;
     if (std::filesystem::is_regular_file(splitWorker, ec)) {
         return splitWorker;
     }
-    const auto siblingWorker = (exeDir / L"AilaWorker.exe").lexically_normal();
+    const auto siblingWorker = (exeDir / AILA_WORKER_FILE_NAME).lexically_normal();
     if (std::filesystem::is_regular_file(siblingWorker, ec)) {
         return siblingWorker;
     }
@@ -1236,9 +1271,9 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--model", {}, CliArgKind::Required, "--model PATH",
      "LLM (or single-modality) model directory"},
     {"--worker", {}, CliArgKind::Required, "--worker PATH",
-     "Path to AilaWorker.exe (default: aila_runtime\\AilaWorker.exe or sibling AilaWorker.exe)"},
+     "Path to " AILA_WORKER_TEXT " (default: " AILA_SPLIT_WORKER_TEXT " or sibling " AILA_WORKER_TEXT ")"},
     {"--config", {}, CliArgKind::Required, "--config PATH",
-     "Persistent JSON config file (default: aila-server.json beside AilaServer.exe)"},
+     "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
      "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
@@ -1351,6 +1386,7 @@ std::string NormalizeSavedPathField(bool presentInFile, const std::string& fileV
     return fileValue;
 }
 
+#ifdef _WIN32
 std::wstring QuoteWin32CommandLineArg(const std::wstring& arg) {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
         return arg;
@@ -1378,6 +1414,7 @@ std::wstring QuoteWin32CommandLineArg(const std::wstring& arg) {
     out.push_back(L'"');
     return out;
 }
+#endif
 
 } // namespace
 
@@ -1489,7 +1526,7 @@ ModelSamplingDefaults ResolveModelSamplingDefaults(const std::filesystem::path& 
 
 std::string ServerCliUsage() {
     std::string out =
-        "AilaServer --model <model_dir> [--worker <AilaWorker.exe>] [options]\n"
+        "AilaServer --model <model_dir> [--worker <" AILA_WORKER_TEXT ">] [options]\n"
         "  Value flags accept \"--<option> value\" and \"--<option>=value\"; multimodal-only mode uses --asr-model/--align-model/--tts-model/--yolo-model.\n";
     constexpr size_t kLabelWidth = 28;
     for (const auto& def : kCliOptions) {
@@ -1924,7 +1961,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (options.workerExecutable.empty()) {
         throw std::invalid_argument(
-            "--worker is required (auto-lookup checked aila_runtime\\AilaWorker.exe and AilaWorker.exe beside AilaServer.exe)");
+            "--worker is required (auto-lookup checked " AILA_SPLIT_WORKER_TEXT " and " AILA_WORKER_TEXT " beside " AILA_SERVER_TEXT ")");
     }
 
     options.backend = options.configuredBackend;
@@ -2189,6 +2226,7 @@ std::string BuildBrowserLaunchUrl(std::string_view host, uint16_t port) {
     return "http://" + connectHost + ":" + std::to_string(port) + "/";
 }
 
+#ifdef _WIN32
 std::wstring BuildRestartCommandLine(const std::filesystem::path& exePath,
                                      const std::filesystem::path& workerExecutable,
                                      const std::filesystem::path& configFile,
@@ -2224,5 +2262,32 @@ std::vector<wchar_t> CaptureEnvironmentBlock() {
     FreeEnvironmentStringsW(raw);
     return block;
 }
+
+#else
+std::vector<std::string> BuildRestartArguments(const std::filesystem::path& exePath,
+                                               const std::filesystem::path& workerExecutable,
+                                               const std::filesystem::path& configFile,
+                                               const std::filesystem::path& shutdownFile,
+                                               const std::filesystem::path& reportFile) {
+    std::vector<std::string> args{exePath.string(), "--worker", workerExecutable.string(),
+                                  "--config", configFile.string()};
+    if (!shutdownFile.empty()) {
+        args.push_back("--shutdown-file");
+        args.push_back(shutdownFile.string());
+    }
+    if (!reportFile.empty()) {
+        args.push_back("--report");
+        args.push_back(reportFile.string());
+    }
+    return args;
+}
+
+std::vector<std::string> CaptureEnvironmentBlock() {
+    std::vector<std::string> block;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) block.emplace_back(*entry);
+    return block;
+}
+
+#endif
 
 } // namespace aila::server

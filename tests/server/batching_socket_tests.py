@@ -67,7 +67,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.server, args.worker, args.output = args.server.resolve(), args.worker.resolve(), args.output.resolve()
-    check(args.worker.name.lower() == "ailafakeinferenceworker.exe", "This fixture must never start a GPU Worker")
+    check(args.worker.name.lower() in ("ailafakeinferenceworker.exe", "ailafakeinferenceworker"), "This fixture must never start a GPU Worker")
     args.mode, args.backend, args.model_id, args.model = "fake", "qwen3_nf4", "qwen3", None
     args.startup_timeout, args.shutdown_timeout, args.context = 20, 10, 512
     args.output.mkdir(parents=True, exist_ok=False)

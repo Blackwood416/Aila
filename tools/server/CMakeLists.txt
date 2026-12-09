@@ -5,14 +5,18 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "Server CRT linkage")
 project(AilaServer LANGUAGES CXX)
 
-if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    message(FATAL_ERROR "AilaServer requires ordinary Windows MSVC (cl.exe).")
+if(WIN32)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        message(FATAL_ERROR "AilaServer requires ordinary Windows MSVC (cl.exe).")
+    endif()
+    if(NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDLL")
+        message(FATAL_ERROR "The pinned server dependencies require /MD.")
+    endif()
+elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "AilaServer supports Windows (MSVC) and Linux (GCC/Clang).")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "AilaServer requires the x64 MSVC toolchain.")
-endif()
-if(NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDLL")
-    message(FATAL_ERROR "The pinned server dependencies require /MD.")
+    message(FATAL_ERROR "AilaServer requires a 64-bit toolchain.")
 endif()
 
 function(aila_detect_msvc_include_prefix)
@@ -53,7 +57,7 @@ function(aila_detect_msvc_include_prefix)
     message(STATUS "MSVC /showIncludes raw prefix SHA256: ${probe_hash}")
 endfunction()
 
-if(CMAKE_GENERATOR MATCHES "^Ninja")
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
     aila_detect_msvc_include_prefix()
 endif()
 
@@ -90,6 +94,7 @@ if(NOT AILA_WORKER_COMMIT_LENGTH EQUAL 40)
 endif()
 
 set(AILA_FAKE_WORKER_PATH "" CACHE FILEPATH "External AilaFakeInferenceWorker.exe for pipe tests")
+if(WIN32)
 if(NOT IS_ABSOLUTE "${AILA_FAKE_WORKER_PATH}" OR
    NOT EXISTS "${AILA_FAKE_WORKER_PATH}" OR IS_DIRECTORY "${AILA_FAKE_WORKER_PATH}")
     message(FATAL_ERROR "AILA_FAKE_WORKER_PATH must name an existing absolute Worker executable.")
@@ -98,7 +103,17 @@ if(AILA_FAKE_WORKER_PATH MATCHES "[\";\r\n]")
     message(FATAL_ERROR "AILA_FAKE_WORKER_PATH cannot contain quotes, semicolons or line breaks.")
 endif()
 file(TO_CMAKE_PATH "${AILA_FAKE_WORKER_PATH}" AILA_FAKE_WORKER_PATH)
+endif()
 find_package(Threads REQUIRED)
+if(NOT WIN32)
+    # Linux: system JsonCpp/zlib/libuuid, pinned and patched Drogon/Trantor
+    # from tools/server/dependencies-linux.sh.
+    find_package(Trantor 1.5.24 EXACT CONFIG REQUIRED)
+    find_package(Drogon 1.9.11 EXACT CONFIG REQUIRED)
+    add_library(AilaServerJsonCpp INTERFACE)
+    target_link_libraries(AilaServerJsonCpp INTERFACE Jsoncpp_lib)
+    add_library(JsonCpp::JsonCpp ALIAS AilaServerJsonCpp)
+else()
 find_package(jsoncpp 1.9.6 EXACT CONFIG REQUIRED)
 find_package(ZLIB 1.3.1 EXACT REQUIRED)
 find_package(Trantor 1.5.24 EXACT CONFIG REQUIRED)
@@ -121,11 +136,16 @@ foreach(dependency IN ITEMS jsoncpp_static Trantor::Trantor Drogon::Drogon)
         message(FATAL_ERROR "The server requires static ${dependency} with the /MD runtime.")
     endif()
 endforeach()
+endif()
 
 add_library(AilaServerBuildOptions INTERFACE)
 target_compile_features(AilaServerBuildOptions INTERFACE cxx_std_17)
+if(MSVC)
 target_compile_definitions(AilaServerBuildOptions INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaServerBuildOptions INTERFACE /W4 /utf-8 /EHsc /fp:precise /bigobj)
+else()
+target_compile_options(AilaServerBuildOptions INTERFACE -Wall -Wextra -fno-fast-math)
+endif()
 if(DEFINED AILA_SERVER_MSVC_DEPS_PREFIX_SHA256)
     # Ninja does not include msvc_deps_prefix in its command hash. Changing a
     # bad prefix alone leaves existing zero-dependency objects "up to date".
@@ -222,10 +242,13 @@ target_compile_definitions(AilaServer PRIVATE AILA_WORKER_BUILD_ID="${AILA_WORKE
 target_link_libraries(AilaServer PRIVATE AilaServerCore)
 
 enable_testing()
+if(WIN32)
+# Exercises the pinned Windows Trantor poller.
 add_executable(AilaServerChannelTests "${AILA_REPO_ROOT}/tests/server/ChannelTests.cpp")
 target_link_libraries(AilaServerChannelTests PRIVATE AilaServerBuildOptions Trantor::Trantor)
 add_test(NAME AilaServerChannelTests COMMAND AilaServerChannelTests)
 set_tests_properties(AilaServerChannelTests PROPERTIES LABELS "cpu;server;transport" TIMEOUT 30)
+endif()
 
 add_executable(AilaServerChatTests "${AILA_REPO_ROOT}/tests/server/ChatCodecTests.cpp")
 target_link_libraries(AilaServerChatTests PRIVATE AilaServerChat)
@@ -237,6 +260,7 @@ target_link_libraries(AilaServerClientTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerClientTests COMMAND AilaServerClientTests)
 set_tests_properties(AilaServerClientTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
 
+if(WIN32)
 add_executable(AilaServerPipeTests "${AILA_REPO_ROOT}/tests/runtime/InferencePipeTests.cpp")
 target_compile_definitions(AilaServerPipeTests PRIVATE
     AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}"
@@ -244,11 +268,27 @@ target_compile_definitions(AilaServerPipeTests PRIVATE
 target_link_libraries(AilaServerPipeTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerPipeTests COMMAND AilaServerPipeTests)
 set_tests_properties(AilaServerPipeTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
+endif()
 
 add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.cpp")
 target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
 add_test(NAME AilaServerV4Tests COMMAND AilaServerV4Tests)
 set_tests_properties(AilaServerV4Tests PROPERTIES LABELS "cpu;server;v4" TIMEOUT 30)
+
+if(NOT WIN32)
+    # Host-only fake inference Worker: exercises the POSIX pipe transport and
+    # the whole HTTP stack without a GPU. Its identity matches the real Worker.
+    add_executable(AilaFakeInferenceWorker
+        "${AILA_REPO_ROOT}/tests/runtime/FakeInferenceWorkerMain.cpp"
+        "${AILA_REPO_ROOT}/src/worker/InferenceWorkerMain.cpp"
+        "${AILA_REPO_ROOT}/src/worker/InferenceWorker.cpp"
+        "${AILA_REPO_ROOT}/src/core/ExecutionTrace.cpp"
+        "${AILA_REPO_ROOT}/src/inference/Session.cpp"
+        "${AILA_REPO_ROOT}/src/inference/Request.cpp"
+        "${AILA_REPO_ROOT}/src/inference/Scheduler.cpp")
+    target_compile_definitions(AilaFakeInferenceWorker PRIVATE AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
+    target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaServerChat)
+endif()
 
 message(STATUS "AilaServer external Worker identity: ${AILA_WORKER_BUILD_ID}")
 message(STATUS "AilaServer fake Worker: ${AILA_FAKE_WORKER_PATH}")
