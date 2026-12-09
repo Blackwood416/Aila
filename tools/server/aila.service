@@ -1,24 +1,20 @@
 [Unit]
-# Copy this file to ~/.config/systemd/user/aila.service and edit the paths.
-Description=Aila native HTTP/SSE inference server
-Documentation=https://github.com/Blackwood416/Aila
+Description=Aila Qwen4 on the Arc A770 (native AilaServer, 128K context, local chat API + WebUI)
+Conflicts=inkling.service
+After=inkling.service
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
 Type=exec
-# Set ONEAPI_DEVICE_SELECTOR when the host has more than one GPU (check sycl-ls).
-#Environment=ONEAPI_DEVICE_SELECTOR=level_zero:1
-ExecStart=%h/Projects/Aila/build-server/AilaServer \
-    --model %h/models/Qwen4-35B-A3B-BNB-NF4 \
-    --worker %h/Projects/Aila/build-dg2/AilaWorker \
-    --model-id aila-qwen4 --port 8081 --context 131072 --mtp
+WorkingDirectory=%h/Projects/Qwen4
+Environment=AILA_SERVER_EXIT_ON_WORKER_FAULT=1
+ExecStart=%h/Projects/Qwen4/run-aila.sh --serve --port 8081 --context 131072 --mtp --cpu-threads 5
 # The socket binds before model loading finishes; /v1/models returns 503
 # until the model is ready. Wait for a successful HTTP reply.
 ExecStartPost=/usr/bin/curl --noproxy * --fail --silent --output /dev/null --retry 90 --retry-all-errors --retry-delay 2 --max-time 10 http://127.0.0.1:8081/v1/models
 TimeoutStartSec=300
-# Send SIGTERM only to AilaServer so it can drain requests and shut down
-# AilaWorker cleanly over IPC before systemd kills any remaining processes.
+# SIGTERM drains active requests and shuts the Worker down through the protocol.
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=60

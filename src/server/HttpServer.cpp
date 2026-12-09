@@ -533,6 +533,20 @@ public:
         visionTokenCountOrder.clear();
     }
 
+    // A faulted or closed LLM domain cannot recover in-process: every later
+    // request is rejected with 503. Report it so a supervisor-managed server
+    // can exit non-zero and restart cleanly when opted in.
+    bool LlmDomainDead() const {
+        std::shared_ptr<host::InferenceClient> snapClient;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            snapClient = client;
+        }
+        if (!snapClient) return false;
+        const auto status = snapClient->Snapshot().status;
+        return status == wire::DomainStatus::Faulted || status == wire::DomainStatus::Closed;
+    }
+
     void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
         std::lock_guard<std::mutex> lock(mutex);
         diffusionWorker = std::move(worker);
@@ -3823,6 +3837,10 @@ int RunHttpServer(const ServerOptions& options,
     std::condition_variable initSyncCv;
     bool loopStarted = false;
     std::exception_ptr initException;
+    std::atomic<bool> workerFaultExit{false};
+    const auto exitOnFaultEnv = ReadProcessEnvUtf8("AILA_SERVER_EXIT_ON_WORKER_FAULT");
+    const bool exitOnWorkerFault = exitOnFaultEnv &&
+        (*exitOnFaultEnv == "1" || *exitOnFaultEnv == "true" || *exitOnFaultEnv == "TRUE");
     std::atomic<bool> appEnded{false}, shutdownSucceeded{false};
 
     app.registerBeginningAdvice([service, &initSyncMutex, &initSyncCv, &loopStarted] {
@@ -4064,10 +4082,29 @@ int RunHttpServer(const ServerOptions& options,
         });
 
         shutdownThread = std::thread([&] {
+            auto lastFaultCheck = Clock::now();
+            int consecutiveDeadPolls = 0;
             while (!stopRequested.load() && !appEnded.load()) {
                 if (!options.shutdownFile.empty()) {
                     std::error_code error;
                     if (std::filesystem::exists(options.shutdownFile, error)) stopRequested.store(true);
+                }
+                if (exitOnWorkerFault) {
+                    const auto now = Clock::now();
+                    if (now - lastFaultCheck >= 500ms) {
+                        lastFaultCheck = now;
+                        if (service->ready.load() && !service->stopping.load() && service->LlmDomainDead()) {
+                            // Wait two polls (~0.5-1.0 s) so any in-flight error response flushes cleanly.
+                            if (++consecutiveDeadPolls >= 2) {
+                                DefaultServerLog().Error("worker:llm",
+                                    "LLM worker domain is faulted or closed; exiting for supervisor restart");
+                                workerFaultExit.store(true);
+                                stopRequested.store(true);
+                            }
+                        } else {
+                            consecutiveDeadPolls = 0;
+                        }
+                    }
                 }
                 std::this_thread::sleep_for(25ms);
             }
@@ -4123,6 +4160,9 @@ int RunHttpServer(const ServerOptions& options,
     std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
     if (restartRequested) {
         *restartRequested = service->restartRequested.load();
+    }
+    if (workerFaultExit.load() && !service->restartRequested.load()) {
+        return 3;
     }
     return shutdownSucceeded.load() ? 0 : 2;
 }

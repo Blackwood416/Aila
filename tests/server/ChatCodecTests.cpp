@@ -1388,6 +1388,32 @@ void ToolHistoryValidation(const Fixture& fixture) {
     auto prepared = fixture.Prepare(body);
     Expect(prepared.chatRequest.messages[1].tool_calls.size() == 2 &&
         prepared.chatRequest.messages[2].tool_call_id == "call_b", "Tool history correlation was lost");
+    // Reusing one call id across separate assistant turns is valid and binds
+    // each tool result to that turn's function name.
+    {
+        auto repeatedBody = ToolRequest();
+        const std::array<const char*, 2> turnNames{"weather", "calc"};
+        for (const char* name : turnNames) {
+            Json::Value assistant(Json::objectValue);
+            assistant["role"] = "assistant";
+            assistant["content"] = Json::nullValue;
+            assistant["tool_calls"].append(HistoryCall("call_0", name));
+            repeatedBody["messages"].append(assistant);
+            Json::Value toolResult(Json::objectValue);
+            toolResult["role"] = "tool";
+            toolResult["name"] = name;
+            toolResult["content"] = "ok";
+            toolResult["tool_call_id"] = "call_0";
+            repeatedBody["messages"].append(toolResult);
+        }
+        auto repeated = fixture.Prepare(repeatedBody);
+        Expect(repeated.chatRequest.messages.size() == 5 &&
+            repeated.chatRequest.messages[2].tool_call_id == "call_0" &&
+            repeated.chatRequest.messages[4].tool_call_id == "call_0",
+            "Repeated tool call ids across turns should correlate in order");
+        repeatedBody["messages"][4]["name"] = "weather";
+        ExpectError([&] { fixture.Prepare(repeatedBody); }, 400, "invalid_parameter", "messages[4].name");
+    }
     body["messages"][1].removeMember("content");
     fixture.Prepare(body);
     body["tools"] = Json::arrayValue;
@@ -1422,8 +1448,10 @@ void ToolHistoryValidation(const Fixture& fixture) {
         ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, bigSettings); },
                     400, "invalid_parameter", "messages[1].tool_calls[0].function.arguments");
     }
+    // Re-appending the assistant message is rejected because its calls have no
+    // results, not because the (now repeated) ids are duplicated.
     body = ToolHistory(); body["messages"].append(body["messages"][1]);
-    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "messages[4].tool_calls[0].id");
+    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "messages");
 }
 
 void ToolTemplates(const Fixture& fixture) {

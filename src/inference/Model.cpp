@@ -1184,8 +1184,59 @@ private:
                             slot.greedyResult.data_as<ops::GreedyResult>());
                         ops::GreedyResult selected{};
                         context.memcpy_d2h(&selected, slot.greedyResult.data(), sizeof(selected));
-                        if (selected.nonfinite || selected.index < 0 || selected.index >= VocabSize())
-                            throw std::runtime_error("Qwen4Exp returned nonfinite or invalid greedy logits");
+                        if (selected.nonfinite || selected.index < 0 || selected.index >= VocabSize()) {
+                            std::vector<uint16_t> rawBits(static_cast<size_t>(VocabSize()), 0);
+                            bool d2hOk = true;
+                            try {
+                                context.memcpy_d2h(rawBits.data(), logits.data(), rawBits.size() * sizeof(uint16_t));
+                            } catch (...) {
+                                d2hOk = false;
+                            }
+                            char diag[512];
+                            if (!d2hOk) {
+                                std::snprintf(diag, sizeof(diag),
+                                    "Qwen4Exp returned nonfinite or invalid greedy logits "
+                                    "(nonfinite=%u idx=%d val=%g margin=%g pos=%d vocab=%d d2h_failed=1)",
+                                    selected.nonfinite, selected.index, selected.value, ops::greedy_margin(selected),
+                                    cache ? cache->CurrentLength() : -1, VocabSize());
+                            } else {
+                                size_t nanCount = 0, posInfCount = 0, negInfCount = 0, finiteCount = 0;
+                                float minFinite = std::numeric_limits<float>::max();
+                                float maxFinite = std::numeric_limits<float>::lowest();
+                                std::string firstBad;
+                                for (size_t i = 0; i < rawBits.size(); ++i) {
+                                    const uint16_t b = rawBits[i];
+                                    if ((b & 0x7f80u) == 0x7f80u) {
+                                        if ((b & 0x007fu) != 0u) ++nanCount;
+                                        else if (b & 0x8000u) ++negInfCount;
+                                        else ++posInfCount;
+                                        if (nanCount + posInfCount + negInfCount <= 4) {
+                                            char buf[48];
+                                            std::snprintf(buf, sizeof(buf), "%s%zu:0x%04x",
+                                                          firstBad.empty() ? "" : ",", i, static_cast<unsigned>(b));
+                                            firstBad += buf;
+                                        }
+                                    } else {
+                                        ++finiteCount;
+                                        const uint32_t fbits = static_cast<uint32_t>(b) << 16;
+                                        float v = 0.0f;
+                                        std::memcpy(&v, &fbits, sizeof(v));
+                                        if (v < minFinite) minFinite = v;
+                                        if (v > maxFinite) maxFinite = v;
+                                    }
+                                }
+                                std::snprintf(diag, sizeof(diag),
+                                    "Qwen4Exp returned nonfinite or invalid greedy logits "
+                                    "(nonfinite=%u idx=%d val=%g margin=%g pos=%d vocab=%d nan=%zu +inf=%zu -inf=%zu finite=%zu min=%g max=%g bad=[%s])",
+                                    selected.nonfinite, selected.index, selected.value, ops::greedy_margin(selected),
+                                    cache ? cache->CurrentLength() : -1, VocabSize(),
+                                    nanCount, posInfCount, negInfCount, finiteCount,
+                                    finiteCount ? minFinite : 0.0f, finiteCount ? maxFinite : 0.0f,
+                                    firstBad.c_str());
+                            }
+                            AILA_LOG_ERROR("[Q4E NonfiniteLogits] %s", diag);
+                            throw std::runtime_error(diag);
+                        }
                         result.tokenId = selected.index;
                     }
                 } else {

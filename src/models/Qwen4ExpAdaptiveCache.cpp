@@ -687,6 +687,13 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
                                                     AdaptiveCacheConfig::kMaxStagingSlots));
     const size_t b_end = std::min(plans.size(), static_cast<size_t>(max_batch));
     if (direct_arena && staging_dev_[0] != nullptr) {
+        if (staging_read_[0]) {
+            try {
+                (void)staging_reader_[0].get_info<sycl::info::event::command_execution_status>();
+            } catch (...) {}
+            q.ext_oneapi_submit_barrier(std::vector<sycl::event>{staging_reader_[0]});
+            staging_read_[0] = false;
+        }
         swap_pending_plans_.assign(plans.begin(), plans.begin() + static_cast<std::ptrdiff_t>(b_end));
         swap_pending_arena_ = &arena;
         for (size_t i = 0; i < b_end; ++i) {
@@ -698,12 +705,7 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
             if (!source || !target) throw std::logic_error("Adaptive swap has no source/destination owner");
             uint8_t* stage_slot = staging_dev_[0] + i * geom_.slot_bytes;
             if (!arena.GetExpertPointer(p.layer, p.victim_expert)) {
-                if (i == 0 && staging_read_[0]) {
-                    q.memcpy(stage_slot, target, geom_.slot_bytes,
-                             std::vector<sycl::event>{staging_reader_[0]});
-                } else {
-                    q.memcpy(stage_slot, target, geom_.slot_bytes);
-                }
+                q.memcpy(stage_slot, target, geom_.slot_bytes);
                 q.memcpy(target, source, geom_.slot_bytes);
                 resident_ready_ = q.memcpy(source, stage_slot, geom_.slot_bytes);
             } else {
@@ -717,7 +719,6 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
             stats_.swap_bytes_transferred += geom_.slot_bytes;
             ++stats_.swaps_executed;
         }
-        staging_read_[0] = false;
         resident_ready_ = SyncSlotTableToDevice(q);
         resident_pending_ = true;
         swap_in_flight_ = true;
@@ -808,6 +809,13 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
     BumpResidentMappingGenerations();
     const int max_batch = std::max(1, config_.staging_slots_per_buffer);
     if (direct_arena && staging_dev_[0] != nullptr) {
+        if (staging_read_[0]) {
+            try {
+                (void)staging_reader_[0].get_info<sycl::info::event::command_execution_status>();
+            } catch (...) {}
+            q.ext_oneapi_submit_barrier(std::vector<sycl::event>{staging_reader_[0]});
+            staging_read_[0] = false;
+        }
         // Validate all plans and execute in batches up to staging_slots_per_buffer
         // with zero CPU std::memcpy and one wait per batch.
         for (size_t b0 = 0; b0 < plans.size(); b0 += static_cast<size_t>(max_batch)) {
@@ -821,12 +829,7 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
                 if (!source || !target) throw std::logic_error("Adaptive swap has no source/destination owner");
                 uint8_t* stage_slot = staging_dev_[0] + (i - b0) * geom_.slot_bytes;
                 if (!arena.GetExpertPointer(p.layer, p.victim_expert)) {
-                    if (i == b0 && staging_read_[0]) {
-                        q.memcpy(stage_slot, target, geom_.slot_bytes,
-                                 std::vector<sycl::event>{staging_reader_[0]});
-                    } else {
-                        q.memcpy(stage_slot, target, geom_.slot_bytes);
-                    }
+                    q.memcpy(stage_slot, target, geom_.slot_bytes);
                     q.memcpy(target, source, geom_.slot_bytes);
                     resident_ready_ = q.memcpy(source, stage_slot, geom_.slot_bytes);
                 } else {
@@ -840,7 +843,6 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
                 stats_.swap_bytes_transferred += geom_.slot_bytes;
                 ++stats_.swaps_executed;
             }
-            staging_read_[0] = false;
             resident_ready_.wait_and_throw();
             for (size_t i = b0; i < b_end; ++i) {
                 const auto& p = plans[i];
