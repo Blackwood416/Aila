@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <random>
 #include <vector>
 
 namespace aila {
@@ -46,6 +47,23 @@ struct DFlash2LoadOptions {
     DFlash2QuantMode quant_mode = DFlash2QuantMode::BF16;
     // Use compact BF16 absmax scales instead of F32 scales for NF4 weights.
     bool nf4_bf16_scales = true;
+};
+
+struct DFlash2DraftSamplingParams {
+    bool do_sample = false;
+    float inv_temperature = 1.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    const std::vector<int>* banned_tokens = nullptr;
+    std::mt19937* rng = nullptr;
+};
+
+struct DFlash2DraftDist {
+    int top_k = 0;
+    std::vector<int32_t> ids;     // [proposals * top_k]
+    std::vector<float> probs;     // [proposals * top_k]
+    std::vector<int> counts;      // [proposals]
+    std::vector<float> confidences; // [proposals] = q(chosen)
 };
 
 struct DFlash2LmHeadL0Desc {
@@ -106,6 +124,14 @@ public:
                              int start_pos,
                              int count);
 
+    // Native Level Zero fast path for small decode context appends (count in 1..4).
+    // Executes directly on actx.ze_compute_queue() with zero SYCL queue traffic.
+    bool TryAppendTargetContextL0(Context& ctx,
+                                  State& state,
+                                  const bf16* target_hidden_concat_dev,
+                                  int start_pos,
+                                  int count);
+
     // Run one parallel DFlash 2 block forward pass for `block_embeds_dev` [block_size, hidden_size] bf16
     // at logical positions [start_pos .. start_pos + block_size - 1], attending over state prefix [0..start_pos).
     // Returns a borrowed view [block_size, hidden_size] bf16 of final normed draft hidden states.
@@ -120,7 +146,10 @@ public:
                                 const bf16* pred_hidden_dev,
                                 const bf16* unary_logits_dev,
                                 int anchor_token_id,
-                                std::vector<int32_t>& out_tokens);
+                                std::vector<int32_t>& out_tokens,
+                                const DFlash2DraftSamplingParams* sample_params = nullptr,
+                                DFlash2DraftDist* out_dist = nullptr,
+                                std::vector<float>* out_margins = nullptr);
 
     // Direct entry point from precomputed Top-K candidates (for unit testing & InferRef alignment).
     void SelectTokensFromTopK(Context& ctx,
@@ -128,7 +157,10 @@ public:
                               const int32_t* cand_ids_dev,
                               const float* unary_vals_dev,
                               int anchor_token_id,
-                              std::vector<int32_t>& out_tokens);
+                              std::vector<int32_t>& out_tokens,
+                              const DFlash2DraftSamplingParams* sample_params = nullptr,
+                              DFlash2DraftDist* out_dist = nullptr,
+                              std::vector<float>* out_margins = nullptr);
 
     // Monolithic Level Zero fused Draft + LM Head + TopK + Selector fast path.
     // Returns true if executed on L0; false if caller should fall back to eager SYCL.
@@ -142,10 +174,13 @@ public:
                                 const DFlash2LmHeadL0Desc& lm_head,
                                 bf16* logits_dev,
                                 std::vector<int32_t>& out_tokens,
-                                std::vector<float>* out_margins = nullptr);
+                                std::vector<float>* out_margins = nullptr,
+                                const DFlash2DraftSamplingParams* sample_params = nullptr,
+                                DFlash2DraftDist* out_dist = nullptr);
 
-    // Wait for any pending SYCL AppendTargetContext barrier before issuing cross-queue L0 work.
+    // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
+    void WaitPendingL0ContextSync();
 
 private:
     struct Nf4LinearWeight {
@@ -238,6 +273,8 @@ private:
     Tensor selected_toks_dev_; // [B-1] s32
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
+    struct CtxL0Plan;
+    std::unique_ptr<CtxL0Plan> ctx_l0_plan_;
     sycl::event last_ctx_ev_{};
     bool has_pending_ctx_ev_ = false;
 };

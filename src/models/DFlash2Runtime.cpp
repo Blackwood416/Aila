@@ -4,6 +4,7 @@
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
 #include "../ops/GatedDeltaNetOps.hpp"
+#include "../ops/Ops.hpp"
 #include "../profile/Profiling.hpp"
 #include <algorithm>
 #include <chrono>
@@ -143,8 +144,58 @@ struct DFlash2Runtime::Q4L0CopyCapture {
 
 DFlash2Runtime::DFlash2Runtime() = default;
 
+struct DFlash2Runtime::Q4L0RollbackCache {
+    static constexpr int kMaxLin = 36;
+    aurex::Context* actx = nullptr;
+    ze_command_list_handle_t gdn_cl[3]{nullptr, nullptr, nullptr};
+    ze_command_list_handle_t ple_row_cl[9]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ze_command_list_handle_t signal_cl = nullptr;
+    std::unique_ptr<aurex::EventPool> events;
+    int* h_conv_heads = nullptr;
+    int* d_conv_heads = nullptr;
+    bool pending = false;
+
+    uint64_t session_id = 0;
+    uint64_t session_gen = 0;
+    const void* state_ckpt_ptr = nullptr;
+    const void* conv_ckpt_ptr = nullptr;
+    const void* ple_ckpt_ptr = nullptr;
+    const void* lin_in_ptr = nullptr;
+    const void* state_ptr0 = nullptr;
+    const void* ple_ptr = nullptr;
+    const void* dummy_out_ptr = nullptr;
+
+    void wait_pending() {
+        if (!pending) return;
+        if (events) (void)zeEventHostSynchronize(events->event(0), UINT64_MAX);
+        pending = false;
+    }
+
+    void destroy_cls() {
+        wait_pending();
+        if (actx) (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
+        for (int i = 0; i < 3; ++i) {
+            if (gdn_cl[i]) { (void)zeCommandListDestroy(gdn_cl[i]); gdn_cl[i] = nullptr; }
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (ple_row_cl[i]) { (void)zeCommandListDestroy(ple_row_cl[i]); ple_row_cl[i] = nullptr; }
+        }
+        if (signal_cl) { (void)zeCommandListDestroy(signal_cl); signal_cl = nullptr; }
+    }
+
+    ~Q4L0RollbackCache() {
+        destroy_cls();
+        events.reset();
+        if (actx) {
+            if (h_conv_heads) { (void)zeMemFree(actx->ze_context(), h_conv_heads); h_conv_heads = nullptr; }
+            if (d_conv_heads) { (void)zeMemFree(actx->ze_context(), d_conv_heads); d_conv_heads = nullptr; }
+        }
+    }
+};
+
 DFlash2Runtime::~DFlash2Runtime() {
     q4_l0_capture_.reset();
+    q4_l0_rollback_.reset();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
         if (q4_anchor_embed_host_) {
@@ -154,6 +205,18 @@ DFlash2Runtime::~DFlash2Runtime() {
         if (greedy_host_) {
             try { ctx_->free_host(greedy_host_); } catch (...) {}
             greedy_host_ = nullptr;
+        }
+        if (sample_ids_host_) {
+            try { ctx_->free_host(sample_ids_host_); } catch (...) {}
+            sample_ids_host_ = nullptr;
+        }
+        if (target_topk_ids_host_) {
+            try { ctx_->free_host(target_topk_ids_host_); } catch (...) {}
+            target_topk_ids_host_ = nullptr;
+        }
+        if (target_topk_probs_host_) {
+            try { ctx_->free_host(target_topk_probs_host_); } catch (...) {}
+            target_topk_probs_host_ = nullptr;
         }
     }
 }
@@ -176,6 +239,16 @@ void DFlash2Runtime::EnsureCommonBuffers(Context& ctx) {
     if (!greedy_host_) {
         greedy_host_ = static_cast<::ops::GreedyResult*>(
             ctx.alloc_host(4 * sizeof(::ops::GreedyResult)));
+    }
+    const int need_sample_rows = std::max(B, 4);
+    if (!sample_ids_host_ || sample_host_max_rows_ < need_sample_rows) {
+        if (sample_ids_host_) ctx.free_host(sample_ids_host_);
+        if (target_topk_ids_host_) ctx.free_host(target_topk_ids_host_);
+        if (target_topk_probs_host_) ctx.free_host(target_topk_probs_host_);
+        sample_host_max_rows_ = need_sample_rows;
+        sample_ids_host_ = static_cast<int32_t*>(ctx.alloc_host(static_cast<size_t>(need_sample_rows) * sizeof(int32_t)));
+        target_topk_ids_host_ = static_cast<int32_t*>(ctx.alloc_host(static_cast<size_t>(need_sample_rows) * 64u * sizeof(int32_t)));
+        target_topk_probs_host_ = static_cast<float*>(ctx.alloc_host(static_cast<size_t>(need_sample_rows) * 64u * sizeof(float)));
     }
     runtime_device_bytes_ = aux_capture_buf_.size_bytes() + block_ids_dev_.size_bytes() +
                             block_embeds_dev_.size_bytes() + draft_logits_dev_.size_bytes() +
@@ -410,7 +483,8 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
                                       Qwen35HybridBackend& target,
                                       Qwen35HybridBackend::Session& session,
                                       DFlash2DraftModel::State& state,
-                                      const std::vector<int32_t>& prompt_tokens) {
+                                      const std::vector<int32_t>& prompt_tokens,
+                                      const DFlash2DraftSamplingParams* sampling) {
     if (prompt_tokens.empty()) {
         throw std::invalid_argument("DFlash2Runtime::PrefillQwen35: empty prompt_tokens");
     }
@@ -460,19 +534,36 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
         draft_.WaitPendingContextSync();
     }
 
+    const int V = target.vocab_size();
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+    }
+    if (sampling && sampling->do_sample && sampling->rng) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        const float u0 = uniform(*sampling->rng);
+        aurex::sample_topk_topp_bf16(
+            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u0,
+            sample_ids_host_).wait_and_throw();
+        return sample_ids_host_[0];
+    }
     std::vector<int32_t> first_tok;
-    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, target.vocab_size(), first_tok);
+    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
     return first_tok[0];
 }
 
-DFlash2StepResult DFlash2Runtime::StepGreedyQwen35(
+DFlash2StepResult DFlash2Runtime::StepQwen35(
     Context& ctx,
     Qwen35HybridBackend& target,
     Qwen35HybridBackend::Session& session,
     DFlash2DraftModel::State& state,
     int32_t anchor_token,
     int max_emit_tokens,
-    const std::function<bool(int32_t)>& is_eos) {
+    const std::function<bool(int32_t)>& is_eos,
+    const DFlash2DraftSamplingParams* sampling) {
     DFlash2StepResult res{};
     if (max_emit_tokens <= 0) {
         res.stopped_budget = true;
@@ -500,9 +591,15 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen35(
     target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
     const auto t3 = Clock::now();
 
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
     std::vector<int32_t> proposals;
+    DFlash2DraftDist draft_dist{};
     draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
-                                  anchor_token, proposals);
+                                  anchor_token, proposals,
+                                  (do_sample || banned) ? sampling : nullptr,
+                                  do_sample ? &draft_dist : nullptr);
     const auto t4 = Clock::now();
 
     std::vector<int32_t> verify_ids_host(static_cast<size_t>(B));
@@ -529,11 +626,91 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen35(
         verify_logits = &target.ForwardLegacyLogits(ctx, session, block_ids_dev_.data_as<int>(), B);
     }
 
-    std::vector<int32_t> target_top1;
-    GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, B, V, *banned);
+    }
+    if (do_sample) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
+        for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        aurex::sample_topk_topp_rows_bf16(
+            ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+        const auto t5_s = Clock::now();
+        res.emitted_tokens.clear();
+        res.emitted_tokens.reserve(static_cast<size_t>(std::min(B, max_emit_tokens)));
+        int accept_len = 0;
+        bool terminated = false;
+        const int K = draft_dist.top_k;
+        for (int j = 0; j < B - 1; ++j) {
+            const int32_t x = proposals[static_cast<size_t>(j)];
+            const int32_t* t_ids = target_topk_ids_host_ + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
+            const float* t_probs = target_topk_probs_host_ + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
+            const int d_cnt = (j < static_cast<int>(draft_dist.counts.size())) ? draft_dist.counts[static_cast<size_t>(j)] : 0;
+            const int32_t* d_ids = draft_dist.ids.data() + static_cast<size_t>(j) * static_cast<size_t>(K);
+            const float* d_probs = draft_dist.probs.data() + static_cast<size_t>(j) * static_cast<size_t>(K);
+            float p_x = 0.0f;
+            for (int t = 0; t < eff_k; ++t) { if (t_ids[t] == x) { p_x = t_probs[t]; break; } }
+            float q_x = 0.0f;
+            for (int t = 0; t < d_cnt; ++t) { if (d_ids[t] == x) { q_x = d_probs[t]; break; } }
+            const float alpha = (q_x > 0.0f) ? std::min(1.0f, p_x / q_x) : 0.0f;
+            if (uniform(*sampling->rng) <= alpha) {
+                res.emitted_tokens.push_back(x);
+                res.next_anchor = x;
+                accept_len = j + 1;
+                if (is_eos && is_eos(x)) { res.stopped_eos = true; terminated = true; break; }
+                if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) { res.stopped_budget = true; terminated = true; break; }
+            } else {
+                float res_probs[64]{};
+                float res_sum = 0.0f;
+                for (int t = 0; t < eff_k; ++t) {
+                    const int id = t_ids[t];
+                    const float pv = (id >= 0) ? t_probs[t] : 0.0f;
+                    float qv = 0.0f;
+                    if (id >= 0 && pv > 0.0f) {
+                        for (int u = 0; u < d_cnt; ++u) { if (d_ids[u] == id) { qv = d_probs[u]; break; } }
+                    }
+                    const float rv = std::max(0.0f, pv - qv);
+                    res_probs[t] = rv;
+                    res_sum += rv;
+                }
+                int32_t chosen = sample_ids_host_[j];
+                if (res_sum > 1e-12f) {
+                    const float u_res = uniform(*sampling->rng) * res_sum;
+                    float cdf = 0.0f;
+                    for (int t = 0; t < eff_k; ++t) {
+                        if (res_probs[t] <= 0.0f) continue;
+                        cdf += res_probs[t];
+                        chosen = t_ids[t];
+                        if (u_res <= cdf) break;
+                    }
+                }
+                res.emitted_tokens.push_back(chosen);
+                res.next_anchor = chosen;
+                if (is_eos && is_eos(chosen)) res.stopped_eos = true;
+                else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+                terminated = true;
+                break;
+            }
+        }
+        if (!terminated) {
+            const int32_t bonus = sample_ids_host_[B - 1];
+            res.emitted_tokens.push_back(bonus);
+            res.next_anchor = bonus;
+            if (is_eos && is_eos(bonus)) res.stopped_eos = true;
+            else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+        }
+        res.accept_len = accept_len;
+        res.commit_len = static_cast<int>(res.emitted_tokens.size());
+        (void)t5_s;
+    } else {
+        std::vector<int32_t> target_top1;
+        GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
+        evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
+    }
     const auto t5 = Clock::now();
-
-    evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
 
     const auto t6 = Clock::now();
     if (res.commit_len < B) {
@@ -603,6 +780,7 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
     }
     auto& cap = *q4_l0_capture_;
     cap.wait_pending();
+    WaitPendingQ4L0Rollback();
 
     const bool valid_cl = cap.cl != nullptr &&
         cap.session_id == session.session_instance_id() &&
@@ -714,11 +892,253 @@ void DFlash2Runtime::CaptureQwen4ExpState(Context& ctx,
     }
 }
 
-void DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
+void DFlash2Runtime::WaitPendingQ4L0Rollback() {
+    if (q4_l0_rollback_) q4_l0_rollback_->wait_pending();
+}
+
+bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
+                                           Qwen4ExpBnb4Backend& target,
+                                           Qwen4ExpBnb4Backend::Session& session,
+                                           const int32_t* verify_tokens,
+                                           int commit_len) {
+    static const bool s_l0_rollback = aila::env::read_flag("AILA_DFLASH2_L0_ROLLBACK", true);
+    if (!s_l0_rollback || commit_len < 1 || commit_len > 3) return false;
+    if (session.ple_state_.conv_head_dev.valid() || session.graph_gdn_state_enabled_) return false;
+    if (!q4_gdn_state_ckpt_.valid() || !q4_gdn_conv_ckpt_.valid() ||
+        !q4_ple_conv_ckpt_.valid() || !q4_linear_inputs_dev_.valid() ||
+        !session.ple_state_.conv_state.valid()) {
+        return false;
+    }
+
+    int num_linear = 0;
+    size_t max_gdn_v_dim = 0;
+    const void* state_ptr0 = nullptr;
+    for (size_t l = 0; l < target.layers_.size(); ++l) {
+        const auto& layer = target.layers_[l];
+        if (!layer.is_linear) continue;
+        if (!::ops::supports_default_grouped_linear_delta_fastpath(
+                layer.geom.q_heads, layer.geom.v_heads,
+                layer.geom.head_k_dim, layer.geom.head_v_dim,
+                layer.geom.kernel, layer.geom.conv_rows)) {
+            return false;
+        }
+        if (layer.geom.conv_rows != 3) return false;
+        if (!state_ptr0) state_ptr0 = session.layerCaches_[l].linear_state.data();
+        max_gdn_v_dim = std::max(max_gdn_v_dim,
+            static_cast<size_t>(layer.geom.v_heads) * static_cast<size_t>(layer.geom.head_v_dim));
+        ++num_linear;
+    }
+    if (num_linear <= 0 || num_linear > Q4L0RollbackCache::kMaxLin || !state_ptr0) return false;
+    const size_t per_layer_dummy_elems = static_cast<size_t>(commit_len) * max_gdn_v_dim;
+    if (!target.buf_.logits.valid() ||
+        static_cast<size_t>(num_linear) * per_layer_dummy_elems > static_cast<size_t>(target.buf_.logits.numel())) {
+        return false;
+    }
+
+    auto& actx = ctx.aurex();
+    if (!q4_l0_rollback_) {
+        q4_l0_rollback_ = std::make_unique<Q4L0RollbackCache>();
+        q4_l0_rollback_->actx = &actx;
+        ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+        ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+        const size_t hbytes = static_cast<size_t>(Q4L0RollbackCache::kMaxLin) * sizeof(int);
+        if (zeMemAllocHost(actx.ze_context(), &hdesc, hbytes, 64,
+                           reinterpret_cast<void**>(&q4_l0_rollback_->h_conv_heads)) != ZE_RESULT_SUCCESS ||
+            zeMemAllocDevice(actx.ze_context(), &mdesc, hbytes, 64, actx.ze_device(),
+                             reinterpret_cast<void**>(&q4_l0_rollback_->d_conv_heads)) != ZE_RESULT_SUCCESS) {
+            q4_l0_rollback_.reset();
+            return false;
+        }
+        q4_l0_rollback_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+    }
+    auto& rb = *q4_l0_rollback_;
+    const int B = draft_.Config().block_size;
+    bf16* dummy_base = target.buf_.logits.data_as<bf16>();
+    const int actual_row_floats = static_cast<int>(
+        session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
+    const bool valid_cache =
+        rb.session_id == session.session_instance_id() &&
+        rb.session_gen == session.generation() &&
+        rb.state_ckpt_ptr == q4_gdn_state_ckpt_.data() &&
+        rb.conv_ckpt_ptr == q4_gdn_conv_ckpt_.data() &&
+        rb.ple_ckpt_ptr == q4_ple_conv_ckpt_.data() &&
+        rb.lin_in_ptr == q4_linear_inputs_dev_.data() &&
+        rb.state_ptr0 == state_ptr0 &&
+        rb.ple_ptr == session.ple_state_.conv_state.data() &&
+        rb.dummy_out_ptr == dummy_base &&
+        rb.ple_row_cl[0] != nullptr;
+    if (!valid_cache) {
+        rb.destroy_cls();
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        const size_t pleRowBytes = static_cast<size_t>(actual_row_floats) * sizeof(float);
+        float* ple_dst = session.ple_state_.conv_state.data_as<float>();
+        const float* ple_src = q4_ple_conv_ckpt_.data_as<float>();
+        for (int r = 0; r < 9; ++r) {
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats);
+            if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(rb.ple_row_cl[r], ple_dst + off, ple_src + off,
+                                              pleRowBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListClose(rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
+                rb.destroy_cls();
+                return false;
+            }
+        }
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.signal_cl) != ZE_RESULT_SUCCESS ||
+            zeCommandListAppendBarrier(rb.signal_cl, rb.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(rb.signal_cl) != ZE_RESULT_SUCCESS) {
+            rb.destroy_cls();
+            return false;
+        }
+        rb.session_id = session.session_instance_id();
+        rb.session_gen = session.generation();
+        rb.state_ckpt_ptr = q4_gdn_state_ckpt_.data();
+        rb.conv_ckpt_ptr = q4_gdn_conv_ckpt_.data();
+        rb.ple_ckpt_ptr = q4_ple_conv_ckpt_.data();
+        rb.lin_in_ptr = q4_linear_inputs_dev_.data();
+        rb.state_ptr0 = state_ptr0;
+        rb.ple_ptr = session.ple_state_.conv_state.data();
+        rb.dummy_out_ptr = dummy_base;
+    }
+
+    ze_command_list_handle_t& gcl = rb.gdn_cl[commit_len - 1];
+    if (!gcl) {
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &gcl) != ZE_RESULT_SUCCESS) {
+            gcl = nullptr;
+            return false;
+        }
+        const size_t convBytes = q4_conv_floats_ * sizeof(float);
+        const size_t headBytes = static_cast<size_t>(num_linear) * sizeof(int);
+        if (zeCommandListAppendMemoryCopy(gcl, rb.d_conv_heads, rb.h_conv_heads, headBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+        int li = 0;
+        for (size_t l = 0; l < target.layers_.size(); ++l) {
+            if (!target.layers_[l].is_linear) continue;
+            const float* src_conv = q4_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(li) * q4_conv_floats_;
+            if (zeCommandListAppendMemoryCopy(gcl, session.layerCaches_[l].linear_conv_state.data(), src_conv, convBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+            }
+            ++li;
+        }
+        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+        li = 0;
+        for (size_t l = 0; l < target.layers_.size(); ++l) {
+            const auto& layer = target.layers_[l];
+            if (!layer.is_linear) continue;
+            auto& lc = session.layerCaches_[l];
+            const float* ckpt_state = q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(li) * q4_state_floats_;
+            const bf16* lin_in = q4_linear_inputs_dev_.data_as<bf16>() +
+                                 static_cast<size_t>(li) * static_cast<size_t>(B) * static_cast<size_t>(target.linear_all_dim_);
+            bf16* dummy_out = dummy_base + static_cast<size_t>(li) * per_layer_dummy_elems;
+            if (commit_len == 1) {
+                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            } else if (commit_len == 2) {
+                aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            } else {
+                aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                    actx, gcl, lin_in,
+                    layer.linear_conv1d_weight->data_as<bf16>(),
+                    layer.linear_norm_weight->data_as<float>(),
+                    layer.linear_A_log->data_as<float>(),
+                    layer.linear_dt_bias->data_as<bf16>(),
+                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                    0, &rb.d_conv_heads[li],
+                    layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale,
+                    /*sigmoid_gate=*/true, /*commit_history=*/true,
+                    /*state_in=*/ckpt_state);
+            }
+            ++li;
+        }
+        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(gcl) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+        }
+    }
+
+    rb.wait_pending();
+    session.InvalidateMtpRestoreState();
+    int li = 0;
+    for (size_t l = 0; l < target.layers_.size(); ++l) {
+        auto& lc = session.layerCaches_[l];
+        if (lc.indexer_k_tail_only) {
+            const int ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
+            lc.num_compressed_blocks = std::min(lc.num_compressed_blocks, (q4_saved_len_ + commit_len) / ratio);
+        } else {
+            lc.num_compressed_blocks = q4_saved_compressed_blocks_[l];
+        }
+        if (target.layers_[l].is_linear) {
+            rb.h_conv_heads[li++] = q4_saved_conv_heads_[l] % 3;
+            lc.linear_conv_head = (q4_saved_conv_heads_[l] + commit_len) % 3;
+            lc.device_state_dirty = true;
+            if (lc.linear_conv_head_dev != nullptr) {
+                lc.linear_conv_head_device_authority = false;
+                lc.linear_conv_head_device_synced = false;
+            }
+        }
+    }
+    session.ple_state_.conv_head = (q4_saved_ple_head_ + commit_len) % Qwen4ExpPleState::CONV_STATE_LEN;
+    session.ple_state_.prev_tokens = q4_saved_ple_tokens_;
+    std::array<int64_t, 256> ngrams{};
+    std::array<int, 2> prev{};
+    target.ple_.compute_ngram_ids_pure(session.ple_state_, verify_tokens, commit_len, ngrams.data(), prev);
+    session.ple_state_.prev_tokens = prev;
+    session.currentLength_ = q4_saved_len_ + commit_len;
+    session.consecutive_no_miss_layers_ = 0;
+
+    ze_command_list_handle_t exec_cls[11]{};
+    uint32_t n_cls = 0;
+    exec_cls[n_cls++] = gcl;
+    constexpr int kPleRows = Qwen4ExpPleState::CONV_STATE_LEN;
+    for (int row = 0; row < kPleRows; ++row) {
+        const int rel = (row - q4_saved_ple_head_ + kPleRows) % kPleRows;
+        if (rel < commit_len) continue;
+        exec_cls[n_cls++] = rb.ple_row_cl[row];
+    }
+    exec_cls[n_cls++] = rb.signal_cl;
+
+    rb.events->reset(0);
+    if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), n_cls, exec_cls, nullptr) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    rb.pending = true;
+    return true;
+}
+
+bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
                                                    Qwen4ExpBnb4Backend& target,
                                                    Qwen4ExpBnb4Backend::Session& session,
                                                    const int32_t* verify_tokens,
                                                    int commit_len) {
+    if (TrySubmitQ4L0Rollback(ctx, target, session, verify_tokens, commit_len)) {
+        return true;
+    }
+    WaitPendingQ4L0Rollback();
     session.InvalidateMtpRestoreState();
     const int B = draft_.Config().block_size;
     const size_t num_layers = target.layers_.size();
@@ -828,16 +1248,20 @@ void DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
     target.PublishGdnHostHeadsToDevice(ctx, session);
     session.currentLength_ = q4_saved_len_ + commit_len;
     session.consecutive_no_miss_layers_ = 0;
+    return false;
 }
 
 int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
                                         Qwen4ExpBnb4Backend& target,
                                         Qwen4ExpBnb4Backend::Session& session,
                                         DFlash2DraftModel::State& state,
-                                        const std::vector<int32_t>& prompt_tokens) {
+                                        const std::vector<int32_t>& prompt_tokens,
+                                        const DFlash2DraftSamplingParams* sampling) {
     if (prompt_tokens.empty()) {
         throw std::invalid_argument("DFlash2Runtime::PrefillQwen4Exp: empty prompt_tokens");
     }
+    WaitPendingQ4L0Rollback();
+    WaitPendingQ4L0Capture();
     state.Reset();
     q4_last_swap_pos_ = 0;
     const auto& cfg = draft_.Config();
@@ -901,19 +1325,36 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
         draft_.WaitPendingContextSync();
     }
 
+    const int V = target.vocab_size();
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+    }
+    if (sampling && sampling->do_sample && sampling->rng) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        const float u0 = uniform(*sampling->rng);
+        aurex::sample_topk_topp_bf16(
+            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u0,
+            sample_ids_host_).wait_and_throw();
+        return sample_ids_host_[0];
+    }
     std::vector<int32_t> first_tok;
-    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, target.vocab_size(), first_tok);
+    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
     return first_tok[0];
 }
 
-DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
+DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     Context& ctx,
     Qwen4ExpBnb4Backend& target,
     Qwen4ExpBnb4Backend::Session& session,
     DFlash2DraftModel::State& state,
     int32_t anchor_token,
     int max_emit_tokens,
-    const std::function<bool(int32_t)>& is_eos) {
+    const std::function<bool(int32_t)>& is_eos,
+    const DFlash2DraftSamplingParams* sampling) {
     DFlash2StepResult res{};
     if (max_emit_tokens <= 0) {
         res.stopped_budget = true;
@@ -942,9 +1383,15 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
         CaptureQwen4ExpState(ctx, target, session, /*sycl_already_idle=*/true);
     }
 
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
+
     // 1-4. Try Monolithic Level Zero Fused Draft + LM Head + TopK + Selector fast path!
     std::vector<int32_t> proposals;
     std::vector<float> draft_margins;
+    DFlash2DraftDist draft_dist{};
     bool used_l0_draft = false;
     Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
 
@@ -976,7 +1423,7 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
             used_l0_draft = draft_.TryRunDraftAndSelectL0(
                 ctx, state, anchor_host_src, mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
-                proposals, &draft_margins);
+                proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr);
             if (used_l0_draft) {
                 t2 = Clock::now();
                 t3 = t2;
@@ -1019,7 +1466,8 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
         t3 = Clock::now();
 
         draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
-                                      anchor_token, proposals);
+                                      anchor_token, proposals, sel_sampling,
+                                      do_sample ? &draft_dist : nullptr, &draft_margins);
         t4 = Clock::now();
     }
 
@@ -1073,23 +1521,57 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
     bool finished = false;
     constexpr int kVerifyChunk = 4;
     static const int s_adaptive_chunk = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK", 1);
+    static const int s_adaptive_chunk3 = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK3", 1);
     static const float s_chunk2_m0 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M0", 2.0f);
     static const float s_chunk2_m1 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M1", 1.5f);
+    static const float s_chunk3_m2 = aila::env::read_float("AILA_DFLASH2_CHUNK3_M2", 1.5f);
+    static const float s_sample_c2_q0 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q0", 0.55f);
+    static const float s_sample_c2_q01 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q01", 0.30f);
+    static const float s_sample_c3_q012 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK3_Q012", 0.25f);
     static const bool s_log_margins = aila::env::read_flag("AILA_DFLASH2_LOG_MARGINS", false);
     std::vector<int32_t> chunk_top1(kVerifyChunk, 0);
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    const int eff_k = do_sample ? ((sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k) : 1;
+
     for (int off = 0; off < B && !finished; ) {
         const int rem_block = B - off;
         const int rem_budget = max_emit_tokens - static_cast<int>(res.emitted_tokens.size());
         int chunk = std::min(kVerifyChunk, rem_block);
-        // Clamp final budget tail to 2 rows (min rows supporting L0 dflash2_capture) when <= 2 tokens remain.
-        if (rem_budget <= 2 && rem_block >= 2 && (rem_block % 2 == 0)) {
+        // Never leave a 1-row tail (rows=1 L0 decode does not capture DFlash2 taps).
+        if (rem_block - chunk == 1 && chunk > 2) chunk -= 1;
+        const bool can_use_2 = (rem_block == 2 || rem_block >= 4);
+        const bool can_use_3 = (rem_block == 3 || rem_block >= 5);
+
+        if (rem_budget <= 2 && can_use_2) {
             chunk = 2;
-        } else if (s_adaptive_chunk > 0 && chunk == 4 && (rem_block % 2 == 0) &&
+        } else if (rem_budget == 3 && can_use_3) {
+            chunk = 3;
+        } else if (s_adaptive_chunk > 0 && chunk >= 3 &&
                    static_cast<int>(draft_margins.size()) >= off + 2) {
-            const float m0 = draft_margins[static_cast<size_t>(off)];
-            const float m1 = draft_margins[static_cast<size_t>(off + 1)];
-            if (m0 < s_chunk2_m0 || (m0 < s_chunk2_m0 * 2.0f && m1 < s_chunk2_m1)) {
-                chunk = 2;
+            if (do_sample) {
+                const float q0 = draft_margins[static_cast<size_t>(off)];
+                const float q1 = draft_margins[static_cast<size_t>(off + 1)];
+                if (can_use_2 && (q0 < s_sample_c2_q0 || (q0 * q1) < s_sample_c2_q01)) {
+                    chunk = 2;
+                } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
+                           static_cast<int>(draft_margins.size()) >= off + 3) {
+                    const float q2 = draft_margins[static_cast<size_t>(off + 2)];
+                    if ((q0 * q1 * q2) < s_sample_c3_q012) {
+                        chunk = 3;
+                    }
+                }
+            } else {
+                const float m0 = draft_margins[static_cast<size_t>(off)];
+                const float m1 = draft_margins[static_cast<size_t>(off + 1)];
+                if (can_use_2 && (m0 < s_chunk2_m0 || (m0 < s_chunk2_m0 * 2.0f && m1 < s_chunk2_m1))) {
+                    chunk = 2;
+                } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
+                           static_cast<int>(draft_margins.size()) >= off + 3) {
+                    const float m2 = draft_margins[static_cast<size_t>(off + 2)];
+                    if (m2 < s_chunk3_m2) {
+                        chunk = 3;
+                    }
+                }
             }
         }
         const int chunk_start_pos = session.CurrentLength();
@@ -1130,47 +1612,138 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
                                                 /*lastTokenOnly=*/false, opts);
         }
 
-        chunk_top1.resize(static_cast<size_t>(chunk));
-        if (!target.ConsumeLastL0ArgmaxRows(chunk, chunk_top1.data())) {
-            GreedyRows(ctx, verify_logits->data_as<bf16>(), chunk, V, chunk_top1);
-        }
-        const auto tv1 = Clock::now();
-        step_verify_ms += elapsed_ms(tv0, tv1);
-
         int chunk_commit = 0;
-        for (int i = 0; i < chunk; ++i) {
-            const int32_t pred = chunk_top1[static_cast<size_t>(i)];
-            const int global_idx = off + i;
-            const bool has_next_draft = (global_idx + 1 < B);
-            const int32_t next_draft = has_next_draft ? verify_ids_host[static_cast<size_t>(global_idx + 1)] : -1;
+        if (banned) {
+            ::ops::mask_banned_logits_bf16(ctx, *verify_logits, chunk, V, *banned);
+        }
+        if (do_sample) {
+            std::array<float, kVerifyChunk> u_target{};
+            for (int r = 0; r < chunk; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+            aurex::sample_topk_topp_rows_bf16(
+                ctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
+                sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+                sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+            const auto tv1 = Clock::now();
+            step_verify_ms += elapsed_ms(tv0, tv1);
 
-            res.emitted_tokens.push_back(pred);
-            chunk_commit = i + 1;
+            const int K = draft_dist.top_k;
+            for (int i = 0; i < chunk; ++i) {
+                const int global_idx = off + i;
+                const bool has_next_draft = (global_idx + 1 < B);
+                if (!has_next_draft) {
+                    const int32_t bonus = sample_ids_host_[i];
+                    res.emitted_tokens.push_back(bonus);
+                    chunk_commit = i + 1;
+                    if (is_eos && is_eos(bonus)) res.stopped_eos = true;
+                    else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+                    finished = true;
+                    break;
+                }
+                const int32_t x = verify_ids_host[static_cast<size_t>(global_idx + 1)];
+                const int32_t* t_ids = target_topk_ids_host_ + static_cast<size_t>(i) * static_cast<size_t>(eff_k);
+                const float* t_probs = target_topk_probs_host_ + static_cast<size_t>(i) * static_cast<size_t>(eff_k);
+                const int d_cnt = (global_idx < static_cast<int>(draft_dist.counts.size()))
+                    ? draft_dist.counts[static_cast<size_t>(global_idx)] : 0;
+                const int32_t* d_ids = draft_dist.ids.data() + static_cast<size_t>(global_idx) * static_cast<size_t>(K);
+                const float* d_probs = draft_dist.probs.data() + static_cast<size_t>(global_idx) * static_cast<size_t>(K);
 
-            if (is_eos && is_eos(pred)) {
-                res.stopped_eos = true;
-                finished = true;
-                break;
+                float p_x = 0.0f;
+                for (int t = 0; t < eff_k; ++t) { if (t_ids[t] == x) { p_x = t_probs[t]; break; } }
+                float q_x = 0.0f;
+                for (int t = 0; t < d_cnt; ++t) { if (d_ids[t] == x) { q_x = d_probs[t]; break; } }
+                const float alpha = (q_x > 0.0f) ? std::min(1.0f, p_x / q_x) : 0.0f;
+                if (uniform(*sampling->rng) <= alpha) {
+                    res.emitted_tokens.push_back(x);
+                    chunk_commit = i + 1;
+                    res.accept_len += 1;
+                    if (is_eos && is_eos(x)) {
+                        res.stopped_eos = true;
+                        finished = true;
+                        break;
+                    }
+                    if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                        res.stopped_budget = true;
+                        finished = true;
+                        break;
+                    }
+                } else {
+                    float res_probs[64]{};
+                    float res_sum = 0.0f;
+                    for (int t = 0; t < eff_k; ++t) {
+                        const int id = t_ids[t];
+                        const float pv = (id >= 0) ? t_probs[t] : 0.0f;
+                        float qv = 0.0f;
+                        if (id >= 0 && pv > 0.0f) {
+                            for (int u = 0; u < d_cnt; ++u) { if (d_ids[u] == id) { qv = d_probs[u]; break; } }
+                        }
+                        const float rv = std::max(0.0f, pv - qv);
+                        res_probs[t] = rv;
+                        res_sum += rv;
+                    }
+                    int32_t chosen = sample_ids_host_[i];
+                    if (res_sum > 1e-12f) {
+                        const float u_res = uniform(*sampling->rng) * res_sum;
+                        float cdf = 0.0f;
+                        for (int t = 0; t < eff_k; ++t) {
+                            if (res_probs[t] <= 0.0f) continue;
+                            cdf += res_probs[t];
+                            chosen = t_ids[t];
+                            if (u_res <= cdf) break;
+                        }
+                    }
+                    res.emitted_tokens.push_back(chosen);
+                    chunk_commit = i + 1;
+                    if (is_eos && is_eos(chosen)) res.stopped_eos = true;
+                    else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+                    finished = true;
+                    break;
+                }
             }
-            if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
-                res.stopped_budget = true;
-                finished = true;
-                break;
+        } else {
+            chunk_top1.resize(static_cast<size_t>(chunk));
+            if (banned || !target.ConsumeLastL0ArgmaxRows(chunk, chunk_top1.data())) {
+                GreedyRows(ctx, verify_logits->data_as<bf16>(), chunk, V, chunk_top1);
             }
-            if (has_next_draft && pred == next_draft) {
-                res.accept_len += 1;
-            } else {
-                finished = true;
-                break;
+            const auto tv1 = Clock::now();
+            step_verify_ms += elapsed_ms(tv0, tv1);
+
+            for (int i = 0; i < chunk; ++i) {
+                const int32_t pred = chunk_top1[static_cast<size_t>(i)];
+                const int global_idx = off + i;
+                const bool has_next_draft = (global_idx + 1 < B);
+                const int32_t next_draft = has_next_draft ? verify_ids_host[static_cast<size_t>(global_idx + 1)] : -1;
+
+                res.emitted_tokens.push_back(pred);
+                chunk_commit = i + 1;
+
+                if (is_eos && is_eos(pred)) {
+                    res.stopped_eos = true;
+                    finished = true;
+                    break;
+                }
+                if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                    res.stopped_budget = true;
+                    finished = true;
+                    break;
+                }
+                if (has_next_draft && pred == next_draft) {
+                    res.accept_len += 1;
+                } else {
+                    finished = true;
+                    break;
+                }
             }
         }
         res.commit_len += chunk_commit;
 
         const auto tr0 = Clock::now();
         if (chunk_commit < chunk) {
-            RestoreAndReplayQwen4ExpState(ctx, target, session, verify_ids_host.data() + off, chunk_commit);
-            q4_rollback_ev_ = ctx.queue().ext_oneapi_submit_barrier();
-            q4_last_step_sycl_rollback_ = true;
+            const bool used_l0_rb = RestoreAndReplayQwen4ExpState(
+                ctx, target, session, verify_ids_host.data() + off, chunk_commit);
+            if (!used_l0_rb) {
+                q4_rollback_ev_ = ctx.queue().ext_oneapi_submit_barrier();
+                q4_last_step_sycl_rollback_ = true;
+            }
         }
         target.CommitStreamedIndexerTail(ctx, session, chunk_start_pos, chunk_start_pos + chunk_commit);
         const auto tr1 = Clock::now();
@@ -1178,8 +1751,11 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
 
         if (chunk_commit > 0) {
             const auto tc0 = Clock::now();
-            draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
-                                       chunk_start_pos, chunk_commit);
+            if (!draft_.TryAppendTargetContextL0(ctx, state, aux_capture_buf_.data_as<bf16>(),
+                                                 chunk_start_pos, chunk_commit)) {
+                draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
+                                           chunk_start_pos, chunk_commit);
+            }
             const auto tc1 = Clock::now();
             step_ctx_ms += elapsed_ms(tc0, tc1);
         }
@@ -1214,12 +1790,23 @@ DFlash2StepResult DFlash2Runtime::StepGreedyQwen4Exp(
     stats_.rollback_ms += step_rollback_ms;
     stats_.ctx_append_ms += step_ctx_ms;
 
+    if (res.stopped_eos || res.stopped_budget) {
+        SyncPendingL0();
+    }
     return res;
 }
 
 
+void DFlash2Runtime::SyncPendingL0() {
+    WaitPendingQ4L0Rollback();
+    WaitPendingQ4L0Capture();
+    draft_.WaitPendingContextSync();
+    draft_.WaitPendingL0ContextSync();
+}
+
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
+    SyncPendingL0();
     const auto& cfg = draft_.Config();
     const int sw_cap = (cfg.sliding_window > 0) ? (cfg.sliding_window + cfg.block_size) : count;
     const int capture_rows = std::min(count, sw_cap);

@@ -69,4 +69,12 @@ void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
     int block_size, int kv_capacity, int num_heads, int num_kv_heads,
     int head_dim, int is_causal, int sliding_window);
 
+void append_dflash2_write_ctx_kv_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* k_in, const bf16* v_in, const bf16* k_norm_weight,
+    bf16* k_cache, bf16* v_cache,
+    const int32_t* d_start_pos,
+    int rows, int num_kv_heads, int head_dim, int kv_capacity,
+    float rope_theta, float eps);
+
 } // namespace ops

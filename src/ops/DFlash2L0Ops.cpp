@@ -1164,4 +1164,112 @@ void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
         block_size, kv_capacity, num_heads, num_kv_heads, head_dim, is_causal, sliding_window);
 }
 
+
+// --- Write context K (with RMSNorm + RoPE) and V into ring KV cache reading *d_start_pos ---
+struct DFlash2WriteCtxKvCtrlL0Kernel {
+    const bf16* k_in;
+    const bf16* v_in;
+    const bf16* k_norm_weight;
+    bf16* k_cache;
+    bf16* v_cache;
+    const int32_t* d_start_pos;
+    int rows;
+    int num_kv_heads;
+    int head_dim;
+    int kv_capacity;
+    float rope_theta;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        float* smem = &((*smem_ptr)[0]);
+
+        const size_t group = item.get_group(0);
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int row = static_cast<int>(group / static_cast<size_t>(num_kv_heads));
+        if (row >= rows) return;
+        const int kh = static_cast<int>(group % static_cast<size_t>(num_kv_heads));
+        const int pos = d_start_pos[0] + row;
+        const int slot = pos % kv_capacity;
+        const int half = head_dim / 2;
+
+        const bf16* k_src = k_in + group * static_cast<size_t>(head_dim);
+        const bf16* v_src = v_in + group * static_cast<size_t>(head_dim);
+        const size_t dst_head_offset =
+            (static_cast<size_t>(slot) * static_cast<size_t>(num_kv_heads) +
+             static_cast<size_t>(kh)) *
+            static_cast<size_t>(head_dim);
+        bf16* k_dst = k_cache + dst_head_offset;
+        bf16* v_dst = v_cache + dst_head_offset;
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < head_dim; d += 128) {
+            const float kv = static_cast<float>(k_src[d]);
+            sum_sq = sycl::fma(kv, kv, sum_sq);
+            v_dst[d] = v_src[d];
+        }
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) smem[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+        float total = (lid < 8) ? smem[lid] : 0.0f;
+        if (sg_id == 0) {
+            total = sycl::reduce_over_group(sg, total, sycl::plus<float>{});
+            if (lane == 0) smem[0] = sycl::rsqrt(total / static_cast<float>(head_dim) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = smem[0];
+        const float log_theta = sycl::log(rope_theta);
+
+        for (int i = lid; i < half; i += 128) {
+            const float n0 = static_cast<float>(bf16(
+                static_cast<float>(k_src[i]) * inv_rms * static_cast<float>(k_norm_weight[i])));
+            const float n1 = static_cast<float>(bf16(
+                static_cast<float>(k_src[i + half]) * inv_rms * static_cast<float>(k_norm_weight[i + half])));
+            const float inv_freq = sycl::exp(-log_theta * (2.0f * static_cast<float>(i) / static_cast<float>(head_dim)));
+            const float angle = static_cast<float>(pos) * inv_freq;
+            const float c = sycl::cos(angle);
+            const float s = sycl::sin(angle);
+            k_dst[i] = bf16(n0 * c - n1 * s);
+            k_dst[i + half] = bf16(n1 * c + n0 * s);
+        }
+    }
+};
+
+void append_dflash2_write_ctx_kv_ctrl_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* k_in, const bf16* v_in, const bf16* k_norm_weight,
+    bf16* k_cache, bf16* v_cache,
+    const int32_t* d_start_pos,
+    int rows, int num_kv_heads, int head_dim, int kv_capacity,
+    float rope_theta, float eps) {
+    if (rows <= 0 || num_kv_heads <= 0) return;
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            DFlash2WriteCtxKvCtrlL0Kernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                          0, 0, 0, 1, 10000.0f, 1e-6f});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2WriteCtxKvCtrlL0Kernel>(
+        actx, "dflash2_write_ctx_kv_ctrl_bf16", 12);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(k_in), &k_in), "df2_ctxkv arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(v_in), &v_in), "df2_ctxkv arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(k_norm_weight), &k_norm_weight), "df2_ctxkv arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(k_cache), &k_cache), "df2_ctxkv arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(v_cache), &v_cache), "df2_ctxkv arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(d_start_pos), &d_start_pos), "df2_ctxkv arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(rows), &rows), "df2_ctxkv arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(num_kv_heads), &num_kv_heads), "df2_ctxkv arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(head_dim), &head_dim), "df2_ctxkv arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(kv_capacity), &kv_capacity), "df2_ctxkv arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(rope_theta), &rope_theta), "df2_ctxkv arg10");
+    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(eps), &eps), "df2_ctxkv arg11");
+    l0_check(zeKernelSetGroupSize(zk, 128, 1, 1), "df2_ctxkv setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(rows * num_kv_heads), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_ctxkv launch");
+}
+
 } // namespace ops

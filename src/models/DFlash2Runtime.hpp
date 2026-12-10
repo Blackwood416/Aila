@@ -99,7 +99,17 @@ public:
                           Qwen35HybridBackend& target,
                           Qwen35HybridBackend::Session& session,
                           DFlash2DraftModel::State& state,
-                          const std::vector<int32_t>& prompt_tokens);
+                          const std::vector<int32_t>& prompt_tokens,
+                          const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepQwen35(Context& ctx,
+                                 Qwen35HybridBackend& target,
+                                 Qwen35HybridBackend::Session& session,
+                                 DFlash2DraftModel::State& state,
+                                 int32_t anchor_token,
+                                 int max_emit_tokens,
+                                 const std::function<bool(int32_t)>& is_eos,
+                                 const DFlash2DraftSamplingParams* sampling = nullptr);
 
     DFlash2StepResult StepGreedyQwen35(Context& ctx,
                                        Qwen35HybridBackend& target,
@@ -107,14 +117,26 @@ public:
                                        DFlash2DraftModel::State& state,
                                        int32_t anchor_token,
                                        int max_emit_tokens,
-                                       const std::function<bool(int32_t)>& is_eos);
+                                       const std::function<bool(int32_t)>& is_eos) {
+        return StepQwen35(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
+    }
 
     // --- Qwen4Exp Target execution ---
     int32_t PrefillQwen4Exp(Context& ctx,
                             Qwen4ExpBnb4Backend& target,
                             Qwen4ExpBnb4Backend::Session& session,
                             DFlash2DraftModel::State& state,
-                            const std::vector<int32_t>& prompt_tokens);
+                            const std::vector<int32_t>& prompt_tokens,
+                            const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepQwen4Exp(Context& ctx,
+                                   Qwen4ExpBnb4Backend& target,
+                                   Qwen4ExpBnb4Backend::Session& session,
+                                   DFlash2DraftModel::State& state,
+                                   int32_t anchor_token,
+                                   int max_emit_tokens,
+                                   const std::function<bool(int32_t)>& is_eos,
+                                   const DFlash2DraftSamplingParams* sampling = nullptr);
 
     DFlash2StepResult StepGreedyQwen4Exp(Context& ctx,
                                          Qwen4ExpBnb4Backend& target,
@@ -122,7 +144,9 @@ public:
                                          DFlash2DraftModel::State& state,
                                          int32_t anchor_token,
                                          int max_emit_tokens,
-                                         const std::function<bool(int32_t)>& is_eos);
+                                         const std::function<bool(int32_t)>& is_eos) {
+        return StepQwen4Exp(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
+    }
 
     // --- Server/External chunked forward aux-hidden capture helpers ---
     void BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count);
@@ -130,6 +154,7 @@ public:
     void BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count);
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
     void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
+    void SyncPendingL0();
 
 private:
     void EnsureCommonBuffers(Context& ctx);
@@ -145,13 +170,19 @@ private:
                                    int commit_len);
 
     struct Q4L0CopyCapture;
+    struct Q4L0RollbackCache;
     void CaptureQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                               Qwen4ExpBnb4Backend::Session& session,
                               bool sycl_already_idle = false);
     bool TrySubmitQ4L0CopyCapture(Context& ctx, Qwen4ExpBnb4Backend& target,
                                   Qwen4ExpBnb4Backend::Session& session);
     void WaitPendingQ4L0Capture();
-    void RestoreAndReplayQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
+    bool TrySubmitQ4L0Rollback(Context& ctx, Qwen4ExpBnb4Backend& target,
+                               Qwen4ExpBnb4Backend::Session& session,
+                               const int32_t* verify_tokens,
+                               int commit_len);
+    void WaitPendingQ4L0Rollback();
+    bool RestoreAndReplayQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                                        Qwen4ExpBnb4Backend::Session& session,
                                        const int32_t* verify_tokens,
                                        int commit_len);
@@ -171,6 +202,10 @@ private:
     Tensor draft_logits_dev_;   // [B-1, V] bf16
     Tensor greedy_partials_;    // [4 * GreedyGroups * sizeof(GreedyResult)] u8
     ::ops::GreedyResult* greedy_host_ = nullptr;
+    int32_t* sample_ids_host_ = nullptr;
+    int32_t* target_topk_ids_host_ = nullptr;
+    float* target_topk_probs_host_ = nullptr;
+    int sample_host_max_rows_ = 0;
 
     // Qwen3.5 GDN checkpoint & replay buffers
     Tensor q35_gdn_state_ckpt_;
@@ -200,6 +235,7 @@ private:
     bool q4_last_step_sycl_rollback_ = false;
     sycl::event q4_rollback_ev_{};
     std::unique_ptr<Q4L0CopyCapture> q4_l0_capture_;
+    std::unique_ptr<Q4L0RollbackCache> q4_l0_rollback_;
     int q4_last_swap_pos_ = 0;
 };
 

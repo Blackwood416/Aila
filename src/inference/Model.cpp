@@ -322,8 +322,26 @@ public:
                 (void)pending; (void)selector; (void)maxWidth; (void)sampling;
                 return std::nullopt;
             } else {
-                // DFlash 2 is text-only greedy; seamlessly fall back on sampling.
-                if (sampling != nullptr) return std::nullopt;
+                const bool hasSample = (sampling != nullptr && sampling->config.do_sample);
+                const bool canSample = hasSample &&
+                    !sampling->config.has_penalties() &&
+                    !sampling->forceHost &&
+                    ops::can_use_device_sampling(VocabSize(), sampling->config);
+                if (hasSample && !canSample) return std::nullopt;
+                aila::DFlash2DraftSamplingParams dfSample{};
+                const aila::DFlash2DraftSamplingParams* dfSamplePtr = nullptr;
+                if (sampling != nullptr) {
+                    dfSample.do_sample = canSample;
+                    dfSample.inv_temperature = canSample ? (1.0f / std::max(sampling->config.temperature, 1e-6f)) : 1.0f;
+                    dfSample.top_k = canSample ? sampling->config.top_k : 0;
+                    dfSample.top_p = canSample ? std::clamp(sampling->config.top_p, 1e-6f, 1.0f) : 1.0f;
+                    dfSample.banned_tokens = (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
+                        ? sampling->bannedTokenIds : nullptr;
+                    dfSample.rng = canSample ? &sampling->rng : nullptr;
+                    if (dfSample.do_sample || dfSample.banned_tokens) {
+                        dfSamplePtr = &dfSample;
+                    }
+                }
                 auto& device = *model->device;
                 std::lock_guard<std::mutex> lock(device.mutex);
                 device.CheckUsable();
@@ -359,13 +377,13 @@ public:
                     };
                     aila::DFlash2StepResult step;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                        step = model->dflash2->StepGreedyQwen4Exp(
+                        step = model->dflash2->StepQwen4Exp(
                             device.context, ModelBackend(), *cache, *dflash2State,
-                            pending, effWidth, isStop);
+                            pending, effWidth, isStop, dfSamplePtr);
                     } else {
-                        step = model->dflash2->StepGreedyQwen35(
+                        step = model->dflash2->StepQwen35(
                             device.context, ModelBackend(), *cache, *dflash2State,
-                            pending, effWidth, isStop);
+                            pending, effWidth, isStop, dfSamplePtr);
                     }
                     if (step.emitted_tokens.empty()) return std::nullopt;
                     const int m = static_cast<int>(step.emitted_tokens.size());
@@ -443,6 +461,7 @@ public:
         appliedVisionSpans.clear();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
+        if (model->dflash2) model->dflash2->SyncPendingL0();
         if (dflash2State) { dflash2State->Reset(); dflash2Valid = false; }
         stage.Complete();
         model->device->CheckUsable();
@@ -728,6 +747,7 @@ public:
         if (model->mtp && mtpState) {
             model->mtp->RestoreSnapshot(*mtpState, restored);
         }
+        if (model->dflash2) model->dflash2->SyncPendingL0();
         if (model->dflash2 && dflash2State) {
             if (restored == 0) {
                 dflash2State->Reset();
@@ -887,6 +907,7 @@ private:
             } dflash2Guard{};
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
                           std::is_same_v<Backend, Qwen35HybridBackend>) {
+                if (model->dflash2) model->dflash2->SyncPendingL0();
                 if (model->dflash2 && dflash2State) {
                     bool visionActive = false;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {

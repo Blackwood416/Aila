@@ -444,7 +444,12 @@
   function syncDflash2TemperatureHint() {
     const el = $('param-dflash2-hint');
     if (!el) return;
-    const show = Boolean(state.server.dflash2Enabled) && Number(state.settings.temperature) > 0;
+    const temp = Number(state.settings.temperature) || 0;
+    const topK = Number(state.settings.topK) || 0;
+    const rep = Number(state.settings.repetitionPenalty);
+    const hasPenalty = Number.isFinite(rep) && Math.abs(rep - 1.0) > 1e-6;
+    const unsupportedTopK = temp > 0 && (topK <= 0 || topK > 64);
+    const show = Boolean(state.server.dflash2Enabled) && (hasPenalty || unsupportedTopK);
     el.classList.toggle('hidden', !show);
   }
 

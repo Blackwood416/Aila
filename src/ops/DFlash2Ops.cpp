@@ -507,8 +507,14 @@ void dflash2_selector_greedy_host(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_host) {
+    int32_t* out_tokens_host,
+    float* out_margins_host,
+    const std::vector<int>* banned_tokens) {
     if (slots <= 0 || top_k <= 0 || rank <= 0) return;
+    auto is_banned = [&](int32_t cid) -> bool {
+        if (!banned_tokens || banned_tokens->empty()) return false;
+        return std::find(banned_tokens->begin(), banned_tokens->end(), static_cast<int>(cid)) != banned_tokens->end();
+    };
     std::vector<float> ctx_vec(static_cast<size_t>(rank));
     int32_t prev_id = anchor_token_id;
     for (int e = 0; e < slots; ++e) {
@@ -524,7 +530,10 @@ void dflash2_selector_greedy_host(
         }
 
         float best_score = -std::numeric_limits<float>::infinity();
+        float second_score = -std::numeric_limits<float>::infinity();
         int32_t best_tok = 0;
+        float fallback_best = -std::numeric_limits<float>::infinity();
+        int32_t fallback_tok = 0;
         const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
         const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
         for (int c = 0; c < top_k; ++c) {
@@ -538,13 +547,169 @@ void dflash2_selector_greedy_host(
                 dot += ctx_vec[static_cast<size_t>(r)] * static_cast<float>(succ_row[r]);
             }
             const float score = u_vals[c] + dot;
+            if (score > fallback_best) {
+                fallback_best = score;
+                fallback_tok = cid;
+            }
+            if (is_banned(cid)) continue;
             if (score > best_score) {
+                second_score = best_score;
                 best_score = score;
                 best_tok = cid;
+            } else if (score > second_score) {
+                second_score = score;
             }
         }
+        if (best_score == -std::numeric_limits<float>::infinity()) {
+            best_tok = fallback_tok;
+            best_score = fallback_best;
+        }
         out_tokens_host[e] = best_tok;
+        if (out_margins_host) {
+            out_margins_host[e] = (second_score > -1e30f) ? (best_score - second_score) : 100.0f;
+        }
         prev_id = best_tok;
+    }
+}
+
+void dflash2_selector_sample_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    float inv_temperature,
+    int eff_top_k,
+    float top_p,
+    const std::vector<int>* banned_tokens,
+    std::mt19937& rng,
+    int32_t* out_tokens_host,
+    int32_t* out_dist_ids_host,
+    float* out_dist_probs_host,
+    int* out_dist_counts_host,
+    float* out_confidences_host) {
+    if (slots <= 0 || top_k <= 0 || rank <= 0) return;
+    auto is_banned = [&](int32_t cid) -> bool {
+        if (!banned_tokens || banned_tokens->empty()) return false;
+        return std::find(banned_tokens->begin(), banned_tokens->end(), static_cast<int>(cid)) != banned_tokens->end();
+    };
+    struct CandEntry {
+        int32_t id;
+        float score;
+    };
+    std::vector<float> ctx_vec(static_cast<size_t>(rank));
+    std::vector<CandEntry> entries;
+    entries.reserve(static_cast<size_t>(top_k));
+    std::vector<CandEntry> all_entries;
+    all_entries.reserve(static_cast<size_t>(top_k));
+    std::vector<float> probs(static_cast<size_t>(top_k), 0.0f);
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    const int k_cap = std::clamp(eff_top_k > 0 ? eff_top_k : top_k, 1, top_k);
+    const float clamped_top_p = std::clamp(top_p, 1e-6f, 1.0f);
+
+    int32_t prev_id = anchor_token_id;
+    for (int e = 0; e < slots; ++e) {
+        if (prev_id < 0 || prev_id >= vocab_size) {
+            throw std::out_of_range("dflash2_selector_sample_host: prev_id out of vocab range");
+        }
+        const bf16* pred_row = pred_codebook_host + static_cast<size_t>(prev_id) * static_cast<size_t>(rank);
+        const bf16* h_row = proj_h_host + static_cast<size_t>(e) * static_cast<size_t>(rank);
+        for (int r = 0; r < rank; ++r) {
+            const bf16 prod = bf16(static_cast<float>(pred_row[r]) * static_cast<float>(h_row[r]));
+            ctx_vec[static_cast<size_t>(r)] = static_cast<float>(prod);
+        }
+
+        entries.clear();
+        all_entries.clear();
+        const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            if (cid < 0 || cid >= vocab_size) {
+                throw std::out_of_range("dflash2_selector_sample_host: candidate_id out of vocab range");
+            }
+            const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
+            float dot = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                dot += ctx_vec[static_cast<size_t>(r)] * static_cast<float>(succ_row[r]);
+            }
+            float score = u_vals[c] + dot;
+            if (!std::isfinite(score)) score = -1e30f;
+            all_entries.push_back({cid, score});
+            if (!is_banned(cid)) {
+                entries.push_back({cid, score});
+            }
+        }
+        if (entries.empty()) {
+            entries = all_entries;
+        }
+        std::sort(entries.begin(), entries.end(), [](const CandEntry& a, const CandEntry& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.id < b.id;
+        });
+        const int n_k = std::min(k_cap, static_cast<int>(entries.size()));
+        const float max_s = entries[0].score;
+        double sum_w = 0.0;
+        for (int i = 0; i < n_k; ++i) {
+            const double w = std::exp(static_cast<double>(entries[static_cast<size_t>(i)].score - max_s) *
+                                      static_cast<double>(inv_temperature));
+            probs[static_cast<size_t>(i)] = static_cast<float>(w);
+            sum_w += w;
+        }
+        if (sum_w <= 0.0 || !std::isfinite(sum_w)) {
+            for (int i = 0; i < n_k; ++i) probs[static_cast<size_t>(i)] = (i == 0) ? 1.0f : 0.0f;
+        } else {
+            const float inv_sum = static_cast<float>(1.0 / sum_w);
+            for (int i = 0; i < n_k; ++i) probs[static_cast<size_t>(i)] *= inv_sum;
+        }
+
+        // Top-P nucleus truncation + renormalization
+        int n_keep = 0;
+        double keep_sum = 0.0;
+        for (int i = 0; i < n_k; ++i) {
+            keep_sum += static_cast<double>(probs[static_cast<size_t>(i)]);
+            n_keep = i + 1;
+            if (keep_sum >= static_cast<double>(clamped_top_p)) break;
+        }
+        if (n_keep < 1) n_keep = 1;
+        if (keep_sum > 0.0 && std::isfinite(keep_sum)) {
+            const float inv_keep = static_cast<float>(1.0 / keep_sum);
+            for (int i = 0; i < n_keep; ++i) probs[static_cast<size_t>(i)] *= inv_keep;
+        } else {
+            probs[0] = 1.0f;
+            n_keep = 1;
+        }
+
+        const float u = uniform(rng);
+        int chosen_idx = n_keep - 1;
+        float cdf = 0.0f;
+        for (int i = 0; i < n_keep; ++i) {
+            cdf += probs[static_cast<size_t>(i)];
+            if (u <= cdf) {
+                chosen_idx = i;
+                break;
+            }
+        }
+        const int32_t chosen_tok = entries[static_cast<size_t>(chosen_idx)].id;
+        out_tokens_host[e] = chosen_tok;
+        if (out_dist_counts_host) out_dist_counts_host[e] = n_keep;
+        if (out_dist_ids_host && out_dist_probs_host) {
+            int32_t* d_ids = out_dist_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+            float* d_probs = out_dist_probs_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+            for (int i = 0; i < n_keep; ++i) {
+                d_ids[i] = entries[static_cast<size_t>(i)].id;
+                d_probs[i] = probs[static_cast<size_t>(i)];
+            }
+        }
+        if (out_confidences_host) {
+            out_confidences_host[e] = probs[static_cast<size_t>(chosen_idx)];
+        }
+        prev_id = chosen_tok;
     }
 }
 

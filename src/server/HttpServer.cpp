@@ -1477,7 +1477,8 @@ public:
         value["dflash2"]["enabled"] = engineTelemetry.dflash2Enabled;
         value["dflash2"]["quant"] = engineTelemetry.dflash2Quant;
         value["dflash2"]["block_size"] = engineTelemetry.dflash2BlockSize;
-        value["dflash2"]["greedy_only"] = true;
+        value["dflash2"]["greedy_only"] = false;
+        value["dflash2"]["sampling_max_top_k"] = 64;
         value["prefix_cache"]["enabled"] = options.reuseSessions;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);

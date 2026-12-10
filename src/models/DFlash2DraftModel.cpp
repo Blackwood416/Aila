@@ -426,11 +426,63 @@ struct DFlash2DraftModel::DraftL0Plan {
 
 DFlash2DraftModel::DFlash2DraftModel() = default;
 
+struct DFlash2DraftModel::CtxL0Plan {
+    aurex::Context* actx = nullptr;
+    ze_command_list_handle_t cls[4]{nullptr, nullptr, nullptr, nullptr};
+    std::unique_ptr<aurex::EventPool> events;
+    int32_t* d_start_pos = nullptr;
+    int32_t* h_start_pos = nullptr;
+    bool pending = false;
+
+    const void* state_k0 = nullptr;
+    const void* state_v0 = nullptr;
+    int kv_capacity = 0;
+    const void* src_dev = nullptr;
+
+    void WaitPending() {
+        if (pending && events) {
+            (void)zeEventHostSynchronize(events->event(0), UINT64_MAX);
+            pending = false;
+        }
+    }
+
+    void DestroyCommandLists() {
+        WaitPending();
+        if (actx) {
+            (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (cls[i]) {
+                (void)zeCommandListDestroy(cls[i]);
+                cls[i] = nullptr;
+            }
+        }
+    }
+
+    ~CtxL0Plan() {
+        DestroyCommandLists();
+        events.reset();
+        if (actx) {
+            auto& q = actx->sycl_queue();
+            if (d_start_pos) { sycl::free(d_start_pos, q); d_start_pos = nullptr; }
+            if (h_start_pos) { sycl::free(h_start_pos, q); h_start_pos = nullptr; }
+        }
+    }
+};
+
 DFlash2DraftModel::~DFlash2DraftModel() {
     WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx_l0_plan_.reset();
     l0_plan_.reset();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
+    }
+}
+
+void DFlash2DraftModel::WaitPendingL0ContextSync() {
+    if (ctx_l0_plan_) {
+        ctx_l0_plan_->WaitPending();
     }
 }
 
@@ -788,16 +840,14 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     const HostTensorView pred_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.predecessor_codebook"));
     const HostTensorView succ_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.successor_codebook"));
+    pred_codebook_host_ = reinterpret_cast<const bf16*>(pred_hv.ptr);
+    succ_codebook_host_ = reinterpret_cast<const bf16*>(succ_hv.ptr);
+    backing_weights_ = std::move(lazy_weights);
     if (codebooks_on_host_) {
-        pred_codebook_host_ = reinterpret_cast<const bf16*>(pred_hv.ptr);
-        succ_codebook_host_ = reinterpret_cast<const bf16*>(succ_hv.ptr);
         host_bytes += pred_hv.bytes + succ_hv.bytes;
-        backing_weights_ = std::move(lazy_weights);
     } else {
         pred_codebook_dev_ = upload_tensor("candidate_selector.predecessor_codebook");
         succ_codebook_dev_ = upload_tensor("candidate_selector.successor_codebook");
-        pred_codebook_host_ = nullptr;
-        succ_codebook_host_ = nullptr;
     }
 
     weight_device_bytes_ = dev_bytes;
@@ -927,12 +977,162 @@ std::unique_ptr<DFlash2DraftModel::State> DFlash2DraftModel::CreateState(
     return state;
 }
 
+bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
+                                                 State& state,
+                                                 const bf16* target_hidden_concat_dev,
+                                                 int start_pos,
+                                                 int count) {
+    static const bool s_l0_ctx = aila::env::read_flag("AILA_DFLASH2_L0_CTX", true);
+    if (!s_l0_ctx || !loaded_ || count < 1 || count > 4) return false;
+    if (count > scratch_ctx_cap_ || !target_hidden_concat_dev) return false;
+    if (cfg_.sliding_window <= 0 && start_pos + count > state.kv_capacity) return false;
+    if (state.layers.size() != layers_.size() || layers_.empty()) return false;
+
+    const int H = cfg_.hidden_size;
+    const int fc_in = cfg_.num_taps() * H;
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    if ((fc_nf4_.valid() && ((fc_in % 256) != 0 || (H % 256) != 0)) ||
+        (layers_[0].k_proj_nf4.valid() && ((H % 256) != 0))) {
+        return false;
+    }
+
+    auto& actx = ctx.aurex();
+    if (!ctx_l0_plan_) {
+        ctx_l0_plan_ = std::make_unique<CtxL0Plan>();
+        ctx_l0_plan_->actx = &actx;
+        auto& q = actx.sycl_queue();
+        ctx_l0_plan_->d_start_pos = sycl::malloc_device<int32_t>(1, q);
+        ctx_l0_plan_->h_start_pos = sycl::malloc_host<int32_t>(1, q);
+        ctx_l0_plan_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+        if (!ctx_l0_plan_->d_start_pos || !ctx_l0_plan_->h_start_pos) {
+            ctx_l0_plan_.reset();
+            return false;
+        }
+    }
+    auto& plan = *ctx_l0_plan_;
+    const void* k0 = state.layers[0].k.data();
+    const void* v0 = state.layers[0].v.data();
+    const bool key_match =
+        plan.state_k0 == k0 &&
+        plan.state_v0 == v0 &&
+        plan.kv_capacity == state.kv_capacity &&
+        plan.src_dev == static_cast<const void*>(target_hidden_concat_dev);
+    if (!key_match) {
+        plan.DestroyCommandLists();
+        plan.state_k0 = k0;
+        plan.state_v0 = v0;
+        plan.kv_capacity = state.kv_capacity;
+        plan.src_dev = static_cast<const void*>(target_hidden_concat_dev);
+    }
+
+    ze_command_list_handle_t& cl = plan.cls[count - 1];
+    if (!cl) {
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cl) != ZE_RESULT_SUCCESS) {
+            cl = nullptr;
+            return false;
+        }
+        auto barrier = [&]() {
+            if (zeCommandListAppendBarrier(cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("DFlash2CtxL0: barrier failed");
+            }
+        };
+        auto append_linear = [&](const Tensor& raw_w,
+                                 const Nf4LinearWeight& nf4_w,
+                                 const bf16* in_ptr,
+                                 bf16* out_ptr,
+                                 int rows,
+                                 int out_dim,
+                                 int in_dim) {
+            if (nf4_w.valid()) {
+                const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
+                    ? aurex::DType::BF16 : aurex::DType::F32;
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+                const auto x_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+            } else {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(raw_w.data()), out_dim, in_dim, aurex::DType::BF16);
+                const auto x_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+            }
+        };
+
+        try {
+            if (zeCommandListAppendMemoryCopy(cl, plan.d_start_pos, plan.h_start_pos, sizeof(int32_t),
+                                              nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("DFlash2CtxL0: start_pos copy failed");
+            }
+            append_linear(fc_w_, fc_nf4_, target_hidden_concat_dev, ctx_proj_buf_.data_as<bf16>(),
+                          count, H, fc_in);
+            barrier();
+            ::ops::append_dflash2_rmsnorm_bf16_l0(
+                actx, cl, ctx_proj_buf_.data_as<bf16>(), hidden_norm_w_.data_as<bf16>(),
+                ctx_norm_buf_.data_as<bf16>(), count, H, cfg_.rms_norm_eps);
+            barrier();
+            for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+                auto& lw = layers_[static_cast<size_t>(l)];
+                auto& kv = state.layers[static_cast<size_t>(l)];
+                append_linear(lw.k_proj_w, lw.k_proj_nf4, ctx_norm_buf_.data_as<bf16>(),
+                              ctx_k_buf_.data_as<bf16>(), count, kv_dim, H);
+                append_linear(lw.v_proj_w, lw.v_proj_nf4, ctx_norm_buf_.data_as<bf16>(),
+                              ctx_v_buf_.data_as<bf16>(), count, kv_dim, H);
+                barrier();
+                ::ops::append_dflash2_write_ctx_kv_ctrl_bf16_l0(
+                    actx, cl,
+                    ctx_k_buf_.data_as<bf16>(), ctx_v_buf_.data_as<bf16>(),
+                    lw.k_norm_w.data_as<bf16>(),
+                    kv.k.data_as<bf16>(), kv.v.data_as<bf16>(),
+                    plan.d_start_pos,
+                    count, cfg_.num_key_value_heads, cfg_.head_dim, state.kv_capacity,
+                    cfg_.rope_theta, cfg_.rms_norm_eps);
+                if (l + 1 < cfg_.num_hidden_layers) barrier();
+            }
+            if (zeCommandListAppendBarrier(cl, plan.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListClose(cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("DFlash2CtxL0: close failed");
+            }
+        } catch (const std::exception& ex) {
+            AILA_LOG_WARN("[DFlash2] Context L0 graph build failed, falling back to SYCL: %s", ex.what());
+            (void)zeCommandListDestroy(cl);
+            cl = nullptr;
+            return false;
+        }
+    }
+
+    // Ensure any previous SYCL context append finished and previous L0 start_pos copy completed.
+    WaitPendingContextSync();
+    plan.WaitPending();
+    *plan.h_start_pos = start_pos;
+    plan.events->reset(0);
+    if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &cl, nullptr) != ZE_RESULT_SUCCESS) {
+        return false;
+    }
+    plan.pending = true;
+    state.prefix_len = start_pos + count;
+    return true;
+}
+
 void DFlash2DraftModel::AppendTargetContext(Context& ctx,
                                             State& state,
                                             const bf16* target_hidden_concat_dev,
                                             int start_pos,
                                             int count) {
     if (!loaded_ || count <= 0) return;
+    WaitPendingL0ContextSync();
     if (cfg_.sliding_window <= 0 && start_pos + count > state.kv_capacity) {
         throw std::runtime_error("DFlash2DraftModel::AppendTargetContext exceeded KV capacity");
     }
@@ -995,6 +1195,7 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
                                         const State& state,
                                         const bf16* block_embeds_dev,
                                         int start_pos) {
+    WaitPendingL0ContextSync();
     if (!loaded_) {
         throw std::runtime_error("DFlash2DraftModel::ForwardBlock called before Load");
     }
@@ -1130,7 +1331,10 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
                                              const int32_t* cand_ids_dev,
                                              const float* unary_vals_dev,
                                              int anchor_token_id,
-                                             std::vector<int32_t>& out_tokens) {
+                                             std::vector<int32_t>& out_tokens,
+                                             const DFlash2DraftSamplingParams* sample_params,
+                                             DFlash2DraftDist* out_dist,
+                                             std::vector<float>* out_margins) {
     const int proposals = cfg_.num_proposals();
     const int K = cfg_.selector_top_k;
     const int R = cfg_.selector_rank;
@@ -1140,21 +1344,58 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
               selector_hidden_proj_nf4_, pred_view, selector_proj_h_, proposals, R, cfg_.hidden_size);
 
     out_tokens.resize(static_cast<size_t>(proposals));
-    if (codebooks_on_host_) {
+    const bool do_sample = (sample_params != nullptr && sample_params->do_sample && sample_params->rng != nullptr);
+    const bool has_banned = (sample_params != nullptr && sample_params->banned_tokens != nullptr && !sample_params->banned_tokens->empty());
+    const bool use_host = (codebooks_on_host_ || do_sample || has_banned) && (pred_codebook_host_ != nullptr);
+    if (use_host) {
         std::vector<bf16> proj_h_host(static_cast<size_t>(proposals) * static_cast<size_t>(R));
         std::vector<int32_t> cand_ids_host(static_cast<size_t>(proposals) * static_cast<size_t>(K));
         std::vector<float> unary_vals_host(static_cast<size_t>(proposals) * static_cast<size_t>(K));
         ctx.memcpy_d2h(proj_h_host.data(), selector_proj_h_.data(), proj_h_host.size() * sizeof(bf16));
         ctx.memcpy_d2h(cand_ids_host.data(), cand_ids_dev, cand_ids_host.size() * sizeof(int32_t));
         ctx.memcpy_d2h(unary_vals_host.data(), unary_vals_dev, unary_vals_host.size() * sizeof(float));
-        ::ops::dflash2_selector_greedy_host(
-            proj_h_host.data(),
-            cand_ids_host.data(),
-            unary_vals_host.data(),
-            pred_codebook_host_,
-            succ_codebook_host_,
-            proposals, K, R, cfg_.vocab_size, anchor_token_id,
-            out_tokens.data());
+        if (do_sample) {
+            if (out_dist) {
+                out_dist->top_k = K;
+                out_dist->ids.assign(static_cast<size_t>(proposals) * static_cast<size_t>(K), -1);
+                out_dist->probs.assign(static_cast<size_t>(proposals) * static_cast<size_t>(K), 0.0f);
+                out_dist->counts.assign(static_cast<size_t>(proposals), 0);
+                out_dist->confidences.assign(static_cast<size_t>(proposals), 0.0f);
+            }
+            ::ops::dflash2_selector_sample_host(
+                proj_h_host.data(),
+                cand_ids_host.data(),
+                unary_vals_host.data(),
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, cfg_.vocab_size, anchor_token_id,
+                sample_params->inv_temperature,
+                sample_params->top_k,
+                sample_params->top_p,
+                sample_params->banned_tokens,
+                *sample_params->rng,
+                out_tokens.data(),
+                out_dist ? out_dist->ids.data() : nullptr,
+                out_dist ? out_dist->probs.data() : nullptr,
+                out_dist ? out_dist->counts.data() : nullptr,
+                out_dist ? out_dist->confidences.data() : nullptr);
+            if (out_margins) {
+                if (out_dist) *out_margins = out_dist->confidences;
+                else out_margins->clear();
+            }
+        } else {
+            if (out_margins) out_margins->resize(static_cast<size_t>(proposals));
+            ::ops::dflash2_selector_greedy_host(
+                proj_h_host.data(),
+                cand_ids_host.data(),
+                unary_vals_host.data(),
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, cfg_.vocab_size, anchor_token_id,
+                out_tokens.data(),
+                out_margins ? out_margins->data() : nullptr,
+                sample_params ? sample_params->banned_tokens : nullptr);
+        }
     } else {
         ::ops::dflash2_selector_greedy_device(
             ctx,
@@ -1167,6 +1408,7 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
             selected_toks_dev_.data_as<int32_t>());
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
+        if (out_margins) out_margins->clear();
     }
 }
 
@@ -1174,7 +1416,10 @@ void DFlash2DraftModel::SelectTokensFromLogits(Context& ctx,
                                                const bf16* pred_hidden_dev,
                                                const bf16* unary_logits_dev,
                                                int anchor_token_id,
-                                               std::vector<int32_t>& out_tokens) {
+                                               std::vector<int32_t>& out_tokens,
+                                               const DFlash2DraftSamplingParams* sample_params,
+                                               DFlash2DraftDist* out_dist,
+                                               std::vector<float>* out_margins) {
     const int proposals = cfg_.num_proposals();
     ::ops::dflash2_row_topk_bf16(
         ctx,
@@ -1194,7 +1439,10 @@ void DFlash2DraftModel::SelectTokensFromLogits(Context& ctx,
         topk_ids_dev_.data_as<int32_t>(),
         topk_vals_dev_.data_as<float>(),
         anchor_token_id,
-        out_tokens);
+        out_tokens,
+        sample_params,
+        out_dist,
+        out_margins);
 }
 
 
@@ -1208,7 +1456,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                                const DFlash2LmHeadL0Desc& lm_head,
                                                bf16* logits_dev,
                                                std::vector<int32_t>& out_tokens,
-                                               std::vector<float>* out_margins) {
+                                               std::vector<float>* out_margins,
+                                               const DFlash2DraftSamplingParams* sample_params,
+                                               DFlash2DraftDist* out_dist) {
     static const bool s_l0_draft = aila::env::read_flag("AILA_DFLASH2_L0_DRAFT", true);
     if (!s_l0_draft || !loaded_) return false;
     if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::None || !lm_head.weight_ptr || !logits_dev) return false;
@@ -1261,6 +1511,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
     auto& plan = *l0_plan_;
     const void* k0 = state.layers[0].k.data();
     const void* v0 = state.layers[0].v.data();
+    const bool do_sample = (sample_params != nullptr && sample_params->do_sample && sample_params->rng != nullptr);
+    const bool has_banned = (sample_params != nullptr && sample_params->banned_tokens != nullptr && !sample_params->banned_tokens->empty());
+    const bool need_host_selector = (codebooks_on_host_ || do_sample || has_banned) && (pred_codebook_host_ != nullptr);
     const bool cache_hit =
         plan.cl != nullptr &&
         plan.state_k0 == k0 &&
@@ -1276,7 +1529,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         plan.use_host_anchor == use_host_anchor &&
         plan.mask_embeds_dev == (use_host_anchor ? static_cast<const void*>(mask_embeds_dev) : nullptr) &&
         plan.block_embeds_dev_fallback == (!use_host_anchor ? static_cast<const void*>(block_embeds_dev_fallback) : nullptr) &&
-        plan.codebooks_on_host == codebooks_on_host_;
+        plan.codebooks_on_host == need_host_selector;
 
     if (!cache_hit) {
         plan.DestroyCommandList();
@@ -1538,8 +1791,8 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 topk_vals_dev_.data_as<float>());
             barrier();
 
-            // 11. D2H small selector tensors (~5 KB total) when codebooks live on host
-            if (codebooks_on_host_) {
+            // 11. D2H small selector tensors (~5 KB total) when selector runs on host
+            if (need_host_selector) {
                 const size_t proj_bytes = static_cast<size_t>(proposals) * static_cast<size_t>(R) * sizeof(bf16);
                 const size_t ids_bytes = static_cast<size_t>(proposals) * static_cast<size_t>(K) * sizeof(int32_t);
                 const size_t vals_bytes = static_cast<size_t>(proposals) * static_cast<size_t>(K) * sizeof(float);
@@ -1571,7 +1824,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         plan.use_host_anchor = use_host_anchor;
         plan.mask_embeds_dev = use_host_anchor ? static_cast<const void*>(mask_embeds_dev) : nullptr;
         plan.block_embeds_dev_fallback = !use_host_anchor ? static_cast<const void*>(block_embeds_dev_fallback) : nullptr;
-        plan.codebooks_on_host = codebooks_on_host_;
+        plan.codebooks_on_host = need_host_selector;
     }
 
     // Ensure any prior SYCL AppendTargetContext writes to draft KV cache are visible to ze_compute_queue().
@@ -1590,22 +1843,53 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         return false;
     }
 
+    // After zeEventHostSynchronize(plan.events->event(0)), any earlier L0 context append on the same
+    // in-order ze_compute_queue() is guaranteed complete as well.
+    if (ctx_l0_plan_) ctx_l0_plan_->pending = false;
+
     out_tokens.resize(static_cast<size_t>(proposals));
-    if (codebooks_on_host_) {
-        ::ops::dflash2_selector_greedy_host(
-            plan.h_selector_proj,
-            plan.h_topk_ids,
-            plan.h_topk_vals,
-            pred_codebook_host_,
-            succ_codebook_host_,
-            proposals, K, R, V, anchor_token_id,
-            out_tokens.data());
-        if (out_margins) {
-            out_margins->resize(static_cast<size_t>(proposals));
-            for (int j = 0; j < proposals; ++j) {
-                const float* rv = plan.h_topk_vals + static_cast<size_t>(j) * static_cast<size_t>(K);
-                (*out_margins)[static_cast<size_t>(j)] = (K >= 2) ? (rv[0] - rv[1]) : 100.0f;
+    if (need_host_selector) {
+        if (do_sample) {
+            if (out_dist) {
+                out_dist->top_k = K;
+                out_dist->ids.assign(static_cast<size_t>(proposals) * static_cast<size_t>(K), -1);
+                out_dist->probs.assign(static_cast<size_t>(proposals) * static_cast<size_t>(K), 0.0f);
+                out_dist->counts.assign(static_cast<size_t>(proposals), 0);
+                out_dist->confidences.assign(static_cast<size_t>(proposals), 0.0f);
             }
+            ::ops::dflash2_selector_sample_host(
+                plan.h_selector_proj,
+                plan.h_topk_ids,
+                plan.h_topk_vals,
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, V, anchor_token_id,
+                sample_params->inv_temperature,
+                sample_params->top_k,
+                sample_params->top_p,
+                sample_params->banned_tokens,
+                *sample_params->rng,
+                out_tokens.data(),
+                out_dist ? out_dist->ids.data() : nullptr,
+                out_dist ? out_dist->probs.data() : nullptr,
+                out_dist ? out_dist->counts.data() : nullptr,
+                out_dist ? out_dist->confidences.data() : nullptr);
+            if (out_margins) {
+                if (out_dist) *out_margins = out_dist->confidences;
+                else out_margins->clear();
+            }
+        } else {
+            if (out_margins) out_margins->resize(static_cast<size_t>(proposals));
+            ::ops::dflash2_selector_greedy_host(
+                plan.h_selector_proj,
+                plan.h_topk_ids,
+                plan.h_topk_vals,
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, V, anchor_token_id,
+                out_tokens.data(),
+                out_margins ? out_margins->data() : nullptr,
+                sample_params ? sample_params->banned_tokens : nullptr);
         }
     } else {
         ::ops::dflash2_selector_greedy_device(

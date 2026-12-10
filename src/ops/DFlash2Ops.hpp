@@ -3,6 +3,7 @@
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
 #include <cstdint>
+#include <random>
 #include <vector>
 #include <sycl/sycl.hpp>
 
@@ -137,7 +138,35 @@ void dflash2_selector_greedy_host(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_host);
+    int32_t* out_tokens_host,
+    float* out_margins_host = nullptr,
+    const std::vector<int>* banned_tokens = nullptr);
+
+// Single-request sampling CandidateSelector walk on CPU (using host/mmap BF16 codebooks).
+// Builds exact normalized draft distribution q_e over the top-K candidates using post-selector scores,
+// temperature, eff_top_k, top_p, and optional banned tokens, draws token x_{e+1} ~ q_e sequentially,
+// and outputs both sampled tokens and per-slot discrete distributions for exact Leviathan rejection sampling.
+void dflash2_selector_sample_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    float inv_temperature,
+    int eff_top_k,
+    float top_p,
+    const std::vector<int>* banned_tokens,
+    std::mt19937& rng,
+    int32_t* out_tokens_host,
+    int32_t* out_dist_ids_host,
+    float* out_dist_probs_host,
+    int* out_dist_counts_host,
+    float* out_confidences_host = nullptr);
 
 // Single-request greedy CandidateSelector walk on GPU (using device BF16 codebooks).
 void dflash2_selector_greedy_device(

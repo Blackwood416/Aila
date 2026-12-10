@@ -386,6 +386,130 @@ void run_quant_ablation(Context& ctx,
     }
 }
 
+
+void test_selector_sampling_and_margins() {
+    std::cout << "=== Test: dflash2_selector_sample_host & post-selector margins ===\n";
+    const int slots = 2;
+    const int K = 4;
+    const int R = 4;
+    const int V = 16;
+    const int anchor = 1;
+
+    // Simple deterministic codebooks & proj_h so slot 0 gets pairwise bonus on token 5, slot 1 on token 7.
+    std::vector<bf16> proj_h(static_cast<size_t>(slots * R), bf16(1.0f));
+    std::vector<bf16> pred_cb(static_cast<size_t>(V * R), bf16(0.0f));
+    std::vector<bf16> succ_cb(static_cast<size_t>(V * R), bf16(0.0f));
+    for (int r = 0; r < R; ++r) {
+        pred_cb[anchor * R + r] = bf16(0.5f);
+        succ_cb[5 * R + r] = bf16(1.0f);   // dot = 4 * 0.5 = +2.0 for token 5 after anchor 1
+        succ_cb[3 * R + r] = bf16(0.0f);
+        pred_cb[5 * R + r] = bf16(0.5f);
+        succ_cb[7 * R + r] = bf16(1.5f);   // dot = 4 * 0.75 = +3.0 for token 7 after token 5
+    }
+    // Slot 0 unary: tok 3 has 1.5, tok 5 has 1.0 -> post-selector: tok 5 = 3.0, tok 3 = 1.5 (margin = 1.5!)
+    std::vector<int32_t> cand_ids = {
+        3, 5, 6, 8,
+        4, 7, 9, 10
+    };
+    std::vector<float> unary_vals = {
+        1.5f, 1.0f, 0.2f, -1.0f,
+        1.0f, 0.5f, 0.0f, -2.0f
+    };
+
+    // 1. Greedy with post-selector margins + banned token check
+    std::vector<int32_t> greedy_toks(slots, -1);
+    std::vector<float> margins(slots, 0.0f);
+    ops::dflash2_selector_greedy_host(
+        proj_h.data(), cand_ids.data(), unary_vals.data(),
+        pred_cb.data(), succ_cb.data(),
+        slots, K, R, V, anchor, greedy_toks.data(), margins.data(), nullptr);
+    check(greedy_toks[0] == 5, "greedy post-selector picks token 5 over unary-higher token 3");
+    check(greedy_toks[1] == 7, "greedy slot 1 chains from token 5 to pick token 7");
+    check(std::fabs(margins[0] - 1.5f) < 1e-3f, "post-selector margin slot 0 == 1.5");
+
+    std::vector<int> banned = {5};
+    std::vector<int32_t> banned_toks(slots, -1);
+    ops::dflash2_selector_greedy_host(
+        proj_h.data(), cand_ids.data(), unary_vals.data(),
+        pred_cb.data(), succ_cb.data(),
+        slots, K, R, V, anchor, banned_toks.data(), nullptr, &banned);
+    check(banned_toks[0] == 3, "greedy selector respects banned token 5");
+
+    // 2. Sampling distribution sum == 1, top_k/top_p truncation, and lossless rejection sampling parity
+    std::mt19937 rng1(12345), rng2(12345);
+    std::vector<int32_t> s1(slots), s2(slots);
+    std::vector<int32_t> d_ids(static_cast<size_t>(slots * K), -1);
+    std::vector<float> d_probs(static_cast<size_t>(slots * K), 0.0f);
+    std::vector<int> d_cnt(slots, 0);
+    std::vector<float> d_conf(slots, 0.0f);
+    ops::dflash2_selector_sample_host(
+        proj_h.data(), cand_ids.data(), unary_vals.data(),
+        pred_cb.data(), succ_cb.data(),
+        slots, K, R, V, anchor, 1.0f, 3, 0.95f, nullptr, rng1,
+        s1.data(), d_ids.data(), d_probs.data(), d_cnt.data(), d_conf.data());
+    ops::dflash2_selector_sample_host(
+        proj_h.data(), cand_ids.data(), unary_vals.data(),
+        pred_cb.data(), succ_cb.data(),
+        slots, K, R, V, anchor, 1.0f, 3, 0.95f, nullptr, rng2,
+        s2.data(), nullptr, nullptr, nullptr, nullptr);
+    check(s1 == s2, "dflash2_selector_sample_host deterministic for fixed seed");
+    for (int e = 0; e < slots; ++e) {
+        check(d_cnt[e] >= 1 && d_cnt[e] <= 3, "sample dist count within [1, eff_top_k]");
+        float sum = 0.0f;
+        for (int i = 0; i < d_cnt[e]; ++i) sum += d_probs[static_cast<size_t>(e * K + i)];
+        check(std::fabs(sum - 1.0f) < 1e-4f, "sample dist probabilities sum to 1.0");
+        check(d_conf[e] > 0.0f && d_conf[e] <= 1.0001f, "sample confidence in (0, 1]");
+    }
+
+    // 3. Statistical verification of Leviathan rejection sampling with mismatched support (target has extra token 11)
+    const int32_t t_ids[5] = {5, 3, 6, 8, 11};
+    const float t_probs[5] = {0.42f, 0.25f, 0.13f, 0.05f, 0.15f}; // sums to 1.0; token 11 not in draft top-4!
+    std::vector<int> counts(V, 0);
+    std::mt19937 rng_stat(424242);
+    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    const int N = 40000;
+    for (int it = 0; it < N; ++it) {
+        ops::dflash2_selector_sample_host(
+            proj_h.data(), cand_ids.data(), unary_vals.data(),
+            pred_cb.data(), succ_cb.data(),
+            1, K, R, V, anchor, 1.0f, K, 1.0f, nullptr, rng_stat,
+            s1.data(), d_ids.data(), d_probs.data(), d_cnt.data(), nullptr);
+        const int32_t x = s1[0];
+        float p_x = 0.0f;
+        for (int i = 0; i < 5; ++i) if (t_ids[i] == x) { p_x = t_probs[i]; break; }
+        float q_x = 0.0f;
+        for (int i = 0; i < d_cnt[0]; ++i) if (d_ids[i] == x) { q_x = d_probs[i]; break; }
+        int32_t out = -1;
+        if (udist(rng_stat) <= (q_x > 0.0f ? std::min(1.0f, p_x / q_x) : 0.0f)) {
+            out = x;
+        } else {
+            float res_p[5]{};
+            float res_sum = 0.0f;
+            for (int i = 0; i < 5; ++i) {
+                float qv = 0.0f;
+                for (int j = 0; j < d_cnt[0]; ++j) if (d_ids[j] == t_ids[i]) { qv = d_probs[j]; break; }
+                res_p[i] = std::max(0.0f, t_probs[i] - qv);
+                res_sum += res_p[i];
+            }
+            const float u = udist(rng_stat) * res_sum;
+            float cdf = 0.0f;
+            out = t_ids[4];
+            for (int i = 0; i < 5; ++i) {
+                if (res_p[i] <= 0.0f) continue;
+                cdf += res_p[i];
+                out = t_ids[i];
+                if (u <= cdf) break;
+            }
+        }
+        counts[static_cast<size_t>(out)]++;
+    }
+    for (int i = 0; i < 5; ++i) {
+        const double emp = static_cast<double>(counts[static_cast<size_t>(t_ids[i])]) / static_cast<double>(N);
+        const double err = std::fabs(emp - static_cast<double>(t_probs[i]));
+        check(err < 0.012, "lossless rejection sampling empirical prob matches target within 1.2%");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -407,6 +531,7 @@ int main(int argc, char** argv) {
         run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden);
     } else {
         test_validation_guards();
+        test_selector_sampling_and_margins();
         test_row_topk(ctx);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);

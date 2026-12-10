@@ -953,22 +953,40 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         }
 
         if (dflash2_ && dflash2_state_) {
+            const bool df_sample_ok = !tuned_cfg.do_sample ||
+                ops::can_use_device_sampling(config_.vocab_size, tuned_cfg);
             const bool dflash2_eligible =
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
-                (!tuned_cfg.do_sample && !tuned_cfg.has_penalties()) &&
+                df_sample_ok && !tuned_cfg.has_penalties() &&
                 (gen_config.thinking_budget_tokens <= 0) &&
                 (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
             if (!dflash2_eligible) {
                 if (!dflash2_fallback_logged_) {
-                    AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only greedy without penalties or thinking budget)");
+                    AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
                     dflash2_fallback_logged_ = true;
                 }
             } else {
                 auto t_df_start = std::chrono::high_resolution_clock::now();
+                dflash2_->SyncPendingL0();
                 backend_->reset();
                 cached_ids_.clear();
                 dflash2_->ResetStats();
                 dflash2_state_->Reset();
+
+                std::mt19937 df_rng(
+                    (gen_config.do_sample && gen_config.use_fixed_seed)
+                        ? static_cast<uint32_t>(tuned_cfg.sampling_seed)
+                        : std::random_device{}());
+                aila::DFlash2DraftSamplingParams df_sample{};
+                const aila::DFlash2DraftSamplingParams* df_sample_ptr = nullptr;
+                if (tuned_cfg.do_sample) {
+                    df_sample.do_sample = true;
+                    df_sample.inv_temperature = 1.0f / std::max(tuned_cfg.temperature, 1e-6f);
+                    df_sample.top_k = tuned_cfg.top_k;
+                    df_sample.top_p = std::clamp(tuned_cfg.top_p, 1e-6f, 1.0f);
+                    df_sample.rng = &df_rng;
+                    df_sample_ptr = &df_sample;
+                }
 
                 std::vector<int32_t> prompt_i32(full_ids.begin(), full_ids.end());
                 auto* q4e_df = (model_spec_.family == ModelFamily::Qwen4Exp)
@@ -979,10 +997,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 int32_t anchor_tok = 0;
                 if (q4e_df) {
                     anchor_tok = dflash2_->PrefillQwen4Exp(
-                        *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32);
+                        *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
                 } else {
                     anchor_tok = dflash2_->PrefillQwen35(
-                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32);
+                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
                 }
                 auto t_df_prefill = std::chrono::high_resolution_clock::now();
 
@@ -1046,12 +1064,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         if (cur_len + B > backend_->max_seq_len()) break;
                         const int rem = max_new_tokens - generated_count;
                         aila::DFlash2StepResult step = q4e_df
-                            ? dflash2_->StepGreedyQwen4Exp(
+                            ? dflash2_->StepQwen4Exp(
                                   *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn)
-                            : dflash2_->StepGreedyQwen35(
+                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
+                            : dflash2_->StepQwen35(
                                   *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn);
+                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }
