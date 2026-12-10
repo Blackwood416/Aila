@@ -2233,6 +2233,10 @@ html, body {
   border-left: 2px solid var(--text);
 }
 .sidebar :is(.session-item, .btn, input),
+.params-drawer :is(.btn, textarea, input:not([type="range"]), select),
+.composer-wrap :is(.composer, .btn, .edit-banner),
+.concurrent-view :is(.concurrent-pane, .concurrent-hint, .btn, textarea, input, select),
+.msg :is(.msg-bubble, .msg-role-badge, .msg-error) { border-radius: 0; }
 .param-dflash2-hint {
   font-size: 11.5px;
   line-height: 1.4;
@@ -2241,10 +2245,6 @@ html, body {
   background: var(--sem-warn-soft);
   color: var(--sem-warn);
 }
-.params-drawer :is(.btn, textarea, input:not([type="range"]), select),
-.composer-wrap :is(.composer, .btn, .edit-banner),
-.concurrent-view :is(.concurrent-pane, .concurrent-hint, .btn, textarea, input, select),
-.msg :is(.msg-bubble, .msg-role-badge, .msg-error) { border-radius: 0; }
 .composer { border-top-color: var(--border-strong); }
 .msg-bubble { border-left: 2px solid var(--border-strong); }
 .msg-user .msg-bubble { border-left: 1px solid var(--border); border-right: 2px solid var(--border-strong); }
