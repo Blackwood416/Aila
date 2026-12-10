@@ -59,6 +59,8 @@
       reasoningEffortSupported: false,
       reasoningEffortLevels: [],
       defaultReasoningEffort: '',
+      dflash2Enabled: false,
+      dflash2BlockSize: 0,
     },
     apiKey: '',
     authPromptDismissed: false,
@@ -439,6 +441,13 @@
     }
   }
 
+  function syncDflash2TemperatureHint() {
+    const el = $('param-dflash2-hint');
+    if (!el) return;
+    const show = Boolean(state.server.dflash2Enabled) && Number(state.settings.temperature) > 0;
+    el.classList.toggle('hidden', !show);
+  }
+
   function syncSettingsInputs() {
     clampSettings();
     const active = document.activeElement;
@@ -452,6 +461,7 @@
     $('param-max-limit').textContent = t('maxTokensLimitFmt', { max: state.server.maxCompletionTokens });
     if (active !== $('param-temperature')) $('param-temperature').value = state.settings.temperature;
     $('val-temperature').textContent = Number(state.settings.temperature).toFixed(2);
+    syncDflash2TemperatureHint();
     if (active !== $('param-top-p')) $('param-top-p').value = state.settings.topP;
     $('val-top-p').textContent = Number(state.settings.topP).toFixed(2);
     if (active !== $('param-top-k')) $('param-top-k').value = state.settings.topK;
@@ -477,6 +487,7 @@
     $('val-temperature').textContent = state.settings.temperature.toFixed(2);
     $('val-top-p').textContent = state.settings.topP.toFixed(2);
     syncReasoningEffortControl();
+    syncDflash2TemperatureHint();
     saveState();
     updateModelUi();
     if (!$('api-modal').classList.contains('hidden')) renderApiModal();
@@ -680,7 +691,7 @@
     }
 
     const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
-    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? 'gen' : 'empty');
+    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
     if (contentEl._contentKey !== contentKey) {
       contentEl._contentKey = contentKey;
       if (content) {
@@ -1213,6 +1224,9 @@
         const existingBadge = left.querySelector('.pane-live-badge');
         if (live && !existingDot) {
           left.insertAdjacentHTML('beforeend', '<span class="pulse-dot"></span><span class="muted pane-live-badge">' + esc(t('streamingBadge')) + '</span>');
+        } else if (live && existingBadge) {
+          const badgeText = t('streamingBadge');
+          if (existingBadge.textContent !== badgeText) existingBadge.textContent = badgeText;
         } else if (!live) {
           if (existingDot) existingDot.remove();
           if (existingBadge) existingBadge.remove();
@@ -2282,7 +2296,12 @@
       if (typeof data.default_reasoning_effort === 'string') {
         state.server.defaultReasoningEffort = data.default_reasoning_effort;
       }
+      if (data.dflash2 && data.dflash2.enabled !== undefined) {
+        state.server.dflash2Enabled = Boolean(data.dflash2.enabled);
+        state.server.dflash2BlockSize = Number(data.dflash2.block_size) || 0;
+      }
       syncReasoningEffortControl();
+      syncDflash2TemperatureHint();
       updateAuthUi();
       if (window.AilaExtras) window.AilaExtras.onHealthUpdate(data);
       if (!state.initUi.restarting) {
@@ -3192,6 +3211,8 @@
 
   function switchLanguage(nextLang) {
     window.AilaI18n.setLang(nextLang);
+    updateHealthPillDisplay();
+    syncDflash2TemperatureHint();
     updateModelUi();
     renderAll();
     if (!$('health-modal').classList.contains('hidden') && state.lastHealth) {
@@ -3873,6 +3894,11 @@
       window.AilaMonitor.init({
         onTelemetryUpdate(data) {
           state.lastTelemetry = data;
+          if (data && data.engine && data.engine.dflash2_enabled !== undefined) {
+            state.server.dflash2Enabled = Boolean(data.engine.dflash2_enabled);
+            state.server.dflash2BlockSize = Number(data.engine.dflash2_block_size) || 0;
+            syncDflash2TemperatureHint();
+          }
           updateHealthPillDisplay();
         },
         openLogsModal(open) {

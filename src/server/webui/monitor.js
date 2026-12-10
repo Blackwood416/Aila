@@ -247,7 +247,7 @@
     }
   }
 
-  function renderSlots(slots, maxSessions, mtpEnabled) {
+  function renderSlots(slots, maxSessions, mtpEnabled, dflash2Enabled) {
     const grid = $('mon-slots-grid');
     const summary = $('mon-slots-summary');
     if (!grid) return;
@@ -332,7 +332,9 @@
             '<strong class="mono">' + esc(t('monSlotLabelFmt', { n: s.slot || 1 })) + '</strong>' +
             '<span class="mon-slot-state ' + stClass + '">' + esc(stLabel) + '</span>' +
           '</div>' +
-          (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '') +
+          (dflash2Enabled
+            ? '<span class="mon-mini-badge mon-badge-emerald mono">DFlash2</span>'
+            : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '')) +
         '</div>' +
         '<div class="mon-slot-body">' +
           '<div class="mon-slot-col">' +
@@ -484,13 +486,18 @@
       if (rawModelState === 'generating') {
         const toks = metric(st.active_tokens_generated);
         const liveTps = Number(spd.decode_tok_per_s || 0);
-        phaseMetricsEl.textContent = [toks === null ? '' : fmtInt(toks) + ' tokens', liveTps > 0 ? liveTps.toFixed(1) + ' tok/s' : ''].filter(Boolean).join(' · ') || '—';
+        phaseMetricsEl.textContent = [toks === null ? '' : t('monPhaseGenTokFmt', { toks: fmtInt(toks) }), liveTps > 0 ? liveTps.toFixed(1) + ' tok/s' : ''].filter(Boolean).join(' · ') || '—';
       } else if (rawModelState === 'reading') {
         const pTok = fmtInt(st.active_prompt_tokens || 0);
         const cTok = Number(st.active_cached_tokens || 0);
-        phaseMetricsEl.textContent = pTok + ' prompt tok' + (cTok > 0 ? (' (' + fmtInt(cTok) + ' cached)') : '');
+        phaseMetricsEl.textContent = cTok > 0
+          ? t('monPhaseReadingCachedFmt', { prompt: pTok, cached: fmtInt(cTok) })
+          : t('monPhaseReadingFmt', { prompt: pTok });
       } else if (rawModelState === 'queued') {
-        phaseMetricsEl.textContent = (st.queued_requests || 0) + ' queued · ' + (st.active_requests || 0) + ' active';
+        phaseMetricsEl.textContent = t('monPhaseQueuedFmt', {
+          queued: st.queued_requests || 0,
+          active: st.active_requests || 0,
+        });
       } else {
         const lastTps = Number(spd.last_decode_tok_per_s || 0);
         phaseMetricsEl.textContent = lastTps > 0 ? (t('monLastDecode') + ': ' + lastTps.toFixed(1) + ' tok/s') : '—';
@@ -628,9 +635,14 @@
     const hits = Number(eng.prefix_cache_hits || 0);
     if ($('mon-prefix-reused')) $('mon-prefix-reused').textContent = fmtCompact(reused);
     if ($('mon-prefix-hits')) $('mon-prefix-hits').textContent = t('monHitsFmt', { hits: fmtInt(hits) });
+    const dflash2Enabled = Boolean(eng.dflash2_enabled);
+    const dfBlock = Number(eng.dflash2_block_size) || 0;
     const mtpBadge = $('mon-mtp-badge');
     if (mtpBadge) {
-      if (eng.mtp_enabled) {
+      if (dflash2Enabled) {
+        mtpBadge.className = 'mon-mini-badge mon-badge-emerald mono';
+        mtpBadge.textContent = dfBlock > 0 ? t('monDflash2OnFmt', { b: dfBlock }) : t('monDflash2On');
+      } else if (eng.mtp_enabled) {
         mtpBadge.className = 'mon-mini-badge mon-badge-emerald mono';
         mtpBadge.textContent = t('monMtpOnFmt', {
           w: eng.mtp_width || 2,
@@ -643,11 +655,16 @@
     }
     if ($('mon-mtp-detail')) {
       const parts = [];
-      if (eng.mtp_accept_rate !== null && eng.mtp_accept_rate !== undefined && Number.isFinite(Number(eng.mtp_accept_rate))) {
-        parts.push('Accept ' + Number(eng.mtp_accept_rate).toFixed(1) + '%');
-      }
-      if (eng.mtp_avg_window !== null && eng.mtp_avg_window !== undefined && Number.isFinite(Number(eng.mtp_avg_window))) {
-        parts.push('Win ' + Number(eng.mtp_avg_window).toFixed(2));
+      if (dflash2Enabled) {
+        if (eng.dflash2_quant) parts.push(String(eng.dflash2_quant));
+        parts.push(t('monDflash2GreedyTag'));
+      } else {
+        if (eng.mtp_accept_rate !== null && eng.mtp_accept_rate !== undefined && Number.isFinite(Number(eng.mtp_accept_rate))) {
+          parts.push(t('monMtpAcceptShortFmt', { pct: Number(eng.mtp_accept_rate).toFixed(1) }));
+        }
+        if (eng.mtp_avg_window !== null && eng.mtp_avg_window !== undefined && Number.isFinite(Number(eng.mtp_avg_window))) {
+          parts.push(t('monMtpWinShortFmt', { win: Number(eng.mtp_avg_window).toFixed(2) }));
+        }
       }
       if (eng.prefix_cache_idle_sessions !== undefined) {
         parts.push(t('lblIdleSessions') + ': ' + eng.prefix_cache_idle_sessions);
@@ -676,8 +693,15 @@
     const prefixPct = prefixPrompt > 0 && prefixCached !== null ? clampPct(100 * prefixCached / prefixPrompt) : null;
     $('mon-res-prefix-label').textContent = t(active ? 'monBarPrefixReuse' : 'monBarLastPrefixReuse');
     setReadout('prefix', prefixPct === null ? '—' : prefixPct.toFixed(1) + '%', prefixPct);
-    const acceptPct = eng.mtp_enabled ? metric(eng.mtp_accept_rate) : null;
-    setReadout('mtp', acceptPct === null ? '—' : clampPct(acceptPct).toFixed(1) + '%', acceptPct);
+    const mtpBarLbl = $('mon-res-mtp-label');
+    if (dflash2Enabled) {
+      if (mtpBarLbl) mtpBarLbl.textContent = t('monBarDflash2Mode');
+      setReadout('mtp', dfBlock > 0 ? t('monDflash2BarValFmt', { b: dfBlock }) : t('monDflash2BarVal'), 100);
+    } else {
+      if (mtpBarLbl) mtpBarLbl.textContent = t('monBarMtpAccept');
+      const acceptPct = eng.mtp_enabled ? metric(eng.mtp_accept_rate) : null;
+      setReadout('mtp', acceptPct === null ? '—' : clampPct(acceptPct).toFixed(1) + '%', acceptPct);
+    }
     const busySlots = metric(st.active_requests);
     const maxSlots = metric(model.max_sessions);
     setReadout('slots', busySlots !== null && maxSlots > 0 ? fmtInt(busySlots) + ' / ' + fmtInt(maxSlots) : '—',
@@ -685,7 +709,7 @@
 
     // Expert residency and live worker slots
     drawExpertHexGrid(eng, Boolean(opts.forceHex));
-    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled));
+    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled);
 
     // D. Recent Requests Table
     renderRecentRequests(data.recent_requests);

@@ -114,6 +114,14 @@ void TestTelemetryJsonParsing() {
     assert(snap.isMoe && snap.expertsVram == 7224);
     assert(snap.slots.size() == 1 && snap.slots[0].state == "generating");
 
+    Json::Value dfRoot = root;
+    dfRoot["engine"]["mtp_enabled"] = false;
+    dfRoot["engine"]["dflash2_enabled"] = true;
+    dfRoot["engine"]["dflash2_block_size"] = 8;
+    TuiSnapshot dfSnap;
+    assert(ParseTelemetryJson(dfRoot, dfSnap));
+    assert(!dfSnap.mtpEnabled && dfSnap.speculativeLabel == "DFlash 2 B=8");
+
     Json::Value logs(Json::objectValue);
     logs["latest_seq"] = 12;
     Json::Value entry(Json::objectValue);

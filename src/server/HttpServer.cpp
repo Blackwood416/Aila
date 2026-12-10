@@ -119,6 +119,21 @@ bool ParseIntAfterToken(std::string_view text, std::string_view token, int64_t& 
     return true;
 }
 
+bool ParseStringAfterToken(std::string_view text, std::string_view token, std::string& out) {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    size_t end = start;
+    while (end < text.size() && text[end] != ',' && text[end] != ')' &&
+           text[end] != ' ' && text[end] != ';') {
+        ++end;
+    }
+    if (end == start) return false;
+    out.assign(text.data() + start, end - start);
+    return true;
+}
+
 std::string TrimAsciiWhitespace(std::string_view text) {
     size_t start = 0;
     while (start < text.size() && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) {
@@ -389,6 +404,12 @@ struct EngineTelemetryState {
     int mtpDraftSlots = 0;
     std::optional<double> mtpAcceptRate;
     std::optional<double> mtpAvgWindow;
+    bool dflash2Enabled = false;
+    std::string dflash2Quant;
+    int dflash2BlockSize = 0;
+    bool dflash2CodebooksOnHost = true;
+    double dflash2DraftVramMb = 0.0;
+    double dflash2SessionKvMb = 0.0;
     int layers = 0;
     int linearLayers = 0;
 };
@@ -468,7 +489,30 @@ public:
         restartPending = false;
         serviceStartedAt = Clock::now();
         engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "diffusion_gemma_nf4");
-        engineTelemetry.mtpEnabled = (this->options.mtp == "on");
+        std::string dfModel;
+        if (const auto it = this->options.env.find("AILA_DFLASH2_MODEL"); it != this->options.env.end()) {
+            dfModel = it->second;
+        } else if (const char* envDf = std::getenv("AILA_DFLASH2_MODEL")) {
+            dfModel = envDf;
+        }
+        engineTelemetry.dflash2Enabled = !dfModel.empty();
+        if (engineTelemetry.dflash2Enabled) {
+            if (const auto it = this->options.env.find("AILA_DFLASH2_QUANT"); it != this->options.env.end() && !it->second.empty()) {
+                engineTelemetry.dflash2Quant = it->second;
+            } else if (const char* envQ = std::getenv("AILA_DFLASH2_QUANT"); envQ && *envQ) {
+                engineTelemetry.dflash2Quant = envQ;
+            } else {
+                engineTelemetry.dflash2Quant = "nf4";
+            }
+            std::string cbVal;
+            if (const auto it = this->options.env.find("AILA_DFLASH2_GPU_CODEBOOKS"); it != this->options.env.end()) {
+                cbVal = it->second;
+            } else if (const char* envCb = std::getenv("AILA_DFLASH2_GPU_CODEBOOKS")) {
+                cbVal = envCb;
+            }
+            engineTelemetry.dflash2CodebooksOnHost = !(cbVal == "1" || cbVal == "true" || cbVal == "on");
+        }
+        engineTelemetry.mtpEnabled = (this->options.mtp == "on") && !engineTelemetry.dflash2Enabled;
         if (const auto it = this->options.env.find("AILA_Q4E_PLE_HOST_RAM"); it != this->options.env.end()) {
             engineTelemetry.pleHostRam = (it->second == "1" || it->second == "true" || it->second == "on");
         }
@@ -909,11 +953,33 @@ public:
         }
         if (msg.find("[Q4E MTP]") != std::string_view::npos) {
             int64_t en = 0, w = 0, l = 0, lin = 0, ds = 0;
-            if (ParseIntAfterToken(msg, "enabled=", en)) engineTelemetry.mtpEnabled = (en != 0);
+            if (ParseIntAfterToken(msg, "enabled=", en)) engineTelemetry.mtpEnabled = (en != 0) && !engineTelemetry.dflash2Enabled;
             if (ParseIntAfterToken(msg, "width=", w)) engineTelemetry.mtpWidth = static_cast<int>(w);
             if (ParseIntAfterToken(msg, "layers=", l)) engineTelemetry.layers = static_cast<int>(l);
             if (ParseIntAfterToken(msg, "linear=", lin)) engineTelemetry.linearLayers = static_cast<int>(lin);
             if (ParseIntAfterToken(msg, "draft_slots=", ds)) engineTelemetry.mtpDraftSlots = static_cast<int>(ds);
+        }
+        if (msg.find("[DFlash2]") != std::string_view::npos) {
+            if (msg.find("Loaded ") != std::string_view::npos) {
+                engineTelemetry.dflash2Enabled = true;
+                engineTelemetry.mtpEnabled = false;
+                std::string q;
+                if (ParseStringAfterToken(msg, "quant=", q)) engineTelemetry.dflash2Quant = std::move(q);
+                int64_t b = 0;
+                if (ParseIntAfterToken(msg, "block=", b) && b > 0) engineTelemetry.dflash2BlockSize = static_cast<int>(b);
+                double vramMb = 0.0;
+                if (ParseAfterToken(msg, "vram=", vramMb) && vramMb > 0.0) engineTelemetry.dflash2DraftVramMb = vramMb;
+            } else if (msg.find("Server drafter ready ") != std::string_view::npos) {
+                engineTelemetry.dflash2Enabled = true;
+                engineTelemetry.mtpEnabled = false;
+                std::string q;
+                if (ParseStringAfterToken(msg, "quant=", q)) engineTelemetry.dflash2Quant = std::move(q);
+                int64_t cb = 0, bs = 0;
+                if (ParseIntAfterToken(msg, "codebooks_on_host=", cb)) engineTelemetry.dflash2CodebooksOnHost = (cb != 0);
+                if (ParseIntAfterToken(msg, "block_size=", bs) && bs > 0) engineTelemetry.dflash2BlockSize = static_cast<int>(bs);
+                double kvMb = 0.0;
+                if (ParseAfterToken(msg, "session_kv=", kvMb) && kvMb >= 0.0) engineTelemetry.dflash2SessionKvMb = kvMb;
+            }
         }
         if (msg.find("hit_rate=") != std::string_view::npos) {
             double hr = 0.0;
@@ -1408,6 +1474,10 @@ public:
         value["restart_pending"] = restartPending;
         value["auth_required"] = !options.apiKey.empty();
         value["config_path"] = options.configFile.u8string();
+        value["dflash2"]["enabled"] = engineTelemetry.dflash2Enabled;
+        value["dflash2"]["quant"] = engineTelemetry.dflash2Quant;
+        value["dflash2"]["block_size"] = engineTelemetry.dflash2BlockSize;
+        value["dflash2"]["greedy_only"] = true;
         value["prefix_cache"]["enabled"] = options.reuseSessions;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
@@ -1687,6 +1757,12 @@ public:
         eng["mtp_draft_slots"] = engineTelemetry.mtpDraftSlots;
         eng["mtp_accept_rate"] = engineTelemetry.mtpAcceptRate ? Json::Value(*engineTelemetry.mtpAcceptRate) : Json::Value();
         eng["mtp_avg_window"] = engineTelemetry.mtpAvgWindow ? Json::Value(*engineTelemetry.mtpAvgWindow) : Json::Value();
+        eng["dflash2_enabled"] = engineTelemetry.dflash2Enabled;
+        eng["dflash2_quant"] = engineTelemetry.dflash2Quant;
+        eng["dflash2_block_size"] = engineTelemetry.dflash2BlockSize;
+        eng["dflash2_codebooks_on_host"] = engineTelemetry.dflash2CodebooksOnHost;
+        eng["dflash2_draft_vram_mb"] = engineTelemetry.dflash2DraftVramMb;
+        eng["dflash2_session_kv_mb"] = engineTelemetry.dflash2SessionKvMb;
         eng["layers"] = engineTelemetry.layers;
         eng["linear_layers"] = engineTelemetry.linearLayers;
         eng["prefix_cache_enabled"] = options.reuseSessions;

@@ -2233,6 +2233,14 @@ html, body {
   border-left: 2px solid var(--text);
 }
 .sidebar :is(.session-item, .btn, input),
+.param-dflash2-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border: 1px solid var(--attention-edge);
+  background: var(--sem-warn-soft);
+  color: var(--sem-warn);
+}
 .params-drawer :is(.btn, textarea, input:not([type="range"]), select),
 .composer-wrap :is(.composer, .btn, .edit-banner),
 .concurrent-view :is(.concurrent-pane, .concurrent-hint, .btn, textarea, input, select),

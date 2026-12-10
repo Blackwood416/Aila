@@ -2018,6 +2018,10 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         out.mtpEnabled = eng.get("mtp_enabled", false).asBool();
         out.mtpWidth = eng.get("mtp_width", 0u).asUInt();
         out.mtpDraftSlots = eng.get("mtp_draft_slots", 0u).asUInt();
+        if (eng.get("dflash2_enabled", false).asBool()) {
+            const int dfBlock = eng.get("dflash2_block_size", 0).asInt();
+            out.speculativeLabel = dfBlock > 0 ? ("DFlash 2 B=" + std::to_string(dfBlock)) : "DFlash 2";
+        }
         out.hasMtpAcceptRate = eng["mtp_accept_rate"].isNumeric();
         out.mtpAcceptRate = out.hasMtpAcceptRate ? eng["mtp_accept_rate"].asDouble() : 0.0;
         out.hasMtpAvgWindow = eng["mtp_avg_window"].isNumeric();
