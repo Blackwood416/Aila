@@ -194,7 +194,6 @@ private:
     std::optional<DecodeWindowResult> ExecuteWindow(int pendingToken,
         const DecodeWindowSelector& acceptFirst, int maxWidth = 0,
         const SamplingInput* sampling = nullptr);
-    void ResetCancelledWindow();
     ExecutionResult Execute(const std::vector<int>& tokenIds,
                             const SamplingInput* sampling,
                             bool captureLogits = false,

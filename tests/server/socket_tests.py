@@ -1426,7 +1426,21 @@ class Runner:
         check(rec_p4["cached_prompt_tokens"] == p4_prompt_tokens - 1,
               f"P4 lost its cached prefix: rec={rec_p4}, prompt_tokens={p4_prompt_tokens}")
 
-        return {"p3_cached": rec_p3["cached_prompt_tokens"], "p4_cached": rec_p4["cached_prompt_tokens"]}
+        # Mid-decode client disconnect must retain usable prefix cache for follow-up retries.
+        p5 = unique_prompt(5, "f")
+        cancelled_stream = self.stream("lru_cancel_prefix", self.chat(p5, LONG_FAKE_TOKENS, stream=True))
+        cancelled_stream.first_role()
+        cancelled_stream.close()
+        self.idle()
+        _, stats_p5 = self.completion("lru_cancel_reuse", self.chat(p5, 4, seed=105))
+        self.idle()
+        rec_p5 = self.wait_record(stats_p5["id"])
+        p5_prompt_tokens = stats_p5["usage"]["prompt_tokens"]
+        check(rec_p5["cached_prompt_tokens"] == p5_prompt_tokens - 1,
+              f"Cancelled stream lost its cached prefix: rec={rec_p5}, prompt_tokens={p5_prompt_tokens}")
+
+        return {"p3_cached": rec_p3["cached_prompt_tokens"], "p4_cached": rec_p4["cached_prompt_tokens"],
+                "p5_cancel_cached": rec_p5["cached_prompt_tokens"]}
 
     def shutdown(self):
         before = self.idle()

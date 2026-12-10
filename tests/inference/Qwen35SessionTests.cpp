@@ -1063,6 +1063,42 @@ void test_byte_budget_and_disabled_snapshots(const std::shared_ptr<DeviceRuntime
            label + ": model teardown retained tracked device resources");
 }
 
+void test_repeat_prompt_snapshots(const std::shared_ptr<DeviceRuntime>& runtime,
+                                  const std::string& modelDirectory,
+                                  const std::shared_ptr<LoadedModel>& model,
+                                  const Tokens& source) {
+    std::cout << "[RUN] Repeat-prompt (N-1)+1 prefill snapshot for Hybrid 2-token, medium, stride and 1-slot"
+              << std::endl;
+    const auto reqOpts = request_options(false, false, 7, 64, 4);
+    auto verifyRepeat = [&](const std::shared_ptr<LoadedModel>& targetModel, size_t len, const std::string& tag) {
+        auto session = targetModel->CreateSession();
+        const Tokens prompt = repeat_tokens(source, len);
+        const Tokens firstGen = run_independent(session, prompt, reqOpts, tag + " initial");
+        const int targetPrefix = static_cast<int>(len - 1);
+        const int restored = session->Truncate(targetPrefix);
+        expect(restored == targetPrefix && session->ContextLength() == targetPrefix,
+               tag + ": Truncate(N-1) did not hit exact N-1 snapshot");
+        const Tokens retryTail{prompt.back()};
+        const Tokens retryGen = run_independent(session, retryTail, reqOpts, tag + " retry");
+        expect_tokens(retryGen, firstGen, tag + " greedy retry");
+        session.reset();
+    };
+    verifyRepeat(model, 2, "Hybrid-4slot-len2");
+    verifyRepeat(model, 17, "Hybrid-4slot-len17");
+    verifyRepeat(model, static_cast<size_t>(kSnapshotStep), "Hybrid-4slot-stride64");
+    expect(model->ActiveSessions() == 0, "Repeat-prompt fixture retained sessions");
+
+    ModelOptions singleOpts;
+    singleOpts.maxSequenceLength = kCapacity;
+    singleOpts.maxSessions = 1;
+    singleOpts.maxRecurrentSnapshots = 1;
+    auto singleModel = load_hybrid(runtime, modelDirectory, singleOpts);
+    verifyRepeat(singleModel, 2, "Hybrid-1slot-len2");
+    verifyRepeat(singleModel, static_cast<size_t>(kSnapshotStep), "Hybrid-1slot-stride64");
+    expect(singleModel->ActiveSessions() == 0, "1-slot repeat-prompt fixture retained sessions");
+    singleModel.reset();
+}
+
 void run_tests(const std::string& modelDirectory, const std::string& selectedCase) {
     ScopedLogLevel quiet(aila::LogLevel::Error);
     ScopedEnvironment globalKv("AILA_KV_QUANT", "0");
@@ -1117,6 +1153,11 @@ void run_tests(const std::string& modelDirectory, const std::string& selectedCas
         finishSelectedCase();
         return;
     }
+    if (selectedCase == "repeat-prompt-snapshot") {
+        test_repeat_prompt_snapshots(runtime, modelDirectory, model, cases[0].prompt);
+        finishSelectedCase();
+        return;
+    }
     if (fullFixture) test_quantized_session_admission(runtime, model);
     // Keep this before larger forwards: its first 96-token chunk grows the
     // loaded slot from 64 to 128 and provides the deterministic Scheduler gate.
@@ -1139,6 +1180,11 @@ void run_tests(const std::string& modelDirectory, const std::string& selectedCas
                                              reference, emptyRuntimeBytes, false);
     test_byte_budget_and_disabled_snapshots(runtime, modelDirectory, cases[0].prompt,
                                              reference, emptyRuntimeBytes, true);
+    model = load_hybrid(runtime, modelDirectory, options);
+    test_repeat_prompt_snapshots(runtime, modelDirectory, model, cases[0].prompt);
+    model.reset();
+    expect(runtime->Memory().currentBytes == emptyRuntimeBytes,
+           "Repeat-prompt teardown retained tracked device resources");
 }
 
 } // namespace
@@ -1152,7 +1198,7 @@ int main(int argc, char** argv) {
             const std::string argument = argv[i];
             if (argument == "--help") {
                 std::cout << "Usage: Qwen35SessionTests [--model <Qwen3.5 Hybrid directory>] [--storage nf4|bf16]\n"
-                             "                         [--case all|four-sessions|interleaved-logits|legacy-last-rows]\n"
+                             "                         [--case all|four-sessions|interleaved-logits|legacy-last-rows|repeat-prompt-snapshot]\n"
                              "Fallback environment: AILA_QWEN35_TEST_MODEL (NF4), AILA_QWEN35_BF16_TEST_MODEL (BF16)\n"
                              "Real GPU fixture: four shared sessions, Scheduler, recurrent rollback,\n"
                              "resource budgets and BF16 scoped/global KV admission. Context 512.\n"
@@ -1173,7 +1219,8 @@ int main(int argc, char** argv) {
                 selectedCase = argv[++i];
                 caseSpecified = true;
                 expect(selectedCase == "all" || selectedCase == "four-sessions" ||
-                           selectedCase == "interleaved-logits" || selectedCase == "legacy-last-rows",
+                           selectedCase == "interleaved-logits" || selectedCase == "legacy-last-rows" ||
+                           selectedCase == "repeat-prompt-snapshot",
                        "Unknown fixture case: " + selectedCase);
                 continue;
             }

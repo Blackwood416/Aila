@@ -1380,7 +1380,21 @@ void TestDecodeWindowCommit() {
         request->Step();
         if (during) f.state->duringForward = [&] { request->Cancel(); };
         request->Step(); request->Cancel(); request->Step();
-        Expect(f.state->context.empty() && request->Progress().status == RequestStatus::Cancelled, "Cancelled MTP session not reset");
+        const std::vector<int> fullSeq{1, 2, 10, 11, 12, 13};
+        Expect(request->Progress().status == RequestStatus::Cancelled, "Cancelled MTP request did not finish Cancelled");
+        Expect(!f.state->context.empty() && f.state->context.size() <= fullSeq.size() &&
+                   static_cast<int>(f.state->context.size()) == f.session->ContextLength() &&
+                   f.state->context == std::vector<int>(fullSeq.begin(), fullSeq.begin() + f.state->context.size()),
+               "Cancelled MTP session did not preserve a verified prefix");
+        f.state->duringForward = nullptr;
+        request.reset();
+        auto resumeOpts = Options(1);
+        resumeOpts.generation.do_sample = false;
+        f.state->samples.push_back(14);
+        auto resumed = RequestState::Create(f.session, {5}, resumeOpts);
+        const auto resumedOut = Complete(resumed);
+        Expect(resumedOut.size() == 1 && f.session->ContextLength() == static_cast<int>(f.state->context.size()),
+               "Session was not cleanly reusable after decode-window cancellation");
     }
     auto f = MakeFixture(); f.state->windowEnabled = true; f.state->samples = {10, 11, 12, 13};
     auto options = Options(4); options.generation.do_sample = false;

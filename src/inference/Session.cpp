@@ -243,12 +243,6 @@ std::optional<DecodeWindowResult> SessionState::ExecuteWindow(
     return result;
 }
 
-void SessionState::ResetCancelledWindow() {
-    std::lock_guard<std::mutex> lock(operationMutex);
-    backend->Reset();
-    if (CheckedContextLength(*backend, capacity) != 0)
-        throw Error(ErrorCode::RuntimeFault, "Cancelled decode window did not reset");
-}
 
 std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
     const std::vector<SessionDecodeInput>& rows) {

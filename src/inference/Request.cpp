@@ -297,7 +297,6 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
     }
     try {
         if (cancelRequested.load(std::memory_order_acquire)) {
-            if (usedDecodeWindow) session->ResetCancelledWindow();
             return Finish(RequestStatus::Cancelled);
         }
         ExecutionResult result;
@@ -387,7 +386,6 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                     usedDecodeWindow = true;
                     pendingToken = -1;
                     if (cancelRequested.load(std::memory_order_acquire)) {
-                        session->ResetCancelledWindow();
                         return Finish(RequestStatus::Cancelled);
                     }
                     result.tokenId = window->tokenId;
@@ -405,7 +403,6 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
             result = session->Execute({pendingToken}, nextSample);
             pendingToken = -1;
             if (cancelRequested.load(std::memory_order_acquire)) {
-                if (usedDecodeWindow) session->ResetCancelledWindow();
                 return Finish(RequestStatus::Cancelled);
             }
         } else if (snapshot.status == RequestStatus::Finalizing) {
@@ -413,8 +410,6 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
             // completed session is ready for an appended prompt without replay.
             session->Execute({pendingToken}, nullptr);
             pendingToken = -1;
-            if (usedDecodeWindow && cancelRequested.load(std::memory_order_acquire))
-                session->ResetCancelledWindow();
             return Finish(cancelRequested.load(std::memory_order_acquire)
                               ? RequestStatus::Cancelled
                               : RequestStatus::Completed, {}, std::nullopt, RequestEndReason::Length);

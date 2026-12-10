@@ -67,6 +67,8 @@ public:
         // Float payload reservation: persistent host mirrors plus the maximum
         // retained snapshots. Excludes STL metadata, allocator and driver use.
         std::size_t HostReservationBytes() const { return hostReservationBytes_; }
+        std::size_t MaxSnapshots() const noexcept { return boundedSnapshots_ ? maxSnapshots_ : 0; }
+        bool HasSnapshotAt(int length) const noexcept { return snapshots_.find(length) != snapshots_.end(); }
 
     private:
         friend class Qwen35HybridBackend;
@@ -152,6 +154,8 @@ public:
     // Borrowed last-token row, consumed before another operation on the slot.
     Tensor& Forward(Context& ctx, Session& session, const int* tokenIdsDevice, int count,
                     const int* hostTokenIds = nullptr);
+    Tensor& Forward(Context& ctx, Session& session, const int* tokenIdsDevice, int count,
+                    const ForwardOptions& options);
     bool CanUseDecodeGraph(const Session& session) const;
     bool PrepareDecodeGraph(Context& ctx, Session& session);
     bool SupportsDecodeBatch() const noexcept;
@@ -288,13 +292,16 @@ private:
     bool EnsureDecodeGraph(Context& ctx, Session& session);
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
-                        int count, bool lastTokenOnly, const int* hostTokenIds = nullptr);
+                        int count, bool lastTokenOnly, const int* hostTokenIds = nullptr,
+                        SnapshotPolicy snapshotPolicy = SnapshotPolicy::ReusablePrefix,
+                        bool forceSnapshot = false);
     std::unique_ptr<Session> CreateSessionImpl(Context& ctx, bool quantizedKv,
                                               bool boundedSnapshots, std::size_t maxSnapshots);
     friend class InferenceEngine;
     Session& DefaultSession(Context& ctx);
     void ValidateSession(const Session& session) const;
-    void CaptureSnapshot(Context& ctx, Session& session, int nextLength, int tokenCount);
+    void CaptureSnapshot(Context& ctx, Session& session, int nextLength, int tokenCount,
+                         bool force = false);
 
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_scores(Context& ctx, int seq_len);

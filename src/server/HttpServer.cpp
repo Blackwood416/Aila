@@ -2367,20 +2367,82 @@ void RequestRun::Execute() noexcept {
     auto releaseInference = [&] {
         // Release stays on the request job, never the HTTP loop. Publish the
         // reusable session before the terminal tells the agent to continue.
-        if (request) { request->Release(); request.reset(); }
-        if (session && service && keepableSession &&
-            outcome == "completed" && !cancelled.load() && !ioFailed.load()) {
+        const bool wasCancelledOrAborted = cancelled.load() || ioFailed.load();
+        const bool canAttemptReuse = session && service && keepableSession &&
+            !service->stopping.load() && (outcome == "completed" || wasCancelledOrAborted);
+        if (request) {
+            if (canAttemptReuse && wasCancelledOrAborted) {
+                try { (void)request->Cancel(1500ms); } catch (...) {}
+            }
+            request->Release();
+            request.reset();
+        }
+        if (canAttemptReuse) {
             try {
-                const auto state = session->Query(5s);
-                const bool keep = !state.busy && state.contextLength &&
-                                  *state.contextLength == completedTokens.size();
+                auto state = session->Query(5s);
+                if (state.busy && wasCancelledOrAborted) {
+                    // Request::Release() triggers async cancellation; wait briefly for
+                    // the in-flight worker step to drain before reading contextLength.
+                    const auto drainDeadline = Clock::now() + 15s;
+                    while (state.busy && !service->stopping.load() && Clock::now() < drainDeadline) {
+                        std::this_thread::sleep_for(25ms);
+                        state = session->Query(5s);
+                    }
+                }
+                size_t keepLen = 0;
+                bool keep = !state.busy && state.contextLength && *state.contextLength > 0 &&
+                            !completedTokens.empty();
+                if (keep) {
+                    keepLen = static_cast<size_t>(*state.contextLength);
+                    if (keepLen > completedTokens.size()) {
+                        // Speculative windows can verify tokens ahead of streamed output;
+                        // roll back to a verified snapshot within known completedTokens.
+                        const auto trunc = session->Truncate(static_cast<uint32_t>(completedTokens.size()), 5s);
+                        keepLen = trunc.contextLength ? static_cast<size_t>(*trunc.contextLength) : 0;
+                        if (keepLen == 0 || keepLen > completedTokens.size()) {
+                            keep = false;
+                        }
+                    }
+                    if (keep && !completedImageSpans.empty()) {
+                        while (keep && keepLen > 0) {
+                            bool adjusted = false;
+                            for (const auto& span : completedImageSpans) {
+                                if (keepLen > span.startToken && keepLen < span.endToken) {
+                                    const auto trunc = session->Truncate(static_cast<uint32_t>(span.startToken), 5s);
+                                    const size_t nextLen = trunc.contextLength ? static_cast<size_t>(*trunc.contextLength) : 0;
+                                    if (nextLen >= keepLen) {
+                                        keep = false;
+                                        keepLen = 0;
+                                    } else {
+                                        keepLen = nextLen;
+                                    }
+                                    adjusted = true;
+                                    break;
+                                }
+                            }
+                            if (!adjusted) break;
+                        }
+                        if (keepLen == 0 || keepLen > completedTokens.size()) {
+                            keep = false;
+                        } else {
+                            completedImageSpans.erase(
+                                std::remove_if(completedImageSpans.begin(), completedImageSpans.end(),
+                                    [keepLen](const VisionTokenSpan& span) {
+                                        return span.endToken > keepLen;
+                                    }),
+                                completedImageSpans.end());
+                        }
+                    }
+                }
                 if (prefix_diag_enabled()) {
-                    AILA_LOG_WARN("[PfxDiag] release busy=%d ctx_len=%lld completed=%zu imgs=%zu keep=%d",
+                    AILA_LOG_WARN("[PfxDiag] release busy=%d ctx_len=%lld completed=%zu keep_len=%zu imgs=%zu cancelled=%d keep=%d",
                         state.busy ? 1 : 0,
                         state.contextLength ? (long long)*state.contextLength : -1LL,
-                        completedTokens.size(), completedImageSpans.size(), keep ? 1 : 0);
+                        completedTokens.size(), keep ? keepLen : 0, completedImageSpans.size(),
+                        wasCancelledOrAborted ? 1 : 0, keep ? 1 : 0);
                 }
                 if (keep) {
+                    completedTokens.resize(keepLen);
                     service->KeepSession({std::move(session), std::move(completedTokens),
                                           std::move(completedImageSpans)});
                 }

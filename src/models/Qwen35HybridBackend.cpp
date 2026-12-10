@@ -2951,17 +2951,26 @@ Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, 
 Tensor& Qwen35HybridBackend::Forward(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len,
     const int* host_token_ids) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, host_token_ids);
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, host_token_ids,
+                       SnapshotPolicy::ReusablePrefix, false);
+}
+
+Tensor& Qwen35HybridBackend::Forward(
+    Context& ctx, Session& session, const int* token_ids_device, int seq_len,
+    const ForwardOptions& options) {
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, options.host_token_ids,
+                       options.snapshot_policy, options.capture_snapshot);
 }
 
 Tensor& Qwen35HybridBackend::ForwardLegacyLogits(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, false, nullptr);
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, false, nullptr,
+                       SnapshotPolicy::ReusablePrefix, false);
 }
 
 Tensor& Qwen35HybridBackend::ForwardImpl(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len, bool lastTokenOnly,
-    const int* host_token_ids) {
+    const int* host_token_ids, SnapshotPolicy snapshotPolicy, bool forceSnapshot) {
     ctx.clear_precomputed_argmax();
     ValidateSession(session);
     if (&ctx != context_) {
@@ -2989,8 +2998,11 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             Tensor* result = nullptr;
             for (int off = 0; off < seq_len; off += max_slice) {
                 const int step = std::min(max_slice, seq_len - off);
+                const bool is_last_slice = (off + step == seq_len);
                 result = &ForwardImpl(ctx, session, token_ids_device + off, step, lastTokenOnly,
-                                      host_token_ids ? (host_token_ids + off) : nullptr);
+                                      host_token_ids ? (host_token_ids + off) : nullptr,
+                                      is_last_slice ? snapshotPolicy : SnapshotPolicy::ReusablePrefix,
+                                      is_last_slice ? forceSnapshot : false);
             }
             return *result;
         }
@@ -3187,7 +3199,9 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             }
         }
 
-        CaptureSnapshot(ctx, session, cached_len, 1);
+        if (snapshotPolicy == SnapshotPolicy::ReusablePrefix) {
+            CaptureSnapshot(ctx, session, cached_len, 1, forceSnapshot);
+        }
         session.currentLength_ = cached_len;
         if (lastTokenOnly) {
             lastTokenLogits_ = Tensor::view(
@@ -3432,7 +3446,9 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         }
     }
 
-    CaptureSnapshot(ctx, session, cached_len, seq_len);
+    if (snapshotPolicy == SnapshotPolicy::ReusablePrefix) {
+        CaptureSnapshot(ctx, session, cached_len, seq_len, forceSnapshot);
+    }
     session.currentLength_ = cached_len;
     if (lastTokenOnly) {
         auto* last = static_cast<bf16*>(buf_.logits.data()) +
@@ -3445,7 +3461,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
 }
 
 void Qwen35HybridBackend::CaptureSnapshot(
-    Context& ctx, Session& session, int nextLength, int tokenCount) {
+    Context& ctx, Session& session, int nextLength, int tokenCount, bool force) {
     if (!decoderPlan_->hasRecurrentLayers ||
         (session.boundedSnapshots_ && session.maxSnapshots_ == 0)) {
         return;
@@ -3460,7 +3476,7 @@ void Qwen35HybridBackend::CaptureSnapshot(
         }
     }
     if (step <= 0) step = 64;
-    if (tokenCount <= 1 && nextLength % step != 0) return;
+    if (!force && tokenCount <= 1 && nextLength % step != 0) return;
 
     // Preserve the existing checkpoint boundary. No per-layer synchronization
     // is introduced into normal execution.

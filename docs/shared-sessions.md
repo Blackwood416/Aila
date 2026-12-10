@@ -87,10 +87,9 @@ Qwen3 的 `Truncate(length)` 恢复到指定长度；Hybrid 向前截断时返�
 
 `stopTokenIds` 中的停止 token 不发布、不写入缓存。到达输出数量上限后，状态先进入 `Finalizing`；再调用一次 `Step()` 写入最后已发布 token，随后进入 `Completed`。因此正常完成的缓存覆盖全部已发布输出。
 
-`Cancel()` 可以从其他线程调用，取消在提交边界或当前同步步骤结束时生效。取消与失败后的 Session 复用边界分为三种情况：
-- **普通取消/普通失败**：保留实际已消费的缓存前缀（可能不包含最后一个已发布 token）；上层应查询 `ContextLength()`，按历史协议补算或 Reset。
+`Cancel()` 可以从其他线程调用，取消在提交边界或当前同步步骤结束时生效。取消与失败后的 Session 复用边界分为两种情况：
+- **普通取消/普通失败（含 MTP / DFlash 2 投机解码窗口）**：投机解码窗口会在提交校验前完成回滚并校验 `after == before + consumedInputs`，因此取消后同样保留实际已消费的已验证缓存前缀（不再清空归零）。上层应等待会话不再 `Busy` 后查询 `ContextLength()`：若其落后于已发布序列则保留该前缀长度并补算后缀，若因投机预写入而领先于调用方已知序列则可先 `Truncate` 再复用或 `Reset`。
 - **额度拒绝（`AllocationLimitExceeded` / `ResourceLimit`）**：单行执行遇到额度拒绝时先 drain 再 Reset 该 Session；合批执行遇到额度拒绝时 drain 并 Reset 本步全部参与成员。
-- **MTP 取消检查点**：特定 MTP 窗口取消会调用 `ResetCancelledWindow` 并校验上下文长度归零。
 销毁 Request 释放会话租约，销毁 Session 在执行锁内排空设备工作后释放 KV。Session 和 Request 可在外部模型/运行时句柄释放后继续存活。
 
 进程级日志通过有界 `ScopedLogDeferral` 在设备、会话和请求锁释放后投递，允许日志回调读取状态。`Step()` 在所有执行守卫释放前保留请求强引用，即使日志回调释放调用方最后一个句柄，也不会提前析构；回调中的递归 `Step()` 仍返回 Busy。

@@ -687,11 +687,21 @@ public:
             if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
                           std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                 // Never leave a restored checkpoint stranded in the middle of an image span.
-                for (const auto& span : appliedVisionSpans) {
-                    if (restored > span.startPos && restored < span.startPos + span.tokenCount) {
-                        restored = ModelBackend().Truncate(*cache, span.startPos);
-                        break;
+                while (restored > 0) {
+                    bool adjusted = false;
+                    for (const auto& span : appliedVisionSpans) {
+                        if (restored > span.startPos && restored < span.startPos + span.tokenCount) {
+                            const int nextRestored = ModelBackend().Truncate(*cache, span.startPos);
+                            if (nextRestored >= restored) {
+                                restored = ModelBackend().Truncate(*cache, 0);
+                            } else {
+                                restored = nextRestored;
+                            }
+                            adjusted = true;
+                            break;
+                        }
                     }
+                    if (!adjusted) break;
                 }
                 const size_t beforeCount = appliedVisionSpans.size();
                 appliedVisionSpans.erase(
@@ -749,7 +759,30 @@ public:
                                    bool captureLogits,
                                    int prefillRemaining,
                                    const int* nextTokens, int nextCount) override {
-        return ForwardImpl(tokenIds, sampling, captureLogits, prefillRemaining, nextTokens, nextCount);
+        // Capture a snapshot at (promptEnd - 1) on the final prefill slice so
+        // repeating the exact same prompt (HttpServer caps LCP at prompt.size() - 1)
+        // hits the cached prefix instead of resetting to 0 or an earlier step.
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                      std::is_same_v<Backend, Qwen35HybridBackend>) {
+            if (prefillRemaining == 0 && tokenIds.size() >= 2 &&
+                model->options.maxRecurrentSnapshots != 0 &&
+                !(sampling && sampling->legacyPrefillLogits)) {
+                const std::vector<int> prefix(tokenIds.begin(), tokenIds.end() - 1);
+                const int lastToken = tokenIds.back();
+                (void)ForwardImpl(prefix, nullptr, false, 1, &lastToken, 1,
+                                  /*allowSnapshot=*/true, /*forceSnapshot=*/true);
+                bool allowFinalSnapshot = true;
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    allowFinalSnapshot = cache->snapshot_slots_for_testing().size() >= 2;
+                } else {
+                    allowFinalSnapshot = cache->MaxSnapshots() >= 2;
+                }
+                return ForwardImpl(std::vector<int>{lastToken}, sampling, captureLogits,
+                                   0, nullptr, 0, allowFinalSnapshot, /*forceSnapshot=*/false);
+            }
+        }
+        return ForwardImpl(tokenIds, sampling, captureLogits, prefillRemaining, nextTokens, nextCount,
+                           /*allowSnapshot=*/true, /*forceSnapshot=*/false);
     }
 
 private:
@@ -801,7 +834,9 @@ private:
                                 const SamplingInput* sampling,
                                 bool captureLogits,
                                 int prefillRemaining,
-                                const int* nextTokens = nullptr, int nextCount = 0) {
+                                const int* nextTokens = nullptr, int nextCount = 0,
+                                bool allowSnapshot = true,
+                                bool forceSnapshot = false) {
         aila::ScopedLogDeferral deferLogs;
         auto& device = *model->device;
         std::lock_guard<std::mutex> lock(device.mutex);
@@ -885,6 +920,10 @@ private:
                 if (!forwardedLogits) {
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                         ForwardOptions options;
+                        if (!allowSnapshot) {
+                            options.snapshot_policy = SnapshotPolicy::None;
+                        }
+                        options.capture_snapshot = forceSnapshot;
                         // Intermediate prompt chunks and the final pending
                         // token only update state; their LM head is never read.
                         options.need_logits = sampling != nullptr || captureLogits;
@@ -900,9 +939,15 @@ private:
                         forwardedLogits = &ModelBackend().Forward(context, *cache,
                             slot.tokenIds.data_as<int>(), static_cast<int>(tokenIds.size()), options);
                     } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                        ForwardOptions options;
+                        if (!allowSnapshot) {
+                            options.snapshot_policy = SnapshotPolicy::None;
+                        }
+                        options.capture_snapshot = forceSnapshot;
+                        options.host_token_ids = tokenIds.data();
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
-                            static_cast<int>(tokenIds.size()), tokenIds.data());
+                            static_cast<int>(tokenIds.size()), options);
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),

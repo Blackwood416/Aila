@@ -1421,7 +1421,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
     bool run_adaptive_swap_now = false;
     int adaptive_max_swaps = 4;
-    const bool end_of_prefill = is_prefill && options.need_logits && count > 4;
+    const bool end_of_prefill = is_prefill && (options.need_logits || (options.prefill_remaining == 1 && options.next_prefill_count == 1)) && count > 4;
     if (adaptive_cache_.IsAllocated() && cold_epoch_enabled_) {
         static const int s_adaptive_swap_freq = aila::env::read_int_raw("AILA_Q4E_ADAPTIVE_SWAP_FREQ", 8);
         static const int s_max_swaps = aila::env::read_int_raw("AILA_Q4E_MAX_SWAPS", 4);
