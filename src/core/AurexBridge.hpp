@@ -5,10 +5,58 @@
 
 #include <aurex/aurex.hpp>
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace aila::aurex_bridge {
+
+// Shared model-scoped Aurex scratch arena (and optional pinned host block)
+// for zero-rebuild single-token decode graphs. Serialized callers reuse the
+// same arena across sessions so session creation/destruction keeps exact KV
+// byte accounting while the external DeviceArena stays inside Context::device_budget_.
+struct DecodeGraphWorkspace {
+    Context* context = nullptr;
+    std::shared_ptr<aurex::Context> aurex_ctx;
+    std::unique_ptr<aurex::DeviceArena> arena;
+    std::unique_ptr<aurex::PinnedHostBuffer> host_block;
+    size_t tracked_device_bytes = 0;
+
+    ~DecodeGraphWorkspace() {
+        host_block.reset();
+        arena.reset();
+        if (tracked_device_bytes > 0 && context) {
+            context->release_external_device_bytes(tracked_device_bytes);
+        }
+        tracked_device_bytes = 0;
+    }
+
+    static std::shared_ptr<DecodeGraphWorkspace> Acquire(
+        Context& ctx,
+        std::shared_ptr<DecodeGraphWorkspace>& slot,
+        const std::shared_ptr<aurex::Context>& aurex_ctx,
+        size_t arena_bytes,
+        size_t host_bytes = 0) {
+        if (slot && slot->aurex_ctx.get() == aurex_ctx.get() &&
+            slot->arena && slot->arena->capacity() >= arena_bytes &&
+            (host_bytes == 0 || (slot->host_block && slot->host_block->size() >= host_bytes))) {
+            slot->arena->reset();
+            return slot;
+        }
+        slot.reset();
+        auto ws = std::make_shared<DecodeGraphWorkspace>();
+        ws->context = &ctx;
+        ws->aurex_ctx = aurex_ctx;
+        ctx.track_external_device_bytes(arena_bytes);
+        ws->tracked_device_bytes = arena_bytes;
+        ws->arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, arena_bytes);
+        if (host_bytes > 0) {
+            ws->host_block = std::make_unique<aurex::PinnedHostBuffer>(*aurex_ctx, host_bytes, 64);
+        }
+        slot = ws;
+        return ws;
+    }
+};
 
 inline aurex::DType to_aurex_dtype(aila::DType dt) {
     switch (dt) {

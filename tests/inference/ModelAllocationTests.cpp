@@ -559,6 +559,7 @@ int main(int argc, char** argv) {
         SetEnvironment("AILA_KV_QUANT", "0");
         SetEnvironment("AILA_VLM_KV_QUANT", "0");
         SetEnvironment("AILA_Q35_LINEAR_DELTA", "1");
+        SetEnvironment("AILA_Q35_KV_OFFLOAD", "0");
         aila::env::g_kv_quant_override = false;
         aila::set_log_level(aila::LogLevel::Warning);
         std::cout << "[CONFIG] backend=" << arguments.backend << " model=" << arguments.model

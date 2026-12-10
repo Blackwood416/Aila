@@ -14,8 +14,11 @@
 #include <vector>
 
 namespace aurex {
-class DeviceArena;
+class Context;
 class ExecutableGraph;
+}
+namespace aila::aurex_bridge {
+struct DecodeGraphWorkspace;
 }
 
 struct Qwen3Layer {
@@ -60,13 +63,12 @@ public:
         std::shared_ptr<const SessionOwner> owner_;
         KVCache cache_;
         std::size_t cacheBytes_ = 0;
-        // Declared before decodeGraphArena_ and decodeGraph_ so aurex::Context
+        // Declared before decodeGraphWorkspace_ and decodeGraph_ so aurex::Context
         // outlives both even if Context::release_execution_resources() runs first.
         std::shared_ptr<aurex::Context> graphAurexCtx_;
-        std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
+        std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> decodeGraphWorkspace_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
         int32_t* graphTokenIdDev_ = nullptr;
-        std::size_t graphTrackedDeviceBytes_ = 0;
     };
 
     ~Qwen3Backend() override;
@@ -167,6 +169,7 @@ private:
         Tensor decode_scores, scores, incr_scores;
         Tensor rope_freq;
         Tensor decode_attn_partials; // cache for head_dim=128/256 decode exact partials
+        std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> decode_graph_workspace;
     } buf_;
 
     Tensor decodeBatchLogitsView_;

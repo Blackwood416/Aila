@@ -446,6 +446,7 @@ Qwen35HybridBackend::~Qwen35HybridBackend() {
         try { kv_copy_queue_->wait_and_throw(); } catch (...) {}
     }
     defaultSession_.reset();
+    buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
 }
 
@@ -486,22 +487,15 @@ void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
     graphUsesKvOffload_ = false;
 #endif
     decodeGraph_.reset();
-    decodeGraphArena_.reset();
+    decodeGraphWorkspace_.reset();
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
     graphHiddenDev_ = nullptr;
-    if (graphHostBlock_ && context_) {
-        context_->free_host(graphHostBlock_);
-    }
     graphHostBlock_ = nullptr;
     graphHostHidden_ = nullptr;
     graphHasArgmax_ = false;
     graphNeedsSyclSync_ = true;
     graphLogitsPtr_ = nullptr;
-    if (graphTrackedDeviceBytes_ > 0 && context_) {
-        context_->release_external_device_bytes(graphTrackedDeviceBytes_);
-    }
-    graphTrackedDeviceBytes_ = 0;
 }
 
 Qwen35HybridBackend::Session::~Session() {
@@ -856,6 +850,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     if (context_) context_->synchronize();
     defaultSession_.reset();
+    buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
     decoderPlan_.reset();
     sessionOwner_.reset();
@@ -1872,30 +1867,25 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
     try {
         const size_t max_inter = static_cast<size_t>(
             std::max({2 * ff_dim_, full_fused_qkv_dim_, linear_all_dim_, hidden_size_, max_attn_dim_}));
+        const int H = hidden_size_;
         const size_t est_bytes = std::max<size_t>(
             512 * 1024,
             static_cast<size_t>(10) * (max_inter * sizeof(bf16) + 256) +
-            static_cast<size_t>(hidden_size_) * sizeof(bf16) + 4096);
-        const size_t tracked_bytes = est_bytes + sizeof(aurex::GraphControl);
-        ctx.track_external_device_bytes(tracked_bytes);
-        struct ExternalBudgetGuard {
-            Context& ctx;
-            size_t bytes;
-            bool active = true;
-            ~ExternalBudgetGuard() {
-                if (active) ctx.release_external_device_bytes(bytes);
-            }
-        } budget_guard{ctx, tracked_bytes, true};
-        auto arena = std::make_unique<aurex::DeviceArena>(*aurex_ctx, est_bytes);
+            static_cast<size_t>(H) * sizeof(bf16) + 4096);
+        const size_t header_bytes = (sizeof(Session::DecodeGraphHostBlock) + 63u) & ~size_t(63u);
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const size_t host_bytes = header_bytes + (embed_host_.valid() ? row_bytes : 0u);
+        auto ws = aila::aurex_bridge::DecodeGraphWorkspace::Acquire(
+            ctx, buf_.decode_graph_workspace, aurex_ctx, est_bytes, host_bytes);
+        auto* arena = ws->arena.get();
         auto* token_id_dev = embed_host_.valid()
             ? nullptr
             : static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
         auto* hidden_dev = embed_host_.valid()
-            ? static_cast<bf16*>(arena->allocate(static_cast<size_t>(hidden_size_) * sizeof(bf16), 64))
+            ? static_cast<bf16*>(arena->allocate(static_cast<size_t>(H) * sizeof(bf16), 64))
             : nullptr;
 
         aurex::GraphBuilder gb(*aurex_ctx, *arena);
-        const int H = hidden_size_;
         const int cap = session.Capacity();
         const bool use_jm = use_decode_jm_custom_path(1);
 
@@ -1942,24 +1932,8 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
             return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
         };
 
-        Session::DecodeGraphHostBlock* host_block = nullptr;
+        auto* host_block = ws->host_block->as<Session::DecodeGraphHostBlock>();
         bf16* host_hidden = nullptr;
-        struct HostBlockGuard {
-            Context& ctx;
-            Session::DecodeGraphHostBlock*& ptr;
-            bool active = true;
-            ~HostBlockGuard() {
-                if (active && ptr) {
-                    ctx.free_host(ptr);
-                    ptr = nullptr;
-                }
-            }
-        } host_block_guard{ctx, host_block, true};
-
-        const size_t header_bytes = (sizeof(Session::DecodeGraphHostBlock) + 63u) & ~size_t(63u);
-        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-        const size_t host_bytes = header_bytes + (embed_host_.valid() ? row_bytes : 0u);
-        host_block = static_cast<Session::DecodeGraphHostBlock*>(ctx.alloc_host(host_bytes));
         new (host_block) Session::DecodeGraphHostBlock{};
         if (embed_host_.valid()) {
             host_hidden = reinterpret_cast<bf16*>(
@@ -2229,7 +2203,7 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
         session.graphAurexCtx_ = std::move(aurex_ctx);
-        session.decodeGraphArena_ = std::move(arena);
+        session.decodeGraphWorkspace_ = std::move(ws);
         session.graphTokenIdDev_ = token_id_dev;
         session.graphHiddenDev_ = hidden_dev;
         session.graphHostBlock_ = host_block;
@@ -2248,9 +2222,6 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         session.graphKvAllWritebackDone_ = kv_all_wb_done;
         kv_events_guard.active = false;
 #endif
-        session.graphTrackedDeviceBytes_ = tracked_bytes;
-        host_block_guard.active = false;
-        budget_guard.active = false;
         return true;
     } catch (const std::exception& e) {
         AILA_LOG_WARN("[Qwen3.5] Aurex decode graph compilation failed; falling back to eager: %s", e.what());

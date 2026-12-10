@@ -38,12 +38,24 @@ struct RequestOptions {
     GenerationConfig generation;
     int prefillChunkSize = 512;
     std::vector<int> stopTokenIds;
+    // Honored by RequestState, Scheduler::Submit, StepDecodeBatch, ExecuteWindow,
+    // InferenceWorker, and AilaServer. When generation.thinking_budget_tokens >= 0,
+    // thinkingBudget is required and maxTokens must match it. Direct callers whose
+    // rendered prompt already ends with <think> must set promptOpensThink = true.
     std::optional<aila::generation::ThinkingBudgetOptions> thinkingBudget;
+    // Honored by RequestState, Scheduler::Submit, StepDecodeBatch, ExecuteWindow,
+    // InferenceWorker, and AilaServer.
     std::optional<aila::generation::ToolCallGuardOptions> toolCallGuard;
-    // Explicit replay request. Requires max_new_tokens == 0, no stop tokens
-    // and no thinking budget. Uses normal scheduler admission and cancellation.
+    // Explicit replay request (RequestState, Scheduler::Submit, IPC worker, and
+    // all Model backends). Requires max_new_tokens == 0, no stop tokens,
+    // no thinking budget, and no tool call guard.
     bool prefillOnly = false;
+    // Forces host-side sampling in RequestState (Step and StepDecodeBatch) and
+    // IPC worker across all Model backends; disables device sampling and ExecuteWindow.
     bool forceHostSampling = false;
+    // Honored by RequestState (disables ExecuteWindow), IPC worker, and Model
+    // backends with fast prefill/decode paths (Qwen35HybridBackend, Qwen4ExpBnb4Backend:
+    // skips PrepareDecodeGraph, (N-1)+1 prefill split, and DFlash2 aux capture).
     bool legacyPrefillLogits = false;
 };
 

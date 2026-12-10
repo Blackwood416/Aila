@@ -17,6 +17,9 @@ struct ThinkingBudgetOptions {
     uint32_t maxTokens = 0;
     int32_t openTokenId = -1;
     int32_t closeTokenId = -1;
+    // Set true when promptIds already enter an unclosed reasoning block (for
+    // example, Qwen3.5/Qwen4 chat templates ending with <think>). When false,
+    // budget counting starts only if the model emits openTokenId during decode.
     bool promptOpensThink = false;
     std::vector<int32_t> closeTokenIds;
     // Compatibility with one-shot reasoning budgets: after a forced close,

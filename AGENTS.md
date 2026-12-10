@@ -207,7 +207,7 @@ Documented regressions to avoid:
 
 ## 8. Development, Hygiene & Anti-Entropy Specification
 
-To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these eight rules:
+To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these nine rules:
 
 1. **Mandatory Verification Tiers (`tools/verify-q4e.ps1`)**:
    - Run `-Tier fast` during inner-loop operator/kernel iteration.
@@ -236,5 +236,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - **Single-Row vs. Multi-Row Symmetry**: Single-row and batched (`_rows`) entry points for the same operator must dispatch to numerically symmetric kernel variants so verification and interior-checkpoint canaries stay aligned.
 8. **Commit on Every Completed Round**:
    - Unless the user explicitly asks to defer committing, create a git commit for all verified changes at the end of every completed round (staging only intentional project files, keeping local untracked directories such as `.pi/` unstaged) and include the resulting commit ID in the final reply.
+9. **Real-Model Warmup Discipline**:
+   - Keep warmup enabled across all real-model tests, acceptance probes, and benchmarks (leave `AILA_Q4E_SKIP_WARMUP` / `--no-warmup` / `skip_warmup` off); disable warmup only for isolated single-factor warmup troubleshooting.
 
 

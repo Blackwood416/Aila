@@ -19,7 +19,10 @@
 #include <vector>
 #include <sycl/sycl.hpp>
 
-namespace aila { class DFlash2Runtime; }
+namespace aila {
+class DFlash2Runtime;
+namespace aurex_bridge { struct DecodeGraphWorkspace; }
+}
 
 class Qwen35HybridBackend : public IModelBackend {
     struct SessionOwner {};
@@ -97,15 +100,15 @@ public:
         int embeddingOverrideHiddenSize_ = 0;
 
         // Zero-rebuild native Level Zero single-token decode graph (Aurex).
-        // graphAurexCtx_ is declared before decodeGraphArena_ and decodeGraph_
-        // so aurex::Context outlives both even if Context::release_execution_resources() runs first.
+        // graphAurexCtx_ and decodeGraphWorkspace_ are declared before decodeGraph_
+        // so aurex::Context and the shared arena outlive the compiled graph.
         struct alignas(64) DecodeGraphHostBlock {
             aurex::GraphControl ctrl{};
             alignas(64) int32_t argmax_out = 0;
             alignas(64) int32_t token_id = 0;
         };
         std::shared_ptr<aurex::Context> graphAurexCtx_;
-        std::unique_ptr<aurex::DeviceArena> decodeGraphArena_;
+        std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> decodeGraphWorkspace_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
 #if defined(AILA_HAS_LEVEL_ZERO)
         ze_command_list_handle_t graphCtrlCmdList_ = nullptr;
@@ -122,7 +125,6 @@ public:
         bool graphHasArgmax_ = false;
         bool graphNeedsSyclSync_ = true;
         const void* graphLogitsPtr_ = nullptr;
-        std::size_t graphTrackedDeviceBytes_ = 0;
         std::shared_ptr<sycl::queue> kvCopyQueue_;
     };
 
@@ -261,6 +263,7 @@ private:
         Tensor decode_attn_partials;
         Tensor scores;
         Tensor incr_scores;
+        std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> decode_graph_workspace;
     } buf_;
 
     struct ProjectionWorkspace {
