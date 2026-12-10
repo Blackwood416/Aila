@@ -412,7 +412,10 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
     if (!messages.isArray() || messages.empty() || messages.size() > kMaxMessages) {
         Invalid("messages", "Expected between 1 and 16384 text messages");
     }
-    std::unordered_set<std::string> callIds;
+    // Clients such as OpenCode can reuse short tool-call IDs (for example
+    // "call_0") across separate turns. Because every pending call must receive
+    // a tool result before the next non-tool message, pendingCalls is empty at
+    // each assistant turn and enforces uniqueness within that message.
     std::unordered_map<std::string, std::string> pendingCalls;
     for (Json::ArrayIndex index = 0; index < messages.size(); ++index) {
         const auto& message = messages[index];
@@ -449,7 +452,9 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
                 const auto path = parameter + "[" + std::to_string(callIndex) + "]";
                 Fields(call, {"id", "type", "function"}, path);
                 const auto id = Identifier(call["id"], path + ".id", kMaxToolCallIdBytes);
-                if (!callIds.insert(id).second) Invalid(path + ".id", "Tool call IDs must be unique throughout the history");
+                if (pendingCalls.find(id) != pendingCalls.end()) {
+                    Invalid(path + ".id", "Tool call IDs must be unique within one assistant message");
+                }
                 if (String(call["type"], path + ".type") != "function") Invalid(path + ".type", "Only function calls are supported");
                 Fields(call["function"], {"name", "arguments"}, path + ".function");
                 const auto name = Identifier(call["function"]["name"], path + ".function.name");
