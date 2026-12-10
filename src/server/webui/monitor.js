@@ -16,7 +16,6 @@
     lastData: null,
     isFallback: false,
     showAllRequests: false,
-    pollTick: 0,
     resizeTimer: null,
     lastHexKey: '',
   };
@@ -26,10 +25,6 @@
       return window.AilaAuth.apiFetch(url, init);
     }
     return fetch(url, init);
-  }
-
-  function isDarkTheme() {
-    return document.documentElement.getAttribute('data-theme') !== 'light';
   }
 
   function fmtInt(n) {
@@ -81,6 +76,17 @@
     }
   }
 
+  function metric(raw) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function setReadout(name, text, pct) {
+    $('mon-res-' + name + '-val').textContent = text;
+    $('mon-res-' + name + '-fill').style.width = clampPct(pct) + '%';
+  }
+
   function clampPct(v) {
     const n = Number(v);
     if (!Number.isFinite(n)) return 0;
@@ -91,49 +97,43 @@
     if (!svgEl) return;
     const W = 240;
     const H = 44;
-    const padTop = 4;
-    const padBot = 3;
-    const drawH = H - padTop - padBot;
-
-    const arr = Array.isArray(rawValues) ? rawValues.map((x) => {
-      const n = Number(x);
-      return Number.isFinite(n) && n >= 0 ? n : 0;
-    }) : [];
-
-    const color = opts.color || 'var(--sem-emerald)';
-    const fill = opts.fill || 'rgba(52, 211, 153, 0.14)';
-
-    if (arr.length < 2) {
-      const y = H - padBot;
-      svgEl.innerHTML =
-        '<line x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '" stroke="' + color + '" stroke-opacity="0.3" stroke-width="1.25"/>';
-      return;
-    }
-
-    let maxV = opts.fixedMax || 0;
-    if (!maxV) {
-      for (let i = 0; i < arr.length; i++) {
-        if (arr[i] > maxV) maxV = arr[i];
+    const baseline = H - 3;
+    const samples = Array.isArray(rawValues) ? rawValues.map(metric) : [];
+    const known = samples.filter(x => x !== null);
+    const maxV = opts.fixedMax || Math.max(1, ...known) * 1.12;
+    const color = 'var(--text)';
+    const parts = [];
+    let run = [];
+    function flush() {
+      if (run.length > 1) {
+        const first = run[0][0], last = run[run.length - 1][0];
+        const points = run.map(pt => pt.join(',')).join(' ');
+        parts.push('<polygon points="' + first + ',' + baseline + ' ' + points + ' ' + last + ',' + baseline +
+          '" fill="' + color + '" fill-opacity="0.12"/>');
+        parts.push('<polyline points="' + points + '" fill="none" stroke="' + color +
+          '" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>');
+      } else if (run.length === 1) {
+        parts.push(dot(run[0]));
       }
-      if (maxV <= 0) maxV = 1;
-      else maxV *= 1.12;
+      run = [];
     }
-
-    const n = arr.length;
-    const pts = [];
-    for (let i = 0; i < n; i++) {
-      const x = (i / (n - 1)) * W;
-      const ratio = Math.max(0, Math.min(1, arr[i] / maxV));
-      const y = padTop + (1 - ratio) * drawH;
-      pts.push(x.toFixed(1) + ',' + y.toFixed(1));
+    function dot(pt) {
+      return '<circle cx="' + pt[0] + '" cy="' + pt[1] + '" r="2.2" fill="' + color + '"/>';
     }
-
-    const polyPoints = pts.join(' ');
-    const areaPoints = '0,' + (H - padBot) + ' ' + polyPoints + ' ' + W + ',' + (H - padBot);
-
-    svgEl.innerHTML =
-      '<polygon points="' + areaPoints + '" fill="' + fill + '"/>' +
-      '<polyline points="' + polyPoints + '" fill="none" stroke="' + color + '" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>';
+    let lastPoint = null;
+    samples.forEach((x, i) => {
+      if (x === null) { flush(); lastPoint = null; return; }
+      const px = 3 + i * (W - 6) / Math.max(1, samples.length - 1);
+      const py = baseline - Math.min(1, x / maxV) * (baseline - 4);
+      lastPoint = [px.toFixed(1), py.toFixed(1)];
+      run.push(lastPoint);
+    });
+    const endsInLine = run.length > 1;
+    flush();
+    if (lastPoint && endsInLine) parts.push(dot(lastPoint));
+    svgEl.innerHTML = parts.join('') ||
+      '<line x1="0" y1="' + baseline + '" x2="' + W + '" y2="' + baseline +
+      '" stroke="' + color + '" stroke-opacity="0.25" stroke-width="1"/>';
   }
 
   // Deterministic pseudo-random hash in [0, 1) for stable mosaic ordering
@@ -143,7 +143,7 @@
     return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
   }
 
-  function drawExpertHexGrid(engine, modelState, force) {
+  function drawExpertHexGrid(engine, force) {
     const card = $('mon-hex-card');
     const canvas = $('mon-hex-canvas');
     if (!card || !canvas) return;
@@ -157,57 +157,43 @@
     const ramCount = Math.max(0, total - vramCount);
     const vramRatio = vramCount / total;
     const ramRatio = ramCount / total;
-    const isHot = modelState === 'generating' || modelState === 'reading';
-
-    const wrap = canvas.parentElement;
-    const cssW = Math.max(240, Math.floor((wrap ? wrap.clientWidth : 600) || 600));
-    const dark = isDarkTheme();
-
-    const hexKey = [
-      cssW,
-      dark ? 'd' : 'l',
-      vramCount,
-      total,
-      isHot ? (mon.pollTick % 60) : 'idle',
-    ].join('|');
+    const cssW = Math.floor(canvas.clientWidth);
+    if (cssW < 8) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const hexKey = [cssW, dpr, vramCount, total].join('|');
     if (!force && mon.lastHexKey === hexKey) return;
     mon.lastHexKey = hexKey;
 
-    const cols = cssW >= 680 ? 36 : (cssW >= 460 ? 28 : 20);
-    const rows = 12;
-    const cellCount = cols * rows;
+    const cols = Math.max(8, Math.floor(cssW / 16));
+    // Inset alternate rows by half a pitch on both edges. Odd row count
+    // keeps the top and bottom rows full-width and aligned.
+    const rows = 7;
+    const cellCount = cols * rows - Math.floor(rows / 2);
+    // The API reports totals, not individual expert activity. Show the rounded
+    // aggregate ratio with a stable, evenly distributed mosaic.
+    const filledCount = Math.round(vramRatio * cellCount);
+    const order = Array.from({ length: cellCount }, (_, i) => i).sort((a, b) => hash01(a) - hash01(b));
+    const filled = new Set(order.slice(0, filledCount));
 
     // Pointy-top hexagon geometry
-    const hexW = cssW / (cols + 0.5);
-    const r = Math.max(4.5, Math.min(11, (hexW / Math.sqrt(3)) * 0.92));
+    const hexW = (cssW - 4) / cols;
+    const r = (hexW / Math.sqrt(3)) * 0.92;
     const stepX = Math.sqrt(3) * (r / 0.92);
     const stepY = 1.5 * (r / 0.92);
-    const padX = stepX * 0.52;
+    const padX = 2 + stepX * 0.5;
     const padY = r + 3;
     const cssH = Math.ceil(padY * 2 + (rows - 1) * stepY);
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
       canvas.width = Math.round(cssW * dpr);
       canvas.height = Math.round(cssH * dpr);
-      canvas.style.width = cssW + 'px';
-      canvas.style.height = cssH + 'px';
     }
+    canvas.style.height = cssH + 'px';
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
-
-    // Theme-aware Basalt + Obsidian palette
-    const vramTones = dark
-      ? ['#2c4252', '#3a596e', '#4c758a', '#265850', '#317669']
-      : ['#64748b', '#475569', '#0f766e', '#0d9488', '#334155'];
-    const hotFill = dark ? '#34d399' : '#059669';
-    const hotStroke = dark ? '#a7f3d0' : '#047857';
-    const ramFill = dark ? '#131820' : '#f1f5f9';
-    const ramStroke = dark ? 'rgba(245, 158, 11, 0.52)' : 'rgba(217, 119, 6, 0.65)';
-    const vramStroke = dark ? 'rgba(15, 23, 34, 0.7)' : 'rgba(255, 255, 255, 0.6)';
 
     // Precompute unit pointy-top hexagon offsets
     const vx = new Float32Array(6);
@@ -218,16 +204,13 @@
       vy[k] = r * Math.sin(ang);
     }
 
-    const activeSeed = isHot ? (mon.pollTick * 37 + 11) : -1;
-
+    let idx = 0;
     for (let row = 0; row < rows; row++) {
       const y = padY + row * stepY;
       const offsetX = (row & 1) ? (stepX * 0.5) : 0;
-      for (let col = 0; col < cols; col++) {
-        const idx = row * cols + col;
+      for (let col = 0; col < cols - (row & 1); col++, idx++) {
         const x = padX + col * stepX + offsetX;
-        const h = hash01(idx);
-        const inVram = h < vramRatio;
+        const inVram = filled.has(idx);
 
         ctx.beginPath();
         ctx.moveTo(x + vx[0], y + vy[0]);
@@ -237,25 +220,10 @@
         ctx.closePath();
 
         if (inVram) {
-          const isPulse = isHot && (((idx * 17 + activeSeed) % 19) === 0);
-          if (isPulse) {
-            ctx.fillStyle = hotFill;
-            ctx.fill();
-            ctx.strokeStyle = hotStroke;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          } else {
-            const toneIdx = Math.floor(hash01(idx + 997) * vramTones.length) % vramTones.length;
-            ctx.fillStyle = vramTones[toneIdx];
-            ctx.fill();
-            ctx.strokeStyle = vramStroke;
-            ctx.lineWidth = 0.75;
-            ctx.stroke();
-          }
-        } else {
-          ctx.fillStyle = ramFill;
+          ctx.fillStyle = '#222';
           ctx.fill();
-          ctx.strokeStyle = ramStroke;
+        } else {
+          ctx.strokeStyle = '#858585';
           ctx.lineWidth = 1;
           ctx.stroke();
         }
@@ -268,16 +236,13 @@
     if ($('mon-hex-ram-pct')) $('mon-hex-ram-pct').textContent = ramPctStr + '%';
     if ($('mon-hex-caption')) {
       $('mon-hex-caption').textContent = t('monHexCaptionFmt', {
-        shown: fmtInt(Math.min(cellCount, total)),
         total: fmtInt(total),
-        vramPct: vramPctStr,
-        ramPct: ramPctStr,
       });
     }
     if ($('mon-hex-hit-rate')) {
-      const hr = Number(engine.vram_hit_rate);
-      $('mon-hex-hit-rate').textContent = (Number.isFinite(hr) && hr > 0)
-        ? t('monHexHitRateFmt', { hit: hr.toFixed(1) })
+      const hr = metric(engine.vram_hit_rate);
+      $('mon-hex-hit-rate').textContent = hr !== null
+        ? t('monHexHitRateFmt', { hit: clampPct(hr).toFixed(1) })
         : '';
     }
   }
@@ -341,23 +306,24 @@
         stClass = 'is-cached';
       }
 
-      const tpsVal = isGen
-        ? Number(s.live_tok_per_s || 0)
-        : Number(s.last_tok_per_s || s.live_tok_per_s || 0);
+      // Idle cached slots expose context occupancy, not per-slot history.
+      // Their legacy rate fields describe the server's last request, not this slot.
+      const tpsVal = isGen ? metric(s.live_tok_per_s) : null;
       const tpsText = tpsVal > 0 ? tpsVal.toFixed(1) : '—';
-
-      const ctxUsed = Math.max(0, Number(s.context_used) || 0);
-      const ctxCap = Math.max(0, Number(s.context_capacity) || 0);
+      const ctxUsed = metric(s.context_used) ?? 0;
+      const ctxCap = metric(s.context_capacity) ?? 0;
       const ctxPct = ctxCap > 0 ? clampPct((ctxUsed / ctxCap) * 100) : 0;
-
-      const cacheHit = Number(s.cache_hit_pct);
-      const cacheHitStr = (Number.isFinite(cacheHit) && cacheHit > 0) ? (cacheHit.toFixed(1) + '%') : '—';
-      const prefillVal = Number(s.prefill_tok_per_s);
-      const prefillStr = (Number.isFinite(prefillVal) && prefillVal > 0) ? (fmtInt(prefillVal) + ' t/s') : '—';
-
-      const outStr = (isActive && Number(s.max_new_tokens) > 0)
-        ? (fmtInt(s.output_tokens) + ' / ' + fmtInt(s.max_new_tokens))
-        : fmtInt(s.output_tokens || 0);
+      const prompt = isActive ? metric(s.prompt_tokens) : null;
+      const cached = isActive ? metric(s.cached_tokens) : null;
+      const cacheHit = prompt > 0
+        ? (cached === null ? metric(s.cache_hit_pct) : 100 * cached / prompt)
+        : null;
+      const cacheHitStr = cacheHit === null ? '—' : clampPct(cacheHit).toFixed(1) + '%';
+      const prefillVal = isActive ? metric(s.prefill_tok_per_s) : null;
+      const prefillStr = prefillVal > 0 ? fmtInt(prefillVal) + ' t/s' : '—';
+      const output = isActive ? metric(s.output_tokens) : null;
+      const outStr = output === null ? '—' : fmtInt(output) +
+        (metric(s.max_new_tokens) > 0 ? ' / ' + fmtInt(s.max_new_tokens) : '');
 
       return '<div class="mon-slot-card ' + stClass + '">' +
         '<div class="mon-slot-head">' +
@@ -370,14 +336,14 @@
         '</div>' +
         '<div class="mon-slot-body">' +
           '<div class="mon-slot-col">' +
-            '<div class="mon-slot-col-lbl">' + esc(t(isActive ? 'monSlotCurrentReq' : 'monSlotLastReq')) + '</div>' +
-            '<div class="mon-slot-metric mono">' + esc(tpsText) + '<span class="mon-slot-unit"> tok/s</span></div>' +
+            '<div class="mon-slot-col-lbl">' + esc(t(isActive ? 'monSlotCurrentReq' : (isCached ? 'monSlotCachedSession' : 'monSlotNoActiveReq'))) + '</div>' +
+            '<div class="mon-slot-metric mono">' + esc(tpsText) + (tpsVal > 0 ? '<span class="mon-slot-unit"> tok/s</span>' : '') + '</div>' +
             '<div class="mon-slot-kv"><span>' + esc(t('monSlotOutput')) + '</span><span class="mono">' + esc(outStr) + '</span></div>' +
-            '<div class="mon-slot-kv"><span>' + esc(t('monSlotPrompt')) + '</span><span class="mono">' + esc(fmtInt(s.prompt_tokens || 0)) + '</span></div>' +
+            '<div class="mon-slot-kv"><span>' + esc(t('monSlotPrompt')) + '</span><span class="mono">' + esc(prompt === null ? '—' : fmtInt(prompt)) + '</span></div>' +
           '</div>' +
           '<div class="mon-slot-col">' +
             '<div class="mon-slot-col-lbl">' + esc(t('monSlotContext')) + '</div>' +
-            '<div class="mon-slot-metric-sm mono">' + esc(fmtCompact(ctxUsed)) + ' <span class="muted">/ ' + esc(fmtCompact(ctxCap)) + ' · ' + Math.round(ctxPct) + '%</span></div>' +
+            '<div class="mon-slot-metric-sm mono">' + (ctxCap > 0 ? esc(fmtCompact(ctxUsed)) + ' <span class="muted">/ ' + esc(fmtCompact(ctxCap)) + ' · ' + Math.round(ctxPct) + '%</span>' : '—') + '</div>' +
             '<div class="mon-slot-bar-track"><div class="mon-slot-bar-fill ' + stClass + '" style="width:' + ctxPct.toFixed(1) + '%"></div></div>' +
             '<div class="mon-slot-kv"><span>' + esc(t('monSlotCacheHit')) + '</span><span class="mono">' + esc(cacheHitStr) + '</span></div>' +
             '<div class="mon-slot-kv"><span>' + esc(t('monSlotPrefill')) + '</span><span class="mono">' + esc(prefillStr) + '</span></div>' +
@@ -406,7 +372,7 @@
     }
 
     if (!total) {
-      tbody.innerHTML = '<tr><td colspan="8" class="mon-empty-cell muted">' + esc(t('monNoRequests')) + '</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="mon-empty-cell muted">' + esc(t('monNoRequests')) + '</td></tr>';
       return;
     }
 
@@ -437,8 +403,9 @@
         '<td><span class="mon-req-pill ' + stCls + '"><span class="mon-dot"></span>' + esc(stText) + '</span></td>' +
         '<td class="num mono">' + esc(fmtInt(r.prompt_tokens || 0)) + '</td>' +
         '<td class="num mono">' + esc(fmtInt(r.cached_prompt_tokens || 0)) + '</td>' +
-        '<td class="num mono">' + esc(fmtInt(r.generated_tokens || 0)) + '</td>' +
+        '<td class="num mono">' + esc(metric(r.generated_tokens) === null ? '—' : fmtInt(r.generated_tokens)) + '</td>' +
         '<td class="num mono">' + esc(Number.isFinite(prefillVal) && prefillVal > 0 ? fmtInt(prefillVal) : '—') + '</td>' +
+        '<td class="num mono muted">' + esc(fmtDurationMs(r.ttft_ms)) + '</td>' +
         '<td class="num mono mon-tps-cell">' + esc(Number.isFinite(decodeVal) && decodeVal > 0 ? decodeVal.toFixed(1) : '—') + '</td>' +
         '<td class="num mono muted">' + esc(fmtDurationMs(r.duration_ms)) + '</td>' +
       '</tr>';
@@ -467,7 +434,7 @@
     const fb = $('mon-fallback-banner');
     if (fb) fb.classList.toggle('hidden', !mon.isFallback);
 
-    // Header strip
+    // Model identity and runtime metadata
     if ($('mon-model-id')) $('mon-model-id').textContent = model.id || '--';
     if ($('mon-model-backend')) $('mon-model-backend').textContent = model.backend || '--';
     if ($('mon-model-kv')) $('mon-model-kv').textContent = 'KV ' + (model.kv_type || '--');
@@ -515,9 +482,9 @@
     const phaseMetricsEl = $('mon-phase-metrics');
     if (phaseMetricsEl) {
       if (rawModelState === 'generating') {
-        const toks = fmtInt(st.active_tokens_generated || 0);
+        const toks = metric(st.active_tokens_generated);
         const liveTps = Number(spd.decode_tok_per_s || 0);
-        phaseMetricsEl.textContent = toks + ' tokens' + (liveTps > 0 ? (' · ' + liveTps.toFixed(1) + ' tok/s') : '');
+        phaseMetricsEl.textContent = [toks === null ? '' : fmtInt(toks) + ' tokens', liveTps > 0 ? liveTps.toFixed(1) + ' tok/s' : ''].filter(Boolean).join(' · ') || '—';
       } else if (rawModelState === 'reading') {
         const pTok = fmtInt(st.active_prompt_tokens || 0);
         const cTok = Number(st.active_cached_tokens || 0);
@@ -532,32 +499,20 @@
 
     const progBar = $('mon-progress-bar');
     if (progBar) {
-      let pct = clampPct(st.active_progress_pct);
-      if (rawModelState === 'generating' && pct < 4) {
-        const maxNew = Number(st.active_max_new_tokens) || 0;
-        const curGen = Number(st.active_tokens_generated) || 0;
-        pct = maxNew > 0 ? clampPct((curGen / maxNew) * 100) : 100;
-      } else if (rawModelState === 'reading' && pct < 6) {
-        pct = 25;
-      } else if (rawModelState === 'idle') {
-        pct = 0;
-      }
+      const pct = activeStatePill === 'idle' ? 0 : clampPct(st.active_progress_pct);
       progBar.style.width = pct.toFixed(1) + '%';
       progBar.className = 'mon-progress-bar is-' + activeStatePill;
     }
 
-    // B. 2x4 KPI Sparkline Cards
+    // Throughput and hardware readouts
     // 1. Speed
-    const isGeneratingNow = rawModelState === 'generating' && Number(spd.decode_tok_per_s) > 0;
+    const isGeneratingNow = rawModelState === 'generating';
     const decodeDisp = isGeneratingNow ? Number(spd.decode_tok_per_s) : Number(spd.last_decode_tok_per_s || 0);
     const prefillDisp = Number(spd.prefill_tok_per_s || 0);
     if ($('mon-speed-decode')) $('mon-speed-decode').textContent = decodeDisp > 0 ? decodeDisp.toFixed(1) : '—';
     if ($('mon-speed-decode-sub')) $('mon-speed-decode-sub').textContent = t(isGeneratingNow ? 'monDecodeNow' : 'monLastDecode');
     if ($('mon-speed-prefill')) $('mon-speed-prefill').textContent = prefillDisp > 0 ? fmtInt(prefillDisp) : '—';
-    renderSparkline($('mon-spark-speed'), hist.decode_tps, {
-      color: 'var(--sem-emerald)',
-      fill: 'rgba(52, 211, 153, 0.14)',
-    });
+    renderSparkline($('mon-spark-speed'), hist.decode_tps);
 
     // 2. GPU Load
     const gpuLoad = hw.gpu_load_pct;
@@ -566,8 +521,6 @@
     if ($('mon-gpu-name')) $('mon-gpu-name').textContent = hw.gpu_name || t('monUnavailable');
     renderSparkline($('mon-spark-gpu'), hist.gpu_load_pct, {
       fixedMax: 100,
-      color: 'var(--sem-emerald)',
-      fill: 'rgba(52, 211, 153, 0.14)',
     });
 
     // 3. VRAM
@@ -587,8 +540,6 @@
     }
     renderSparkline($('mon-spark-vram'), hist.vram_used_gb, {
       fixedMax: vramTotalGb > 0 ? vramTotalGb : 0,
-      color: 'var(--sem-emerald)',
-      fill: 'rgba(52, 211, 153, 0.2)',
     });
 
     // 4. CPU
@@ -604,8 +555,6 @@
     }
     renderSparkline($('mon-spark-cpu'), hist.cpu_pct, {
       fixedMax: 100,
-      color: 'var(--sem-emerald)',
-      fill: 'rgba(52, 211, 153, 0.14)',
     });
 
     // 5. System RAM
@@ -631,19 +580,14 @@
     }
     renderSparkline($('mon-spark-ram'), hist.ram_used_gb, {
       fixedMax: ramTotalGb > 0 ? ramTotalGb : 0,
-      color: 'var(--sem-sky)',
-      fill: 'rgba(56, 189, 248, 0.16)',
     });
 
     // 6. Disk I/O
-    const diskR = Number(hw.disk_read_mb_s || 0);
-    const diskW = Number(hw.disk_write_mb_s || 0);
-    if ($('mon-disk-read')) $('mon-disk-read').textContent = Number.isFinite(diskR) ? diskR.toFixed(1) : '0.0';
-    if ($('mon-disk-write')) $('mon-disk-write').textContent = t('monDiskWriteFmt', { val: Number.isFinite(diskW) ? diskW.toFixed(1) : '0.0' });
-    renderSparkline($('mon-spark-disk'), hist.disk_read_mbs, {
-      color: 'var(--sem-sky)',
-      fill: 'rgba(56, 189, 248, 0.16)',
-    });
+    const diskR = metric(hw.disk_read_mb_s);
+    const diskW = metric(hw.disk_write_mb_s);
+    if ($('mon-disk-read')) $('mon-disk-read').textContent = diskR === null ? '—' : diskR.toFixed(1);
+    if ($('mon-disk-write')) $('mon-disk-write').textContent = t('monDiskWriteFmt', { val: diskW === null ? '—' : diskW.toFixed(1) });
+    renderSparkline($('mon-spark-disk'), hist.disk_read_mbs);
 
     // 7. MoE Experts or Dense Model Runtime
     const isMoe = Boolean(eng.is_moe && Number(eng.experts_total) > 0);
@@ -655,12 +599,12 @@
       const et = Math.max(1, Number(eng.experts_total || 1));
       const pct = clampPct((ev / et) * 100);
       const ramGib = Number(eng.experts_ram_gib || 0);
-      const hitRate = Number(eng.vram_hit_rate);
+      const hitRate = metric(eng.vram_hit_rate);
       if ($('mon-experts-val')) $('mon-experts-val').textContent = fmtInt(ev);
       if ($('mon-experts-pct')) $('mon-experts-pct').textContent = ' / ' + fmtInt(et) + ' · ' + pct.toFixed(1) + '%';
       if ($('mon-experts-sub')) {
-        $('mon-experts-sub').textContent = (Number.isFinite(hitRate) && hitRate > 0)
-          ? t('monExpertsRamHitFmt', { gib: ramGib.toFixed(2), hit: hitRate.toFixed(1) + '%' })
+        $('mon-experts-sub').textContent = hitRate !== null
+          ? t('monExpertsRamHitFmt', { gib: ramGib.toFixed(2), hit: clampPct(hitRate).toFixed(1) + '%' })
           : t('monExpertsRamOnlyFmt', { gib: ramGib.toFixed(2) });
       }
       if ($('mon-experts-bar-vram')) $('mon-experts-bar-vram').style.width = pct.toFixed(1) + '%';
@@ -675,7 +619,7 @@
           ? (linear > 0 ? t('monLayersFmt', { layers, linear }) : t('monDenseLayersFmt', { layers }))
           : ('Batch B' + (model.max_decode_batch_size || 1) + ' · Chunk ' + (model.prefill_chunk_size || 0));
       }
-      if ($('mon-experts-bar-vram')) $('mon-experts-bar-vram').style.width = '100%';
+      if ($('mon-experts-bar-vram')) $('mon-experts-bar-vram').style.width = '0%';
       if ($('mon-experts-bar-ram')) $('mon-experts-bar-ram').style.width = '0%';
     }
 
@@ -711,7 +655,7 @@
       $('mon-mtp-detail').textContent = parts.join(' · ');
     }
 
-    // C. Left Column — Context Fill Ring & Resource Bars
+    // Inference readouts — context and resources
     const ctxUsed = Math.max(0, Number(eng.context_used_tokens) || 0);
     const ctxCap = Math.max(1, Number(eng.context_capacity_tokens || model.context_tokens) || 1);
     const ctxPct = clampPct((ctxUsed / ctxCap) * 100);
@@ -724,36 +668,23 @@
     if ($('mon-ring-sub')) $('mon-ring-sub').textContent = fmtCompact(ctxUsed) + ' / ' + fmtCompact(ctxCap);
     if ($('mon-ctx-ratio-badge')) $('mon-ctx-ratio-badge').textContent = fmtInt(ctxUsed) + ' tok';
 
-    const expRow = $('mon-res-experts-row');
-    if (expRow) {
-      expRow.classList.toggle('hidden', !isMoe);
-      if (isMoe) {
-        const ev = Number(eng.experts_vram || 0);
-        const et = Math.max(1, Number(eng.experts_total || 1));
-        const pct = clampPct((ev / et) * 100);
-        if ($('mon-res-experts-val')) $('mon-res-experts-val').textContent = fmtInt(ev) + ' · ' + pct.toFixed(1) + '%';
-        if ($('mon-res-experts-fill')) $('mon-res-experts-fill').style.width = pct.toFixed(1) + '%';
-      }
-    }
+    setReadout('vram', vramTotal > 0 ? fmtGb(vramUsed) + ' / ' + fmtGb(vramTotal) + ' GB' : '—',
+      vramTotal > 0 ? 100 * vramUsed / vramTotal : 0);
+    const active = rawModelState === 'generating' || rawModelState === 'reading';
+    const prefixPrompt = metric(active ? st.active_prompt_tokens : spd.last_prompt_tokens);
+    const prefixCached = metric(active ? st.active_cached_tokens : spd.last_cached_tokens);
+    const prefixPct = prefixPrompt > 0 && prefixCached !== null ? clampPct(100 * prefixCached / prefixPrompt) : null;
+    $('mon-res-prefix-label').textContent = t(active ? 'monBarPrefixReuse' : 'monBarLastPrefixReuse');
+    setReadout('prefix', prefixPct === null ? '—' : prefixPct.toFixed(1) + '%', prefixPct);
+    const acceptPct = eng.mtp_enabled ? metric(eng.mtp_accept_rate) : null;
+    setReadout('mtp', acceptPct === null ? '—' : clampPct(acceptPct).toFixed(1) + '%', acceptPct);
+    const busySlots = metric(st.active_requests);
+    const maxSlots = metric(model.max_sessions);
+    setReadout('slots', busySlots !== null && maxSlots > 0 ? fmtInt(busySlots) + ' / ' + fmtInt(maxSlots) : '—',
+      busySlots !== null && maxSlots > 0 ? 100 * busySlots / maxSlots : 0);
 
-    const vramPct = vramTotal > 0 ? clampPct((vramUsed / vramTotal) * 100) : 0;
-    if ($('mon-res-vram-val')) {
-      $('mon-res-vram-val').textContent = vramTotal > 0 ? (fmtGb(vramUsed) + ' / ' + fmtGb(vramTotal) + ' GB') : '—';
-    }
-    if ($('mon-res-vram-fill')) $('mon-res-vram-fill').style.width = vramPct.toFixed(1) + '%';
-
-    const ramPct = ramTotal > 0 ? clampPct((ramUsed / ramTotal) * 100) : 0;
-    if ($('mon-res-ram-val')) {
-      $('mon-res-ram-val').textContent = ramTotal > 0 ? (fmtGb(ramUsed) + ' / ' + fmtGb(ramTotal) + ' GB') : '—';
-    }
-    if ($('mon-res-ram-fill')) $('mon-res-ram-fill').style.width = ramPct.toFixed(1) + '%';
-
-    const cpuBarPct = hasCpu ? clampPct(cpuPct) : 0;
-    if ($('mon-res-cpu-val')) $('mon-res-cpu-val').textContent = hasCpu ? (Number(cpuPct).toFixed(1) + '%') : '—';
-    if ($('mon-res-cpu-fill')) $('mon-res-cpu-fill').style.width = cpuBarPct.toFixed(1) + '%';
-
-    // C. Right Column — Hex Grid & Live Slots
-    drawExpertHexGrid(eng, rawModelState, Boolean(opts.forceHex));
+    // Expert residency and live worker slots
+    drawExpertHexGrid(eng, Boolean(opts.forceHex));
     renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled));
 
     // D. Recent Requests Table
@@ -790,12 +721,14 @@
       status: r.status || 'completed',
       prompt_tokens: Number(r.prompt_tokens) || 0,
       cached_prompt_tokens: Number(r.cached_prompt_tokens) || 0,
-      generated_tokens: Number(r.generated_tokens) || 0,
+      generated_tokens: metric(r.generated_tokens),
       decode_tok_per_s: Number(r.decode_tok_per_s) || 0,
       prefill_tok_per_s: Number(r.prefill_tok_per_s) || 0,
+      ttft_ms: metric(r.ttft_ms),
       duration_ms: Number(r.duration_ms) || 0,
     })) : [];
 
+    const latest = recent.reduce((a, r) => !a || r.timestamp_ms > a.timestamp_ms ? r : a, null);
     const maxSessions = Number(h.max_sessions) || 1;
     const slots = [];
     for (let i = 0; i < maxSessions; i++) {
@@ -835,18 +768,20 @@
         phase: activeCount > 0 ? 'generating' : 'idle',
         active_requests: activeCount,
         queued_requests: 0,
-        active_tokens_generated: 0,
-        active_prompt_tokens: 0,
-        active_cached_tokens: 0,
+        active_tokens_generated: null,
+        active_prompt_tokens: null,
+        active_cached_tokens: null,
         active_max_new_tokens: Number(h.max_new_tokens) || 0,
         active_progress_pct: 0,
         error_message: '',
       },
       speed: {
         decode_tok_per_s: 0,
-        last_decode_tok_per_s: 0,
-        prefill_tok_per_s: 0,
-        last_ttft_ms: 0,
+        last_decode_tok_per_s: latest?.decode_tok_per_s ?? 0,
+        prefill_tok_per_s: latest?.prefill_tok_per_s ?? 0,
+        last_ttft_ms: latest?.ttft_ms ?? null,
+        last_prompt_tokens: latest?.prompt_tokens ?? null,
+        last_cached_tokens: latest?.cached_prompt_tokens ?? null,
         total_requests_served: Number(cnt.completed) || 0,
         total_tokens_generated: 0,
       },
@@ -855,7 +790,7 @@
         gpu_load_pct: null,
         vram_used_bytes: Number(rm.device_bytes || mem.model_resident_device_bytes_at_load) || 0,
         vram_budget_bytes: Number(mem.max_device_bytes) || 0,
-        vram_total_bytes: Number(mem.max_device_bytes) || 0,
+        vram_total_bytes: 0,
         usm_device_bytes: Number(rm.device_bytes || mem.model_resident_device_bytes_at_load) || 0,
         cpu_pct: null,
         cpu_physical_cores: 0,
@@ -864,8 +799,8 @@
         ram_used_bytes: 0,
         ram_total_bytes: 0,
         ram_avail_bytes: 0,
-        disk_read_mb_s: 0,
-        disk_write_mb_s: 0,
+        disk_read_mb_s: null,
+        disk_write_mb_s: null,
       },
       engine: {
         is_moe: false,
@@ -911,7 +846,7 @@
       if (resp.ok) {
         const data = await resp.json();
         mon.isFallback = false;
-        mon.pollTick++;
+
         renderTelemetry(data);
         return;
       }
@@ -920,7 +855,7 @@
         const h = mon.host.getLastHealth();
         if (h) {
           mon.isFallback = true;
-          mon.pollTick++;
+
           renderTelemetry(synthesizeFromHealth(h));
         }
       }
@@ -997,7 +932,7 @@
       mon.resizeTimer = setTimeout(() => {
         mon.resizeTimer = null;
         if (mon.active && mon.lastData) {
-          drawExpertHexGrid(mon.lastData.engine, mon.lastData.state && mon.lastData.state.model_state, true);
+          drawExpertHexGrid(mon.lastData.engine, true);
         }
       }, 150);
     });
@@ -1026,7 +961,7 @@
     },
     onThemeChange() {
       if (mon.active && mon.lastData) {
-        drawExpertHexGrid(mon.lastData.engine, mon.lastData.state && mon.lastData.state.model_state, true);
+        drawExpertHexGrid(mon.lastData.engine, true);
       }
     },
     onLangChange() {

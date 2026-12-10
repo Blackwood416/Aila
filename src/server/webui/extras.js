@@ -867,14 +867,21 @@
       canvas.height = img.naturalHeight || img.height;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(img, 0, 0);
-      const colors = ['#2563eb', '#16a34a', '#dc2626', '#d97706', '#9333ea', '#0891b2'];
+      const colors = ['#ffa858', '#ffd45d'];
       const lineW = Math.max(2, Math.round(Math.min(canvas.width, canvas.height) / 250));
       const fontSize = Math.max(12, Math.round(Math.min(canvas.width, canvas.height) / 36));
       ctx.font = 'bold ' + fontSize + 'px sans-serif';
       (detections || []).forEach((d, idx) => {
-        const color = colors[(d.class_id || idx) % colors.length];
+        const style = (d.class_id ?? idx) % colors.length;
+        const color = colors[style];
         const w = Math.max(1, d.x2 - d.x1);
         const h = Math.max(1, d.y2 - d.y1);
+        // Dark underlay keeps both warm strokes legible on bright images.
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#111';
+        ctx.lineWidth = lineW + 2;
+        ctx.strokeRect(d.x1, d.y1, w, h);
+        ctx.setLineDash(style ? [lineW * 3, lineW * 2] : []);
         ctx.strokeStyle = color;
         ctx.lineWidth = lineW;
         ctx.strokeRect(d.x1, d.y1, w, h);
@@ -884,21 +891,39 @@
         const ty = d.y1 - th >= 0 ? d.y1 - th : d.y1;
         ctx.fillStyle = color;
         ctx.fillRect(d.x1, ty, tw, th);
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = '#111';
         ctx.fillText(label, d.x1 + 4, ty + fontSize);
       });
     };
     img.src = imgUrl;
   }
 
+  function mediaDeckStart() {
+    return '<div class="media-panel">' +
+      '<section class="media-deck media-deck-input" aria-labelledby="media-input-heading">' +
+      '<h3 id="media-input-heading" class="console-kicker"><span aria-hidden="true">01 / </span>' +
+      esc(t('mediaInputHeading')) + '</h3>';
+  }
+
+  function mediaDeckOutput(hasContent) {
+    return '</section><section class="media-deck media-deck-output" aria-labelledby="media-output-heading">' +
+      '<h3 id="media-output-heading" class="console-kicker"><span aria-hidden="true">02 / </span>' +
+      esc(t('mediaOutputHeading')) + '</h3>' +
+      (!hasContent ? '<p class="media-output-empty muted">' + esc(t('mediaOutputEmpty')) + '</p>' : '');
+  }
+
   function renderMediaLab(preserveInputs = false) {
     if (preserveInputs) captureMediaInputsBeforeRender();
     updateMediaStatusPills();
     for (const btn of document.querySelectorAll('.media-tab-btn')) {
-      btn.classList.toggle('btn-active', btn.dataset.mediaTab === mediaState.tab);
+      const active = btn.dataset.mediaTab === mediaState.tab;
+      btn.classList.toggle('btn-active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
     }
     const body = $('media-lab-body');
     if (!body) return;
+    body.setAttribute('aria-labelledby', 'media-tab-' + mediaState.tab);
     const mods = mediaState.modalities || {};
 
     if (mediaState.tab === 'asr') {
@@ -908,7 +933,7 @@
         html += '<div class="config-banner warn">' + esc(t('asrNotLoadedHint')) + '</div>';
       }
       const asrFileName = mediaState.asrFile ? mediaState.asrFile.name : '';
-      html += '<div class="media-panel">' +
+      html += mediaDeckStart() +
         '<div id="media-asr-dropzone" class="media-dropzone" tabindex="0">' +
         '<div>' + esc(t('asrDropHint')) + '</div>' +
         (asrFileName ? '<div class="media-dropzone-file mono">' + esc(asrFileName) + '</div>' : '') +
@@ -931,6 +956,7 @@
         esc(mediaState.asrRecording ? t('asrMicStop', { sec: mediaState.asrRecClock }) : t('asrMicStart')) + '</button>' +
         '<button id="media-asr-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.asrBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.asrBusy ? 'asrRunning' : 'asrRunBtn')) + '</button></div>';
+      html += mediaDeckOutput(mediaState.asrError || mediaState.asrResult);
       if (mediaState.asrError) {
         html += '<div class="config-banner err">' + (typeof mediaState.asrError === 'string' ? esc(mediaState.asrError) : renderFriendlyErrorHtml(mediaState.asrError)) + '</div>';
       }
@@ -945,7 +971,7 @@
           '</div></div>' +
           '<pre class="media-result-text">' + esc(mediaState.asrResult.text || '') + '</pre></div>';
       }
-      html += '</div>';
+      html += '</section></div>';
       body.innerHTML = html;
       return;
     }
@@ -961,7 +987,7 @@
         '<button type="button" class="btn btn-xs preset-chip' + (mediaState.alignLang === lg ? ' btn-active' : '') +
         '" data-align-lang="' + esc(lg) + '">' + esc(lg) + '</button>'
       ).join('');
-      html += '<div class="media-panel">' +
+      html += mediaDeckStart() +
         '<div id="media-align-dropzone" class="media-dropzone" tabindex="0">' +
         '<div>' + esc(t('alignDropHint')) + '</div>' +
         (alignFileName ? '<div class="media-dropzone-file mono">' + esc(alignFileName) + '</div>' : '') +
@@ -978,6 +1004,7 @@
         esc(mediaState.alignRecording ? t('alignMicStop', { sec: mediaState.alignRecClock }) : t('asrMicStart')) + '</button>' +
         '<button id="media-align-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.alignBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.alignBusy ? 'alignRunning' : 'alignRunBtn')) + '</button></div>';
+      html += mediaDeckOutput(mediaState.alignError || mediaState.alignAudioUrl || mediaState.alignResult);
       if (mediaState.alignError) {
         html += '<div class="config-banner err">' + (typeof mediaState.alignError === 'string' ? esc(mediaState.alignError) : renderFriendlyErrorHtml(mediaState.alignError)) + '</div>';
       }
@@ -1007,18 +1034,18 @@
             ).join('') +
             '</div>' +
             '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-            '<th>#</th><th>' + esc(t('alignColWord')) + '</th><th>' + esc(t('alignColStart')) + '</th><th>' + esc(t('alignColEnd')) + '</th><th>' + esc(t('alignColDur')) + '</th>' +
+            '<th class="num">#</th><th>' + esc(t('alignColWord')) + '</th><th class="num">' + esc(t('alignColStart')) + '</th><th class="num">' + esc(t('alignColEnd')) + '</th><th class="num">' + esc(t('alignColDur')) + '</th>' +
             '</tr></thead><tbody>' +
             items.map((it, idx) =>
-              '<tr><td class="mono">' + (idx + 1) + '</td><td>' + esc(it.text) + '</td><td class="mono">' +
-              esc(it.start_ms) + ' ms</td><td class="mono">' + esc(it.end_ms) + ' ms</td><td class="mono">' +
+              '<tr><td class="num mono">' + (idx + 1) + '</td><td>' + esc(it.text) + '</td><td class="num mono">' +
+              esc(it.start_ms) + ' ms</td><td class="num mono">' + esc(it.end_ms) + ' ms</td><td class="num mono">' +
               esc(Math.max(0, Number(it.end_ms) - Number(it.start_ms))) + ' ms</td></tr>'
             ).join('') +
             '</tbody></table></div>';
         }
         html += '</div>';
       }
-      html += '</div>';
+      html += '</section></div>';
       body.innerHTML = html;
       return;
     }
@@ -1040,7 +1067,7 @@
       const speakerOpts = TTS_SPEAKER_PRESETS.map((sp) => '<option value="' + esc(sp) + '">').join('');
       const langOpts = TTS_LANG_PRESETS.map((lg) => '<option value="' + esc(lg) + '">').join('');
 
-      html += '<div class="media-panel">' +
+      html += mediaDeckStart() +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
         '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
         '<div class="config-grid">' +
@@ -1085,6 +1112,7 @@
         '<div class="media-actions-row">' +
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
+      html += mediaDeckOutput(mediaState.ttsError || mediaState.ttsAudioUrl);
       if (mediaState.ttsError) {
         html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
       }
@@ -1095,7 +1123,7 @@
           (mediaState.ttsFormat === 'wav' ? '<audio controls src="' + esc(mediaState.ttsAudioUrl) + '" style="width:100%;margin-top:8px;"></audio>' : '') +
           '</div>';
       }
-      html += '</div>';
+      html += '</section></div>';
       body.innerHTML = html;
       return;
     }
@@ -1107,7 +1135,7 @@
       html += '<div class="config-banner warn">' + esc(t('yoloNotLoadedHint')) + '</div>';
     }
     const yoloFileName = mediaState.yoloFile ? mediaState.yoloFile.name : '';
-    html += '<div class="media-panel">' +
+    html += mediaDeckStart() +
       '<div id="media-yolo-dropzone" class="media-dropzone" tabindex="0">' +
       '<div>' + esc(t('yoloDropHint')) + '</div>' +
       (yoloFileName ? '<div class="media-dropzone-file mono">' + esc(yoloFileName) + '</div>' : '') +
@@ -1127,6 +1155,7 @@
         ? '<button id="media-yolo-download" class="btn btn-sm" type="button">' + esc(t('yoloDownloadPng')) + '</button>'
         : '') +
       '</div>';
+    html += mediaDeckOutput(mediaState.yoloError || mediaState.yoloImageUrl || Array.isArray(mediaState.yoloDetections));
     if (mediaState.yoloError) {
       html += '<div class="config-banner err">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
     }
@@ -1139,17 +1168,17 @@
       } else {
         html += '<div class="muted mono" style="font-size:12px;">count=' + mediaState.yoloDetections.length + ' · ' + mediaState.yoloDurationMs + ' ms</div>' +
           '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-          '<th>' + esc(t('yoloColClass')) + '</th><th>' + esc(t('yoloColConf')) + '</th><th>' + esc(t('yoloColBox')) + '</th>' +
+          '<th>' + esc(t('yoloColClass')) + '</th><th class="num">' + esc(t('yoloColConf')) + '</th><th class="num">' + esc(t('yoloColBox')) + '</th>' +
           '</tr></thead><tbody>' +
           mediaState.yoloDetections.map((d) =>
-            '<tr><td>' + esc(d.class_name) + ' (' + esc(d.class_id) + ')</td><td>' +
-            esc((Number(d.confidence) * 100).toFixed(1) + '%') + '</td><td>[' +
+            '<tr><td>' + esc(d.class_name) + ' (' + esc(d.class_id) + ')</td><td class="num">' +
+            esc((Number(d.confidence) * 100).toFixed(1) + '%') + '</td><td class="num">[' +
             esc([d.x1, d.y1, d.x2, d.y2].map((v) => Number(v).toFixed(1)).join(', ')) + ']</td></tr>'
           ).join('') +
           '</tbody></table></div>';
       }
     }
-    html += '</div>';
+    html += '</section></div>';
     body.innerHTML = html;
     if (mediaState.yoloImageUrl) {
       renderYoloCanvas(mediaState.yoloImageUrl, mediaState.yoloDetections || []);
@@ -1510,6 +1539,21 @@
       });
     }
     if ($('logs-auto-checkbox')) $('logs-auto-checkbox').addEventListener('change', scheduleLogPoll);
+    const mediaTabs = $('media-modal')?.querySelector('.media-tabs');
+    mediaTabs?.addEventListener('keydown', (event) => {
+      const tabs = Array.from(mediaTabs.querySelectorAll('[role="tab"]'));
+      const current = tabs.indexOf(event.target);
+      if (current < 0) return;
+      let next;
+      if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+      else if (event.key === 'ArrowLeft') next = (current + tabs.length - 1) % tabs.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
+    });
     if ($('logs-level-filter')) $('logs-level-filter').addEventListener('change', renderLogsModal);
     if ($('logs-source-filter')) $('logs-source-filter').addEventListener('change', renderLogsModal);
     if ($('logs-search-input')) $('logs-search-input').addEventListener('input', renderLogsModal);

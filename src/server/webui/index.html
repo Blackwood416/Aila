@@ -20,7 +20,10 @@
       <div class="sidebar-header">
         <div class="brand">
           <img src="/logo.svg" class="brand-logo" alt="Aila" width="24" height="24">
-          <span class="brand-name">Aila</span>
+          <span class="brand-word">
+            <span class="brand-name">Aila</span>
+            <span class="console-kicker" data-i18n="chatSessionIndex">Session index</span>
+          </span>
         </div>
         <button id="new-chat-btn" class="btn btn-primary btn-sm" type="button" data-i18n-title="newChatTitle">
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -170,19 +173,30 @@
         <section id="chat-scroll" class="chat-scroll">
           <div id="empty-state" class="empty-state">
             <div class="empty-card">
-              <h2 data-i18n="emptyTitle">Aila Local Inference Workbench</h2>
-              <p class="muted" data-i18n="emptySubtitle">Offline OpenAI-compatible chat, concurrent batching &amp; live engine telemetry.</p>
-              <p id="empty-model-meta" class="muted"></p>
-              <div id="empty-media-only-box" class="empty-media-only-box hidden">
-                <div class="empty-media-only-title" data-i18n="mediaOnlyTitle">Multimodal-Only Server Mode</div>
-                <p class="muted" data-i18n="mediaOnlyDesc">No LLM chat model is loaded in this session. Open a loaded modality directly in Multimodal Lab:</p>
-                <div id="empty-media-only-actions" class="empty-media-only-actions"></div>
-                <div id="empty-media-only-unloaded" class="empty-media-only-unloaded muted"></div>
+              <div class="empty-brand">
+                <picture>
+                  <source media="(max-width: 480px)" srcset="/logo.svg">
+                  <img class="empty-banner" src="/banner.svg" alt="" width="1280" height="360">
+                </picture>
               </div>
-              <div id="empty-starter-grid" class="starter-grid">
-                <button class="starter-chip" type="button" data-i18n="starter1Label" data-i18n-prompt="starter1Prompt">Explain NF4 subgroup GEMV</button>
-                <button class="starter-chip" type="button" data-i18n="starter2Label" data-i18n-prompt="starter2Prompt">C++17 ring buffer</button>
-                <button class="starter-chip" type="button" data-i18n="starter3Label" data-i18n-prompt="starter3Prompt">Compare DeltaNet vs GQA</button>
+              <div class="empty-content">
+                <div class="empty-intro">
+                  <h2 data-i18n="emptyTitle">Aila Local Inference Workbench</h2>
+                  <p class="muted" data-i18n="emptySubtitle">Offline OpenAI-compatible chat, concurrent batching &amp; live engine telemetry.</p>
+                  <p id="empty-model-meta" class="muted"></p>
+                </div>
+                <div id="empty-media-only-box" class="empty-media-only-box hidden">
+                  <div class="empty-media-only-title" data-i18n="mediaOnlyTitle">Multimodal-Only Server Mode</div>
+                  <p class="muted" data-i18n="mediaOnlyDesc">No LLM chat model is loaded in this session. Open a loaded modality directly in Multimodal Lab:</p>
+                  <div id="empty-media-only-actions" class="empty-media-only-actions"></div>
+                  <div id="empty-media-only-unloaded" class="empty-media-only-unloaded muted"></div>
+                </div>
+                <div id="empty-starter-grid" class="starter-grid">
+                  <h3 class="empty-start-title mono" data-i18n="emptyStartTitle">Starter prompts</h3>
+                  <button class="starter-chip" type="button" data-i18n="starter1Label" data-i18n-prompt="starter1Prompt">Explain NF4 subgroup GEMV</button>
+                  <button class="starter-chip" type="button" data-i18n="starter2Label" data-i18n-prompt="starter2Prompt">C++17 ring buffer</button>
+                  <button class="starter-chip" type="button" data-i18n="starter3Label" data-i18n-prompt="starter3Prompt">Compare DeltaNet vs GQA</button>
+                </div>
               </div>
             </div>
           </div>
@@ -230,6 +244,7 @@
       <section id="concurrent-view" class="concurrent-view hidden">
         <div class="concurrent-toolbar">
           <div class="concurrent-toolbar-left">
+            <span class="console-kicker" aria-hidden="true">AILA //</span>
             <strong data-i18n="concurrentTitle">Concurrent Multi-Session Arena</strong>
             <span id="concurrent-server-info" class="badge"></span>
           </div>
@@ -253,266 +268,271 @@
       <section id="monitor-view" class="monitor-view hidden" aria-label="Engine Telemetry Monitor">
         <div class="mon-scroll">
           <div class="mon-container">
-            <div class="mon-header-strip">
-              <div class="mon-header-left">
-                <span id="mon-model-id" class="mon-model-title mono">--</span>
-                <span id="mon-model-backend" class="badge mono">--</span>
-                <span id="mon-model-kv" class="badge mono">--</span>
-                <span id="mon-model-addr" class="badge mono">--</span>
-              </div>
-              <div class="mon-header-right">
-                <span id="mon-uptime" class="muted mono">--</span>
-                <button id="mon-raw-health-btn" class="btn btn-xs" type="button" data-i18n="monRawHealthBtn" data-i18n-title="monRawHealthTitle">Raw /health</button>
-              </div>
-            </div>
-
             <div id="mon-fallback-banner" class="mon-fallback-banner hidden" data-i18n="monFallbackBanner">
               Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.
             </div>
-
-            <div class="mon-card mon-state-strip" id="mon-state-strip">
-              <div class="mon-state-top">
-                <div class="mon-state-left">
-                  <span class="mon-section-label" data-i18n="monStateTitle">Model state</span>
-                  <div class="mon-state-pills" id="mon-state-pills">
-                    <span class="mon-state-pill" data-state="idle"><span class="mon-dot"></span><span data-i18n="monStateIdle">Idle</span></span>
-                    <span class="mon-state-pill" data-state="reading"><span class="mon-dot"></span><span data-i18n="monStateReading">Reading</span></span>
-                    <span class="mon-state-pill" data-state="generating"><span class="mon-dot"></span><span data-i18n="monStateGenerating">Generating</span></span>
-                    <span class="mon-state-pill" data-state="queued"><span class="mon-dot"></span><span data-i18n="monStateQueued">Queued</span></span>
-                    <span class="mon-state-pill" data-state="error"><span class="mon-dot"></span><span data-i18n="monStateError">Error</span></span>
-                  </div>
-                </div>
-                <span id="mon-state-error-msg" class="mon-state-err mono hidden"></span>
-              </div>
-              <div class="mon-state-mid">
-                <span id="mon-phase-label" class="mon-phase-label" data-i18n="monPhaseIdle">Idle</span>
-                <span id="mon-phase-metrics" class="mon-phase-metrics mono">--</span>
-              </div>
-              <div class="mon-progress-track">
-                <div id="mon-progress-bar" class="mon-progress-bar" style="width:0%"></div>
-              </div>
-            </div>
-
-            <div class="mon-kpi-grid">
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>
-                  </svg>
-                  <span data-i18n="monKpiSpeed">Speed</span>
-                </div>
-                <div class="mon-kpi-dual">
-                  <div class="mon-kpi-col">
-                    <div class="mon-kpi-val mono"><span id="mon-speed-decode">--</span><span class="mon-kpi-unit"> t/s</span></div>
-                    <div class="mon-kpi-sub" id="mon-speed-decode-sub" data-i18n="monDecodeNow">Decode now</div>
-                  </div>
-                  <div class="mon-kpi-col">
-                    <div class="mon-kpi-val mon-kpi-val-sec mono"><span id="mon-speed-prefill">--</span><span class="mon-kpi-unit"> t/s</span></div>
-                    <div class="mon-kpi-sub" data-i18n="monPrefillLbl">Prefill</div>
-                  </div>
-                </div>
-                <svg id="mon-spark-speed" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
-                  </svg>
-                  <span data-i18n="monKpiGpuLoad">GPU load</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-gpu-load">--</span><span class="mon-kpi-unit"> %</span></div>
-                <div class="mon-kpi-sub mono" id="mon-gpu-name">--</div>
-                <svg id="mon-spark-gpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-                  </svg>
-                  <span data-i18n="monKpiVram">VRAM</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-vram-used">--</span><span class="mon-kpi-unit" id="mon-vram-total"> / -- GB</span></div>
-                <div class="mon-kpi-sub mono" id="mon-vram-sub">--</div>
-                <svg id="mon-spark-vram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/>
-                  </svg>
-                  <span data-i18n="monKpiCpu">CPU</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-cpu-pct">--</span><span class="mon-kpi-unit"> %</span></div>
-                <div class="mon-kpi-sub mono" id="mon-cpu-sub">--</div>
-                <svg id="mon-spark-cpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/>
-                  </svg>
-                  <span data-i18n="monKpiRam">System RAM</span>
-                  <span id="mon-ple-badge" class="mon-mini-badge mon-badge-sky hidden">PLE RAM</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-ram-used">--</span><span class="mon-kpi-unit" id="mon-ram-total"> / -- GB</span></div>
-                <div class="mon-kpi-sub mono" id="mon-ram-sub">--</div>
-                <svg id="mon-spark-ram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="15" x2="17" y2="15"/>
-                  </svg>
-                  <span data-i18n="monKpiDisk">Disk I/O</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-disk-read">--</span><span class="mon-kpi-unit"> MB/s</span></div>
-                <div class="mon-kpi-sub mono" id="mon-disk-write">--</div>
-                <svg id="mon-spark-disk" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/>
-                  </svg>
-                  <span id="mon-experts-title" data-i18n="monKpiExperts">MoE experts</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-experts-val">--</span><span class="mon-kpi-unit" id="mon-experts-pct"></span></div>
-                <div class="mon-kpi-sub mono" id="mon-experts-sub">--</div>
-                <div class="mon-mini-bar-wrap">
-                  <div class="mon-mini-bar-track">
-                    <div id="mon-experts-bar-vram" class="mon-mini-bar-fill is-emerald" style="width:0%"></div>
-                    <div id="mon-experts-bar-ram" class="mon-mini-bar-fill is-amber" style="width:0%"></div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="mon-card mon-kpi-card">
-                <div class="mon-kpi-head">
-                  <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                  </svg>
-                  <span data-i18n="monKpiPrefixMtp">Prefix cache &amp; MTP</span>
-                </div>
-                <div class="mon-kpi-val mono"><span id="mon-prefix-reused">--</span><span class="mon-kpi-unit" id="mon-prefix-unit"> tok</span></div>
-                <div class="mon-kpi-sub-row">
-                  <span class="mon-kpi-sub mono" id="mon-prefix-hits">--</span>
-                  <span id="mon-mtp-badge" class="mon-mini-badge mono">--</span>
-                </div>
-                <div class="mon-kpi-sub mono" id="mon-mtp-detail"></div>
-              </div>
-            </div>
-
-            <div class="mon-mid-grid">
-              <div class="mon-card mon-context-card">
-                <div class="mon-card-head">
-                  <h3 data-i18n="monContextFill">Context fill</h3>
-                  <span id="mon-ctx-ratio-badge" class="muted mono">--</span>
-                </div>
-                <div class="mon-ring-wrap">
-                  <svg class="mon-ring-svg" viewBox="0 0 140 140" aria-hidden="true">
-                    <circle class="mon-ring-track" cx="70" cy="70" r="54"></circle>
-                    <circle id="mon-ring-fill" class="mon-ring-fill" cx="70" cy="70" r="54" stroke-dasharray="339.292" stroke-dashoffset="339.292"></circle>
-                  </svg>
-                  <div class="mon-ring-center">
-                    <div id="mon-ring-pct" class="mon-ring-pct mono">0%</div>
-                    <div id="mon-ring-sub" class="mon-ring-sub mono">0 / 0</div>
-                  </div>
-                </div>
-                <div class="mon-res-bars" id="mon-res-bars">
-                  <div class="mon-res-row hidden" id="mon-res-experts-row">
-                    <div class="mon-res-meta">
-                      <span data-i18n="monBarExpertsVram">Experts in VRAM</span>
-                      <span id="mon-res-experts-val" class="mono">--</span>
+            <div class="mon-console">
+              <div class="mon-mast">
+                <div class="mon-mast-brand">
+                  <img src="/logo.svg" class="mon-mast-emblem" width="66" height="66" alt="">
+                  <div class="mon-mast-identity">
+                    <div class="mon-mast-kicker mono">AILA // <span data-i18n="navMonitor">Monitor</span></div>
+                    <h2 id="mon-model-id" class="mon-model-title mono">--</h2>
+                    <div class="mon-header-left">
+                      <span id="mon-model-backend" class="badge mono">--</span>
+                      <span id="mon-model-kv" class="badge mono">--</span>
+                      <span id="mon-model-addr" class="badge mono">--</span>
                     </div>
-                    <div class="mon-res-track"><div id="mon-res-experts-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
-                  </div>
-                  <div class="mon-res-row">
-                    <div class="mon-res-meta">
-                      <span data-i18n="monBarVramUsage">VRAM usage</span>
-                      <span id="mon-res-vram-val" class="mono">--</span>
+                    <div class="mon-header-right">
+                      <span id="mon-uptime" class="muted mono">--</span>
+                      <button id="mon-raw-health-btn" class="btn btn-xs" type="button" data-i18n="monRawHealthBtn" data-i18n-title="monRawHealthTitle">Raw /health</button>
                     </div>
-                    <div class="mon-res-track"><div id="mon-res-vram-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
-                  </div>
-                  <div class="mon-res-row">
-                    <div class="mon-res-meta">
-                      <span data-i18n="monBarSystemRam">System RAM</span>
-                      <span id="mon-res-ram-val" class="mono">--</span>
-                    </div>
-                    <div class="mon-res-track"><div id="mon-res-ram-fill" class="mon-res-fill is-sky" style="width:0%"></div></div>
-                  </div>
-                  <div class="mon-res-row">
-                    <div class="mon-res-meta">
-                      <span data-i18n="monBarCpuLoad">CPU load</span>
-                      <span id="mon-res-cpu-val" class="mono">--</span>
-                    </div>
-                    <div class="mon-res-track"><div id="mon-res-cpu-fill" class="mon-res-fill is-amber" style="width:0%"></div></div>
                   </div>
                 </div>
-              </div>
+                <div class="mon-kpi-card mon-speed-card">
+                  <div class="mon-kpi-head">
+                    <span data-i18n="monKpiSpeed">Speed</span>
+                  </div>
+                  <div class="mon-kpi-dual">
+                    <div class="mon-kpi-col">
+                      <div class="mon-kpi-val mono"><span id="mon-speed-decode">--</span><span class="mon-kpi-unit"> t/s</span></div>
+                      <div class="mon-kpi-sub" id="mon-speed-decode-sub" data-i18n="monDecodeNow">Decode now</div>
+                    </div>
+                    <div class="mon-kpi-col">
+                      <div class="mon-kpi-val mon-kpi-val-sec mono"><span id="mon-speed-prefill">--</span><span class="mon-kpi-unit"> t/s</span></div>
+                      <div class="mon-kpi-sub" data-i18n="monPrefillLbl">Prefill</div>
+                    </div>
+                  </div>
+                  <svg id="mon-spark-speed" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                </div>
 
-              <div class="mon-mid-right">
-                <div class="mon-card mon-hex-card hidden" id="mon-hex-card">
-                  <div class="mon-hex-head">
-                    <span class="mon-section-label" data-i18n="monHexTitle">EXPERTS</span>
-                    <div class="mon-hex-legends">
-                      <div class="mon-hex-legend-item">
-                        <span class="mon-hex-swatch is-vram"></span>
-                        <span class="muted" data-i18n="monHexVramLegend">VRAM resident</span>
-                        <strong id="mon-hex-vram-pct" class="mono">--%</strong>
+              </div>
+              <div class="mon-decks">
+                <section class="mon-deck mon-deck-runtime" aria-labelledby="mon-runtime-title">
+                  <h2 id="mon-runtime-title" class="mon-deck-title"><span aria-hidden="true">01 /</span> <span data-i18n="monDeckRuntime">Runtime</span></h2>
+                  <div class="mon-card mon-state-strip" id="mon-state-strip">
+                    <div class="mon-state-top">
+                      <div class="mon-state-left">
+                        <span class="mon-section-label" data-i18n="monStateTitle">Model state</span>
+                        <div class="mon-state-pills" id="mon-state-pills">
+                          <span class="mon-state-pill" data-state="idle"><span class="mon-dot"></span><span data-i18n="monStateIdle">Idle</span></span>
+                          <span class="mon-state-pill" data-state="reading"><span class="mon-dot"></span><span data-i18n="monStateReading">Reading</span></span>
+                          <span class="mon-state-pill" data-state="generating"><span class="mon-dot"></span><span data-i18n="monStateGenerating">Generating</span></span>
+                          <span class="mon-state-pill" data-state="queued"><span class="mon-dot"></span><span data-i18n="monStateQueued">Queued</span></span>
+                          <span class="mon-state-pill" data-state="error"><span class="mon-dot"></span><span data-i18n="monStateError">Error</span></span>
+                        </div>
                       </div>
-                      <div class="mon-hex-legend-item">
-                        <span class="mon-hex-swatch is-ram"></span>
-                        <span class="muted" data-i18n="monHexRamLegend">Host RAM · CPU</span>
-                        <strong id="mon-hex-ram-pct" class="mono">--%</strong>
+                      <span id="mon-state-error-msg" class="mon-state-err mono hidden"></span>
+                    </div>
+                    <div class="mon-state-mid">
+                      <span id="mon-phase-label" class="mon-phase-label" data-i18n="monPhaseIdle">Idle</span>
+                      <span id="mon-phase-metrics" class="mon-phase-metrics mono">--</span>
+                    </div>
+                    <div class="mon-progress-track">
+                      <div id="mon-progress-bar" class="mon-progress-bar" style="width:0%"></div>
+                    </div>
+                  </div>
+                  <section class="mon-card mon-hardware">
+                    <div class="mon-card-head"><h3 data-i18n="monDeckHardware">Hardware</h3></div>
+                    <div class="mon-kpi-grid">
+                    <div class="mon-kpi-card">
+                      <div class="mon-kpi-head">
+                        <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
+                        </svg>
+                        <span data-i18n="monKpiGpuLoad">GPU load</span>
+                      </div>
+                      <div class="mon-kpi-val mono"><span id="mon-gpu-load">--</span><span class="mon-kpi-unit"> %</span></div>
+                      <div class="mon-kpi-sub mono" id="mon-gpu-name">--</div>
+                      <svg id="mon-spark-gpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                    </div>
+                    <div class="mon-kpi-card">
+                      <div class="mon-kpi-head">
+                        <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+                        </svg>
+                        <span data-i18n="monKpiVram">VRAM</span>
+                      </div>
+                      <div class="mon-kpi-val mono"><span id="mon-vram-used">--</span><span class="mon-kpi-unit" id="mon-vram-total"> / -- GB</span></div>
+                      <div class="mon-kpi-sub mono" id="mon-vram-sub">--</div>
+                      <svg id="mon-spark-vram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                    </div>
+                    <div class="mon-kpi-card">
+                      <div class="mon-kpi-head">
+                        <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/>
+                        </svg>
+                        <span data-i18n="monKpiCpu">CPU</span>
+                      </div>
+                      <div class="mon-kpi-val mono"><span id="mon-cpu-pct">--</span><span class="mon-kpi-unit"> %</span></div>
+                      <div class="mon-kpi-sub mono" id="mon-cpu-sub">--</div>
+                      <svg id="mon-spark-cpu" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                    </div>
+                    <div class="mon-kpi-card">
+                      <div class="mon-kpi-head">
+                        <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/>
+                        </svg>
+                        <span data-i18n="monKpiRam">System RAM</span>
+                        <span id="mon-ple-badge" class="mon-mini-badge mon-badge-sky hidden">PLE RAM</span>
+                      </div>
+                      <div class="mon-kpi-val mono"><span id="mon-ram-used">--</span><span class="mon-kpi-unit" id="mon-ram-total"> / -- GB</span></div>
+                      <div class="mon-kpi-sub mono" id="mon-ram-sub">--</div>
+                      <svg id="mon-spark-ram" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                    </div>
+                    <div class="mon-kpi-card">
+                      <div class="mon-kpi-head">
+                        <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="15" x2="17" y2="15"/>
+                        </svg>
+                        <span data-i18n="monKpiDisk">Disk I/O</span>
+                      </div>
+                      <div class="mon-kpi-val mono"><span id="mon-disk-read">--</span><span class="mon-kpi-unit"> MB/s</span></div>
+                      <div class="mon-kpi-sub mono" id="mon-disk-write">--</div>
+                      <svg id="mon-spark-disk" class="mon-sparkline" viewBox="0 0 240 44" preserveAspectRatio="none"></svg>
+                    </div>
+                    </div>
+                  </section>
+                  <div class="mon-card mon-slots-card">
+                    <div class="mon-card-head">
+                      <h3 data-i18n="monSlotsTitle">Slots</h3>
+                      <span id="mon-slots-summary" class="badge mono">0/0</span>
+                    </div>
+                    <div id="mon-slots-grid" class="mon-slots-grid"></div>
+                  </div>
+                  <div class="mon-card mon-recent-card">
+                    <div class="mon-card-head">
+                      <h3 data-i18n="monRecentTitle">Recent requests</h3>
+                      <button id="mon-recent-toggle" class="btn btn-xs hidden" type="button">Show all (0)</button>
+                    </div>
+                    <div class="mon-table-wrap">
+                      <table class="mon-table">
+                        <thead>
+                          <tr>
+                            <th data-i18n="monColTime">TIME</th>
+                            <th data-i18n="monColStatus">STATUS</th>
+                            <th class="num" data-i18n="monColPrompt">PROMPT</th>
+                            <th class="num" data-i18n="monColReused">REUSED</th>
+                            <th class="num" data-i18n="monColOutput">OUTPUT</th>
+                            <th class="num" data-i18n="monColPrefill">PREFILL</th>
+                            <th class="num" data-i18n="monColTtft">TTFT</th>
+                            <th class="num" data-i18n="monColDecodeTps">DECODE TOK/S</th>
+                            <th class="num" data-i18n="monColDuration">DURATION</th>
+                          </tr>
+                        </thead>
+                        <tbody id="mon-recent-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </section>
+                <section class="mon-deck mon-deck-analysis" aria-labelledby="mon-analysis-title">
+                  <h2 id="mon-analysis-title" class="mon-deck-title"><span aria-hidden="true">02 /</span> <span data-i18n="monDeckAnalysis">Inference</span></h2>
+                  <div class="mon-card mon-context-card">
+                    <div class="mon-card-head">
+                      <h3 data-i18n="monContextFill">Context fill</h3>
+                      <span id="mon-ctx-ratio-badge" class="muted mono">--</span>
+                    </div>
+                    <div class="mon-ring-wrap">
+                      <svg class="mon-ring-svg" viewBox="0 0 140 140" aria-hidden="true">
+                        <circle class="mon-ring-track" cx="70" cy="70" r="54"></circle>
+                        <circle id="mon-ring-fill" class="mon-ring-fill" cx="70" cy="70" r="54" stroke-dasharray="339.292" stroke-dashoffset="339.292"></circle>
+                      </svg>
+                      <div class="mon-ring-center">
+                        <div id="mon-ring-pct" class="mon-ring-pct mono">0%</div>
+                        <div id="mon-ring-sub" class="mon-ring-sub mono">0 / 0</div>
+                      </div>
+                    </div>
+                    <div class="mon-res-bars" id="mon-res-bars">
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span id="mon-res-vram-label" data-i18n="monBarVramUsage">VRAM usage</span>
+                          <span id="mon-res-vram-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-res-vram-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                      </div>
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span id="mon-res-prefix-label" data-i18n="monBarPrefixReuse">Prefix reuse</span>
+                          <span id="mon-res-prefix-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-res-prefix-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                      </div>
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span id="mon-res-mtp-label" data-i18n="monBarMtpAccept">MTP accept</span>
+                          <span id="mon-res-mtp-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-res-mtp-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                      </div>
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span id="mon-res-slots-label" data-i18n="monBarActiveSlots">Active slots</span>
+                          <span id="mon-res-slots-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-res-slots-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
                       </div>
                     </div>
                   </div>
-                  <div class="mon-hex-canvas-wrap">
-                    <canvas id="mon-hex-canvas" aria-label="MoE Expert Residency Grid"></canvas>
+                  <section class="mon-card mon-analysis-card">
+                    <div class="mon-card-head"><h3 data-i18n="monDeckCache">Engine &amp; cache</h3></div>
+                    <div class="mon-kpi-grid">
+                      <div class="mon-kpi-card">
+                        <div class="mon-kpi-head">
+                          <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/>
+                          </svg>
+                          <span id="mon-experts-title" data-i18n="monKpiExperts">MoE experts</span>
+                        </div>
+                        <div class="mon-kpi-val mono"><span id="mon-experts-val">--</span><span class="mon-kpi-unit" id="mon-experts-pct"></span></div>
+                        <div class="mon-kpi-sub mono" id="mon-experts-sub">--</div>
+                        <div class="mon-mini-bar-wrap">
+                          <div class="mon-mini-bar-track">
+                            <div id="mon-experts-bar-vram" class="mon-mini-bar-fill is-emerald" style="width:0%"></div>
+                            <div id="mon-experts-bar-ram" class="mon-mini-bar-fill is-amber" style="width:0%"></div>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="mon-kpi-card">
+                        <div class="mon-kpi-head">
+                          <svg class="mon-kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                          </svg>
+                          <span data-i18n="monKpiPrefixMtp">Prefix cache &amp; MTP</span>
+                        </div>
+                        <div class="mon-kpi-val mono"><span id="mon-prefix-reused">--</span><span class="mon-kpi-unit" id="mon-prefix-unit"> tok</span></div>
+                        <div class="mon-kpi-sub-row">
+                          <span class="mon-kpi-sub mono" id="mon-prefix-hits">--</span>
+                          <span id="mon-mtp-badge" class="mon-mini-badge mono">--</span>
+                        </div>
+                        <div class="mon-kpi-sub mono" id="mon-mtp-detail"></div>
+                      </div>
+                    </div>
+                  </section>
+                  <div class="mon-card mon-hex-card hidden" id="mon-hex-card">
+                    <div class="mon-hex-head">
+                      <span class="mon-section-label" data-i18n="monHexTitle">EXPERTS</span>
+                      <div class="mon-hex-legends">
+                        <div class="mon-hex-legend-item">
+                          <span class="mon-hex-swatch is-vram"></span>
+                          <span class="muted" data-i18n="monHexVramLegend">VRAM resident</span>
+                          <strong id="mon-hex-vram-pct" class="mono">--%</strong>
+                        </div>
+                        <div class="mon-hex-legend-item">
+                          <span class="mon-hex-swatch is-ram"></span>
+                          <span class="muted" data-i18n="monHexRamLegend">Host RAM · CPU</span>
+                          <strong id="mon-hex-ram-pct" class="mono">--%</strong>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="mon-hex-canvas-wrap">
+                      <canvas id="mon-hex-canvas" aria-label="MoE Expert Residency Grid"></canvas>
+                    </div>
+                    <div class="mon-hex-foot">
+                      <span id="mon-hex-caption" class="muted mono">--</span>
+                      <span id="mon-hex-hit-rate" class="muted mono"></span>
+                    </div>
                   </div>
-                  <div class="mon-hex-foot">
-                    <span id="mon-hex-caption" class="muted mono">--</span>
-                    <span id="mon-hex-hit-rate" class="muted mono"></span>
-                  </div>
-                </div>
-
-                <div class="mon-card mon-slots-card">
-                  <div class="mon-card-head">
-                    <h3 data-i18n="monSlotsTitle">Slots</h3>
-                    <span id="mon-slots-summary" class="badge mono">0/0</span>
-                  </div>
-                  <div id="mon-slots-grid" class="mon-slots-grid"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="mon-card mon-recent-card">
-              <div class="mon-card-head">
-                <h3 data-i18n="monRecentTitle">Recent requests</h3>
-                <button id="mon-recent-toggle" class="btn btn-xs hidden" type="button">Show all (0)</button>
-              </div>
-              <div class="mon-table-wrap">
-                <table class="mon-table">
-                  <thead>
-                    <tr>
-                      <th data-i18n="monColTime">TIME</th>
-                      <th data-i18n="monColStatus">STATUS</th>
-                      <th class="num" data-i18n="monColPrompt">PROMPT</th>
-                      <th class="num" data-i18n="monColReused">REUSED</th>
-                      <th class="num" data-i18n="monColOutput">OUTPUT</th>
-                      <th class="num" data-i18n="monColPrefill">PREFILL</th>
-                      <th class="num" data-i18n="monColDecodeTps">DECODE TOK/S</th>
-                      <th class="num" data-i18n="monColDuration">DURATION</th>
-                    </tr>
-                  </thead>
-                  <tbody id="mon-recent-tbody"></tbody>
-                </table>
+                </section>
               </div>
             </div>
           </div>
@@ -531,7 +551,10 @@
 
     <aside id="params-drawer" class="params-drawer" aria-label="Generation parameters">
       <div class="drawer-header">
-        <h2 data-i18n="paramsTitle">Parameters</h2>
+        <div>
+          <div class="console-kicker" aria-hidden="true">AILA // CHAT</div>
+          <h2 data-i18n="paramsTitle">Parameters</h2>
+        </div>
         <button id="reset-params-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="reset">Reset</button>
       </div>
       <div class="drawer-body">
@@ -585,7 +608,8 @@
   <div id="health-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="health-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <div>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // HEALTH</div>
           <h2 id="health-modal-title" data-i18n="healthModalTitle">Server Health &amp; Telemetry</h2>
           <span id="health-updated-at" class="muted" data-i18n="healthPollingIdle">Polling every 1s while open</span>
         </div>
@@ -601,7 +625,8 @@
   <div id="config-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <div class="config-header-meta">
+        <div class="console-identity config-header-meta">
+          <div class="console-kicker" aria-hidden="true">AILA // CONFIG</div>
           <div class="config-title-row">
             <h2 id="config-modal-title" data-i18n="configModalTitle">Server Configuration</h2>
             <span id="config-restart-badge" class="badge badge-warn hidden" data-i18n="restartPendingBadge">Restart pending</span>
@@ -624,7 +649,8 @@
   <div id="api-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="api-modal-title">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <div>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // API</div>
           <h2 id="api-modal-title" data-i18n="apiModalTitle">API Endpoints &amp; Integration Examples</h2>
           <span class="muted" data-i18n="apiModalSubtitle">OpenAI-compatible local HTTP/SSE interface generated from live server &amp; parameter state</span>
         </div>
@@ -639,7 +665,8 @@
   <div id="logs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="logs-modal-title">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <div>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // LOGS</div>
           <h2 id="logs-modal-title" data-i18n="logsModalTitle">Server &amp; Worker Logs</h2>
           <span id="logs-meta-line" class="muted mono"></span>
         </div>
@@ -676,6 +703,12 @@
         </select>
         <input id="logs-search-input" type="search" data-i18n-placeholder="logsSearchPlaceholder" aria-label="Filter log text">
       </div>
+      <div class="logs-ruler console-kicker" aria-hidden="true">
+        <span data-i18n="monColTime">Time</span>
+        <span data-i18n="logsColLevel">Level</span>
+        <span data-i18n="logsColSource">Source</span>
+        <span data-i18n="logsColMessage">Message</span>
+      </div>
       <div id="logs-body" class="modal-body logs-body"></div>
     </div>
   </div>
@@ -683,7 +716,8 @@
   <div id="media-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="media-modal-title">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <div>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // MEDIA LAB</div>
           <h2 id="media-modal-title" data-i18n="mediaModalTitle">Multimodal Lab</h2>
           <div id="media-status-pills" class="media-status-pills"></div>
         </div>
@@ -692,13 +726,13 @@
         </div>
       </div>
       <div class="modal-body">
-        <div class="media-tabs" role="tablist">
-          <button class="btn btn-sm media-tab-btn btn-active" type="button" data-media-tab="asr" data-i18n="mediaTabAsr">ASR Speech-to-Text</button>
-          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="align" data-i18n="mediaTabAlign">ForcedAligner</button>
-          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="tts" data-i18n="mediaTabTts">TTS Text-to-Speech</button>
-          <button class="btn btn-sm media-tab-btn" type="button" data-media-tab="yolo" data-i18n="mediaTabYolo">YOLO Object Detection</button>
+        <div class="media-tabs" role="tablist" aria-label="Modalities">
+          <button class="btn btn-sm media-tab-btn btn-active" type="button" id="media-tab-asr" role="tab" aria-controls="media-lab-body" aria-selected="true" tabindex="0" data-media-tab="asr" data-i18n="mediaTabAsr">ASR Speech-to-Text</button>
+          <button class="btn btn-sm media-tab-btn" type="button" id="media-tab-align" role="tab" aria-controls="media-lab-body" aria-selected="false" tabindex="-1" data-media-tab="align" data-i18n="mediaTabAlign">ForcedAligner</button>
+          <button class="btn btn-sm media-tab-btn" type="button" id="media-tab-tts" role="tab" aria-controls="media-lab-body" aria-selected="false" tabindex="-1" data-media-tab="tts" data-i18n="mediaTabTts">TTS Text-to-Speech</button>
+          <button class="btn btn-sm media-tab-btn" type="button" id="media-tab-yolo" role="tab" aria-controls="media-lab-body" aria-selected="false" tabindex="-1" data-media-tab="yolo" data-i18n="mediaTabYolo">YOLO Object Detection</button>
         </div>
-        <div id="media-lab-body"></div>
+        <div id="media-lab-body" role="tabpanel" tabindex="0" aria-labelledby="media-tab-asr"></div>
       </div>
     </div>
   </div>
@@ -706,12 +740,17 @@
   <div id="init-overlay" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="init-overlay-title">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <div class="init-header-left">
-          <span class="pulse-dot"></span>
-          <h2 id="init-overlay-title" data-i18n="initOverlayTitle">Engine Initializing...</h2>
-          <span id="init-stage-badge" class="badge badge-warn">starting</span>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // STARTUP</div>
+          <div class="init-header-left">
+            <span class="pulse-dot"></span>
+            <h2 id="init-overlay-title" data-i18n="initOverlayTitle">Engine Initializing...</h2>
+            <span id="init-stage-badge" class="badge badge-warn">starting</span>
+          </div>
         </div>
-        <span id="init-waiting-hint" class="muted" data-i18n="initWaitingHint">HTTP endpoint is live. Waiting for models to finish loading...</span>
+        <div class="modal-actions">
+          <span id="init-waiting-hint" class="muted" data-i18n="initWaitingHint">HTTP endpoint is live. Waiting for models to finish loading...</span>
+        </div>
       </div>
       <div class="modal-body">
         <div id="init-detail-text" class="muted mono"></div>
@@ -727,7 +766,8 @@
   <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
     <div class="modal-card modal-card-narrow">
       <div class="modal-header">
-        <div>
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // AUTH</div>
           <h2 id="auth-modal-title" data-i18n="authModalTitle">API Key Authentication</h2>
           <span id="auth-modal-subtitle" class="muted" data-i18n="authModalSubtitle">Enter the Bearer API key configured on AilaServer (--api-key).</span>
         </div>

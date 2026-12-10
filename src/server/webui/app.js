@@ -1826,16 +1826,16 @@
     const activeDetail = Array.isArray(h.active_requests_detail) ? h.active_requests_detail : [];
     html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('activeRequestsTitle')) + '</h3>';
     html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th>' + esc(t('colCachedPrompt')) +
-      '</th><th>' + esc(t('colPeakPending')) + '</th><th>' + esc(t('colPauses')) + '</th>' +
+      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th class="num">' + esc(t('colCachedPrompt')) +
+      '</th><th class="num">' + esc(t('colPeakPending')) + '</th><th class="num">' + esc(t('colPauses')) + '</th>' +
       '</tr></thead><tbody>';
     if (!activeDetail.length) {
       html += '<tr><td colspan="5" class="muted">' + esc(t('noActiveRequests')) + '</td></tr>';
     } else {
       for (const r of activeDetail) {
-        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td>' +
-          esc(r.cached_prompt_tokens ?? 0) + '</td><td>' + esc(formatBytes(r.peak_pending_bytes ?? 0)) +
-          '</td><td>' + esc(r.pause_ticks ?? 0) + '</td></tr>';
+        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td class="num">' +
+          esc(r.cached_prompt_tokens ?? 0) + '</td><td class="num">' + esc(formatBytes(r.peak_pending_bytes ?? 0)) +
+          '</td><td class="num">' + esc(r.pause_ticks ?? 0) + '</td></tr>';
       }
     }
     html += '</tbody></table></div>';
@@ -1843,16 +1843,16 @@
     const recent = Array.isArray(h.recent_requests) ? h.recent_requests.slice().reverse() : [];
     html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('recentRequestsTitle')) + '</h3>';
     html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th>' + esc(t('colGenerated')) +
-      '</th><th>' + esc(t('colCachedPrompt')) + '</th><th>' + esc(t('colPeakPending')) + '</th><th>' + esc(t('colPauses')) + '</th>' +
+      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th class="num">' + esc(t('colGenerated')) +
+      '</th><th class="num">' + esc(t('colCachedPrompt')) + '</th><th class="num">' + esc(t('colPeakPending')) + '</th><th class="num">' + esc(t('colPauses')) + '</th>' +
       '</tr></thead><tbody>';
     if (!recent.length) {
       html += '<tr><td colspan="6" class="muted">' + esc(t('noCompletedRequests')) + '</td></tr>';
     } else {
       for (const r of recent) {
-        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td>' +
-          esc(r.generated_tokens ?? '-') + '</td><td>' + esc(r.cached_prompt_tokens ?? 0) +
-          '</td><td>' + esc(formatBytes(r.peak_pending_bytes ?? 0)) + '</td><td>' + esc(r.pause_ticks ?? 0) + '</td></tr>';
+        html += '<tr><td>' + esc(r.id) + '</td><td>' + esc(translateStatus(r.status)) + '</td><td class="num">' +
+          esc(r.generated_tokens ?? '-') + '</td><td class="num">' + esc(r.cached_prompt_tokens ?? 0) +
+          '</td><td class="num">' + esc(formatBytes(r.peak_pending_bytes ?? 0)) + '</td><td class="num">' + esc(r.pause_ticks ?? 0) + '</td></tr>';
       }
     }
     html += '</tbody></table></div>';
@@ -2067,7 +2067,7 @@
       const spd = tel.speed || {};
       if (ms === 'generating') {
         pill.classList.add('ok', 'is-generating');
-        const tps = Number(spd.decode_tok_per_s || spd.last_decode_tok_per_s || 0);
+        const tps = Number(spd.decode_tok_per_s || 0);
         textEl.textContent = tps > 0
           ? t('monPillGeneratingFmt', { tps: tps.toFixed(1) })
           : t('monStateGenerating');
@@ -3263,7 +3263,7 @@
       }
     });
     window.addEventListener('resize', () => {
-      if (window.innerWidth >= 1260) closeTopbarMoreMenu();
+      closeTopbarMoreMenu();
       updateBackdrop();
     });
 
