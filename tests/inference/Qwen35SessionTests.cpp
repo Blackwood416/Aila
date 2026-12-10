@@ -355,6 +355,61 @@ LogitsTrace capture_legacy_last_rows(const std::string& modelDirectory, const Pl
                 if (!std::isfinite(output[i])) throw std::runtime_error("Non-finite legacy reference logit");
             }
         }
+        // Verify coalesced contiguous embedding overrides match row-by-row uncoalesced
+        // copies across chunk boundaries without changing GEMM/attention shapes.
+        if (plan.size() >= 2) {
+            const auto verifyPlan = make_plan(plan[0], {4, 8});
+            const int hidden = spec.qwen35_text.hidden_size;
+            auto runOverrides = [&](const std::vector<int>& positions,
+                                    const std::vector<bf16>& values) -> LogitsTrace {
+                backend.clear_embedding_overrides();
+                backend.reset();
+                if (!positions.empty()) {
+                    backend.set_embedding_overrides(positions, values, hidden);
+                }
+                LogitsTrace trace;
+                for (const auto& step : verifyPlan) {
+                    const int before = backend.get_current_context_len();
+                    context.memcpy_h2d(tokenIds.data(), step.data(), step.size() * sizeof(int));
+                    Tensor& logits = backend.forward(context, tokenIds.data_as<int>(), static_cast<int>(step.size()));
+                    const size_t validLastRow = before > 0 && step.size() > 1 && step.size() <= 16
+                        ? step.size() - 1 : 0;
+                    context.memcpy_d2h(hostLogits.data(), logits.data_as<bf16>() + validLastRow * vocabSize,
+                                       vocabSize * sizeof(bf16));
+                    context.synchronize();
+                    auto& out = trace.emplace_back(vocabSize);
+                    for (size_t i = 0; i < vocabSize; ++i) out[i] = static_cast<float>(hostLogits[i]);
+                }
+                backend.clear_embedding_overrides();
+                backend.reset();
+                return trace;
+            };
+            const std::vector<int> ascPositions = {2, 3, 4, 7, 8};
+            std::vector<bf16> ascValues(ascPositions.size() * static_cast<size_t>(hidden));
+            for (size_t row = 0; row < ascPositions.size(); ++row) {
+                for (int col = 0; col < hidden; ++col) {
+                    const float v = static_cast<float>(((row + 1) * 17 + (col % 13)) - 40) * 0.05f;
+                    ascValues[row * static_cast<size_t>(hidden) + static_cast<size_t>(col)] = bf16(v);
+                }
+            }
+            std::vector<int> descPositions(ascPositions.rbegin(), ascPositions.rend());
+            std::vector<bf16> descValues(ascValues.size());
+            for (size_t row = 0; row < ascPositions.size(); ++row) {
+                const size_t rev = ascPositions.size() - 1 - row;
+                std::copy_n(ascValues.data() + rev * static_cast<size_t>(hidden),
+                            static_cast<size_t>(hidden),
+                            descValues.data() + row * static_cast<size_t>(hidden));
+            }
+            const auto plainTrace = runOverrides({}, {});
+            const auto coalescedTrace = runOverrides(ascPositions, ascValues);
+            const auto uncoalescedTrace = runOverrides(descPositions, descValues);
+            for (size_t s = 0; s < verifyPlan.size(); ++s) {
+                expect_logits(coalescedTrace[s], uncoalescedTrace[s],
+                              "Coalesced vs row-wise embedding override step " + std::to_string(s));
+                expect(coalescedTrace[s] != plainTrace[s],
+                       "Embedding override had no effect at step " + std::to_string(s));
+            }
+        }
     }
     context.synchronize();
     context.release_execution_resources();

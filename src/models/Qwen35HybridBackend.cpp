@@ -44,6 +44,46 @@ using ops::linear_delta_gqa_group_size;
 using ops::supports_default_grouped_linear_delta_fastpath;
 using ops::supports_linear_delta_gqa_fastpath;
 
+// Coalesce contiguous runs of multimodal embedding overrides into batched H2D copies
+// instead of submitting one tiny queue memcpy per visual/audio token.
+void ApplyContiguousEmbeddingOverrides(Context& ctx,
+                                       const std::vector<int>& positions,
+                                       const std::vector<bf16>& values,
+                                       int start_pos,
+                                       int seq_len,
+                                       int hidden_size,
+                                       bf16* hidden_ptr) {
+    if (positions.empty() || hidden_size <= 0 || seq_len <= 0 || !hidden_ptr) {
+        return;
+    }
+    const size_t row_elems = static_cast<size_t>(hidden_size);
+    if (positions.size() > values.size() / row_elems) {
+        return;
+    }
+    const size_t row_bytes = row_elems * sizeof(bf16);
+    const int end_pos = start_pos + seq_len;
+    size_t i = 0;
+    while (i < positions.size()) {
+        const int pos = positions[i];
+        if (pos < start_pos || pos >= end_pos) {
+            ++i;
+            continue;
+        }
+        size_t run_end = i + 1;
+        while (run_end < positions.size() &&
+               positions[run_end] == positions[run_end - 1] + 1 &&
+               positions[run_end] < end_pos) {
+            ++run_end;
+        }
+        const int local_row = pos - start_pos;
+        const size_t run_rows = run_end - i;
+        const bf16* src = values.data() + i * row_elems;
+        bf16* dst = hidden_ptr + static_cast<size_t>(local_row) * row_elems;
+        ctx.memcpy_h2d(dst, src, run_rows * row_bytes);
+        i = run_end;
+    }
+}
+
 } // namespace
 
 struct Qwen35HybridBackend::ProfileState {
@@ -3213,15 +3253,9 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     time_stage(ProfileStage::EmbedNorm, [&] {
         EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden, host_token_ids);
         if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ == hidden_size_) {
-            bf16* hidden_ptr = static_cast<bf16*>(buf_.hidden.data());
-            for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
-                int pos = session.embeddingOverridePositions_[i];
-                if (pos < start_pos || pos >= start_pos + seq_len) continue;
-                int local_row = pos - start_pos;
-                const bf16* src = session.embeddingOverrideValues_.data() + i * static_cast<size_t>(hidden_size_);
-                bf16* dst = hidden_ptr + static_cast<size_t>(local_row) * static_cast<size_t>(hidden_size_);
-                ctx.queue().memcpy(dst, src, static_cast<size_t>(hidden_size_) * sizeof(bf16));
-            }
+            ApplyContiguousEmbeddingOverrides(
+                ctx, session.embeddingOverridePositions_, session.embeddingOverrideValues_,
+                start_pos, seq_len, hidden_size_, static_cast<bf16*>(buf_.hidden.data()));
         }
         ops::rms_norm(ctx, buf_.hidden, *decoderPlan_->initialNormWeight, cfg_.rms_norm_eps,
                       buf_.normed, seq_len, hidden_size_);
