@@ -4,6 +4,7 @@
 #include "core/Context.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include "vision/ImageDecode.hpp"
 #include "simdjson.h"
 #include <aurex/aurex.hpp>
 
@@ -23,17 +24,6 @@
 #include <windows.h>
 #include <objbase.h>
 #include <wincodec.h>
-#else
-// 非 Windows 没有 WIC：用 stb_image 解 PNG/JPEG/BMP/WebP。
-// 只这一个 TU 需要实现，所以把 STB_IMAGE_IMPLEMENTATION 放在这里。
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_BMP
-#define STBI_ONLY_WEBP
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
-#include "stb_image.h"
 #endif
 
 namespace aila {
@@ -119,47 +109,6 @@ int64_t read_int64_fallback(simdjson::dom::element root, const char* key, int64_
     double out_d = 0.0;
     if (v.get_double().get(out_d) == simdjson::SUCCESS) return static_cast<int64_t>(out_d);
     return fallback;
-}
-
-std::string percent_decode(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
-        char c = in[i];
-        if (c == '%' && i + 2 < in.size()) {
-            auto hex = [](char x) -> int {
-                if (x >= '0' && x <= '9') return x - '0';
-                if (x >= 'a' && x <= 'f') return x - 'a' + 10;
-                if (x >= 'A' && x <= 'F') return x - 'A' + 10;
-                return -1;
-            };
-            int hi = hex(in[i + 1]);
-            int lo = hex(in[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(c);
-    }
-    return out;
-}
-
-std::string uri_to_local_path(const std::string& uri) {
-    std::string p = uri;
-    const std::string file_prefix1 = "file:///";
-    const std::string file_prefix2 = "file://";
-    if (p.rfind(file_prefix1, 0) == 0) {
-        p = p.substr(file_prefix1.size());
-        if (!(p.size() >= 2 && p[1] == ':')) {
-            p = "/" + p;
-        }
-    } else if (p.rfind(file_prefix2, 0) == 0) {
-        p = p.substr(file_prefix2.size());
-    }
-    p = percent_decode(p);
-    return p;
 }
 
 #ifdef _WIN32
@@ -878,28 +827,9 @@ bool Qwen35VisionEncoder::read_image_rgb(const std::string& uri,
     }
     return true;
 #else
-    if (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) {
-        set_error(error_message, "HTTP/HTTPS image URL is not supported yet; please use a local file path");
-        return false;
-    }
-    std::string local_path = uri_to_local_path(uri);
-    std::filesystem::path fp(local_path);
-    if (fp.is_relative()) {
-        fp = std::filesystem::absolute(fp);
-    }
-    if (!std::filesystem::exists(fp)) {
-        set_error(error_message, "Image file does not exist: " + fp.string());
-        return false;
-    }
-    std::ifstream in(fp, std::ios::binary);
-    if (!in) {
-        set_error(error_message, "Cannot open image file: " + fp.string());
-        return false;
-    }
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    return read_image_rgb_from_memory(bytes.data(), bytes.size(), width, height, rgb,
-                                      error_message);
+    // Non-Windows: file reading, size/format/dimension checks and the decode
+    // itself live in the shared CPU helper.
+    return aila::vision::read_image_rgb(uri, width, height, rgb, error_message);
 #endif
 }
 
@@ -1537,30 +1467,8 @@ bool Qwen35VisionEncoder::read_image_rgb_from_memory(const uint8_t* data,
     }
     return true;
 #else
-    if (!data || size == 0) {
-        set_error(error_message, "Image memory data is empty");
-        return false;
-    }
-    int w = 0;
-    int h = 0;
-    int channels = 0;
-    stbi_uc* pixels = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &channels, 3);
-    if (!pixels) {
-        const char* reason = stbi_failure_reason();
-        set_error(error_message, std::string("Image decode failed") +
-                                     (reason ? std::string(": ") + reason : std::string()));
-        return false;
-    }
-    if (w <= 0 || h <= 0) {
-        stbi_image_free(pixels);
-        set_error(error_message, "Image decode produced an invalid size");
-        return false;
-    }
-    width = w;
-    height = h;
-    rgb.assign(pixels, pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
-    stbi_image_free(pixels);
-    return true;
+    return aila::vision::read_image_rgb_from_memory(data, size, width, height, rgb,
+                                                    error_message);
 #endif
 }
 
