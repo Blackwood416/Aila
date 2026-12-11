@@ -304,15 +304,55 @@
     return 'Copy';
   }
 
-  function renderCodeBlock(lang, lines) {
+  function renderCodeBlock(lang, lines, skipHighlight) {
     const cleanLang = (lang || 'text').trim().split(/\s+/)[0] || 'text';
     const rawCode = lines.join('\n');
+    const bodyHtml = (skipHighlight && rawCode.length > 3072) ? escapeHtml(rawCode) : highlightCode(rawCode);
     return '<div class="code-block"><div class="code-header"><span>' + escapeHtml(cleanLang) +
       '</span><button class="btn btn-ghost btn-xs copy-code-btn" type="button">' + copyButtonLabel() + '</button></div>' +
-      '<pre><code>' + highlightCode(rawCode) + '</code></pre></div>';
+      '<pre><code>' + bodyHtml + '</code></pre></div>';
   }
 
-  function renderBlocks(text) {
+  // Returns character offset inside LF-normalized `text` where all preceding
+  // blocks are top-level complete (outside any open fenced code block).
+  function splitStableBoundary(text) {
+    if (!text) return 0;
+    let pos = 0;
+    let fence = null;
+    let hasContent = false;
+    let lastSafe = 0;
+    const len = text.length;
+    while (pos < len) {
+      const nl = text.indexOf('\n', pos);
+      const lineEnd = (nl === -1) ? len : nl;
+      const nextPos = (nl === -1) ? len : (nl + 1);
+      const line = text.slice(pos, lineEnd);
+      if (fence) {
+        if (isFenceClose(line, fence)) {
+          fence = null;
+          hasContent = false;
+          if (nl !== -1) lastSafe = nextPos;
+        }
+      } else {
+        const open = matchFenceOpen(line);
+        if (open) {
+          fence = open;
+          hasContent = true;
+        } else if (/^\s*$/.test(line)) {
+          if (hasContent && nl !== -1) {
+            lastSafe = nextPos;
+            hasContent = false;
+          }
+        } else {
+          hasContent = true;
+        }
+      }
+      pos = nextPos;
+    }
+    return lastSafe;
+  }
+
+  function renderBlocks(text, opts) {
     const lines = text.replace(/\r\n?/g, '\n').split('\n');
     const out = [];
     let i = 0;
@@ -327,8 +367,9 @@
           codeLines.push(lines[i]);
           i++;
         }
-        if (i < lines.length) i++;
-        out.push(renderCodeBlock(fence.lang, codeLines));
+        const closed = (i < lines.length);
+        if (closed) i++;
+        out.push(renderCodeBlock(fence.lang, codeLines, Boolean(opts && opts.fastTail && !closed)));
         continue;
       }
 
@@ -414,6 +455,8 @@
   window.AilaMarkdown = {
     escapeHtml,
     highlightCode,
+    splitStableBoundary,
+    renderBlocksHtml: (text, opts) => (text ? renderBlocks(text, opts) : ''),
     render: (text) => (text ? '<div class="md-body">' + renderBlocks(text) + '</div>' : ''),
   };
 })();

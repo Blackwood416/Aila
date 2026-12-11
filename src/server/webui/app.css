@@ -933,7 +933,7 @@ html, body {
 .chat-messages { max-width: 840px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
 .msg { display: flex; flex-direction: column; gap: 6px; }
 .msg-user { align-items: flex-end; }
-.msg-assistant { align-items: flex-start; }
+.msg-assistant { align-items: flex-start; contain: layout style; }
 .msg-bubble {
   max-width: 100%;
   border-radius: var(--radius);
@@ -1009,6 +1009,7 @@ html, body {
 .pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sem-ok); animation: pulse 1.2s infinite ease-in-out; flex-shrink: 0; }
 @keyframes pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 .thinking-body {
+  contain: layout style;
   padding: 10px 12px;
   border-top: 1px solid var(--border);
   font-size: 13px;
@@ -1173,6 +1174,7 @@ html, body {
 
 /* Markdown & Code Blocks */
 .md-body > *:first-child { margin-top: 0; }
+.md-tail { display: contents; }
 .md-body > *:last-child { margin-bottom: 0; }
 .md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin: 14px 0 6px; line-height: 1.3; }
 .md-body p { margin: 6px 0; }
@@ -1193,7 +1195,7 @@ html, body {
 .md-body table { width: 100%; border-collapse: collapse; margin: 0; font-size: 13px; }
 .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
 .md-body th { background: var(--surface-alt); }
-.code-block { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--code-bg); }
+.code-block { contain: layout style; margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--code-bg); }
 .code-header {
   display: flex;
   align-items: center;

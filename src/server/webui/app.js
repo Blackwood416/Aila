@@ -314,6 +314,7 @@
         if (m.reasoning) copy.reasoning = String(m.reasoning);
         if (m.thinkMs) copy.thinkMs = Number(m.thinkMs) || 0;
         if (m.genMs) copy.genMs = Number(m.genMs) || 0;
+        if (m.decodeMs) copy.decodeMs = Number(m.decodeMs) || 0;
         copy.thinkingActive = false;
         if (m.thinkExpanded !== undefined) copy.thinkExpanded = Boolean(m.thinkExpanded);
         if (m.usage) copy.usage = JSON.parse(JSON.stringify(m.usage));
@@ -553,8 +554,9 @@
     const cachedN = msg.usage.prompt_tokens_details && msg.usage.prompt_tokens_details.cached_tokens;
     const cached = cachedN ? t('cachedFmt', { n: cachedN }) : '';
     let tps = '';
-    if (msg.genMs > 0 && msg.usage.completion_tokens > 0) {
-      const rate = (msg.usage.completion_tokens / (msg.genMs / 1000)).toFixed(1);
+    const decodeMs = Number(msg.decodeMs) || Number(msg.genMs) || 0;
+    if (decodeMs > 0 && msg.usage.completion_tokens > 0) {
+      const rate = (msg.usage.completion_tokens / (decodeMs / 1000)).toFixed(1);
       tps = t('tpsFmt', { tps: rate });
     }
     return t('usageFmt', {
@@ -567,10 +569,13 @@
 
   function formatHeaderMetrics(msg, isLive) {
     const elapsedMs = isLive && msg.startedAtPerf ? (performance.now() - msg.startedAtPerf) : (msg.genMs || 0);
+    const decodeMs = isLive
+      ? (msg.firstTokenAtPerf ? Math.max(1, performance.now() - msg.firstTokenAtPerf) : 0)
+      : (Number(msg.decodeMs) || Number(msg.genMs) || 0);
     const parts = [];
     if (elapsedMs > 0) parts.push(formatDurationSec(elapsedMs) + 's');
-    if (msg.usage && msg.usage.completion_tokens > 0 && elapsedMs > 0) {
-      parts.push((msg.usage.completion_tokens / (elapsedMs / 1000)).toFixed(1) + ' tok/s');
+    if (msg.usage && msg.usage.completion_tokens > 0 && decodeMs > 0) {
+      parts.push((msg.usage.completion_tokens / (decodeMs / 1000)).toFixed(1) + ' tok/s');
     }
     return parts.join(' · ');
   }
@@ -669,45 +674,91 @@
 
       const bodyEl = box.querySelector('.thinking-body');
       const wasHidden = bodyEl.classList.contains('hidden');
-      const stickToBottom = !wasHidden && (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 24);
       bodyEl.classList.toggle('hidden', !expanded);
 
       const prevText = bodyEl._renderedText || '';
-      if (reasoning !== prevText) {
-        if (
-          prevText.length > 0 &&
-          reasoning.startsWith(prevText) &&
-          bodyEl.firstChild &&
-          bodyEl.firstChild.nodeType === Node.TEXT_NODE &&
-          bodyEl.childNodes.length === 1
-        ) {
-          bodyEl.firstChild.appendData(reasoning.slice(prevText.length));
-        } else {
-          bodyEl.textContent = reasoning;
+      if (reasoning !== prevText || (expanded && wasHidden)) {
+        const stickToBottom = expanded && !wasHidden && (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 24);
+        if (reasoning !== prevText) {
+          if (
+            prevText.length > 0 &&
+            reasoning.startsWith(prevText) &&
+            bodyEl.firstChild &&
+            bodyEl.firstChild.nodeType === Node.TEXT_NODE &&
+            bodyEl.childNodes.length === 1
+          ) {
+            bodyEl.firstChild.appendData(reasoning.slice(prevText.length));
+          } else {
+            bodyEl.textContent = reasoning;
+          }
+          bodyEl._renderedText = reasoning;
         }
-        bodyEl._renderedText = reasoning;
-      }
-
-      if (expanded && (stickToBottom || wasHidden)) {
-        bodyEl.scrollTop = bodyEl.scrollHeight;
+        if (expanded && (stickToBottom || wasHidden)) {
+          bodyEl.scrollTop = bodyEl.scrollHeight;
+        }
       }
     } else if (box) {
       box.remove();
     }
 
     const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
-    const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
-    if (contentEl._contentKey !== contentKey) {
-      contentEl._contentKey = contentKey;
-      if (content) {
+    const mdApi = window.AilaMarkdown;
+    if (isLive && content && mdApi && typeof mdApi.splitStableBoundary === 'function' && typeof mdApi.renderBlocksHtml === 'function') {
+      const norm = content.includes('\r') ? content.replace(/\r\n?/g, '\n') : content;
+      const splitPos = mdApi.splitStableBoundary(norm);
+      const prevLen = contentEl._liveCommittedLen || 0;
+      const headSample = norm.slice(0, Math.min(64, prevLen));
+      const canReuse = (
+        contentEl._liveMdBody &&
+        contentEl._liveLang === lang &&
+        contentEl._liveMsgId === msg.id &&
+        norm.length >= prevLen &&
+        headSample === (contentEl._liveCommittedHead || '')
+      );
+      if (!canReuse) {
         contentEl.className = 'msg-content';
-        contentEl.innerHTML = renderMd(content);
-      } else if (isLive && !reasoning && !showWaitPhase) {
-        contentEl.className = 'msg-content muted';
-        contentEl.textContent = t('generating');
-      } else {
-        contentEl.className = 'msg-content';
-        contentEl.innerHTML = '';
+        contentEl.innerHTML = '<div class="md-body"><div class="md-tail"></div></div>';
+        contentEl._liveMdBody = contentEl.firstElementChild;
+        contentEl._liveTailEl = contentEl._liveMdBody.querySelector(':scope > .md-tail');
+        contentEl._liveCommittedLen = 0;
+        contentEl._liveCommittedHead = '';
+        contentEl._liveTailKey = '';
+        contentEl._liveLang = lang;
+        contentEl._liveMsgId = msg.id;
+      }
+      const tailEl = contentEl._liveTailEl;
+      const committedSoFar = contentEl._liveCommittedLen || 0;
+      if (splitPos > committedSoFar) {
+        const delta = norm.slice(committedSoFar, splitPos);
+        const deltaHtml = mdApi.renderBlocksHtml(delta, { fastTail: false });
+        if (deltaHtml) tailEl.insertAdjacentHTML('beforebegin', deltaHtml);
+        contentEl._liveCommittedLen = splitPos;
+        contentEl._liveCommittedHead = norm.slice(0, Math.min(64, splitPos));
+      }
+      const tailText = norm.slice(contentEl._liveCommittedLen || 0);
+      if (contentEl._liveTailKey !== tailText) {
+        contentEl._liveTailKey = tailText;
+        tailEl.innerHTML = tailText ? mdApi.renderBlocksHtml(tailText, { fastTail: true }) : '';
+      }
+      contentEl._contentKey = '';
+    } else {
+      contentEl._liveMdBody = null;
+      contentEl._liveTailEl = null;
+      contentEl._liveCommittedLen = 0;
+      contentEl._liveTailKey = '';
+      const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
+      if (contentEl._contentKey !== contentKey) {
+        contentEl._contentKey = contentKey;
+        if (content) {
+          contentEl.className = 'msg-content';
+          contentEl.innerHTML = renderMd(content);
+        } else if (isLive && !reasoning && !showWaitPhase) {
+          contentEl.className = 'msg-content muted';
+          contentEl.textContent = t('generating');
+        } else {
+          contentEl.className = 'msg-content';
+          contentEl.innerHTML = '';
+        }
       }
     }
 
@@ -1214,6 +1265,23 @@
     updateAssistantDomForSession(sessionId, true);
   }
 
+  function scheduleLiveAssistantDom(sessionId, streamCtx) {
+    if (!streamCtx) {
+      updateLiveAssistantDom(sessionId);
+      return;
+    }
+    if (streamCtx.rafId) return;
+    const raf = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame
+      : (fn) => setTimeout(fn, 16);
+    streamCtx.rafId = raf(() => {
+      streamCtx.rafId = 0;
+      if (state.activeStreams.get(sessionId) === streamCtx) {
+        updateLiveAssistantDom(sessionId);
+      }
+    });
+  }
+
   function updateConcurrentPaneChrome(sessionId) {
     if (state.viewMode !== 'grid') return;
     const panes = $('concurrent-grid').querySelectorAll('.concurrent-pane');
@@ -1509,7 +1577,9 @@
       reasoning: '',
       thinkMs: 0,
       genMs: 0,
+      decodeMs: 0,
       startedAtPerf: startedAt,
+      firstTokenAtPerf: 0,
       streamStartAt: startedAt,
       streamPhase: 'waiting',
       thinkingActive: false,
@@ -1526,6 +1596,7 @@
       assistantMsg,
       thinkTimer: null,
       liveTimer: null,
+      rafId: 0,
     };
     state.activeStreams.set(session.id, streamCtx);
     renderSessions();
@@ -1547,6 +1618,7 @@
     }, 200);
 
     let thinkStartedAt = null;
+    let firstTokenAt = null;
     const stopThinkTimer = () => {
       if (streamCtx.thinkTimer) {
         clearInterval(streamCtx.thinkTimer);
@@ -1605,6 +1677,7 @@
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
 
+        let batchDirty = false;
         for (const rawLine of lines) {
           const line = rawLine.trim();
           if (!line.startsWith('data:')) continue;
@@ -1619,14 +1692,19 @@
             sseErr.errorContext = 'chat';
             throw sseErr;
           }
-          if (chunk.usage) assistantMsg.usage = chunk.usage;
+          if (chunk.usage) { assistantMsg.usage = chunk.usage; batchDirty = true; }
           const choice = chunk.choices && chunk.choices[0];
           if (!choice || !choice.delta) continue;
           const delta = choice.delta;
+          if (firstTokenAt === null && (delta.reasoning_content || delta.content)) {
+            firstTokenAt = performance.now();
+            assistantMsg.firstTokenAtPerf = firstTokenAt;
+          }
           if (delta.reasoning_content) {
             assistantMsg.streamPhase = 'thinking';
             ensureThinkTimer();
             assistantMsg.reasoning += delta.reasoning_content;
+            batchDirty = true;
           }
           if (delta.content) {
             if (!assistantMsg.reasoning && (assistantMsg.content + delta.content).includes('<think>')) {
@@ -1641,8 +1719,11 @@
               assistantMsg.streamPhase = 'answering';
               finishThinking();
             }
+            batchDirty = true;
           }
-          updateLiveAssistantDom(session.id);
+        }
+        if (batchDirty) {
+          scheduleLiveAssistantDom(session.id, streamCtx);
         }
       }
     } catch (err) {
@@ -1662,8 +1743,18 @@
         clearInterval(streamCtx.liveTimer);
         streamCtx.liveTimer = null;
       }
-      assistantMsg.genMs = Math.max(1, performance.now() - startedAt);
+      if (streamCtx.rafId) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(streamCtx.rafId);
+        else clearTimeout(streamCtx.rafId);
+        streamCtx.rafId = 0;
+      }
+      const finishedAt = performance.now();
+      assistantMsg.genMs = Math.max(1, finishedAt - startedAt);
+      assistantMsg.decodeMs = (firstTokenAt !== null)
+        ? Math.max(1, finishedAt - firstTokenAt)
+        : assistantMsg.genMs;
       delete assistantMsg.startedAtPerf;
+      delete assistantMsg.firstTokenAtPerf;
       delete assistantMsg.streamStartAt;
       delete assistantMsg.streamPhase;
       state.activeStreams.delete(session.id);
