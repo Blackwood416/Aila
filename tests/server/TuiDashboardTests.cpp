@@ -185,9 +185,21 @@ void TestGeometryAcrossViewsAndSizes() {
                 CheckFrameExactGeometry(snap, st, 80, 24);
                 CheckFrameExactGeometry(snap, st, 120, 36);
                 CheckFrameExactGeometry(snap, st, 136, 38);
+                CheckFrameExactGeometry(snap, st, 140, 40);
                 CheckFrameExactGeometry(snap, st, 160, 44);
             }
         }
+    }
+
+    // Banner X-brackets must be symmetric (either on both row 1 & row 6, or on neither)
+    for (int cols : {120, 140, 160}) {
+        TuiViewState st;
+        st.plainMode = true;
+        const auto lines = SplitLines(RenderTuiFrame(snap, st, cols, 40));
+        const bool hasTopBracket = (StripAnsi(lines[1]).find("+-      -+") != std::string::npos);
+        const bool hasBotBracket = (StripAnsi(lines[6]).find("+-      -+") != std::string::npos);
+        assert(hasTopBracket == hasBotBracket);
+        if (cols >= 140) assert(hasTopBracket && hasBotBracket);
     }
 
     // Disconnected & initializing edge snapshots must also preserve exact geometry

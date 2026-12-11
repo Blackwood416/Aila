@@ -889,6 +889,10 @@ std::vector<std::string> BuildBannerRightRows(const TuiSnapshot& snap,
         ? (100.0 * static_cast<double>(snap.lastCachedTokens) / static_cast<double>(snap.lastPromptTokens))
         : 0.0;
 
+    // Decide X-bracket visibility once for the entire banner so the right sprite stays vertically aligned across diagonal rows.
+    const bool showBrackets = (rw.size() > 1 && rw[1] >= 39);
+    const int rxBlockW = showBrackets ? 13 : 10; // 12 + "│" or 9 + "│"
+
     std::vector<std::string> rows(8);
     for (int r = 0; r < 8; ++r) {
         const int w = rw[static_cast<size_t>(r)];
@@ -899,8 +903,6 @@ std::vector<std::string> BuildBannerRightRows(const TuiSnapshot& snap,
             continue;
         }
         const int ir = r - 1; // 0..6
-        const bool showBrackets = (w >= 43);
-        const int rxBlockW = showBrackets ? 13 : 10; // 12 + "│" or 9 + "│"
         const int metricW = std::max(8, w - rxBlockW);
 
         std::string m;
@@ -909,7 +911,7 @@ std::vector<std::string> BuildBannerRightRows(const TuiSnapshot& snap,
             const std::string shortState = (snap.modelState == "generating" ? "GEN" : (snap.modelState == "reading" ? "PRE" : (snap.modelState == "error" ? "ERR" : "IDLE")));
             const std::string shortBadge = (metricW < 33) ? ((snap.isDemo ? "DEMO · " : "LIVE · ") + shortState) : badgeText;
             m = Bg(kColPureWhite, plain) + Bold(plain) + Fg(kColPureBlack, plain) + stateIcon + shortBadge
-              + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + "  UP " + FmtUptime(snap.uptimeS);
+              + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + (metricW <= 26 ? " UP " : "  UP ") + FmtUptime(snap.uptimeS);
         } else if (ir == 1) {
             m = " " + Fg(kColLightMuted, plain) + "DEC " + Bold(plain) + Fg(kColPureBlack, plain) + FmtDouble(activeTps, 1)
               + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightDivider, plain) + " │ "
