@@ -12,6 +12,7 @@
 #include "profile/Profiling.hpp"
 #include "simdjson.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -386,6 +387,8 @@ struct DFlash2DraftModel::DraftL0Plan {
     float* attn_partial_l = nullptr;
 
     // Cache key fields
+    uint64_t state_id = 0;
+    uint64_t alloc_gen = 0;
     const void* state_k0 = nullptr;
     const void* state_v0 = nullptr;
     int kv_capacity = 0;
@@ -434,6 +437,8 @@ struct DFlash2DraftModel::CtxL0Plan {
     int32_t* h_start_pos = nullptr;
     bool pending = false;
 
+    uint64_t state_id = 0;
+    uint64_t alloc_gen = 0;
     const void* state_k0 = nullptr;
     const void* state_v0 = nullptr;
     int kv_capacity = 0;
@@ -484,6 +489,204 @@ void DFlash2DraftModel::WaitPendingL0ContextSync() {
     if (ctx_l0_plan_) {
         ctx_l0_plan_->WaitPending();
     }
+}
+
+namespace {
+void pack_draft_kv_range_d2h(Context& ctx,
+                              const DFlash2DraftModel::State& state,
+                              int kv_dim,
+                              int start_pos,
+                              int count,
+                              std::vector<bf16>& out) {
+    if (count <= 0 || state.kv_capacity <= 0 || state.layers.empty()) {
+        out.clear();
+        return;
+    }
+    const int num_layers = static_cast<int>(state.layers.size());
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(count) * row_elems;
+    out.resize(static_cast<size_t>(num_layers) * layer_elems);
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(count, cap - ring0);
+    const int second = count - first;
+    sycl::event last_ev{};
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& lk = state.layers[static_cast<size_t>(l)];
+        bf16* dst_k = out.data() + static_cast<size_t>(l) * layer_elems;
+        bf16* dst_v = dst_k + static_cast<size_t>(count) * row_elems;
+        const bf16* src_k = lk.k.data_as<bf16>();
+        const bf16* src_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_d2h_async(dst_k, src_k + static_cast<size_t>(ring0) * row_elems,
+                                     static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_d2h_async(dst_v, src_v + static_cast<size_t>(ring0) * row_elems,
+                                     static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        if (second > 0) {
+            last_ev = ctx.memcpy_d2h_async(dst_k + static_cast<size_t>(first) * row_elems, src_k,
+                                         static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_d2h_async(dst_v + static_cast<size_t>(first) * row_elems, src_v,
+                                         static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    last_ev.wait_and_throw();
+}
+
+sycl::event unpack_draft_kv_range_h2d(Context& ctx,
+                                      DFlash2DraftModel::State& state,
+                                      int kv_dim,
+                                      int start_pos,
+                                      int count,
+                                      const std::vector<bf16>& src) {
+    if (count <= 0 || state.kv_capacity <= 0 || state.layers.empty()) return {};
+    const int num_layers = static_cast<int>(state.layers.size());
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(count) * row_elems;
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(count, cap - ring0);
+    const int second = count - first;
+    sycl::event last_ev{};
+    for (int l = 0; l < num_layers; ++l) {
+        auto& lk = state.layers[static_cast<size_t>(l)];
+        const bf16* src_k = src.data() + static_cast<size_t>(l) * layer_elems;
+        const bf16* src_v = src_k + static_cast<size_t>(count) * row_elems;
+        bf16* dst_k = lk.k.data_as<bf16>();
+        bf16* dst_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_h2d_async(dst_k + static_cast<size_t>(ring0) * row_elems, src_k,
+                                     static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_h2d_async(dst_v + static_cast<size_t>(ring0) * row_elems, src_v,
+                                     static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        if (second > 0) {
+            last_ev = ctx.memcpy_h2d_async(dst_k, src_k + static_cast<size_t>(first) * row_elems,
+                                         static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_h2d_async(dst_v, src_v + static_cast<size_t>(first) * row_elems,
+                                         static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    return last_ev;
+}
+} // namespace
+
+void DFlash2DraftModel::SaveSnapshot(Context& ctx, State& state) {
+    if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0) {
+        return;
+    }
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    constexpr size_t kMaxSnapshots = 8;
+    State::Snapshot* slot = nullptr;
+    for (auto& snap : state.snapshots) {
+        if (snap.length == state.prefix_len) {
+            slot = &snap;
+            break;
+        }
+    }
+    if (!slot) {
+        if (state.snapshots.size() < kMaxSnapshots) {
+            state.snapshots.emplace_back();
+            slot = &state.snapshots.back();
+        } else {
+            slot = &(*std::min_element(state.snapshots.begin(), state.snapshots.end(),
+                [](const State::Snapshot& a, const State::Snapshot& b) { return a.length < b.length; }));
+        }
+    }
+    const int keep = std::min(state.prefix_len, state.kv_capacity);
+    slot->length = state.prefix_len;
+    slot->count = keep;
+    slot->start_pos = state.prefix_len - keep;
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    pack_draft_kv_range_d2h(ctx, state, kv_dim, slot->start_pos, keep, slot->kv_host);
+}
+
+bool DFlash2DraftModel::RestoreSnapshot(Context& ctx, State& state, int target_len, bool was_valid) {
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    if (target_len <= 0) {
+        state.prefix_len = 0;
+        state.snapshots.clear();
+        state.suspended_kv.clear();
+        state.suspended_start_pos = 0;
+        state.suspended_count = 0;
+        return true;
+    }
+    auto prune_snapshots = [&](int len) {
+        state.snapshots.erase(
+            std::remove_if(state.snapshots.begin(), state.snapshots.end(),
+                           [len](const State::Snapshot& s) { return s.length > len; }),
+            state.snapshots.end());
+    };
+    if (!loaded_ || state.gpu_suspended || state.layers.size() != layers_.size() || state.kv_capacity <= 0) {
+        state.prefix_len = target_len;
+        prune_snapshots(target_len);
+        return false;
+    }
+    for (const auto& snap : state.snapshots) {
+        if (snap.length == target_len && snap.count > 0 && !snap.kv_host.empty()) {
+            const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+            last_ctx_ev_ = unpack_draft_kv_range_h2d(ctx, state, kv_dim, snap.start_pos, snap.count, snap.kv_host);
+            has_pending_ctx_ev_ = true;
+            last_ctx_ev_.wait_and_throw();
+            has_pending_ctx_ev_ = false;
+            state.prefix_len = target_len;
+            prune_snapshots(target_len);
+            return true;
+        }
+    }
+    const bool ring_intact = was_valid && target_len <= state.prefix_len &&
+        (state.prefix_len <= state.kv_capacity ||
+         (cfg_.sliding_window > 0 && target_len >= cfg_.sliding_window &&
+          (state.prefix_len - target_len) <= (state.kv_capacity - cfg_.sliding_window)));
+    state.prefix_len = target_len;
+    prune_snapshots(target_len);
+    return ring_intact;
+}
+
+void DFlash2DraftModel::SuspendState(Context& ctx, State& state) {
+    if (!loaded_ || state.gpu_suspended || state.layers.empty()) return;
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    if (state.prefix_len > 0 && state.kv_capacity > 0) {
+        const int keep = std::min(state.prefix_len, state.kv_capacity);
+        state.suspended_count = keep;
+        state.suspended_start_pos = state.prefix_len - keep;
+        const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+        pack_draft_kv_range_d2h(ctx, state, kv_dim, state.suspended_start_pos, keep, state.suspended_kv);
+    } else {
+        state.suspended_kv.clear();
+        state.suspended_start_pos = 0;
+        state.suspended_count = 0;
+    }
+    for (auto& lk : state.layers) {
+        lk.k = Tensor();
+        lk.v = Tensor();
+    }
+    state.device_bytes = 0;
+    state.gpu_suspended = true;
+}
+
+void DFlash2DraftModel::ResumeState(Context& ctx, State& state) {
+    if (!loaded_ || !state.gpu_suspended || state.layers.size() != layers_.size() || state.kv_capacity <= 0) return;
+    size_t total_bytes = 0;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        state.layers[static_cast<size_t>(l)].k =
+            Tensor::allocate(ctx, {state.kv_capacity, cfg_.num_key_value_heads, cfg_.head_dim}, aila::DType::bf16);
+        state.layers[static_cast<size_t>(l)].v =
+            Tensor::allocate(ctx, {state.kv_capacity, cfg_.num_key_value_heads, cfg_.head_dim}, aila::DType::bf16);
+        total_bytes += state.layers[static_cast<size_t>(l)].k.size_bytes() +
+                       state.layers[static_cast<size_t>(l)].v.size_bytes();
+    }
+    if (state.suspended_count > 0 && !state.suspended_kv.empty()) {
+        const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+        sycl::event ev = unpack_draft_kv_range_h2d(ctx, state, kv_dim, state.suspended_start_pos, state.suspended_count, state.suspended_kv);
+        ev.wait_and_throw();
+    }
+    std::vector<bf16>().swap(state.suspended_kv);
+    state.suspended_start_pos = 0;
+    state.suspended_count = 0;
+    state.device_bytes = total_bytes;
+    ++state.alloc_gen;
+    state.gpu_suspended = false;
 }
 
 void DFlash2DraftModel::WaitPendingContextSync() {
@@ -960,7 +1163,10 @@ std::unique_ptr<DFlash2DraftModel::State> DFlash2DraftModel::CreateState(
         // Ring capacity only needs sliding_window + block_size (bounded VRAM for long contexts!)
         kv_cap = std::min(kv_cap, cfg_.sliding_window + cfg_.block_size);
     }
+    static std::atomic<uint64_t> s_next_state_id{1};
     auto state = std::make_unique<State>();
+    state->state_id = s_next_state_id.fetch_add(1, std::memory_order_relaxed);
+    state->alloc_gen = 1;
     state->kv_capacity = kv_cap;
     state->prefix_len = 0;
     state->layers.resize(static_cast<size_t>(cfg_.num_hidden_layers));
@@ -1009,16 +1215,21 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
             return false;
         }
     }
+    if (state.gpu_suspended || !state.layers[0].k.valid()) return false;
     auto& plan = *ctx_l0_plan_;
     const void* k0 = state.layers[0].k.data();
     const void* v0 = state.layers[0].v.data();
     const bool key_match =
+        plan.state_id == state.state_id &&
+        plan.alloc_gen == state.alloc_gen &&
         plan.state_k0 == k0 &&
         plan.state_v0 == v0 &&
         plan.kv_capacity == state.kv_capacity &&
         plan.src_dev == static_cast<const void*>(target_hidden_concat_dev);
     if (!key_match) {
         plan.DestroyCommandLists();
+        plan.state_id = state.state_id;
+        plan.alloc_gen = state.alloc_gen;
         plan.state_k0 = k0;
         plan.state_v0 = v0;
         plan.kv_capacity = state.kv_capacity;
@@ -1508,6 +1719,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         }
     }
 
+    if (state.gpu_suspended || !state.layers[0].k.valid()) return false;
     auto& plan = *l0_plan_;
     const void* k0 = state.layers[0].k.data();
     const void* v0 = state.layers[0].v.data();
@@ -1516,6 +1728,8 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
     const bool need_host_selector = (codebooks_on_host_ || do_sample || has_banned) && (pred_codebook_host_ != nullptr);
     const bool cache_hit =
         plan.cl != nullptr &&
+        plan.state_id == state.state_id &&
+        plan.alloc_gen == state.alloc_gen &&
         plan.state_k0 == k0 &&
         plan.state_v0 == v0 &&
         plan.kv_capacity == state.kv_capacity &&
@@ -1816,6 +2030,8 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             return false;
         }
 
+        plan.state_id = state.state_id;
+        plan.alloc_gen = state.alloc_gen;
         plan.state_k0 = k0;
         plan.state_v0 = v0;
         plan.kv_capacity = state.kv_capacity;

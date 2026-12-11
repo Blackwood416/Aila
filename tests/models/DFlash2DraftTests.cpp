@@ -510,6 +510,48 @@ void test_selector_sampling_and_margins() {
     }
 }
 
+void test_indexer_tail_compaction_rollback_invariants() {
+    std::cout << "\n=== Test: QSA indexer_k tail_only compaction & rollback (rows=2..4) ===\n";
+    constexpr int kRatio = 4;
+    bool all_exact = true;
+    for (int start_pos = 0; start_pos < 16; ++start_pos) {
+        const int r0 = start_pos % kRatio;
+        for (int chunk = 2; chunk <= 4; ++chunk) {
+            for (int commit = 1; commit <= chunk; ++commit) {
+                // Model 8-slot indexer_k tail buffer holding token IDs at start_pos - r0 .. start_pos - 1.
+                int ring[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                for (int i = 0; i < r0; ++i) ring[i] = 1000 + (start_pos - r0 + i);
+                int ckpt[3] = {ring[0], ring[1], ring[2]};
+
+                // Simulate EsimdQsaPrepareQCompressKKernel writing rows 0..chunk-1 at r0..r0+chunk-1
+                for (int r = 0; r < chunk; ++r) ring[r0 + r] = 1000 + (start_pos + r);
+                const int end_len = start_pos + chunk;
+                const bool compacted = (end_len / kRatio) > (start_pos / kRatio) && ((end_len % kRatio) > 0);
+                if (compacted) {
+                    const int rem_out = end_len % kRatio;
+                    for (int t = 0; t < rem_out; ++t) ring[t] = ring[4 + t];
+                }
+
+                // Apply DFlash2Runtime L0 rollback tail restore rule
+                if (commit < chunk && r0 > 0 && (r0 + chunk > kRatio) && (r0 + commit < kRatio)) {
+                    for (int t = 0; t < r0; ++t) ring[t] = ckpt[t];
+                }
+
+                // Verify resulting committed tail slots [0 .. new_rem - 1] match exact committed tokens
+                const int new_len = start_pos + commit;
+                const int new_rem = new_len % kRatio;
+                const int new_base = (new_len / kRatio) * kRatio;
+                for (int t = 0; t < new_rem; ++t) {
+                    if (ring[t] != 1000 + new_base + t) {
+                        all_exact = false;
+                    }
+                }
+            }
+        }
+    }
+    check(all_exact, "indexer_k tail_only rollback matches exact committed tail for all (start_pos, chunk=2..4, commit=1..chunk)");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -532,6 +574,7 @@ int main(int argc, char** argv) {
     } else {
         test_validation_guards();
         test_selector_sampling_and_margins();
+        test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);

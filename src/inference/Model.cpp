@@ -213,11 +213,15 @@ public:
             return false;
         } else {
             if (gpuSuspended || !cache) return false;
+            if (model->dflash2) model->dflash2->SyncPendingL0();
             if (!ModelBackend().SuspendSession(model->device->context, *cache)) {
                 return false;
             }
             if (model->mtp && mtpState) {
                 model->mtp->SuspendState(*mtpState);
+            }
+            if (model->dflash2 && dflash2State) {
+                model->dflash2->SuspendState(model->device->context, *dflash2State);
             }
             gpuSuspended = true;
             return true;
@@ -244,6 +248,9 @@ public:
                 ModelBackend().ResumeSession(model->device->context, *cache);
                 if (model->mtp && mtpState) {
                     model->mtp->ResumeState(*mtpState);
+                }
+                if (model->dflash2 && dflash2State) {
+                    model->dflash2->ResumeState(model->device->context, *dflash2State);
                 }
                 gpuSuspended = false;
                 ++model->q4eResidentCount;
@@ -461,8 +468,13 @@ public:
         appliedVisionSpans.clear();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
-        if (model->dflash2) model->dflash2->SyncPendingL0();
-        if (dflash2State) { dflash2State->Reset(); dflash2Valid = false; }
+        if (model->dflash2 && dflash2State) {
+            model->dflash2->RestoreSnapshot(model->device->context, *dflash2State, 0, false);
+            dflash2Valid = false;
+        } else if (dflash2State) {
+            dflash2State->Reset();
+            dflash2Valid = false;
+        }
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -747,19 +759,10 @@ public:
         if (model->mtp && mtpState) {
             model->mtp->RestoreSnapshot(*mtpState, restored);
         }
-        if (model->dflash2) model->dflash2->SyncPendingL0();
         if (model->dflash2 && dflash2State) {
-            if (restored == 0) {
-                dflash2State->Reset();
-                dflash2Valid = false;
-            } else if (restored <= dflash2State->prefix_len &&
-                       (model->dflash2->Config().sliding_window <= 0 ||
-                        dflash2State->prefix_len - restored < dflash2State->kv_capacity)) {
-                dflash2State->prefix_len = restored;
-                dflash2Valid = true;
-            } else {
-                dflash2Valid = false;
-            }
+            const bool restoredOk = model->dflash2->RestoreSnapshot(
+                model->device->context, *dflash2State, restored, dflash2Valid);
+            dflash2Valid = (restored > 0) && restoredOk;
         }
         stage.Complete();
         model->device->CheckUsable();
@@ -949,7 +952,7 @@ private:
                         // token only update state; their LM head is never read.
                         options.need_logits = sampling != nullptr || captureLogits;
                         options.prefill_remaining = prefillRemaining;
-                        options.defer_decode_trim = (model->mtp != nullptr && prefillRemaining == 0);
+                        options.defer_decode_trim = ((model->mtp != nullptr || model->dflash2 != nullptr) && prefillRemaining == 0);
                         // The ids are still in this std::vector, so the host
                         // embedding gather needs no device readback.
                         options.host_token_ids = tokenIds.data();
@@ -988,6 +991,11 @@ private:
                     model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
                                                      static_cast<int>(tokenIds.size()));
                     dflash2Valid = true;
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                        if (cache->HasSnapshotAt(dflash2State->prefix_len)) {
+                            model->dflash2->SaveSnapshot(context, *dflash2State);
+                        }
+                    }
                 } else {
                     dflash2Valid = false;
                 }
@@ -1002,7 +1010,7 @@ private:
                 }
             }
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                if (model->mtp && prefillRemaining == 0) {
+                if ((model->mtp || model->dflash2) && prefillRemaining == 0) {
                     ModelBackend().TrimDecodeRuntimeBuffers(context);
                 }
             }
@@ -1010,7 +1018,7 @@ private:
             // bindings when the caller destroys/switches the session.
             // ReadOutput already drained the in-order queue via synchronous
             // memcpy_d2h whenever sampling or logits capture was requested.
-            if (model->mtp || (!sampling && !captureLogits)) {
+            if (model->mtp || model->dflash2 || (!sampling && !captureLogits)) {
                 context.synchronize();
             }
             LogSessionBoundary(context, "post", static_cast<int>(tokenIds.size()), prefillRemaining,
@@ -1861,6 +1869,18 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                                                          [](int) { return true; }, w);
                         }
                         warmup_state->mtp->ResetStats();
+                    }
+                    if (warmup_state->dflash2 && warmup_state->options.maxSequenceLength >= 16) {
+                        session->Reset();
+                        std::vector<int> df_seed{warmup_ids[0], warmup_ids[1 % warmup_ids.size()]};
+                        (void)session->ForwardLogits(df_seed);
+                        (void)session->ExecuteWindow(warmup_ids[2 % warmup_ids.size()],
+                                                     [](int) { return false; }, 2);
+                        for (int w = 2; w <= 4; ++w) {
+                            (void)session->ExecuteWindow(warmup_ids[(1 + w) % warmup_ids.size()],
+                                                         [](int) { return true; }, w);
+                        }
+                        warmup_state->dflash2->ResetStats();
                     }
                     const auto decode_end = std::chrono::steady_clock::now();
                     prefill_ms = std::chrono::duration<double, std::milli>(

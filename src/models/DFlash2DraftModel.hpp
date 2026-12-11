@@ -83,10 +83,23 @@ public:
             Tensor k; // [kv_capacity, num_kv_heads, head_dim] bf16
             Tensor v; // [kv_capacity, num_kv_heads, head_dim] bf16
         };
+        struct Snapshot {
+            int length = -1;
+            int start_pos = 0;
+            int count = 0;
+            std::vector<bf16> kv_host;
+        };
+        uint64_t state_id = 0;
+        uint64_t alloc_gen = 1;
         std::vector<LayerKv> layers;
         int kv_capacity = 0;
         int prefix_len = 0;
         size_t device_bytes = 0;
+        bool gpu_suspended = false;
+        std::vector<Snapshot> snapshots;
+        std::vector<bf16> suspended_kv;
+        int suspended_start_pos = 0;
+        int suspended_count = 0;
 
         void Reset() noexcept { prefix_len = 0; }
     };
@@ -181,6 +194,12 @@ public:
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
     void WaitPendingL0ContextSync();
+
+    // Snapshot & suspend/resume lifecycle for multi-session prefix cache parity.
+    void SaveSnapshot(Context& ctx, State& state);
+    bool RestoreSnapshot(Context& ctx, State& state, int target_len, bool was_valid);
+    void SuspendState(Context& ctx, State& state);
+    void ResumeState(Context& ctx, State& state);
 
 private:
     struct Nf4LinearWeight {

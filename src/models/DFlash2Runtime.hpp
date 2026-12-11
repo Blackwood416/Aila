@@ -155,6 +155,10 @@ public:
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
     void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
     void SyncPendingL0();
+    void SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state);
+    bool RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid);
+    void SuspendState(Context& ctx, DFlash2DraftModel::State& state);
+    void ResumeState(Context& ctx, DFlash2DraftModel::State& state);
 
 private:
     void EnsureCommonBuffers(Context& ctx);
@@ -180,12 +184,14 @@ private:
     bool TrySubmitQ4L0Rollback(Context& ctx, Qwen4ExpBnb4Backend& target,
                                Qwen4ExpBnb4Backend::Session& session,
                                const int32_t* verify_tokens,
-                               int commit_len);
+                               int commit_len,
+                               int restore_idxk_tail_slots = 0);
     void WaitPendingQ4L0Rollback();
     bool RestoreAndReplayQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                                        Qwen4ExpBnb4Backend::Session& session,
                                        const int32_t* verify_tokens,
-                                       int commit_len);
+                                       int commit_len,
+                                       int restore_idxk_tail_slots = 0);
 
     Context* ctx_ = nullptr;
     DFlash2DraftModel draft_;
@@ -220,6 +226,7 @@ private:
     Tensor q4_gdn_state_ckpt_;
     Tensor q4_gdn_conv_ckpt_;
     Tensor q4_ple_conv_ckpt_;
+    Tensor q4_indexer_k_tail_ckpt_;
     Tensor q4_linear_inputs_dev_;
     std::vector<int> q4_saved_conv_heads_;
     std::vector<int> q4_saved_compressed_blocks_;

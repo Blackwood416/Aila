@@ -125,6 +125,8 @@ struct DFlash2Runtime::Q4L0CopyCapture {
     uint64_t session_gen = 0;
     const void* state_ptr0 = nullptr;
     const void* ple_ptr = nullptr;
+    const void* idxk_ptr0 = nullptr;
+    bool has_idxk_tail = false;
     bool pending = false;
 
     void wait_pending() {
@@ -149,6 +151,7 @@ struct DFlash2Runtime::Q4L0RollbackCache {
     aurex::Context* actx = nullptr;
     ze_command_list_handle_t gdn_cl[3]{nullptr, nullptr, nullptr};
     ze_command_list_handle_t ple_row_cl[9]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ze_command_list_handle_t idxk_restore_cl[2]{nullptr, nullptr};
     ze_command_list_handle_t signal_cl = nullptr;
     std::unique_ptr<aurex::EventPool> events;
     int* h_conv_heads = nullptr;
@@ -163,6 +166,8 @@ struct DFlash2Runtime::Q4L0RollbackCache {
     const void* lin_in_ptr = nullptr;
     const void* state_ptr0 = nullptr;
     const void* ple_ptr = nullptr;
+    const void* idxk_ptr0 = nullptr;
+    const void* idxk_ckpt_ptr = nullptr;
     const void* dummy_out_ptr = nullptr;
 
     void wait_pending() {
@@ -179,6 +184,9 @@ struct DFlash2Runtime::Q4L0RollbackCache {
         }
         for (int i = 0; i < 9; ++i) {
             if (ple_row_cl[i]) { (void)zeCommandListDestroy(ple_row_cl[i]); ple_row_cl[i] = nullptr; }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (idxk_restore_cl[i]) { (void)zeCommandListDestroy(idxk_restore_cl[i]); idxk_restore_cl[i] = nullptr; }
         }
         if (signal_cl) { (void)zeCommandListDestroy(signal_cl); signal_cl = nullptr; }
     }
@@ -308,6 +316,12 @@ void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& ctx, Qwen4ExpBnb4Backend& ta
     }
     q4_ple_conv_ckpt_ = Tensor::allocate(
         ctx, {Qwen4ExpPleState::CONV_STATE_LEN, static_cast<int64_t>(q4_ple_row_floats_)}, aila::DType::f32);
+    const int num_full = num_layers - num_linear;
+    if (num_full > 0 && target.cfg_.indexer_head_dim > 0) {
+        q4_indexer_k_tail_ckpt_ = Tensor::allocate(
+            ctx, {num_full, 3, target.cfg_.indexer_head_dim}, aila::DType::bf16);
+        runtime_device_bytes_ += q4_indexer_k_tail_ckpt_.size_bytes();
+    }
     q4_linear_inputs_dev_ = Tensor::allocate(
         ctx, {std::max(1, num_linear), B, target.linear_all_dim_}, aila::DType::bf16);
     runtime_device_bytes_ += q4_ple_conv_ckpt_.size_bytes() + q4_linear_inputs_dev_.size_bytes();
@@ -756,13 +770,21 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
     if (!session.ple_state_.conv_state.valid()) return false;
 
     const void* state_ptr0 = nullptr;
+    const void* idxk_ptr0 = nullptr;
+    bool has_idxk_tail = false;
     for (size_t l = 0; l < target.layers_.size(); ++l) {
         if (target.layers_[l].is_linear) {
-            state_ptr0 = session.layerCaches_[l].linear_state.data();
-            break;
+            if (!state_ptr0) state_ptr0 = session.layerCaches_[l].linear_state.data();
+        } else {
+            auto& lc = session.layerCaches_[l];
+            if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
+                has_idxk_tail = true;
+                if (!idxk_ptr0) idxk_ptr0 = lc.indexer_k.data();
+            }
         }
     }
     if (!state_ptr0) return false;
+    if (has_idxk_tail && !q4_indexer_k_tail_ckpt_.valid()) return false;
 
     if (!q4_l0_capture_) {
         q4_l0_capture_ = std::make_unique<Q4L0CopyCapture>();
@@ -786,7 +808,9 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
         cap.session_id == session.session_instance_id() &&
         cap.session_gen == session.generation() &&
         cap.state_ptr0 == state_ptr0 &&
-        cap.ple_ptr == session.ple_state_.conv_state.data();
+        cap.ple_ptr == session.ple_state_.conv_state.data() &&
+        cap.has_idxk_tail == has_idxk_tail &&
+        cap.idxk_ptr0 == idxk_ptr0;
     if (!valid_cl) {
         if (cap.cl) {
             (void)zeCommandQueueSynchronize(cap.copy_q, UINT64_MAX);
@@ -813,6 +837,26 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
             }
             ++lin_idx;
         }
+        if (has_idxk_tail) {
+            const size_t tail_elems = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
+            const size_t tail_bytes = tail_elems * sizeof(bf16);
+            int full_idx = 0;
+            for (size_t l = 0; l < target.layers_.size(); ++l) {
+                if (target.layers_[l].is_linear) continue;
+                auto& lc = session.layerCaches_[l];
+                if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
+                    bf16* dst_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+                                  static_cast<size_t>(full_idx) * tail_elems;
+                    if (zeCommandListAppendMemoryCopy(cap.cl, dst_k, lc.indexer_k.data(),
+                                                      tail_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                        (void)zeCommandListDestroy(cap.cl);
+                        cap.cl = nullptr;
+                        return false;
+                    }
+                }
+                ++full_idx;
+            }
+        }
         const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
                                           q4_ple_conv_ckpt_.size_bytes());
         if (zeCommandListAppendMemoryCopy(cap.cl, q4_ple_conv_ckpt_.data(), session.ple_state_.conv_state.data(),
@@ -827,6 +871,8 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
         cap.session_gen = session.generation();
         cap.state_ptr0 = state_ptr0;
         cap.ple_ptr = session.ple_state_.conv_state.data();
+        cap.has_idxk_tail = has_idxk_tail;
+        cap.idxk_ptr0 = idxk_ptr0;
     }
     cap.events->reset(0);
     if (zeCommandQueueExecuteCommandLists(cap.copy_q, 1, &cap.cl, nullptr) != ZE_RESULT_SUCCESS) {
@@ -867,10 +913,21 @@ void DFlash2Runtime::CaptureQwen4ExpState(Context& ctx,
     }
 
     int lin_idx = 0;
+    int full_idx = 0;
+    const size_t idxk_tail_elems = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
     for (size_t l = 0; l < num_layers; ++l) {
         const auto& layer = target.layers_[l];
         auto& lc = session.layerCaches_[l];
-        if (!layer.is_linear) continue;
+        if (!layer.is_linear) {
+            if (lc.indexer_k_tail_only && lc.indexer_k.valid() && q4_indexer_k_tail_ckpt_.valid()) {
+                ctx.queue().memcpy(
+                    q4_indexer_k_tail_ckpt_.data_as<bf16>() + static_cast<size_t>(full_idx) * idxk_tail_elems,
+                    lc.indexer_k.data(),
+                    idxk_tail_elems * sizeof(bf16));
+            }
+            ++full_idx;
+            continue;
+        }
         if (lc.linear_state.valid() && q4_gdn_state_ckpt_.valid()) {
             ctx.queue().memcpy(
                 q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_,
@@ -900,9 +957,12 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
                                            Qwen4ExpBnb4Backend& target,
                                            Qwen4ExpBnb4Backend::Session& session,
                                            const int32_t* verify_tokens,
-                                           int commit_len) {
+                                           int commit_len,
+                                           int restore_idxk_tail_slots) {
     static const bool s_l0_rollback = aila::env::read_flag("AILA_DFLASH2_L0_ROLLBACK", true);
     if (!s_l0_rollback || commit_len < 1 || commit_len > 3) return false;
+    if (restore_idxk_tail_slots < 0 || restore_idxk_tail_slots > 2) return false;
+    if (restore_idxk_tail_slots > 0 && !q4_indexer_k_tail_ckpt_.valid()) return false;
     if (session.ple_state_.conv_head_dev.valid() || session.graph_gdn_state_enabled_) return false;
     if (!q4_gdn_state_ckpt_.valid() || !q4_gdn_conv_ckpt_.valid() ||
         !q4_ple_conv_ckpt_.valid() || !q4_linear_inputs_dev_.valid() ||
@@ -913,9 +973,16 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
     int num_linear = 0;
     size_t max_gdn_v_dim = 0;
     const void* state_ptr0 = nullptr;
+    const void* idxk_ptr0 = nullptr;
     for (size_t l = 0; l < target.layers_.size(); ++l) {
         const auto& layer = target.layers_[l];
-        if (!layer.is_linear) continue;
+        if (!layer.is_linear) {
+            auto& lc = session.layerCaches_[l];
+            if (!idxk_ptr0 && lc.indexer_k_tail_only && lc.indexer_k.valid()) {
+                idxk_ptr0 = lc.indexer_k.data();
+            }
+            continue;
+        }
         if (!::ops::supports_default_grouped_linear_delta_fastpath(
                 layer.geom.q_heads, layer.geom.v_heads,
                 layer.geom.head_k_dim, layer.geom.head_v_dim,
@@ -965,6 +1032,8 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         rb.lin_in_ptr == q4_linear_inputs_dev_.data() &&
         rb.state_ptr0 == state_ptr0 &&
         rb.ple_ptr == session.ple_state_.conv_state.data() &&
+        rb.idxk_ptr0 == idxk_ptr0 &&
+        rb.idxk_ckpt_ptr == (q4_indexer_k_tail_ckpt_.valid() ? q4_indexer_k_tail_ckpt_.data() : nullptr) &&
         rb.dummy_out_ptr == dummy_base &&
         rb.ple_row_cl[0] != nullptr;
     if (!valid_cache) {
@@ -997,6 +1066,8 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         rb.lin_in_ptr = q4_linear_inputs_dev_.data();
         rb.state_ptr0 = state_ptr0;
         rb.ple_ptr = session.ple_state_.conv_state.data();
+        rb.idxk_ptr0 = idxk_ptr0;
+        rb.idxk_ckpt_ptr = q4_indexer_k_tail_ckpt_.valid() ? q4_indexer_k_tail_ckpt_.data() : nullptr;
         rb.dummy_out_ptr = dummy_base;
     }
 
@@ -1081,6 +1152,39 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         }
     }
 
+    ze_command_list_handle_t idxk_cl = nullptr;
+    if (restore_idxk_tail_slots > 0) {
+        ze_command_list_handle_t& slot_cl = rb.idxk_restore_cl[restore_idxk_tail_slots - 1];
+        if (!slot_cl) {
+            ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+            if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &slot_cl) != ZE_RESULT_SUCCESS) {
+                return false;
+            }
+            const size_t ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
+            const size_t copy_bytes = static_cast<size_t>(restore_idxk_tail_slots) *
+                                      static_cast<size_t>(target.cfg_.indexer_head_dim) * sizeof(bf16);
+            int full_idx = 0;
+            for (size_t l = 0; l < target.layers_.size(); ++l) {
+                if (target.layers_[l].is_linear) continue;
+                auto& lc = session.layerCaches_[l];
+                if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
+                    const bf16* src_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+                                        static_cast<size_t>(full_idx) * ckpt_stride;
+                    if (zeCommandListAppendMemoryCopy(slot_cl, lc.indexer_k.data(), src_k,
+                                                      copy_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                        (void)zeCommandListDestroy(slot_cl); slot_cl = nullptr; return false;
+                    }
+                }
+                ++full_idx;
+            }
+            if (zeCommandListAppendBarrier(slot_cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListClose(slot_cl) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(slot_cl); slot_cl = nullptr; return false;
+            }
+        }
+        idxk_cl = slot_cl;
+    }
+
     rb.wait_pending();
     session.InvalidateMtpRestoreState();
     int li = 0;
@@ -1111,7 +1215,7 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
     session.currentLength_ = q4_saved_len_ + commit_len;
     session.consecutive_no_miss_layers_ = 0;
 
-    ze_command_list_handle_t exec_cls[11]{};
+    ze_command_list_handle_t exec_cls[12]{};
     uint32_t n_cls = 0;
     exec_cls[n_cls++] = gcl;
     constexpr int kPleRows = Qwen4ExpPleState::CONV_STATE_LEN;
@@ -1120,6 +1224,7 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         if (rel < commit_len) continue;
         exec_cls[n_cls++] = rb.ple_row_cl[row];
     }
+    if (idxk_cl) exec_cls[n_cls++] = idxk_cl;
     exec_cls[n_cls++] = rb.signal_cl;
 
     rb.events->reset(0);
@@ -1134,8 +1239,9 @@ bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
                                                    Qwen4ExpBnb4Backend& target,
                                                    Qwen4ExpBnb4Backend::Session& session,
                                                    const int32_t* verify_tokens,
-                                                   int commit_len) {
-    if (TrySubmitQ4L0Rollback(ctx, target, session, verify_tokens, commit_len)) {
+                                                   int commit_len,
+                                                   int restore_idxk_tail_slots) {
+    if (TrySubmitQ4L0Rollback(ctx, target, session, verify_tokens, commit_len, restore_idxk_tail_slots)) {
         return true;
     }
     WaitPendingQ4L0Rollback();
@@ -1143,6 +1249,8 @@ bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
     const int B = draft_.Config().block_size;
     const size_t num_layers = target.layers_.size();
     int lin_idx = 0;
+    int full_idx = 0;
+    const size_t idxk_ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
 
     for (size_t l = 0; l < num_layers; ++l) {
         auto& layer = target.layers_[l];
@@ -1154,7 +1262,17 @@ bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
         } else {
             lc.num_compressed_blocks = q4_saved_compressed_blocks_[l];
         }
-        if (!layer.is_linear) continue;
+        if (!layer.is_linear) {
+            if (restore_idxk_tail_slots > 0 && lc.indexer_k_tail_only && lc.indexer_k.valid() && q4_indexer_k_tail_ckpt_.valid()) {
+                const bf16* src_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+                                    static_cast<size_t>(full_idx) * idxk_ckpt_stride;
+                ctx.queue().memcpy(
+                    lc.indexer_k.data(), src_k,
+                    static_cast<size_t>(restore_idxk_tail_slots) * static_cast<size_t>(target.cfg_.indexer_head_dim) * sizeof(bf16));
+            }
+            ++full_idx;
+            continue;
+        }
 
         const float* ckpt_state = q4_gdn_state_ckpt_.data_as<float>() +
                                   static_cast<size_t>(lin_idx) * q4_state_floats_;
@@ -1522,6 +1640,12 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     constexpr int kVerifyChunk = 4;
     static const int s_adaptive_chunk = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK", 1);
     static const int s_adaptive_chunk3 = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK3", 1);
+    static const bool s_has_c2_m0 = (std::getenv("AILA_DFLASH2_CHUNK2_M0") != nullptr);
+    static const bool s_has_c2_m1 = (std::getenv("AILA_DFLASH2_CHUNK2_M1") != nullptr);
+    static const bool s_has_c3_m2 = (std::getenv("AILA_DFLASH2_CHUNK3_M2") != nullptr);
+    static const bool s_has_sc2_q0 = (std::getenv("AILA_DFLASH2_SAMPLE_CHUNK2_Q0") != nullptr);
+    static const bool s_has_sc2_q01 = (std::getenv("AILA_DFLASH2_SAMPLE_CHUNK2_Q01") != nullptr);
+    static const bool s_has_sc3_q012 = (std::getenv("AILA_DFLASH2_SAMPLE_CHUNK3_Q012") != nullptr);
     static const float s_chunk2_m0 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M0", 2.0f);
     static const float s_chunk2_m1 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M1", 1.5f);
     static const float s_chunk3_m2 = aila::env::read_float("AILA_DFLASH2_CHUNK3_M2", 1.5f);
@@ -1529,6 +1653,19 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     static const float s_sample_c2_q01 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q01", 0.30f);
     static const float s_sample_c3_q012 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK3_Q012", 0.25f);
     static const bool s_log_margins = aila::env::read_flag("AILA_DFLASH2_LOG_MARGINS", false);
+    // Under low GPU expert residency (<55%), extra verify rows trigger proportionally more
+    // cold CPU expert GEMVs; tighten chunk=2/3 promotion thresholds unless user overrides via env.
+    const int total_experts = target.cfg_.num_hidden_layers * target.cfg_.num_experts;
+    const float gpu_residency = (total_experts > 0 && target.adaptive_cache_.IsAllocated())
+        ? (static_cast<float>(target.adaptive_cache_.NumGpuSlots()) / static_cast<float>(total_experts))
+        : 1.0f;
+    const bool low_residency = (gpu_residency < 0.55f);
+    const float eff_c2_m0 = (!s_has_c2_m0 && low_residency) ? 2.8f : s_chunk2_m0;
+    const float eff_c2_m1 = (!s_has_c2_m1 && low_residency) ? 2.1f : s_chunk2_m1;
+    const float eff_c3_m2 = (!s_has_c3_m2 && low_residency) ? 2.1f : s_chunk3_m2;
+    const float eff_sc2_q0 = (!s_has_sc2_q0 && low_residency) ? 0.70f : s_sample_c2_q0;
+    const float eff_sc2_q01 = (!s_has_sc2_q01 && low_residency) ? 0.45f : s_sample_c2_q01;
+    const float eff_sc3_q012 = (!s_has_sc3_q012 && low_residency) ? 0.40f : s_sample_c3_q012;
     std::vector<int32_t> chunk_top1(kVerifyChunk, 0);
     std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
     const int eff_k = do_sample ? ((sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k) : 1;
@@ -1551,24 +1688,24 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
             if (do_sample) {
                 const float q0 = draft_margins[static_cast<size_t>(off)];
                 const float q1 = draft_margins[static_cast<size_t>(off + 1)];
-                if (can_use_2 && (q0 < s_sample_c2_q0 || (q0 * q1) < s_sample_c2_q01)) {
+                if (can_use_2 && (q0 < eff_sc2_q0 || (q0 * q1) < eff_sc2_q01)) {
                     chunk = 2;
                 } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
                            static_cast<int>(draft_margins.size()) >= off + 3) {
                     const float q2 = draft_margins[static_cast<size_t>(off + 2)];
-                    if ((q0 * q1 * q2) < s_sample_c3_q012) {
+                    if ((q0 * q1 * q2) < eff_sc3_q012) {
                         chunk = 3;
                     }
                 }
             } else {
                 const float m0 = draft_margins[static_cast<size_t>(off)];
                 const float m1 = draft_margins[static_cast<size_t>(off + 1)];
-                if (can_use_2 && (m0 < s_chunk2_m0 || (m0 < s_chunk2_m0 * 2.0f && m1 < s_chunk2_m1))) {
+                if (can_use_2 && (m0 < eff_c2_m0 || (m0 < eff_c2_m0 * 2.0f && m1 < eff_c2_m1))) {
                     chunk = 2;
                 } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
                            static_cast<int>(draft_margins.size()) >= off + 3) {
                     const float m2 = draft_margins[static_cast<size_t>(off + 2)];
-                    if (m2 < s_chunk3_m2) {
+                    if (m2 < eff_c3_m2) {
                         chunk = 3;
                     }
                 }
@@ -1736,16 +1873,31 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         }
         res.commit_len += chunk_commit;
 
+        const bool used_l0_verify = target.last_forward_was_l0_;
+        const int idx_ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
+        const int r0 = chunk_start_pos % idx_ratio;
+        int restore_idxk_slots = 0;
+        if (used_l0_verify && chunk_commit < chunk && r0 > 0 &&
+            (r0 + chunk > idx_ratio) && (r0 + chunk_commit < idx_ratio)) {
+            for (size_t l = 0; l < target.layers_.size(); ++l) {
+                if (!target.layers_[l].is_linear && session.layerCaches_[l].indexer_k_tail_only) {
+                    restore_idxk_slots = r0;
+                    break;
+                }
+            }
+        }
         const auto tr0 = Clock::now();
         if (chunk_commit < chunk) {
             const bool used_l0_rb = RestoreAndReplayQwen4ExpState(
-                ctx, target, session, verify_ids_host.data() + off, chunk_commit);
+                ctx, target, session, verify_ids_host.data() + off, chunk_commit, restore_idxk_slots);
             if (!used_l0_rb) {
                 q4_rollback_ev_ = ctx.queue().ext_oneapi_submit_barrier();
                 q4_last_step_sycl_rollback_ = true;
             }
         }
-        target.CommitStreamedIndexerTail(ctx, session, chunk_start_pos, chunk_start_pos + chunk_commit);
+        if (!used_l0_verify) {
+            target.CommitStreamedIndexerTail(ctx, session, chunk_start_pos, chunk_start_pos + chunk_commit);
+        }
         const auto tr1 = Clock::now();
         step_rollback_ms += elapsed_ms(tr0, tr1);
 
@@ -1802,6 +1954,26 @@ void DFlash2Runtime::SyncPendingL0() {
     WaitPendingQ4L0Capture();
     draft_.WaitPendingContextSync();
     draft_.WaitPendingL0ContextSync();
+}
+
+void DFlash2Runtime::SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state) {
+    SyncPendingL0();
+    draft_.SaveSnapshot(ctx, state);
+}
+
+bool DFlash2Runtime::RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid) {
+    SyncPendingL0();
+    return draft_.RestoreSnapshot(ctx, state, target_len, was_valid);
+}
+
+void DFlash2Runtime::SuspendState(Context& ctx, DFlash2DraftModel::State& state) {
+    SyncPendingL0();
+    draft_.SuspendState(ctx, state);
+}
+
+void DFlash2Runtime::ResumeState(Context& ctx, DFlash2DraftModel::State& state) {
+    SyncPendingL0();
+    draft_.ResumeState(ctx, state);
 }
 
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
