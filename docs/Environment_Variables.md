@@ -114,6 +114,8 @@ continue to run inference in-process.
 | `AILA_LOG_LEVEL` | string | `info` | Minimum log level: `verbose` (-1), `debug` (0), `info` (1), `warning` (2), `error` (3). Accepts names (case-insensitive) or numeric values |
 | `AILA_INIT_WARMUP` | int | `-1` (auto) | Init warmup: `0` = skip, `1` = force, `-1` = auto. The legacy engine auto-enables except for Qwen3-TTS and unsupported Qwen3.5 specs; the Qwen4Exp worker path (`LoadedModel::Load`) runs only when set to `1`. On that path the warmup executes one production-shaped chunk plus one decode step in a scratch session at load. Measured 2026-10-15 on A770 (pair `retained21`): warmup ~96 s, first large request 110 s -> 51 s, startup +111 s, decode unchanged |
 | `AILA_INIT_WARMUP_ROWS` | int | `16` | Row count of the Qwen4Exp load-time warmup chunk (clamped to the max sequence length). Only read when `AILA_INIT_WARMUP=1` on the Qwen4Exp path; aligned with the legacy engine's 16-token warmup while `WarmupPrefillKernels` warms prefill GEMM/XMX shapes. Skipped when `AILA_Q4E_HOTSET_EXPORT` is set |
+| `AILA_INIT_WARMUP_BATCH` | int | `1` | Decode batch size warmed up at model load (`1..4`; automatically set by `AilaServer` when `--decode-batch-size > 1`) |
+| `AILA_MAX_NEW_TOKENS` | string/int | `""` | Standalone `Aila` CLI fallback for `--max-new-tokens` (`auto`/`0` or positive integer) |
 | `AILA_DG_WARMUP_PASSES` | int | `1` | DiffusionGemma warmup: number of dummy full-canvas decoder passes run at init (vLLM-style JIT/primitive amortization) |
 | `AILA_DG_WARMUP_CANVAS` | int | `0` | DiffusionGemma warmup canvas override: `0` = real canvas length, `>0` = smaller dummy canvas (JIT cost is shape-independent; only compute scales) |
 | `AILA_DG_STEP_TIMING` | int | `0` | Print unprofiled per-step buckets: input H2D, decoder/logits total, decoder submission, logits D2H wait, argmax, entropy, gumbel, accept/renoise, host total, softmax submission, soft-embedding GEMM submission, soft-embed D2H wait, and total; no extra profiling synchronization is added |
@@ -349,16 +351,24 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables opt-in DFlash 2 speculative decoding on text-only greedy requests (sampling, penalties, thinking budget, and vision requests automatically fall back to standard single-token decode). CLI/Server flag: `--dflash2-model <path>`. |
+| `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables opt-in DFlash 2 speculative decoding on text-only requests for **both greedy and lossless speculative sampling** (`temperature > 0`, `top_p`, `top_k <= 64`, `seed`), with multi-turn snapshot/suspend/resume parity (penalties, `top_k > 64`, `AILA_DEVICE_SAMPLING=0`, and vision requests automatically fall back to standard single-token decode; standalone CLI also requires `thinking_budget <= 0`). CLI/Server flag: `--dflash2-model <path>`. |
 | `AILA_DFLASH2_QUANT` | string | `"nf4"` | Online drafter weight quantization mode: `nf4`/`q2` (default — 5-layer backbone + `fc` quantized to NF4 `gs=64` with compact BF16 absmax scales; `conv`/`selector`/norms stay BF16, saving `359.8 MB` on Qwen4 and `725.2 MB` on Qwen3.5), `bf16`/`q0` (full BF16), `q1` (NF4 backbone only), `q3` (NF4 all linear including conv/selector). CLI/Server flag: `--dflash2-quant <mode>`. |
 | `AILA_DFLASH2_GPU_CODEBOOKS` | bool | `0` | Keep DFlash 2 predecessor/successor selector codebooks (`~242.5 MB`) in GPU VRAM (`1`) instead of host mmap (`0`, default). CLI/Server flag: `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks`. |
 | `AILA_DFLASH2_L0_DRAFT` | bool | `1` | Run the entire 5-layer Draft + single-pass 7/8-row ESIMD W8A16 LM Head + Row Top-K + Selector hidden projection inside one persistent native Level Zero Command List (`1`, default) vs. eager SYCL (`0`, debug/parity fallback). |
-| `AILA_DFLASH2_L0_COPY_CAPTURE` | bool | `1` | Capture `Qwen4Exp` GDN + PLE rollback checkpoints asynchronously on the dedicated Level Zero Copy Engine overlapped with Drafter compute (`1`, default). |
+| `AILA_DFLASH2_L0_CTX` | bool | `1` | Execute `DFlash2DraftModel::TryAppendTargetContextL0` (`UpdateContext` target hidden projection + draft KV append) inside a native Level Zero Command List (`1`, default) vs. eager SYCL (`0`). |
+| `AILA_DFLASH2_L0_COPY_CAPTURE` | bool | `1` | Capture `Qwen4Exp` GDN + PLE + 262K `indexer_k_tail_only` rollback checkpoints asynchronously on the dedicated Level Zero Copy Engine overlapped with Drafter compute (`1`, default). |
+| `AILA_DFLASH2_L0_ROLLBACK` | bool | `1` | Execute `Qwen4Exp` rejected-row rollback (GDN replay + PLE restore + `q4_indexer_k_tail_ckpt_` restore) via cached native Level Zero Command Lists (`1`, default) vs. eager SYCL (`0`). |
+| `AILA_DFLASH2_NF4_GEMM` | bool | `0` | Force NF4 GEMM path instead of GEMV for DFlash 2 NF4 linear layers (`0` = use GEMV for `rows <= 8`). |
 | `AILA_DFLASH2_SWAP_INTERVAL` | int | `32` | Minimum sequence-position interval (tokens) between deferred `Qwen4Exp` adaptive MoE hot-expert swaps during DFlash 2 decoding (`0` disables swaps while DFlash 2 is active). |
-| `AILA_DFLASH2_ADAPTIVE_CHUNK` | int | `1` | Confidence-gated adaptive verification chunk width on `Qwen4Exp` (`1` = dynamically shrink uncertain verify chunks from `4 -> 2` rows using Top-K logit margins; `0` = fixed 4-row chunks). |
-| `AILA_DFLASH2_CHUNK2_M0` | float | `2.0` | Primary Top-1/Top-2 draft logit margin threshold for shrinking a verification chunk to `2` rows when `margin[off] < M0`. |
-| `AILA_DFLASH2_CHUNK2_M1` | float | `1.5` | Secondary draft logit margin threshold: shrinks to `2` rows when `margin[off] < 2 * M0` and `margin[off + 1] < M1`. |
-| `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins (`[DF2Margin]`). |
+| `AILA_DFLASH2_ADAPTIVE_CHUNK` | int | `1` | Confidence-gated adaptive verification chunk width on `Qwen4Exp` (`1` = dynamically shrink uncertain verify chunks from `4 -> 2` or `4 -> 3` rows using draft margins/probabilities; `0` = fixed 4-row chunks). |
+| `AILA_DFLASH2_ADAPTIVE_CHUNK3` | int | `1` | Enable shrinking uncertain `4`-row verification chunks to `3` rows when `chunk == 4` and the 3rd-token confidence is below threshold (`1`, default). |
+| `AILA_DFLASH2_CHUNK2_M0` | float | `2.0` (`2.8` if GPU residency `<55%`) | Primary Top-1/Top-2 greedy draft logit margin threshold for shrinking a verification chunk to `2` rows when `margin[off] < M0`. Auto-tightens to `2.8` when unset and GPU expert residency is `< 55%`. |
+| `AILA_DFLASH2_CHUNK2_M1` | float | `1.5` (`2.1` if GPU residency `<55%`) | Secondary greedy draft logit margin threshold: shrinks to `2` rows when `margin[off] < 2 * M0` and `margin[off + 1] < M1`. Auto-tightens to `2.1` at `< 55%` residency. |
+| `AILA_DFLASH2_CHUNK3_M2` | float | `1.5` (`2.1` if GPU residency `<55%`) | Greedy 3rd-token draft logit margin threshold: shrinks a `4`-row chunk to `3` rows when `margin[off + 2] < M2`. Auto-tightens to `2.1` at `< 55%` residency. |
+| `AILA_DFLASH2_SAMPLE_CHUNK2_Q0` | float | `0.55` (`0.70` if GPU residency `<55%`) | Speculative-sampling primary draft probability threshold for shrinking a verification chunk to `2` rows when `q0 < Q0`. Auto-tightens to `0.70` at `< 55%` residency. |
+| `AILA_DFLASH2_SAMPLE_CHUNK2_Q01` | float | `0.30` (`0.45` if GPU residency `<55%`) | Speculative-sampling joint two-token draft probability threshold for shrinking to `2` rows when `q0 * q1 < Q01`. Auto-tightens to `0.45` at `< 55%` residency. |
+| `AILA_DFLASH2_SAMPLE_CHUNK3_Q012` | float | `0.25` (`0.40` if GPU residency `<55%`) | Speculative-sampling joint three-token draft probability threshold for shrinking a `4`-row chunk to `3` rows when `q0 * q1 * q2 < Q012`. Auto-tightens to `0.40` at `< 55%` residency. |
+| `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins/probabilities (`[DF2Margin]`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |
@@ -368,6 +378,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_Q4E_VERIFY_DECODE_ATTN` | bool | `true` | Multi-row verification windows use the single-row decode attention kernels per query row (or the fused 2-row pair kernel) instead of the multi-row prefill attention. |
 | `AILA_Q4E_VERIFY_ATTN_PAIR` | bool | `true` | With `AILA_Q4E_VERIFY_DECODE_ATTN`, a 2-row window at `start_pos + 1 >= 1024` runs the fused `q4e_attention_decode_pair` kernel. |
 | `AILA_Q4E_VERIFY_DECODE_PREPARE` | bool | `true` | Replace the 6-launch `split_qgkv + head_rms_norm` sequence on 2..4-row verification windows with two fused `ops::decode_prepare_qgkv_packed_partial` calls. |
+| `AILA_Q4E_PLE_PREFETCH` | bool | `1` | Enable batched OS page prefetch (`PrefetchVirtualMemory` on Windows, `process_madvise`/`madvise(MADV_WILLNEED)` on Linux) for file-backed PLE N-gram shards (automatically skipped when `AILA_Q4E_PLE_HOST_RAM=1`). |
 | `AILA_Q4E_PLE_PREFETCH_MIN` | int | `1` | Minimum token count at which `Qwen4ExpPle::prefetch_gather_pages` issues batched page prefetch (`PrefetchVirtualMemory` on Windows, `process_madvise`/`madvise(MADV_WILLNEED)` on Linux) over per-head PLE NF4 weight/absmax ranges (automatically skipped when `AILA_Q4E_PLE_HOST_RAM=1`). |
 | `AILA_Q4E_PLE_HOST_RAM` | bool | `0` | Opt-in host-RAM offload for the 128 PLE N-gram lookup shards (`--ple-host-ram` / `--no-ple-host-ram` on `Aila.exe` / `AilaServer.exe`, ~11.92 GiB on `Qwen4-35B-A3B`). Requires `>= 4 GiB` remaining physical RAM headroom after `Qwen4ExpHostArena` allocation; when active, eliminates all PLE SSD demand faults and unmaps the PLE SafeTensors shards immediately after load. |
 | `AILA_Q4E_XMX_BUCKET_ROUTE` | bool | `true` | Bucket `(token, rank)` by expert once per layer in `O(count * top_k)` instead of rescanning routes per chunk. |
@@ -378,6 +389,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_QSA_HEADS_PER_WG` | int | `25` | QSA prefill attention kernel mode (`25` = 4 Q heads in registers + `vec4` KV loads + 1 barrier per 4-token block; `2` = 2-head fallback). |
 | `AILA_QSA_FAST_BLOCK_SCORES` | bool | `true` | Use 8-block sub-group shuffle kernel for QSA compressed-K block scoring. |
 | `AILA_QSA_SKIP_DENSE_SCORES` | bool | `true` | Skip QSA block scoring on wholly dense query tiles (`tile_max_blocks <= block_topk`). |
+| `AILA_QSA_COMPRESSED_K` | bool | `1` | When QSA KV streaming is active, keep only an 8-slot `indexer_k` tail ring in VRAM alongside compressed-K blocks (`1`, default) instead of full-context raw `indexer_k` |
 | `AILA_QSA_LOGITS_BUDGET_BYTES` | int64 | `67108864` (64 MiB) | Byte budget for the QSA prefill block-score buffer; drives automatic `AILA_QSA_QUERY_TILE` sizing (`16..1024`) when `AILA_QSA_QUERY_TILE` is unset. |
 | `AILA_QSA_QUERY_TILE` | int | unset (budget-derived, 16..1024) | Query rows per QSA prefill tile. When unset the tile grows to whatever the `AILA_QSA_LOGITS_BUDGET_BYTES` score buffer allows at the window's block count (clamped to 16..1024), cutting the three launches per tile at long context; an explicit value is honored as-is. |
 | `AILA_Q4E_HC_FUSED_SIGMOID` | bool | `true` | Fuse mix-up sigmoid directly into `ops::hc_mix_reduce`. |
@@ -470,6 +482,9 @@ an inherited path. See [execution-tracing.md](execution-tracing.md).
 | `AILA_SERVER_TOOL_EOS_GUARD` | int | `1` | HTTP Server only: `1` (default) sends an engine-side `toolCallGuard` when function tools are active (`tool_choice != none`) and the tokenizer defines `<tool_call>`/`</tool_call>`, masking stop tokens (`<\|im_end\|>`/`<\|endoftext\|>`) inside an unclosed `<tool_call>` block to prevent premature mid-argument termination on long generations. Set `0` to disable |
 | `AILA_SERVER_TOOL_EOS_GUARD_MAX_TOKENS` | int | `32768` | HTTP Server only: safety token cap for `AILA_SERVER_TOOL_EOS_GUARD` per open `<tool_call>` block (`0` = bounded only by `max_new_tokens`). Once reached, stop-token masking is lifted so a stray prose marker cannot loop indefinitely |
 | `AILA_SERVER_EXIT_ON_WORKER_FAULT` | bool | `0` | HTTP Server only: when `1`/`true`, `AilaServer` exits with code `3` after two consecutive 500 ms polls observe the LLM worker domain in `Faulted` or `Closed` state, allowing supervisors such as systemd (`Restart=on-failure`) to restart cleanly instead of serving `503` indefinitely. Off by default to preserve terminal-fault inspection |
+| `AILA_SERVER_PREFIX_DIAG` | bool | `0` | HTTP Server only: log prefix-cache take/keep/truncate diagnostics at WARN level |
+| `AILA_SERVER_WORKER_LOG` | path | `""` | HTTP Server only: write raw IPC v2 LLM worker log lines to this diagnostic file path |
+| `AILA_TELEMETRY_GPU_PCI` | string | unset | HTTP Server / TUI monitor only: select a specific GPU PCI bus address for hardware telemetry instead of matching `ONEAPI_DEVICE_SELECTOR` or largest VRAM |
 | `AILA_MAX_RECURRENT_SNAPSHOTS` | int | `-1` (auto, default `4`) | Worker (`AilaWorker.exe`): overrides the number of Hybrid recurrent-state host RAM snapshots per session (`0..32`, 0 GPU VRAM) used by `SessionTruncate(lcp)` for multi-turn prefix rollback. When unset (`<0`), uses `ModelOptions` default (`4`), automatically clamped to fit an explicit `maxSessionHostBytes` budget when set. |
 | `AILA_DEBUG_PROMPT_TEXT_MAX_CHARS` | int | `20000` | Maximum rendered prompt characters to log when `AILA_DEBUG_PROMPT_TEXT=1`. Set to `0` for unlimited output |
 | `AILA_DUMP_LOGITS` | bool | `false` | Dump intermediate Qwen3-ASR audio-encoder tensors as `debug_cpp_*.bin` files in the process/worker working directory. Diagnostic only |
@@ -488,18 +503,6 @@ an inherited path. See [execution-tracing.md](execution-tracing.md).
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_DEVICE_SAMPLING` | bool | `true` | Device-side sampling: `0` = force host fallback, `1` = allow GPU sampling |
-| `AILA_PRINT_MATRIX_COMBOS` | bool | `false` | Print all supported joint-matrix (XMX) tile combinations at startup |
 | `AILA_NO_MROPE` | bool | `false` | Disable multimodal rotary position IDs for embedded media inputs. Debug/compatibility use only |
 | `AILA_YOLO_DUMP_DIR` | directory path | empty | Directory to dump YOLO detector debug visualizations and intermediate predictions |
-
----
-
-## Vision Attention Tuning (AILA_ATTN_VISION_*)
-
-| Variable | Type | Default | Description |
-|----------|------|---------|-------------|
-| `AILA_ATTN_VISION_BIDI_EXACT64_TILE` | int | `192` | Tile size for vision bidirectional attention (head_dim=64 exact path) |
-| `AILA_ATTN_VISION_BIDI_EXACT64_SG` | int | `16` | Sub-group size for vision bidirectional attention |
-| `AILA_ATTN_VISION_BIDI_EXACT64_VEC` | bool | `true` | Enable vectorization for vision bidirectional attention |
-| `AILA_ATTN_VISION_BIDI_EXACT64_VUNROLL` | bool | `true` | Enable V-unroll for vision bidirectional attention |
 

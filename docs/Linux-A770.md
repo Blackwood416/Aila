@@ -20,9 +20,9 @@ ONEAPI_DEVICE_SELECTOR=level_zero:1 build-dg2/Aila \
     --max-seq 4096
 ```
 
-The Linux expert arena uses SYCL host allocations by default. The optional explicit 2 MiB huge-page allocator uses Linux hugetlb and needs a reserved pool. Leave the PLE table file-backed on machines with limited RAM.
+The Linux expert arena uses SYCL host allocations by default. The optional explicit 2 MiB huge-page allocator uses Linux hugetlb and needs a reserved pool. Leave the PLE table file-backed on machines with limited RAM; Linux automatically batches file-backed PLE page prefetch via `process_madvise` / `madvise(MADV_WILLNEED)` (`AILA_Q4E_PLE_PREFETCH=1`).
 
-To enable opt-in **DFlash 2** block-parallel speculative decoding on greedy text-only workloads (defaults to online `nf4` quantization and host-mmap codebooks, strictly disables built-in MTP so `MTP = 0.0 MB`, and aligns prefill chunking to `8192` with sliding-window tail capture):
+To enable opt-in **DFlash 2** block-parallel speculative decoding on text-only workloads — supporting both greedy (`--greedy`) and lossless speculative sampling (`--sample` / `--temperature`) as well as multi-turn prefix snapshots (defaults to online `nf4` quantization and host-mmap codebooks, strictly disables built-in MTP so `MTP = 0.0 MB`, and aligns prefill chunking to `8192` with sliding-window tail capture):
 
 ```bash
 ONEAPI_DEVICE_SELECTOR=level_zero:1 build-dg2/Aila \

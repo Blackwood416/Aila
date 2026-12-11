@@ -226,20 +226,24 @@ pwsh -NoProfile -File tools/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk
 
 ---
 
-## 6. DFlash 2 Block-Parallel Speculative Decoding (Round 18, A770 Verified)
+## 6. DFlash 2 Block-Parallel Speculative Decoding (Round 18+, A770 Verified)
 
-For greedy text-only generation (CLI `--dflash2-model` and `AilaServer --dflash2-model`), `DFlash2Runtime` replaces built-in `T=2` MTP with an external 5-layer parallel block drafter ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2), `B=8`, causal, `sliding_window=2048`, 5 target tap layers, low-rank `CandidateSelector` with `rank=256, top_k=16`):
+For text-only generation — supporting **both greedy and lossless speculative sampling** (CLI `--dflash2-model` and `AilaServer --dflash2-model`), `DFlash2Runtime` replaces built-in `T=2` MTP with an external 5-layer parallel block drafter ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2), `B=8`, causal, `sliding_window=2048`, 5 target tap layers, low-rank `CandidateSelector` with `rank=256, top_k=16`):
 
 - **Online NF4 (`Q2/nf4`, default) + Host Codebooks**: Quantizes 5-layer backbone + `fc` to standard NF4 (`gs=64`, compact BF16 absmax scales) at load time while keeping `conv` / `selector` / norms in BF16 and codebooks in host mmap (`151.4 MB` draft weights + `82.1 MB` runtime scratch + `10.0 MB` session KV, saving `359.8 MB` VRAM vs `Q0/bf16`). Strictly disables built-in MTP (`MTP = 0.0 MB`, freeing `545 MB` VRAM -> **`7,224` GPU-resident experts** vs `7,124` under MTP).
 - **Monolithic Native L0 Drafter Graph (`DFlash2DraftModel::TryRunDraftAndSelectL0`, `DFlash2L0Ops`)**:
   - Fuses `Add+RMSNorm`, parallel `q/k/v` NF4 GEMV, parallel `q/k` RoPE, fast `append_gemv_bf16_l0` for `conv.kernel_proj` / `selector_hidden_proj`, **single-pass 7/8-row ESIMD W8A16 LM Head** (`DFlash2LmHeadW8A16EsimdKernel`, halving 508.6 MB LM-head HBM reads), and **zero-barrier subgroup-16 Split-K FlashDecoding** (`K_SPLITS=16`, `1.02 MB` shared scratch, `0` workgroup barriers) into one persistent Level Zero command list.
   - Cuts total Draft + LM Head + Top-K + Selector latency from `11.57 ms/step` to **`4.52–4.94 ms/step`** at short context and **`6.25 ms/step`** at `ctx=2048..8192` (down from `18.65 ms/step`).
-- **Async Copy Capture, Deferred Swap Throttling, Adaptive Verify Chunking & 8K Prefill Alignment**:
-  - Overlaps 60 MB GDN/PLE checkpoint capture on the dedicated L0 Copy Engine with Drafter compute; pre-caches `[B-1]` MASK embeddings on device (only 4 KB anchor H2D per step).
+- **Lossless Speculative Sampling (`temperature > 0`, `top_p`, `top_k <= 64`, `seed`)**:
+  - Draft steps evaluate proposal distributions over the candidate/selected token distribution (`DFlash2DraftModel::DraftAndSelect` with temperature/top-k/top-p) while target verify rows run `aurex::sample_topk_topp_rows_bf16` and exact Leviathan et al. rejection sampling with residual `max(0, p_target - p_draft)`.
+- **Async Copy Capture, 262K L0 Rollback, Adaptive `4 -> 2 / 3` Verify Chunking & Long-Context Prefill Parity**:
+  - Overlaps 60 MB GDN/PLE checkpoint capture (and `q4_indexer_k_tail_ckpt_` for `indexer_k_tail_only` at 262K QSA) on the dedicated L0 Copy Engine with Drafter compute; pre-caches `[B-1]` MASK embeddings on device (only 4 KB anchor H2D per step). `DFlash2Runtime::TrySubmitQ4L0Rollback` (`AILA_DFLASH2_L0_ROLLBACK=1`) restores `q4_indexer_k_tail_ckpt_` alongside GDN/PLE state on rejected draft rows, and `TryAppendTargetContextL0` (`AILA_DFLASH2_L0_CTX=1`) keeps `UpdateContext` on native L0.
   - Defers adaptive MoE swaps past verify chunks and throttles via `AILA_DFLASH2_SWAP_INTERVAL=32`.
-  - Uses free Top-K logit margins (`top1 - top2`) to shrink uncertain verify chunks from `4 -> 2` rows (`AILA_DFLASH2_ADAPTIVE_CHUNK=1`, default `m0=2.0, m1=1.5`), avoiding wasted cold CPU expert misses on low-EAL prompts.
-  - Aligns `PrefillQwen4Exp` with `AILA_Q35_PREFILL_CHUNK=8192` and caps `dflash2_capture_` (`aux_row_offset`) to the trailing `sliding_window + block_size` (`2056` rows = `40.2 MB` transient peak even on 8K single-chunk prefill).
-- **Server Safety**: Text-only greedy requests automatically use windowed `ForwardWindow` (up to 8 tokens/step); sampling, penalties, thinking budget, and vision requests transparently fall back to standard single-token decode while keeping `DFlash2` context synchronized.
+  - Uses free draft Top-K margins (`m0/m1/m2` for greedy, `q0/q01/q012` probability thresholds for sampling) to shrink uncertain verify chunks from `4 -> 2` or `4 -> 3` rows (`AILA_DFLASH2_ADAPTIVE_CHUNK=1`, `AILA_DFLASH2_ADAPTIVE_CHUNK3=1`), automatically tightening thresholds when GPU expert residency drops below `55%` (long-context streamed KV regimes).
+  - Aligns `PrefillQwen4Exp` with `AILA_Q35_PREFILL_CHUNK=8192` and caps `dflash2_capture_` (`aux_row_offset`) to the trailing `sliding_window + block_size` (`2056` rows = `40.2 MB` transient peak), holding 6.4K–216K long-context prefill within `~0.8–1.5%` of the non-DFlash2 baseline.
+- **Server Multi-Turn / Offload / Warmup Parity & Fallback Safety**:
+  - `DFlash2DraftModel` & `DFlash2Runtime` implement `SaveSnapshot` / `RestoreSnapshot` and `SuspendState` / `ResumeState` parity with built-in MTP for multi-session prefix cache rollback and idle session VRAM offload (`AILA_Q4E_IDLE_SESSION_OFFLOAD`), plus startup warmup in `LoadedModel`.
+  - Text-only requests (greedy or sampled with `top_k <= 64`, `AILA_DEVICE_SAMPLING=1`, and no penalties; plus `thinking_budget <= 0` in standalone CLI) use windowed `ForwardWindow` (up to 8 tokens/step on Qwen4, 16 on Qwen3.5); penalties, `top_k > 64`, host-forced sampling, and vision requests transparently fall back to standard single-token decode while keeping `DFlash2` context synchronized.
 
 ### A770 16 GB Linux Measured Scoreboard (`Qwen4-35B-A3B BNB NF4`, Greedy, No-Think)
 

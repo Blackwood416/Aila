@@ -18,10 +18,33 @@
 
 - **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
 - **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
-- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Uses online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, confidence-gated adaptive 2/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
-- **🌐 Isolated HTTP/SSE Server (`AilaServer.exe`) & Obsidian Monitor WebUI** — Pure MSVC C++17 Drogon server (zero GPU/oneAPI DLL linkage) communicating with `aila_runtime/AilaWorker.exe` over Win32 named pipes (IPC v2). Includes OpenAI-compatible `/v1/chat/completions` (SSE streaming, reasoning budget, tool calling, LCP prefix session reuse, continuous decode batching), multimodal `/v1/audio/*` & `/v1/vision/detections`, and a lightweight offline **Obsidian WebUI** with a dedicated **Monitor** dashboard (`GET /api/telemetry`: 1 Hz host-side DXGI/PDH GPU load, VRAM, CPU, RAM, Disk I/O, live decode/prefill sparklines, MoE residency hex-grid, per-slot context gauges, and request history—zero `backdrop-filter` or GPU compositor overhead).
+- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Supports both **greedy** and **lossless speculative rejection sampling** (`temperature > 0`, `top_p`, `top_k <= 64`), multi-turn snapshot/rollback (`SaveSnapshot`/`RestoreSnapshot`) & idle host suspend/resume (`262K` context L0 parity), online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, residency-aware adaptive 2/3/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
+- **🌐 Unified Console WebUI & Obsidian Monochrome TUI (`AilaServer`)** — Isolated C++17 Drogon server (Windows named pipes & Linux POSIX pipes) powering `/v1/chat/completions` (SSE streaming, reasoning budget, cross-turn `tool_call_id` reuse, LCP prefix caching & snapshot preservation on cancel, up to **16 vision images**, continuous batching), `/v1/audio/*`, and `/v1/vision/detections`. Includes the redesigned **Unified Console WebUI** (Chat with `>10K` incremental Markdown streaming and pure-decode `tok/s`, live Monitor with `GET /api/telemetry` 1 Hz DXGI/PDH telemetry & MoE residency honeycomb, Media Lab, Config, Logs) plus the interactive **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`, `--tui-seam block|smooth|tri`).
+- **🐧 Native Linux Intel Arc Support** — Linux x64 support for `Qwen4Exp` (`262K` INT8 KV, DFlash 2) and native `AilaServer` / `AilaWorker`, plus batched `process_madvise` PLE page prefetching (`AILA_Q4E_PLE_PREFETCH=1`).
 - **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
 - **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
+
+---
+
+## 🖥️ Console Showcase (WebUI & Obsidian TUI)
+
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/webui-chat.png" alt="Aila Unified Console WebUI Chat" width="100%">
+      <br><sub><b>Unified Console — Chat</b> (Qwen4-35B-A3B + DFlash 2 @ <code>110.6 tok/s</code>, collapsed thinking, C++20 highlight, incremental >10K rendering)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/webui-monitor.png" alt="Aila Unified Console WebUI Monitor" width="100%">
+      <br><sub><b>Unified Console — Live Monitor</b> (live decode/prefill sparklines, VRAM/PLE telemetry, MoE 63.4% honeycomb, <code>DFlash2 B=8</code>, active slot gauges)</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/tui-monitor.png" alt="Aila Obsidian Monochrome TUI Monitor" width="94%">
+  <br><sub><b>Obsidian Monochrome TUI</b> (<code>AilaServer top --seam smooth</code> under live GPU inference load: bipolar diagonal layout, 1 Hz Braille speed waves, MoE residency honeycomb, concurrent slots &amp; live log stream)</sub>
+</p>
 
 ---
 
@@ -51,7 +74,7 @@
 
 | Engine | Backend | Model | Prefill | Decode |
 |--------|---------|-------|--------:|-------:|
-| **Aila v0.4.0** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
+| **Aila v0.4.1** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
 | Aila v0.1.3 | SYCL + oneDNN (legacy) | Qwen3.5-4B BNB NF4 (Vision) | 1,649 tok/s | 58.0 tok/s |
 | llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
 | llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
@@ -63,7 +86,7 @@
 | **Qwen4-35B-A3B BNB NF4** | 8K Prefill (`7,627 tok`, `chunk=8192`) | **2,503 tok/s** | `3.05 s`, XMX MoE + ESIMD XMX QSA + GDN XMX |
 | **Qwen4-35B-A3B BNB NF4** | Decode B1 (`Q8 LM Head`) | **75.2 tok/s** | Native L0 Replay + HC W8A16 |
 | **Qwen4-35B-A3B BNB NF4** | Decode MTP `T=2` (`Q8 LM Head`, default 8T/500µs) | **88.1 tok/s** | `code` (~32% CPU load); `70.6 tok/s` on `zh` |
-| **Qwen4-35B-A3B BNB NF4** | Decode **DFlash 2** (`--dflash2-model`, NF4 default, greedy) | **126.9 tok/s** | `code` `1.82×` / `math` `123.5 tok/s` (`1.90×`) / `qa` `95.6 tok/s` (`1.35×`); `PP=8192` `2,138 tok/s` (Linux A770) |
+| **Qwen4-35B-A3B BNB NF4** | Decode **DFlash 2** (`--dflash2-model`, NF4 default) | **126.9 tok/s** | Greedy & lossless sampling (`code` `1.82×` / `math` `123.5 tok/s` / `qa` `95.6 tok/s`); 262K multi-turn/rollback `111–138 tok/s`; 216K prefill `1,286 tok/s` (`0.9%` vs baseline) |
 | **Qwen4-35B-A3B BNB NF4** | 262K Sparse QSA + INT8 Streamed KV (`--mtp --sample`) | **72.5 tok/s** | Lossless speculative rejection sampling on native L0 |
 | **Qwen3.8-Flash-Next BNB NF4** | 8K Prefill (`7,764 tok`, `chunk=8192`) | **678.2 tok/s** | `11.45 s` (48L, 512E, 62 GB experts) |
 | **Qwen3.8-Flash-Next BNB NF4** | Decode B1 / MTP `T=2` | **28.4 / 30.4 tok/s** | 2-tier GPU `AdaptiveCache` + large-page `HostArena` |
@@ -90,11 +113,11 @@
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.0-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases).
+2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md) & [docs/Linux-chat-server.md](docs/Linux-chat-server.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
-Aila-v0.4.0-win64/
+Aila-v0.4.1-win64/
 ├── AilaServer.exe              # Pure MSVC C++17 HTTP/SSE server (zero oneAPI imports)
 ├── AilaShared.dll              # Legacy C ABI host proxy
 ├── AilaInference.dll           # Async C ABI host proxy
@@ -120,8 +143,8 @@ Aila-v0.4.0-win64/
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --kv-type auto --mtp --ple-host-ram --open
 
-# Qwen4-35B-A3B with DFlash 2 block-parallel speculative decoding (online NF4 default, text-only greedy; auto-disables built-in MTP)
-.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --context 8192 --open
+# Qwen4-35B-A3B with DFlash 2 block-parallel speculative decoding at 262K context (online NF4 default, greedy & lossless sampling, Obsidian TUI + WebUI)
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --context 262144 --ple-host-ram --tui --open
 
 # Lower CPU thermal load (limit cold-expert CPU pool to 6 threads; default is clamp(cores/2, 1, 8))
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --mtp --ple-host-ram --cpu-threads 6
@@ -147,8 +170,8 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 # Qwen4-35B-A3B / Qwen3.8-Flash-Next with 262K auto INT8 KV, MTP & PLE host-RAM offload
 .\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 -s 262144 --kv-type auto --mtp --ple-host-ram
 
-# Qwen4-35B-A3B with DFlash 2 speculative decoding (online NF4 default, greedy)
-.\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --greedy
+# Qwen4-35B-A3B with DFlash 2 speculative decoding (online NF4 default; supports --greedy and sampled generation)
+.\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 -s 262144 --ple-host-ram --greedy
 
 # Benchmark prefill & decode throughput
 .\aila_runtime\Aila.exe -m .\models\Qwen3.5-4B-BNB-NF4-with-vision -s 4096 --bench --bench-pp 2048 --bench-tg 1024
@@ -163,7 +186,7 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
 - `--kv-type auto|bf16|int8` — Auto selects INT8 KV + streaming above 64K on `Qwen4Exp`.
 - `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
-- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy; sampling/vision transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
+- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
 - `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
@@ -210,8 +233,8 @@ Thanks to everyone whose pull requests have been merged into **Aila**:
 
 | Contributor | Merged PRs | Key Contributions |
 | :--- | :---: | :--- |
-| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, release engineering) |
-| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **5** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock fix |
+| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, Unified Console WebUI, Obsidian TUI, release engineering) |
+| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **6** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock fix, cross-turn `tool_call_id` reuse & Q4E diagnostics |
 | <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **5** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22)) | Windows build & server tooling fixes (PS 5.1 stderr/hang fix in `dependencies.ps1`, `vswhere` discovery, 32-bit CMake `ze_loader.dll`, `--prefill-chunk-size` propagation, build docs) |
 
 ---

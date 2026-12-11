@@ -35,11 +35,16 @@ ONEAPI_DEVICE_SELECTOR=level_zero:1 build-server/AilaServer \
 ```
 
 `GET /v1/models` returns `503` while loading and `200` once ready.
-`POST /v1/chat/completions` supports streaming SSE, function tool calling,
-reasoning output, and token usage reporting. The WebUI and Monitor are served
-on the same port (`http://127.0.0.1:8081/`).
+`POST /v1/chat/completions` supports streaming SSE, function tool calling
+(including cross-turn short `tool_call_id` reuse), reasoning output, and token
+usage reporting; `--dflash2-model` adds block-parallel speculative decoding for
+both greedy and lossless speculative sampling. The Unified Console WebUI and
+Monitor are served on the same port (`http://127.0.0.1:8081/`), or pass `--tui`
+(or `AilaServer top http://127.0.0.1:8081`) for the interactive terminal monitor.
 
-To run as a systemd user service, copy `tools/server/aila.service` to
+To run as a systemd user service (set `AILA_SERVER_EXIT_ON_WORKER_FAULT=1` if you
+want `AilaServer` to exit with code `3` on Worker faults so systemd restarts it
+automatically), copy `tools/server/aila.service` to
 `~/.config/systemd/user/aila.service`, edit the paths, and enable it:
 
 ```bash

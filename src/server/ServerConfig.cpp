@@ -1348,7 +1348,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
      "Offload Qwen4Exp PLE N-gram lookup table into host RAM (off)"},
     {"--dflash2-model", {}, CliArgKind::Required, "--dflash2-model PATH",
-     "Opt-in DFlash 2 speculative drafter directory (text-only greedy)"},
+     "Opt-in DFlash 2 speculative drafter directory (greedy & lossless sampling)"},
     {"--dflash2-quant", {}, CliArgKind::Required, "--dflash2-quant MODE",
      "DFlash 2 drafter weight precision: nf4/q2 (default), bf16, q1, q3"},
     {"--dflash2-gpu-codebooks", "--no-dflash2-gpu-codebooks", CliArgKind::None, "--dflash2-gpu-codebooks / --no-dflash2-gpu-codebooks",

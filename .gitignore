@@ -13,6 +13,7 @@ bitsandbytes/
 *.txt
 !VERSION.txt
 *.png
+!assets/*.png
 tmp/
 .claude/HANDOVER.md
 

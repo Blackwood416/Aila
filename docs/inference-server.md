@@ -1,8 +1,8 @@
 # C++ Qwen3 / Qwen3.5 Hybrid / Qwen4Exp 多模态 HTTP/SSE 服务
 
-`AilaServer` 是 Windows x64、普通 MSVC C++17 的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker.exe`（对 DiffusionGemma 及多模态模型通过隔离 IPC v1 Worker 托管）。Worker 加载一份 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16、Qwen4Exp NF4 或 DiffusionGemma NF4（Text + Vision）权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
+`AilaServer` 是跨平台（Windows x64 MSVC C++17 与 Linux x64，见 [Linux HTTP/SSE 服务](Linux-chat-server.md)）的本地与受控局域网多模态推理服务，通过 [InferenceClient / IPC v2](inference-ipc-v2-implementation.md) 启动独立 `AilaWorker`（Windows 为 `AilaWorker.exe`，Linux 为 POSIX 管道托管 `AilaWorker`；对 DiffusionGemma 及多模态模型通过隔离 IPC v1 Worker 托管）。Worker 加载一份 Qwen3 NF4/BF16、Qwen3.5 Hybrid NF4/BF16、Qwen4Exp NF4 或 DiffusionGemma NF4（Text + Vision）权重（亦可通过 `--asr-model`、`--align-model`、`--tts-model`、`--yolo-model` 协同托管或仅以纯多模态模式运行），最多服务 4 个独立 Session；Hybrid 的 DeltaNet 递归矩阵、卷积历史和 host mirror 也归各 Session。服务默认启用基于最长公共前缀（LCP）+ `Truncate` 的跨请求会话增量复用（`--reuse-sessions 1`）。
 
-服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 WebUI 工作台（支持单聊、多路并发推理对比、会话搜索/分支/重命名/导入导出、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
+服务默认监听 `127.0.0.1`（可通过 `--host` 修改，如 `0.0.0.0`），支持 HTTP/1.1、CORS 跨域头（`--cors-origin`）与可选 Bearer 鉴权（`--api-key` / `AILA_SERVER_API_KEY`），并在根路径 `/` 内置 100% 离线 **Unified Console** WebUI 工作台（集成 **Chat / Monitor / Media Lab / Config / Logs** 五大工作区：单聊与多路并发推理对比、会话搜索/分支/重命名/导入导出、`>10K` 长输出增量 Markdown 尾段流畅渲染与剔除 TTFT 的实时/汇总解码 `tok/s`、硬件与 DFlash 2 / MoE 蜂窝监控、实时加载进度与一键保存重启、麦克风语音输入与助手朗读、多模态实验室、运行日志查看与 API 接入示例，可通过 `--no-webui` 关闭）。宿主不链接 AilaLib、SYCL、Aurex 或 oneDNN；设备运行时留在 Worker 进程中。默认由 Scheduler 交替推进独立请求；连续 decode 合批（[continuous-batching](continuous-batching.md)）已支持 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4` 与 `qwen35_bf16` 的多行权重复用与核函数批处理加速。
 
 ## 构建与运行
 
@@ -46,7 +46,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --backend qwen4exp_nf4 --model <QWEN38_MODEL_DIR> --context 12288 --prefill-chunk-size 8192 --kv-type auto --sessions 1 --decode-batch-size 1 --port 8080
 ```
 
-启用 DFlash 2 块并行投机解码（`Qwen4-35B-A3B` 推荐配置，默认在线 NF4 量化并自动关闭内置 MTP；Prefill 复用 8192 分块且按滑窗尾部自动裁剪捕获显存至 ≤40.2 MB）：
+启用 DFlash 2 块并行投机解码（`Qwen4-35B-A3B` 推荐配置，默认在线 NF4 量化并自动关闭内置 MTP；同时支持 greedy 与无损投机采样、多轮前缀快照复用及空闲会话卸载；Prefill 复用 8192 分块且按滑窗尾部自动裁剪捕获显存至 ≤40.2 MB）：
 
 ```powershell
 ./build-refactor-server/AilaServer.exe --worker ./build-refactor/AilaWorker.exe --model <QWEN4_35B_MODEL_DIR> --dflash2-model <QWEN4_DFLASH2_DIR> --context 8192 --port 8080
@@ -86,7 +86,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–262144） |
 | `--cpu-threads` | `clamp(cores/2,1,8)` | `Qwen4Exp` 冷专家 CPU 线程池上限（1–18） |
 | `--ple-host-ram` / `--no-ple-host-ram` | `off` | 将 `Qwen4Exp` PLE N-gram 表拷入匿名主机内存，消除磁盘缺页抖动 |
-| `--dflash2-model` | 空 | 启用 DFlash 2 外部块并行草稿器目录（支持 `qwen4exp_nf4` 与 `qwen35_*`，仅纯文本 greedy 请求走多 token 窗口；sampling/penalties/vision 自动透明回退单 token 解码；启用时与内置 `--mtp` 严格互斥，自动将 MTP 显存置零） |
+| `--dflash2-model` | 空 | 启用 DFlash 2 外部块并行草稿器目录（支持 `qwen4exp_nf4` 与 `qwen35_*`，纯文本请求同时支持 greedy 与无损投机采样 `temperature > 0` / `top_p` / `top_k <= 64` / `seed`，并支持多轮快照复用与空闲卸载；penalties、`top_k > 64`、`AILA_DEVICE_SAMPLING=0` 与 vision 自动透明回退单 token 解码；启用时与内置 `--mtp` 严格互斥，自动将 MTP 显存置零） |
 | `--dflash2-quant` | `nf4` | DFlash 2 草稿器权重精度：`nf4`/`q2`（默认在线 NF4，省 ~360–725 MB 显存）、`bf16`、`q1`、`q3` |
 | `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` | `off` | 将 DFlash 2 选择器码本（约 242.5 MB）保留在显存而非主机 mmap（默认关闭） |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
@@ -98,10 +98,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..262144`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
 | `--max-body-bytes` | `auto` (`0`) | 聊天请求体与渲染后 prompt 的应用层字节上限：`0` / `auto` 按当前上下文自动缩放（`[2 MiB, 32 MiB]`，4K–32K 为 2 MiB，64K 为 4 MiB，128K 为 8 MiB，256K 为 16 MiB），或显式指定 `65536..33554432`（32 MiB）；Drogon 框架层对所有请求（含视觉与媒体路由）的请求体/内存上限为 64 MiB |
-| `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 64 MiB]`），或显式指定 `4096..67108864`（64 MiB）；预留 2048 字节错误收尾 |
-| `--stream-buffer-bytes` | 65536 | 32768–1048576，Trantor 待写数据门限 |
-| `--stream-stall-ms` | 5000 | 100–60000，持续无法接纳下一帧的时间 |
-| `--request-timeout-ms` | 120000 | 1000–600000，从 HTTP 请求接入开始计算 |
+| `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 256 MiB]`），或显式指定 `4096..268435456`（256 MiB）；预留 2048 字节错误收尾 |
+| `--stream-buffer-bytes` | 524288 | 32768–16777216（32 KiB–16 MiB），Trantor 待写数据门限 |
+| `--stream-stall-ms` | 30000 | 100–300000，持续无法接纳下一帧的 SSE 停滞超时（ms） |
+| `--request-timeout-ms` | 0 | `0`（不限制）或 `1000–86400000` ms，按无进展空闲时长滑动计算 |
 
 Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认。`/health` 与最终 report 的 `memory` 回显上限、加载完成时的模型 device 分配以及每 Session 的 device/host 预留；这些字段不表示当前 RSS 或 WDDM 驻留显存。配额范围、增长峰值及失败恢复见 [执行资源](execution-resources.md)。
 
@@ -114,7 +114,8 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 方法与路径 | 行为 |
 | --- | --- |
 | `OPTIONS *` | CORS 预检请求，在鉴权与路由校验前直接返回 `204 No Content`（`Cache-Control: no-store`）；启用 CORS 时附带 `Access-Control-Allow-*` 响应头（无需 `Authorization`） |
-| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js` | 内置离线 WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、Qwen3.5 VL 视觉对话图片上传/拖拽/`Ctrl+V` 粘贴与缩略图预览、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、顶栏 ASR/Align/TTS/YOLO 快捷入口与多模态实验室、实时日志查看器、`/health` 监控、服务配置、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
+| `GET /`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/monitor.js`、`/app.js`、`/logo.svg`、`/banner.svg`、`/favicon.svg`、`/favicon.ico` | 内置离线 Unified Console WebUI（早期启动加载进度页、中英文 i18n、单聊/多路并发推理对比、`>10K` 长响应增量尾部 Markdown 渲染、剔除 TTFT 的解码速度指示、VL 视觉对话最多 16 张图片上传/拖拽/`Ctrl+V` 粘贴与缩略图预览、首 Token 前排队/Prefill 等待指示、麦克风语音输入、助手气泡一键朗读、Monitor 实时监控工作区、Media Lab、Config 与 Logs 查看器、API Key 登录弹窗与友好错误引导）；开启 `--api-key` 时静态资源仍公开可访问，`--no-webui` 时返回 404 |
+| `GET /api/telemetry` | 查询服务端实时遥测 JSON（含 `model`、`state`、`speed.decode_tok_per_s` / `last_decode_tok_per_s` / `prefill_tok_per_s` / `last_ttft_ms`、`hardware`、`engine` 含 `dflash2_*` 状态/量化/块宽/显存与 MoE 驻留率、`slots`、`recent_requests`；其中 `decode_tok_per_s` 与 `last_decode_tok_per_s` 均从首 token 之后起算，剔除 TTFT）；受 `--api-key` 保护，`--no-webui` 时返回 404 |
 | `GET /api/config`、`POST /api/config` | 读取或保存持久化服务配置（含 `env_catalog`、`active`/`saved` 的 `env` 与 `active_env_effective`），明确区分即时生效参数（`immediate`：`model_id`、`log_level`、`default_temperature`、`max_new_tokens` 等）与需重启生效参数（`restart_required`：模型/多模态路径/环境变量 `env`/日志路径/后端/KV/监听/`cors_origin`/`api_key` 等）；`GET` 响应仅对专用 `api_key` 字段做脱敏（返回 `api_key_configured` 布尔值而不回传明文 `api_key`，而 `env` / `active_env_effective` 会按路径回显实际值，该接口受 Bearer 鉴权保护）；`POST` 省略 `api_key` 时保留现有密钥，传空串 `""` 清除；初始化中 `POST` 返回 503，`--no-webui` 时返回 404 |
 | `POST /api/restart` | 可选应用并持久化配置 JSON 后返回 `202 Accepted`（含目标 `host`/`port`），随后优雅关闭 Worker 与监听端口并以纯净 OS 环境块 + `--worker` + `--config` 自重启进程；初始化中返回 503，`--no-webui` 时返回 404 |
 | `GET /api/logs` | 查询结构化日志环形缓冲区（支持 `since`、`limit` 1..500、`level` 过滤）；`--no-webui` 时返回 404 |
@@ -130,7 +131,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 
 - **同宿主直启**：`AilaServer --model <path> --tui` 在后台线程运行 HTTP/SSE 服务、主线程运行黑白双极斜切监控界面（左暗右明对角布局、SVG 还原盾牌 `AILA X` 徽章、5 阶灰度 MoE 蜂窝图），退出按 `q` / `Ctrl-C` / `Esc` 即优雅关闭服务端与 Worker。
 - **独立附着 / 静态快照**：`AilaServer top [http://127.0.0.1:8080]` 或 `AilaServer --attach URL` 通过明文 HTTP/1.1 轮询 `/api/telemetry`、增量 `/api/logs?since=` 与 `/api/config`（支持 `--api-key` 或 `AILA_SERVER_API_KEY`；也提供 `--dump WxH` 与离线演示工具 `AilaTuiPreview --demo`）。
-- **快捷键**：`1–4` 切换总览 / 请求 / 日志 / 配置视图，`j/k` 或方向键选择与滚动，`Enter`/`+`/`-` 热修改即时配置项（`log_level`、`default_temperature`、`max_new_tokens`、`stream_stall_ms`、`request_timeout_ms`），连按两次 `r` 触发 `/api/restart`，`b` 切换紧凑顶栏，`s` 切换对角斜线样式（`▟` 方块 / `` Powerline 平滑斜线 / `◢` 三角），`Space`/`p` 暂停刷新，`f`/`a` 过滤或锁定日志尾行。
+- **快捷键与遥测**：`1–4` 切换总览 / 请求 / 日志 / 配置视图，`j/k` 或方向键选择与滚动，`PageUp`/`PageDown` 翻页日志，`Enter`/`+`/`-` 热修改即时配置项（`log_level`、`default_temperature`、`max_new_tokens`、`stream_stall_ms`、`request_timeout_ms`），连按两次 `r` 触发 `/api/restart`，`b` 切换紧凑顶栏，`s` 切换对角斜线样式（`▟` 方块 / `` Powerline 平滑斜线 / `◢` 三角），`d` 在 `--demo` 模式切换预览场景，`Space`/`p` 暂停刷新，`f`/`a` 过滤或锁定日志尾行，`q` / `Ctrl-C` / `Esc` 退出；Overview 同步展示剔除 TTFT 的 `decode_tok_per_s` 与 DFlash 2 启用状态 / 块宽。
 
 当启用 `--api-key`（或 `AILA_SERVER_API_KEY` / `aila-server.json` 中的 `restart_required.api_key`）时：
 
@@ -141,8 +142,8 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 省略 CLI，配置 `api_key` 非空 | 启用鉴权 |
 | 省略 CLI，配置 `api_key` 为空或缺省 | 若进程环境中存在非空 `AILA_SERVER_API_KEY` 则回退启用；否则关闭（注意 `POST /api/restart` 继承原启动环境） |
 
-- **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/app.js`、`/favicon.ico`）。
-- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
+- **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/monitor.js`、`/app.js`、`/logo.svg`、`/banner.svg`、`/favicon.svg`、`/favicon.ico`）。
+- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/telemetry`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
 - 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
 
 示例：
@@ -163,17 +164,18 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 
 | 字段 | 语义 |
 | --- | --- |
-| `model`、`messages` | 必填；model 必须等于 `--model-id`，messages 为 1–256 条文本消息 |
+| `model`、`messages` | 必填；model 必须等于 `--model-id`，messages 为 1–16384 条消息 |
 | 消息 `role` | `system`、`developer`、`user`、`assistant`、`tool` |
-| 消息 `content` | 字符串，或含 1–256 个内容段的数组（`{ "type":"text", "text":"..." }`）；加载支持视觉编码器的 Qwen3.5 Hybrid（NF4/BF16）时，`user` 消息额外支持最多 8 个 `{ "type":"image_url", "image_url":{"url":"data:image/...;base64,..."} }` 或 `{ "type":"image", "image":"data:image/...;base64,..." }` 图片段（单图 ≤ 16 MiB、整包 ≤ 32 MiB，拒绝 `http://`/`https://`/`file://` 以防 SSRF）；携带非空 tool_calls 的 assistant 可省略或传 null |
-| 消息 `name`、`reasoning_content` | name 为 1–64 字节字符串；reasoning_content 仅允许 assistant 消息 |
-| assistant `tool_calls` | 1–128 个 `{id,type:"function",function:{name,arguments}}`；arguments 必须是严格 JSON object 的字符串 |
-| tool `tool_call_id` | 必填，关联上一轮尚未完成的 assistant 调用；历史中 ID 唯一、结果不可重复，全部结果返回后才能开始下一普通消息 |
-| `tools` | 至多 128 个 function 定义；name 唯一，1–64 个 ASCII 字母、数字、下划线或连字符；可选 description 最多 16 KiB，parameters 为最多 64 KiB 的 JSON object，省略时为 `{}`；仍受总请求体额度约束 |
+| 消息 `content` | 字符串，或含 1–2048 个内容段的数组（`{ "type":"text", "text":"..." }`）；加载支持视觉编码器的模型时，`user` 消息额外支持最多 16 个 `{ "type":"image_url", "image_url":{"url":"data:image/...;base64,..."} }` 或 `{ "type":"image", "image":"data:image/...;base64,..." }` 图片段（兼容旧 Worker 时回退 8 个；单图 ≤ 16 MiB、视觉请求体整包 ≤ 64 MiB，拒绝 `http://`/`https://`/`file://` 以防 SSRF）；携带非空 tool_calls 的 assistant 可省略或传 null |
+| 消息 `name`、`reasoning_content` | name 为 1–128 字节字符串；reasoning_content 仅允许 assistant 消息 |
+| assistant `tool_calls` | 1–512 个 `{id,type:"function",function:{name,arguments}}`（ID ≤ 256 字节）；arguments 必须是严格 JSON object 的字符串（≤ 4 MiB） |
+| tool `tool_call_id` | 必填，关联当前未完成的 assistant 调用（同一轮待处理调用内 ID 唯一、结果不可重复，全部结果返回后才能开始下一普通消息；跨不同 assistant 轮次允许客户端复用如 `call_0` 的短 ID） |
+| `tools` | 至多 512 个 function 定义；name 唯一，1–128 个 ASCII 字母、数字、下划线或连字符；可选 description 最多 128 KiB，parameters 为最多 4 MiB 的 JSON object，省略时为 `{}`；仍受总请求体额度约束 |
 | `tool_choice` | `auto`（默认）、`none`、`required`，或 `{ "type":"function", "function":{"name":"..."} }`；required 必须提供工具，指定函数必须存在 |
 | `parallel_tool_calls` | boolean，默认 true；false 时最多返回一个调用；这是输出约束，不控制 GPU 调度并发 |
 | `stream` | boolean，默认 false |
-| `stream_options.include_usage` | boolean，仅允许与 stream=true 同用；默认 false |
+| `stop` | 字符串或 1–4 个非空字符串数组（每条 ≤ 256 字节），命中止序列后提前停止 |
+| `stream_options.include_usage` | boolean，仅允许与 stream=true 同用（亦支持 `include_obfuscation`）；默认 false |
 | `max_tokens` / `max_completion_tokens` | 正整数，二选一；默认 min(512, 服务生成上限)，prompt + 生成额度必须放入 context |
 | `temperature` | 可表示为 float 的非负有限数，正数转换后不能为 0；0 为 greedy，默认 0.6 |
 | `top_p`、`top_k` | top_p ∈ (0,1] 且转为 float 后不为 0，默认 0.95；top_k 为 0–INT32_MAX 整数，默认 20 |
@@ -186,7 +188,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 | `reasoning_effort` | 可选字符串（如 `"none"`/`"low"`/`"medium"`/`"high"` 等）；在未显式指定 `enable_thinking` 时影响 thinking 开关与推理力度，但最终若预算为 `0` 仍强制关闭 thinking |
 | `max_thinking_tokens` / `thinking_budget` / `thinking_budget_tokens` | 三选一；`-1` 仅关闭预算上限、`0` 强制关闭 thinking、正整数限定 reasoning 内容 token；未显式提供 `enable_thinking` 时正预算开启 thinking |
 
-未知字段、重复键、错误类型、非法 Unicode、非有限数、额外 JSON 文本均拒绝。`stop` 字符串、音频/视频对话输入、远程图片 URL、logprobs、response_format 和请求侧模板覆盖尚未支持。模板优先使用 `tokenizer_config.json` 中的可信 `chat_template`；缺少时 Qwen3 使用固定 ChatML fallback，带工具或工具历史时使用工具感知版本，Hybrid 使用项目已有 `qwen35-fixed-v20` 模板。HTTP 不读取独立 `chat_template.jinja`，也不接受环境变量或请求参数覆盖模板；因此不承诺与该独立文件渲染的 prompt token 相同。检查点自带模板负责渲染相应工具能力；服务不尝试改写任意 Jinja 模板的语义。
+未知字段、重复键、错误类型、非法 Unicode、非有限数、额外 JSON 文本均拒绝。音频/视频对话输入、远程图片 URL、logprobs、response_format 和请求侧模板覆盖尚未支持。模板优先使用 `tokenizer_config.json` 中的可信 `chat_template`；缺少时 Qwen3 使用固定 ChatML fallback，带工具或工具历史时使用工具感知版本，Hybrid 使用项目已有 `qwen35-fixed-v20` 模板。HTTP 不读取独立 `chat_template.jinja`，也不接受环境变量或请求参数覆盖模板；因此不承诺与该独立文件渲染的 prompt token 相同。检查点自带模板负责渲染相应工具能力；服务不尝试改写任意 Jinja 模板的语义。
 
 工具定义传入可信模板，服务返回调用给客户端处理。例如：
 
@@ -212,7 +214,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 
 启用工具时，HTTP 解码保留 tokenizer 中独立的 `<tool_call>` / `</tool_call>` token，也接受与普通 BPE 标签混合的输出。该处理只作用于工具 HTTP 请求；公共 Tokenizer 和旧 ABI 的解码规则保持原样。排查格式失败可在启动 Server 前设置 `AILA_SERVER_TOOL_DIAGNOSTICS=1`：WARN 日志包含请求 ID、具体原因及最多 4096 字节的 JSON 转义工具块，可能包含模型生成的参数内容，默认关闭。
 
-SSE 在完整工具块验证后发布调用；较长参数再按最多 1024 个原始 UTF-8 字节拆分，保证每帧不超过 HTTP 的 16 KiB 交付上限。首个工具 delta 带 index/id/type/name，后续同 index 只带 arguments 片段，客户端按 index 拼接。所有帧计入既有序列化输出预算。未闭合或损坏的块、未声明函数返回 502 `invalid_tool_call`；未满足 required/指定函数或违反 parallel=false 返回 `tool_choice_violation`；超过 128 次调用返回 `tool_call_limit_exceeded`。后续错误仍走唯一的 error + `[DONE]` 终态，客户端应将该请求视为失败。
+SSE 在完整工具块验证后发布调用；较长参数再按最多 1024 个原始 UTF-8 字节拆分，保证每帧不超过 HTTP 的 256 KiB 交付上限。首个工具 delta 带 index/id/type/name，后续同 index 只带 arguments 片段，客户端按 index 拼接。所有帧计入既有序列化输出预算。未闭合或损坏的块、未声明函数返回 502 `invalid_tool_call`；未满足 required/指定函数或违反 parallel=false 返回 `tool_choice_violation`；超过 512 次调用返回 `tool_call_limit_exceeded`。后续错误仍走唯一的 error + `[DONE]` 终态，客户端应将该请求视为失败。
 
 下一轮把 assistant 的 tool_calls 与每个调用对应的 `role:"tool"` 消息放回 messages。工具结果可以按任意顺序到达，但不能缺失、重复或引用不存在的调用；可选 name 必须匹配调用名称。历史函数不必出现在本轮 tools 中，允许工具集合变化。
 
@@ -228,13 +230,13 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 两个 HTTP IO loop 只处理 socket、少量 host 状态和计时器。固定大小的 job pool 负责 tokenization、创建 Session、提交请求与读取 token。IO loop 不执行模型推理、不等待 IPC RPC。
 
-每个请求只有一个最多 16 KiB 的跨线程待交付帧，生产线程等它被接受后才读取下一条 IPC token。IO loop 用 Trantor `pendingWriteBytes()` 读取实际待写队列，检查下一帧的 HTTP chunk 开销，并预留 5 字节结束块。超过门限时暂停消费；持续超过 stall 时间则取消该请求。下游停止读取会经 IPC 的累计 ACK/credit 回传压力；其他请求拥有各自的通道状态和额度。
+每个请求只有一个最多 256 KiB 的跨线程待交付帧，生产线程等它被接受后才读取下一条 IPC token。IO loop 用 Trantor `pendingWriteBytes()` 读取实际待写队列，检查下一帧的 HTTP chunk 开销，并预留 5 字节结束块。超过门限时暂停消费；持续超过 stall 时间则取消该请求。下游停止读取会经 IPC 的累计 ACK/credit 回传压力；其他请求拥有各自的通道状态和额度。
 
 每条连接仅服务一个应用请求，所有响应声明 `Connection: close`。同连接复用、同包或延迟到达的第二个请求会关闭该连接。`Expect: 100-continue` 支持正常传入单个请求。Drogon 1.9.11 内部 close=true 会跳过 async stream callback，因此 SSE 使用应用持有的关闭路径：写完结束块后 half-close，等待连接关闭或最多 2 秒 drain。SSE 请求槽在 job 与 IO 清理都完成后归还。
 
 请求空闲超时（`--request-timeout-ms`，默认 `0` 不限制；显式配置 `1000..86400000` ms）采用独立 IO 计时器按“无进展空闲时长”滑动计算：每次会话就绪、视觉编码/提交或收到新 token 均顺延期限，因此持续吐字的流式长思考不会因总耗时超过阈值被中断；真正触发超时时先进入短暂优雅收尾窗口（未发响应头返回 HTTP 504 JSON，SSE 已开始则发送 `data: {"error":...}` + `[DONE]` 后半关闭），宽限期内仍未交付再强关连接。单次等待超时不主动杀掉共享 Worker。Session 异步释放后可能短暂占用容量，创建新 Session 遇到 ResourceLimit 时允许 2 秒重试窗口；取消与最终 JSON / `[DONE]` 接纳使用同一把锁，避免成功终态与取消同时被记录。
 
-关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。Worker 故障使未完成请求失败，后续推理返回 503；当前不会自动重启或自动重试部分输出。
+关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。客户端主动取消请求后，底层会话回滚至已提交校验的 KV/状态前缀（并在重复 prompt 场景下保留 N-1 快照），供下一轮续用。Worker 故障使未完成请求失败，后续推理默认返回 503；若设置 `AILA_SERVER_EXIT_ON_WORKER_FAULT=1`，连续两次 500 ms 轮询检测到 LLM Worker 处于 `Faulted`/`Closed` 时服务端将以退出码 `3` 主动退出，配合 systemd 等进程守护自动重启恢复。
 
 ## 依赖与额度边界
 
