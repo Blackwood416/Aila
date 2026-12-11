@@ -26,6 +26,10 @@ if(NOT DEFINED LOGO_PATH OR LOGO_PATH STREQUAL "")
     set(LOGO_PATH "${INPUT_DIR}/../../../assets/logo.svg")
 endif()
 
+if(NOT DEFINED BANNER_PATH OR BANNER_PATH STREQUAL "")
+    set(BANNER_PATH "${INPUT_DIR}/../../../assets/banner.svg")
+endif()
+
 aila_encode_asset("index.html" "kIndexHtmlBytes" index_html_decl)
 aila_encode_asset("app.css" "kAppCssBytes" app_css_decl)
 aila_encode_asset("i18n.js" "kI18nJsBytes" i18n_js_decl)
@@ -34,6 +38,7 @@ aila_encode_asset("extras.js" "kExtrasJsBytes" extras_js_decl)
 aila_encode_asset("monitor.js" "kMonitorJsBytes" monitor_js_decl)
 aila_encode_asset("app.js" "kAppJsBytes" app_js_decl)
 aila_encode_asset_path("${LOGO_PATH}" "kLogoSvgBytes" logo_svg_decl)
+aila_encode_asset_path("${BANNER_PATH}" "kBannerSvgBytes" banner_svg_decl)
 
 file(WRITE "${OUTPUT_DIR}/WebUiAssets.hpp"
 "#pragma once
@@ -66,6 +71,7 @@ ${extras_js_decl}
 ${monitor_js_decl}
 ${app_js_decl}
 ${logo_svg_decl}
+${banner_svg_decl}
 } // namespace
 
 const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
@@ -94,6 +100,10 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
         \"image/svg+xml; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kLogoSvgBytes), sizeof(kLogoSvgBytes))};
 
+    static const WebUiAsset kBannerSvg{
+        \"image/svg+xml; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kBannerSvgBytes), sizeof(kBannerSvgBytes))};
+
     if (path == \"/\" || path == \"/index.html\") return &kIndexHtml;
     if (path == \"/app.css\") return &kAppCss;
     if (path == \"/i18n.js\") return &kI18nJs;
@@ -102,6 +112,7 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     if (path == \"/monitor.js\") return &kMonitorJs;
     if (path == \"/app.js\") return &kAppJs;
     if (path == \"/logo.svg\" || path == \"/favicon.svg\") return &kLogoSvg;
+    if (path == \"/banner.svg\") return &kBannerSvg;
     return nullptr;
 }
 
