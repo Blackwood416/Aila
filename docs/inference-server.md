@@ -80,10 +80,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--attach` | 空 | 以独立监控客户端附着到运行中的 `AilaServer`（沿用主 CLI `--api-key`、`--tui-compact`、`--tui-plain`、`--tui-seam`、`--tui-refresh-ms`） |
 | `top [URL]` | 子命令 | 独立监控子命令（另支持 `--host`/`--port`、`--view 1..4`、`--demo`、`--dump WxH` 等快捷参数） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
-| `--context` | 4096 | 32–262144 token |
+| `--context` | 4096 | 32–1048576 token（实际可用值仍受模型 `max_position_embeddings` 约束） |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
 | `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（支持 `--mtp` / `--no-mtp` / `--mtp=auto|on|off`，适用于 `qwen4exp_nf4`） |
-| `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–262144） |
+| `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–1048576，默认仍为 262144） |
 | `--cpu-threads` | `clamp(cores/2,1,8)` | `Qwen4Exp` 冷专家 CPU 线程池上限（1–18） |
 | `--ple-host-ram` / `--no-ple-host-ram` | `off` | 将 `Qwen4Exp` PLE N-gram 表拷入匿名主机内存，消除磁盘缺页抖动 |
 | `--dflash2-model` | 空 | 启用 DFlash 2 外部块并行草稿器目录（支持 `qwen4exp_nf4` 与 `qwen35_*`，纯文本请求同时支持 greedy 与无损投机采样 `temperature > 0` / `top_p` / `top_k <= 64` / `seed`，并支持多轮快照复用与空闲卸载；penalties、`top_k > 64`、`AILA_DEVICE_SAMPLING=0` 与 vision 自动透明回退单 token 解码；启用时与内置 `--mtp` 严格互斥，自动将 MTP 显存置零） |
@@ -95,7 +95,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
-| `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..262144`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
+| `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..1048576`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
 | `--max-body-bytes` | `auto` (`0`) | 聊天请求体与渲染后 prompt 的应用层字节上限：`0` / `auto` 按当前上下文自动缩放（`[2 MiB, 32 MiB]`，4K–32K 为 2 MiB，64K 为 4 MiB，128K 为 8 MiB，256K 为 16 MiB），或显式指定 `65536..33554432`（32 MiB）；Drogon 框架层对所有请求（含视觉与媒体路由）的请求体/内存上限为 64 MiB |
 | `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 256 MiB]`），或显式指定 `4096..268435456`（256 MiB）；预留 2048 字节错误收尾 |

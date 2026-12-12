@@ -817,6 +817,26 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--request-timeout-ms", "500"}, "Invalid --request-timeout-ms", "Sub-second request timeout rejected");
     expectErrorContains({"--request-timeout-ms", "86400001"}, "Invalid --request-timeout-ms", "Above-max request timeout rejected");
 
+    // Extended context ceiling: 1048576 accepted on CLI and in config, 1048577 rejected.
+    {
+        ServerOptions ctxOpts;
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--context=1048576", "--max-new-tokens=1048576", "--mtp-max-context=1048576"}, ctxOpts);
+        Expect(ctxOpts.contextTokens == 1048576 && ctxOpts.maxNewTokens == 1048576 &&
+               ctxOpts.mtpMaxContext == 1048576, "1048576 context ceilings failed");
+
+        PersistentServerConfig ctxCfg;
+        ctxCfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"context":1048576}})"), ctxCfg, 4096, false);
+        Expect(ctxCfg.restartRequired.context == 1048576, "Config patch context=1048576 failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"context":1048577}})"), ctxCfg, 4096, false);
+        }, "Config patch context=1048577 must fail");
+    }
+    expectErrorContains({"--context=1048577"}, "Invalid --context", "Above-max context rejected");
+    expectErrorContains({"--max-new-tokens=1048577"}, "Invalid --max-new-tokens", "Above-max max-new-tokens rejected");
+    expectErrorContains({"--mtp-max-context=1048577"}, "Invalid --mtp-max-context", "Above-max mtp-max-context rejected");
+
     // 3. Test DeriveDefaultModelId across directory shapes.
     Expect(DeriveDefaultModelId(TestPath(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)"), "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
            "Canonical Qwen4 directory name");
