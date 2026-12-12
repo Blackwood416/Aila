@@ -817,6 +817,29 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--request-timeout-ms", "500"}, "Invalid --request-timeout-ms", "Sub-second request timeout rejected");
     expectErrorContains({"--request-timeout-ms", "86400001"}, "Invalid --request-timeout-ms", "Above-max request timeout rejected");
 
+    // Per-role device selectors: accept ONEAPI_DEVICE_SELECTOR values, reject whitespace.
+    {
+        ServerOptions selOpts;
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--llm-device-selector=level_zero:0", "--media-device-selector=level_zero:gpu:1"}, selOpts);
+        Expect(selOpts.llmDeviceSelector == "level_zero:0" &&
+               selOpts.mediaDeviceSelector == "level_zero:gpu:1", "Per-role device selectors failed");
+        PersistentServerConfig selCfg;
+        selCfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"llm_device_selector":"level_zero:0","media_device_selector":"level_zero:1"}})"),
+            selCfg, 4096, false);
+        Expect(selCfg.restartRequired.llmDeviceSelector == "level_zero:0" &&
+               selCfg.restartRequired.mediaDeviceSelector == "level_zero:1",
+               "Config patch device selectors failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(
+                R"({"restart_required":{"llm_device_selector":"bad value"}})"), selCfg, 4096, false);
+        }, "Config patch bad llm_device_selector must fail");
+    }
+    expectErrorContains({"--llm-device-selector", "bad value"}, "Invalid --llm-device-selector", "Whitespace llm selector rejected");
+    expectErrorContains({"--media-device-selector=bad value"}, "Invalid --media-device-selector", "Whitespace media selector rejected");
+
     // 3. Test DeriveDefaultModelId across directory shapes.
     Expect(DeriveDefaultModelId(TestPath(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)"), "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
            "Canonical Qwen4 directory name");
