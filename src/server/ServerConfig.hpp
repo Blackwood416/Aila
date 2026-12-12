@@ -42,6 +42,8 @@ struct RestartRequiredConfig {
     std::string model;
     std::string backend = "auto";
     std::string kvType = "auto";
+    std::string llmDeviceSelector;
+    std::string mediaDeviceSelector;
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     std::string corsOrigin = "*";
@@ -92,6 +94,8 @@ struct ConfigPresence {
     bool model = false;
     bool backend = false;
     bool kvType = false;
+    bool llmDeviceSelector = false;
+    bool mediaDeviceSelector = false;
     bool host = false;
     bool port = false;
     bool corsOrigin = false;

@@ -277,6 +277,11 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
     if (key.empty() || key.find('=') != std::string_view::npos) return false;
     return ::setenv(std::string(key).c_str(), std::string(value).c_str(), 1) == 0;
 }
+
+bool UnsetProcessEnvUtf8(std::string_view key) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
+    return ::unsetenv(std::string(key).c_str()) == 0;
+}
 #else
 bool IsScrubbedRuntimeEnvKey(std::string_view key) {
     const std::wstring wkey = Utf8ToWide(key);
@@ -310,6 +315,16 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
     const std::wstring wval = Utf8ToWide(value);
     if (!value.empty() && wval.empty()) return false;
     return _wputenv_s(wkey.c_str(), wval.c_str()) == 0;
+}
+
+bool UnsetProcessEnvUtf8(std::string_view key) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
+    const std::wstring wkey = Utf8ToWide(key);
+    if (wkey.empty()) return false;
+    // _wputenv_s with an empty value removes the variable from both the CRT
+    // environ block and the Win32 environment block. SetEnvironmentVariableW
+    // would only update the latter, leaving getenv() readers with a stale value.
+    return _wputenv_s(wkey.c_str(), L"") == 0;
 }
 #endif
 

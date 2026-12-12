@@ -683,6 +683,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
+        if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
         if (flag == "--default-temperature") return "0.6";
         if (flag == "--max-body-bytes" || flag == "--max-output-bytes" || flag == "--stream-buffer-bytes") return "65536";
         if (flag == "--stream-stall-ms" || flag == "--request-timeout-ms") return "1000";
@@ -838,6 +839,43 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--context=1048577"}, "Invalid --context", "Above-max context rejected");
     expectErrorContains({"--max-new-tokens=1048577"}, "Invalid --max-new-tokens", "Above-max max-new-tokens rejected");
     expectErrorContains({"--mtp-max-context=1048577"}, "Invalid --mtp-max-context", "Above-max mtp-max-context rejected");
+
+    // Per-role device selectors: accept ONEAPI_DEVICE_SELECTOR values, reject whitespace.
+    {
+        ServerOptions selOpts;
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--llm-device-selector=level_zero:0", "--media-device-selector=level_zero:gpu:1"}, selOpts);
+        Expect(selOpts.llmDeviceSelector == "level_zero:0" &&
+               selOpts.mediaDeviceSelector == "level_zero:gpu:1", "Per-role device selectors failed");
+        PersistentServerConfig selCfg;
+        selCfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"llm_device_selector":"level_zero:0","media_device_selector":"level_zero:1"}})"),
+            selCfg, 4096, false);
+        Expect(selCfg.restartRequired.llmDeviceSelector == "level_zero:0" &&
+               selCfg.restartRequired.mediaDeviceSelector == "level_zero:1",
+               "Config patch device selectors failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(
+                R"({"restart_required":{"llm_device_selector":"bad value"}})"), selCfg, 4096, false);
+        }, "Config patch bad llm_device_selector must fail");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(
+                R"({"restart_required":{"media_device_selector":"bad value"}})"), selCfg, 4096, false);
+        }, "Config patch bad media_device_selector must fail");
+        const Json::Value selJson = ToJson(selCfg.restartRequired);
+        Expect(selJson["llm_device_selector"].asString() == "level_zero:0" &&
+               selJson["media_device_selector"].asString() == "level_zero:1",
+               "ToJson device selectors failed");
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"llm_device_selector":"","media_device_selector":""}})"),
+            selCfg, 4096, false);
+        Expect(selCfg.restartRequired.llmDeviceSelector.empty() &&
+               selCfg.restartRequired.mediaDeviceSelector.empty(),
+               "Empty device selectors must clear to inherit");
+    }
+    expectErrorContains({"--llm-device-selector", "bad value"}, "Invalid --llm-device-selector", "Whitespace llm selector rejected");
+    expectErrorContains({"--media-device-selector=bad value"}, "Invalid --media-device-selector", "Whitespace media selector rejected");
 
     // 3. Test DeriveDefaultModelId across directory shapes.
     Expect(DeriveDefaultModelId(TestPath(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)"), "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
