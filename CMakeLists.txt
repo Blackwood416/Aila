@@ -529,6 +529,26 @@ find_package(TBB CONFIG REQUIRED)
 # AilaLib remains an aggregate INTERFACE library for backwards compatibility.
 # ============================================================
 add_library(AilaCore STATIC ${CORE_CPU_SOURCES})
+# The image decoder holds STB_IMAGE_IMPLEMENTATION, so it is compiled exactly
+# once, as a host-only (-fno-sycl) object library that both AilaCore and
+# AilaShared consume. This keeps stb_image out of every SYCL translation unit
+# and out of the dynamic symbol table of libAilaShared.so.
+add_library(AilaVisionDecodeObjects OBJECT src/vision/ImageDecode.cpp)
+target_compile_definitions(AilaVisionDecodeObjects PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaVisionDecodeObjects PRIVATE
+    -fno-sycl -Wno-unused-command-line-argument)
+set_target_properties(AilaVisionDecodeObjects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(AilaVisionDecodeObjects PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+# Only this target needs the vendored stb_image header, so the include path is
+# scoped to it instead of being global.
+target_include_directories(AilaVisionDecodeObjects SYSTEM PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/stb
+)
+target_sources(AilaCore PRIVATE $<TARGET_OBJECTS:AilaVisionDecodeObjects>)
 target_compile_definitions(AilaCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_compile_options(AilaCore PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_link_libraries(AilaCore PUBLIC simdjson soxr Threads::Threads)
@@ -693,6 +713,9 @@ if(WIN32)
 else()
     set_target_properties(aurex simdjson soxr PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(AilaShared SHARED ${LIB_SOURCES})
+    # AilaShared compiles the CPU sources itself instead of linking AilaCore, so
+    # the shared image decoder has to be added explicitly.
+    target_sources(AilaShared PRIVATE $<TARGET_OBJECTS:AilaVisionDecodeObjects>)
     target_link_libraries(AilaShared PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions
         TBB::tbb Threads::Threads)
     if(TARGET AilaLevelZero)
@@ -1568,6 +1591,20 @@ target_include_directories(AilaQwen35VisionWeightsTests PRIVATE
 add_test(NAME AilaQwen35VisionWeightsTests COMMAND AilaQwen35VisionWeightsTests)
 set_tests_properties(AilaQwen35VisionWeightsTests PROPERTIES LABELS "cpu;vision" TIMEOUT 30)
 
+# CPU-only coverage for the shared image decoder used by the vision encoders
+# (stb_image on non-Windows, see src/vision/ImageDecode.cpp).
+add_executable(AilaVisionDecodeTests tests/vision/ImageDecodeTests.cpp)
+target_compile_definitions(AilaVisionDecodeTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVisionDecodeTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(AilaVisionDecodeTests PRIVATE -fno-sycl)
+target_link_options(AilaVisionDecodeTests PRIVATE -fno-sycl)
+target_link_libraries(AilaVisionDecodeTests PRIVATE AilaCore)
+add_test(NAME AilaVisionDecodeTests COMMAND AilaVisionDecodeTests)
+set_tests_properties(AilaVisionDecodeTests PROPERTIES LABELS "cpu;vision" TIMEOUT 60)
+
 add_executable(AilaIpcProtocolTests
     tests/runtime/IpcProtocolTests.cpp
     src/ipc/IpcProtocol.cpp
@@ -2258,6 +2295,7 @@ endif()
         COMMAND ${CMAKE_COMMAND} -E rm -rf "${AILA_RELEASE_BIN_DIR}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${AILA_RELEASE_RUNTIME_DIR}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${AILA_RELEASE_RUNTIME_DIR}/licenses/soxr"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AILA_RELEASE_RUNTIME_DIR}/licenses/stb"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${AILA_RELEASE_INCLUDE_DIR}" "${AILA_RELEASE_LIB_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AilaShared>" "${AILA_RELEASE_BIN_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AilaInference>" "${AILA_RELEASE_BIN_DIR}"
@@ -2273,6 +2311,7 @@ endif()
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AilaWorker>" "${AILA_RELEASE_RUNTIME_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/third_party/soxr/LICENCE" "${AILA_RELEASE_RUNTIME_DIR}/licenses/soxr/"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/third_party/soxr/COPYING.LGPL" "${AILA_RELEASE_RUNTIME_DIR}/licenses/soxr/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/third_party/stb/LICENSE" "${AILA_RELEASE_RUNTIME_DIR}/licenses/stb/"
         COMMAND ${CMAKE_COMMAND}
             "-DTARGET_PATH=$<TARGET_FILE:Aila>"
             "-DTARGET_DIR=${AILA_RELEASE_RUNTIME_DIR}"
