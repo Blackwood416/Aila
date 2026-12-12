@@ -844,9 +844,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     {
         ServerOptions selOpts;
         (void)ParseServerCliArgs(std::vector<std::string>{
-            "--llm-device-selector=level_zero:0", "--media-device-selector=level_zero:gpu:1"}, selOpts);
-        Expect(selOpts.llmDeviceSelector == "level_zero:0" &&
-               selOpts.mediaDeviceSelector == "level_zero:gpu:1", "Per-role device selectors failed");
+            "--llm-device-selector=level_zero:0;opencl:cpu", "--media-device-selector=level_zero:*;!level_zero:1"}, selOpts);
+        Expect(selOpts.llmDeviceSelector == "level_zero:0;opencl:cpu" &&
+               selOpts.mediaDeviceSelector == "level_zero:*;!level_zero:1", "Per-role device selectors failed");
         PersistentServerConfig selCfg;
         selCfg.restartRequired.model = "m";
         ApplyConfigPatch(ParseStrictConfigJson(

@@ -473,7 +473,7 @@ bool IsValidDeviceSelector(std::string_view value) noexcept {
     for (const unsigned char ch : value) {
         const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                         (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' ||
-                        ch == ':' || ch == ',' || ch == '*' || ch == '+';
+                        ch == ':' || ch == ',' || ch == '*' || ch == '+' || ch == ';' || ch == '!';
         if (!ok) return false;
     }
     return true;
@@ -1237,7 +1237,7 @@ size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewToke
         return static_cast<size_t>(clamped);
     }
     // Auto scale: ~256 bytes/token accommodates full OpenAI SSE JSON envelopes
-    // (~220 B/token) plus UTF-8 and JSON escaping overhead across 4K..256K outputs.
+    // (~220 B/token) plus UTF-8 and JSON escaping overhead across 4K..1M outputs.
     const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, effectiveMaxNewTokens)) * 256ULL;
     const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinOutputBytes, kMaxOutputBytes);
     return static_cast<size_t>(clamped);
