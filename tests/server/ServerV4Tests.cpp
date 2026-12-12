@@ -762,6 +762,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         Expect(EffectiveMaxBodyBytes(0, 32768) == 2 * 1024 * 1024, "Auto EffectiveMaxBodyBytes gives 2MiB for 32K context");
         Expect(EffectiveMaxBodyBytes(0, 65536) == 4 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 4MiB for 64K context");
         Expect(EffectiveMaxBodyBytes(0, 262144) == 16 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 16MiB for 256K context");
+        Expect(EffectiveMaxBodyBytes(0, 524288) == 32 * 1024 * 1024 && EffectiveMaxBodyBytes(0, 1048576) == 32 * 1024 * 1024,
+               "Auto EffectiveMaxBodyBytes saturates at 32MiB for 512K+ contexts");
         Expect(EffectiveMaxBodyBytes(1048576, 262144) == 1048576, "Explicit EffectiveMaxBodyBytes preserved");
         Expect(EffectiveMaxOutputBytes(0, 512) == 262144, "Auto EffectiveMaxOutputBytes floors at 256KiB");
         Expect(EffectiveMaxOutputBytes(0, 32768) == 8388608, "Auto EffectiveMaxOutputBytes scales at 256B/token (32K -> 8MiB)");

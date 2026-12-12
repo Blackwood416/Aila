@@ -1176,8 +1176,9 @@ size_t EffectiveMaxBodyBytes(uint64_t configured, uint32_t maxContextTokens) noe
         return static_cast<size_t>(clamped);
     }
     // Auto scale: ~64 bytes/token accommodates multi-turn agent tool schemas,
-    // JSON escaping, and UTF-8 prompt overhead across 4K..256K contexts
-    // (4K..32K -> 2 MiB, 64K -> 4 MiB, 128K -> 8 MiB, 256K -> 16 MiB).
+    // JSON escaping, and UTF-8 prompt overhead across 4K..1M contexts
+    // (4K..32K -> 2 MiB, 64K -> 4 MiB, 128K -> 8 MiB, 256K -> 16 MiB,
+    // 512K and above saturate at the 32 MiB cap).
     const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, maxContextTokens)) * 64ULL;
     const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinBodyBytes, kMaxBodyBytes);
     return static_cast<size_t>(clamped);
