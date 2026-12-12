@@ -61,6 +61,68 @@ namespace host = runtime;
 // P1 prefix-reuse diagnostics (AILA_SERVER_PREFIX_DIAG=1). The server runs at
 // Warning level, so the lines are emitted as warnings; they never change the
 // reuse decision itself.
+// Temporarily applies a per-role ONEAPI_DEVICE_SELECTOR while a worker
+// process is being launched. WorkerProcess / InferencePipeTransport snapshot
+// the current process environment when building the child environment, so the
+// selector only affects the child started inside this scope.
+class ScopedDeviceSelector {
+public:
+    explicit ScopedDeviceSelector(std::string_view selector) {
+        saved_ = ReadProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
+        if (!selector.empty()) {
+            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", std::string(selector));
+        }
+    }
+    ScopedDeviceSelector(const ScopedDeviceSelector&) = delete;
+    ScopedDeviceSelector& operator=(const ScopedDeviceSelector&) = delete;
+    ~ScopedDeviceSelector() {
+        if (saved_.has_value()) {
+            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", *saved_);
+        } else {
+            UnsetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
+        }
+    }
+
+private:
+    std::optional<std::string> saved_;
+};
+
+// The server publishes AILA_DFLASH2_MODEL (and its QUANT/GPU_CODEBOOKS
+// companions) into its own process environment for the LLM worker. Media
+// workers (ASR/align/TTS/YOLO) inherit that environment, and the legacy
+// engine init path treats a non-empty AILA_DFLASH2_MODEL as a request to
+// initialize the DFlash2 drafter, which only Qwen4Exp/Qwen35Hybrid targets
+// support - ASR init then fails outright. Scrub the three variables while a
+// media worker process is being launched; the LLM worker is unaffected.
+class ScopedDFlash2EnvScrub {
+public:
+    ScopedDFlash2EnvScrub() {
+        static constexpr std::string_view kKeys[] = {
+            "AILA_DFLASH2_MODEL",
+            "AILA_DFLASH2_QUANT",
+            "AILA_DFLASH2_GPU_CODEBOOKS",
+        };
+        for (const std::string_view key : kKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            UnsetProcessEnvUtf8(key);
+        }
+    }
+    ScopedDFlash2EnvScrub(const ScopedDFlash2EnvScrub&) = delete;
+    ScopedDFlash2EnvScrub& operator=(const ScopedDFlash2EnvScrub&) = delete;
+    ~ScopedDFlash2EnvScrub() {
+        for (const auto& [key, value] : saved_) {
+            if (value.has_value()) {
+                SetProcessEnvUtf8(key, *value);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    }
+
+private:
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+
 bool prefix_diag_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("AILA_SERVER_PREFIX_DIAG");
@@ -4064,7 +4126,10 @@ int RunHttpServer(const ServerOptions& options,
                     loadedDiffusion = std::make_shared<MediaWorkerClient>(
                         "diffusion_gemma", options.workerExecutable, options.modelDirectory,
                         options.expectedBuildId, static_cast<int>(dgMaxSeq), DefaultServerLog());
-                    loadedDiffusion->Start(mediaLogLevel);
+                    {
+                        ScopedDeviceSelector selectorGuard(options.llmDeviceSelector);
+                        loadedDiffusion->Start(mediaLogLevel);
+                    }
                     const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
                     const auto releaseEnv = ReadProcessEnvUtf8("AILA_DG_RELEASE_VISION");
                     const bool releaseVision = releaseEnv && (*releaseEnv == "1" || *releaseEnv == "true" || *releaseEnv == "TRUE");
@@ -4113,11 +4178,15 @@ int RunHttpServer(const ServerOptions& options,
                     }
                     if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
 
-                    DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string());
+                    DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string() +
+                        (options.llmDeviceSelector.empty() ? std::string{} : " device_selector=" + options.llmDeviceSelector));
                     const auto loadStart = Clock::now();
-                    loadedClient = host::InferenceClient::Start(
-                        options.workerExecutable.parent_path(), options.workerExecutable,
-                        options.expectedBuildId, clientOptions);
+                    {
+                        ScopedDeviceSelector selectorGuard(options.llmDeviceSelector);
+                        loadedClient = host::InferenceClient::Start(
+                            options.workerExecutable.parent_path(), options.workerExecutable,
+                            options.expectedBuildId, clientOptions);
+                    }
                     loadedLog = std::make_unique<WorkerLogCapture>(loadedClient);
 
                     host::InferenceModelOptions modelOptions;
@@ -4159,12 +4228,17 @@ int RunHttpServer(const ServerOptions& options,
                     service->SetInitProgress("loading_" + modality, modelDir.u8string());
                     DefaultServerLog().Info("worker:" + modality,
                         "Starting " + modality + " worker model=" + modelDir.u8string() +
-                        " max_seq=" + std::to_string(maxSeq));
+                        " max_seq=" + std::to_string(maxSeq) +
+                        (options.mediaDeviceSelector.empty() ? std::string{} : " device_selector=" + options.mediaDeviceSelector));
                     const auto t0 = Clock::now();
                     holder = std::make_shared<MediaWorkerClient>(
                         modality, options.workerExecutable, modelDir, options.expectedBuildId,
                         maxSeq, DefaultServerLog());
-                    holder->Start(mediaLogLevel);
+                    {
+                        ScopedDeviceSelector selectorGuard(options.mediaDeviceSelector);
+                        ScopedDFlash2EnvScrub dflash2ScrubGuard;
+                        holder->Start(mediaLogLevel);
+                    }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
                     DefaultServerLog().Info("worker:" + modality,
                         modality + " worker ready in " + std::to_string(ms) + " ms");

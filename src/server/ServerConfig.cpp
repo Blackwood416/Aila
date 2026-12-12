@@ -181,6 +181,8 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
     return model == other.model &&
            backend == other.backend &&
            kvType == other.kvType &&
+           llmDeviceSelector == other.llmDeviceSelector &&
+           mediaDeviceSelector == other.mediaDeviceSelector &&
            host == other.host &&
            port == other.port &&
            corsOrigin == other.corsOrigin &&
@@ -463,6 +465,20 @@ bool IsValidKvType(std::string_view value) noexcept {
     return value == "auto" || value == "bf16" || value == "int8";
 }
 
+// ONEAPI_DEVICE_SELECTOR values such as "level_zero:0" or "level_zero:gpu:1".
+// Empty means "inherit the server process environment".
+bool IsValidDeviceSelector(std::string_view value) noexcept {
+    if (value.empty()) return true;
+    if (value.size() > 256 || !ValidUtf8(value)) return false;
+    for (const unsigned char ch : value) {
+        const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' ||
+                        ch == ':' || ch == ',' || ch == '*' || ch == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool IsValidMtpMode(std::string_view value) noexcept {
     return value == "auto" || value == "on" || value == "off";
 }
@@ -619,6 +635,14 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
+    }
+    if (!IsValidDeviceSelector(config.llmDeviceSelector)) {
+        InvalidParam("restart_required.llm_device_selector",
+                     "llm_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+    }
+    if (!IsValidDeviceSelector(config.mediaDeviceSelector)) {
+        InvalidParam("restart_required.media_device_selector",
+                     "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
     }
     if (config.kvType == "int8" && config.backend != "qwen4exp_nf4" && config.backend != "auto") {
         InvalidParam("restart_required.kv_type", "kv_type int8 is only supported by qwen4exp_nf4");
@@ -777,7 +801,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("restart_required")) {
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
-            "model", "backend", "kv_type", "host", "port", "cors_origin", "api_key",
+            "model", "backend", "kv_type", "llm_device_selector", "media_device_selector",
+            "host", "port", "cors_origin", "api_key",
             "enable_webui", "log_file",
             "asr_model", "align_model", "tts_model", "yolo_model",
             "asr_max_seq", "align_max_seq", "tts_max_seq",
@@ -797,6 +822,24 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         if (rr.isMember("kv_type")) {
             target.restartRequired.kvType = RequireString(rr["kv_type"], "restart_required.kv_type", false, 32);
             if (presence) presence->kvType = true;
+        }
+        if (rr.isMember("llm_device_selector")) {
+            auto value = RequireString(rr["llm_device_selector"], "restart_required.llm_device_selector", true, 256);
+            if (!IsValidDeviceSelector(value)) {
+                InvalidParam("restart_required.llm_device_selector",
+                             "llm_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+            }
+            target.restartRequired.llmDeviceSelector = std::move(value);
+            if (presence) presence->llmDeviceSelector = true;
+        }
+        if (rr.isMember("media_device_selector")) {
+            auto value = RequireString(rr["media_device_selector"], "restart_required.media_device_selector", true, 256);
+            if (!IsValidDeviceSelector(value)) {
+                InvalidParam("restart_required.media_device_selector",
+                             "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+            }
+            target.restartRequired.mediaDeviceSelector = std::move(value);
+            if (presence) presence->mediaDeviceSelector = true;
         }
         if (rr.isMember("host")) {
             target.restartRequired.host = RequireString(rr["host"], "restart_required.host", false, 256);
@@ -1023,6 +1066,8 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["model"] = config.model;
     value["backend"] = config.backend;
     value["kv_type"] = config.kvType;
+    value["llm_device_selector"] = config.llmDeviceSelector;
+    value["media_device_selector"] = config.mediaDeviceSelector;
     value["host"] = config.host;
     value["port"] = Json::UInt(config.port);
     value["cors_origin"] = config.corsOrigin;
@@ -1133,6 +1178,8 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.model = options.modelDirectory.u8string();
     config.backend = options.configuredBackend;
     config.kvType = options.configuredKvType;
+    config.llmDeviceSelector = options.llmDeviceSelector;
+    config.mediaDeviceSelector = options.mediaDeviceSelector;
     config.host = options.host;
     config.port = options.port;
     config.corsOrigin = options.corsOrigin;
@@ -1303,6 +1350,10 @@ constexpr CliOptionDef kCliOptions[] = {
      "Max sequence length for TTS worker, 32..262144 (4096)"},
     {"--kv-type", {}, CliArgKind::Required, "--kv-type TYPE",
      "auto (default), bf16, or int8 (qwen4exp_nf4 only)"},
+    {"--llm-device-selector", {}, CliArgKind::Required, "--llm-device-selector VALUE",
+     "ONEAPI_DEVICE_SELECTOR for the LLM worker process only (e.g. level_zero:0; empty = inherit)"},
+    {"--media-device-selector", {}, CliArgKind::Required, "--media-device-selector VALUE",
+     "ONEAPI_DEVICE_SELECTOR for ASR/align/TTS/YOLO worker processes only (e.g. level_zero:1; empty = inherit)"},
     {"--host", {}, CliArgKind::Required, "--host ADDR",
      "Listen address (127.0.0.1)"},
     {"--port", {}, CliArgKind::Required, "--port N",
@@ -1738,6 +1789,18 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--kv-type") {
             options.configuredKvType = std::string(value);
             result.cliProvided.kvType = true;
+        } else if (name == "--llm-device-selector") {
+            if (!IsValidDeviceSelector(value)) {
+                throw std::invalid_argument("Invalid --llm-device-selector (expected a ONEAPI_DEVICE_SELECTOR value without whitespace)");
+            }
+            options.llmDeviceSelector = std::string(value);
+            result.cliProvided.llmDeviceSelector = true;
+        } else if (name == "--media-device-selector") {
+            if (!IsValidDeviceSelector(value)) {
+                throw std::invalid_argument("Invalid --media-device-selector (expected a ONEAPI_DEVICE_SELECTOR value without whitespace)");
+            }
+            options.mediaDeviceSelector = std::string(value);
+            result.cliProvided.mediaDeviceSelector = true;
         } else if (name == "--model-id") {
             if (!IsValidModelId(value)) {
                 throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
@@ -1942,6 +2005,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             }
             if (!cliProvided.backend && filePresence.backend) options.configuredBackend = fileConfig.restartRequired.backend;
             if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
+            if (!cliProvided.llmDeviceSelector && filePresence.llmDeviceSelector && !fileConfig.restartRequired.llmDeviceSelector.empty()) options.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
+            if (!cliProvided.mediaDeviceSelector && filePresence.mediaDeviceSelector && !fileConfig.restartRequired.mediaDeviceSelector.empty()) options.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
             if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
             if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
             if (!cliProvided.corsOrigin && filePresence.corsOrigin) options.corsOrigin = fileConfig.restartRequired.corsOrigin;
@@ -2320,6 +2385,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (filePresence.ttsMaxSeq) saved.restartRequired.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
         if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;
         if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
+        if (filePresence.llmDeviceSelector) saved.restartRequired.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
+        if (filePresence.mediaDeviceSelector) saved.restartRequired.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
         if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
         if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
         if (filePresence.corsOrigin) saved.restartRequired.corsOrigin = fileConfig.restartRequired.corsOrigin;

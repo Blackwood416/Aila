@@ -27,6 +27,7 @@ Json::Value EnvCatalogToJson();
 bool IsScrubbedRuntimeEnvKey(std::string_view key);
 std::optional<std::string> ReadProcessEnvUtf8(std::string_view key);
 bool SetProcessEnvUtf8(std::string_view key, std::string_view value);
+bool UnsetProcessEnvUtf8(std::string_view key);
 
 Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& activeEnv,
                                         const std::map<std::string, std::string>& savedEnv);
