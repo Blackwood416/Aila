@@ -93,7 +93,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` | `off` | 将 DFlash 2 选择器码本（约 242.5 MB）保留在显存而非主机 mmap（默认关闭） |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
-| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
+| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP ≥ 90%）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；弱匹配且存在空闲槽位时优先保留既有缓存并新开槽位，槽位满载时按最短未锁定缓存优先淘汰（`POST /api/cache/lock` 可显式锁定保护重要长前缀会话，全锁定满载时返回 `429`）；传入 `--reuse-sessions 0` 可关闭 |
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
@@ -145,7 +145,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 省略 CLI，配置 `api_key` 为空或缺省 | 若进程环境中存在非空 `AILA_SERVER_API_KEY` 则回退启用；否则关闭（注意 `POST /api/restart` 继承原启动环境） |
 
 - **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/monitor.js`、`/app.js`、`/logo.svg`、`/banner.svg`、`/favicon.svg`、`/favicon.ico`）。
-- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/telemetry`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
+- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/telemetry`、`/api/cache/lock`（POST `{session_id, locked}`）、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
 - 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
 
 示例：

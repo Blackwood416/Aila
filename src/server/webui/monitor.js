@@ -270,6 +270,8 @@
         normalized.push({
           slot: i + 1,
           state: 'idle',
+          session_id: 0,
+          locked: false,
           mode: 'idle',
           live_tok_per_s: 0,
           last_tok_per_s: 0,
@@ -292,6 +294,8 @@
       const isRead = st === 'reading';
       const isActive = isGen || isRead;
       const isCached = !isActive && (s.mode === 'cached' || Number(s.context_used) > 0);
+      const sessionId = Number(s.session_id) || 0;
+      const isLocked = Boolean(s.locked) && sessionId > 0;
 
       let stLabel = t('monSlotIdle');
       let stClass = 'is-idle';
@@ -325,16 +329,27 @@
       const outStr = output === null ? '—' : fmtInt(output) +
         (metric(s.max_new_tokens) > 0 ? ' / ' + fmtInt(s.max_new_tokens) : '');
 
-      return '<div class="mon-slot-card ' + stClass + '">' +
+      const modeBadge = dflash2Enabled
+        ? '<span class="mon-mini-badge mon-badge-emerald mono">DFlash2</span>'
+        : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '');
+      const lockBtn = sessionId > 0
+        ? '<button type="button" class="mon-slot-lock-btn mono' + (isLocked ? ' is-locked' : '') + '"' +
+            ' data-session-id="' + esc(String(sessionId)) + '"' +
+            ' data-locked="' + (isLocked ? '1' : '0') + '"' +
+            ' aria-pressed="' + (isLocked ? 'true' : 'false') + '"' +
+            ' title="' + esc(t(isLocked ? 'monSlotUnlockTitle' : 'monSlotLockTitle')) + '">' +
+            esc(t(isLocked ? 'monSlotLocked' : 'monSlotLock')) +
+          '</button>'
+        : '';
+
+      return '<div class="mon-slot-card ' + stClass + (isLocked ? ' is-locked' : '') + '">' +
         '<div class="mon-slot-head">' +
           '<div class="mon-slot-title-row">' +
             '<span class="mon-dot ' + stClass + '"></span>' +
             '<strong class="mono">' + esc(t('monSlotLabelFmt', { n: s.slot || 1 })) + '</strong>' +
             '<span class="mon-slot-state ' + stClass + '">' + esc(stLabel) + '</span>' +
           '</div>' +
-          (dflash2Enabled
-            ? '<span class="mon-mini-badge mon-badge-emerald mono">DFlash2</span>'
-            : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '')) +
+          '<div class="mon-slot-actions">' + lockBtn + modeBadge + '</div>' +
         '</div>' +
         '<div class="mon-slot-body">' +
           '<div class="mon-slot-col">' +
@@ -759,6 +774,8 @@
       slots.push({
         slot: i + 1,
         state: i < activeCount ? 'generating' : 'idle',
+        session_id: 0,
+        locked: false,
         mode: 'idle',
         live_tok_per_s: 0,
         last_tok_per_s: 0,
@@ -913,6 +930,36 @@
   }
 
   function bindMonitorEvents() {
+    const slotsGrid = $('mon-slots-grid');
+    if (slotsGrid) {
+      slotsGrid.addEventListener('click', async (event) => {
+        const btn = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('.mon-slot-lock-btn')
+          : null;
+        if (!btn || btn.disabled) return;
+        const sid = Number(btn.getAttribute('data-session-id') || 0);
+        if (!(sid > 0)) return;
+        const currentlyLocked = btn.getAttribute('data-locked') === '1';
+        btn.disabled = true;
+        try {
+          const fetcher = (window.AilaAuth && typeof window.AilaAuth.apiFetch === 'function')
+            ? window.AilaAuth.apiFetch
+            : fetch;
+          const res = await fetcher('/api/cache/lock', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_id: sid, locked: !currentlyLocked }),
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          await pollTelemetry();
+        } catch (_err) {
+          await pollTelemetry();
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      });
+    }
+
     const toggleBtn = $('mon-recent-toggle');
     if (toggleBtn) {
       toggleBtn.addEventListener('click', () => {

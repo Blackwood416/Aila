@@ -766,6 +766,28 @@ html, body {
   font-size: 12px;
 }
 .mon-slot-title-row { display: inline-flex; align-items: center; gap: 6px; }
+.mon-slot-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.mon-slot-lock-btn {
+  appearance: none;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color .15s ease, color .15s ease, background .15s ease;
+}
+.mon-slot-lock-btn:hover { color: var(--text); border-color: var(--border-strong); }
+.mon-slot-lock-btn.is-locked {
+  color: var(--bg);
+  background: var(--text);
+  border-color: var(--text);
+  font-weight: 600;
+}
+.mon-slot-lock-btn:disabled { opacity: 0.55; cursor: wait; }
+.mon-slot-card.is-locked { border-color: var(--border-strong); }
 .mon-dot.is-generating { background: var(--live); }
 .mon-dot.is-reading { background: var(--sem-info); }
 .mon-dot.is-cached { background: var(--sem-info); }
@@ -2022,6 +2044,9 @@ html, body {
 .mon-deck .mon-slot-title-row { flex-wrap: wrap; }
 .mon-deck .mon-slot-kv, .mon-deck .mon-res-meta { flex-wrap: wrap; }
 .mon-deck .mon-slot-card.is-generating, .mon-deck .mon-slot-card.is-reading { border-color: #8a8a8a; }
+.mon-deck .mon-slot-card.is-locked { border-color: #9a9a9a; }
+.mon-deck .mon-slot-lock-btn { border-radius: 3px; }
+.mon-deck .mon-slot-lock-btn.is-locked { background: #e8e8e8; color: #161616; border-color: #e8e8e8; }
 .mon-deck .mon-req-pill.is-done, .mon-deck .mon-badge-emerald, .mon-deck .mon-badge-sky { border-color: var(--border-strong); }
 .mon-deck .mon-state-pill.is-active:is([data-state="idle"],[data-state="generating"],[data-state="reading"]) { border-color: var(--border-strong); }
 .mon-deck .mon-state-pill:not(.is-active) { opacity: .82; }

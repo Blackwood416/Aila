@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import traceback
 import uuid
 from pathlib import Path
@@ -41,7 +42,7 @@ COMMON_CASES = (
 )
 FAKE_CASES = (
     "slow_reader_resume_and_peer", "slow_reader_stall_cleanup", "admission_429_and_slot_reuse",
-    "prefix_cache_lru", "worker_fault_error_terminal",
+    "prefix_cache_lru", "prefix_cache_lock_and_eviction", "worker_fault_error_terminal",
 )
 OUTPUT_LIMIT = 1048576
 STREAM_LIMIT = 65536
@@ -1483,6 +1484,182 @@ class Runner:
         return report
 
 
+def cache_lock_and_eviction_case(args, directory, model):
+    directory.mkdir(parents=True, exist_ok=True)
+    sub_dict = vars(args).copy()
+    sub_dict["sessions"] = 3
+    sub_args = types.SimpleNamespace(**sub_dict)
+    process = None
+    runner = None
+    result = {"mode": "fake", "backend": sub_args.backend, "model_id": sub_args.model_id,
+              "tests": [], "purpose": "prefix cache free-slot preservation, shortest-unlocked eviction, and /api/cache/lock",
+              "passed": False}
+    try:
+        process = ServerProcess(sub_args, directory, model)
+        runner = Runner(sub_args, process, directory, result)
+        runner.wait_ready()
+
+        # 1. Free-slot preservation: weak short prompt must not clobber a long cached session when free slots exist.
+        long_a = "CACHEA_" + ("A1B2C3D4" * 36)
+        short_b = "CACHEB_xy"
+        med_c = "CACHEC_" + ("E5F6G7H8" * 24)
+        other_d = "CACHED_" + ("J9K0L1M2" * 10)
+        other_e = "CACHEE_" + ("N3O4P5Q6" * 14)
+        blocked_f = "CACHEF_" + ("R7S8T9U0" * 6)
+
+        _, stats_a = runner.completion("lock_fill_long_a", runner.chat(long_a, 4, seed=201))
+        runner.idle()
+        runner.wait_health(lambda item: item["prefix_cache"]["idle_sessions"] == 1, timeout=4.0,
+                           description="first cached session long_a")
+
+        _, stats_b = runner.completion("lock_fill_short_b", runner.chat(short_b, 4, seed=202))
+        runner.idle()
+        h_after_b = runner.wait_health(lambda item: item["prefix_cache"]["idle_sessions"] == 2, timeout=4.0,
+                                       description="weak match opened free slot instead of evicting long_a")
+        check(h_after_b["prefix_cache"].get("locked_sessions") == 0,
+              f"Expected 0 locked sessions initially, got {h_after_b['prefix_cache']}")
+
+        _, stats_a_hit = runner.completion("lock_verify_long_a_kept", runner.chat(long_a, 4, seed=201))
+        runner.idle()
+        rec_a_hit = runner.wait_record(stats_a_hit["id"])
+        check(rec_a_hit["cached_prompt_tokens"] == stats_a_hit["usage"]["prompt_tokens"] - 1,
+              f"Weak short_b request clobbered long_a cache despite free slot: rec={rec_a_hit}, usage={stats_a_hit['usage']}")
+
+        # 2. Fill the 3rd slot with med_c, verify telemetry slots metadata.
+        runner.completion("lock_fill_med_c", runner.chat(med_c, 4, seed=203))
+        runner.idle()
+        runner.wait_health(lambda item: item["prefix_cache"]["idle_sessions"] == 3, timeout=4.0,
+                           description="three cached sessions before eviction test")
+
+        telem1, _ = runner.json_call("lock_telem_1", "/api/telemetry", "GET")
+        slots1 = telem1.get("slots", [])
+        check(len(slots1) == 3, f"Expected 3 telemetry slots, got {len(slots1)}")
+        check(all(isinstance(s.get("session_id"), int) and s["session_id"] > 0 and s.get("locked") is False for s in slots1),
+              f"Unexpected initial telemetry slot lock metadata: {slots1}")
+
+        # 3. Pool is full: weak other_d must evict shortest unlocked (short_b), retaining long_a and med_c.
+        runner.completion("lock_evict_smallest", runner.chat(other_d, 4, seed=204))
+        runner.idle()
+
+        _, stats_a2 = runner.completion("lock_hit_long_a_after_d", runner.chat(long_a, 4, seed=201))
+        runner.idle()
+        rec_a2 = runner.wait_record(stats_a2["id"])
+        check(rec_a2["cached_prompt_tokens"] == stats_a2["usage"]["prompt_tokens"] - 1,
+              f"Expected long_a retained on pool-full eviction: rec={rec_a2}, usage={stats_a2['usage']}")
+
+        _, stats_c2 = runner.completion("lock_hit_med_c_after_d", runner.chat(med_c, 4, seed=203))
+        runner.idle()
+        rec_c2 = runner.wait_record(stats_c2["id"])
+        check(rec_c2["cached_prompt_tokens"] == stats_c2["usage"]["prompt_tokens"] - 1,
+              f"Expected med_c retained on pool-full eviction: rec={rec_c2}, usage={stats_c2['usage']}")
+
+        _, stats_b_miss = runner.completion("lock_miss_short_b_after_d", runner.chat(short_b, 4, seed=202))
+        runner.idle()
+        rec_b_miss = runner.wait_record(stats_b_miss["id"])
+        check(rec_b_miss["cached_prompt_tokens"] < stats_b_miss["usage"]["prompt_tokens"] - 1,
+              f"Expected short_b to be evicted as smallest session: rec={rec_b_miss}, usage={stats_b_miss['usage']}")
+
+        # Restore [long_a, med_c, other_d] in pool.
+        runner.completion("lock_restore_d", runner.chat(other_d, 4, seed=204))
+        runner.idle()
+
+        # 4. Lock API validation & locking shortest session (other_d).
+        runner.json_call("lock_bad_missing", "/api/cache/lock", "POST", {"locked": True}, expected=400)
+        runner.json_call("lock_bad_unknown", "/api/cache/lock", "POST", {"session_id": 1, "locked": True, "extra": 1}, expected=400)
+        runner.json_call("lock_bad_conflict", "/api/cache/lock", "POST", {"session_id": 1, "id": 2, "locked": True}, expected=400)
+        runner.json_call("lock_not_found", "/api/cache/lock", "POST", {"session_id": 999999, "locked": True}, expected=404)
+
+        telem2, _ = runner.json_call("lock_telem_2", "/api/telemetry", "GET")
+        slots_sorted = sorted(telem2["slots"], key=lambda s: s["context_used"])
+        shortest_sid = slots_sorted[0]["session_id"]
+        check(shortest_sid > 0, f"Invalid shortest session_id: {slots_sorted}")
+        lock_ok, _ = runner.json_call("lock_shortest_d", "/api/cache/lock", "POST",
+                                      {"session_id": shortest_sid, "locked": True}, expected=200)
+        check(lock_ok.get("ok") is True and lock_ok.get("locked") is True and lock_ok.get("session_id") == shortest_sid,
+              f"Unexpected lock response: {lock_ok}")
+
+        h_locked1 = runner.health()
+        check(h_locked1["prefix_cache"].get("locked_sessions") == 1,
+              f"Expected locked_sessions == 1, got {h_locked1['prefix_cache']}")
+
+        # Weak other_e arrives -> shortest (other_d) is LOCKED, so next shortest unlocked (med_c) must be evicted!
+        runner.completion("lock_protect_shortest", runner.chat(other_e, 4, seed=205))
+        runner.idle()
+
+        # Continue on locked other_d -> must still hit full cache AND retain locked=True across turn boundary!
+        _, stats_d_turn2 = runner.completion("lock_d_turn2", runner.chat(other_d, 8, seed=204))
+        runner.idle()
+        rec_d_turn2 = runner.wait_record(stats_d_turn2["id"])
+        check(rec_d_turn2["cached_prompt_tokens"] == stats_d_turn2["usage"]["prompt_tokens"] - 1,
+              f"Locked shortest session lost prefix hit: rec={rec_d_turn2}, usage={stats_d_turn2['usage']}")
+
+        telem3, _ = runner.json_call("lock_telem_3", "/api/telemetry", "GET")
+        locked_after_turn2 = [s for s in telem3["slots"] if s.get("locked")]
+        check(len(locked_after_turn2) == 1 and locked_after_turn2[0]["session_id"] == shortest_sid,
+              f"Session lock was lost across continuation turn: {telem3['slots']}")
+
+        # 5. Lock ALL 3 sessions -> unrelated request must get 429 without harming any locked cache.
+        for s in telem3["slots"]:
+            if not s.get("locked"):
+                runner.json_call(f"lock_all_{s['session_id']}", "/api/cache/lock", "POST",
+                                 {"session_id": s["session_id"], "locked": True}, expected=200)
+
+        telem4, _ = runner.json_call("lock_telem_all", "/api/telemetry", "GET")
+        check(telem4["engine"].get("prefix_cache_locked_sessions") == 3,
+              f"Expected 3 locked sessions in telemetry: {telem4['engine']}")
+
+        err_all_locked, timing_429 = runner.json_call("lock_all_locked_429", "/v1/chat/completions", "POST",
+                                                      runner.chat(blocked_f, 4, seed=206), expected=429, timeout=5.0)
+        check(err_all_locked.get("error", {}).get("code") == "server_busy",
+              f"Expected server_busy 429 when all sessions locked: {err_all_locked}")
+        check(timing_429["seconds"] < 4.0, f"All-locked 429 stalled too long: {timing_429}")
+        runner.idle()
+
+        # All 3 locked sessions remain untouched and keep 100% locked state.
+        h_still_3 = runner.health()
+        check(h_still_3["prefix_cache"].get("locked_sessions") == 3,
+              f"Expected all 3 locked sessions intact after 429 rejection: {h_still_3['prefix_cache']}")
+
+        # Unlock one via alias field "id" -> blocked_f now succeeds.
+        runner.json_call("unlock_one_alias", "/api/cache/lock", "POST",
+                         {"id": shortest_sid, "locked": False}, expected=200)
+        runner.completion("lock_after_unlock", runner.chat(blocked_f, 4, seed=206))
+        runner.idle()
+        h_after_unlock = runner.health()
+        check(h_after_unlock["prefix_cache"].get("locked_sessions") == 2,
+              f"Expected 2 locked sessions after unlock + replacement: {h_after_unlock['prefix_cache']}")
+
+        result.update({
+            "passed": True,
+            "locked_sid": shortest_sid,
+            "timing_429_s": timing_429["seconds"],
+            "health_after_unlock": h_after_unlock["prefix_cache"],
+        })
+        return result
+    except BaseException as error:
+        result["error"] = f"{type(error).__name__}: {error}"
+        result["traceback"] = traceback.format_exc()
+        raise
+    finally:
+        try:
+            if runner is not None:
+                runner.close_clients()
+                result["health_latency_samples"] = runner.health_samples
+            if process is not None:
+                cleanup = process.stop()
+                result["cleanup"] = cleanup
+                check(not cleanup["forced_kill"], "Cache-lock server required forced kill")
+                check(cleanup["exit_code"] == 0, f"Unexpected cache-lock server exit: {cleanup}")
+                check(not cleanup["framework_errors"], f"Cache-lock server logged errors: {cleanup['framework_errors']}")
+                check(isinstance(cleanup.get("report"), dict), "Cache-lock server did not write final report")
+        except BaseException as error:
+            result["passed"] = False
+            result["cleanup_error"] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            write_json(directory / "result.json", result)
+
+
 def worker_fault_case(args, directory, model):
     directory.mkdir(parents=True, exist_ok=True)
     process = None
@@ -1631,6 +1808,7 @@ def main():
             ]
         planned.append(("graceful_shutdown_with_active_requests", runner.shutdown))
         if args.mode == "fake":
+            planned.append(("prefix_cache_lock_and_eviction", lambda: cache_lock_and_eviction_case(args, directory / "cache-lock-eviction", model)))
             planned.append(("worker_fault_error_terminal", lambda: worker_fault_case(args, directory / "worker-fault", model)))
         available = COMMON_CASES + (FAKE_CASES if args.mode == "fake" else ())
         check({name for name, _ in planned} == set(available), "Case registry and implementations differ")

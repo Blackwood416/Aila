@@ -153,6 +153,7 @@ constexpr size_t RecentRecords = 64;
 constexpr int SocketSendBuffer = 16 * 1024;
 constexpr auto kSseKeepaliveInterval = 10s;
 constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
+constexpr uint64_t kSessionReuseMinPercent = 90;
 
 bool IsWebUiPath(std::string_view path) noexcept {
     return path == "/" || path == "/index.html" || path == "/app.css" ||
@@ -368,6 +369,8 @@ public:
     const trantor::TcpConnection* Key() const { return key; }
     bool Reclaimable() const { return jobDone.load() && ioDone.load(); }
     bool UsesInferenceSlot() const { return !inferenceDone.load(); }
+    void SetSessionLocked(bool locked) noexcept { sessionLocked.store(locked, std::memory_order_release); }
+    bool SessionLocked() const noexcept { return sessionLocked.load(std::memory_order_acquire); }
 
 private:
     bool HasTimeout() const noexcept { return idleTimeout > 0ms; }
@@ -408,7 +411,7 @@ private:
     std::string stagedFrame;
     std::string cancellationReason;
     bool framePending = false;
-    std::atomic<bool> cancelled{false}, timedOut{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false};
+    std::atomic<bool> cancelled{false}, timedOut{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false}, sessionLocked{false};
     bool responseStarted = false; // Request job only.
     bool streaming = false;       // Request job only.
     // These fields are accessed only on the connection's I/O loop.
@@ -433,6 +436,8 @@ struct Record {
     bool hasFirstToken = false;
     uint64_t promptTokens = 0;
     uint64_t cachedPromptTokens = 0;
+    uint64_t sessionId = 0;
+    bool sessionLocked = false;
     uint64_t maxNewTokens = 0;
     uint64_t liveTokens = 0;
     std::deque<Clock::time_point> recentTokenTimes;
@@ -505,6 +510,7 @@ public:
         std::shared_ptr<host::InferenceSession> session;
         std::vector<int32_t> tokens;
         std::vector<VisionTokenSpan> imageSpans;
+        bool locked = false;
     };
     struct TakeSessionResult {
         std::shared_ptr<host::InferenceSession> session;
@@ -512,6 +518,7 @@ public:
         std::vector<VisionTokenSpan> cachedImageSpans;
         size_t cachedTokens = 0;
         size_t commonPrefix = 0;
+        bool locked = false;
     };
     struct ConfigSnapshot {
         ServerOptions options;
@@ -849,27 +856,80 @@ public:
     // truncate, and teardown work stays on the request job.
     TakeSessionResult TakeSession(const std::vector<int32_t>& prompt,
                                   const std::vector<VisionTokenSpan>& promptSpans = {},
-                                  bool allowFullMatch = false) {
+                                  bool allowFullMatch = false,
+                                  bool forceEvict = false,
+                                  const RequestRun* requester = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!options.reuseSessions || cachedSessions.empty()) return {};
         const size_t maxPrefix = allowFullMatch
             ? prompt.size()
             : (prompt.size() > 1 ? prompt.size() - 1 : 0);
-        size_t selected = 0, bestLcp = 0;
-        bool bestExact = false;
+        std::vector<size_t> slotLcps(cachedSessions.size(), 0);
+        bool hasStrong = false;
+        size_t strongSelected = 0, strongBestLcp = 0;
+        bool strongBestExact = false;
         for (size_t i = 0; i < cachedSessions.size(); ++i) {
             const auto& tokens = cachedSessions[i].tokens;
             const auto& spans = cachedSessions[i].imageSpans;
             const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
+            slotLcps[i] = lcp;
             const bool exact = (lcp == tokens.size());
-            if (lcp > bestLcp || (lcp > 0 && lcp == bestLcp && exact && !bestExact)) {
-                selected = i;
-                bestLcp = lcp;
-                bestExact = exact;
+            const bool strong = !tokens.empty() &&
+                (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
+            if (strong && (!hasStrong || lcp > strongBestLcp || (lcp == strongBestLcp && exact && !strongBestExact))) {
+                hasStrong = true;
+                strongSelected = i;
+                strongBestLcp = lcp;
+                strongBestExact = exact;
             }
         }
-        if (bestLcp == 0) {
-            selected = 0;
+        size_t selected = 0;
+        size_t bestLcp = 0;
+        bool bestExact = false;
+        bool haveCandidate = false;
+        if (hasStrong) {
+            selected = strongSelected;
+            bestLcp = strongBestLcp;
+            bestExact = strongBestExact;
+            haveCandidate = true;
+        } else {
+            size_t otherActive = 0;
+            for (const auto& entry : active) {
+                if (entry.first != requester && entry.second.run && entry.second.run->UsesInferenceSlot()) {
+                    ++otherActive;
+                }
+            }
+            if (forceEvict || cachedSessions.size() + otherActive >= options.maxSessions) {
+                for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                    if (cachedSessions[i].locked) continue;
+                    const size_t candLen = cachedSessions[i].tokens.size();
+                    const size_t candLcp = slotLcps[i];
+                    const bool promptMatch = maxPrefix > 0 &&
+                        (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
+                    if (promptMatch && (!haveCandidate || candLcp > bestLcp ||
+                        (candLcp == bestLcp && candLen < cachedSessions[selected].tokens.size()))) {
+                        haveCandidate = true;
+                        selected = i;
+                        bestLcp = candLcp;
+                        bestExact = (candLcp == candLen);
+                    }
+                }
+                if (!haveCandidate) {
+                    for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                        if (cachedSessions[i].locked) continue;
+                        const size_t candLen = cachedSessions[i].tokens.size();
+                        const size_t candLcp = slotLcps[i];
+                        if (!haveCandidate ||
+                            candLen < cachedSessions[selected].tokens.size() ||
+                            (candLen == cachedSessions[selected].tokens.size() && candLcp < bestLcp)) {
+                            haveCandidate = true;
+                            selected = i;
+                            bestLcp = candLcp;
+                            bestExact = (candLcp == candLen);
+                        }
+                    }
+                }
+            }
         }
         if (prefix_diag_enabled()) {
             for (size_t i = 0; i < cachedSessions.size(); ++i) {
@@ -878,46 +938,118 @@ public:
                 const size_t diagCommon = std::min(tokens.size(), prompt.size());
                 size_t diverge = 0;
                 while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
-                const size_t slotLcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
+                const size_t slotLcp = slotLcps[i];
                 const bool slotExact = (slotLcp == tokens.size());
-                AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu prompt_len=%zu prompt_imgs=%zu "
+                AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
                               "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
-                    i, tokens.size(), spans.size(), prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
+                    i, tokens.size(), spans.size(), cachedSessions[i].locked ? 1 : 0,
+                    prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
                     diverge < tokens.size() ? (long long)tokens[diverge] : -1,
                     diverge < prompt.size() ? (long long)prompt[diverge] : -1);
             }
-            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected_slot=%zu selected_len=%zu lcp=%zu exact=%d",
-                prompt.size(), promptSpans.size(), cachedSessions.size(), selected,
-                cachedSessions[selected].tokens.size(), bestLcp, bestExact ? 1 : 0);
+            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
+                prompt.size(), promptSpans.size(), cachedSessions.size(), haveCandidate ? 1 : 0,
+                haveCandidate ? selected : 0,
+                haveCandidate ? cachedSessions[selected].tokens.size() : 0,
+                haveCandidate ? bestLcp : 0, haveCandidate && bestExact ? 1 : 0,
+                hasStrong ? 1 : 0, forceEvict ? 1 : 0);
         }
+        if (!haveCandidate) return {};
         TakeSessionResult result;
         result.session = std::move(cachedSessions[selected].session);
         result.cachedTokens = cachedSessions[selected].tokens.size();
         result.cachedTokenIds = std::move(cachedSessions[selected].tokens);
         result.cachedImageSpans = std::move(cachedSessions[selected].imageSpans);
         result.commonPrefix = bestLcp;
-        cachedSessions.erase(cachedSessions.begin() + selected);
+        result.locked = cachedSessions[selected].locked;
+        cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(selected));
         return result;
     }
 
-    void KeepSession(CachedSession value) {
+    bool HasUnlockedCachedSession() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::any_of(cachedSessions.begin(), cachedSessions.end(),
+            [](const CachedSession& cs) { return !cs.locked; });
+    }
+
+    bool CanPotentiallyAcquireSession(const RequestRun* requester) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& cs : cachedSessions) {
+            if (!cs.locked) return true;
+        }
+        size_t otherActive = 0;
+        for (const auto& entry : active) {
+            if (entry.first != requester && entry.second.run && entry.second.run->UsesInferenceSlot()) {
+                ++otherActive;
+            }
+        }
+        if (otherActive > 0) return true;
+        return cachedSessions.size() < options.maxSessions;
+    }
+
+    void ObserveSession(const RequestRun* run, uint64_t sessionId, bool locked) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = active.find(run);
+        if (found == active.end()) return;
+        found->second.record.sessionId = sessionId;
+        found->second.record.sessionLocked = locked;
+    }
+
+    bool SetSessionLock(uint64_t sessionId, bool locked, std::string& stateOut) {
+        if (sessionId == 0) return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& entry : active) {
+            auto& rec = entry.second.record;
+            if (rec.status == "running" && rec.sessionId == sessionId) {
+                entry.second.run->SetSessionLocked(locked);
+                rec.sessionLocked = locked;
+                stateOut = rec.hasFirstToken ? "generating" : "reading";
+                return true;
+            }
+        }
+        for (auto& cs : cachedSessions) {
+            if (cs.session && cs.session->Info().sessionId == sessionId) {
+                cs.locked = locked;
+                stateOut = "cached";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void KeepSession(CachedSession value, const RequestRun* sourceRun = nullptr) {
         std::vector<std::shared_ptr<host::InferenceSession>> evicted;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            const bool keep = options.reuseSessions && !stopping.load() && options.maxSessions > 0;
+            if (sourceRun) {
+                value.locked = sourceRun->SessionLocked();
+            }
+            bool keep = options.reuseSessions && !stopping.load() && options.maxSessions > 0;
             size_t evictedCount = 0;
             if (keep) {
                 while (cachedSessions.size() >= options.maxSessions) {
-                    if (cachedSessions.front().session) {
-                        evicted.push_back(std::move(cachedSessions.front().session));
+                    std::optional<size_t> victim;
+                    for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                        if (cachedSessions[i].locked) continue;
+                        if (!victim || cachedSessions[i].tokens.size() < cachedSessions[*victim].tokens.size()) {
+                            victim = i;
+                        }
                     }
-                    cachedSessions.erase(cachedSessions.begin());
+                    if (!victim) {
+                        keep = false;
+                        break;
+                    }
+                    if (cachedSessions[*victim].session) {
+                        evicted.push_back(std::move(cachedSessions[*victim].session));
+                    }
+                    cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(*victim));
                     ++evictedCount;
                 }
             }
             if (prefix_diag_enabled()) {
-                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
-                    value.tokens.size(), value.imageSpans.size(), cachedSessions.size() + evictedCount, options.maxSessions,
+                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu locked=%d idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
+                    value.tokens.size(), value.imageSpans.size(), value.locked ? 1 : 0,
+                    cachedSessions.size() + evictedCount, options.maxSessions,
                     evictedCount, keep ? 1 : 0);
             }
             if (keep) {
@@ -1553,8 +1685,18 @@ public:
         value["dflash2"]["block_size"] = engineTelemetry.dflash2BlockSize;
         value["dflash2"]["greedy_only"] = false;
         value["dflash2"]["sampling_max_top_k"] = 64;
+        uint64_t healthLockedSessions = 0;
+        for (const auto& entry : active) {
+            if (entry.second.record.status == "running" && entry.second.record.sessionLocked) {
+                ++healthLockedSessions;
+            }
+        }
+        for (const auto& cs : cachedSessions) {
+            if (cs.locked) ++healthLockedSessions;
+        }
         value["prefix_cache"]["enabled"] = options.reuseSessions;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
+        value["prefix_cache"]["locked_sessions"] = Json::UInt64(healthLockedSessions);
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
         value["prefix_cache"]["reused_tokens"] = Json::UInt64(cachedPromptTokens);
         if (snapModel && snapModel->Info().memory) {
@@ -1666,6 +1808,7 @@ public:
         bool anyReading = false;
         bool anyGenerating = false;
         uint64_t maxContextUsed = 0;
+        uint64_t lockedSessions = 0;
 
         Json::Value slotsArr(Json::arrayValue);
         uint32_t slotNum = 1;
@@ -1690,9 +1833,12 @@ public:
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
 
             Json::Value s(Json::objectValue);
+            if (rec.sessionLocked) ++lockedSessions;
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = isGen ? "generating" : "reading";
             s["request_id"] = rec.id;
+            s["session_id"] = Json::UInt64(rec.sessionId);
+            s["locked"] = rec.sessionLocked;
             s["mode"] = "chat";
             s["live_tok_per_s"] = slotLiveTps;
             s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeTokPerS;
@@ -1717,9 +1863,12 @@ public:
             const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
             Json::Value s(Json::objectValue);
+            if (cs.locked) ++lockedSessions;
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
             s["request_id"] = "";
+            s["session_id"] = Json::UInt64(cs.session ? cs.session->Info().sessionId : 0);
+            s["locked"] = cs.locked;
             s["mode"] = "cached";
             s["live_tok_per_s"] = 0.0;
             s["last_tok_per_s"] = lastDecodeTokPerS;
@@ -1740,6 +1889,8 @@ public:
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
             s["request_id"] = "";
+            s["session_id"] = Json::UInt64(0);
+            s["locked"] = false;
             s["mode"] = "idle";
             s["live_tok_per_s"] = 0.0;
             s["last_tok_per_s"] = 0.0;
@@ -1844,6 +1995,7 @@ public:
         eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
         eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
         eng["prefix_cache_idle_sessions"] = Json::UInt64(cachedSessions.size());
+        eng["prefix_cache_locked_sessions"] = Json::UInt64(lockedSessions);
         eng["context_used_tokens"] = Json::UInt64(maxContextUsed);
         eng["context_capacity_tokens"] = chat.maxContextTokens;
 
@@ -2595,7 +2747,7 @@ void RequestRun::Execute() noexcept {
                 if (keep) {
                     completedTokens.resize(keepLen);
                     service->KeepSession({std::move(session), std::move(completedTokens),
-                                          std::move(completedImageSpans)});
+                                          std::move(completedImageSpans)}, this);
                 }
             } catch (...) { /* A cache miss does not invalidate generated output. */ }
         }
@@ -2800,6 +2952,7 @@ void RequestRun::Execute() noexcept {
             }
         };
         Service::TakeSessionResult deferredVisionCached;
+        bool forceWeakEvict = false;
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
         const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
@@ -2807,25 +2960,28 @@ void RequestRun::Execute() noexcept {
             try {
                 const auto budget = RemainingBudget();
                 if (!hasVisionRequest) {
-                    auto cached = service->TakeSession(prepared.promptIds);
+                    auto cached = service->TakeSession(prepared.promptIds, {}, false, forceWeakEvict, this);
                     session = std::move(cached.session);
                     if (session) {
+                        SetSessionLocked(cached.locked);
                         alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
                     }
                 } else if (visionMetaAllCached) {
-                    auto cached = service->TakeSession(prepared.promptIds, requestImageSpans);
+                    auto cached = service->TakeSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this);
                     session = std::move(cached.session);
                     if (session) {
+                        SetSessionLocked(cached.locked);
                         alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
                     }
                 } else {
                     // Defer Truncate until EncodeVision + FinalizeVisionChat produce
                     // exact promptIds so we match the full pre-image prefix cleanly.
                     auto cached = visionProbeIds.empty()
-                        ? service->TakeSession({})
-                        : service->TakeSession(visionProbeIds, visionProbeSpans, true);
+                        ? service->TakeSession({}, {}, false, forceWeakEvict, this)
+                        : service->TakeSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this);
                     session = std::move(cached.session);
                     if (session) {
+                        SetSessionLocked(cached.locked);
                         if (cached.commonPrefix == 0) {
                             session->Reset(budget);
                             cachedPromptTokens = 0;
@@ -2834,16 +2990,25 @@ void RequestRun::Execute() noexcept {
                         }
                     }
                 }
-                if (!session) session = service->model->CreateSession(budget);
+                if (!session) {
+                    SetSessionLocked(false);
+                    session = service->model->CreateSession(budget);
+                }
                 break;
             }
             catch (const host::InferenceClientError& error) {
                 if (error.RemoteCode() != wire::ErrorCode::ResourceLimit || Clock::now() >= createDeadline) throw;
+                if (!forceWeakEvict && service->HasUnlockedCachedSession()) {
+                    forceWeakEvict = true;
+                    continue;
+                }
+                if (!service->CanPotentiallyAcquireSession(this)) throw;
                 std::this_thread::sleep_for(2ms);
             }
         }
         if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
         if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
+        service->ObserveSession(this, session->Info().sessionId, SessionLocked());
         TouchActivity();
         if (hasVisionRequest) {
             bool allImagesAlreadyCached = false;
@@ -3618,7 +3783,8 @@ int RunHttpServer(const ServerOptions& options,
         const auto& path = request->path();
         const bool allowWebUiAsset = service->options.enableWebUi && IsWebUiPath(path);
         const bool allowWebUiApi = service->options.enableWebUi &&
-            (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry");
+            (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry" ||
+             path == "/api/cache/lock");
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
@@ -3962,6 +4128,90 @@ int RunHttpServer(const ServerOptions& options,
             DefaultServerLog().Verbose("http", "GET /api/telemetry");
             reply(JsonResponse(JsonText(service->TelemetryReport())));
         }, {drogon::Get});
+        app.registerHandler("/api/cache/lock", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+            try {
+                if (!service->ready.load()) {
+                    throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+                }
+                const auto& contentType = request->getHeader("content-type");
+                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                    throw ApiError(415, "unsupported_media_type", "Use application/json");
+                }
+                simdjson::dom::parser parser;
+                simdjson::dom::element root;
+                simdjson::dom::object obj;
+                const auto& body = request->body();
+                if (parser.parse(body.data(), body.size()).get(root) != simdjson::SUCCESS ||
+                    root.get_object().get(obj) != simdjson::SUCCESS) {
+                    throw ApiError(400, "invalid_json", "Expected a valid JSON object");
+                }
+                bool hasLocked = false;
+                bool locked = false;
+                std::optional<uint64_t> sessionIdOpt;
+                std::optional<uint64_t> idOpt;
+                for (auto field : obj) {
+                    const std::string_view key = field.key;
+                    if (key == "locked") {
+                        if (hasLocked) {
+                            throw ApiError(400, "invalid_parameter", "Duplicate field 'locked'", "locked");
+                        }
+                        bool b = false;
+                        if (field.value.get_bool().get(b) != simdjson::SUCCESS) {
+                            throw ApiError(400, "invalid_parameter", "locked must be a boolean", "locked");
+                        }
+                        hasLocked = true;
+                        locked = b;
+                    } else if (key == "session_id" || key == "id") {
+                        if ((key == "session_id" && sessionIdOpt) || (key == "id" && idOpt)) {
+                            throw ApiError(400, "invalid_parameter", "Duplicate field '" + std::string(key) + "'", std::string(key));
+                        }
+                        uint64_t sid = 0;
+                        if (field.value.is_uint64()) {
+                            if (field.value.get_uint64().get(sid) != simdjson::SUCCESS || sid == 0) {
+                                throw ApiError(400, "invalid_parameter", "session_id must be a positive integer", std::string(key));
+                            }
+                        } else if (field.value.is_int64()) {
+                            int64_t signedSid = 0;
+                            if (field.value.get_int64().get(signedSid) != simdjson::SUCCESS || signedSid <= 0) {
+                                throw ApiError(400, "invalid_parameter", "session_id must be a positive integer", std::string(key));
+                            }
+                            sid = static_cast<uint64_t>(signedSid);
+                        } else {
+                            throw ApiError(400, "invalid_parameter", "session_id must be a positive integer", std::string(key));
+                        }
+                        if (key == "session_id") sessionIdOpt = sid;
+                        else idOpt = sid;
+                    } else {
+                        throw ApiError(400, "invalid_parameter", "Unknown field: " + std::string(key), std::string(key));
+                    }
+                }
+                if (!hasLocked) {
+                    throw ApiError(400, "invalid_parameter", "Missing required boolean field 'locked'", "locked");
+                }
+                if (!sessionIdOpt && !idOpt) {
+                    throw ApiError(400, "invalid_parameter", "Missing required 'session_id' (or 'id')", "session_id");
+                }
+                if (sessionIdOpt && idOpt && *sessionIdOpt != *idOpt) {
+                    throw ApiError(400, "invalid_parameter", "Conflicting 'session_id' and 'id' values", "session_id");
+                }
+                const uint64_t targetId = sessionIdOpt ? *sessionIdOpt : *idOpt;
+                std::string state;
+                if (!service->SetSessionLock(targetId, locked, state)) {
+                    throw ApiError(404, "not_found", "Session not found or already released");
+                }
+                Json::Value out(Json::objectValue);
+                out["ok"] = true;
+                out["session_id"] = Json::UInt64(targetId);
+                out["locked"] = locked;
+                out["state"] = state;
+                reply(JsonResponse(JsonText(out)));
+            } catch (const ApiError& error) {
+                DefaultServerLog().Warn("http", std::string("POST /api/cache/lock rejected: ") + error.what());
+                reply(JsonResponse(error.ToJson(), error.httpStatus));
+            } catch (const std::exception& error) {
+                reply(JsonResponse(ApiError(400, "invalid_request", std::string(error.what()).substr(0, 512)).ToJson(), 400));
+            }
+        }, {drogon::Post});
         app.registerHandler("/api/config", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
             DefaultServerLog().Debug("http", "GET /api/config");
             Json::Value report = service->GetConfigReport();
