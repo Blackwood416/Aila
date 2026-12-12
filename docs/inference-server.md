@@ -62,7 +62,7 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--backend` | `auto`（自动识别） | 显式传 `auto` 或省略时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`diffusion_gemma_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26`（纯多模态模式可解析为具体媒体后端或 `multimodal`）；传入具体后端名时跳过自动推断 |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
 | `--llm-device-selector` | 空（继承进程环境） | 仅 LLM Worker 进程的 `ONEAPI_DEVICE_SELECTOR`（如 `level_zero:0`）；与 `--media-device-selector` 配合可在多 GPU 系统上将 LLM 与媒体模型分到不同显卡 |
-| `--media-device-selector` | 空（继承进程环境） | 仅 ASR/Align/TTS/YOLO Worker 进程的 `ONEAPI_DEVICE_SELECTOR`（如 `level_zero:1`）；为空时继承服务进程环境 |
+| `--media-device-selector` | 空（继承进程环境） | 仅 ASR/Align/TTS/YOLO Worker 进程的 `ONEAPI_DEVICE_SELECTOR`（如 `level_zero:1`）；为空时继承服务进程环境。注意：选择器只作用于 `ONEAPI_DEVICE_SELECTOR`，服务进程环境中的 `ZE_AFFINITY_MASK` 等亲和性变量仍会原样传给所有 Worker |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
 | `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |

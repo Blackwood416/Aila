@@ -61,13 +61,22 @@ namespace host = runtime;
 // P1 prefix-reuse diagnostics (AILA_SERVER_PREFIX_DIAG=1). The server runs at
 // Warning level, so the lines are emitted as warnings; they never change the
 // reuse decision itself.
+// Serializes the temporary process-environment mutations made while launching
+// worker processes (the Scoped* guards below). Recursive because the media
+// launch nests the selector guard and the DFlash2 scrub guard.
+inline std::recursive_mutex& WorkerLaunchEnvMutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 // Temporarily applies a per-role ONEAPI_DEVICE_SELECTOR while a worker
 // process is being launched. WorkerProcess / InferencePipeTransport snapshot
 // the current process environment when building the child environment, so the
 // selector only affects the child started inside this scope.
 class ScopedDeviceSelector {
 public:
-    explicit ScopedDeviceSelector(std::string_view selector) {
+    explicit ScopedDeviceSelector(std::string_view selector)
+        : lock_(WorkerLaunchEnvMutex()) {
         saved_ = ReadProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
         if (!selector.empty()) {
             SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", std::string(selector));
@@ -84,6 +93,7 @@ public:
     }
 
 private:
+    std::unique_lock<std::recursive_mutex> lock_;
     std::optional<std::string> saved_;
 };
 
@@ -96,7 +106,8 @@ private:
 // media worker process is being launched; the LLM worker is unaffected.
 class ScopedDFlash2EnvScrub {
 public:
-    ScopedDFlash2EnvScrub() {
+    ScopedDFlash2EnvScrub()
+        : lock_(WorkerLaunchEnvMutex()) {
         static constexpr std::string_view kKeys[] = {
             "AILA_DFLASH2_MODEL",
             "AILA_DFLASH2_QUANT",
@@ -120,6 +131,7 @@ public:
     }
 
 private:
+    std::unique_lock<std::recursive_mutex> lock_;
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
 
@@ -4128,6 +4140,7 @@ int RunHttpServer(const ServerOptions& options,
                         options.expectedBuildId, static_cast<int>(dgMaxSeq), DefaultServerLog());
                     {
                         ScopedDeviceSelector selectorGuard(options.llmDeviceSelector);
+                        ScopedDFlash2EnvScrub dflash2ScrubGuard;
                         loadedDiffusion->Start(mediaLogLevel);
                     }
                     const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();

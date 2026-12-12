@@ -318,9 +318,13 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
 }
 
 bool UnsetProcessEnvUtf8(std::string_view key) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
     const std::wstring wkey = Utf8ToWide(key);
     if (wkey.empty()) return false;
-    return SetEnvironmentVariableW(wkey.c_str(), nullptr) != FALSE;
+    // _wputenv_s with an empty value removes the variable from both the CRT
+    // environ block and the Win32 environment block. SetEnvironmentVariableW
+    // would only update the latter, leaving getenv() readers with a stale value.
+    return _wputenv_s(wkey.c_str(), L"") == 0;
 }
 #endif
 

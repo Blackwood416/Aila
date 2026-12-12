@@ -2643,6 +2643,8 @@
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
       cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['auto', 'qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
+      cfgInputField('restart_required', 'llm_device_selector', 'text', 'cfgLlmDeviceSelector', t('cfgLlmDeviceSelectorHint'), actRr.llm_device_selector || '', savRr.llm_device_selector || '') +
+      cfgInputField('restart_required', 'media_device_selector', 'text', 'cfgMediaDeviceSelector', t('cfgMediaDeviceSelectorHint'), actRr.media_device_selector || '', savRr.media_device_selector || '') +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
       cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? '*', savRr.cors_origin ?? '*') +
