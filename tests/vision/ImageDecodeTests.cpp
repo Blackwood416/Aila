@@ -384,6 +384,7 @@ void converts_uris_and_percent_escapes(TestResults& results) {
     AILA_EXPECT_EQ(results, uri_to_local_path("file://localhost/tmp/a%20b.png"), "/tmp/a b.png");
     // The drive letter is only recognisable after percent decoding.
     AILA_EXPECT_EQ(results, uri_to_local_path("file:///C%3A/img/a.png"), "C:/img/a.png");
+    AILA_EXPECT_EQ(results, uri_to_local_path("file://localhost/C%3A/img/a.png"), "C:/img/a.png");
     AILA_EXPECT_EQ(results, percent_decode("100%25 %41%4a"), "100% AJ");
     AILA_EXPECT_EQ(results, percent_decode("bad%zz%4"), "bad%zz%4");
 }
@@ -428,10 +429,12 @@ void decodes_files_and_file_uris(TestResults& results) {
         return out;
     }(file.generic_string());
 
+    const std::string uri_path =
+        (!escaped_path.empty() && escaped_path.front() == '/') ? escaped_path : ("/" + escaped_path);
     const std::vector<std::string> uris = {
         file.string(),
-        "file://" + escaped_path,
-        "file://localhost" + escaped_path,
+        "file://" + uri_path,
+        "file://localhost" + uri_path,
     };
     for (const std::string& uri : uris) {
         int width = 0;

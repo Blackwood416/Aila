@@ -96,9 +96,13 @@ std::string uri_to_local_path(const std::string& uri) {
         // "file://localhost/a.png" is the same file as "file:///a.png"; any
         // other authority is left as a plain path (no remote fetch support).
         if (p.rfind(localhost + "/", 0) == 0) {
-            p = p.substr(localhost.size());
+            p = percent_decode(p.substr(localhost.size() + 1));
+            if (!(p.size() >= 2 && p[1] == ':')) {
+                p = "/" + p;
+            }
+        } else {
+            p = percent_decode(p);
         }
-        p = percent_decode(p);
     } else {
         p = percent_decode(p);
     }
