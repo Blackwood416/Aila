@@ -303,8 +303,11 @@ function Assert-ServerHeaderDependencies {
         }
     }
     foreach ($target in $compileTargets) {
-        if (-not $dependencies.ContainsKey($target) -or $dependencies[$target].count -le 0 -or
-            $dependencies[$target].status -ne 'VALID') {
+        # The vendored simdjson amalgamation embeds its internal headers.
+        $allowEmptyDeps = $target -match '^CMakeFiles[/\\]AilaServerSimdjson\.dir[/\\](?:.*[/\\])?third_party[/\\]simdjson[/\\]simdjson\.cpp\.obj$'
+        if (-not $dependencies.ContainsKey($target) -or
+            $dependencies[$target].status -ne 'VALID' -or
+            ($dependencies[$target].count -le 0 -and -not $allowEmptyDeps)) {
             throw "Missing, empty or stale Ninja header dependencies for $target; see logs/server-header-dependencies.txt"
         }
     }
@@ -315,7 +318,7 @@ function Assert-ServerHeaderDependencies {
         (Get-FileSha256 $prefixPath) -ne $prefixHash) {
         throw 'The MSVC include-prefix probe fingerprint is missing or inconsistent'
     }
-    Write-Host "Verified nonempty Ninja header dependencies for $($compileTargets.Count) C++ objects"
+    Write-Host "Verified Ninja header dependency records for $($compileTargets.Count) C++ objects"
     return [ordered]@{
         format = 'msvc-showIncludes'
         prefixSha256 = $prefixHash
