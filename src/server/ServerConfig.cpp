@@ -644,8 +644,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (config.ttsMaxSeq < 32 || config.ttsMaxSeq > 262144) {
         InvalidParam("restart_required.tts_max_seq", "tts_max_seq must be in 32..262144");
     }
-    if (config.context < 32 || config.context > 262144) {
-        InvalidParam("restart_required.context", "context must be in 32..262144");
+    if (config.context < 32 || config.context > 1048576) {
+        InvalidParam("restart_required.context", "context must be in 32..1048576");
     }
     if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
         InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
@@ -659,8 +659,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidMtpMode(config.mtp)) {
         InvalidParam("restart_required.mtp", "mtp must be auto, on or off");
     }
-    if (config.mtpMaxContext < 2 || config.mtpMaxContext > 262144) {
-        InvalidParam("restart_required.mtp_max_context", "mtp_max_context must be in 2..262144");
+    if (config.mtpMaxContext < 2 || config.mtpMaxContext > 1048576) {
+        InvalidParam("restart_required.mtp_max_context", "mtp_max_context must be in 2..1048576");
     }
     if (!IsValidMemorySampleMs(config.memorySampleMs)) {
         InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
@@ -860,7 +860,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("context")) {
             target.restartRequired.context = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["context"], "restart_required.context", 32, 262144));
+                RequireUnsignedRange(rr["context"], "restart_required.context", 32, 1048576));
             if (presence) presence->context = true;
         }
         if (rr.isMember("prefill_chunk_size")) {
@@ -888,7 +888,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("mtp_max_context")) {
             target.restartRequired.mtpMaxContext = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["mtp_max_context"], "restart_required.mtp_max_context", 2, 262144));
+                RequireUnsignedRange(rr["mtp_max_context"], "restart_required.mtp_max_context", 2, 1048576));
             if (presence) presence->mtpMaxContext = true;
         }
         if (rr.isMember("warmup")) {
@@ -1336,13 +1336,13 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--no-warmup", {}, CliArgKind::None, "--no-warmup",
      "Skip worker init warmup during startup"},
     {"--context", {}, CliArgKind::Required, "--context N",
-     "Session context capacity, 32..262144 (4096)"},
+     "Session context capacity, 32..1048576 (4096)"},
     {"--prefill-chunk-size", {}, CliArgKind::Required, "--prefill-chunk-size N",
      "Prefill tokens per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)"},
     {"--mtp", "--no-mtp", CliArgKind::None, "--mtp / --no-mtp",
      "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
-     "Maximum context tracked by MTP, 2..262144 (262144)"},
+     "Maximum context tracked by MTP, 2..1048576 (262144)"},
     {"--cpu-threads", {}, CliArgKind::Required, "--cpu-threads N",
      "Qwen4Exp CPU cold-expert thread limit, 1..18 (clamp(cores/2, 1, 8))"},
     {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
@@ -1360,7 +1360,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
      "Compatible decode rows, 1..4 and <= sessions (1)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
-     "Per-request generation limit, 0/auto (= context - 1) or 1..262144 (auto)"},
+     "Per-request generation limit, 0/auto (= context - 1) or 1..1048576 (auto)"},
     {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
      "Default temperature when omitted, 0..2 (0.6)"},
     {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
@@ -1752,13 +1752,13 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.port = static_cast<uint16_t>(ParseCliUnsigned(value, 1, 65535, name));
             result.cliProvided.port = true;
         } else if (name == "--context") {
-            options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 1048576, name));
             result.cliProvided.context = true;
         } else if (name == "--prefill-chunk-size") {
             options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
             result.cliProvided.prefillChunkSize = true;
         } else if (name == "--mtp-max-context") {
-            options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
+            options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 1048576, name));
             result.cliProvided.mtpMaxContext = true;
         } else if (name == "--cpu-threads") {
             const uint64_t threads = ParseCliUnsigned(value, 1, 18, name);
@@ -2013,8 +2013,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidTemperature(options.defaultTemperature)) {
         throw std::invalid_argument("Invalid --default-temperature");
     }
-    if (options.contextTokens < 32 || options.contextTokens > 262144) {
-        throw std::invalid_argument("--context must be in 32..262144");
+    if (options.contextTokens < 32 || options.contextTokens > 1048576) {
+        throw std::invalid_argument("--context must be in 32..1048576");
     }
     if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
         throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
@@ -2029,8 +2029,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidMtpMode(options.mtp)) {
         throw std::invalid_argument("--mtp must be auto, on or off");
     }
-    if (options.mtpMaxContext < 2 || options.mtpMaxContext > 262144) {
-        throw std::invalid_argument("--mtp-max-context must be in 2..262144");
+    if (options.mtpMaxContext < 2 || options.mtpMaxContext > 1048576) {
+        throw std::invalid_argument("--mtp-max-context must be in 2..1048576");
     }
     if (!IsValidMemorySampleMs(static_cast<uint64_t>(options.memorySampleInterval.count()))) {
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
@@ -2165,7 +2165,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         uint64_t parsedCtx = 0;
         const std::string_view sv(*envMtpCtx);
         const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsedCtx);
-        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 262144) {
+        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 1048576) {
             options.mtpMaxContext = static_cast<uint32_t>(parsedCtx);
         }
     }

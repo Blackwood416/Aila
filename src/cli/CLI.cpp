@@ -96,7 +96,7 @@ bool parse_max_new_tokens_value(const std::string& raw, int& out_value) {
     if (raw.empty()) return false;
     uint64_t parsed = 0;
     const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
-    if (res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || parsed > 262144ULL) {
+    if (res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || parsed > 1048576ULL) {
         return false;
     }
     out_value = static_cast<int>(parsed);
@@ -224,7 +224,7 @@ Options:
   --sample                 Use sampling (default)
   --stream                 Force streaming output
   --no-stream              Force non-streaming output
-  --max-new-tokens <N|auto> Maximum new tokens: 0/auto (= remaining context) or 1..262144 (default: auto)
+  --max-new-tokens <N|auto> Maximum new tokens: 0/auto (= remaining context) or 1..1048576 (default: auto)
   --max-tokens <N|auto>    Alias for --max-new-tokens
   --thinking-budget <N>    Thinking token budget: -1=off, 0=no-think, >0 cap
   --snapshot-policy <P>    none or reusable_prefix (default: reusable_prefix)
@@ -285,7 +285,7 @@ Options:
 Environment Variables:
   AILA_MODEL_DIR           Default model directory
   AILA_MAX_SEQ_LEN         Default max sequence length
-  AILA_MAX_NEW_TOKENS      Default max new tokens (0/auto or 1..262144, default: auto)
+  AILA_MAX_NEW_TOKENS      Default max new tokens (0/auto or 1..1048576, default: auto)
   AILA_LOG_LEVEL           Default log level (debug/info/warning/error, default: info)
   AILA_STREAM_OUTPUT       Force stream mode (0/1)
   AILA_DECODE_CHUNK_SIZE   Default decode chunk size
@@ -310,7 +310,7 @@ Interactive Commands:
   /decode_chunk <N>        Set decode chunk size
   /stream_chunk <N>        Set stream chunk size
   /thinking_budget <N|off> Set thinking budget (-1/off disables, 0=no-think)
-  /max_new_tokens <N|auto> Set max new tokens (0/auto = remaining context, or 1..262144)
+  /max_new_tokens <N|auto> Set max new tokens (0/auto = remaining context, or 1..1048576)
   /log_level <level>       Set log level (debug/info/warning/error)
   /config                  Show current configuration
 )" << std::flush;
@@ -421,11 +421,11 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
         }
         if (arg == "--max-new-tokens" || arg == "--max-tokens") {
             if (i + 1 >= argc) {
-                std::cerr << "Error: " << arg << " requires a value (0/auto or 1..262144)" << std::endl;
+                std::cerr << "Error: " << arg << " requires a value (0/auto or 1..1048576)" << std::endl;
                 return false;
             }
             if (!parse_max_new_tokens_value(argv[++i], opts.max_new_tokens)) {
-                std::cerr << "Error: " << arg << " must be 'auto', 0, or an integer in 1..262144" << std::endl;
+                std::cerr << "Error: " << arg << " must be 'auto', 0, or an integer in 1..1048576" << std::endl;
                 return false;
             }
             continue;
@@ -435,7 +435,7 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
             const std::string flag_name = arg.substr(0, eq);
             const std::string val = arg.substr(eq + 1);
             if (!parse_max_new_tokens_value(val, opts.max_new_tokens)) {
-                std::cerr << "Error: " << flag_name << " must be 'auto', 0, or an integer in 1..262144" << std::endl;
+                std::cerr << "Error: " << flag_name << " must be 'auto', 0, or an integer in 1..1048576" << std::endl;
                 return false;
             }
             continue;
@@ -1115,7 +1115,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
         const std::string v = trim(args);
         int parsed = 0;
         if (!parse_max_new_tokens_value(v, parsed)) {
-            std::cout << "[Config] Usage: /max_new_tokens <auto|0|1..262144>" << std::endl;
+            std::cout << "[Config] Usage: /max_new_tokens <auto|0|1..1048576>" << std::endl;
             return true;
         }
         gen_config.max_new_tokens = parsed;
@@ -1126,7 +1126,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
         }
         return true;
     };
-    registry.register_command("/max_new_tokens", "Set max new tokens (0/auto or 1..262144)", set_max_new_tokens);
+    registry.register_command("/max_new_tokens", "Set max new tokens (0/auto or 1..1048576)", set_max_new_tokens);
     registry.register_command("/max_tokens", "Alias for /max_new_tokens", set_max_new_tokens);
 
     registry.register_command("/config", "Show current configuration", [&, engine](const std::string&) {
