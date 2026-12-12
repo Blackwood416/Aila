@@ -2674,13 +2674,13 @@
       cfgInputField('restart_required', 'asr_max_seq', 'int', 'cfgAsrMaxSeq', t('cfgAsrMaxSeqHint'), actRr.asr_max_seq ?? 4096, savRr.asr_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'align_max_seq', 'int', 'cfgAlignMaxSeq', t('cfgAlignMaxSeqHint'), actRr.align_max_seq ?? 4096, savRr.align_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'tts_max_seq', 'int', 'cfgTtsMaxSeq', t('cfgTtsMaxSeqHint'), actRr.tts_max_seq ?? 4096, savRr.tts_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
-      cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 262144, step: 64 }) +
+      cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 1048576, step: 64 }) +
       cfgInputField('restart_required', 'prefill_chunk_size', 'int', 'cfgPrefillChunk', t('cfgPrefillChunkHint'), actRr.prefill_chunk_size, savRr.prefill_chunk_size, { min: 1, max: 8192, step: 64 }) +
       cfgInputField('restart_required', 'sessions', 'int', 'cfgSessions', t('cfgSessionsHint'), actRr.sessions, savRr.sessions, { min: 1, max: 4, step: 1 }) +
       cfgInputField('restart_required', 'decode_batch_size', 'int', 'cfgDecodeBatch', t('cfgDecodeBatchHint'), actRr.decode_batch_size, savRr.decode_batch_size, { min: 1, max: 4, step: 1 }) +
       cfgInputField('restart_required', 'reuse_sessions', 'bool', 'cfgReuseSessions', t('cfgReuseSessionsHint'), actRr.reuse_sessions, savRr.reuse_sessions) +
       cfgInputField('restart_required', 'mtp', 'select', 'cfgMtp', t('cfgMtpHint'), actRr.mtp, savRr.mtp, { options: ['auto', 'on', 'off'] }) +
-      cfgInputField('restart_required', 'mtp_max_context', 'int', 'cfgMtpMaxContext', t('cfgMtpMaxContextHint'), actRr.mtp_max_context, savRr.mtp_max_context, { min: 2, max: 262144, step: 1024 }) +
+      cfgInputField('restart_required', 'mtp_max_context', 'int', 'cfgMtpMaxContext', t('cfgMtpMaxContextHint'), actRr.mtp_max_context, savRr.mtp_max_context, { min: 2, max: 1048576, step: 1024 }) +
       cfgInputField('restart_required', 'warmup', 'bool', 'cfgWarmup', t('cfgWarmupHint'), actRr.warmup, savRr.warmup) +
       cfgInputField('restart_required', 'memory_sample_ms', 'int', 'cfgMemorySampleMs', t('cfgMemorySampleMsHint'), actRr.memory_sample_ms, savRr.memory_sample_ms, { min: 0, max: 60000, step: 100 }) +
       cfgInputField('restart_required', 'max_device_bytes', 'int', 'cfgMaxDeviceBytes', t('cfgMaxDeviceBytesHint'), actRr.max_device_bytes, savRr.max_device_bytes, { min: 0, step: 1048576 }) +

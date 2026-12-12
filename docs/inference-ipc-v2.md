@@ -223,8 +223,8 @@ AND terminal 摘要与 final 摘要相同
 | 限制 | 首片默认 | 归还或适用边界 |
 | --- | ---: | --- |
 | Scheduler active/outstanding | 4 / 64 | 沿用现有 Scheduler；outstanding 包含 core 终态尚未被读取的流 |
-| prompt/generated/stop IDs | 4096 / 1024 / 64 | 默认每请求；协商 `extended_generation_v1` 后 generated 可至 32768；协商 `extended_context_v1` 后 prompt 可至 262144，事件总数为 generated + 1 |
-| outstanding token reservation | 32768 | prompt + maxNewTokens（协商 `extended_context_v1` 后可至 1,179,648）；IPC 镜像额度直到终态 ACK，不因 core 提前归还而放宽 |
+| prompt/generated/stop IDs | 4096 / 1024 / 64 | 默认每请求；协商 `extended_generation_v1` 后 generated 可至 32768；协商 `extended_context_v1` 后 prompt 可至 1048576，事件总数为 generated + 1 |
+| outstanding token reservation | 32768 | prompt + maxNewTokens（协商 `extended_context_v1` 后可至 8,388,608）；IPC 镜像额度直到终态 ACK，不因 core 提前归还而放宽 |
 | prefill chunk/core token ring | 512 / 128 | 沿用现有 Scheduler（协商 `extended_context_v1` 后 prefill chunk 可至 8,192） |
 | maxLoadedModels/maxSessions | 1 / 4 | 包含父句柄已关闭但仍被子对象强持有的资源 |
 | Model/Scheduler cache byte limit | 配置值，默认 0 | 只计 Session 缓存，0 表示使用数量上限；不是完整显存预算 |
@@ -232,7 +232,7 @@ AND terminal 摘要与 final 摘要相同
 | retained Request handles | 256 | 已消费终态但用户未 release 的小型快照也占此额度；避免远程 registry 无界增长 |
 | tokenWindow | 32 | 每请求最多 32 个已发送、尚未 ACK 的 token；host 预留同等容量 |
 | encoded token/terminal/final bytes | 1 KiB / 8 KiB / 8 KiB | 每帧含 prefix/header；terminal/final 各有独立预留，不抢占 token 容量 |
-| command header/attachment | 64 KiB / 16 KiB | 默认附件最多 4096 个 token（协商 `extended_context_v1` 后附件可至 1 MiB）；读取 prefix 后、分配 body 前检查 |
+| command header/attachment | 64 KiB / 16 KiB | 默认附件最多 4096 个 token（协商 `extended_context_v1` 后附件可至 4 MiB）；读取 prefix 后、分配 body 前检查 |
 | pending short RPC | 64，其中 16 个控制预留 | submit 在 accepted/rejected 后释放短 RPC 槽，最终响应由 Request entry 跟踪 |
 | ingress/transport bytes | 每端各 8 MiB | ingress 与 output 分别记账；包括已解析输入、待发帧、路由 ring、终态/响应槽及未完成写入 |
 | log queue bytes | 64 KiB | 超额丢弃并累计 droppedLogs，不能阻塞推理日志回调 |

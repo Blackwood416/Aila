@@ -589,7 +589,7 @@ void TestExtendedContextLimits() {
         wire::Command parsedV2;
         Success(wire::parse_command(frameV2, parsedV2, error), error);
         Expect(parsedV2.limits.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
-               "extended_generation_v2 did not round-trip 262144 generated token limit");
+               "extended_generation_v2 did not round-trip the extended generated token limit");
         auto submitV2 = Command(wire::Method::RequestSubmit);
         submitV2.promptIds = {5, 3};
         submitV2.generation.maxNewTokens = 65536;
