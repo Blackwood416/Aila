@@ -65,6 +65,7 @@ public:
         Session& operator=(Session&&) = delete;
 
         int CurrentLength() const { return currentLength_; }
+        uint64_t session_instance_id() const noexcept { return sessionInstanceId_; }
         int Capacity() const { return capacity_; }
         std::size_t CacheBytes() const { return cacheBytes_; }
         // Float payload reservation: persistent host mirrors plus the maximum
@@ -126,6 +127,7 @@ public:
         bool graphNeedsSyclSync_ = true;
         const void* graphLogitsPtr_ = nullptr;
         std::shared_ptr<sycl::queue> kvCopyQueue_;
+        uint64_t sessionInstanceId_ = 0;
     };
 
     Qwen35HybridBackend();
@@ -162,7 +164,9 @@ public:
     bool PrepareDecodeGraph(Context& ctx, Session& session);
     bool SupportsDecodeBatch() const noexcept;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
-                               const int* tokenIdsDevice);
+                               const int* tokenIdsDevice,
+                               const int* hostTokenIds = nullptr);
+    bool ConsumeLastBatchGraphArgmax(int expectedRows, int32_t* outTokens);
     // Legacy text ABI compatibility: retain the original multi-row layout.
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session, const int* tokenIdsDevice, int count);
     void Reset(Session& session);
@@ -293,6 +297,15 @@ private:
 
     void BuildDecoderPlan();
     bool EnsureDecodeGraph(Context& ctx, Session& session);
+    struct BatchDecodeGraph;
+    bool TryForwardBatchDecodeGraph(Context& ctx, const std::vector<Session*>& sessions,
+                                    const int* tokenIdsDevice, const int* hostTokenIds);
+    static constexpr size_t kMaxBatchDecodeGraphs = 4;
+    std::array<std::unique_ptr<BatchDecodeGraph>, kMaxBatchDecodeGraphs> batchDecodeGraphs_;
+    uint64_t batchDecodeGraphTick_ = 0;
+    uint64_t nextSessionInstanceId_ = 1;
+    std::array<int32_t, 4> lastBatchGraphArgmax_{};
+    int lastBatchGraphArgmaxRows_ = 0;
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
                         int count, bool lastTokenOnly, const int* hostTokenIds = nullptr,

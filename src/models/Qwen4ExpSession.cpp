@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "Qwen4ExpL0Decode.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
@@ -174,6 +175,7 @@ Qwen4ExpBnb4Backend::Session::~Session() {
     if (context_) {
         (void)context_->drain_noexcept();
     }
+    for (auto& p : l0_decode_plans_) p.reset();
 }
 
 bool Qwen4ExpBnb4Backend::GdnDeviceHeadReadable(
@@ -679,6 +681,8 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
         session.ple_state_.conv_state = Tensor();
         session.ple_state_.conv_head_dev = Tensor();
     }
+    for (auto& p : session.l0_decode_plans_) p.reset();
+    InvalidateBatchL0PlansForSession(session.session_instance_id_);
     session.gpu_suspended_ = true;
     ple_ticket_.valid = false;
     ple_next_ticket_.valid = false;

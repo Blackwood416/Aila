@@ -31,7 +31,22 @@ struct Qwen4ExpL0DecodePlan {
     bool tail_only = false;
     bool head_argmax_enabled = false;
     bool monolithic_enabled = false; // single-submit full_cl synchronized via L0 hardware events
+    bool cross_session_batch = false;
+    uint32_t sparse_mask = 0;
+    uint64_t lru_tick = 0;
     bool compiled = false;
+    std::array<uint64_t, 4> batch_session_ids{};
+    std::array<uint64_t, 4> batch_session_gens{};
+    std::array<int, 4> batch_session_caps{};
+    std::array<const void*, 4> batch_k_ptr0{};
+    std::array<const void*, 4> batch_v_ptr0{};
+    std::array<const void*, 4> batch_k_scale_ptr0{};
+    std::array<const void*, 4> batch_v_scale_ptr0{};
+    std::array<const void*, 4> batch_indexer_k_ptr0{};
+    std::array<const void*, 4> batch_compressed_k_ptr0{};
+    std::array<const void*, 4> batch_page_table_ptr0{};
+    std::array<const void*, 4> batch_lin_ptr0{};
+    std::array<const void*, 4> batch_ple_conv_ptr{};
 
     uint64_t resident_desc_gen = 0;
     std::array<int, kMaxLayers> full_layer_of{};

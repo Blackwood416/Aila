@@ -53,7 +53,7 @@ struct ServerOptions {
     int tuiRefreshMs = 250;
     std::string attachUrl;
     uint32_t maxSessions = 4;
-    uint32_t maxDecodeBatchSize = 1;
+    uint32_t maxDecodeBatchSize = 4;
     uint32_t contextTokens = 4096;
     uint32_t asrMaxSeq = 4096;
     uint32_t alignMaxSeq = 4096;

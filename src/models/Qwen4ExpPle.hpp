@@ -199,6 +199,11 @@ public:
         uint64_t generation = 0,
         int start_pos = 0,
         uint64_t ticket_epoch = 0);
+    PleTicket prepare_host_fixed_slot_batch(
+        Context& ctx,
+        const std::array<std::array<int, 2>, 4>& prev_tokens_per_row,
+        const int* input_ids,
+        int rows);
     void wait_prepared(Context& ctx, PleTicket& ticket);
     void wait_host_prepared(PleTicket& ticket);
 
@@ -320,6 +325,7 @@ private:
     void prefetch_gather_pages(const int64_t* ids, int num_tokens) const;
     void dequant_to_staging(const int64_t* ids, int num_tokens, int slot);
     void execute_prepare_slot(int slot, int num_tokens, const std::array<int, 2>& prev_tokens, bool skip_h2d = false);
+    void execute_prepare_slot_batch(int slot, int rows, const std::array<std::array<int, 2>, 4>& prev_tokens_per_row);
     void worker_loop();
     void wait_task(uint64_t task_id);
 
@@ -381,6 +387,8 @@ private:
         int num_tokens = 0;
         std::array<int, 2> prev_tokens_in{};
         bool skip_h2d = false;
+        bool cross_session_batch = false;
+        std::array<std::array<int, 2>, 4> batch_prev_tokens{};
     };
     std::deque<WorkerTask> task_queue_;
     std::array<uint64_t, kNumStagingSlots> slot_task_ids_{0, 0};

@@ -370,6 +370,7 @@ public:
         std::vector<int> embeddingOverridePositions_;
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
+        std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     };
 
     Qwen4ExpBnb4Backend();
@@ -406,9 +407,10 @@ public:
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
-    // Qwen4Exp has no cross-session decode batch path; the Model session
-    // backend also excludes ForwardDecodeBatch at compile time.
-    bool SupportsDecodeBatch() const noexcept { return false; }
+    bool SupportsDecodeBatch() const noexcept { return true; }
+    Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
+                               const int* tokenIdsDevice,
+                               const int* hostTokenIds = nullptr);
     Tensor& Forward(Context& ctx, Session& session,
                     const int* tokenIdsDevice, int count,
                     const ForwardOptions& options = {});
@@ -780,8 +782,16 @@ private:
     bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
+    bool BuildL0BatchDecodePlan(Context& ctx, const std::vector<Session*>& sessions,
+                                uint32_t sparse_mask, size_t slot_idx);
+    bool TryForwardL0BatchDecode(Context& ctx, const std::vector<Session*>& sessions,
+                                 const int* tokenIdsDevice, const int* hostTokenIds);
+    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
+    static constexpr size_t kMaxBatchL0Plans = 8;
+    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kMaxBatchL0Plans> l0_batch_decode_plans_;
+    uint64_t l0_batch_plan_tick_ = 0;
+    Tensor batchLogits_;
 
-    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     bool last_forward_was_l0_ = false;
     int consecutive_b1_decode_steps_ = 0;
     int last_l0_argmax_rows_ = 0;

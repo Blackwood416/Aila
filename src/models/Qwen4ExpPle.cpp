@@ -883,6 +883,29 @@ void Qwen4ExpPle::execute_prepare_slot(int slot, int num_tokens, const std::arra
     slot_h2d_events_[slot] = evt;
 }
 
+void Qwen4ExpPle::execute_prepare_slot_batch(
+    int slot, int rows, const std::array<std::array<int, 2>, 4>& prev_tokens_per_row) {
+    if (rows <= 0 || rows > 4 || !ctx_ || slot < 0 || slot >= kNumStagingSlots) return;
+    if (slot_ngram_ids_[slot].size() < static_cast<size_t>(rows * NUM_HEADS)) {
+        slot_ngram_ids_[slot].resize(static_cast<size_t>(rows * NUM_HEADS));
+    }
+    for (int r = 0; r < rows; ++r) {
+        int hist3[3] = {
+            prev_tokens_per_row[static_cast<size_t>(r)][0],
+            prev_tokens_per_row[static_cast<size_t>(r)][1],
+            slot_input_ids_[slot][static_cast<size_t>(r)]
+        };
+        compute_ngram_ids(hist3, 3, 1,
+                          layer_multipliers_.data(), ngram_heads_vocab_sizes_.data(),
+                          ngram_heads_offsets_.data(),
+                          slot_ngram_ids_[slot].data() + static_cast<size_t>(r) * NUM_HEADS,
+                          EOS_TOKEN_ID);
+    }
+    prefetch_gather_pages(slot_ngram_ids_[slot].data(), rows);
+    dequant_to_staging(slot_ngram_ids_[slot].data(), rows, slot);
+    slot_h2d_events_[slot] = sycl::event{};
+}
+
 void Qwen4ExpPle::worker_loop() {
     if (ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
         ops::cpu::PinCurrentThreadToNonWorkerCores();
@@ -898,7 +921,11 @@ void Qwen4ExpPle::worker_loop() {
         }
 
         try {
-            execute_prepare_slot(task.slot, task.num_tokens, task.prev_tokens_in, task.skip_h2d);
+            if (task.cross_session_batch) {
+                execute_prepare_slot_batch(task.slot, task.num_tokens, task.batch_prev_tokens);
+            } else {
+                execute_prepare_slot(task.slot, task.num_tokens, task.prev_tokens_in, task.skip_h2d);
+            }
         } catch (...) {
             // Guard against unhandled exception terminating the worker thread
         }
@@ -1004,6 +1031,55 @@ PleTicket Qwen4ExpPle::prepare_host_fixed_slot(
     static constexpr int kGraphStagingSlot = 0;
     return prepare_slot(ctx, state, input_ids, num_tokens, session_ptr,
                         generation, start_pos, kGraphStagingSlot, ticket_epoch, true);
+}
+
+PleTicket Qwen4ExpPle::prepare_host_fixed_slot_batch(
+    Context& ctx,
+    const std::array<std::array<int, 2>, 4>& prev_tokens_per_row,
+    const int* input_ids,
+    int rows) {
+    (void)ctx;
+    PleTicket ticket;
+    if (rows <= 0 || rows > 4 || !input_ids) return ticket;
+    if (rows > max_tokens_) throw std::invalid_argument("Qwen4ExpPle: batch prepare exceeds PLE capacity");
+    static constexpr int slot = 0;
+    uint64_t prior_slot_task = slot_task_ids_[slot];
+    if (prior_slot_task > 0) wait_task(prior_slot_task);
+    if (slot_h2d_events_[slot] != sycl::event{}) {
+        try { slot_h2d_events_[slot].wait_and_throw(); } catch (...) {}
+        slot_h2d_events_[slot] = sycl::event{};
+    }
+    if (slot_input_ids_[slot].size() < static_cast<size_t>(rows)) {
+        slot_input_ids_[slot].resize(static_cast<size_t>(rows));
+    }
+    std::memcpy(slot_input_ids_[slot].data(), input_ids, static_cast<size_t>(rows) * sizeof(int));
+    ticket.staging_slot = slot;
+    ticket.num_tokens = rows;
+    static const bool s_ple_async = aila::env::read_flag("AILA_Q4E_PLE_ASYNC", true);
+    if (s_ple_async && worker_thread_.joinable()) {
+        uint64_t tid = 0;
+        {
+            std::lock_guard<std::mutex> lock(worker_mutex_);
+            tid = ++current_task_id_;
+            WorkerTask task;
+            task.task_id = tid;
+            task.slot = slot;
+            task.num_tokens = rows;
+            task.skip_h2d = true;
+            task.cross_session_batch = true;
+            task.batch_prev_tokens = prev_tokens_per_row;
+            task_queue_.push_back(task);
+            worker_cv_.notify_one();
+        }
+        ticket.task_id = tid;
+        slot_task_ids_[slot] = tid;
+    } else {
+        execute_prepare_slot_batch(slot, rows, prev_tokens_per_row);
+        ticket.task_id = 0;
+        slot_task_ids_[slot] = 0;
+    }
+    ticket.valid = true;
+    return ticket;
 }
 
 PleTicket Qwen4ExpPle::prepare_slot(

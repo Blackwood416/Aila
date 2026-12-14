@@ -941,6 +941,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             target.restartRequired.decodeBatchSize = static_cast<uint32_t>(
                 RequireUnsignedRange(rr["decode_batch_size"], "restart_required.decode_batch_size", 1, 4));
             if (presence) presence->decodeBatchSize = true;
+        } else if (target.restartRequired.decodeBatchSize > target.restartRequired.sessions) {
+            target.restartRequired.decodeBatchSize = target.restartRequired.sessions;
         }
         if (rr.isMember("reuse_sessions")) {
             target.restartRequired.reuseSessions = RequireBool(rr["reuse_sessions"], "restart_required.reuse_sessions");
@@ -1435,7 +1437,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
      "Concurrent request slots, 1..4 (4)"},
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
-     "Compatible decode rows, 1..4 and <= sessions (1)"},
+     "Compatible decode rows, 1..4 and <= sessions (4)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
      "Per-request generation limit, 0/auto (= context - 1) or 1..1048576 (auto)"},
     {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
@@ -2131,6 +2133,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.maxSessions < 1 || options.maxSessions > 4) {
         throw std::invalid_argument("--sessions must be in 1..4");
     }
+    if (!cliProvided.decodeBatchSize && !filePresence.decodeBatchSize &&
+        options.maxDecodeBatchSize > options.maxSessions) {
+        options.maxDecodeBatchSize = options.maxSessions;
+    }
     if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 4 ||
         options.maxDecodeBatchSize > options.maxSessions) {
         throw std::invalid_argument("--decode-batch-size must be in 1..4 and <= --sessions");
@@ -2260,6 +2266,28 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (options.kvType == "int8" && options.backend != "qwen4exp_nf4") {
         throw std::invalid_argument("--kv-type int8 is only supported by qwen4exp_nf4");
+    }
+    // Under multi-session concurrency on 16GB A770, keeping full >=16K QSA KV caches
+    // GPU-resident across 2..4 sessions (~488 MB/session) exhausts DXGI headroom and
+    // triggers WDDM paging. Auto-enable QSA KV streaming (~165 MB/session) unless
+    // explicitly configured by the user.
+    if (options.backend == "qwen4exp_nf4" && options.maxSessions > 1 && options.contextTokens >= 16384) {
+        const bool hasKvStream = (options.env.find("AILA_Q4E_KV_STREAM") != options.env.end()) ||
+                                 ReadProcessEnvUtf8("AILA_Q4E_KV_STREAM").has_value();
+        if (!hasKvStream) {
+            _putenv_s("AILA_Q4E_KV_STREAM", "1");
+            const bool hasResident = (options.env.find("AILA_Q4E_KV_RESIDENT_TOKENS") != options.env.end()) ||
+                                     ReadProcessEnvUtf8("AILA_Q4E_KV_RESIDENT_TOKENS").has_value();
+            if (!hasResident) {
+                _putenv_s("AILA_Q4E_KV_RESIDENT_TOKENS", "8208");
+            }
+            DefaultServerLog().Info(
+                "server",
+                "[Q4E Concurrency] Auto-enabled QSA KV streaming (resident=8208 tokens) for sessions=" +
+                    std::to_string(options.maxSessions) + " context=" +
+                    std::to_string(options.contextTokens) +
+                    " (override with AILA_Q4E_KV_STREAM=0)");
+        }
     }
 
     if (options.mtp == "on") {

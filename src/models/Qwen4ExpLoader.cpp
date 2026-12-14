@@ -55,7 +55,8 @@ Qwen4ExpBnb4Backend::Qwen4ExpBnb4Backend()
 
 Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
     if (context_) (void)context_->drain_noexcept();
-    for (auto& p : l0_decode_plans_) p.reset();
+    for (auto& p : l0_batch_decode_plans_) p.reset();
+    defaultSession_.reset();
     if (context_ && xmx_scratch_.impl) ops::moe_expert_xmx_scratch_destroy(*context_, xmx_scratch_);
     if (context_) {
         for (int b = 0; b < 2; ++b) {
@@ -1454,7 +1455,10 @@ void Qwen4ExpBnb4Backend::TrimDecodeRuntimeBuffers(Context& ctx) {
         dxgi_before = aila::QueryDxgiLocalVram();
         const uint64_t trigger_bytes =
             static_cast<uint64_t>(std::max(128, aila::env::read_int("AILA_Q4E_DECODE_TRIM_TRIGGER_MB", 2048))) << 20;
-        if (!dxgi_before.valid || dxgi_before.availableBytes >= trigger_bytes) return;
+        const uint64_t eff_trigger = (runtime_seq_capacity_ <= 1024)
+            ? std::min<uint64_t>(trigger_bytes, 512ull << 20)
+            : trigger_bytes;
+        if (!dxgi_before.valid || dxgi_before.availableBytes >= eff_trigger) return;
         trim_cap = 64;
         trim_reason = "dxgi_low_headroom";
     }

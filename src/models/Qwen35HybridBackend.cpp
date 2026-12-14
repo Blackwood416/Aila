@@ -485,6 +485,7 @@ Qwen35HybridBackend::~Qwen35HybridBackend() {
     if (kv_copy_queue_) {
         try { kv_copy_queue_->wait_and_throw(); } catch (...) {}
     }
+    for (auto& bg : batchDecodeGraphs_) bg.reset();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
@@ -588,6 +589,7 @@ Qwen35HybridBackend::CreateSessionImpl(
     // queued initialization writes if a later allocation fails.
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, boundedSnapshots, maxSnapshots));
+    session->sessionInstanceId_ = nextSessionInstanceId_++;
     session->kvCopyQueue_ = kv_copy_queue_;
     session->layerCaches_.resize(layers_.size());
     const auto kvType = quantizedKv
@@ -889,6 +891,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
 
     if (context_) context_->synchronize();
+    for (auto& bg : batchDecodeGraphs_) bg.reset();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
@@ -2942,8 +2945,581 @@ bool Qwen35HybridBackend::SupportsDecodeBatch() const noexcept {
     return aila::models::HybridDecodeBatchExecutor::Supported(*this);
 }
 
+struct Qwen35HybridBackend::BatchDecodeGraph {
+    struct alignas(64) HostBlock {
+        aurex::GraphControl ctrl[4]{};
+        alignas(64) int32_t conv_heads[4]{};
+        alignas(64) aurex::ArgmaxMarginResult argmax_out[4]{};
+    };
+
+    int rows = 0;
+    uint64_t lru_tick = 0;
+    const void* logits_ptr = nullptr;
+    std::array<uint64_t, 4> session_ids{};
+    std::array<const void*, 4> k_ptr0{};
+    std::array<const void*, 4> lin_ptr0{};
+    std::shared_ptr<aurex::Context> aurex_ctx;
+    std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> workspace;
+    std::unique_ptr<aurex::ExecutableGraph> graph;
+#if defined(AILA_HAS_LEVEL_ZERO)
+    ze_command_list_handle_t ctrl_cl = nullptr;
+#endif
+    aurex::GraphControl* d_ctrl = nullptr;
+    int32_t* d_conv_heads = nullptr;
+    bf16* d_hidden = nullptr;
+    HostBlock* host_block = nullptr;
+    bf16* host_hidden = nullptr;
+
+    ~BatchDecodeGraph() noexcept {
+        if (aurex_ctx) {
+            try { aurex_ctx->sync_compute(); } catch (...) {}
+        }
+#if defined(AILA_HAS_LEVEL_ZERO)
+        if (ctrl_cl) {
+            (void)zeCommandListDestroy(ctrl_cl);
+            ctrl_cl = nullptr;
+        }
+#endif
+        graph.reset();
+        workspace.reset();
+        aurex_ctx.reset();
+    }
+};
+
+bool Qwen35HybridBackend::ConsumeLastBatchGraphArgmax(int expectedRows, int32_t* outTokens) {
+    if (lastBatchGraphArgmaxRows_ == expectedRows && expectedRows >= 1 && expectedRows <= 4) {
+        for (int r = 0; r < expectedRows; ++r) {
+            if (outTokens) outTokens[r] = lastBatchGraphArgmax_[static_cast<size_t>(r)];
+        }
+        lastBatchGraphArgmaxRows_ = 0;
+        return true;
+    }
+    return false;
+}
+
+bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
+    Context& ctx, const std::vector<Session*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds) {
+#if !defined(AILA_HAS_LEVEL_ZERO)
+    (void)ctx; (void)sessions; (void)tokenIdsDevice; (void)hostTokenIds;
+    return false;
+#else
+    const int count = static_cast<int>(sessions.size());
+    if (count < 2 || count > 4) return false;
+    static const bool s_q35_batch_graph = aila::env::read_flag("AILA_Q35_BATCH_DECODE_GRAPH", true);
+    if (!s_q35_batch_graph || kv_offload_enabled_ || !embed_host_.valid() || !decoderPlan_) return false;
+    if (linear_head_dim_ != 128 || cfg_.linear_value_head_dim != 128 || linear_conv_kernel_dim_ != 4) return false;
+
+    for (int r = 0; r < count; ++r) {
+        const auto* s = sessions[static_cast<size_t>(r)];
+        if (!s || !CanUseDecodeGraph(*s)) return false;
+        if (s->embeddingOverrideHiddenSize_ == hidden_size_ && !s->embeddingOverridePositions_.empty()) {
+            for (int pos : s->embeddingOverridePositions_) {
+                if (pos == s->currentLength_) return false;
+            }
+        }
+        if (s->currentLength_ >= s->Capacity()) return false;
+    }
+
+    auto aurex_ctx = ctx.aurex_shared();
+    if (!aurex_ctx || !aurex_ctx->ze_compute_queue() || !aurex_ctx->ze_context() || !aurex_ctx->ze_device()) {
+        return false;
+    }
+
+    if (!batchLogits_.valid()) {
+        batchLogits_ = Tensor::allocate(ctx, {4, static_cast<int64_t>(cfg_.vocab_size)});
+    }
+
+    int first_lin_cache = -1;
+    int first_full_cache = -1;
+    for (const auto& plan : decoderPlan_->layers) {
+        if (plan.kind == LayerKind::DeltaNet && first_lin_cache < 0) first_lin_cache = plan.cacheIndex;
+        if (plan.kind == LayerKind::FullAttention && first_full_cache < 0) first_full_cache = plan.cacheIndex;
+    }
+
+    size_t matched_idx = kMaxBatchDecodeGraphs;
+    size_t evict_idx = 0;
+    uint64_t oldest_tick = UINT64_MAX;
+    for (size_t i = 0; i < kMaxBatchDecodeGraphs; ++i) {
+        const auto& g = batchDecodeGraphs_[i];
+        if (!g) {
+            if (oldest_tick != 0) {
+                oldest_tick = 0;
+                evict_idx = i;
+            }
+            continue;
+        }
+        if (g->lru_tick < oldest_tick) {
+            oldest_tick = g->lru_tick;
+            evict_idx = i;
+        }
+        if (g->rows != count || g->aurex_ctx.get() != aurex_ctx.get() ||
+            g->logits_ptr != batchLogits_.data() || !g->graph || !g->ctrl_cl) {
+            continue;
+        }
+        bool match = true;
+        for (int r = 0; r < count; ++r) {
+            const auto& s = *sessions[static_cast<size_t>(r)];
+            if (g->session_ids[static_cast<size_t>(r)] != s.session_instance_id()) {
+                match = false;
+                break;
+            }
+            if (first_lin_cache >= 0 &&
+                g->lin_ptr0[static_cast<size_t>(r)] != s.layerCaches_[static_cast<size_t>(first_lin_cache)].linear_state.data()) {
+                match = false;
+                break;
+            }
+            if (first_full_cache >= 0 &&
+                g->k_ptr0[static_cast<size_t>(r)] != s.layerCaches_[static_cast<size_t>(first_full_cache)].k.data()) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            matched_idx = i;
+            break;
+        }
+    }
+
+    if (matched_idx == kMaxBatchDecodeGraphs) {
+        try {
+            batchDecodeGraphs_[evict_idx].reset();
+            auto bg = std::make_unique<BatchDecodeGraph>();
+            bg->rows = count;
+            bg->aurex_ctx = aurex_ctx;
+            bg->logits_ptr = batchLogits_.data();
+            for (int r = 0; r < count; ++r) {
+                const auto& s = *sessions[static_cast<size_t>(r)];
+                bg->session_ids[static_cast<size_t>(r)] = s.session_instance_id();
+                if (first_lin_cache >= 0) {
+                    bg->lin_ptr0[static_cast<size_t>(r)] = s.layerCaches_[static_cast<size_t>(first_lin_cache)].linear_state.data();
+                }
+                if (first_full_cache >= 0) {
+                    bg->k_ptr0[static_cast<size_t>(r)] = s.layerCaches_[static_cast<size_t>(first_full_cache)].k.data();
+                }
+            }
+
+            const int H = hidden_size_;
+            const size_t max_dim = static_cast<size_t>(std::max({
+                H, linear_all_dim_, full_fused_qkv_dim_, full_q_dim_, 2 * ff_dim_}));
+            const size_t est_bytes = std::max<size_t>(
+                size_t(8) << 20,
+                static_cast<size_t>(count) * max_dim * sizeof(bf16) * 24u + (size_t(2) << 20));
+            const size_t header_bytes = (sizeof(BatchDecodeGraph::HostBlock) + 63u) & ~size_t(63u);
+            const size_t hidden_bytes = static_cast<size_t>(count) * static_cast<size_t>(H) * sizeof(bf16);
+            const size_t host_bytes = header_bytes + hidden_bytes;
+
+            std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> ws_slot;
+            auto ws = aila::aurex_bridge::DecodeGraphWorkspace::Acquire(
+                ctx, ws_slot, aurex_ctx, est_bytes, host_bytes);
+            auto* arena = ws->arena.get();
+
+            auto* d_ctrl = static_cast<aurex::GraphControl*>(
+                arena->allocate(static_cast<size_t>(count) * sizeof(aurex::GraphControl), 64));
+            auto* d_conv_heads = static_cast<int32_t*>(
+                arena->allocate(static_cast<size_t>(count) * sizeof(int32_t), 64));
+            auto* d_hidden = static_cast<bf16*>(arena->allocate(hidden_bytes, 64));
+            auto* d_argmax_scratch = static_cast<int32_t*>(
+                arena->allocate(static_cast<size_t>(count) * 320u * sizeof(int32_t), 64));
+            auto* d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
+                arena->allocate(static_cast<size_t>(count) * sizeof(aurex::ArgmaxMarginResult), 64));
+
+            auto* host_block = ws->host_block->as<BatchDecodeGraph::HostBlock>();
+            new (host_block) BatchDecodeGraph::HostBlock{};
+            auto* host_hidden = reinterpret_cast<bf16*>(
+                reinterpret_cast<uint8_t*>(host_block) + header_bytes);
+
+            aurex::GraphBuilder gb(*aurex_ctx, *arena);
+            const bool use_jm = use_decode_jm_custom_path(1);
+            int full_rotary_dim = std::max(2, (int)std::floor(full_head_dim_ * cfg_.rope.partial_rotary_factor));
+            full_rotary_dim = std::min(full_head_dim_, full_rotary_dim);
+            if (full_rotary_dim & 1) --full_rotary_dim;
+            if (full_rotary_dim <= 0) full_rotary_dim = std::min(2, full_head_dim_);
+
+            auto bf16_gemv_weight_ptr = [&](const Projection& proj, const Tensor* jm_weight) -> void* {
+                if (use_jm && jm_weight && jm_weight->valid()) {
+                    return const_cast<void*>(jm_weight->data());
+                }
+                const Linear* lin = proj.AsBf16();
+                if (lin->gemv_weight().valid()) {
+                    return const_cast<void*>(lin->gemv_weight().data());
+                }
+                return const_cast<void*>(lin->weight()->data());
+            };
+
+            auto record_proj = [&](const Projection& proj, const Tensor* jm_weight, aurex::TensorId x) -> aurex::TensorId {
+                if (proj.IsBf16()) {
+                    auto tW = gb.bind_external(aurex::TensorView::make_2d(
+                        bf16_gemv_weight_ptr(proj, jm_weight),
+                        proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16, aurex::BLayout::ColMajorNT));
+                    return gb.gemv_bf16(tW, x);
+                }
+                const Bnb4BitLinear* nf4 = proj.AsNf4();
+                const int bs = nf4->blocksize();
+                auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                    proj.OutFeatures(), proj.InFeatures() / 2, aurex::DType::U8));
+                auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4->active_absmax_data()),
+                    proj.OutFeatures(), proj.InFeatures() / bs,
+                    nf4->has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32));
+                aurex::TensorId tQmap{};
+                if (!nf4->is_standard_nf4_qmap()) {
+                    tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                        const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                }
+                return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
+            };
+
+            auto tInitNorm = gb.bind_external(
+                aurex::TensorView::make_1d(decoderPlan_->initialNormWeight->data(), H, aurex::DType::BF16));
+            auto tHidden = gb.bind_external(
+                aurex::TensorView::make_2d(d_hidden, count, H, aurex::DType::BF16));
+            auto tNormed = gb.rmsnorm_bf16(tHidden, tInitNorm, cfg_.rms_norm_eps);
+
+            const float gdn_scale = 1.0f / std::sqrt(static_cast<float>(linear_head_dim_));
+            const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(full_head_dim_));
+            aurex::Context* actx_raw = aurex_ctx.get();
+
+            for (const auto& plan : decoderPlan_->layers) {
+                auto& layer = *plan.layer;
+                auto tPostAttnNorm = gb.bind_external(aurex::TensorView::make_1d(
+                    layer.post_attn_ln_weight->data(), H, aurex::DType::BF16));
+                auto tPostMlpNorm = gb.bind_external(aurex::TensorView::make_1d(
+                    plan.postMlpNormWeight->data(), H, aurex::DType::BF16));
+
+                aurex::TensorId tMixerOut;
+                if (plan.kind == LayerKind::DeltaNet) {
+                    auto tLinAll = record_proj(layer.linear_all_proj, layer.linear_all_weight_jm, tNormed);
+                    auto tLinOut = gb.alloc_virtual_2d(count, linear_kv_dim_, aurex::DType::BF16);
+
+                    std::array<float*, 4> r_state{};
+                    std::array<float*, 4> r_conv{};
+                    for (int r = 0; r < count; ++r) {
+                        auto& rc = sessions[static_cast<size_t>(r)]->layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                        r_state[static_cast<size_t>(r)] = rc.linear_state.data_as<float>();
+                        r_conv[static_cast<size_t>(r)] = rc.linear_conv_state.data_as<float>();
+                    }
+                    const bf16* conv_w_ptr = layer.linear_conv1d_weight->data_as<bf16>();
+                    const float* norm_w_ptr = layer.linear_norm_weight->data_as<float>();
+                    const float* a_log_ptr = layer.linear_A_log->data_as<float>();
+                    const bf16* dt_bias_ptr = layer.linear_dt_bias->data_as<bf16>();
+                    const int l_all_dim = linear_all_dim_;
+                    const int l_kv_dim = linear_kv_dim_;
+                    const int l_qh = linear_q_heads_;
+                    const int l_vh = linear_kv_heads_;
+                    const float eps = cfg_.rms_norm_eps;
+
+                    gb.custom_l0_node(
+                        {tLinAll}, {tLinOut},
+                        [actx_raw, count, l_all_dim, l_kv_dim, l_qh, l_vh, eps, gdn_scale,
+                         conv_w_ptr, norm_w_ptr, a_log_ptr, dt_bias_ptr, r_state, r_conv, d_conv_heads](
+                            ze_command_list_handle_t cl,
+                            const std::vector<void*>& ins,
+                            const std::vector<void*>& outs) {
+                            const auto* lin_all_base = static_cast<const bf16*>(ins[0]);
+                            auto* lin_out_base = static_cast<bf16*>(outs[0]);
+                            for (int r = 0; r < count; ++r) {
+                                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                                    *actx_raw, cl,
+                                    lin_all_base + static_cast<size_t>(r) * l_all_dim,
+                                    conv_w_ptr, norm_w_ptr, a_log_ptr, dt_bias_ptr,
+                                    r_state[static_cast<size_t>(r)],
+                                    r_conv[static_cast<size_t>(r)],
+                                    lin_out_base + static_cast<size_t>(r) * l_kv_dim,
+                                    0, &d_conv_heads[r],
+                                    l_qh, l_vh, eps, gdn_scale,
+                                    /*sigmoid_gate=*/false, /*commit_history=*/false);
+                            }
+                            if (zeCommandListAppendBarrier(cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                                throw std::runtime_error("Q35 BatchDecodeGraph: GDN barrier failed");
+                            }
+                            for (int r = 0; r < count; ++r) {
+                                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                                    *actx_raw, cl,
+                                    lin_all_base + static_cast<size_t>(r) * l_all_dim,
+                                    r_conv[static_cast<size_t>(r)],
+                                    0, &d_conv_heads[r],
+                                    l_qh, l_vh, /*steps=*/1);
+                            }
+                        },
+                        "q35_batch_gdn");
+                    tMixerOut = record_proj(layer.linear_o_proj, layer.linear_o_weight_jm, tLinOut);
+                } else {
+                    auto tFullQkv = record_proj(layer.qkv_proj, layer.qkv_weight_jm, tNormed);
+                    auto tQ = gb.alloc_virtual_2d(count, full_q_dim_, aurex::DType::BF16);
+                    auto tGate = gb.alloc_virtual_2d(count, full_q_dim_, aurex::DType::BF16);
+                    auto tAttn = gb.alloc_virtual_2d(count, full_q_dim_, aurex::DType::BF16);
+
+                    std::array<void*, 4> r_k{}, r_v{};
+                    std::array<int, 4> r_cap{};
+                    for (int r = 0; r < count; ++r) {
+                        auto& s = *sessions[static_cast<size_t>(r)];
+                        auto& rc = s.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                        r_k[static_cast<size_t>(r)] = rc.k.data();
+                        r_v[static_cast<size_t>(r)] = rc.v.data();
+                        r_cap[static_cast<size_t>(r)] = s.Capacity();
+                    }
+                    const auto q_norm_v = aurex::TensorView::make_1d(
+                        layer.q_norm_weight->data(), full_head_dim_, aurex::DType::BF16);
+                    const auto k_norm_v = aurex::TensorView::make_1d(
+                        layer.k_norm_weight->data(), full_head_dim_, aurex::DType::BF16);
+                    const int fqkv_dim = full_fused_qkv_dim_;
+                    const int fq_dim = full_q_dim_;
+                    const int fq_heads = full_q_heads_;
+                    const int fkv_heads = full_kv_heads_;
+                    const int fhead_dim = full_head_dim_;
+                    const float rope_theta = cfg_.rope.rope_theta;
+                    const float eps = cfg_.rms_norm_eps;
+
+                    gb.custom_l0_node(
+                        {tFullQkv}, {tQ, tGate, tAttn},
+                        [actx_raw, count, fqkv_dim, fq_dim, fq_heads, fkv_heads, fhead_dim,
+                         full_rotary_dim, rope_theta, eps, sdpa_scale,
+                         q_norm_v, k_norm_v, r_k, r_v, r_cap, d_ctrl](
+                            ze_command_list_handle_t cl,
+                            const std::vector<void*>& ins,
+                            const std::vector<void*>& outs) {
+                            const auto* fqkv_base = static_cast<const bf16*>(ins[0]);
+                            auto* q_base = static_cast<bf16*>(outs[0]);
+                            auto* gate_base = static_cast<bf16*>(outs[1]);
+                            auto* attn_base = static_cast<bf16*>(outs[2]);
+                            for (int r = 0; r < count; ++r) {
+                                const auto fqkv_v = aurex::TensorView::make_2d(
+                                    const_cast<bf16*>(fqkv_base + static_cast<size_t>(r) * fqkv_dim),
+                                    1, fqkv_dim, aurex::DType::BF16);
+                                const auto kc_v = aurex::TensorView::make_3d(
+                                    r_k[static_cast<size_t>(r)], fkv_heads, r_cap[static_cast<size_t>(r)],
+                                    fhead_dim, aurex::DType::BF16);
+                                const auto vc_v = aurex::TensorView::make_3d(
+                                    r_v[static_cast<size_t>(r)], fkv_heads, r_cap[static_cast<size_t>(r)],
+                                    fhead_dim, aurex::DType::BF16);
+                                const auto q_v = aurex::TensorView::make_2d(
+                                    q_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
+                                const auto g_v = aurex::TensorView::make_2d(
+                                    gate_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
+                                aurex::detail::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+                                    *actx_raw, cl, fqkv_v, q_norm_v, k_norm_v, kc_v, vc_v, q_v, g_v,
+                                    &d_ctrl[r], fq_heads, fkv_heads, fhead_dim, full_rotary_dim, rope_theta, eps);
+                            }
+                            if (zeCommandListAppendBarrier(cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                                throw std::runtime_error("Q35 BatchDecodeGraph: QGKV barrier failed");
+                            }
+                            for (int r = 0; r < count; ++r) {
+                                const auto kc_v = aurex::TensorView::make_3d(
+                                    r_k[static_cast<size_t>(r)], fkv_heads, r_cap[static_cast<size_t>(r)],
+                                    fhead_dim, aurex::DType::BF16);
+                                const auto vc_v = aurex::TensorView::make_3d(
+                                    r_v[static_cast<size_t>(r)], fkv_heads, r_cap[static_cast<size_t>(r)],
+                                    fhead_dim, aurex::DType::BF16);
+                                const auto q_v = aurex::TensorView::make_2d(
+                                    q_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
+                                const auto a_v = aurex::TensorView::make_2d(
+                                    attn_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
+                                aurex::detail::append_sdpa_decode_bf16_ctrl_l0(
+                                    *actx_raw, cl, q_v, kc_v, vc_v, a_v,
+                                    &d_ctrl[r], fq_heads, fkv_heads, r_cap[static_cast<size_t>(r)], sdpa_scale);
+                            }
+                        },
+                        "q35_batch_full_attn");
+                    auto tGated = gb.sigmoid_mul_bf16(tAttn, tGate, tAttn);
+                    tMixerOut = record_proj(layer.o_proj, layer.o_weight_jm, tGated);
+                }
+
+                tNormed = gb.fused_add_rmsnorm_bf16(
+                    tHidden, tMixerOut, tPostAttnNorm, cfg_.rms_norm_eps, tHidden);
+
+                aurex::TensorId tAct;
+                if (layer.gate_up_proj.IsNf4()) {
+                    const Bnb4BitLinear* nf4 = layer.gate_up_proj.AsNf4();
+                    const int bs = nf4->blocksize();
+                    auto tWp = gb.bind_external(aurex::TensorView::make_2d(
+                        const_cast<void*>(nf4->packed_weight_tensor()->data()),
+                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / 2,
+                        aurex::DType::U8));
+                    auto tAbs = gb.bind_external(aurex::TensorView::make_2d(
+                        const_cast<void*>(nf4->active_absmax_data()),
+                        layer.gate_up_proj.OutFeatures(), layer.gate_up_proj.InFeatures() / bs,
+                        nf4->has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32));
+                    aurex::TensorId tQmap{};
+                    if (!nf4->is_standard_nf4_qmap()) {
+                        tQmap = gb.bind_external(aurex::TensorView::make_1d(
+                            const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
+                    }
+                    tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+                } else {
+                    auto tGu = record_proj(layer.gate_up_proj, layer.gate_up_weight_jm, tNormed);
+                    tAct = gb.fused_gate_up_swiglu_bf16(tGu);
+                }
+                auto tMlpOut = record_proj(layer.down_proj, layer.down_weight_jm, tAct);
+                tNormed = gb.fused_add_rmsnorm_bf16(
+                    tHidden, tMlpOut, tPostMlpNorm, cfg_.rms_norm_eps, tHidden);
+            }
+
+            auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
+                batchLogits_.data(), count, cfg_.vocab_size, aurex::DType::BF16));
+            if (lm_head_q8_enabled_) {
+                auto tLmQ8 = gb.bind_external(aurex::TensorView::make_2d(
+                    lm_head_q8_weight_.data(), cfg_.vocab_size, H, aurex::DType::I8));
+                auto tLmScales = gb.bind_external(aurex::TensorView::make_2d(
+                    lm_head_q8_scale_.data(), cfg_.vocab_size, H / 64, aurex::DType::F32));
+                gb.gemv_w8a16_bf16(tLmQ8, tLmScales, tNormed, 64, {}, {}, tLogits);
+            } else {
+                void* lm_w_ptr = lm_head_.gemv_weight().valid()
+                    ? const_cast<void*>(lm_head_.gemv_weight().data())
+                    : const_cast<void*>(lm_head_.weight()->data());
+                auto tLmW = gb.bind_external(aurex::TensorView::make_2d(
+                    lm_w_ptr, cfg_.vocab_size, H, aurex::DType::BF16, aurex::BLayout::ColMajorNT));
+                gb.gemv_bf16(tLmW, tNormed, tLogits);
+            }
+
+            const int vocab_sz = cfg_.vocab_size;
+            auto* h_argmax_out = host_block->argmax_out;
+            gb.custom_l0_node(
+                {tLogits}, {},
+                [actx_raw, count, vocab_sz, d_argmax_scratch, d_argmax_out, h_argmax_out](
+                    ze_command_list_handle_t cl,
+                    const std::vector<void*>& ins,
+                    const std::vector<void*>&) {
+                    aurex::detail::append_argmax_margin_rows_bf16_l0(
+                        *actx_raw, cl,
+                        static_cast<const bf16*>(ins[0]),
+                        d_argmax_scratch, d_argmax_out, h_argmax_out,
+                        count, vocab_sz);
+                },
+                "q35_batch_argmax");
+
+            auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+
+            ze_command_list_desc_t cl_desc{
+                ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, aurex_ctx->compute_ordinal(), 0};
+            if (zeCommandListCreate(aurex_ctx->ze_context(), aurex_ctx->ze_device(),
+                                    &cl_desc, &bg->ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("Q35 BatchDecodeGraph: zeCommandListCreate(ctrl) failed");
+            }
+            if (zeCommandListAppendMemoryCopy(bg->ctrl_cl, d_ctrl, host_block->ctrl,
+                                              static_cast<size_t>(count) * sizeof(aurex::GraphControl),
+                                              nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(bg->ctrl_cl, d_conv_heads, host_block->conv_heads,
+                                              static_cast<size_t>(count) * sizeof(int32_t),
+                                              nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(bg->ctrl_cl, d_hidden, host_hidden,
+                                              hidden_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendBarrier(bg->ctrl_cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListClose(bg->ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("Q35 BatchDecodeGraph: ctrl_cl record failed");
+            }
+
+            const auto& st = exec.stats();
+            AILA_LOG_INFO("[Qwen3.5] Compiled cross-session L0 decode batch graph rows=%d (%s%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
+                          count, is_nf4_ ? "nf4" : "bf16", lm_head_q8_enabled_ ? "+q8head" : "",
+                          st.recorded_ops, st.lowered_kernels,
+                          st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
+
+            bg->workspace = std::move(ws);
+            bg->graph = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+            bg->d_ctrl = d_ctrl;
+            bg->d_conv_heads = d_conv_heads;
+            bg->d_hidden = d_hidden;
+            bg->host_block = host_block;
+            bg->host_hidden = host_hidden;
+            bg->lru_tick = ++batchDecodeGraphTick_;
+            batchDecodeGraphs_[evict_idx] = std::move(bg);
+            matched_idx = evict_idx;
+        } catch (const std::exception& e) {
+            AILA_LOG_WARN("[Qwen3.5] Cross-session L0 decode batch graph build failed (falling back to SYCL): %s", e.what());
+            return false;
+        }
+    }
+
+    auto& bg = *batchDecodeGraphs_[matched_idx];
+    bg.lru_tick = ++batchDecodeGraphTick_;
+
+    std::array<int, 4> tokenIds{};
+    bool drained_sycl = false;
+    if (hostTokenIds != nullptr) {
+        for (int r = 0; r < count; ++r) tokenIds[static_cast<size_t>(r)] = hostTokenIds[r];
+    } else {
+        ctx.memcpy_d2h(tokenIds.data(), tokenIdsDevice, static_cast<size_t>(count) * sizeof(int));
+        drained_sycl = true;
+    }
+
+    bool anyNeedsSync = false;
+    for (int r = 0; r < count; ++r) {
+        if (sessions[static_cast<size_t>(r)]->graphNeedsSyclSync_) anyNeedsSync = true;
+    }
+    if (anyNeedsSync && !drained_sycl) {
+        ctx.synchronize();
+    }
+
+    const int64_t vocab_rows = embed_host_.shape[0];
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+    for (int r = 0; r < count; ++r) {
+        const int tid = tokenIds[static_cast<size_t>(r)];
+        if (tid < 0 || tid >= vocab_rows) {
+            throw std::runtime_error("Qwen35HybridBackend: batch token id outside host embedding table");
+        }
+        std::memcpy(bg.host_hidden + static_cast<size_t>(r) * hidden_size_,
+                    embed_host_.ptr + static_cast<size_t>(tid) * row_bytes, row_bytes);
+        auto& s = *sessions[static_cast<size_t>(r)];
+        bg.host_block->ctrl[r] = aurex::GraphControl{};
+        bg.host_block->ctrl[r].step = s.currentLength_;
+        bg.host_block->ctrl[r].seq_len = s.currentLength_ + 1;
+        int conv_head = 0;
+        if (first_lin_cache >= 0) {
+            conv_head = s.layerCaches_[static_cast<size_t>(first_lin_cache)].linear_conv_head;
+        }
+        bg.host_block->ctrl[r].slots[0] = conv_head;
+        bg.host_block->conv_heads[r] = conv_head;
+    }
+
+    ze_command_list_handle_t cls[2] = { bg.ctrl_cl, bg.graph->native_command_list() };
+    if (zeCommandQueueExecuteCommandLists(bg.aurex_ctx->ze_compute_queue(), 2, cls, nullptr) != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error("Qwen35HybridBackend: L0 batch decode execute failed");
+    }
+    bg.aurex_ctx->sync_compute();
+
+    bool argmax_ok = true;
+    for (int r = 0; r < count; ++r) {
+        const auto& ar = bg.host_block->argmax_out[r];
+        if (ar.nonfinite || ar.index < 0 || ar.index >= cfg_.vocab_size) {
+            argmax_ok = false;
+            break;
+        }
+        lastBatchGraphArgmax_[static_cast<size_t>(r)] = ar.index;
+    }
+    lastBatchGraphArgmaxRows_ = argmax_ok ? count : 0;
+
+    ctx.clear_precomputed_argmax();
+    ctx.clear_cached_device_token();
+    for (int r = 0; r < count; ++r) {
+        auto& s = *sessions[static_cast<size_t>(r)];
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind == LayerKind::DeltaNet) {
+                auto& cache = s.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+                cache.linear_conv_head = (cache.linear_conv_head + 1) % (linear_conv_kernel_dim_ - 1);
+                cache.device_state_dirty = true;
+            }
+        }
+        s.graphNeedsSyclSync_ = false;
+        CaptureSnapshot(ctx, s, s.currentLength_ + 1, 1);
+        ++s.currentLength_;
+    }
+
+    batchLogitsView_ = Tensor::view(ctx, batchLogits_.data(),
+                                    {count, static_cast<int64_t>(cfg_.vocab_size)},
+                                    batchLogits_.dtype());
+    return true;
+#endif
+}
+
 Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
-    Context& ctx, const std::vector<Session*>& sessions, const int* tokenIdsDevice) {
+    Context& ctx, const std::vector<Session*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds) {
+    lastBatchGraphArgmaxRows_ = 0;
+    if (sessions.size() >= 2 && TryForwardBatchDecodeGraph(ctx, sessions, tokenIdsDevice, hostTokenIds)) {
+        return batchLogitsView_;
+    }
     const bool grouped = linear_kv_heads_ > linear_q_heads_;
     const bool defaultFastpath = supports_default_grouped_linear_delta_fastpath(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,

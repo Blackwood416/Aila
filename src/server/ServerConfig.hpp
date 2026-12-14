@@ -61,7 +61,7 @@ struct RestartRequiredConfig {
     uint32_t context = 4096;
     uint32_t prefillChunkSize = 512;
     uint32_t sessions = 4;
-    uint32_t decodeBatchSize = 1;
+    uint32_t decodeBatchSize = 4;
     bool reuseSessions = true;
     std::string mtp = "auto";
     uint32_t mtpMaxContext = 262144;
