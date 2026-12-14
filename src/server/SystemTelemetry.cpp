@@ -157,44 +157,60 @@ struct SystemTelemetrySampler::Impl {
             return;
         }
 
-        IDXGIAdapter1* bestAdapter = nullptr;
-        DXGI_ADAPTER_DESC1 bestDesc{};
-        bool found = false;
+        struct EnumeratedAdapter {
+            IDXGIAdapter1* ptr = nullptr;
+            DXGI_ADAPTER_DESC1 desc{};
+            std::wstring luidWide;
+        };
+        std::vector<EnumeratedAdapter> adapters;
+        std::vector<TelemetryGpuCandidate> candidates;
         for (UINT idx = 0;; ++idx) {
             IDXGIAdapter1* cand = nullptr;
             if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND) break;
             if (!cand) continue;
             DXGI_ADAPTER_DESC1 desc{};
             if (SUCCEEDED(cand->GetDesc1(&desc))) {
-                const bool isSoftware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-                if (!isSoftware) {
-                    // Prefer Intel discrete (0x8086 with >2 GiB VRAM) or highest dedicated VRAM.
-                    const bool better = !found ||
-                        (desc.DedicatedVideoMemory > bestDesc.DedicatedVideoMemory);
-                    if (better) {
-                        if (bestAdapter) bestAdapter->Release();
-                        bestAdapter = cand;
-                        bestDesc = desc;
-                        found = true;
-                        cand = nullptr;
-                    }
-                }
+                wchar_t luidBuf[64];
+                std::swprintf(luidBuf, sizeof(luidBuf) / sizeof(luidBuf[0]), L"luid_0x%08lX_0x%08lX",
+                              static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                              static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+                TelemetryGpuCandidate tc;
+                tc.vendorId = static_cast<uint32_t>(desc.VendorId);
+                tc.dedicatedVramBytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+                tc.isSoftware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                tc.name = WideToUtf8(desc.Description);
+                tc.luidText = WideToUtf8(luidBuf);
+                adapters.push_back(EnumeratedAdapter{cand, desc, luidBuf});
+                candidates.push_back(std::move(tc));
+                cand = nullptr;
             }
             if (cand) cand->Release();
         }
-        if (bestAdapter) {
-            if (SUCCEEDED(bestAdapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter)))) {
-                gpuName = WideToUtf8(bestDesc.Description);
-                vramTotalBytes = static_cast<uint64_t>(bestDesc.DedicatedVideoMemory);
-                adapterLuid = bestDesc.AdapterLuid;
+
+        auto readEnvUtf8 = [](const wchar_t* name) -> std::string {
+            const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+            if (needed <= 1) return {};
+            std::wstring buf(static_cast<size_t>(needed), L'\0');
+            const DWORD written = GetEnvironmentVariableW(name, buf.data(), needed);
+            if (written == 0 || written >= needed) return {};
+            buf.resize(static_cast<size_t>(written));
+            return WideToUtf8(buf.c_str());
+        };
+        const std::string luidOverride = readEnvUtf8(L"AILA_TELEMETRY_GPU_LUID");
+        const std::string nameOverride = readEnvUtf8(L"AILA_TELEMETRY_GPU_NAME");
+        const auto selectedIdx = SelectPreferredTelemetryGpuIndex(candidates, luidOverride, nameOverride);
+        if (selectedIdx && *selectedIdx < adapters.size()) {
+            const auto& chosen = adapters[*selectedIdx];
+            if (SUCCEEDED(chosen.ptr->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter)))) {
+                gpuName = candidates[*selectedIdx].name;
+                vramTotalBytes = static_cast<uint64_t>(chosen.desc.DedicatedVideoMemory);
+                adapterLuid = chosen.desc.AdapterLuid;
                 hasAdapterLuid = true;
-                wchar_t buf[64];
-                std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"luid_0x%08lX_0x%08lX",
-                              static_cast<unsigned long>(adapterLuid.HighPart),
-                              static_cast<unsigned long>(adapterLuid.LowPart));
-                luidFilter = buf;
+                luidFilter = chosen.luidWide;
             }
-            bestAdapter->Release();
+        }
+        for (auto& entry : adapters) {
+            if (entry.ptr) entry.ptr->Release();
         }
     }
 

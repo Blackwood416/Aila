@@ -4,6 +4,7 @@
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
+#include "server/SystemTelemetry.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -1152,6 +1153,51 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     std::filesystem::remove_all(base, ec);
 }
 
+void TestTelemetryGpuSelection() {
+    using namespace aila::server;
+    const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    // Hybrid RTX 5090 (32 GB) + Intel Arc A770 (16 GB) + Intel UHD 770 (128 MB) + Microsoft Basic Render Driver
+    const std::vector<TelemetryGpuCandidate> hybrid = {
+        {0x10DEu, 32ULL * GiB, false, "NVIDIA GeForce RTX 5090", "luid_0x00000000_0x00010001"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00010002"},
+        {0x8086u, 128ULL * 1024ULL * 1024ULL, false, "Intel(R) UHD Graphics 770", "luid_0x00000000_0x00010003"},
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00010004"},
+    };
+    const auto picked = SelectPreferredTelemetryGpuIndex(hybrid);
+    Expect(picked.has_value() && *picked == 1,
+           "Windows telemetry must prefer Intel discrete Arc A770 over higher-VRAM NVIDIA RTX 5090");
+
+    // Intel iGPU + NVIDIA dGPU: still prefer Intel (SYCL/L0 target) over non-Intel
+    const std::vector<TelemetryGpuCandidate> igpuAndNvidia = {
+        {0x10DEu, 32ULL * GiB, false, "NVIDIA GeForce RTX 5090", "luid_0x00000000_0x00010001"},
+        {0x8086u, 128ULL * 1024ULL * 1024ULL, false, "Intel(R) UHD Graphics 770", "luid_0x00000000_0x00010003"},
+    };
+    const auto pickedIgpu = SelectPreferredTelemetryGpuIndex(igpuAndNvidia);
+    Expect(pickedIgpu.has_value() && *pickedIgpu == 1,
+           "Windows telemetry must prefer Intel adapter over non-Intel adapter");
+
+    // Two Intel discrete GPUs: pick higher VRAM by default, or respect LUID/name overrides
+    const std::vector<TelemetryGpuCandidate> dualArc = {
+        {0x8086u, 12ULL * GiB, false, "Intel(R) Arc(TM) B580 Graphics", "luid_0x00000000_0x00020001"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00020002"},
+    };
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc) == std::optional<size_t>(1),
+           "Dual Intel discrete GPUs must default to larger dedicated VRAM");
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc, "0x00020001") == std::optional<size_t>(0),
+           "AILA_TELEMETRY_GPU_LUID override must select matching adapter");
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc, "", "b580") == std::optional<size_t>(0),
+           "AILA_TELEMETRY_GPU_NAME override must select matching adapter (case-insensitive)");
+
+    // Non-Intel only fallback: pick largest hardware GPU, never software
+    const std::vector<TelemetryGpuCandidate> nonIntel = {
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00030001"},
+        {0x1002u, 8ULL * GiB, false, "AMD Radeon", "luid_0x00000000_0x00030002"},
+        {0x10DEu, 24ULL * GiB, false, "NVIDIA RTX", "luid_0x00000000_0x00030003"},
+    };
+    Expect(SelectPreferredTelemetryGpuIndex(nonIntel) == std::optional<size_t>(2),
+           "Non-Intel fallback must pick largest hardware VRAM and ignore software adapters");
+}
+
 void TestProcessPriorityConfigAndPrecedence() {
     using namespace aila::server;
     struct EnvResetGuard {
@@ -1194,7 +1240,7 @@ void TestProcessPriorityConfigAndPrecedence() {
         }, "Invalid config patch process_priority must throw");
     }
 
-    // 3. Explicit Env (AILA_SERVER_PRIORITY) > CLI > Config > Default
+    // 3. Precedence: CLI > Config > Env (AILA_SERVER_PRIORITY) > Default
     const auto base = std::filesystem::temp_directory_path() / "aila_v4_priority_test";
     std::error_code ec;
     std::filesystem::remove_all(base, ec);
@@ -1215,27 +1261,30 @@ void TestProcessPriorityConfigAndPrecedence() {
         diskCfg.restartRequired.processPriority = "above_normal";
         SaveConfigFileAtomic(cfgPath, diskCfg);
     }
+    const auto emptyCfgPath = base / "aila-server-no-priority.json";
 
     try {
-        // Config > Default
+        // Env > Default when neither CLI nor Config provides process_priority
         {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(), "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "high", "AILA_SERVER_PRIORITY must apply when CLI and config omit process_priority");
+        }
+        // Config > Env
+        {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
             ServerOptions opts;
             const auto parsed = ParseServerCliArgs(std::vector<std::string>{
                 "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string()
             }, opts);
             ResolveServerStartupOptions(parsed, opts);
-            Expect(opts.processPriority == "above_normal", "Saved process_priority must override default");
+            Expect(opts.processPriority == "above_normal", "Saved config process_priority must override AILA_SERVER_PRIORITY");
         }
-        // CLI > Config
-        {
-            ServerOptions opts;
-            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string(), "--process-priority", "normal"
-            }, opts);
-            ResolveServerStartupOptions(parsed, opts);
-            Expect(opts.processPriority == "normal", "CLI --process-priority must override saved config");
-        }
-        // Explicit Env > CLI > Config
+        // CLI > Config > Env
         {
             _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
             ServerOptions opts;
@@ -1243,14 +1292,14 @@ void TestProcessPriorityConfigAndPrecedence() {
                 "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string(), "--process-priority", "normal"
             }, opts);
             ResolveServerStartupOptions(parsed, opts);
-            Expect(opts.processPriority == "high", "AILA_SERVER_PRIORITY must override CLI and config");
+            Expect(opts.processPriority == "normal", "CLI --process-priority must override saved config and env");
         }
-        // Invalid Env throws
+        // Invalid Env throws when fallback is used
         ExpectThrows([&] {
             _wputenv_s(L"AILA_SERVER_PRIORITY", L"invalid_level");
             ServerOptions opts;
             const auto parsed = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string()
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(), "--config", emptyCfgPath.u8string()
             }, opts);
             ResolveServerStartupOptions(parsed, opts);
         }, "Invalid AILA_SERVER_PRIORITY must throw");
@@ -1353,6 +1402,7 @@ int main() {
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
+        TestTelemetryGpuSelection();
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;

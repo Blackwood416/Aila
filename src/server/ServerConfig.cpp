@@ -2096,11 +2096,13 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         }
     }
 
-    if (const auto envPriority = ReadProcessEnvUtf8("AILA_SERVER_PRIORITY"); envPriority && !envPriority->empty()) {
-        if (!IsValidProcessPriority(*envPriority)) {
-            throw std::invalid_argument("Invalid AILA_SERVER_PRIORITY (expected normal, above_normal or high)");
+    if (!cliProvided.processPriority && !filePresence.processPriority) {
+        if (const auto envPriority = ReadProcessEnvUtf8("AILA_SERVER_PRIORITY"); envPriority && !envPriority->empty()) {
+            if (!IsValidProcessPriority(*envPriority)) {
+                throw std::invalid_argument("Invalid AILA_SERVER_PRIORITY (expected normal, above_normal or high)");
+            }
+            options.processPriority = *envPriority;
         }
-        options.processPriority = *envPriority;
     }
     if (!IsValidProcessPriority(options.processPriority)) {
         throw std::invalid_argument("--process-priority must be normal, above_normal or high");

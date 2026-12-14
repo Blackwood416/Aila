@@ -1,10 +1,91 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace aila::server {
+
+struct TelemetryGpuCandidate {
+    uint32_t vendorId = 0;
+    uint64_t dedicatedVramBytes = 0;
+    bool isSoftware = false;
+    std::string name;
+    std::string luidText; // e.g. "luid_0x00000000_0x00012345"
+};
+
+inline std::string LowerAsciiCopy(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const unsigned char ch : text) {
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+inline int TelemetryGpuVendorTier(const TelemetryGpuCandidate& cand) noexcept {
+    constexpr uint32_t kIntelVendorId = 0x8086u;
+    constexpr uint64_t kDiscreteVramThresholdBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (cand.vendorId == kIntelVendorId) {
+        return cand.dedicatedVramBytes > kDiscreteVramThresholdBytes ? 2 : 1;
+    }
+    return 0;
+}
+
+inline std::optional<size_t> SelectPreferredTelemetryGpuIndex(
+    const std::vector<TelemetryGpuCandidate>& candidates,
+    std::string_view luidOverride = {},
+    std::string_view nameOverride = {}) {
+    auto betterThan = [&](size_t lhs, size_t rhs) {
+        const int lhsTier = TelemetryGpuVendorTier(candidates[lhs]);
+        const int rhsTier = TelemetryGpuVendorTier(candidates[rhs]);
+        if (lhsTier != rhsTier) return lhsTier > rhsTier;
+        return candidates[lhs].dedicatedVramBytes > candidates[rhs].dedicatedVramBytes;
+    };
+
+    if (!luidOverride.empty()) {
+        const std::string needle = LowerAsciiCopy(luidOverride);
+        std::optional<size_t> matched;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isSoftware) continue;
+            const std::string hay = LowerAsciiCopy(candidates[i].luidText);
+            if (!hay.empty() && (hay == needle || hay.find(needle) != std::string::npos)) {
+                if (!matched || candidates[i].dedicatedVramBytes > candidates[*matched].dedicatedVramBytes) {
+                    matched = i;
+                }
+            }
+        }
+        if (matched) return matched;
+    }
+
+    if (!nameOverride.empty()) {
+        const std::string needle = LowerAsciiCopy(nameOverride);
+        std::optional<size_t> matched;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isSoftware) continue;
+            const std::string hay = LowerAsciiCopy(candidates[i].name);
+            if (!hay.empty() && hay.find(needle) != std::string::npos) {
+                if (!matched || betterThan(i, *matched)) {
+                    matched = i;
+                }
+            }
+        }
+        if (matched) return matched;
+    }
+
+    std::optional<size_t> best;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].isSoftware) continue;
+        if (!best || betterThan(i, *best)) {
+            best = i;
+        }
+    }
+    return best;
+}
 
 struct HardwareSnapshot {
     std::string gpuName;
