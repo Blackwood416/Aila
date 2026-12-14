@@ -2286,6 +2286,19 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             dfModel = *envDf;
         }
         if (!dfModel.empty()) {
+            std::error_code dfEc;
+            const auto dfRaw = std::filesystem::u8path(dfModel);
+            const auto dfAbs = std::filesystem::absolute(dfRaw, dfEc);
+            const auto dfNorm = (dfEc ? dfRaw : dfAbs).lexically_normal();
+            if (!std::filesystem::is_directory(dfNorm, dfEc)) {
+                throw std::invalid_argument("DFlash 2 model directory does not exist: " + dfNorm.u8string());
+            }
+            dfModel = dfNorm.u8string();
+            // Worker launches with cwd=runtimeDirectory, and ApplyStartupEnvOverrides already
+            // published the raw value into the process environment above. Update both options.env
+            // and the process environment so AilaWorker always receives the absolute UTF-8 path.
+            options.env["AILA_DFLASH2_MODEL"] = dfModel;
+            (void)SetProcessEnvUtf8("AILA_DFLASH2_MODEL", dfModel);
             std::string dfQuant = "nf4";
             if (const auto it = options.env.find("AILA_DFLASH2_QUANT"); it != options.env.end() && !it->second.empty()) {
                 dfQuant = it->second;

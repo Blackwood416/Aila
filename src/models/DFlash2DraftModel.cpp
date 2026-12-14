@@ -164,7 +164,7 @@ bool LoadDFlash2Config(const std::string& model_dir,
         if (error_message) *error_message = msg;
         return false;
     };
-    const fs::path cfg_path = fs::path(model_dir) / "config.json";
+    const fs::path cfg_path = fs::u8path(model_dir) / "config.json";
     if (!fs::exists(cfg_path)) {
         return fail("DFlash2 config.json not found: " + cfg_path.string());
     }

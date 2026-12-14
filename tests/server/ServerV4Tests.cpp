@@ -1153,6 +1153,91 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     std::filesystem::remove_all(base, ec);
 }
 
+void TestDFlash2RelativePathResolution() {
+    using namespace aila::server;
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dflash2_rel_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto dfDir = base / "models" / "Qwen4-35B-A3B-Dflash2";
+    std::filesystem::create_directories(dfDir, ec);
+    const auto expectedDfAbs = std::filesystem::absolute(dfDir).lexically_normal();
+
+    const auto prevCwd = std::filesystem::current_path();
+    struct CwdAndEnvGuard {
+        std::filesystem::path prev;
+        std::filesystem::path baseDir;
+        ~CwdAndEnvGuard() {
+            std::error_code e;
+            std::filesystem::current_path(prev, e);
+            _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+            _wputenv_s(L"AILA_DFLASH2_QUANT", L"");
+            _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
+            _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
+            _wputenv_s(L"AILA_Q4E_VRAM_RESERVE_MB", L"");
+            std::filesystem::remove_all(baseDir, e);
+        }
+    } guard{prevCwd, base};
+
+    std::filesystem::current_path(base);
+    _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+
+    // 1. CLI --dflash2-model relative path resolves to absolute normalized path
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "./Qwen4-35B-A3B-BNB-NF4",
+            "--dflash2-model", "./models/Qwen4-35B-A3B-Dflash2",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        const auto it = opts.env.find("AILA_DFLASH2_MODEL");
+        Expect(it != opts.env.end(), "AILA_DFLASH2_MODEL must be present in resolved options.env");
+        Expect(std::filesystem::u8path(it->second) == expectedDfAbs,
+               "Relative --dflash2-model must resolve to absolute path: got " + it->second);
+        const auto procEnv = ReadProcessEnvUtf8("AILA_DFLASH2_MODEL");
+        Expect(procEnv.has_value() && std::filesystem::u8path(*procEnv) == expectedDfAbs,
+               "Process env AILA_DFLASH2_MODEL must also be updated to absolute path for child workers");
+    }
+
+    // 2. Process env AILA_DFLASH2_MODEL relative path also resolves into options.env as absolute
+    {
+        _wputenv_s(L"AILA_DFLASH2_MODEL", L"models/Qwen4-35B-A3B-Dflash2");
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "Qwen4-35B-A3B-BNB-NF4",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        const auto it = opts.env.find("AILA_DFLASH2_MODEL");
+        Expect(it != opts.env.end() && std::filesystem::u8path(it->second) == expectedDfAbs,
+               "Relative env AILA_DFLASH2_MODEL must resolve to absolute path");
+        _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+    }
+
+    // 3. Non-existent relative --dflash2-model throws immediately at startup validation
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "Qwen4-35B-A3B-BNB-NF4",
+            "--dflash2-model", "./models/does-not-exist",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "Missing --dflash2-model directory must fail fast");
+}
+
 void TestTelemetryGpuSelection() {
     using namespace aila::server;
     const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
@@ -1402,6 +1487,7 @@ int main() {
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
+        TestDFlash2RelativePathResolution();
         TestTelemetryGpuSelection();
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
