@@ -221,11 +221,14 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
     } catch (...) { try { ctx.synchronize(); } catch (...) {} throw; }
     return state;
 }
-void Qwen4ExpMtpRuntime::SuspendState(State& state) {
-    if (state.gpuSuspended) return;
+void Qwen4ExpMtpRuntime::SyncPendingL0() {
     WaitPendingL0Capture();
     WaitPendingL0Rollback();
     if (draft) draft->FlushAsyncL0Kv();
+}
+void Qwen4ExpMtpRuntime::SuspendState(State& state) {
+    if (state.gpuSuspended) return;
+    SyncPendingL0();
     state.syclQueueIdleAfterTail = false;
     if (state.lastHidden.valid() && state.length > 0) {
         state.suspendedLastHidden.resize(static_cast<size_t>(hcHidden_));

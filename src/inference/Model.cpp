@@ -217,6 +217,7 @@ public:
         // when the caller has already dropped its model and runtime handles.
         DeviceState::LifecycleLock lock(*model->device);
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionDestroy, TraceFields());
+        SyncPendingAuxL0NoThrow();
         model->device->DrainNoThrow();
         if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             auto& list = model->q4eSessions;
@@ -245,12 +246,20 @@ public:
     bool IsGpuSuspended() const noexcept override {
         return gpuSuspended;
     }
+    void SyncPendingAuxL0() {
+        if (model->mtp) model->mtp->SyncPendingL0();
+        if (model->dflash2) model->dflash2->SyncPendingL0();
+    }
+    void SyncPendingAuxL0NoThrow() noexcept {
+        try { if (model->mtp) model->mtp->SyncPendingL0(); } catch (...) {}
+        try { if (model->dflash2) model->dflash2->SyncPendingL0(); } catch (...) {}
+    }
     bool SuspendGpuStateLocked() override {
         if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             return false;
         } else {
             if (gpuSuspended || !cache) return false;
-            if (model->dflash2) model->dflash2->SyncPendingL0();
+            SyncPendingAuxL0();
             if (!ModelBackend().SuspendSession(model->device->context, *cache)) {
                 return false;
             }
@@ -503,6 +512,7 @@ public:
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
         ClearPendingVision();
         appliedVisionSpans.clear();
+        SyncPendingAuxL0();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
         if (model->dflash2 && dflash2State) {
@@ -749,6 +759,7 @@ public:
         fields.targetPosition = length;
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionTruncate, fields);
         int restored = 0;
+        SyncPendingAuxL0();
         MutateCache([&] {
             if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
             restored = ModelBackend().Truncate(*cache, length);
@@ -947,7 +958,7 @@ private:
             } dflash2Guard{};
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
                           std::is_same_v<Backend, Qwen35HybridBackend>) {
-                if (model->dflash2) model->dflash2->SyncPendingL0();
+                SyncPendingAuxL0();
                 if (model->dflash2 && dflash2State) {
                     bool visionActive = false;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
@@ -1141,6 +1152,7 @@ public:
             fields.tokenCount = static_cast<int64_t>(rows.size());
             ExecutionScope stage(device.trace.get(), ExecutionStage::DecodeBatch, fields);
             try {
+                SyncPendingAuxL0();
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     for (auto* member : members) {
                         member->EnsureGpuResidentAndEvictIdlePeersLocked();

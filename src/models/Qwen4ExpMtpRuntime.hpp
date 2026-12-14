@@ -39,6 +39,7 @@ public:
     void ResetStats() noexcept { windows = 0; accepted = 0; }
     std::array<ops::GreedyResult, 4> Select(int rows);
     std::unique_ptr<State> CreateState();
+    void SyncPendingL0();
     void SuspendState(State&);
     void ResumeState(State&);
     void SaveSnapshot(State&);

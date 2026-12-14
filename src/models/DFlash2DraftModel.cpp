@@ -1058,13 +1058,13 @@ bool DFlash2DraftModel::Load(Context& ctx,
     const HostTensorView succ_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.successor_codebook"));
     pred_codebook_host_ = reinterpret_cast<const bf16*>(pred_hv.ptr);
     succ_codebook_host_ = reinterpret_cast<const bf16*>(succ_hv.ptr);
-    backing_weights_ = std::move(lazy_weights);
     if (codebooks_on_host_) {
         host_bytes += pred_hv.bytes + succ_hv.bytes;
     } else {
         pred_codebook_dev_ = upload_tensor("candidate_selector.predecessor_codebook");
         succ_codebook_dev_ = upload_tensor("candidate_selector.successor_codebook");
     }
+    backing_weights_ = std::move(lazy_weights);
 
     weight_device_bytes_ = dev_bytes;
     weight_host_bytes_ = host_bytes;

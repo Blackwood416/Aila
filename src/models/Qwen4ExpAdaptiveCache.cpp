@@ -675,11 +675,12 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
         if (staging_pending_[i]) staging_copy_[i].wait_and_throw();
         staging_pending_[i] = false;
     }
+    std::vector<sycl::event> swap_deps;
     if (resident_read_) {
         try {
             (void)resident_reader_.get_info<sycl::info::event::command_execution_status>();
         } catch (...) {}
-        q.ext_oneapi_submit_barrier(std::vector<sycl::event>{resident_reader_});
+        swap_deps.push_back(resident_reader_);
         resident_read_ = false;
     }
     BumpResidentMappingGenerations();
@@ -691,9 +692,11 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
             try {
                 (void)staging_reader_[0].get_info<sycl::info::event::command_execution_status>();
             } catch (...) {}
-            q.ext_oneapi_submit_barrier(std::vector<sycl::event>{staging_reader_[0]});
+            swap_deps.push_back(staging_reader_[0]);
             staging_read_[0] = false;
         }
+        for (auto& ev : swap_deps) ev.wait_and_throw();
+        swap_deps.clear();
         swap_pending_plans_.assign(plans.begin(), plans.begin() + static_cast<std::ptrdiff_t>(b_end));
         swap_pending_arena_ = &arena;
         for (size_t i = 0; i < b_end; ++i) {
@@ -728,6 +731,8 @@ void Qwen4ExpAdaptiveCache::BeginSwapsAsync(
         stats_.swap_host_ns += work_time_ns() - begin;
         return;
     }
+    for (auto& ev : swap_deps) ev.wait_and_throw();
+    swap_deps.clear();
     if (staging_host_[0] == nullptr || staging_host_[1] == nullptr) {
         ExecuteSwapsAsync(arena, q, plans, false);
         return;
@@ -798,11 +803,12 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
         staging_pending_[i]=false;
     }
     if (resident_pending_) resident_ready_.wait_and_throw();
+    std::vector<sycl::event> swap_deps;
     if (resident_read_) {
         try {
             (void)resident_reader_.get_info<sycl::info::event::command_execution_status>();
         } catch (...) {}
-        q.ext_oneapi_submit_barrier(std::vector<sycl::event>{resident_reader_});
+        swap_deps.push_back(resident_reader_);
         resident_read_ = false;
     }
     // A later plan may fail validation after earlier slots have changed.
@@ -813,9 +819,12 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
             try {
                 (void)staging_reader_[0].get_info<sycl::info::event::command_execution_status>();
             } catch (...) {}
-            q.ext_oneapi_submit_barrier(std::vector<sycl::event>{staging_reader_[0]});
+            swap_deps.push_back(staging_reader_[0]);
             staging_read_[0] = false;
         }
+        // Wait on cross-queue compute consumers before issuing copy_q_ swaps.
+        for (auto& ev : swap_deps) ev.wait_and_throw();
+        swap_deps.clear();
         // Validate all plans and execute in batches up to staging_slots_per_buffer
         // with zero CPU std::memcpy and one wait per batch.
         for (size_t b0 = 0; b0 < plans.size(); b0 += static_cast<size_t>(max_batch)) {
@@ -852,6 +861,7 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
             }
         }
     } else if (staging_host_[0] != nullptr && staging_host_[1] != nullptr) {
+        for (auto& ev : swap_deps) ev.wait_and_throw();
         for (size_t b0 = 0; b0 < plans.size(); b0 += static_cast<size_t>(max_batch)) {
             const size_t b_end = std::min(plans.size(), b0 + static_cast<size_t>(max_batch));
             sycl::event d2h_ev{};
@@ -911,6 +921,7 @@ sycl::event Qwen4ExpAdaptiveCache::ExecuteSwapsAsync(
             resident_ready_.wait_and_throw();
         }
     } else {
+        for (auto& ev : swap_deps) ev.wait_and_throw();
         for (const auto& p:plans) {
             if (GetSlot(p.layer,p.victim_expert)!=p.victim_slot || GetSlot(p.layer,p.candidate_expert)>=0)
                 throw std::logic_error("Stale adaptive swap plan");
