@@ -6,6 +6,7 @@
 #include <aurex/ops.hpp>
 #include <aurex/ops_gemm_ext.hpp>
 #include <aurex/ops_hc_moe.hpp>
+
 #include <aurex/ops_moe_quant.hpp>
 #include <level_zero/ze_api.h>
 #include <thread>
@@ -385,6 +386,17 @@ struct DFlash2DraftModel::DraftL0Plan {
     float* attn_partial_o = nullptr;
     float* attn_partial_m = nullptr;
     float* attn_partial_l = nullptr;
+    uint64_t* h_prof_ts = nullptr;
+    double prof_tick_ns = 0.0;
+    double prof_backbone_ms = 0.0;
+    double prof_lmhead_ms = 0.0;
+    double prof_topk_ms = 0.0;
+    double prof_sel_ms = 0.0;
+    double prof_total_ms = 0.0;
+    double prof_l0_attn_ms = 0.0;
+    double prof_l0_mlp_ms = 0.0;
+    double prof_l0_other_ms = 0.0;
+    int prof_steps = 0;
 
     // Cache key fields
     uint64_t state_id = 0;
@@ -423,6 +435,7 @@ struct DFlash2DraftModel::DraftL0Plan {
             if (attn_partial_o) { sycl::free(attn_partial_o, q); attn_partial_o = nullptr; }
             if (attn_partial_m) { sycl::free(attn_partial_m, q); attn_partial_m = nullptr; }
             if (attn_partial_l) { sycl::free(attn_partial_l, q); attn_partial_l = nullptr; }
+            if (h_prof_ts) { sycl::free(h_prof_ts, q); h_prof_ts = nullptr; }
         }
     }
 };
@@ -1710,6 +1723,15 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         l0_plan_->attn_partial_o = sycl::malloc_device<float>(sk_ml * static_cast<size_t>(cfg_.head_dim), q);
         l0_plan_->attn_partial_m = sycl::malloc_device<float>(sk_ml, q);
         l0_plan_->attn_partial_l = sycl::malloc_device<float>(sk_ml, q);
+        if (aila::env::read_flag("AILA_DFLASH2_PROFILE_L0", false)) {
+            l0_plan_->h_prof_ts = sycl::malloc_host<uint64_t>(8, q);
+            ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, nullptr};
+            if (zeDeviceGetProperties(actx.ze_device(), &dp) == ZE_RESULT_SUCCESS && dp.timerResolution > 0) {
+                l0_plan_->prof_tick_ns = (dp.timerResolution > 1000000ULL)
+                    ? (1e9 / static_cast<double>(dp.timerResolution))
+                    : static_cast<double>(dp.timerResolution);
+            }
+        }
         l0_plan_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
         if (!l0_plan_->d_prefix_len || !l0_plan_->h_prefix_len || !l0_plan_->h_anchor_embed ||
             !l0_plan_->h_selector_proj || !l0_plan_->h_topk_ids || !l0_plan_->h_topk_vals ||
@@ -1759,6 +1781,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             }
         };
 
+        static const bool s_l0_nf4_r8 = aila::env::read_flag("AILA_DFLASH2_L0_NF4_R8", true);
         auto append_linear = [&](const Tensor& raw_w,
                                  const Nf4LinearWeight& nf4_w,
                                  bf16* in_ptr,
@@ -1767,8 +1790,14 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                  int out_dim,
                                  int in_dim) {
             if (nf4_w.valid()) {
-                const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
-                    ? aurex::DType::BF16 : aurex::DType::F32;
+                const bool sc_bf16 = (nf4_w.absmax.dtype() == aila::DType::bf16);
+                if (s_l0_nf4_r8 && rows == 8 &&
+                    ::ops::append_dflash2_nf4_gemv_r8_l0(
+                        actx, cl, nf4_w.packed.data_as<uint8_t>(), nf4_w.absmax.data(), sc_bf16,
+                        in_ptr, out_ptr, rows, out_dim, in_dim, 64)) {
+                    return;
+                }
+                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
                 const auto s_v = aurex::TensorView::make_2d(
@@ -1801,6 +1830,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         };
 
         try {
+            if (plan.h_prof_ts) {
+                (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 0, nullptr, 0, nullptr);
+            }
             // Step 0: Upload prefix_len (4 B) + anchor/block embeddings into h_buf_ in parallel
             if (zeCommandListAppendMemoryCopy(cl, plan.d_prefix_len, plan.h_prefix_len, sizeof(int32_t),
                                               nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
@@ -1859,6 +1891,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     plan.d_prefix_len, B, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.rope_theta, cfg_.rms_norm_eps);
                 barrier();
 
+                if (plan.h_prof_ts && l == 0) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 4, nullptr, 0, nullptr);
+                }
                 // 4. Zero-Barrier Subgroup-16 Split-K FlashDecoding Block Attention
                 ::ops::append_dflash2_block_attention_splitk_ctrl_bf16_l0(
                     actx, cl, q_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(),
@@ -1870,6 +1905,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
                 barrier();
 
+                if (plan.h_prof_ts && l == 0) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 5, nullptr, 0, nullptr);
+                }
                 // 5. Output projection + side=1 conv + FUSED residual add & post_attn_ln
                 append_linear(lw.o_proj_w, lw.o_proj_nf4, attn_out_buf_.data_as<bf16>(), o_out_buf_.data_as<bf16>(), B, H, q_dim);
                 barrier();
@@ -1894,6 +1932,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
                 barrier();
 
+                if (plan.h_prof_ts && l == 0) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 6, nullptr, 0, nullptr);
+                }
                 // 7. Gate/Up + SwiGLU -> Down
                 if (lw.gate_up_nf4.valid()) {
                     const aurex::DType sc_dt = (lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16)
@@ -1902,15 +1943,22 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const_cast<void*>(lw.gate_up_nf4.packed.data()), 2 * I, H / 2, aurex::DType::U8);
                     const auto s_v = aurex::TensorView::make_2d(
                         const_cast<void*>(lw.gate_up_nf4.absmax.data()), 2 * I, H / 64, sc_dt);
-                    for (int off = 0; off < B; off += 4) {
-                        const int chunk = std::min(4, B - off);
-                        const auto x_v = (chunk == 1)
-                            ? aurex::TensorView::make_1d(conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
-                            : aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
-                        const auto y_v = (chunk == 1)
-                            ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
-                            : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
-                        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                    if (s_l0_nf4_r8 && B == 8 &&
+                        ::ops::append_dflash2_nf4_gate_up_swiglu_r8_l0(
+                            actx, cl, lw.gate_up_nf4.packed.data_as<uint8_t>(), lw.gate_up_nf4.absmax.data(),
+                            lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16,
+                            conv_out_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B, I, H, 64)) {
+                    } else {
+                        for (int off = 0; off < B; off += 4) {
+                            const int chunk = std::min(4, B - off);
+                            const auto x_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                            const auto y_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
+                            aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                        }
                     }
                     barrier();
                 } else {
@@ -1930,6 +1978,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
                 barrier();
 
+                if (plan.h_prof_ts && l == 0) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 7, nullptr, 0, nullptr);
+                }
                 // 8. FUSED residual add + next layer input_ln (or final_norm_w_ on last layer)
                 if (l + 1 < cfg_.num_hidden_layers) {
                     ::ops::append_dflash2_add_rmsnorm_bf16_l0(
@@ -1945,6 +1996,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 barrier();
             }
 
+            if (plan.h_prof_ts) {
+                (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 1, nullptr, 0, nullptr);
+            }
             // 9. LM Head + Selector hidden projection in PARALLEL!
             bf16* pred_hidden = draft_hidden_out_.data_as<bf16>() + H;
             append_linear(selector_hidden_proj_w_, selector_hidden_proj_nf4_,
@@ -1995,6 +2049,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             }
             barrier();
 
+            if (plan.h_prof_ts) {
+                (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
+            }
             // 10. Row-wise Top-K
             ::ops::append_dflash2_row_topk_bf16_l0(
                 actx, cl, logits_dev, proposals, V, K,
@@ -2020,6 +2077,10 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 }
             }
 
+            if (plan.h_prof_ts) {
+                barrier();
+                (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 3, nullptr, 0, nullptr);
+            }
             if (zeCommandListAppendBarrier(cl, plan.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
                 zeCommandListClose(cl) != ZE_RESULT_SUCCESS) {
                 throw std::runtime_error("DFlash2DraftL0: close command list failed");
@@ -2062,6 +2123,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
     // After zeEventHostSynchronize(plan.events->event(0)), any earlier L0 context append on the same
     // in-order ze_compute_queue() is guaranteed complete as well.
     if (ctx_l0_plan_) ctx_l0_plan_->pending = false;
+    const auto t_sel0 = plan.h_prof_ts ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     out_tokens.resize(static_cast<size_t>(proposals));
     if (need_host_selector) {
@@ -2120,6 +2182,33 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
         if (out_margins) out_margins->clear();
+    }
+    if (plan.h_prof_ts && plan.prof_tick_ns > 0.0) {
+        const double sel_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sel0).count();
+        const double scale_ms = plan.prof_tick_ns * 1e-6;
+        const double bb_ms = static_cast<double>(plan.h_prof_ts[1] - plan.h_prof_ts[0]) * scale_ms;
+        const double lm_ms = static_cast<double>(plan.h_prof_ts[2] - plan.h_prof_ts[1]) * scale_ms;
+        const double tk_ms = static_cast<double>(plan.h_prof_ts[3] - plan.h_prof_ts[2]) * scale_ms;
+        plan.prof_backbone_ms += bb_ms;
+        plan.prof_lmhead_ms += lm_ms;
+        plan.prof_topk_ms += tk_ms;
+        plan.prof_sel_ms += sel_ms;
+        const double l0_attn = static_cast<double>(plan.h_prof_ts[5] - plan.h_prof_ts[4]) * scale_ms;
+        const double l0_mlp  = static_cast<double>(plan.h_prof_ts[7] - plan.h_prof_ts[6]) * scale_ms;
+        const double l0_tot  = static_cast<double>(plan.h_prof_ts[7] - plan.h_prof_ts[0]) * scale_ms;
+        plan.prof_l0_attn_ms += l0_attn;
+        plan.prof_l0_mlp_ms += l0_mlp;
+        plan.prof_l0_other_ms += (l0_tot - l0_attn - l0_mlp);
+        plan.prof_total_ms += bb_ms + lm_ms + tk_ms + sel_ms;
+        plan.prof_steps += 1;
+        if (plan.prof_steps % 20 == 0 || plan.prof_steps == 5) {
+            const double inv = 1.0 / static_cast<double>(plan.prof_steps);
+            AILA_LOG_INFO("[DFlash2 L0Prof] steps=%d avg_ms(backbone=%.3f [L0:attn=%.3f,mlp=%.3f,oth=%.3f] lmhead=%.3f topk_d2h=%.3f host_sel=%.3f sum=%.3f)",
+                          plan.prof_steps, plan.prof_backbone_ms * inv,
+                          plan.prof_l0_attn_ms * inv, plan.prof_l0_mlp_ms * inv, plan.prof_l0_other_ms * inv,
+                          plan.prof_lmhead_ms * inv, plan.prof_topk_ms * inv, plan.prof_sel_ms * inv, plan.prof_total_ms * inv);
+        }
     }
     return true;
 }

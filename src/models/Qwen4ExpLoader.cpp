@@ -651,7 +651,7 @@ bool Qwen4ExpBnb4Backend::load(
         const size_t non_kv_session_state = device_indexer_k_bytes + indexer_compressed_k_bytes + recurrent_bytes;
         const size_t total_session_state = kv_bytes + kv_scale_bytes + kv_stream_map_bytes + non_kv_session_state;
         const size_t max_reserve =
-            static_cast<size_t>(std::max(0, aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1400))) << 20;
+            static_cast<size_t>(std::max(0, aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050))) << 20;
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
             std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
@@ -757,7 +757,7 @@ bool Qwen4ExpBnb4Backend::load(
             size_t(full_q_heads_) * size_t(ws_decode_scores_cap) * sizeof(float) +
             size_t(full_q_heads_) * size_t(ws_decode_tiles) * size_t(full_head_dim_ == 256 ? 272 : 144) * sizeof(float) +
             ws_xmx_scratch_bytes + ws_linear_scratch_bytes + ws_ple_staging_bytes +
-            (static_cast<size_t>(380) << 20); // qsa_tile_* + indexer_* + expert_*_dev + measured L0/oneDNN JIT runtime headroom
+            (static_cast<size_t>(160) << 20); // qsa_tile_* + indexer_* + expert_*_dev + L0 runtime headroom (Aurex native XMX eliminated oneDNN JIT scratch)
         const size_t workspace_reserve = ws_phase_peak + ws_persistent_bufs;
 
         size_t effective_vram_ceiling = vram > max_reserve ? (vram - max_reserve) : 0;

@@ -188,12 +188,11 @@ int main(int argc, char** argv) {
         set_process_env("AILA_Q4E_MTP_DRAFT", "0");
         set_process_env("AILA_Q4E_SERVER_MTP", "0");
         if (!std::getenv("AILA_Q4E_VRAM_RESERVE_MB")) {
-            const bool is_bf16 = (opts.dflash2_quant.empty() ||
-                                  opts.dflash2_quant == "bf16" || opts.dflash2_quant == "BF16" ||
+            const bool is_bf16 = (opts.dflash2_quant == "bf16" || opts.dflash2_quant == "BF16" ||
                                   opts.dflash2_quant == "q0" || opts.dflash2_quant == "Q0");
             const char* reserve = is_bf16
-                ? (opts.dflash2_gpu_codebooks ? "2450" : "2150")
-                : (opts.dflash2_gpu_codebooks ? "2090" : "1790");
+                ? (opts.dflash2_gpu_codebooks ? "2100" : "1800")
+                : (opts.dflash2_gpu_codebooks ? "1620" : "1320");
             set_process_env("AILA_Q4E_VRAM_RESERVE_MB", reserve);
         }
     }

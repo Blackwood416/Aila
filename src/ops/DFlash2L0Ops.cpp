@@ -384,6 +384,8 @@ struct DFlash2BlockAttentionCtrlL0Kernel {
 };
 
 // --- 6 & 7. Row-wise Top-K Stage 1 & Stage 2 ---
+constexpr int kL0TopkChunkSize = 4096;
+
 struct DFlash2TopKStage1L0Kernel {
     const bf16* logits;
     float* scratch_vals;
@@ -395,22 +397,29 @@ struct DFlash2TopKStage1L0Kernel {
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
         auto grp = item.get_group();
-        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[256]>(grp);
-        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[256]>(grp);
+        auto sg = item.get_sub_group();
+        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[16]>(grp);
+        auto sm_win_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[2]>(grp);
         float* sm_val = &((*sm_val_ptr)[0]);
         int32_t* sm_id = &((*sm_id_ptr)[0]);
+        int32_t* sm_win = &((*sm_win_ptr)[0]);
 
         const int group = static_cast<int>(item.get_group(0));
         const int row = group / num_chunks;
         if (row >= rows) return;
         const int chunk = group % num_chunks;
         const int lid = static_cast<int>(item.get_local_id(0));
-        const int base_col = chunk * kTopkChunkSize;
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int base_col = chunk * kL0TopkChunkSize;
         const bf16* row_logits = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
 
-        float v[4];
-        int32_t id[4];
-        for (int j = 0; j < 4; ++j) {
+        constexpr int kPerThread = kL0TopkChunkSize / 256;
+        float v[kPerThread];
+        int32_t id[kPerThread];
+#pragma unroll
+        for (int j = 0; j < kPerThread; ++j) {
             const int col = base_col + lid + j * 256;
             if (col < vocab_size) {
                 v[j] = static_cast<float>(row_logits[col]);
@@ -427,38 +436,53 @@ struct DFlash2TopKStage1L0Kernel {
         for (int t = 0; t < k; ++t) {
             float best_v = -3.4e38f;
             int32_t best_id = vocab_size;
-            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int j = 0; j < kPerThread; ++j) {
                 if (v[j] > best_v || (v[j] == best_v && id[j] < best_id)) {
                     best_v = v[j];
                     best_id = id[j];
                 }
             }
-            sm_val[lid] = best_v;
-            sm_id[lid] = best_id;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float ov = sycl::permute_group_by_xor(sg, best_v, off);
+                const int32_t oi = sycl::permute_group_by_xor(sg, best_id, off);
+                if (ov > best_v || (ov == best_v && oi < best_id)) {
+                    best_v = ov;
+                    best_id = oi;
+                }
+            }
+            if (lane == 0) {
+                sm_val[sg_id] = best_v;
+                sm_id[sg_id] = best_id;
+            }
             sycl::group_barrier(grp);
-            for (int stride = 128; stride > 0; stride >>= 1) {
-                if (lid < stride) {
-                    const float ov = sm_val[lid + stride];
-                    const int32_t oi = sm_id[lid + stride];
-                    if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                        sm_val[lid] = ov;
-                        sm_id[lid] = oi;
+            if (sg_id == 0) {
+                float sv = sm_val[lane];
+                int32_t si = sm_id[lane];
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const float ov = sycl::permute_group_by_xor(sg, sv, off);
+                    const int32_t oi = sycl::permute_group_by_xor(sg, si, off);
+                    if (ov > sv || (ov == sv && oi < si)) {
+                        sv = ov;
+                        si = oi;
                     }
                 }
-                sycl::group_barrier(grp);
+                if (lane == 0) {
+                    sm_win[t & 1] = si;
+                    scratch_vals[out_off + t] = sv;
+                    scratch_ids[out_off + t] = si;
+                }
             }
-            const float win_v = sm_val[0];
-            const int32_t win_id = sm_id[0];
-            if (lid == 0) {
-                scratch_vals[out_off + t] = win_v;
-                scratch_ids[out_off + t] = win_id;
-            }
-            for (int j = 0; j < 4; ++j) {
+            sycl::group_barrier(grp);
+            const int32_t win_id = sm_win[t & 1];
+#pragma unroll
+            for (int j = 0; j < kPerThread; ++j) {
                 if (id[j] == win_id) {
                     v[j] = -3.4e38f;
                 }
             }
-            sycl::group_barrier(grp);
         }
     }
 };
@@ -477,14 +501,19 @@ struct DFlash2TopKStage2L0Kernel {
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
         auto grp = item.get_group();
-        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[256]>(grp);
-        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[256]>(grp);
+        auto sg = item.get_sub_group();
+        auto sm_val_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        auto sm_id_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[16]>(grp);
+        auto sm_win_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[2]>(grp);
         float* sm_val = &((*sm_val_ptr)[0]);
         int32_t* sm_id = &((*sm_id_ptr)[0]);
+        int32_t* sm_win = &((*sm_win_ptr)[0]);
 
         const int row = static_cast<int>(item.get_group(0));
         if (row >= rows) return;
         const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
         const int n_cand = num_chunks * k;
         float* rv = scratch_vals + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
         int32_t* ri = scratch_ids + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
@@ -502,32 +531,48 @@ struct DFlash2TopKStage2L0Kernel {
                     best_pos = idx;
                 }
             }
-            sm_val[lid] = best_v;
-            sm_id[lid] = best_id;
+            float sg_v = best_v;
+            int32_t sg_i = best_id;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float ov = sycl::permute_group_by_xor(sg, sg_v, off);
+                const int32_t oi = sycl::permute_group_by_xor(sg, sg_i, off);
+                if (ov > sg_v || (ov == sg_v && oi < sg_i)) {
+                    sg_v = ov;
+                    sg_i = oi;
+                }
+            }
+            if (lane == 0) {
+                sm_val[sg_id] = sg_v;
+                sm_id[sg_id] = sg_i;
+            }
             sycl::group_barrier(grp);
-            for (int stride = 128; stride > 0; stride >>= 1) {
-                if (lid < stride) {
-                    const float ov = sm_val[lid + stride];
-                    const int32_t oi = sm_id[lid + stride];
-                    if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                        sm_val[lid] = ov;
-                        sm_id[lid] = oi;
+            if (sg_id == 0) {
+                float sv = sm_val[lane];
+                int32_t si = sm_id[lane];
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const float ov = sycl::permute_group_by_xor(sg, sv, off);
+                    const int32_t oi = sycl::permute_group_by_xor(sg, si, off);
+                    if (ov > sv || (ov == sv && oi < si)) {
+                        sv = ov;
+                        si = oi;
                     }
                 }
-                sycl::group_barrier(grp);
+                if (lane == 0) {
+                    sm_win[t & 1] = si;
+                    float x = sv * output_multiplier;
+                    if (softcap > 0.0f) {
+                        x = sycl::tanh(x / softcap) * softcap;
+                    }
+                    out_ids_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = si;
+                    out_vals_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = x;
+                }
             }
-            const float win_v = sm_val[0];
-            const int32_t win_id = sm_id[0];
+            sycl::group_barrier(grp);
+            const int32_t win_id = sm_win[t & 1];
             if (best_pos >= 0 && best_id == win_id) {
                 rv[best_pos] = -3.4e38f;
-            }
-            if (lid == 0) {
-                float x = win_v * output_multiplier;
-                if (softcap > 0.0f) {
-                    x = sycl::tanh(x / softcap) * softcap;
-                }
-                out_ids_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = win_id;
-                out_vals_dev[static_cast<size_t>(row) * static_cast<size_t>(k) + t] = x;
             }
             sycl::group_barrier(grp);
         }
@@ -657,6 +702,339 @@ struct DFlash2LmHeadW8A16EsimdKernel {
     }
 };
 
+
+// --- 9b. Single-pass ESIMD 8-row NF4 (std map, gs=64, K%256==0) GEMV & Gate+Up+SwiGLU ---
+inline constexpr float kDf2Nf4Map[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f,
+};
+constexpr int kDf2Nf4LutBytes = 1024;
+
+SYCL_ESIMD_FUNCTION inline float df2_reduce_simd32(df2_esimd_simd<float, 32> v) {
+    df2_esimd_simd<float, 16> s16 = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+    df2_esimd_simd<float, 8>  s8  = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+    df2_esimd_simd<float, 4>  s4  = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+    return (s4[0] + s4[1]) + (s4[2] + s4[3]);
+}
+
+template <int RowsPerWG, int KSplit, bool ScaleBf16>
+struct DFlash2Nf4GemvR8EsimdKernel {
+    const uint8_t* W_packed;
+    const void* scales;
+    const bf16* X;
+    bf16* Y;
+    int N;
+    int K;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kStaticRows = 8;
+        constexpr int kWgThreads = RowsPerWG * KSplit;
+        constexpr int kSlmBytes = kDf2Nf4LutBytes + (KSplit > 1 ? kWgThreads * kStaticRows * 4 : 0);
+        esimd::slm_init<kSlmBytes>();
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        for (int b = lid; b < 256; b += kWgThreads) {
+            const uint16_t u0 = sycl::bit_cast<uint16_t>(sycl::half(kDf2Nf4Map[(b >> 4) & 0xF]));
+            const uint16_t u1 = sycl::bit_cast<uint16_t>(sycl::half(kDf2Nf4Map[b & 0xF]));
+            esimd::slm_scalar_store<uint32_t>(
+                b * 4, static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
+        }
+        esimd::barrier();
+
+        const int local_row = lid / KSplit;
+        const int k_tid = lid % KSplit;
+        const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+        const bool valid_row = (n < N);
+        if constexpr (KSplit == 1) {
+            if (!valid_row) return;
+        }
+
+        const int half_k = K >> 1;
+        const int num_groups = K >> 6;
+        const uint8_t* w_row = W_packed + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+        const size_t s_off = static_cast<size_t>(n) * static_cast<size_t>(num_groups);
+
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_x64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s{
+            esimd::alignment<8>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        auto load_w128 = [&](int k) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<uint8_t, 128> {
+            auto u = esimd::block_load<uint32_t, 32>(
+                reinterpret_cast<const uint32_t*>(w_row + (k >> 1)), props_w64);
+            return u.template bit_cast_view<uint8_t>().read();
+        };
+        auto load_s4 = [&](int g) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<float, 4> {
+            if constexpr (ScaleBf16) {
+                return esimd::convert<float>(esimd::block_load<bf16, 4>(
+                    static_cast<const bf16*>(scales) + s_off + g, props_s));
+            } else {
+                return esimd::block_load<float, 4>(
+                    static_cast<const float*>(scales) + s_off + g, props_s);
+            }
+        };
+
+        df2_esimd_simd<float, 32> acc[kStaticRows];
+#pragma unroll
+        for (int r = 0; r < kStaticRows; ++r) acc[r] = 0.0f;
+
+        auto process_256 = [&](df2_esimd_simd<uint8_t, 128>& wb, int k_base,
+                               const df2_esimd_simd<float, 4>& sc4) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int k = k_base + (sub << 6);
+                const float sc = sc4[sub];
+                df2_esimd_simd<uint32_t, 32> off =
+                    esimd::convert<uint32_t>(wb.template select<32, 1>(sub * 32).read()) << 2;
+                df2_esimd_simd<uint32_t, 32> pairs = esimd::slm_gather<uint32_t, 32>(off);
+                auto w_h64 = pairs.template bit_cast_view<sycl::half>();
+                df2_esimd_simd<float, 32> w_lo = esimd::convert<float>(w_h64.template select<32, 1>(0).read()) * sc;
+                df2_esimd_simd<float, 32> w_hi = esimd::convert<float>(w_h64.template select<32, 1>(32).read()) * sc;
+#pragma unroll
+                for (int r = 0; r < kStaticRows; ++r) {
+                    df2_esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(
+                        X + static_cast<size_t>(r) * static_cast<size_t>(K) + k, props_x64);
+                    df2_esimd_simd<float, 32> x_lo = esimd::convert<float>(x64.template select<32, 1>(0).read());
+                    df2_esimd_simd<float, 32> x_hi = esimd::convert<float>(x64.template select<32, 1>(32).read());
+                    acc[r] += w_lo * x_lo;
+                    acc[r] += w_hi * x_hi;
+                }
+            }
+        };
+
+        const int total_blks = K >> 8;
+        const int b_per_t = (total_blks + KSplit - 1) / KSplit;
+        const int b_start = k_tid * b_per_t;
+        const int b_end = (b_start + b_per_t < total_blks) ? (b_start + b_per_t) : total_blks;
+
+        if (valid_row && b_start < b_end) {
+            auto w_cur = load_w128(b_start << 8);
+            auto s_cur = load_s4(b_start << 2);
+            for (int b = b_start; b < b_end - 1; ++b) {
+                auto w_nxt = load_w128((b + 1) << 8);
+                auto s_nxt = load_s4((b + 1) << 2);
+                process_256(w_cur, b << 8, s_cur);
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+            }
+            process_256(w_cur, (b_end - 1) << 8, s_cur);
+        }
+
+        float sums[kStaticRows];
+#pragma unroll
+        for (int r = 0; r < kStaticRows; ++r) {
+            sums[r] = df2_reduce_simd32(acc[r]);
+        }
+
+        if constexpr (KSplit == 1) {
+#pragma unroll
+            for (int r = 0; r < kStaticRows; ++r) {
+                Y[static_cast<size_t>(r) * static_cast<size_t>(N) + n] = bf16(sums[r]);
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < kStaticRows; ++r) {
+                esimd::slm_scalar_store<float>(kDf2Nf4LutBytes + (lid * kStaticRows + r) * 4, sums[r]);
+            }
+            esimd::barrier();
+            if (valid_row && k_tid == 0) {
+#pragma unroll
+                for (int r = 0; r < kStaticRows; ++r) {
+                    float total = sums[r];
+#pragma unroll
+                    for (int t = 1; t < KSplit; ++t) {
+                        total += esimd::slm_scalar_load<float>(
+                            kDf2Nf4LutBytes + ((local_row * KSplit + t) * kStaticRows + r) * 4);
+                    }
+                    Y[static_cast<size_t>(r) * static_cast<size_t>(N) + n] = bf16(total);
+                }
+            }
+        }
+    }
+};
+
+template <int RowsPerWG, bool ScaleBf16>
+struct DFlash2Nf4GateUpSwiGluR8EsimdKernel {
+    const uint8_t* W_packed;
+    const void* scales;
+    const bf16* X;
+    bf16* Y;
+    int ff_dim;
+    int K;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kStaticRows = 8;
+        esimd::slm_init<kDf2Nf4LutBytes>();
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        for (int b = lid; b < 256; b += RowsPerWG) {
+            const uint16_t u0 = sycl::bit_cast<uint16_t>(sycl::half(kDf2Nf4Map[(b >> 4) & 0xF]));
+            const uint16_t u1 = sycl::bit_cast<uint16_t>(sycl::half(kDf2Nf4Map[b & 0xF]));
+            esimd::slm_scalar_store<uint32_t>(
+                b * 4, static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
+        }
+        esimd::barrier();
+
+        const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + lid;
+        if (n >= ff_dim) return;
+
+        const int half_k = K >> 1;
+        const int num_groups = K >> 6;
+        const int total_blks = K >> 8;
+
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_x64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s{
+            esimd::alignment<8>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        float g_sums[kStaticRows];
+        float u_sums[kStaticRows];
+
+        #pragma nounroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int row_idx = n + pass * ff_dim;
+            const uint8_t* w_row = W_packed + static_cast<size_t>(row_idx) * static_cast<size_t>(half_k);
+            const size_t s_off = static_cast<size_t>(row_idx) * static_cast<size_t>(num_groups);
+            auto load_w128 = [&](int k) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<uint8_t, 128> {
+                auto u = esimd::block_load<uint32_t, 32>(
+                    reinterpret_cast<const uint32_t*>(w_row + (k >> 1)), props_w64);
+                return u.template bit_cast_view<uint8_t>().read();
+            };
+            auto load_s4 = [&](int g) SYCL_ESIMD_FUNCTION -> df2_esimd_simd<float, 4> {
+                if constexpr (ScaleBf16) {
+                    return esimd::convert<float>(esimd::block_load<bf16, 4>(
+                        static_cast<const bf16*>(scales) + s_off + g, props_s));
+                } else {
+                    return esimd::block_load<float, 4>(
+                        static_cast<const float*>(scales) + s_off + g, props_s);
+                }
+            };
+            df2_esimd_simd<float, 32> acc[kStaticRows];
+#pragma unroll
+            for (int r = 0; r < kStaticRows; ++r) acc[r] = 0.0f;
+
+            auto process_256 = [&](df2_esimd_simd<uint8_t, 128>& wb, int k_base,
+                                   const df2_esimd_simd<float, 4>& sc4) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int k = k_base + (sub << 6);
+                    const float sc = sc4[sub];
+                    df2_esimd_simd<uint32_t, 32> off =
+                        esimd::convert<uint32_t>(wb.template select<32, 1>(sub * 32).read()) << 2;
+                    df2_esimd_simd<uint32_t, 32> pairs = esimd::slm_gather<uint32_t, 32>(off);
+                    auto w_h64 = pairs.template bit_cast_view<sycl::half>();
+                    df2_esimd_simd<float, 32> w_lo = esimd::convert<float>(w_h64.template select<32, 1>(0).read()) * sc;
+                    df2_esimd_simd<float, 32> w_hi = esimd::convert<float>(w_h64.template select<32, 1>(32).read()) * sc;
+#pragma unroll
+                    for (int r = 0; r < kStaticRows; ++r) {
+                        df2_esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(
+                            X + static_cast<size_t>(r) * static_cast<size_t>(K) + k, props_x64);
+                        df2_esimd_simd<float, 32> x_lo = esimd::convert<float>(x64.template select<32, 1>(0).read());
+                        df2_esimd_simd<float, 32> x_hi = esimd::convert<float>(x64.template select<32, 1>(32).read());
+                        acc[r] += w_lo * x_lo;
+                        acc[r] += w_hi * x_hi;
+                    }
+                }
+            };
+
+            auto w_cur = load_w128(0);
+            auto s_cur = load_s4(0);
+            for (int b = 0; b < total_blks - 1; ++b) {
+                auto w_nxt = load_w128((b + 1) << 8);
+                auto s_nxt = load_s4((b + 1) << 2);
+                process_256(w_cur, b << 8, s_cur);
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+            }
+            process_256(w_cur, (total_blks - 1) << 8, s_cur);
+
+            if (pass == 0) {
+#pragma unroll
+                for (int r = 0; r < kStaticRows; ++r) g_sums[r] = df2_reduce_simd32(acc[r]);
+            } else {
+#pragma unroll
+                for (int r = 0; r < kStaticRows; ++r) u_sums[r] = df2_reduce_simd32(acc[r]);
+            }
+        }
+
+        df2_esimd_simd<float, 8> gv, uv;
+#pragma unroll
+        for (int r = 0; r < kStaticRows; ++r) {
+            gv[r] = g_sums[r];
+            uv[r] = u_sums[r];
+        }
+        df2_esimd_simd<float, 8> outv = (gv / (1.0f + esimd::exp(-gv))) * uv;
+#pragma unroll
+        for (int r = 0; r < kStaticRows; ++r) {
+            Y[static_cast<size_t>(r) * static_cast<size_t>(ff_dim) + n] = bf16(outv[r]);
+        }
+    }
+};
+
+template <int RowsPerWG, int KSplit, bool ScaleBf16>
+void launch_nf4_gemv_r8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                                 const uint8_t* W_packed, const void* scales,
+                                 const bf16* X, bf16* Y, int N, int K, const char* name) {
+    constexpr uint32_t kWg = static_cast<uint32_t>(RowsPerWG * KSplit);
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(kWg), sycl::range<1>(kWg)),
+            DFlash2Nf4GemvR8EsimdKernel<RowsPerWG, KSplit, ScaleBf16>{nullptr, nullptr, nullptr, nullptr, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2Nf4GemvR8EsimdKernel<RowsPerWG, KSplit, ScaleBf16>>(actx, name, 6);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(W_packed), &W_packed), "df2_nf4r8 arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(scales), &scales), "df2_nf4r8 arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(X), &X), "df2_nf4r8 arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(Y), &Y), "df2_nf4r8 arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "df2_nf4r8 arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "df2_nf4r8 arg5");
+    l0_check(zeKernelSetGroupSize(zk, kWg, 1, 1), "df2_nf4r8 setGroupSize");
+    const uint32_t wgs = static_cast<uint32_t>((N + RowsPerWG - 1) / RowsPerWG);
+    ze_group_count_t d{wgs, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_nf4r8 launch");
+}
+
+template <int RowsPerWG, bool ScaleBf16>
+void launch_nf4_gu_r8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                               const uint8_t* W_packed, const void* scales,
+                               const bf16* X, bf16* Y, int ff_dim, int K, const char* name) {
+    constexpr uint32_t kWg = static_cast<uint32_t>(RowsPerWG);
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(kWg), sycl::range<1>(kWg)),
+            DFlash2Nf4GateUpSwiGluR8EsimdKernel<RowsPerWG, ScaleBf16>{nullptr, nullptr, nullptr, nullptr, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<DFlash2Nf4GateUpSwiGluR8EsimdKernel<RowsPerWG, ScaleBf16>>(actx, name, 6);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(W_packed), &W_packed), "df2_nf4gur8 arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(scales), &scales), "df2_nf4gur8 arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(X), &X), "df2_nf4gur8 arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(Y), &Y), "df2_nf4gur8 arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(ff_dim), &ff_dim), "df2_nf4gur8 arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "df2_nf4gur8 arg5");
+    l0_check(zeKernelSetGroupSize(zk, kWg, 1, 1), "df2_nf4gur8 setGroupSize");
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + RowsPerWG - 1) / RowsPerWG);
+    ze_group_count_t d{wgs, 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_nf4gur8 launch");
+}
+
 template <bool ScaleBf16, int StaticRows>
 void launch_lmhead_w8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                                const int8_t* wp, const void* sp,
@@ -707,14 +1085,21 @@ struct DFlash2BlockAttnSplitKStage1Kernel {
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int global_sg = static_cast<int>(item.get_group(0)) * kDf2AttnSplitKWgSgs + sg_id;
-        const int qh = global_sg / kDFlash2AttnSplitK;
-        const int split = global_sg % kDFlash2AttnSplitK;
-        if (qh >= block_size * num_heads) return;
+        const int total_qh = block_size * num_heads;
+        if (global_sg >= total_qh * kDFlash2AttnSplitK) return;
 
-        const int q_idx = qh / num_heads;
-        const int h = qh % num_heads;
+        // Map consecutive subgroups within the same WG (8 subgroups/WG) to GQA heads
+        // sharing the SAME (q_idx, kv_head, split) so all 8 subgroups read the exact
+        // same KV cache lines in lockstep (100% L1 hit, up to 8x less L2/VRAM KV traffic!).
         const int gqa_rep = num_heads / num_kv_heads;
-        const int kh = h / gqa_rep;
+        const int gqa_idx = global_sg % gqa_rep;
+        const int rest0 = global_sg / gqa_rep;
+        const int split = rest0 % kDFlash2AttnSplitK;
+        const int rest1 = rest0 / kDFlash2AttnSplitK;
+        const int kh = rest1 % num_kv_heads;
+        const int q_idx = rest1 / num_kv_heads;
+        const int h = kh * gqa_rep + gqa_idx;
+        const int qh = q_idx * num_heads + h;
         const int prefix_len = d_prefix_len[0];
         const int q_pos = prefix_len + q_idx;
 
@@ -740,16 +1125,21 @@ struct DFlash2BlockAttnSplitKStage1Kernel {
             return;
         }
 
-        const float scale = sycl::rsqrt(static_cast<float>(HeadDim));
+        constexpr float kLog2E = 1.4426950408889634f;
+        const float scale_log2e = sycl::rsqrt(static_cast<float>(HeadDim)) * kLog2E;
         const bf16* q_ptr = q + static_cast<size_t>(qh) * HeadDim;
+        const int d_lane = lane * kElems;
         float q_reg[kElems];
         float acc[kElems];
+        {
+            const auto qv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(q_ptr + d_lane);
 #pragma unroll
-        for (int e = 0; e < kElems; ++e) {
-            q_reg[e] = static_cast<float>(q_ptr[e * 16 + lane]);
-            acc[e] = 0.0f;
+            for (int e = 0; e < kElems; ++e) {
+                q_reg[e] = static_cast<float>(qv[e]) * scale_log2e;
+                acc[e] = 0.0f;
+            }
         }
-        float m_val = -1e30f;
+        float m_val = -1e30f; // stored in log2 space; converted back to ln at end
         float l_val = 0.0f;
 
         for (int step = s_beg; step < s_end; ++step) {
@@ -770,22 +1160,33 @@ struct DFlash2BlockAttnSplitKStage1Kernel {
                 v_ptr = v_cur + off;
             }
 
+            const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_ptr + d_lane);
             float dot = 0.0f;
 #pragma unroll
             for (int e = 0; e < kElems; ++e) {
-                dot = sycl::fma(q_reg[e], static_cast<float>(k_ptr[e * 16 + lane]), dot);
+                dot = sycl::fma(q_reg[e], static_cast<float>(kv[e]), dot);
             }
-            const float total_dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
-            const float score = total_dot * scale;
-            const float new_m = sycl::fmax(m_val, score);
-            const float exp_old = sycl::exp(m_val - new_m);
-            const float exp_cur = sycl::exp(score - new_m);
-            l_val = l_val * exp_old + exp_cur;
+            const float score2 = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
+            const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_ptr + d_lane);
+            if (score2 > m_val) {
+                const float exp_old = (m_val <= -1e20f) ? 0.0f : sycl::native::exp2(m_val - score2);
+                l_val = l_val * exp_old + 1.0f;
 #pragma unroll
-            for (int e = 0; e < kElems; ++e) {
-                acc[e] = sycl::fma(exp_cur, static_cast<float>(v_ptr[e * 16 + lane]), acc[e] * exp_old);
+                for (int e = 0; e < kElems; ++e) {
+                    acc[e] = sycl::fma(acc[e], exp_old, static_cast<float>(vv[e]));
+                }
+                m_val = score2;
+            } else {
+                const float exp_cur = sycl::native::exp2(score2 - m_val);
+                l_val += exp_cur;
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) {
+                    acc[e] = sycl::fma(exp_cur, static_cast<float>(vv[e]), acc[e]);
+                }
             }
-            m_val = new_m;
+        }
+        if (m_val > -1e20f) {
+            m_val *= 0.6931471805599453f; // convert log2 max back to natural-log for Stage2
         }
 
         if (lane == 0) {
@@ -793,10 +1194,12 @@ struct DFlash2BlockAttnSplitKStage1Kernel {
             partial_l[ml_idx] = l_val;
         }
         float* po = partial_o + ml_idx * static_cast<size_t>(HeadDim);
+        sycl::vec<float, kElems> out_v;
 #pragma unroll
         for (int e = 0; e < kElems; ++e) {
-            po[e * 16 + lane] = acc[e];
+            out_v[e] = acc[e];
         }
+        *reinterpret_cast<sycl::vec<float, kElems>*>(po + d_lane) = out_v;
     }
 };
 
@@ -824,6 +1227,7 @@ struct DFlash2BlockAttnSplitKStage2Kernel {
         const float g_l = sycl::reduce_over_group(sg, l_s * my_alpha, sycl::plus<float>{});
         const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
 
+        const int d_lane = lane * kElems;
         float out_acc[kElems];
 #pragma unroll
         for (int e = 0; e < kElems; ++e) out_acc[e] = 0.0f;
@@ -832,17 +1236,20 @@ struct DFlash2BlockAttnSplitKStage2Kernel {
             const float a = sycl::select_from_group(sg, my_alpha, s);
             if (a == 0.0f) continue;
             const float* po = partial_o + (base_ml + static_cast<size_t>(s)) * static_cast<size_t>(HeadDim);
+            const auto pv = *reinterpret_cast<const sycl::vec<float, kElems>*>(po + d_lane);
 #pragma unroll
             for (int e = 0; e < kElems; ++e) {
-                out_acc[e] = sycl::fma(a, po[e * 16 + lane], out_acc[e]);
+                out_acc[e] = sycl::fma(a, pv[e], out_acc[e]);
             }
         }
 
         bf16* out_ptr = out + static_cast<size_t>(qh) * static_cast<size_t>(HeadDim);
+        sycl::vec<bf16, kElems> ov;
 #pragma unroll
         for (int e = 0; e < kElems; ++e) {
-            out_ptr[e * 16 + lane] = bf16(out_acc[e] * inv_l);
+            ov[e] = bf16(out_acc[e] * inv_l);
         }
+        *reinterpret_cast<sycl::vec<bf16, kElems>*>(out_ptr + d_lane) = ov;
     }
 };
 
@@ -1048,7 +1455,7 @@ void append_dflash2_row_topk_bf16_l0(
             sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
             DFlash2TopKStage2L0Kernel{nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0.0f, 0.0f});
     }
-    const int num_chunks = dflash2_topk_num_chunks(vocab_size);
+    const int num_chunks = (vocab_size + kL0TopkChunkSize - 1) / kL0TopkChunkSize;
     ze_kernel_handle_t zk1 = get_or_load_l0_kernel<DFlash2TopKStage1L0Kernel>(
         actx, "dflash2_topk_stage1_bf16", 7);
     l0_check(zeKernelSetArgumentValue(zk1, 0, sizeof(logits), &logits), "df2_tk1 arg0");
@@ -1103,6 +1510,42 @@ void append_dflash2_swiglu_bf16_l0(
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "df2_swiglu launch");
 }
 
+
+
+bool append_dflash2_nf4_gemv_r8_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const uint8_t* W_packed, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int N, int K, int group_size) {
+    if (rows != 8 || group_size != 64 || (K & 255) != 0 || N <= 0 || K <= 0) return false;
+    if (((reinterpret_cast<uintptr_t>(W_packed) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(X) & 63u) != 0)) return false;
+    if (N >= 4096) {
+        if (scale_is_bf16) launch_nf4_gemv_r8_esimd_l0<64, 1, true>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_64x1_bf16");
+        else               launch_nf4_gemv_r8_esimd_l0<64, 1, false>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_64x1_f32");
+    } else if (N >= 1024 && K >= 512) {
+        if (scale_is_bf16) launch_nf4_gemv_r8_esimd_l0<32, 2, true>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_32x2_bf16");
+        else               launch_nf4_gemv_r8_esimd_l0<32, 2, false>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_32x2_f32");
+    } else if (K >= 1024) {
+        if (scale_is_bf16) launch_nf4_gemv_r8_esimd_l0<8, 4, true>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_8x4_bf16");
+        else               launch_nf4_gemv_r8_esimd_l0<8, 4, false>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_8x4_f32");
+    } else {
+        if (scale_is_bf16) launch_nf4_gemv_r8_esimd_l0<64, 1, true>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_64x1_bf16");
+        else               launch_nf4_gemv_r8_esimd_l0<64, 1, false>(actx, cl, W_packed, scales, X, Y, N, K, "df2_nf4r8_64x1_f32");
+    }
+    return true;
+}
+
+bool append_dflash2_nf4_gate_up_swiglu_r8_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const uint8_t* W_packed, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int ff_dim, int K, int group_size) {
+    if (rows != 8 || group_size != 64 || (K & 255) != 0 || ff_dim <= 0 || K <= 0) return false;
+    if (((reinterpret_cast<uintptr_t>(W_packed) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(X) & 63u) != 0)) return false;
+    if (scale_is_bf16) launch_nf4_gu_r8_esimd_l0<64, true>(actx, cl, W_packed, scales, X, Y, ff_dim, K, "df2_nf4gur8_64_bf16");
+    else               launch_nf4_gu_r8_esimd_l0<64, false>(actx, cl, W_packed, scales, X, Y, ff_dim, K, "df2_nf4gur8_64_f32");
+    return true;
+}
 
 bool append_dflash2_lmhead_w8a16_fast_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,

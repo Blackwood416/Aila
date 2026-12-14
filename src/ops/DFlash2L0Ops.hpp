@@ -51,6 +51,16 @@ void append_dflash2_swiglu_bf16_l0(
 
 // Single-pass ESIMD 7-row / 8-row W8A16 (I8, group_size=64, K%256==0) LM Head.
 // Returns true if appended; false if unsupported (caller falls back to 4-row chunks).
+bool append_dflash2_nf4_gemv_r8_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const uint8_t* W_packed, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int N, int K, int group_size);
+
+bool append_dflash2_nf4_gate_up_swiglu_r8_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const uint8_t* W_packed, const void* scales, bool scale_is_bf16,
+    const bf16* X, bf16* Y, int rows, int ff_dim, int K, int group_size);
+
 bool append_dflash2_lmhead_w8a16_fast_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const void* W_q_i8, const void* scales, bool scale_is_bf16,

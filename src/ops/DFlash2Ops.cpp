@@ -1,5 +1,11 @@
 #include "DFlash2Ops.hpp"
 #include <algorithm>
+#if defined(__AVX2__) || defined(_M_AVX2) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+#endif
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -496,6 +502,82 @@ void dflash2_row_topk_bf16(
     });
 }
 
+namespace {
+
+inline void prefetch_bf16_row(const bf16* ptr, int len) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* p = reinterpret_cast<const char*>(ptr);
+    const int bytes = len * 2;
+    for (int b = 0; b < bytes; b += 64) {
+        _mm_prefetch(p + b, _MM_HINT_T0);
+    }
+#else
+    (void)ptr; (void)len;
+#endif
+}
+
+#if (defined(__clang__) || defined(__INTEL_LLVM_COMPILER)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2,fma")))
+inline float dot_f32_bf16_host_avx2(const float* ctx_vec, const bf16* succ_row, int rank) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    const uint16_t* sp = reinterpret_cast<const uint16_t*>(succ_row);
+    int r = 0;
+    for (; r + 15 < rank; r += 16) {
+        __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + r));
+        __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + r + 8));
+        __m256 s0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw0), 16));
+        __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw1), 16));
+        __m256 c0 = _mm256_loadu_ps(ctx_vec + r);
+        __m256 c1 = _mm256_loadu_ps(ctx_vec + r + 8);
+        acc0 = _mm256_fmadd_ps(c0, s0, acc0);
+        acc1 = _mm256_fmadd_ps(c1, s1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1));
+    float dot = _mm_cvtss_f32(sum);
+    for (; r < rank; ++r) {
+        dot += ctx_vec[r] * static_cast<float>(succ_row[r]);
+    }
+    return dot;
+}
+#endif
+
+inline float dot_f32_bf16_host(const float* ctx_vec, const bf16* succ_row, int rank) {
+#if (defined(__clang__) || defined(__INTEL_LLVM_COMPILER)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool s_has_avx2_fma = []() -> bool {
+#if defined(_WIN32)
+        int regs1[4] = {};
+        __cpuid(regs1, 1);
+        const bool osxsave = (regs1[2] & (1 << 27)) != 0;
+        const bool fma = (regs1[2] & (1 << 12)) != 0;
+        if (!osxsave || !fma) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
+        int regs7[4] = {};
+        __cpuidex(regs7, 7, 0);
+        return (regs7[1] & (1 << 5)) != 0;
+#else
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+    }();
+    if (s_has_avx2_fma) {
+        return dot_f32_bf16_host_avx2(ctx_vec, succ_row, rank);
+    }
+#endif
+    float dot = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        dot += ctx_vec[r] * static_cast<float>(succ_row[r]);
+    }
+    return dot;
+}
+
+} // namespace
+
 void dflash2_selector_greedy_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,
@@ -515,11 +597,24 @@ void dflash2_selector_greedy_host(
         if (!banned_tokens || banned_tokens->empty()) return false;
         return std::find(banned_tokens->begin(), banned_tokens->end(), static_cast<int>(cid)) != banned_tokens->end();
     };
-    std::vector<float> ctx_vec(static_cast<size_t>(rank));
+    alignas(32) float ctx_stack[512];
+    std::vector<float> ctx_heap;
+    float* ctx_vec = (rank <= 512) ? ctx_stack : (ctx_heap.resize(static_cast<size_t>(rank)), ctx_heap.data());
     int32_t prev_id = anchor_token_id;
     for (int e = 0; e < slots; ++e) {
         if (prev_id < 0 || prev_id >= vocab_size) {
             throw std::out_of_range("dflash2_selector_greedy_host: prev_id out of vocab range");
+        }
+        const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        // Issue DDR4 prefetches for all top_k candidate rows up front to overlap memory latency
+        // with ctx_vec preparation (MLP across 16 random 512B rows).
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            if (cid < 0 || cid >= vocab_size) {
+                throw std::out_of_range("dflash2_selector_greedy_host: candidate_id out of vocab range");
+            }
+            prefetch_bf16_row(succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank), rank);
         }
         const bf16* pred_row = pred_codebook_host + static_cast<size_t>(prev_id) * static_cast<size_t>(rank);
         const bf16* h_row = proj_h_host + static_cast<size_t>(e) * static_cast<size_t>(rank);
@@ -534,18 +629,10 @@ void dflash2_selector_greedy_host(
         int32_t best_tok = 0;
         float fallback_best = -std::numeric_limits<float>::infinity();
         int32_t fallback_tok = 0;
-        const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
-        const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
         for (int c = 0; c < top_k; ++c) {
             const int32_t cid = c_ids[c];
-            if (cid < 0 || cid >= vocab_size) {
-                throw std::out_of_range("dflash2_selector_greedy_host: candidate_id out of vocab range");
-            }
             const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
-            float dot = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                dot += ctx_vec[static_cast<size_t>(r)] * static_cast<float>(succ_row[r]);
-            }
+            const float dot = dot_f32_bf16_host(ctx_vec, succ_row, rank);
             const float score = u_vals[c] + dot;
             if (score > fallback_best) {
                 fallback_best = score;
@@ -633,11 +720,12 @@ void dflash2_selector_sample_host(
             if (cid < 0 || cid >= vocab_size) {
                 throw std::out_of_range("dflash2_selector_sample_host: candidate_id out of vocab range");
             }
+            prefetch_bf16_row(succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank), rank);
+        }
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
             const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
-            float dot = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                dot += ctx_vec[static_cast<size_t>(r)] * static_cast<float>(succ_row[r]);
-            }
+            const float dot = dot_f32_bf16_host(ctx_vec.data(), succ_row, rank);
             float score = u_vals[c] + dot;
             if (!std::isfinite(score)) score = -1e30f;
             all_entries.push_back({cid, score});

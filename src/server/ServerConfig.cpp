@@ -2323,8 +2323,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (!hasReserveEnv) {
                 const bool isBf16 = (dfQuant == "bf16" || dfQuant == "BF16" || dfQuant == "q0" || dfQuant == "Q0");
                 const char* reserve = isBf16
-                    ? (gpuCodebooks ? "2450" : "2150")
-                    : (gpuCodebooks ? "2090" : "1790");
+                    ? (gpuCodebooks ? "2100" : "1800")
+                    : (gpuCodebooks ? "1620" : "1320");
                 _putenv_s("AILA_Q4E_VRAM_RESERVE_MB", reserve);
             }
         }

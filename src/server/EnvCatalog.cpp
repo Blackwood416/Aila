@@ -133,9 +133,9 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         // 6. Qwen3.8-Flash-Next
         {"AILA_Q4E_EXPERT_CACHE_MB", "Qwen3.8-Flash-Next", "int", "0",
          "GPU expert slot pool budget in MiB (0=auto).", ""},
-        {"AILA_Q4E_VRAM_RESERVE_MB", "Qwen3.8-Flash-Next", "int", "1400",
+        {"AILA_Q4E_VRAM_RESERVE_MB", "Qwen3.8-Flash-Next", "int", "1050",
          "VRAM headroom reserved by auto expert cache (MiB).",
-         "Lowering below 1200 MiB risks WDDM paging stalls on 16 GB A770."},
+         "Clamped by live DXGI budget minus 512 MiB driver safety margin; lowering below 800 MiB risks WDDM paging."},
         {"AILA_Q4E_MAX_GPU_SLOTS", "Qwen3.8-Flash-Next", "int", "3456",
          "Max resident expert slots in GPU VRAM (3072 with MTP).", ""},
         {"AILA_Q4E_LM_HEAD_Q8", "Qwen3.8-Flash-Next", "bool", "1",

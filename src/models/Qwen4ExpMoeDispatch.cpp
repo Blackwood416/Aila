@@ -702,7 +702,7 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
     xmx_route_bucketed_ = false;
     static const bool s_bucket_route = aila::env::read_flag("AILA_Q4E_XMX_BUCKET_ROUTE", true);
     static const int s_prefill_xmx_gate_rows_top =
-        std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 1024));
+        std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 256));
     if (s_bucket_route && prefill_expert_xmx_ && count >= s_prefill_xmx_gate_rows_top &&
         expert_offsets_host_ && expert_curr_pos_host_ &&
         expert_map_token_host_ && expert_map_rank_host_) {
@@ -832,7 +832,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExperts(
     // parameter, and raising it to 4096 forced every band to pad that far and
     // measured 39,636 ms at M=7878 against 26,159 ms.
     static const int s_prefill_xmx_gate_rows =
-        std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 1024));
+        std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 256));
     if (prefill_expert_xmx_ && count >= s_prefill_xmx_gate_rows &&
         use_counts == nullptr && x_base == nullptr && moe_h_base == nullptr &&
         down_acc_base == nullptr && route_base == 0 && token_base == 0) {
