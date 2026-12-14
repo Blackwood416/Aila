@@ -859,110 +859,125 @@ public:
                                   bool allowFullMatch = false,
                                   bool forceEvict = false,
                                   const RequestRun* requester = nullptr) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!options.reuseSessions || cachedSessions.empty()) return {};
-        const size_t maxPrefix = allowFullMatch
-            ? prompt.size()
-            : (prompt.size() > 1 ? prompt.size() - 1 : 0);
-        std::vector<size_t> slotLcps(cachedSessions.size(), 0);
-        bool hasStrong = false;
-        size_t strongSelected = 0, strongBestLcp = 0;
-        bool strongBestExact = false;
-        for (size_t i = 0; i < cachedSessions.size(); ++i) {
-            const auto& tokens = cachedSessions[i].tokens;
-            const auto& spans = cachedSessions[i].imageSpans;
-            const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
-            slotLcps[i] = lcp;
-            const bool exact = (lcp == tokens.size());
-            const bool strong = !tokens.empty() &&
-                (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
-            if (strong && (!hasStrong || lcp > strongBestLcp || (lcp == strongBestLcp && exact && !strongBestExact))) {
-                hasStrong = true;
-                strongSelected = i;
-                strongBestLcp = lcp;
-                strongBestExact = exact;
-            }
-        }
-        size_t selected = 0;
-        size_t bestLcp = 0;
-        bool bestExact = false;
-        bool haveCandidate = false;
-        if (hasStrong) {
-            selected = strongSelected;
-            bestLcp = strongBestLcp;
-            bestExact = strongBestExact;
-            haveCandidate = true;
-        } else {
-            size_t otherActive = 0;
-            for (const auto& entry : active) {
-                if (entry.first != requester && entry.second.run && entry.second.run->UsesInferenceSlot()) {
-                    ++otherActive;
+        TakeSessionResult result;
+        std::vector<std::string> diagLines;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!options.reuseSessions || cachedSessions.empty()) return {};
+            const size_t maxPrefix = allowFullMatch
+                ? prompt.size()
+                : (prompt.size() > 1 ? prompt.size() - 1 : 0);
+            std::vector<size_t> slotLcps(cachedSessions.size(), 0);
+            bool hasStrong = false;
+            size_t strongSelected = 0, strongBestLcp = 0;
+            bool strongBestExact = false;
+            for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                const auto& tokens = cachedSessions[i].tokens;
+                const auto& spans = cachedSessions[i].imageSpans;
+                const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
+                slotLcps[i] = lcp;
+                const bool exact = (lcp == tokens.size());
+                const bool strong = !tokens.empty() &&
+                    (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
+                if (strong && (!hasStrong || lcp > strongBestLcp || (lcp == strongBestLcp && exact && !strongBestExact))) {
+                    hasStrong = true;
+                    strongSelected = i;
+                    strongBestLcp = lcp;
+                    strongBestExact = exact;
                 }
             }
-            if (forceEvict || cachedSessions.size() + otherActive >= options.maxSessions) {
-                for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                    if (cachedSessions[i].locked) continue;
-                    const size_t candLen = cachedSessions[i].tokens.size();
-                    const size_t candLcp = slotLcps[i];
-                    const bool promptMatch = maxPrefix > 0 &&
-                        (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
-                    if (promptMatch && (!haveCandidate || candLcp > bestLcp ||
-                        (candLcp == bestLcp && candLen < cachedSessions[selected].tokens.size()))) {
-                        haveCandidate = true;
-                        selected = i;
-                        bestLcp = candLcp;
-                        bestExact = (candLcp == candLen);
+            size_t selected = 0;
+            size_t bestLcp = 0;
+            bool bestExact = false;
+            bool haveCandidate = false;
+            if (hasStrong) {
+                selected = strongSelected;
+                bestLcp = strongBestLcp;
+                bestExact = strongBestExact;
+                haveCandidate = true;
+            } else {
+                size_t otherActive = 0;
+                for (const auto& entry : active) {
+                    if (entry.first != requester && entry.second.run && entry.second.run->UsesInferenceSlot()) {
+                        ++otherActive;
                     }
                 }
-                if (!haveCandidate) {
+                if (forceEvict || cachedSessions.size() + otherActive >= options.maxSessions) {
                     for (size_t i = 0; i < cachedSessions.size(); ++i) {
                         if (cachedSessions[i].locked) continue;
                         const size_t candLen = cachedSessions[i].tokens.size();
                         const size_t candLcp = slotLcps[i];
-                        if (!haveCandidate ||
-                            candLen < cachedSessions[selected].tokens.size() ||
-                            (candLen == cachedSessions[selected].tokens.size() && candLcp < bestLcp)) {
+                        const bool promptMatch = maxPrefix > 0 &&
+                            (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
+                        if (promptMatch && (!haveCandidate || candLcp > bestLcp ||
+                            (candLcp == bestLcp && candLen < cachedSessions[selected].tokens.size()))) {
                             haveCandidate = true;
                             selected = i;
                             bestLcp = candLcp;
                             bestExact = (candLcp == candLen);
                         }
                     }
+                    if (!haveCandidate) {
+                        for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                            if (cachedSessions[i].locked) continue;
+                            const size_t candLen = cachedSessions[i].tokens.size();
+                            const size_t candLcp = slotLcps[i];
+                            if (!haveCandidate ||
+                                candLen < cachedSessions[selected].tokens.size() ||
+                                (candLen == cachedSessions[selected].tokens.size() && candLcp < bestLcp)) {
+                                haveCandidate = true;
+                                selected = i;
+                                bestLcp = candLcp;
+                                bestExact = (candLcp == candLen);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if (prefix_diag_enabled()) {
-            for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                const auto& tokens = cachedSessions[i].tokens;
-                const auto& spans = cachedSessions[i].imageSpans;
-                const size_t diagCommon = std::min(tokens.size(), prompt.size());
-                size_t diverge = 0;
-                while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
-                const size_t slotLcp = slotLcps[i];
-                const bool slotExact = (slotLcp == tokens.size());
-                AILA_LOG_WARN("[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
-                              "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
-                    i, tokens.size(), spans.size(), cachedSessions[i].locked ? 1 : 0,
-                    prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
-                    diverge < tokens.size() ? (long long)tokens[diverge] : -1,
-                    diverge < prompt.size() ? (long long)prompt[diverge] : -1);
+            if (prefix_diag_enabled()) {
+                // Collect [PfxDiag] lines under `mutex`, then emit after unlock:
+                // AILA_LOG_WARN routes to ObserveLogLine("aila") which locks `mutex`.
+                diagLines.reserve(cachedSessions.size() + 1);
+                char buf[512];
+                for (size_t i = 0; i < cachedSessions.size(); ++i) {
+                    const auto& tokens = cachedSessions[i].tokens;
+                    const auto& spans = cachedSessions[i].imageSpans;
+                    const size_t diagCommon = std::min(tokens.size(), prompt.size());
+                    size_t diverge = 0;
+                    while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
+                    const size_t slotLcp = slotLcps[i];
+                    const bool slotExact = (slotLcp == tokens.size());
+                    std::snprintf(buf, sizeof(buf),
+                        "[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
+                        "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
+                        i, tokens.size(), spans.size(), cachedSessions[i].locked ? 1 : 0,
+                        prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
+                        diverge < tokens.size() ? (long long)tokens[diverge] : -1,
+                        diverge < prompt.size() ? (long long)prompt[diverge] : -1);
+                    diagLines.emplace_back(buf);
+                }
+                std::snprintf(buf, sizeof(buf),
+                    "[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
+                    prompt.size(), promptSpans.size(), cachedSessions.size(), haveCandidate ? 1 : 0,
+                    haveCandidate ? selected : 0,
+                    haveCandidate ? cachedSessions[selected].tokens.size() : 0,
+                    haveCandidate ? bestLcp : 0, haveCandidate && bestExact ? 1 : 0,
+                    hasStrong ? 1 : 0, forceEvict ? 1 : 0);
+                diagLines.emplace_back(buf);
             }
-            AILA_LOG_WARN("[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
-                prompt.size(), promptSpans.size(), cachedSessions.size(), haveCandidate ? 1 : 0,
-                haveCandidate ? selected : 0,
-                haveCandidate ? cachedSessions[selected].tokens.size() : 0,
-                haveCandidate ? bestLcp : 0, haveCandidate && bestExact ? 1 : 0,
-                hasStrong ? 1 : 0, forceEvict ? 1 : 0);
+            if (haveCandidate) {
+                result.session = std::move(cachedSessions[selected].session);
+                result.cachedTokens = cachedSessions[selected].tokens.size();
+                result.cachedTokenIds = std::move(cachedSessions[selected].tokens);
+                result.cachedImageSpans = std::move(cachedSessions[selected].imageSpans);
+                result.commonPrefix = bestLcp;
+                result.locked = cachedSessions[selected].locked;
+                cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(selected));
+            }
         }
-        if (!haveCandidate) return {};
-        TakeSessionResult result;
-        result.session = std::move(cachedSessions[selected].session);
-        result.cachedTokens = cachedSessions[selected].tokens.size();
-        result.cachedTokenIds = std::move(cachedSessions[selected].tokens);
-        result.cachedImageSpans = std::move(cachedSessions[selected].imageSpans);
-        result.commonPrefix = bestLcp;
-        result.locked = cachedSessions[selected].locked;
-        cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(selected));
+        for (const auto& line : diagLines) {
+            AILA_LOG_WARN("%s", line.c_str());
+        }
         return result;
     }
 
@@ -1019,6 +1034,10 @@ public:
 
     void KeepSession(CachedSession value, const RequestRun* sourceRun = nullptr) {
         std::vector<std::shared_ptr<host::InferenceSession>> evicted;
+        const bool diag = prefix_diag_enabled();
+        size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
+        bool diagLocked = false, diagStored = false;
+        uint32_t diagMaxSessions = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (sourceRun) {
@@ -1046,17 +1065,27 @@ public:
                     ++evictedCount;
                 }
             }
-            if (prefix_diag_enabled()) {
-                AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu locked=%d idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
-                    value.tokens.size(), value.imageSpans.size(), value.locked ? 1 : 0,
-                    cachedSessions.size() + evictedCount, options.maxSessions,
-                    evictedCount, keep ? 1 : 0);
+            if (diag) {
+                diagTokens = value.tokens.size();
+                diagImgs = value.imageSpans.size();
+                diagLocked = value.locked;
+                diagIdleBefore = cachedSessions.size() + evictedCount;
+                diagMaxSessions = options.maxSessions;
+                diagEvicted = evictedCount;
+                diagStored = keep;
             }
             if (keep) {
                 cachedSessions.push_back(std::move(value));
             } else if (value.session) {
                 evicted.push_back(std::move(value.session));
             }
+        }
+        if (diag) {
+            // Emit outside `mutex` to avoid ObserveLogLine("aila") self-deadlock.
+            AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu locked=%d idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
+                diagTokens, diagImgs, diagLocked ? 1 : 0,
+                diagIdleBefore, diagMaxSessions,
+                diagEvicted, diagStored ? 1 : 0);
         }
         for (auto& session : evicted) {
             if (session) session->Release();
@@ -2743,6 +2772,12 @@ void RequestRun::Execute() noexcept {
                         state.contextLength ? (long long)*state.contextLength : -1LL,
                         completedTokens.size(), keep ? keepLen : 0, completedImageSpans.size(),
                         wasCancelledOrAborted ? 1 : 0, keep ? 1 : 0);
+                } else if (!keep && !wasCancelledOrAborted && !completedTokens.empty()) {
+                    DefaultServerLog().Warn("http",
+                        "Prefix cache skipped on release for id=" + identity.id +
+                        " busy=" + std::string(state.busy ? "1" : "0") +
+                        " ctx_len=" + (state.contextLength ? std::to_string(*state.contextLength) : std::string("-1")) +
+                        " completed=" + std::to_string(completedTokens.size()));
                 }
                 if (keep) {
                     completedTokens.resize(keepLen);
