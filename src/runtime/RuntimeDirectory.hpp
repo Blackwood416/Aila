@@ -12,6 +12,11 @@ namespace aila::runtime {
 
 #ifdef _WIN32
 std::filesystem::path proxy_module_path(HMODULE module);
+
+// CreateProcessW only inherits IDLE/BELOW_NORMAL without a priority flag and
+// resets ABOVE_NORMAL/HIGH back to NORMAL; mirror the parent's class onto a
+// suspended child process before resuming it.
+void propagate_parent_priority(HANDLE child_process) noexcept;
 #endif
 
 std::optional<std::wstring> runtime_directory_override();

@@ -39,6 +39,7 @@ struct ServerOptions {
     // corresponding worker process (empty = inherit process environment).
     std::string llmDeviceSelector;
     std::string mediaDeviceSelector;
+    std::string processPriority = "normal";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     std::string corsOrigin = "*";

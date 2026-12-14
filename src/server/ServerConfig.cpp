@@ -14,7 +14,10 @@
 #define AILA_SERVER_TEXT "AilaServer.exe"
 #define AILA_SPLIT_WORKER_TEXT "aila_runtime\\AilaWorker.exe"
 #else
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <sys/resource.h>
 #include <unistd.h>
 extern char** environ;
 #define AILA_WORKER_FILE_NAME "AilaWorker"
@@ -183,6 +186,7 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            kvType == other.kvType &&
            llmDeviceSelector == other.llmDeviceSelector &&
            mediaDeviceSelector == other.mediaDeviceSelector &&
+           processPriority == other.processPriority &&
            host == other.host &&
            port == other.port &&
            corsOrigin == other.corsOrigin &&
@@ -483,6 +487,10 @@ bool IsValidMtpMode(std::string_view value) noexcept {
     return value == "auto" || value == "on" || value == "off";
 }
 
+bool IsValidProcessPriority(std::string_view value) noexcept {
+    return value == "normal" || value == "above_normal" || value == "high";
+}
+
 bool IsValidTemperature(double value) noexcept {
     return std::isfinite(value) && value >= 0.0 && value <= 2.0 &&
            !(value > 0.0 && static_cast<float>(value) <= 0.0f);
@@ -644,6 +652,10 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
         InvalidParam("restart_required.media_device_selector",
                      "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
     }
+    if (!IsValidProcessPriority(config.processPriority)) {
+        InvalidParam("restart_required.process_priority",
+                     "process_priority must be normal, above_normal or high");
+    }
     if (config.kvType == "int8" && config.backend != "qwen4exp_nf4" && config.backend != "auto") {
         InvalidParam("restart_required.kv_type", "kv_type int8 is only supported by qwen4exp_nf4");
     }
@@ -802,7 +814,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
             "model", "backend", "kv_type", "llm_device_selector", "media_device_selector",
-            "host", "port", "cors_origin", "api_key",
+            "process_priority", "host", "port", "cors_origin", "api_key",
             "enable_webui", "log_file",
             "asr_model", "align_model", "tts_model", "yolo_model",
             "asr_max_seq", "align_max_seq", "tts_max_seq",
@@ -840,6 +852,15 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             }
             target.restartRequired.mediaDeviceSelector = std::move(value);
             if (presence) presence->mediaDeviceSelector = true;
+        }
+        if (rr.isMember("process_priority")) {
+            auto value = RequireString(rr["process_priority"], "restart_required.process_priority", false, 32);
+            if (!IsValidProcessPriority(value)) {
+                InvalidParam("restart_required.process_priority",
+                             "process_priority must be normal, above_normal or high");
+            }
+            target.restartRequired.processPriority = std::move(value);
+            if (presence) presence->processPriority = true;
         }
         if (rr.isMember("host")) {
             target.restartRequired.host = RequireString(rr["host"], "restart_required.host", false, 256);
@@ -1068,6 +1089,7 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["kv_type"] = config.kvType;
     value["llm_device_selector"] = config.llmDeviceSelector;
     value["media_device_selector"] = config.mediaDeviceSelector;
+    value["process_priority"] = config.processPriority;
     value["host"] = config.host;
     value["port"] = Json::UInt(config.port);
     value["cors_origin"] = config.corsOrigin;
@@ -1180,6 +1202,7 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.kvType = options.configuredKvType;
     config.llmDeviceSelector = options.llmDeviceSelector;
     config.mediaDeviceSelector = options.mediaDeviceSelector;
+    config.processPriority = options.processPriority;
     config.host = options.host;
     config.port = options.port;
     config.corsOrigin = options.corsOrigin;
@@ -1355,6 +1378,8 @@ constexpr CliOptionDef kCliOptions[] = {
      "ONEAPI_DEVICE_SELECTOR for the LLM worker process only (e.g. level_zero:0; empty = inherit)"},
     {"--media-device-selector", {}, CliArgKind::Required, "--media-device-selector VALUE",
      "ONEAPI_DEVICE_SELECTOR for ASR/align/TTS/YOLO worker processes only (e.g. level_zero:1; empty = inherit)"},
+    {"--process-priority", {}, CliArgKind::Required, "--process-priority LEVEL",
+     "Scheduling priority for server and child workers: normal (default), above_normal, high (or AILA_SERVER_PRIORITY env)"},
     {"--host", {}, CliArgKind::Required, "--host ADDR",
      "Listen address (127.0.0.1)"},
     {"--port", {}, CliArgKind::Required, "--port N",
@@ -1802,6 +1827,12 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             }
             options.mediaDeviceSelector = std::string(value);
             result.cliProvided.mediaDeviceSelector = true;
+        } else if (name == "--process-priority") {
+            if (!IsValidProcessPriority(value)) {
+                throw std::invalid_argument("--process-priority must be normal, above_normal or high");
+            }
+            options.processPriority = std::string(value);
+            result.cliProvided.processPriority = true;
         } else if (name == "--model-id") {
             if (!IsValidModelId(value)) {
                 throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
@@ -2008,6 +2039,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
             if (!cliProvided.llmDeviceSelector && filePresence.llmDeviceSelector && !fileConfig.restartRequired.llmDeviceSelector.empty()) options.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
             if (!cliProvided.mediaDeviceSelector && filePresence.mediaDeviceSelector && !fileConfig.restartRequired.mediaDeviceSelector.empty()) options.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
+            if (!cliProvided.processPriority && filePresence.processPriority) options.processPriority = fileConfig.restartRequired.processPriority;
             if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
             if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
             if (!cliProvided.corsOrigin && filePresence.corsOrigin) options.corsOrigin = fileConfig.restartRequired.corsOrigin;
@@ -2064,6 +2096,15 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         }
     }
 
+    if (const auto envPriority = ReadProcessEnvUtf8("AILA_SERVER_PRIORITY"); envPriority && !envPriority->empty()) {
+        if (!IsValidProcessPriority(*envPriority)) {
+            throw std::invalid_argument("Invalid AILA_SERVER_PRIORITY (expected normal, above_normal or high)");
+        }
+        options.processPriority = *envPriority;
+    }
+    if (!IsValidProcessPriority(options.processPriority)) {
+        throw std::invalid_argument("--process-priority must be normal, above_normal or high");
+    }
     if (!IsValidHost(options.host)) {
         throw std::invalid_argument("Invalid --host");
     }
@@ -2388,6 +2429,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
         if (filePresence.llmDeviceSelector) saved.restartRequired.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
         if (filePresence.mediaDeviceSelector) saved.restartRequired.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
+        if (filePresence.processPriority) saved.restartRequired.processPriority = fileConfig.restartRequired.processPriority;
         if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
         if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
         if (filePresence.corsOrigin) saved.restartRequired.corsOrigin = fileConfig.restartRequired.corsOrigin;
@@ -2517,5 +2559,39 @@ std::vector<std::string> CaptureEnvironmentBlock() {
 }
 
 #endif
+
+bool ApplyServerProcessPriority(std::string_view priority, std::string* warning) {
+    if (!IsValidProcessPriority(priority)) {
+        if (warning) *warning = "Invalid process priority level: " + std::string(priority);
+        return false;
+    }
+#ifdef _WIN32
+    DWORD cls = NORMAL_PRIORITY_CLASS;
+    if (priority == "above_normal") cls = ABOVE_NORMAL_PRIORITY_CLASS;
+    else if (priority == "high") cls = HIGH_PRIORITY_CLASS;
+    if (priority == "normal" && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+        return true;
+    }
+    if (!SetPriorityClass(GetCurrentProcess(), cls)) {
+        if (warning) {
+            *warning = "SetPriorityClass(" + std::string(priority) + ") failed (error=" +
+                std::to_string(GetLastError()) + ")";
+        }
+        return false;
+    }
+    return true;
+#else
+    if (priority == "normal") return true;
+    const int niceness = (priority == "high") ? -10 : -5;
+    errno = 0;
+    if (::setpriority(PRIO_PROCESS, 0, niceness) != 0) {
+        if (warning) {
+            *warning = "setpriority(" + std::to_string(niceness) + ") failed: " + std::strerror(errno);
+        }
+        return false;
+    }
+    return true;
+#endif
+}
 
 } // namespace aila::server

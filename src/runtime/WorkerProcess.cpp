@@ -2,6 +2,7 @@
 
 #include "ipc/Win32Pipe.hpp"
 #include "runtime/ChildEnvironment.hpp"
+#include "runtime/RuntimeDirectory.hpp"
 
 #include "simdjson.h"
 
@@ -1023,6 +1024,7 @@ void WorkerProcess::start(
                     utf8(normalized_worker.wstring()) + "', received '" +
                     utf8(launched_image.wstring()) + "'");
             }
+            propagate_parent_priority(child_process.get());
             if (ResumeThread(child_thread.get()) == (std::numeric_limits<DWORD>::max)()) {
                 throw std::runtime_error(win32_error("ResumeThread"));
             }
