@@ -258,3 +258,19 @@ For text-only generation — supporting **both greedy and lossless speculative s
 | `PP=2048` Prefill / `tg16` | `1241.8` / `59.1 tok/s` | `1196.6` / `56.8 tok/s` | **`1177.8` / `111.4 tok/s`** | `-5.1%` / **`1.88×`** | `draft=6.25 ms/step` at `ctx=2048` |
 | `PP=4096` Prefill / `tg16` | `1907.6` / `54.6 tok/s` | — | **`1839.7` / `100.6 tok/s`** | `-3.6%` / **`1.84×`** | Single-chunk prefill + `2056`-row tail cap |
 | `PP=8192` Prefill / `tg16` | `2264.5` / `54.0 tok/s` | — | **`2138.0` / `87.9 tok/s`** | `-5.6%` / **`1.63×`** | `draft=6.26 ms/step`, `40.2 MB` peak aux tmp |
+
+---
+
+## 7. Windows 11 Desktop Coexistence & Long-Context Server Tuning (16 GB Arc A770)
+
+When running `AilaServer` (`qwen4exp_nf4`, `Qwen4-35B-A3B BNB-NF4`) unattended on a **Windows 11 + 16 GB Arc A770** host shared with WDDM desktop consumers (DWM, browsers, remote desktop), single-stream `128K` / `256K` stability depends on reserving explicit DXGI headroom and avoiding private RAM exhaustion:
+
+- **Recommended Single-Stream Server Profile**:
+  - `--sessions 1 --decode-batch-size 1 --kv-type int8 --prefill-chunk-size 4096 --mtp --mtp-max-context <ctx>` (`131072` or `262144`), plus `AILA_Q4E_LM_HEAD_NF4=1` when maximizing GPU-resident MoE expert slots (`--cpu-threads` tuned to physical cores).
+  - Keep `--no-ple-host-ram` (the default) on 32 GB system-memory hosts at `256K`: `262K` INT8 QSA host KV/state mirrors allocate `~2.9 GiB` (`SessHost`), so leaving the `~11.9 GiB` PLE shards memory-mapped prevents unnecessary private commit growth.
+- **WDDM VRAM Reserve (`AILA_Q4E_VRAM_RESERVE_MB`)**:
+  - The built-in default (`1400 MB`, or `1200 MB` on quiet headless-like single-session setups) is comfortable at `128K`.
+  - At **`256K` (`--context 262144`)**, setting `AILA_Q4E_VRAM_RESERVE_MB=1800` reserves extra DXGI headroom for DWM/desktop surfaces before capping adaptive GPU expert slots (`6,531` GPU-resident / `3,709` CPU cold experts, `ModelResidentDevice=12.37 GiB`, `SessDev=421.5 MiB`, peak DXGI dedicated VRAM `~14.4 GB` / `15.9 GB`), preventing WDDM eviction stalls while holding `86.0–87.6 tok/s` decode and `1,755–1,887.6 tok/s` 12K prefill.
+- **Daemon Recovery & Prefix-Cache Hygiene**:
+  - Set `AILA_SERVER_EXIT_ON_WORKER_FAULT=1` under Windows Task Scheduler / service wrappers so faulted workers exit with code `3` for automatic restart (see [inference-server.md](inference-server.md)).
+  - Keep `system` prompts byte-identical across turns and append volatile state (timestamps, turn history) at the end so Hybrid GDN snapshots remain reusable under `--reuse-sessions 1`.

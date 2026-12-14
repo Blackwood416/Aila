@@ -238,7 +238,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 请求空闲超时（`--request-timeout-ms`，默认 `0` 不限制；显式配置 `1000..86400000` ms）采用独立 IO 计时器按“无进展空闲时长”滑动计算：每次会话就绪、视觉编码/提交或收到新 token 均顺延期限，因此持续吐字的流式长思考不会因总耗时超过阈值被中断；真正触发超时时先进入短暂优雅收尾窗口（未发响应头返回 HTTP 504 JSON，SSE 已开始则发送 `data: {"error":...}` + `[DONE]` 后半关闭），宽限期内仍未交付再强关连接。单次等待超时不主动杀掉共享 Worker。Session 异步释放后可能短暂占用容量，创建新 Session 遇到 ResourceLimit 时允许 2 秒重试窗口；取消与最终 JSON / `[DONE]` 接纳使用同一把锁，避免成功终态与取消同时被记录。
 
-关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。客户端主动取消请求后，底层会话回滚至已提交校验的 KV/状态前缀（并在重复 prompt 场景下保留 N-1 快照），供下一轮续用。Worker 故障使未完成请求失败，后续推理默认返回 503；若设置 `AILA_SERVER_EXIT_ON_WORKER_FAULT=1`，连续两次 500 ms 轮询检测到 LLM Worker 处于 `Faulted`/`Closed` 时服务端将以退出码 `3` 主动退出，配合 systemd 等进程守护自动重启恢复。
+关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。客户端主动取消请求后，底层会话回滚至已提交校验的 KV/状态前缀（并在重复 prompt 场景下保留 N-1 快照），供下一轮续用。Worker 故障使未完成请求失败，后续推理默认返回 503（便于开发态保留 `/health` 故障现场与转储排查）；生产环境若挂接 Windows 任务计划程序 / NSSM / systemd / 容器守护进程，建议显式设置 `AILA_SERVER_EXIT_ON_WORKER_FAULT=1`，连续两次 500 ms 轮询检测到 LLM Worker 处于 `Faulted`/`Closed` 时服务端将以退出码 `3` 主动退出并触发守护进程自动重启恢复。
 
 ## 依赖与额度边界
 
@@ -248,7 +248,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 聊天请求体与渲染后 prompt 的应用层上限默认按上下文自动缩放（`--max-body-bytes` 默认 `0`/`auto`，在 2 MiB–32 MiB 间随上下文线性扩展，256K 上下文自动为 16 MiB，也可显式配置 `65536..33554432`）；Drogon 框架层的请求体与内存上限为 64 MiB（视觉请求与媒体路由 `/v1/audio/*`、`/v1/vision/detections` 受此上限约束），连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
 
-远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
+远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。因此对 Hybrid 模型（`qwen4exp_nf4` / `qwen35_*`）启用 `--reuse-sessions 1` 时，客户端应**保持 `system` 提示词及稳定前缀逐字节不变**，将动态时间戳、轮次状态或工具结果追加在对话尾部：GDN 循环状态快照仅在已提交的序列长度边界记录，若只改动 `system` 末尾单个字段，即便前缀 LCP 达到 99% 也会因找不到 `<= lcp` 的检查点而触发 `trunc_restored=0`（整段重算 prefill，命中率降至 0%）；而保持不变前置前缀并在尾部追加新轮次时，可稳定命中最近检查点仅增量 prefill 新增末尾 token。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
 
 本服务当前用于本机或受控局域网 HTTP/1.1 文本与多模态推理（已支持 CORS 跨域、`--api-key` Bearer 鉴权以及文本、ASR 语音识别、TTS 语音合成、YOLO 目标检测接口）；TLS、HTTP/2、代理环境、持久连接、远程 URL 媒体拉取、完整内存准入和长期压力/性能分布仍需后续实现或验收。新增 decode 合批先完成独立数值与功能边界检查，再安排集中压力测试。
 
