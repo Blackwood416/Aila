@@ -44,6 +44,7 @@ struct RestartRequiredConfig {
     std::string kvType = "auto";
     std::string llmDeviceSelector;
     std::string mediaDeviceSelector;
+    std::string processPriority = "normal";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     std::string corsOrigin = "*";
@@ -96,6 +97,7 @@ struct ConfigPresence {
     bool kvType = false;
     bool llmDeviceSelector = false;
     bool mediaDeviceSelector = false;
+    bool processPriority = false;
     bool host = false;
     bool port = false;
     bool corsOrigin = false;
@@ -137,6 +139,7 @@ bool IsValidHost(std::string_view value) noexcept;
 bool IsConcreteBackend(std::string_view value) noexcept;
 bool IsValidBackend(std::string_view value) noexcept;
 bool IsValidKvType(std::string_view value) noexcept;
+bool IsValidProcessPriority(std::string_view value) noexcept;
 bool IsValidMtpMode(std::string_view value) noexcept;
 bool IsValidTemperature(double value) noexcept;
 bool IsValidMemorySampleMs(uint64_t value) noexcept;
@@ -200,6 +203,7 @@ std::string ServerCliUsage();
 CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOptions& options);
 CliParseResult ParseServerCliArgs(int argc, const char* const* argv, ServerOptions& options);
 void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& options);
+bool ApplyServerProcessPriority(std::string_view priority, std::string* warning = nullptr);
 
 bool TryApplyNoValueCliFlag(std::string_view name, ServerOptions& options, ConfigPresence& cliProvided) noexcept;
 bool TryApplyValueCliFlag(std::string_view name, std::string_view value,

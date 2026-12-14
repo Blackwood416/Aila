@@ -301,6 +301,14 @@ int main(int argc, char** argv) {
             return aila::server::tui::RunTuiApp(tuiOpts);
         }
 
+        std::string priorityWarning;
+        if (!aila::server::ApplyServerProcessPriority(options.processPriority, &priorityWarning)) {
+            aila::server::DefaultServerLog().Warn("server", priorityWarning);
+        } else if (options.processPriority != "normal") {
+            aila::server::DefaultServerLog().Info(
+                "server", "Applied process priority class: " + options.processPriority);
+        }
+
         bool restartRequested = false;
 #ifndef _WIN32
         InstallSignalHandlers();

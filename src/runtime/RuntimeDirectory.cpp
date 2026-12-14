@@ -96,6 +96,16 @@ fs::path proxy_module_path(HMODULE module) {
     }
 }
 
+void propagate_parent_priority(HANDLE child_process) noexcept {
+    if (child_process == nullptr) {
+        return;
+    }
+    const DWORD parent_priority = GetPriorityClass(GetCurrentProcess());
+    if (parent_priority != 0 && parent_priority != NORMAL_PRIORITY_CLASS) {
+        (void)SetPriorityClass(child_process, parent_priority);
+    }
+}
+
 #endif
 
 std::optional<std::wstring> runtime_directory_override() {

@@ -684,6 +684,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
         if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
+        if (flag == "--process-priority") return "above_normal";
         if (flag == "--default-temperature") return "0.6";
         if (flag == "--max-body-bytes" || flag == "--max-output-bytes" || flag == "--stream-buffer-bytes") return "65536";
         if (flag == "--stream-stall-ms" || flag == "--request-timeout-ms") return "1000";
@@ -1147,6 +1148,117 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     _wputenv_s(L"AILA_Q4E_MTP_MAX_CONTEXT", L"");
     _wputenv_s(L"AILA_INIT_WARMUP", L"");
     _wputenv_s(L"AILA_INIT_WARMUP_BATCH", L"");
+    _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+    std::filesystem::remove_all(base, ec);
+}
+
+void TestProcessPriorityConfigAndPrecedence() {
+    using namespace aila::server;
+    struct EnvResetGuard {
+        ~EnvResetGuard() { _wputenv_s(L"AILA_SERVER_PRIORITY", L""); }
+    } envResetGuard;
+
+    _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+
+    // 1. CLI parsing & validation
+    {
+        ServerOptions opts;
+        Expect(opts.processPriority == "normal", "Default processPriority must be normal");
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--process-priority", "above_normal"}, opts);
+        Expect(parsed.cliProvided.processPriority && opts.processPriority == "above_normal",
+               "--process-priority above_normal parsing failed");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--process-priority=high"}, opts);
+        Expect(parsed.cliProvided.processPriority && opts.processPriority == "high",
+               "--process-priority=high parsing failed");
+    }
+    ExpectThrows([&] {
+        ServerOptions opts;
+        (void)ParseServerCliArgs(std::vector<std::string>{"--process-priority", "realtime"}, opts);
+    }, "Invalid --process-priority must throw");
+
+    // 2. ApplyConfigPatch & ToJson roundtrip
+    {
+        PersistentServerConfig cfg;
+        cfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"process_priority":"above_normal"}})"),
+                         cfg, 4096, false);
+        Expect(cfg.restartRequired.processPriority == "above_normal", "Config patch process_priority failed");
+        Expect(ToJson(cfg.restartRequired)["process_priority"].asString() == "above_normal",
+               "ToJson process_priority mismatch");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"process_priority":"idle"}})"),
+                             cfg, 4096, false);
+        }, "Invalid config patch process_priority must throw");
+    }
+
+    // 3. Explicit Env (AILA_SERVER_PRIORITY) > CLI > Config > Default
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_priority_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto cfgPath = base / "aila-server.json";
+    {
+        PersistentServerConfig diskCfg;
+        diskCfg.restartRequired.model = q4Dir.u8string();
+        diskCfg.restartRequired.backend = "auto";
+        diskCfg.restartRequired.processPriority = "above_normal";
+        SaveConfigFileAtomic(cfgPath, diskCfg);
+    }
+
+    try {
+        // Config > Default
+        {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "above_normal", "Saved process_priority must override default");
+        }
+        // CLI > Config
+        {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string(), "--process-priority", "normal"
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "normal", "CLI --process-priority must override saved config");
+        }
+        // Explicit Env > CLI > Config
+        {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string(), "--process-priority", "normal"
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "high", "AILA_SERVER_PRIORITY must override CLI and config");
+        }
+        // Invalid Env throws
+        ExpectThrows([&] {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"invalid_level");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "Invalid AILA_SERVER_PRIORITY must throw");
+        _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+    } catch (...) {
+        std::filesystem::remove_all(base, ec);
+        throw;
+    }
     std::filesystem::remove_all(base, ec);
 }
 
@@ -1241,6 +1353,7 @@ int main() {
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
+        TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;

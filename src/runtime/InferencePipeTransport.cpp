@@ -405,6 +405,7 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     expected.executable = utf8(validated.worker.wstring());
     expected.runtimeDirectory = expected.currentDirectory = utf8(validated.runtime.wstring());
     expected.path = utf8(validated.runtime.wstring() + L";" + (systemRoot / L"System32").lexically_normal().wstring() + L";" + systemRoot.wstring());
+    propagate_parent_priority(transport->process.Get());
     if (ResumeThread(thread.Get()) == std::numeric_limits<DWORD>::max()) throw std::runtime_error(win_error("ResumeThread"));
     return transport;
 }
