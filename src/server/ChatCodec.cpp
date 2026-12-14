@@ -420,16 +420,29 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
     for (Json::ArrayIndex index = 0; index < messages.size(); ++index) {
         const auto& message = messages[index];
         const std::string prefix = "messages[" + std::to_string(index) + "]";
-        Fields(message, {"role", "content", "name", "reasoning_content", "tool_calls", "tool_call_id"}, prefix);
+        Fields(message, {"role", "content", "name", "reasoning_content", "reasoning", "tool_calls", "tool_call_id"}, prefix);
         const auto role = String(message["role"], prefix + ".role", false, 16);
         if (role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool") {
             throw ApiError(400, "unsupported_message_role", "Only system, developer, user, assistant and tool messages are supported", prefix + ".role");
         }
         if (role != "tool" && !pendingCalls.empty()) Invalid(prefix + ".role", "All pending tool calls require results before the next message");
         if (message.isMember("name")) String(message["name"], prefix + ".name", false, 64);
+        std::optional<std::string> reasoningContentValue;
+        std::optional<std::string> reasoningAliasValue;
         if (message.isMember("reasoning_content")) {
             if (role != "assistant") Invalid(prefix + ".reasoning_content", "Only assistant messages may carry reasoning_content");
-            String(message["reasoning_content"], prefix + ".reasoning_content");
+            if (!message["reasoning_content"].isNull()) {
+                reasoningContentValue = String(message["reasoning_content"], prefix + ".reasoning_content");
+            }
+        }
+        if (message.isMember("reasoning")) {
+            if (role != "assistant") Invalid(prefix + ".reasoning", "Only assistant messages may carry reasoning");
+            if (!message["reasoning"].isNull()) {
+                reasoningAliasValue = String(message["reasoning"], prefix + ".reasoning");
+            }
+        }
+        if (reasoningContentValue && reasoningAliasValue && *reasoningContentValue != *reasoningAliasValue) {
+            Invalid(prefix + ".reasoning", "Conflicting reasoning and reasoning_content values");
         }
         if (role == "tool") {
             const auto id = Identifier(message["tool_call_id"], prefix + ".tool_call_id", kMaxToolCallIdBytes);
@@ -1079,6 +1092,16 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         }
     }
     for (auto& message : normalized["messages"]) {
+        if (message.isMember("reasoning")) {
+            if (!message["reasoning"].isNull() &&
+                (!message.isMember("reasoning_content") || message["reasoning_content"].isNull())) {
+                message["reasoning_content"] = message["reasoning"];
+            }
+            message.removeMember("reasoning");
+        }
+        if (message.isMember("reasoning_content") && message["reasoning_content"].isNull()) {
+            message.removeMember("reasoning_content");
+        }
         if (message["content"].isNull()) message["content"] = "";
         if (!message["content"].isArray()) continue;
         std::string content;

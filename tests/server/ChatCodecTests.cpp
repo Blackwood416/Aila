@@ -3248,6 +3248,84 @@ int main() {
                 Expect(p8.images.size() == 8, "Expected 8 images for legacy worker cap to be accepted");
                 ExpectError([&] { PrepareChat(Serialize(makeMultiTurnBody(5, 4)), fixture.hybridVision, s8); },
                             400, "invalid_parameter", "messages[2].content[3]");
+            }},
+            {"assistant_reasoning_alias", [&] {
+                auto makeBody = [&](const Json::Value& assistantMsg) {
+                    Json::Value b(Json::objectValue);
+                    b["model"] = fixture.settings.modelId;
+                    b["max_tokens"] = 16;
+                    b["messages"] = Json::Value(Json::arrayValue);
+                    Json::Value u1(Json::objectValue);
+                    u1["role"] = "user";
+                    u1["content"] = "hi";
+                    b["messages"].append(u1);
+                    b["messages"].append(assistantMsg);
+                    Json::Value u2(Json::objectValue);
+                    u2["role"] = "user";
+                    u2["content"] = "next";
+                    b["messages"].append(u2);
+                    return b;
+                };
+
+                Json::Value asstAlias(Json::objectValue);
+                asstAlias["role"] = "assistant";
+                asstAlias["content"] = "hello";
+                asstAlias["reasoning"] = "thinking here";
+
+                Json::Value asstCanonical(Json::objectValue);
+                asstCanonical["role"] = "assistant";
+                asstCanonical["content"] = "hello";
+                asstCanonical["reasoning_content"] = "thinking here";
+
+                const auto pAlias = PrepareChat(Serialize(makeBody(asstAlias)), fixture.tokenizer, fixture.settings);
+                const auto pCanonical = PrepareChat(Serialize(makeBody(asstCanonical)), fixture.tokenizer, fixture.settings);
+                Expect(pAlias.chatRequest.messages.size() == 3 &&
+                       pAlias.chatRequest.messages[1].reasoning_content == "thinking here",
+                       "Assistant message reasoning alias must map to reasoning_content");
+                Expect(pAlias.promptIds == pCanonical.promptIds,
+                       "reasoning alias must render identically to reasoning_content");
+
+                // Both fields equal -> accepted
+                Json::Value asstBothEqual = asstCanonical;
+                asstBothEqual["reasoning"] = "thinking here";
+                const auto pBoth = PrepareChat(Serialize(makeBody(asstBothEqual)), fixture.tokenizer, fixture.settings);
+                Expect(pBoth.chatRequest.messages[1].reasoning_content == "thinking here",
+                       "Matching reasoning and reasoning_content must be accepted");
+
+                // Null alias -> accepted as empty
+                Json::Value asstNull(Json::objectValue);
+                asstNull["role"] = "assistant";
+                asstNull["content"] = "hello";
+                asstNull["reasoning"] = Json::Value(Json::nullValue);
+                const auto pNull = PrepareChat(Serialize(makeBody(asstNull)), fixture.tokenizer, fixture.settings);
+                Expect(pNull.chatRequest.messages[1].reasoning_content.empty(),
+                       "Null reasoning alias must be accepted as empty");
+
+                // Conflicting reasoning and reasoning_content -> 400
+                Json::Value asstConflict = asstCanonical;
+                asstConflict["reasoning"] = "different thought";
+                ExpectError([&] { PrepareChat(Serialize(makeBody(asstConflict)), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "messages[1].reasoning");
+
+                // Non-string reasoning -> 400
+                Json::Value asstBadType(Json::objectValue);
+                asstBadType["role"] = "assistant";
+                asstBadType["content"] = "hello";
+                asstBadType["reasoning"] = 123;
+                ExpectError([&] { PrepareChat(Serialize(makeBody(asstBadType)), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "messages[1].reasoning");
+
+                // Non-assistant role with reasoning -> 400
+                Json::Value badRoleBody(Json::objectValue);
+                badRoleBody["model"] = fixture.settings.modelId;
+                badRoleBody["messages"] = Json::Value(Json::arrayValue);
+                Json::Value badUser(Json::objectValue);
+                badUser["role"] = "user";
+                badUser["content"] = "hi";
+                badUser["reasoning"] = "forbidden";
+                badRoleBody["messages"].append(badUser);
+                ExpectError([&] { PrepareChat(Serialize(badRoleBody), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "messages[0].reasoning");
             }}
         };
         size_t failed = 0;
