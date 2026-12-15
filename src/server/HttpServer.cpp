@@ -902,7 +902,7 @@ public:
                         ++otherActive;
                     }
                 }
-                if (forceEvict || cachedSessions.size() + otherActive >= options.maxSessions) {
+                if (forceEvict || cachedSessions.size() + otherActive >= options.SessionCapacity()) {
                     for (size_t i = 0; i < cachedSessions.size(); ++i) {
                         if (cachedSessions[i].locked) continue;
                         const size_t candLen = cachedSessions[i].tokens.size();
@@ -999,7 +999,7 @@ public:
             }
         }
         if (otherActive > 0) return true;
-        return cachedSessions.size() < options.maxSessions;
+        return cachedSessions.size() < options.SessionCapacity();
     }
 
     void ObserveSession(const RequestRun* run, uint64_t sessionId, bool locked) {
@@ -1046,7 +1046,7 @@ public:
             bool keep = options.reuseSessions && !stopping.load() && options.maxSessions > 0;
             size_t evictedCount = 0;
             if (keep) {
-                while (cachedSessions.size() >= options.maxSessions) {
+                while (cachedSessions.size() >= options.SessionCapacity()) {
                     std::optional<size_t> victim;
                     for (size_t i = 0; i < cachedSessions.size(); ++i) {
                         if (cachedSessions[i].locked) continue;
@@ -1070,7 +1070,7 @@ public:
                 diagImgs = value.imageSpans.size();
                 diagLocked = value.locked;
                 diagIdleBefore = cachedSessions.size() + evictedCount;
-                diagMaxSessions = options.maxSessions;
+                diagMaxSessions = options.SessionCapacity();
                 diagEvicted = evictedCount;
                 diagStored = keep;
             }
@@ -1724,6 +1724,7 @@ public:
             if (cs.locked) ++healthLockedSessions;
         }
         value["prefix_cache"]["enabled"] = options.reuseSessions;
+        value["prefix_cache"]["capacity"] = options.reuseSessions ? options.SessionCapacity() : 0u;
         value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
         value["prefix_cache"]["locked_sessions"] = Json::UInt64(healthLockedSessions);
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
@@ -1888,7 +1889,7 @@ public:
         }
 
         for (const auto& cs : cachedSessions) {
-            if (slotNum > options.maxSessions) break;
+            if (slotNum > options.SessionCapacity()) break;
             const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
             Json::Value s(Json::objectValue);
@@ -1913,7 +1914,7 @@ public:
             s["elapsed_ms"] = Json::Int64(0);
             slotsArr.append(std::move(s));
         }
-        while (slotNum <= options.maxSessions) {
+        while (slotNum <= options.SessionCapacity()) {
             Json::Value s(Json::objectValue);
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
@@ -2021,6 +2022,7 @@ public:
         eng["layers"] = engineTelemetry.layers;
         eng["linear_layers"] = engineTelemetry.linearLayers;
         eng["prefix_cache_enabled"] = options.reuseSessions;
+        eng["prefix_cache_capacity"] = options.reuseSessions ? options.SessionCapacity() : 0u;
         eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
         eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
         eng["prefix_cache_idle_sessions"] = Json::UInt64(cachedSessions.size());
@@ -4489,7 +4491,7 @@ int RunHttpServer(const ServerOptions& options,
 
                     host::InferenceModelOptions modelOptions;
                     modelOptions.maxSequenceLength = options.contextTokens;
-                    modelOptions.maxSessions = options.maxSessions;
+                    modelOptions.maxSessions = options.SessionCapacity();
                     modelOptions.kvType = options.kvType;
                     modelOptions.allocationLimits = wire::AllocationLimits{
                         options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};

@@ -42,7 +42,7 @@ COMMON_CASES = (
 )
 FAKE_CASES = (
     "slow_reader_resume_and_peer", "slow_reader_stall_cleanup", "admission_429_and_slot_reuse",
-    "prefix_cache_lru", "prefix_cache_lock_and_eviction", "worker_fault_error_terminal",
+    "prefix_cache_lru", "single_stream_prefix_cache", "prefix_cache_lock_and_eviction", "worker_fault_error_terminal",
 )
 OUTPUT_LIMIT = 1048576
 STREAM_LIMIT = 65536
@@ -592,6 +592,8 @@ class ServerProcess:
             "--request-timeout-ms", str(getattr(args, "request_timeout_ms", 120000)), "--shutdown-file", str(self.shutdown_file),
             "--report", str(self.report_file),
         ]
+        if getattr(args, "two_chat_cache", None) is not None:
+            self.command += ["--env", f"AILA_Q4E_TWO_CHAT_CACHE={args.two_chat_cache}"]
         if getattr(args, "memory_sample_ms", 0):
             self.command += ["--memory-sample-ms", str(args.memory_sample_ms)]
         if getattr(args, "decode_batch_size", None) is not None:
@@ -1484,6 +1486,57 @@ class Runner:
         return report
 
 
+def single_stream_cache_case(args, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    model = directory / "fake-pipe-model"
+    backend = "qwen4exp_nf4"
+    write_fake_tokenizer(model, backend)
+    capacities = {}
+    for name, flag, reuse, capacity in (("off", 0, 1, 1), ("no_reuse", 1, 0, 0), ("on", 1, 1, 2)):
+        sub_args = types.SimpleNamespace(**{**vars(args), "sessions": 1, "decode_batch_size": 1,
+                                           "backend": backend, "model_id": MODEL_IDS[backend],
+                                           "two_chat_cache": flag, "reuse_sessions": reuse})
+        process = ServerProcess(sub_args, directory / name, model)
+        runner = Runner(sub_args, process, directory / name, {"tests": []})
+        try:
+            health = runner.wait_ready()
+            check(health["max_sessions"] == 1, "Cache capacity changed request admission")
+            capacities[name] = health["prefix_cache"]["capacity"]
+            check(capacities[name] == capacity, f"Unexpected cache capacity for {name}")
+            if capacity != 2:
+                continue
+
+            # A short side request can arrive between two turns with a long shared prefix.
+            long_a = "CACHEA_" + ("A1B2C3D4" * 36)
+            for label, prompt in (("main", long_a), ("side1", "CACHEB_xy"), ("side2", "OTHER_zw")):
+                runner.completion(label, runner.chat(prompt, 4, seed=201))
+                runner.idle()
+            telemetry, _ = runner.json_call("slots", "/api/telemetry")
+            check(telemetry["engine"]["prefix_cache_capacity"] == 2, "Incorrect cache capacity in telemetry")
+            check(telemetry["engine"]["prefix_cache_idle_sessions"] == 2, "Expected two idle sessions")
+            _, stats = runner.completion("resume", runner.chat(long_a, 4, seed=201))
+            runner.idle()
+            record = runner.wait_record(stats["id"])
+            check(record["cached_prompt_tokens"] == stats["usage"]["prompt_tokens"] - 1,
+                  "Side requests evicted the long prefix")
+
+            holder = runner.stream("holder", runner.chat("Long capacity request.", LONG_FAKE_TOKENS, stream=True),
+                                   receive_buffer=SLOW_RECEIVE_BUFFER)
+            holder.first_role()
+            runner.wait_health(lambda item: item["active_requests"] == 1, timeout=3.0,
+                               description="single occupied request slot")
+            runner.json_call("concurrent", "/v1/chat/completions", "POST", runner.chat("Concurrent", 8),
+                             expected=429, timeout=2.0)
+            holder.close()
+            runner.idle()
+        finally:
+            runner.close_clients()
+            cleanup = process.stop()
+            check(not cleanup["forced_kill"] and cleanup["exit_code"] == 0 and not cleanup["framework_errors"],
+                  f"Unexpected {name} server shutdown: {cleanup}")
+    return {"capacities": capacities, "cached_prompt_tokens": record["cached_prompt_tokens"]}
+
+
 def cache_lock_and_eviction_case(args, directory, model):
     directory.mkdir(parents=True, exist_ok=True)
     sub_dict = vars(args).copy()
@@ -1808,6 +1861,7 @@ def main():
             ]
         planned.append(("graceful_shutdown_with_active_requests", runner.shutdown))
         if args.mode == "fake":
+            planned.append(("single_stream_prefix_cache", lambda: single_stream_cache_case(args, directory / "single-stream-cache")))
             planned.append(("prefix_cache_lock_and_eviction", lambda: cache_lock_and_eviction_case(args, directory / "cache-lock-eviction", model)))
             planned.append(("worker_fault_error_terminal", lambda: worker_fault_case(args, directory / "worker-fault", model)))
         available = COMMON_CASES + (FAKE_CASES if args.mode == "fake" else ())
