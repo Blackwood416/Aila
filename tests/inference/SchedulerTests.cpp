@@ -157,7 +157,11 @@ struct FakeState {
     const std::shared_ptr<FakeBatch> batch;
     // Configured before Submit, then read only by request operations.
     std::function<void(size_t, bool)> duringForward;
+    std::function<void()> duringWindow;
     std::function<void()> duringContextLength;
+    bool windowEnabled = false;
+    int windowExtraBonusCount = 0;
+    std::atomic<size_t> windows{0};
     std::function<void()> duringDestruction;
     std::atomic<bool> destructionCallbackFailed{false};
     std::vector<int> samples;
@@ -199,6 +203,37 @@ public:
     int VocabSize() const override { return state->vocabSize; }
     size_t CacheBytes() const override { return state->cacheBytes; }
     const void* DecodeBatchKey() const noexcept override { return state->batch.get(); }
+    bool SupportsDecodeWindow() const noexcept override { return state->windowEnabled; }
+    std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
+                                                    int /*maxWidth*/ = 0,
+                                                    const SamplingInput* /*sampling*/ = nullptr) override {
+        state->windows.fetch_add(1, std::memory_order_relaxed);
+        int first = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->inputs.push_back({pending});
+            state->context.push_back(pending);
+            first = state->samples.at(state->samplesTaken++);
+        }
+        if (state->duringWindow) state->duringWindow();
+        if (selector(first)) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->context.push_back(first);
+            const int bonus = state->samples.at(state->samplesTaken++);
+            DecodeWindowResult res{first, bonus, 2, int(state->context.size()), true};
+            for (int e = 0; e < state->windowExtraBonusCount; ++e) {
+                const int prev = (e == 0) ? bonus : res.extraBonusTokenIds[static_cast<size_t>(e - 1)];
+                state->context.push_back(prev);
+                res.extraBonusTokenIds[static_cast<size_t>(e)] = state->samples.at(state->samplesTaken++);
+                ++res.extraBonusCount;
+                ++res.consumedInputs;
+                res.cacheLength = int(state->context.size());
+            }
+            return res;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        return DecodeWindowResult{first, std::nullopt, 1, int(state->context.size()), false};
+    }
     std::vector<ExecutionResult> ForwardDecodeBatch(const std::vector<BackendDecodeInput>& rows) override {
         Expect(state->batch != nullptr, "Unsupported fake backend received a batch");
         std::vector<int> ids;
@@ -1821,6 +1856,51 @@ void TestDroppedDecodeBatchRowRetainsSessionUntilSafe() {
 
 } // namespace
 
+void TestDecodeWindowDrainsBeforeRejoiningDecodeBatch() {
+    auto limits = Limits();
+    limits.maxActiveRequests = 4;
+    limits.maxDecodeBatchSize = 4;
+    Scheduler scheduler(limits);
+    ForwardGate windowGate;
+    auto trace = std::make_shared<ExecutionTrace>();
+    auto model = std::make_shared<FakeBatch>();
+    auto a = MakeFixture(1, trace, 128, 64, model);
+    auto b = MakeFixture(2, trace, 128, 64, model);
+    a.state->windowEnabled = true;
+    a.state->windowExtraBonusCount = 1; // 3-token window (first + bonus + extra)
+    a.state->samples = {10, 11, 12, 13, 14, 15};
+    b.state->samples = {20, 21, 22, 23};
+    std::atomic<bool> gatedOnce{false};
+    a.state->duringWindow = [hold = windowGate.Action(), &gatedOnce]() {
+        if (!gatedOnce.exchange(true)) hold();
+    };
+
+    auto streamA = scheduler.Submit(a.session, {1, 2}, Options(6));
+    windowGate.AwaitEntry();
+    // Submit peer B while A is inside ForwardWindow and about to hold unpublished bonus tokens.
+    auto streamB = scheduler.Submit(b.session, {3, 4}, Options(4));
+    windowGate.Release();
+
+    const auto resultA = Drain(streamA);
+    const auto resultB = Drain(streamB);
+    ExpectEnd(resultA, RequestStatus::Completed, RequestEndReason::Length);
+    ExpectEnd(resultB, RequestStatus::Completed, RequestEndReason::Length);
+    Expect(resultA.tokens == std::vector<int>({10, 11, 12, 13, 14, 15}),
+           "Windowed request emitted wrong token sequence after peer joined");
+    Expect(resultB.tokens == std::vector<int>({20, 21, 22, 23}),
+           "Peer request emitted wrong token sequence alongside windowed request");
+    Expect(a.state->windows.load() >= 1, "Expected request A to execute at least one decode window");
+    Expect(a.state->Context() == std::vector<int>({1, 2, 10, 11, 12, 13, 14, 15}),
+           "Windowed request final context diverged");
+    Expect(b.state->Context() == std::vector<int>({3, 4, 20, 21, 22, 23}),
+           "Peer request final context diverged");
+    const auto groups = model->Groups();
+    const bool sawPairBatch = std::any_of(groups.begin(), groups.end(), [](const auto& g) {
+        return g.size() == 2;
+    });
+    Expect(sawPairBatch, "Scheduler never resumed decode batching after request A drained its decode window");
+}
+
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"configuration, request validation and rejected admission", TestValidationAndAdmissionFailures},
@@ -1856,6 +1936,7 @@ int main() {
         {"deferred fault suppresses all prepared batch rows", TestDecodeBatchDeferredFaultSuppressesAllPreparedRows},
         {"batch terminal releases its active slot before its admission credit", TestDecodeBatchTerminalReleasesActiveSlotBeforeCredit},
         {"dropped batch row retains its session until safe", TestDroppedDecodeBatchRowRetainsSessionUntilSafe},
+        {"decode-window request drains bonuses before rejoining decode batch", TestDecodeWindowDrainsBeforeRejoiningDecodeBatch},
     };
     size_t failures = 0;
     for (const auto& test : tests) {

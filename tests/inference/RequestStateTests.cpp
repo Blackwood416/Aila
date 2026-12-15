@@ -81,6 +81,7 @@ struct FakeState {
     bool incompleteConsume = false;
     bool windowEnabled = false;
     bool windowAccepts = true;
+    int windowExtraBonusCount = 0;
     int windows = 0;
     bool invalidLogitsSize = false;
     std::function<void()> duringForward;
@@ -116,7 +117,16 @@ public:
         if (state->windowAccepts && selector(first)) {
             state->context.push_back(first);
             const int bonus = state->samples.at(state->samplesTaken++);
-            return DecodeWindowResult{first, bonus, 2, int(state->context.size()), true};
+            DecodeWindowResult res{first, bonus, 2, int(state->context.size()), true};
+            for (int e = 0; e < state->windowExtraBonusCount; ++e) {
+                const int prev = (e == 0) ? bonus : res.extraBonusTokenIds[static_cast<size_t>(e - 1)];
+                state->context.push_back(prev);
+                res.extraBonusTokenIds[static_cast<size_t>(e)] = state->samples.at(state->samplesTaken++);
+                ++res.extraBonusCount;
+                ++res.consumedInputs;
+                res.cacheLength = int(state->context.size());
+            }
+            return res;
         }
         return DecodeWindowResult{first, std::nullopt, 1, int(state->context.size()), false};
     }
@@ -1522,6 +1532,83 @@ void TestToolCallGuardAndStopTokenId() {
 
 } // namespace
 
+void TestDecodeBatchRejectsPendingDecodeWindow() {
+    auto model = std::make_shared<FakeModel>();
+    model->batchEnabled = true;
+    auto a = MakeFixture(128, 64, model), b = MakeFixture(128, 64, model);
+    a.state->windowEnabled = true;
+    a.state->windowAccepts = true;
+    a.state->windowExtraBonusCount = 1; // 3-token window: first + bonus + 1 extra bonus
+    a.state->samples = {9, 10, 11, 12, 13, 14};
+    b.state->samples = {20, 21, 22, 23};
+
+    auto reqA = RequestState::Create(a.session, {1, 2}, Options(6));
+    auto reqB = RequestState::Create(b.session, {3, 4}, Options(4));
+    Expect(!reqA->DecodeBatchReady() && !reqB->DecodeBatchReady(),
+           "Queued requests should not be decode-batch-ready");
+
+    // Prefill both requests so each has a valid pendingToken.
+    const auto pA = reqA->Step();
+    const auto pB = reqB->Step();
+    Expect(pA.tokenId == 9 && pB.tokenId == 20 &&
+               reqA->DecodeBatchReady() && reqB->DecodeBatchReady(),
+           "Prefilled requests should be decode-batch-ready");
+
+    // Single-request Step takes ExecuteWindow (3 tokens: 10 cached, 11 cached, 12 uncached).
+    const auto w1 = reqA->Step(3);
+    Expect(w1.tokenId == 10 && a.state->windows == 1 && !reqA->DecodeBatchReady(),
+           "Windowed request holding bonus tokens must not be decode-batch-ready");
+
+    // StepDecodeBatch must reject without mutating either row.
+    const auto ctxABefore = a.state->context;
+    const auto ctxBBefore = b.state->context;
+    ExpectError(ErrorCode::InvalidArgument, [&] {
+        RequestState::StepDecodeBatch({reqA, reqB});
+    });
+    Expect(model->batchWidths.empty() && a.state->context == ctxABefore && b.state->context == ctxBBefore,
+           "Rejected decode batch mutated a row or invoked backend batch");
+
+    // Draining the first bonus (11) promotes extra bonus (12): still not batch-ready.
+    const auto w2 = reqA->Step(3);
+    Expect(w2.tokenId == 11 && !reqA->DecodeBatchReady(),
+           "Request with remaining extra bonus tokens must stay excluded from decode batches");
+    ExpectError(ErrorCode::InvalidArgument, [&] {
+        RequestState::StepDecodeBatch({reqA, reqB});
+    });
+
+    // Draining the final bonus (12) restores pendingToken=12 and DecodeBatchReady()=true.
+    const auto w3 = reqA->Step(3);
+    Expect(w3.tokenId == 12 && reqA->DecodeBatchReady(),
+           "Request should become decode-batch-ready once its decode window finishes draining");
+
+    // Both rows now batch cleanly.
+    const auto batched = RequestState::StepDecodeBatch({reqA, reqB});
+    Expect(batched.size() == 2 && batched[0].tokenId == 13 && batched[1].tokenId == 21 &&
+               model->batchWidths == std::vector<size_t>({2}),
+           "Decode batch did not resume cleanly after window drain");
+
+    // Cancelled request with a pending decode window must still cancel cleanly inside StepDecodeBatch.
+    auto c = MakeFixture(128, 64, model);
+    c.state->windowEnabled = true;
+    c.state->windowAccepts = true;
+    c.state->samples = {30, 31, 32, 33};
+    auto reqC = RequestState::Create(c.session, {5}, Options(4));
+    Expect(reqC->Step().tokenId == 30 && reqC->DecodeBatchReady(), "Peer prefill failed");
+    Expect(reqC->Step(2).tokenId == 31 && !reqC->DecodeBatchReady(), "Peer window entry failed");
+    reqC->Cancel();
+    const auto afterCancel = RequestState::StepDecodeBatch({reqC, reqB});
+    Expect(afterCancel[0].status == RequestStatus::Cancelled && afterCancel[0].becameTerminal &&
+               afterCancel[1].tokenId == 22,
+           "Cancelled windowed row failed to cancel cleanly or blocked its batch peer");
+
+    Complete(reqA);
+    Complete(reqB);
+    Expect(a.state->context == std::vector<int>({1, 2, 9, 10, 11, 12, 13, 14}),
+           "Windowed request context diverged after rejoining decode batch");
+    Expect(b.state->context == std::vector<int>({3, 4, 20, 21, 22, 23}),
+           "Peer request context diverged after batching with drained window request");
+}
+
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"prefill chunk remaining phase metadata", TestPrefillChunkPhaseRemaining},
@@ -1556,6 +1643,7 @@ int main() {
         {"malformed last batch row suppresses every prepared token", TestDecodeBatchMalformedLastRowRejectsWholeGroup},
         {"deferred batch callbacks retain all rows and guards", TestDecodeBatchDeferredCallbacksRetainEveryRow},
         {"batch logits row order and transactional admission", TestSessionBatchLogitsAndAdmission},
+        {"decode batches reject pending decode windows until drained", TestDecodeBatchRejectsPendingDecodeWindow},
     };
     int failures = 0;
     for (const auto& test : tests) {
