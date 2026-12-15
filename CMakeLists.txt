@@ -1035,6 +1035,24 @@ target_include_directories(AilaH2DBandwidthProbe PRIVATE
 )
 target_link_libraries(AilaH2DBandwidthProbe PRIVATE
     Aurex::aurex simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
+if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
+    add_executable(AilaMultiGpuProbe
+        tools/diagnostics/MultiGpuProbe.cpp)
+    target_compile_features(AilaMultiGpuProbe PRIVATE cxx_std_17)
+    target_compile_definitions(AilaMultiGpuProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(AilaMultiGpuProbe PRIVATE
+        ${AILA_LEVEL_ZERO_INCLUDE_DIR}
+    )
+    target_link_libraries(AilaMultiGpuProbe PRIVATE
+        ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
+    if(WIN32)
+        set_property(TARGET AilaMultiGpuProbe PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+        target_link_libraries(AilaMultiGpuProbe PRIVATE psapi)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(AilaMultiGpuProbe PRIVATE Threads::Threads)
+    endif()
+endif()
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
     src/core/ContextAurex.cpp
