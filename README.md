@@ -105,6 +105,7 @@
   > [!IMPORTANT]
   > Starting with **v0.4.0**, official Windows release bundles are compiled AOT for **DG2 (`-device dg2`)** with **Aurex ESIMD XMX (`dpasw`)** and **native Level Zero** queues/graphs. Non-DG2 GPUs (e.g., Xe-LP / UHD iGPUs, or Xe2 / Battlemage B580) are **not binary-compatible** with the pre-built DG2 AOT archive; users on other XMX-capable Intel GPUs must build from source with JIT (`-Profile Dev`) or a matching target device. The OpenCL SYCL backend is no longer supported for Aurex ESIMD/L0 graph paths.
 - **OS**: Windows 10 22H2+ / Windows 11 x64.
+  If Qwen4 NF4 fails to load on Windows 10, see the [optional checkpoint alignment workaround](docs/Qwen4Exp_A770.md#windows-10-checkpoint-loading).
 - **Driver**: Recent [Intel Arc Graphics Driver](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html) with Level Zero support.
 - **Runtime DLLs**: All required oneAPI 2026.2, SYCL, oneDNN, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
 
