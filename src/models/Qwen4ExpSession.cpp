@@ -426,24 +426,27 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
         auto& cache = session.layerCaches_[i];
         const auto& snap_layer = snapshot.layers[i];
         if (layers_[i].is_linear) {
+            // Submit async H2D directly from snapshot storage first so PCIe DMA
+            // overlaps with the host mirror copy below; last_h2d_event waits before
+            // snapshot storage can be modified.
+            if (!snap_layer.linear_state_host.empty() && cache.linear_state.valid()) {
+                last_h2d_event = session.context_->memcpy_h2d_async(cache.linear_state.data(), snap_layer.linear_state_host.data(),
+                                                                    snap_layer.linear_state_host.size() * sizeof(float));
+            }
+            if (!snap_layer.linear_conv_state_host.empty() && cache.linear_conv_state.valid()) {
+                last_h2d_event = session.context_->memcpy_h2d_async(cache.linear_conv_state.data(), snap_layer.linear_conv_state_host.data(),
+                                                                    snap_layer.linear_conv_state_host.size() * sizeof(float));
+            }
             std::copy(snap_layer.linear_state_host.begin(), snap_layer.linear_state_host.end(),
                       cache.host_linear_state.begin());
             std::copy(snap_layer.linear_conv_state_host.begin(), snap_layer.linear_conv_state_host.end(),
                       cache.host_linear_conv_state.begin());
             cache.linear_conv_head = snap_layer.linear_conv_head;
-            if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
-                last_h2d_event = session.context_->memcpy_h2d_async(cache.linear_state.data(), cache.host_linear_state.data(),
-                                                                    cache.host_linear_state.size() * sizeof(float));
-            }
-            if (!cache.host_linear_conv_state.empty() && cache.linear_conv_state.valid()) {
-                last_h2d_event = session.context_->memcpy_h2d_async(cache.linear_conv_state.data(), cache.host_linear_conv_state.data(),
-                                                                    cache.host_linear_conv_state.size() * sizeof(float));
-            }
             cache.device_state_dirty = false;
         } else {
             cache.num_compressed_blocks = snap_layer.num_compressed_blocks;
             if (cache.indexer_k_tail_only && !snap_layer.indexer_k_tail.empty() && cache.indexer_k.valid()) {
-                session.context_->memcpy_h2d(
+                last_h2d_event = session.context_->memcpy_h2d_async(
                     cache.indexer_k.data(),
                     snap_layer.indexer_k_tail.data(),
                     snap_layer.indexer_k_tail.size() * sizeof(bf16));
@@ -508,6 +511,7 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
         session.ple_state_.prev_tokens = {Qwen4ExpPle::EOS_TOKEN_ID, Qwen4ExpPle::EOS_TOKEN_ID};
         session.ple_state_.conv_head = 0;
         session.bump_generation();
+        session.bump_buffer_generation();
         ple_ticket_.valid = false;
         ple_next_ticket_.valid = false;
         session.currentLength_ = 0;
@@ -683,6 +687,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
     }
     for (auto& p : session.l0_decode_plans_) p.reset();
     InvalidateBatchL0PlansForSession(session.session_instance_id_);
+    session.bump_buffer_generation();
     session.gpu_suspended_ = true;
     ple_ticket_.valid = false;
     ple_next_ticket_.valid = false;
@@ -825,6 +830,7 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
     }
     std::vector<float>().swap(session.suspended_ple_snapshot_.conv_state);
     session.bump_generation();
+    session.bump_buffer_generation();
     session.gpu_suspended_ = false;
     ctx.synchronize();
     const size_t after_bytes = ctx.current_allocated_bytes();

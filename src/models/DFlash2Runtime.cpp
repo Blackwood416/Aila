@@ -806,7 +806,7 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
 
     const bool valid_cl = cap.cl != nullptr &&
         cap.session_id == session.session_instance_id() &&
-        cap.session_gen == session.generation() &&
+        cap.session_gen == session.buffer_generation() &&
         cap.state_ptr0 == state_ptr0 &&
         cap.ple_ptr == session.ple_state_.conv_state.data() &&
         cap.has_idxk_tail == has_idxk_tail &&
@@ -868,7 +868,7 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
             return false;
         }
         cap.session_id = session.session_instance_id();
-        cap.session_gen = session.generation();
+        cap.session_gen = session.buffer_generation();
         cap.state_ptr0 = state_ptr0;
         cap.ple_ptr = session.ple_state_.conv_state.data();
         cap.has_idxk_tail = has_idxk_tail;
@@ -1025,7 +1025,7 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
     const bool valid_cache =
         rb.session_id == session.session_instance_id() &&
-        rb.session_gen == session.generation() &&
+        rb.session_gen == session.buffer_generation() &&
         rb.state_ckpt_ptr == q4_gdn_state_ckpt_.data() &&
         rb.conv_ckpt_ptr == q4_gdn_conv_ckpt_.data() &&
         rb.ple_ckpt_ptr == q4_ple_conv_ckpt_.data() &&
@@ -1059,7 +1059,7 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
             return false;
         }
         rb.session_id = session.session_instance_id();
-        rb.session_gen = session.generation();
+        rb.session_gen = session.buffer_generation();
         rb.state_ckpt_ptr = q4_gdn_state_ckpt_.data();
         rb.conv_ckpt_ptr = q4_gdn_conv_ckpt_.data();
         rb.ple_ckpt_ptr = q4_ple_conv_ckpt_.data();

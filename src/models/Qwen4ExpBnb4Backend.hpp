@@ -281,10 +281,14 @@ public:
         int Capacity() const { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
+        uint64_t buffer_generation() const noexcept { return buffer_generation_; }
         uint64_t ple_ticket_epoch() const { return ple_ticket_epoch_; }
         void bump_generation() {
             ++generation_;
             InvalidatePleTickets();
+        }
+        void bump_buffer_generation() noexcept {
+            ++buffer_generation_;
         }
         void InvalidatePleTickets() noexcept { ++ple_ticket_epoch_; }
         // MTP rollback changes device/host history without creating a new
@@ -351,6 +355,7 @@ public:
         bool gpu_suspended_ = false;
         std::size_t cacheBytes_ = 0;
         uint64_t generation_ = 1;
+        uint64_t buffer_generation_ = 1;
         uint64_t ple_ticket_epoch_ = 1;
         int consecutive_no_miss_layers_ = 0;
 

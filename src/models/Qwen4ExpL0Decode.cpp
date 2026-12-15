@@ -313,7 +313,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     auto plan = std::make_unique<Qwen4ExpL0DecodePlan>();
     plan->actx = &actx;
     plan->session_id = session.session_instance_id();
-    plan->session_gen = session.generation();
+    plan->session_gen = session.buffer_generation();
     plan->runtime_gen = runtime_generation_;
     plan->topology_gen = topology_generation_;
     plan->session_capacity = session.Capacity();
@@ -1135,7 +1135,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
           cold_split_num_ == 0 &&
           (count == 1 || expert_executor_.CanExecuteArenaColdRows(count)))) &&
         plan_slot->session_id == session.session_instance_id() &&
-        plan_slot->session_gen == session.generation() &&
+        plan_slot->session_gen == session.buffer_generation() &&
         plan_slot->runtime_gen == runtime_generation_ &&
         plan_slot->topology_gen == topology_generation_ &&
         plan_slot->session_capacity == session.Capacity() &&
@@ -1988,7 +1988,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     for (int r = 0; r < rows; ++r) {
         const auto& s = *sessions[static_cast<size_t>(r)];
         plan->batch_session_ids[static_cast<size_t>(r)] = s.session_instance_id();
-        plan->batch_session_gens[static_cast<size_t>(r)] = s.generation();
+        plan->batch_session_gens[static_cast<size_t>(r)] = s.buffer_generation();
         plan->batch_session_caps[static_cast<size_t>(r)] = s.Capacity();
         plan->batch_ple_conv_ptr[static_cast<size_t>(r)] = s.ple_state_.conv_state.data();
         if (first_lin_L >= 0) {
@@ -2678,7 +2678,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         for (int r = 0; r < count; ++r) {
             const auto& s = *sessions[static_cast<size_t>(r)];
             if (p->batch_session_ids[static_cast<size_t>(r)] != s.session_instance_id() ||
-                p->batch_session_gens[static_cast<size_t>(r)] != s.generation() ||
+                p->batch_session_gens[static_cast<size_t>(r)] != s.buffer_generation() ||
                 p->batch_session_caps[static_cast<size_t>(r)] != s.Capacity() ||
                 p->batch_ple_conv_ptr[static_cast<size_t>(r)] != s.ple_state_.conv_state.data() ||
                 s.ple_state_.conv_head_dev.valid()) {
