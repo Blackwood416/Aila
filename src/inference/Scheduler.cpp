@@ -394,6 +394,12 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             (entry->snapshot.status != RequestStatus::Decode && entry->snapshot.status != RequestStatus::Finalizing)) {
             return nullptr;
         }
+        // A request holding unpublished decode-window bonus tokens (DFlash2/MTP)
+        // must finish its window through Step(); batching it would feed an
+        // invalid pending token.
+        if (!entry->request || !entry->request->DecodeBatchReady()) {
+            return nullptr;
+        }
         return entry->decodeBatchKey;
     }
 

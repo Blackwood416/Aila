@@ -181,6 +181,7 @@ StepResult RequestState::Finish(RequestStatus status, std::string_view error,
     verifiedBonus.reset();
     verifiedExtraBonusCount = 0;
     verifiedExtraBonusIdx = 0;
+    decodeBatchReady.store(false, std::memory_order_release);
     // B4-5 opt-in accounting probe: records the session boundary at terminal
     // time so the MTP window path can be compared with plain T1 decode.
     // Raw int read: keep this TU free of the CLI-driven KV-quant override
@@ -283,6 +284,7 @@ StepResult RequestState::PublishSample(ExecutionResult result, bool closeExceeds
         }
     }
     pendingToken = result.tokenId;
+    decodeBatchReady.store(pendingToken >= 0 && !verifiedBonus.has_value(), std::memory_order_release);
     snapshot.status = snapshot.generatedIds.size() ==
                               static_cast<size_t>(options.generation.max_new_tokens)
                           ? RequestStatus::Finalizing
@@ -396,6 +398,7 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                         verifiedExtraBonus = window->extraBonusTokenIds;
                         verifiedExtraBonusCount = window->extraBonusCount;
                         verifiedExtraBonusIdx = 0;
+                        decodeBatchReady.store(false, std::memory_order_release);
                     }
                     return published;
                 }
@@ -484,6 +487,12 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
             request->snapshot.status != RequestStatus::Finalizing) {
             throw Error(ErrorCode::InvalidArgument, "Decode batch contains a request that still requires prefill");
         }
+        if (!IsTerminal(request->snapshot.status) &&
+            !request->cancelRequested.load(std::memory_order_acquire) &&
+            !request->DecodeBatchReady()) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "Decode batch contains a request with a pending decode window");
+        }
     }
     for (size_t i = 0; i < retained.size(); ++i) {
         steps[i] = {retained[i]->snapshot.status, std::nullopt, false};
@@ -528,6 +537,7 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
             const size_t i = rowIndices[row];
             auto& request = *retained[i];
             request.pendingToken = -1;
+            request.decodeBatchReady.store(false, std::memory_order_release);
             if (request.cancelRequested.load(std::memory_order_acquire)) {
                 steps[i] = request.Finish(RequestStatus::Cancelled);
             } else if (request.snapshot.status == RequestStatus::Finalizing) {

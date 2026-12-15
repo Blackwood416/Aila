@@ -119,6 +119,9 @@ public:
     static std::vector<StepResult> StepDecodeBatch(
         const std::vector<std::shared_ptr<RequestState>>& requests);
     void Cancel() noexcept { cancelRequested.store(true); }
+    // True when a decode-batch row can be fed pendingToken: a token is pending
+    // and no unpublished decode-window bonus tokens (DFlash2/MTP) are held.
+    bool DecodeBatchReady() const noexcept { return decodeBatchReady.load(std::memory_order_acquire); }
     RequestSnapshot Snapshot() const;
     RequestProgress Progress() const;
 
@@ -144,6 +147,9 @@ private:
     // Verified but unpublished and uncached. The preceding output was already
     // committed by ExecuteWindow, so it must never be forwarded a second time.
     std::optional<int> verifiedBonus;
+    // Scheduler hint: true only when a decode-batch row can be fed pendingToken.
+    // False while a decode window has unpublished bonus tokens or no pending input.
+    std::atomic<bool> decodeBatchReady{false};
     std::array<int, DecodeWindowResult::kMaxExtraBonus> verifiedExtraBonus{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     int verifiedExtraBonusCount = 0;
     int verifiedExtraBonusIdx = 0;
