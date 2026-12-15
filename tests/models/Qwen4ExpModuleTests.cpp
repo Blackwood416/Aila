@@ -817,6 +817,34 @@ static std::string resolve_qwen4exp_model_dir() {
     return candidate_c;
 }
 
+void test_vision_text_replay_boundary(Context& ctx) {
+    Qwen4ExpBnb4Backend backend;
+    backend.init_for_testing(ctx);
+    auto session = backend.CreateSession(ctx);
+    expect(session->CanReplayTextSuffix(), "plain text replay must remain available");
+#if defined(AUREX_HAS_QSA_ROPE_DELTA) && AUREX_HAS_QSA_ROPE_DELTA
+    const bool enabled = aila::env::read_flag("AILA_Q4E_VISION_TEXT_REPLAY", false);
+#else
+    const bool enabled = false;
+#endif
+    expect(session->VisionTextReplayEnabled() == enabled, "vision replay capability gate");
+    for (int length = 8; length < 12; ++length) {
+        const std::vector<int> positions(length, 0);
+        backend.SetMropePositions(ctx, *session, positions, positions, positions, -3);
+        const int boundary = (length + 3) & ~3;
+        session->current_length_for_testing() = boundary - 1;
+        expect(!session->CanReplayTextSuffix(), "prompt or mixed QSA block entered replay");
+        session->current_length_for_testing() = boundary;
+        expect(session->CanReplayTextSuffix() == enabled, "first full text block");
+        backend.SetEmbeddingOverrides(*session, {boundary, 1},
+                                      std::vector<bf16>(2), 1);
+        expect(!session->CanReplayTextSuffix(), "out-of-prompt override entered replay");
+        backend.ClearEmbeddingOverrides(*session);
+        backend.ClearMropePositions(*session);
+        expect(session->CanReplayTextSuffix(), "cleared session must allow text replay");
+    }
+}
+
 void test_snapshot_capture_and_truncate(Context& ctx) {
     std::cout << "[Test] Running Phase S5 batched async snapshot capture & truncate test...\n";
 
@@ -2965,6 +2993,11 @@ int main(int argc, char** argv) {
     aila::env::enable_l0_copy_engine();
     try {
         Context ctx;
+        if (argc == 2 && std::string(argv[1]) == "--vision-text-replay-only") {
+            test_vision_text_replay_boundary(ctx);
+            std::cout << "AilaQwen4ExpModuleTests: VISION TEXT REPLAY PASSED\n";
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--gdn-graph-state-only") {
             test_graph_gdn_device_head_state(ctx);
             std::cout << "AilaQwen4ExpModuleTests: GDN GRAPH STATE PASSED\n";
@@ -2987,6 +3020,7 @@ int main(int argc, char** argv) {
         test_decode_pending_mlp_residual(ctx);
         test_hc_decode_scheduling_bitwise(ctx);
         test_fused_resident_router_bitwise(ctx);
+        test_vision_text_replay_boundary(ctx);
         test_snapshot_capture_and_truncate(ctx);
         test_graph_gdn_device_head_state(ctx);
         test_supports_interior_checkpoint_whitelist(ctx);

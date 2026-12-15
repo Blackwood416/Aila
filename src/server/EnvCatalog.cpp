@@ -192,6 +192,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Lock host embed_tokens in MEM_LARGE_PAGES.", ""},
         {"AILA_Q4E_L0_DECODE", "Qwen3.8-Flash-Next", "bool", "1",
          "Enable single-queue native Level Zero per-layer decode replay on Qwen4Exp (dense KV phase).", ""},
+        {"AILA_Q4E_VISION_TEXT_REPLAY", "Qwen3.8-Flash-Next", "bool", "0",
+         "Experimental Qwen4Exp L0 and MTP text decode after images. Requires Aurex RoPE delta support.", ""},
 
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",

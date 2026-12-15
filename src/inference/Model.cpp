@@ -482,7 +482,7 @@ public:
                 throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
             }
             if (!model->mtp || !mtpState->valid || mtpState->length != cache->CurrentLength() ||
-                cache->HasVisionOrMrope() ||
+                !cache->CanReplayTextSuffix() ||
                 cache->CurrentLength() < 1 || cache->CurrentLength() + 2 > model->mtp->Capacity()) return std::nullopt;
             try {
                 const int effWidth = maxWidth > 0
@@ -724,8 +724,14 @@ public:
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
                 ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
                 appliedVisionSpans = std::move(newSpans);
+                // Keep the draft synchronized with the actual target hidden rows.
+                // Its proposals use a separate text-only cache. Only the target
+                // sees vision overrides and verifies proposals with shifted RoPE.
+                // A failed snapshot restore remains invalid (single-row L0).
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                    if (mtpState) mtpState->valid = false;
+                    if (mtpState && (!cache->VisionTextReplayEnabled() || mtpState->length != curLen)) {
+                        mtpState->valid = false;
+                    }
                 }
             } catch (const aila::memory::AllocationLimitExceeded& error) {
                 if (curLen > 0 && !appliedVisionSpans.empty()) {

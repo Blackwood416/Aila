@@ -325,6 +325,8 @@ public:
                    mropePosT_.valid() || mropePosH_.valid() || mropePosW_.valid() ||
                    mropeTextPositionDelta_ != 0;
         }
+        static bool VisionTextReplayEnabled() noexcept;
+        bool CanReplayTextSuffix() const noexcept;
         bool IsGpuSuspended() const noexcept { return gpu_suspended_; }
         void EnsureKvHostCapacity(Context& ctx, int requiredTokens);
 

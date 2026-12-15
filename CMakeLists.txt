@@ -1279,6 +1279,10 @@ target_link_libraries(AilaQwen4ExpModuleTests PRIVATE AilaModelQwen4Exp)
 add_test(NAME AilaQwen4ExpModuleTests COMMAND AilaQwen4ExpModuleTests)
 set_tests_properties(AilaQwen4ExpModuleTests PROPERTIES
     LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+add_test(NAME AilaQwen4ExpVisionTextReplayTests COMMAND AilaQwen4ExpModuleTests --vision-text-replay-only)
+set_tests_properties(AilaQwen4ExpVisionTextReplayTests PROPERTIES
+    ENVIRONMENT "AILA_Q4E_VISION_TEXT_REPLAY=1"
+    LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpGenerationTests tests/models/Qwen4ExpGenerationTests.cpp)
 target_compile_definitions(AilaQwen4ExpGenerationTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
