@@ -5,6 +5,7 @@
 #include "models/Qwen4ExpHotExperts.hpp"
 #include "ops/MoeExpertOps.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,10 @@ struct AdaptiveCacheConfig {
     static constexpr int kMaxStagingBanks = 4;
     int num_layers = 48;
     int num_experts_per_layer = 512;
+    int layer_begin = 0;                 // Inclusive pipeline stage layer start (0 = full model)
+    int layer_end = -1;                  // Exclusive pipeline stage layer end (-1 = num_layers)
+    int eff_layer_begin() const noexcept { return std::clamp(layer_begin, 0, num_layers); }
+    int eff_layer_end() const noexcept { return layer_end < 0 ? num_layers : std::clamp(layer_end, eff_layer_begin(), num_layers); }
     int num_gpu_slots = 2800;            // Fixed resident VRAM slots (2,800 experts ≈ 6.8GB VRAM)
     int staging_slots_per_buffer = 16;   // Bank capacity (16 cold experts per bank by default)
     int staging_banks = 2;               // Staging bank count (2..kMaxStagingBanks)

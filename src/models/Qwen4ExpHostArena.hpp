@@ -13,6 +13,10 @@ namespace aila {
 struct HostArenaConfig {
     int num_layers = 48;
     int num_experts_per_layer = 512;
+    int layer_begin = 0;
+    int layer_end = -1;
+    int eff_layer_begin() const noexcept { return (layer_begin < 0) ? 0 : (layer_begin > num_layers ? num_layers : layer_begin); }
+    int eff_layer_end() const noexcept { return (layer_end < 0 || layer_end > num_layers) ? num_layers : (layer_end < eff_layer_begin() ? eff_layer_begin() : layer_end); }
     int hidden_size = 2560;
     int moe_intermediate_size = 640;
     int blocksize = 64;

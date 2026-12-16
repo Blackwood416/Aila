@@ -146,9 +146,17 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
         if (!gpu_owners.empty() && gpu_owners.size()!=total_experts_)
             throw std::invalid_argument("Qwen4Exp arena GPU ownership table size mismatch");
         initial_gpu_owners_=gpu_owners;
+        const int eff_begin = cfg.eff_layer_begin();
+        const int eff_end = cfg.eff_layer_end();
+        const size_t key_begin = size_t(eff_begin) * cfg.num_experts_per_layer;
+        const size_t key_end = size_t(eff_end) * cfg.num_experts_per_layer;
         expert_ptrs_.assign(total_experts_,nullptr);
-        resident_experts_=total_experts_;
-        for (auto* p:gpu_owners) if (p) --resident_experts_;
+        resident_experts_ = key_end - key_begin;
+        if (!gpu_owners.empty()) {
+            for (size_t key = key_begin; key < key_end; ++key) {
+                if (gpu_owners[key]) --resident_experts_;
+            }
+        }
         const size_t per_chunk=std::max(size_t(1),std::min(cfg.chunk_bytes,size_t(256ULL<<20))/geom_.slot_bytes);
         // Default: native large pages. AILA_Q4E_HOST_ARENA_PINNED=1 switches
         // the complement to the pinned host allocator so the two can be
@@ -200,7 +208,7 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
             allocated_bytes_+=bytes; n+=count;
         }
         size_t c=0,offset=0;
-        for (size_t key=0;key<total_experts_;++key) {
+        for (size_t key = key_begin; key < key_end; ++key) {
             if (!gpu_owners.empty() && gpu_owners[key]) continue;
             if (offset==chunk_sizes_[c]) { ++c; offset=0; }
             expert_ptrs_[key]=chunks_[c]+offset++*geom_.slot_bytes;
@@ -606,7 +614,9 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                                    std::chrono::steady_clock::now() - issue_t0).count();
             }
         };
-        for (int layer=0;layer<config_.num_layers;++layer) {
+        const int eff_begin = config_.eff_layer_begin();
+        const int eff_end = config_.eff_layer_end();
+        for (int layer = eff_begin; layer < eff_end; ++layer) {
             const auto layer_t0 = std::chrono::steady_clock::now();
             Bnb4BitHostWeightRef gu,dn;
             resolve_layer_refs(layer,gu,dn);
@@ -661,7 +671,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                         static double s_read_ms = 0.0;
                         s_read_ms += std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - ref_done).count();
-                        if (layer + 1 == config_.num_layers) {
+                        if (layer + 1 == eff_end) {
                             AILA_LOG_WARN("[Q4E LoadTiming] explicit reads: %.1f s total",
                                           s_read_ms / 1000.0);
                         }
@@ -687,7 +697,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                     static double s_pfv_ms = 0.0;
                     s_pfv_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - pfv_t0).count();
-                    if (layer + 1 == config_.num_layers) {
+                    if (layer + 1 == eff_end) {
                         AILA_LOG_WARN("[Q4E LoadTiming] host arena prefetch (PFV): %.1f s total",
                                       s_pfv_ms / 1000.0);
                     }
@@ -717,7 +727,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 // launches exactly the historical single target; depth 2 keeps
                 // L+1..L+2 in flight on the two slots.
                 if (mmap_sources) {
-                    const int window_end = std::min(config_.num_layers - 1,
+                    const int window_end = std::min(eff_end - 1,
                                                     layer + s_prefetch_lookahead);
                     while (pf_next_target <= window_end) {
                         if (pf_target < 0) {
@@ -776,7 +786,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 static double s_prefetch_ms = 0.0;
                 s_prefetch_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - prefetch_t0).count();
-                if (layer + 1 == config_.num_layers) {
+                if (layer + 1 == eff_end) {
                     AILA_LOG_WARN("[Q4E LoadTiming] source prefetch (%d threads): %.1f s total",
                                   s_prefetch_threads, s_prefetch_ms / 1000.0);
                 }
@@ -784,7 +794,7 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
             LoadLayerDirect(layer,gu_src,dn_src);
             // Per-layer lines go through the IPC log pipe; keep them sparse so
             // the diagnostic itself does not distort the timing.
-            if (load_timing && (layer % 8 == 0 || layer + 1 == config_.num_layers)) {
+            if (load_timing && (layer % 8 == 0 || layer + 1 == eff_end)) {
                 const auto now = std::chrono::steady_clock::now();
                 AILA_LOG_WARN("[Q4E LoadTiming] arena layer %d: total %.3f s (weight refs %.3f s, copy+upload %.3f s)",
                               layer,

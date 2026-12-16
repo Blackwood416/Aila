@@ -209,6 +209,15 @@ public:
     const std::unordered_map<std::string, HostTensorEntry>& host_index() const { return host_index_; }
     const std::vector<std::string>& shard_paths() const { return shard_paths_; }
 
+    // Borrows read-only mmap host tensor index & shard paths from a primary ModelWeights
+    // (which outlives the follower stage) while isolating uploaded GPU Tensors to `target_ctx`.
+    void borrow_host_index_from(const ModelWeights& src, Context* target_ctx) {
+        tensors_.clear();
+        shard_paths_ = src.shard_paths_;
+        host_index_ = src.host_index_;
+        ctx_ = target_ctx;
+    }
+
 private:
     std::unordered_map<std::string, Tensor> tensors_;
 

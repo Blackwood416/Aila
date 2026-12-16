@@ -142,7 +142,8 @@ bool Qwen4ExpAdaptiveCache::Allocate(
     }
     InitGeometry();
 
-    num_slots_ = config_.num_gpu_slots;
+    const int stage_layers = std::max(1, config_.eff_layer_end() - config_.eff_layer_begin());
+    num_slots_ = std::min(config_.num_gpu_slots, stage_layers * config_.num_experts_per_layer);
     total_experts_ = static_cast<size_t>(config_.num_layers) * static_cast<size_t>(config_.num_experts_per_layer);
 
     if (num_slots_ <= 0 || total_experts_ == 0 || geom_.slot_bytes == 0) {
@@ -215,7 +216,8 @@ bool Qwen4ExpAdaptiveCache::Allocate(
     }
     InitGeometry();
 
-    num_slots_ = config_.num_gpu_slots;
+    const int stage_layers = std::max(1, config_.eff_layer_end() - config_.eff_layer_begin());
+    num_slots_ = std::min(config_.num_gpu_slots, stage_layers * config_.num_experts_per_layer);
     total_experts_ = static_cast<size_t>(config_.num_layers) * static_cast<size_t>(config_.num_experts_per_layer);
 
     if (num_slots_ <= 0 || total_experts_ == 0 || geom_.slot_bytes == 0) {
@@ -374,10 +376,13 @@ std::vector<uint8_t*> Qwen4ExpAdaptiveCache::InitializeResidency(
     std::fill(slot_to_expert_.begin(),slot_to_expert_.end(),ResidentSlotEntry{});
     std::fill(usage_.begin(),usage_.end(),0.0f);
     std::vector<uint8_t*> owners(total_experts_,nullptr);
+    const int eff_begin = config_.eff_layer_begin();
+    const int eff_end = config_.eff_layer_end();
     int slot=0;
     auto add=[&](int l,int e,bool strict,float initial_usage=0.0f) {
         if (l<0 || l>=config_.num_layers || e<0 || e>=config_.num_experts_per_layer)
             throw std::invalid_argument("Invalid initial resident expert");
+        if (l < eff_begin || l >= eff_end) return;
         const size_t key=size_t(l)*config_.num_experts_per_layer+e;
         if (owners[key]) {
             if (strict) throw std::invalid_argument("Duplicate initial resident expert");
@@ -407,7 +412,7 @@ std::vector<uint8_t*> Qwen4ExpAdaptiveCache::InitializeResidency(
     // Enumerate each key exactly once. Skipping a hot expert must not load the
     // next non-hot expert twice (the previous current_expert loop did so).
     for (int e=0;e<config_.num_experts_per_layer && slot<num_slots_;++e)
-        for (int l=0;l<config_.num_layers && slot<num_slots_;++l) add(l,e,false,0.0f);
+        for (int l=eff_begin;l<eff_end && slot<num_slots_;++l) add(l,e,false,0.0f);
     return owners;
 }
 void Qwen4ExpAdaptiveCache::FinishInitialLoad(sycl::queue& q) {
@@ -519,7 +524,7 @@ std::vector<AdaptiveSwapPlan> Qwen4ExpAdaptiveCache::PlanSwaps(
     if (!IsAllocated()) return plans;
 
     if (max_swaps_per_layer == 1) {
-        for (int l = 0; l < config_.num_layers; ++l) {
+        for (int l = config_.eff_layer_begin(); l < config_.eff_layer_end(); ++l) {
             const size_t layer_offset = static_cast<size_t>(l) * static_cast<size_t>(config_.num_experts_per_layer);
             int min_vic = -1;
             int max_cand = -1;
@@ -559,7 +564,7 @@ std::vector<AdaptiveSwapPlan> Qwen4ExpAdaptiveCache::PlanSwaps(
         return plans;
     }
 
-    for (int l = 0; l < config_.num_layers; ++l) {
+    for (int l = config_.eff_layer_begin(); l < config_.eff_layer_end(); ++l) {
         std::vector<int> victims;
         std::vector<int> candidates;
         const size_t layer_offset = static_cast<size_t>(l) * static_cast<size_t>(config_.num_experts_per_layer);

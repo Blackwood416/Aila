@@ -10,6 +10,8 @@
 #include "../ops/Ops.hpp"
 #include "../ops/QsaKvStreamOps.hpp"
 #include "../core/Tensor.hpp"
+#include "../core/InterGpuTransport.hpp"
+#include "../utils/SafeTensors.hpp"
 #include "Qwen4ExpExpertExecutor.hpp"
 #include "Qwen4ExpHostArena.hpp"
 #include "Qwen4ExpAdaptiveCache.hpp"
@@ -340,7 +342,9 @@ public:
                 int kvStreamResidentTokens = 0,
                 int numLayers = 48,
                 int linearValueHeads = 48,
-                int linearConvChannels = 10240);
+                int linearConvChannels = 10240,
+                int layerBegin = 0,
+                int layerEnd = -1);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -376,7 +380,37 @@ public:
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
         std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
+        // Follower stage sessions when this backend is a pipeline head (size == pp_peers_.size()).
+        std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
+
+    struct PipelineStageConfig {
+        int stage_id = 0;
+        int stage_count = 1;
+        int layer_begin = 0;
+        int layer_end = -1; // -1 => cfg_.num_hidden_layers
+        int vram_share_divisor = 1; // >1 when multiple virtual stages share 1 physical GPU
+        bool is_first_stage() const noexcept { return stage_id == 0; }
+        bool is_last_stage() const noexcept { return stage_id + 1 >= stage_count; }
+        bool is_pipeline() const noexcept { return stage_count > 1; }
+    };
+
+    void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
+    const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
+    bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
+    int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
+    int stage_layer_begin() const noexcept {
+        return std::clamp(stage_cfg_.layer_begin, 0, cfg_.num_hidden_layers);
+    }
+    int stage_layer_end() const noexcept {
+        return stage_cfg_.layer_end < 0
+            ? cfg_.num_hidden_layers
+            : std::clamp(stage_cfg_.layer_end, stage_layer_begin(), cfg_.num_hidden_layers);
+    }
+    bool owns_layer(int layer_idx) const noexcept {
+        return layer_idx >= stage_layer_begin() && layer_idx < stage_layer_end();
+    }
 
     Qwen4ExpBnb4Backend();
     ~Qwen4ExpBnb4Backend() override;
@@ -427,6 +461,18 @@ public:
     void ResumeSession(Context& ctx, Session& session);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
+    void EnsureStageHidden4Capacity(Context& ctx, int count);
+    void* StageHidden4Data() noexcept { return buf_.hidden4.valid() ? buf_.hidden4.data() : nullptr; }
+    size_t StageHidden4Bytes(int count) const noexcept {
+        return static_cast<size_t>(std::max(0, count)) * 4u * static_cast<size_t>(hidden_size_) * sizeof(sycl::ext::oneapi::bfloat16);
+    }
+    Tensor& ForwardFollowerStage(Context& ctx, Session& session, int count, bool lastTokenOnly,
+                                 const ForwardOptions& options);
+    Tensor& ForwardDecodeBatchFollowerStage(Context& ctx, const std::vector<Session*>& sessions);
+    bool TryForwardL0DecodeStage(Context& ctx, Session& session, const int* tokenIdsDevice,
+                                 const ForwardOptions& options, int count);
+    bool TryForwardL0BatchDecodeStage(Context& ctx, const std::vector<Session*>& sessions,
+                                      const int* tokenIdsDevice, const int* hostTokenIds);
     bool ConsumeLastL0Argmax(int* outToken) {
         if (last_l0_argmax_rows_ == 1) {
             const auto& lr = last_l0_argmax_[0];
@@ -802,6 +848,18 @@ private:
     int last_l0_argmax_rows_ = 0;
     std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
     bool mtp_sycl_idle_for_l0_ = false;
+
+    // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
+    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (backend -> weights -> ctx).
+    PipelineStageConfig stage_cfg_{};
+    struct PeerStage {
+        std::unique_ptr<Context> ctx;
+        ModelWeights weights;
+        std::unique_ptr<Qwen4ExpBnb4Backend> backend;
+        int device_index = 0;
+    };
+    std::vector<PeerStage> pp_peers_;
+    std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the

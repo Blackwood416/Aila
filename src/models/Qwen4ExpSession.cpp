@@ -44,7 +44,9 @@ Qwen4ExpBnb4Backend::Session::Session(
     int kvStreamResidentTokens,
     int numLayers,
     int linearValueHeads,
-    int linearConvChannels)
+    int linearConvChannels,
+    int layerBegin,
+    int layerEnd)
     : context_(&ctx), owner_(std::move(owner)),
       session_instance_id_(instanceId),
       capacity_(capacity),
@@ -70,8 +72,11 @@ Qwen4ExpBnb4Backend::Session::Session(
         ctx.queue().memset(gdn_conv_heads_dev_.data(), 0,
                            gdn_conv_heads_dev_.size_bytes());
     }
+    const int effBegin = std::clamp(layerBegin, 0, numLayers);
+    const int effEnd = (layerEnd < 0) ? numLayers : std::clamp(layerEnd, effBegin, numLayers);
     layerCaches_.resize(static_cast<size_t>(numLayers));
     for (int i = 0; i < numLayers; ++i) {
+        if (i < effBegin || i >= effEnd) continue;
         bool is_linear = ((i + 1) % 4 != 0);
         auto& cache = layerCaches_[i];
         if (is_linear) {
@@ -348,7 +353,7 @@ void Qwen4ExpBnb4Backend::CaptureSnapshot(
         sycl::event last_d2h_event{};
         bool have_last_d2h_event = false;
         for (size_t i = 0; i < layers_.size(); ++i) {
-            if (!layers_[i].is_linear) continue;
+            if (!owns_layer(static_cast<int>(i)) || !layers_[i].is_linear) continue;
             auto& cache = session.layerCaches_[i];
             if (cache.device_state_dirty) {
                 if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
@@ -367,6 +372,7 @@ void Qwen4ExpBnb4Backend::CaptureSnapshot(
             last_d2h_event.wait_and_throw();
         }
         for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!owns_layer(static_cast<int>(i))) continue;
             auto& cache = session.layerCaches_[i];
             if (layers_[i].is_linear) {
                 std::copy(cache.host_linear_state.begin(), cache.host_linear_state.end(),
@@ -388,7 +394,7 @@ void Qwen4ExpBnb4Backend::CaptureSnapshot(
                 }
             }
         }
-        ple_.capture_snapshot(ctx, session.ple_state_, snapshot.ple_snapshot);
+        if (stage_cfg_.is_first_stage()) ple_.capture_snapshot(ctx, session.ple_state_, snapshot.ple_snapshot);
         snapshot.length = nextLength;
     } catch (...) {
         ctx.synchronize();
@@ -423,6 +429,7 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
     const auto& snapshot = *selected;
     sycl::event last_h2d_event{};
     for (size_t i = 0; i < layers_.size(); ++i) {
+        if (!owns_layer(static_cast<int>(i))) continue;
         auto& cache = session.layerCaches_[i];
         const auto& snap_layer = snapshot.layers[i];
         if (layers_[i].is_linear) {
@@ -460,7 +467,7 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
         last_h2d_event.wait_and_throw();
     }
     PublishGdnHostHeadsToDevice(*session.context_, session);
-    ple_.restore_snapshot(*session.context_, session.ple_state_, snapshot.ple_snapshot);
+    if (stage_cfg_.is_first_stage()) ple_.restore_snapshot(*session.context_, session.ple_state_, snapshot.ple_snapshot);
     session.bump_generation();
     ple_ticket_.valid = false;
     ple_next_ticket_.valid = false;
@@ -470,6 +477,13 @@ int Qwen4ExpBnb4Backend::Truncate(Session& session, int newLength) {
     }
     session.currentLength_ = target;
     session.consecutive_no_miss_layers_ = 0;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->Truncate(*session.peer_sessions_[p], target);
+            }
+        }
+    }
     return target;
 }
 
@@ -489,6 +503,7 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
         session.mropeTextPositionDelta_ = 0;
         for (auto& snapshot : session.snapshots_) snapshot.length = -1;
         for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!owns_layer(static_cast<int>(i))) continue;
             auto& cache = session.layerCaches_[i];
             if (layers_[i].is_linear) {
                 std::fill(cache.host_linear_state.begin(), cache.host_linear_state.end(), 0.0f);
@@ -529,6 +544,7 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
     session.mropeTextPositionDelta_ = 0;
     for (auto& snapshot : session.snapshots_) snapshot.length = -1;
     for (size_t i = 0; i < layers_.size(); ++i) {
+        if (!owns_layer(static_cast<int>(i))) continue;
         auto& cache = session.layerCaches_[i];
         if (layers_[i].is_linear) {
             if (cache.linear_state.valid()) {
@@ -551,12 +567,17 @@ void Qwen4ExpBnb4Backend::Reset(Session& session) {
         }
     }
     PublishGdnHostHeadsToDevice(*session.context_, session);
-    ple_.init_state(*session.context_, session.ple_state_);
+    if (stage_cfg_.is_first_stage()) ple_.init_state(*session.context_, session.ple_state_);
     session.bump_generation();
     ple_ticket_.valid = false;
     ple_next_ticket_.valid = false;
     session.currentLength_ = 0;
     session.context_->synchronize();
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) pp_peers_[p].backend->Reset(*session.peer_sessions_[p]);
+        }
+    }
 }
 
 bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
@@ -569,7 +590,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
     sycl::event last_d2h{};
     bool have_d2h = false;
     for (size_t i = 0; i < layers_.size(); ++i) {
-        if (!layers_[i].is_linear) continue;
+        if (!owns_layer(static_cast<int>(i)) || !layers_[i].is_linear) continue;
         auto& cache = session.layerCaches_[i];
         if (cache.device_state_dirty) {
             if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
@@ -590,6 +611,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
 
     const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
     for (size_t i = 0; i < layers_.size(); ++i) {
+        if (!owns_layer(static_cast<int>(i))) continue;
         auto& cache = session.layerCaches_[i];
         if (layers_[i].is_linear) {
             cache.device_state_dirty = false;
@@ -681,7 +703,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
         session.suspended_ple_snapshot_.conv_state.assign(
             static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) * static_cast<size_t>(ple_.hc_hidden_size()),
             0.0f);
-        ple_.capture_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
+        if (stage_cfg_.is_first_stage()) ple_.capture_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
         session.ple_state_.conv_state = Tensor();
         session.ple_state_.conv_head_dev = Tensor();
     }
@@ -698,6 +720,13 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
     AILA_LOG_INFO("[Q4E SessionOffload] suspend id=%llu len=%d freed_mb=%.1f usm_mb=%.1f",
                   static_cast<unsigned long long>(session.session_instance_id_),
                   session.currentLength_, freed_mb, after_bytes / (1024.0 * 1024.0));
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                (void)pp_peers_[p].backend->SuspendSession(*pp_peers_[p].ctx, *session.peer_sessions_[p]);
+            }
+        }
+    }
     return true;
 }
 
@@ -720,6 +749,7 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
     sycl::event last_h2d{};
     bool have_h2d = false;
     for (int i = 0; i < num_layers; ++i) {
+        if (!owns_layer(i)) continue;
         auto& cache = session.layerCaches_[static_cast<size_t>(i)];
         if (layers_[static_cast<size_t>(i)].is_linear) {
             cache.linear_state = Tensor::allocate(
@@ -824,14 +854,23 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
     }
     if (have_h2d) last_h2d.wait_and_throw();
     PublishGdnHostHeadsToDevice(ctx, session);
-    ple_.init_state(ctx, session.ple_state_);
-    if (session.currentLength_ > 0 && !session.suspended_ple_snapshot_.conv_state.empty()) {
-        ple_.restore_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
+    if (stage_cfg_.is_first_stage()) {
+        ple_.init_state(ctx, session.ple_state_);
+        if (session.currentLength_ > 0 && !session.suspended_ple_snapshot_.conv_state.empty()) {
+            ple_.restore_snapshot(ctx, session.ple_state_, session.suspended_ple_snapshot_);
+        }
     }
     std::vector<float>().swap(session.suspended_ple_snapshot_.conv_state);
     session.bump_generation();
     session.bump_buffer_generation();
     session.gpu_suspended_ = false;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->ResumeSession(*pp_peers_[p].ctx, *session.peer_sessions_[p]);
+            }
+        }
+    }
     ctx.synchronize();
     const size_t after_bytes = ctx.current_allocated_bytes();
     const double alloc_mb = (after_bytes > before_bytes)
@@ -864,8 +903,11 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
                     resolved_kv_resident_tokens_,
-                    cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_));
-    ple_.init_state(ctx, session->ple_state_);
+                    cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_,
+                    stage_layer_begin(), stage_layer_end()));
+    if (stage_cfg_.is_first_stage()) {
+        ple_.init_state(ctx, session->ple_state_);
+    }
     // Exact device payload of the tensors this Session owns, matching
     // qwen4exp_session_memory's device reservation. Model weights, expert
     // cache and shared execution scratch are budgeted elsewhere.
@@ -896,13 +938,21 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         session->cacheBytes_, session->ple_state_.conv_head_dev.size_bytes());
     for (auto& snapshot : session->snapshots_) {
         snapshot.layers.resize(layers_.size());
-        snapshot.ple_snapshot.conv_state.assign(
-            static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) * static_cast<size_t>(ple_.hc_hidden_size()), 0.0f);
+        if (stage_cfg_.is_first_stage()) {
+            snapshot.ple_snapshot.conv_state.assign(
+                static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) * static_cast<size_t>(ple_.hc_hidden_size()), 0.0f);
+        }
         for (size_t i = 0; i < layers_.size(); ++i) {
-            if (!layers_[i].is_linear) continue;
+            if (!owns_layer(static_cast<int>(i)) || !layers_[i].is_linear) continue;
             const auto& cache = session->layerCaches_[i];
             snapshot.layers[i].linear_state_host.resize(cache.host_linear_state.size());
             snapshot.layers[i].linear_conv_state_host.resize(cache.host_linear_conv_state.size());
+        }
+    }
+    if (is_pipeline_head()) {
+        session->peer_sessions_.reserve(pp_peers_.size());
+        for (auto& peer : pp_peers_) {
+            session->peer_sessions_.push_back(peer.backend->CreateSession(*peer.ctx, maxSnapshots));
         }
     }
     return session;

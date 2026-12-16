@@ -691,12 +691,12 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
     }
-    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0Decode(ctx, session, tokenIdsDevice, options, 1)) {
+    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
         return lastTokenLogits_;
     }
     if (count >= 2 && count <= 4 && !lastTokenOnly && options.decode_verification &&
-        TryForwardL0Decode(ctx, session, tokenIdsDevice, options, count)) {
+        TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, count)) {
         consecutive_b1_decode_steps_ = 0;
         return lastTokenLogits_;
     }
@@ -719,11 +719,17 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         session.consecutive_no_miss_layers_ = 0;
     }
 
+    const int* ple_ids_ptr = nullptr;
+    bool reuse_ple = false;
+    bf16* hidden4_ptr = static_cast<bf16*>(buf_.hidden4.data());
+    const int h_size = hidden_size_;
+    const size_t hc_hidden_stride = static_cast<size_t>(4) * static_cast<size_t>(h_size);
+    if (stage_cfg_.is_first_stage()) {
     // 1. Embedding lookup + optional vision embedding override
     EmbedTokens(ctx, tokenIdsDevice, count, options.host_token_ids, &session, start_pos);
 
     // P0: Early PLE prepare pipeline (pure prepare + async DMA to double-buffered staging)
-    const int* ple_ids_ptr = embed_host_ids_;
+    ple_ids_ptr = embed_host_ids_;
     if (!embed_host_.valid()) {
         // The host ids were already copied into the pinned block by EmbedTokens;
         // only a device-id caller has to read them back.
@@ -734,7 +740,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
     static const bool ple_lookahead = aila::env::read_flag("AILA_Q4E_PLE_ASYNC", true);
-    const bool reuse_ple = ple_lookahead && options.prefill_remaining >= 0 &&
+    reuse_ple = ple_lookahead && options.prefill_remaining >= 0 &&
         PleTicketEpochMatches(session, ple_next_ticket_) &&
         ple_next_ticket_.start_pos == start_pos && ple_next_ticket_.prev_tokens_in == session.ple_state_.prev_tokens &&
         ple_.MatchesInput(ple_next_ticket_, ple_ids_ptr, count);
@@ -761,9 +767,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
     // Repeat embedding 4x into hidden4: [count, 4 * hidden_size_]
     const bf16* embed_ptr = static_cast<const bf16*>(buf_.x.data());
-    bf16* hidden4_ptr = static_cast<bf16*>(buf_.hidden4.data());
-    const int h_size = hidden_size_;
-    const size_t hc_hidden_stride = static_cast<size_t>(4) * static_cast<size_t>(h_size);
 
     if (count == 1 && (h_size % 8 == 0)) {
         using vec8 = sycl::vec<bf16, 8>;
@@ -817,6 +820,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             });
         });
     }
+    } // end is_first_stage()
 
     constexpr int kMaxTopK = 16; // moe_decode_* kernels capture at most 16 slots
     const int top_k = cfg_.num_experts_per_tok;
@@ -1037,7 +1041,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     static const bool s_qsa_block_native = aila::env::read_flag("AILA_QSA_BLOCK_NATIVE", true);
 
     // 2. 48 Transformer Layers
-    for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
+    for (int L = stage_layer_begin(); L < stage_layer_end(); ++L) {
         auto& layer = layers_[L];
         auto& cache = session.layerCaches_[L];
         if (!s_dump_dir.empty() || s_stages || dev_trace ||
@@ -1210,7 +1214,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         // Top-k writes straight into pinned host memory; the event wait is the only readback.
         const auto t_topk = hsplit_begin();
         std::chrono::steady_clock::time_point t_route_split{};
-        if (s_profile && L == 0) t_route_split = std::chrono::steady_clock::now();
+        if (s_profile && L == stage_layer_begin()) t_route_split = std::chrono::steady_clock::now();
         sycl::event actual_route_event =
             (!decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
              cfg_.num_experts == 512 && top_k >= 1 && top_k <= 16)
@@ -1226,7 +1230,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                      ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
                      router_host_ids_, router_host_weights_,
                      count, cfg_.num_experts, top_k, true));
-        if (s_profile && L == 0) {
+        if (s_profile && L == stage_layer_begin()) {
             const auto t_after_topk = std::chrono::steady_clock::now();
             AILA_LOG_DEBUG(
                 "[Q4E RouteSplit] count=%d topk_submit_us=%.1f classify_submit_us=0 (no epoch)",
@@ -1261,7 +1265,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         };
         auto wait_actual_route = [&] {
             const auto begin = prof_clock::now();
-            if (L == 0 && adaptive_cache_.HasPendingSwaps()) {
+            if (L == stage_layer_begin() && adaptive_cache_.HasPendingSwaps()) {
                 adaptive_cache_.CompletePendingSwaps();
             }
             actual_route_event.wait_and_throw();
@@ -1477,7 +1481,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
 
-    if (options.need_logits) {
+    if (options.need_logits && stage_cfg_.is_last_stage()) {
         // 3. Final Hyper-Connection Mixer
         if (pending_mlp.pending)
             RunHyperConnectionCombined(ctx, mixer_, count, false, nullptr, nullptr, &pending_mlp);
@@ -1528,6 +1532,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         const int position = start_pos + checkpoint_after;
         const int ratio = std::max(1, cfg_.indexer_compress_ratio);
         for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!owns_layer(static_cast<int>(i))) continue;
             if (!layers_[i].is_linear) {
                 interior->layers[i].num_compressed_blocks =
                     std::min(session.layerCaches_[i].num_compressed_blocks, position / ratio);
@@ -1744,7 +1749,64 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                       static_cast<unsigned long long>(d_dequant),
                       static_cast<unsigned long long>(d_sync));
     }
+    // Pipeline Parallelism Head relay: transfer materialized hidden4 [count, 4*H] across follower stages
+    if (is_pipeline_head()) {
+        if (session.peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("Qwen4Exp PP: peer session count mismatch");
+        }
+        Context* cur_ctx = &ctx;
+        void* cur_hidden4 = buf_.hidden4.data();
+        const size_t h4_bytes = StageHidden4Bytes(count);
+
+        for (size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            auto& peer_sess = *session.peer_sessions_[p];
+            peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = count;
+            meta.start_pos = start_pos;
+            meta.hidden_bytes = h4_bytes;
+            meta.sequence_id = static_cast<uint64_t>(start_pos);
+
+            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx,
+                                cur_hidden4, h4_bytes, nullptr, 0, meta);
+            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                      peer.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+
+            ForwardOptions peer_opts = options;
+            peer_opts.host_token_ids = nullptr;
+            peer_opts.next_prefill_tokens = nullptr;
+            peer_opts.next_prefill_count = 0;
+            peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
+
+            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, lastTokenOnly, peer_opts);
+            cur_ctx = peer.ctx.get();
+            cur_hidden4 = peer.backend->StageHidden4Data();
+        }
+
+        if (options.need_logits) {
+            auto& tail = pp_peers_.back();
+            const int logit_rows = lastTokenOnly ? 1 : count;
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < logit_rows) {
+                buf_.logits = Tensor::allocate(ctx, {logit_rows, cfg_.vocab_size}, aila::DType::bf16);
+            }
+            const size_t logit_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            pp_transport_->CopyDeviceToDevice(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                ctx, buf_.logits.data(), logit_bytes);
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+        }
+    }
     return options.need_logits ? lastTokenLogits_ : unusedLogits_;
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardFollowerStage(
+    Context& ctx, Session& session, int count, bool lastTokenOnly,
+    const ForwardOptions& options) {
+    return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options);
 }
 
 Tensor& Qwen4ExpBnb4Backend::Forward(

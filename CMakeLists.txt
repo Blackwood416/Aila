@@ -951,6 +951,14 @@ set_tests_properties(AilaQwen4ExpSessionTests PROPERTIES
     LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+add_executable(AilaQwen4ExpPpTests tests/models/Qwen4ExpPpTests.cpp)
+target_compile_definitions(AilaQwen4ExpPpTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaQwen4ExpPpTests PRIVATE AilaLib)
+add_test(NAME AilaQwen4ExpPpTests COMMAND AilaQwen4ExpPpTests)
+set_tests_properties(AilaQwen4ExpPpTests PROPERTIES
+    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
 target_compile_definitions(AilaQwen35GroupedBf16Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 if(MSVC)

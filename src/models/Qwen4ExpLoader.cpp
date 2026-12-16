@@ -79,6 +79,11 @@ Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
         export_enabled_ = false;
         export_path_.clear();
     }
+    if (pp_transport_) {
+        pp_transport_->Abort("Qwen4ExpBnb4Backend shutting down");
+        pp_transport_.reset();
+    }
+    pp_peers_.clear();
     expert_executor_.AbortResidentCold();
     free_pinned_host_buffers();
     if (resident_selected_host_ && context_) context_->free_host(resident_selected_host_);
@@ -230,6 +235,92 @@ bool Qwen4ExpBnb4Backend::load(
     hidden_size_ = cfg_.hidden_size;
     max_seq_len_ = max_seq_len;
 
+    // Pipeline Parallelism (PP) discovery on the head stage (stage_id == 0, default config).
+    std::vector<int> pp_device_indices;
+    std::vector<int> pp_layer_splits;
+    if (!stage_cfg_.is_pipeline()) {
+        const std::string pp_devs_raw = aila::env::read_string("AILA_PP_DEVICES", "");
+        if (!pp_devs_raw.empty()) {
+            size_t pos = 0;
+            while (pos < pp_devs_raw.size()) {
+                size_t comma = pp_devs_raw.find(',', pos);
+                std::string tok = pp_devs_raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
+                if (!tok.empty()) {
+                    pp_device_indices.push_back(std::stoi(tok));
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (pp_device_indices.size() >= 2) {
+                const int stages = static_cast<int>(pp_device_indices.size());
+                const std::string pp_split_raw = aila::env::read_string("AILA_PP_SPLIT", "");
+                if (!pp_split_raw.empty()) {
+                    size_t spos = 0;
+                    while (spos < pp_split_raw.size()) {
+                        size_t comma = pp_split_raw.find(',', spos);
+                        std::string tok = pp_split_raw.substr(spos, comma == std::string::npos ? std::string::npos : comma - spos);
+                        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
+                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
+                        if (!tok.empty()) pp_layer_splits.push_back(std::stoi(tok));
+                        if (comma == std::string::npos) break;
+                        spos = comma + 1;
+                    }
+                }
+                if (static_cast<int>(pp_layer_splits.size()) != stages) {
+                    // Auto-split aligned to 4-layer Hybrid blocks when possible.
+                    pp_layer_splits.assign(static_cast<size_t>(stages), 0);
+                    const int total_layers = cfg_.num_hidden_layers;
+                    const int blocks = total_layers / 4;
+                    if (total_layers % 4 == 0 && blocks >= stages) {
+                        const int base_blocks = blocks / stages;
+                        const int rem_blocks = blocks % stages;
+                        for (int s = 0; s < stages; ++s) {
+                            pp_layer_splits[static_cast<size_t>(s)] = (base_blocks + (s < rem_blocks ? 1 : 0)) * 4;
+                        }
+                    } else {
+                        const int base = total_layers / stages;
+                        const int rem = total_layers % stages;
+                        for (int s = 0; s < stages; ++s) {
+                            pp_layer_splits[static_cast<size_t>(s)] = base + (s < rem ? 1 : 0);
+                        }
+                    }
+                }
+                int sum_layers = 0;
+                for (int n : pp_layer_splits) {
+                    if (n <= 0) {
+                        if (error_message) *error_message = "AILA_PP_SPLIT entries must be positive";
+                        return false;
+                    }
+                    sum_layers += n;
+                }
+                if (sum_layers != cfg_.num_hidden_layers) {
+                    if (error_message) {
+                        *error_message = "AILA_PP_SPLIT sum (" + std::to_string(sum_layers) +
+                                         ") does not match num_hidden_layers (" +
+                                         std::to_string(cfg_.num_hidden_layers) + ")";
+                    }
+                    return false;
+                }
+                int share_count_0 = 0;
+                for (int d : pp_device_indices) {
+                    if (d == pp_device_indices[0]) ++share_count_0;
+                }
+                stage_cfg_.stage_id = 0;
+                stage_cfg_.stage_count = stages;
+                stage_cfg_.layer_begin = 0;
+                stage_cfg_.layer_end = pp_layer_splits[0];
+                stage_cfg_.vram_share_divisor = std::max(1, share_count_0);
+                AILA_LOG_INFO("[Qwen4Exp PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
+                              stages, stage_cfg_.layer_begin, stage_cfg_.layer_end,
+                              pp_device_indices[0], stage_cfg_.vram_share_divisor);
+            }
+        }
+    }
+    const int stage_l_begin = stage_layer_begin();
+    const int stage_l_end = stage_layer_end();
+
     full_q_heads_ = cfg_.num_attention_heads;
     full_kv_heads_ = cfg_.num_key_value_heads;
     full_head_dim_ = cfg_.head_dim;
@@ -331,20 +422,23 @@ bool Qwen4ExpBnb4Backend::load(
         return &weights.get(name);
     };
 
-    AILA_LOG_INFO("[Qwen4Exp] Uploading model embed_tokens and lm_head...");
-    const std::string embed_name = "model.language_model.embed_tokens.weight";
-    static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
-    embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
-    if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
-          embed_host_.shape[1] == hidden_size_)) {
-        embed_host_ = {};
-        embed_weight_ = &weights.upload(embed_name, ctx);
+    if (stage_cfg_.is_first_stage()) {
+        AILA_LOG_INFO("[Qwen4Exp] Stage %d: loading embed_tokens...", stage_cfg_.stage_id);
+        const std::string embed_name = "model.language_model.embed_tokens.weight";
+        static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
+        embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
+        if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
+              embed_host_.shape[1] == hidden_size_)) {
+            embed_host_ = {};
+            embed_weight_ = &weights.upload(embed_name, ctx);
+        }
     }
 
     static const bool s_lm_head_nf4 = aila::env::read_flag("AILA_Q4E_LM_HEAD_NF4", false);
     static const bool s_lm_head_q8 = aila::env::read_flag("AILA_Q4E_LM_HEAD_Q8", true);
     static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
     static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
+    if (stage_cfg_.is_last_stage()) {
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
     const bool use_nf4_head = s_lm_head_nf4 && (hidden_size_ % 256) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
@@ -408,6 +502,7 @@ bool Qwen4ExpBnb4Backend::load(
         weights.erase("lm_head.weight");
         lm_head_.init(ctx, lm_head_weight_transposed_, hidden_size_, cfg_.vocab_size, /*preprocessed=*/true, /*prepare_gemv=*/false);
     }
+    }
 
     // Hyper-Connection Mixer
     AILA_LOG_INFO("[Qwen4Exp] Loading hyper_connection_mixer...");
@@ -460,10 +555,13 @@ bool Qwen4ExpBnb4Backend::load(
             hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
         }
     };
-    load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
+    if (stage_cfg_.is_last_stage()) {
+        load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
+    }
 
     // Layers
-    AILA_LOG_INFO("[Qwen4Exp] Loading %d layers...", cfg_.num_hidden_layers);
+    AILA_LOG_INFO("[Qwen4Exp] Stage %d/%d: loading layers [%d, %d) of %d...",
+                  stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_begin, stage_l_end, cfg_.num_hidden_layers);
     layers_.resize(cfg_.num_hidden_layers);
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
@@ -476,6 +574,7 @@ bool Qwen4ExpBnb4Backend::load(
             is_linear = ((i + 1) % 4 != 0);
         }
         layer.is_linear = is_linear;
+        if (i < stage_l_begin || i >= stage_l_end) continue;
 
         load_hc(prefix + "attn_hyper_connection.", layer.attn_hc, true);
         load_hc(prefix + "mlp_hyper_connection.", layer.mlp_hc, true);
@@ -593,10 +692,12 @@ bool Qwen4ExpBnb4Backend::load(
     const int ple_chunk_cap = std::min(
         max_seq_len_,
         std::max(8192, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-    const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
-    AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
-    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
-        return false;
+    if (stage_cfg_.is_first_stage()) {
+        const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
+        AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
+        if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
+            return false;
+        }
     }
 
     // Expert Cache: AILA_Q4E_EXPERT_CACHE_MB, or by default the VRAM left after static weights
@@ -617,7 +718,11 @@ bool Qwen4ExpBnb4Backend::load(
                               aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_element_bytes);
     const bool dxgi_budget_enabled = aila::env::read_flag("AILA_Q4E_DXGI_BUDGET", true);
-    const auto dxgi_info = dxgi_budget_enabled ? aila::QueryDxgiLocalVram() : aila::DxgiLocalVramInfo{};
+    std::array<uint8_t, 8> dev_luid{};
+    const bool has_dev_luid = ctx.query_device_luid(dev_luid);
+    const auto dxgi_info = dxgi_budget_enabled
+        ? (has_dev_luid ? aila::QueryDxgiLocalVramByLuid(dev_luid.data()) : aila::QueryDxgiLocalVram())
+        : aila::DxgiLocalVramInfo{};
     size_t auto_vram_ceiling = 0;
     size_t auto_non_kv_reserve = 0;
     resolved_kv_resident_tokens_ = kv_stream_plan.enabled ? kv_stream_plan.residentTokens : 0;
@@ -781,6 +886,9 @@ bool Qwen4ExpBnb4Backend::load(
                 effective_vram_ceiling / (1024.0 * 1024.0));
         }
 
+        if (stage_cfg_.vram_share_divisor > 1) {
+            effective_vram_ceiling /= static_cast<size_t>(stage_cfg_.vram_share_divisor);
+        }
         const size_t reserve = total_session_state + mtp_reserve + workspace_reserve;
         const size_t min_bytes = static_cast<size_t>(1024) << 20;
         const size_t used = ctx.current_allocated_bytes() + reserve;
@@ -843,6 +951,8 @@ bool Qwen4ExpBnb4Backend::load(
         embed_host_.ptr = static_cast<const uint8_t*>(resident_embedding_);
     }
     aila::AdaptiveCacheConfig cache_cfg;
+    cache_cfg.layer_begin = stage_l_begin;
+    cache_cfg.layer_end = stage_l_end;
     cache_cfg.num_layers=cfg_.num_hidden_layers;
     cache_cfg.num_experts_per_layer=cfg_.num_experts;
     cache_cfg.hidden_size=hidden_size_;
@@ -953,6 +1063,7 @@ bool Qwen4ExpBnb4Backend::load(
     load_mark("adaptive_cache.Allocate+InitializeResidency");
     aila::HostArenaConfig arena_cfg;
     arena_cfg.num_layers=cfg_.num_hidden_layers; arena_cfg.num_experts_per_layer=cfg_.num_experts;
+    arena_cfg.layer_begin = stage_l_begin; arena_cfg.layer_end = stage_l_end;
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
@@ -960,7 +1071,7 @@ bool Qwen4ExpBnb4Backend::load(
         host_arena_.ResidentExperts(),host_arena_.TotalAllocatedBytes()/double(1ULL<<30),adaptive_cache_.NumGpuSlots());
     if (!host_arena_.LoadFromModelWeights(weights,error_message)) return false;
     load_mark("host_arena.LoadFromModelWeights");
-    if (ple_.maybe_offload_shards_to_host_ram()) {
+    if (stage_cfg_.is_first_stage() && ple_.maybe_offload_shards_to_host_ram()) {
         load_mark("ple.offload_shards_to_host_ram");
     }
     adaptive_cache_.FinishInitialLoad(ctx.queue());
@@ -1040,12 +1151,90 @@ bool Qwen4ExpBnb4Backend::load(
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
+    // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
+    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/true);
+        if (gpus.empty()) {
+            if (error_message) *error_message = "Qwen4Exp PP: no Level Zero GPU devices found";
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                if (error_message) {
+                    *error_message = "Qwen4Exp PP: requested device index " + std::to_string(dev_idx) +
+                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
+                }
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+
+        // Reuse Stage 0's sycl::context for any peer stage targeting the same physical device
+        // (e.g. single-card Virtual PP=2); build shared contexts across peer devices otherwise.
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const sycl::device stage0_sycl_dev = ctx.queue().get_device();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+            const sycl::context& target_sycl_ctx =
+                (target_dev == stage0_sycl_dev) ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
+
+            int share_div = 0;
+            for (size_t k = s; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+
+            AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                          pcfg.vram_share_divisor);
+            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+                pp_peers_.clear();
+                return false;
+            }
+            pp_peers_.push_back(std::move(peer));
+        }
+
+        std::vector<Context*> all_ctxs;
+        all_ctxs.reserve(1 + pp_peers_.size());
+        all_ctxs.push_back(&ctx);
+        for (auto& p : pp_peers_) all_ctxs.push_back(p.ctx.get());
+        // Pre-allocate 256 KiB per slot (covers decode batch=4 hidden4 + aux; grows on demand for prefill)
+        pp_transport_ = aila::multigpu::CreateHostPinnedTransport(all_ctxs, 256ull * 1024ull);
+        AILA_LOG_INFO("[Qwen4Exp PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
+                      1 + pp_peers_.size(), pp_transport_->Name(),
+                      pp_transport_->UsesSharedContext(0) ? 1 : 0);
+    }
     return true;
 }
 
 // ============================================================================
 // Runtime Buffers
 // ============================================================================
+
+void Qwen4ExpBnb4Backend::EnsureStageHidden4Capacity(Context& ctx, int count) {
+    ensure_runtime_buffers(ctx, std::max(1, count));
+}
 
 void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // Optional preallocation floor: pay the chunk-8192 phase-scratch growth and
@@ -1552,7 +1741,7 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
             const size_t down_off = (x_bytes + 255u) & ~size_t(255u);
             int warm_layer = -1;
             int warm_slot = -1;
-            for (int l = 0; l < static_cast<int>(layers_.size()) && warm_slot < 0; ++l) {
+            for (int l = stage_layer_begin(); l < stage_layer_end() && warm_slot < 0; ++l) {
                 for (int e = 0; e < cfg_.num_experts; ++e) {
                     const int slot = adaptive_cache_.GetSlot(l, e);
                     if (slot >= 0) { warm_layer = l; warm_slot = slot; break; }
