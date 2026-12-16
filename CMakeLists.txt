@@ -270,6 +270,7 @@ set(CORE_CPU_SOURCES
 # Core SYCL/Aurex operator sources (no model backends)
 set(CORE_OPS_SOURCES
     src/core/ContextAurex.cpp
+    src/core/InterGpuTransport.cpp
     src/memory/KVCache.cpp
     src/utils/SafeTensors.cpp
     src/lora/LoraLoader.cpp
@@ -656,6 +657,7 @@ set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/core/ContextAurex.cpp
+    src/core/InterGpuTransport.cpp
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
@@ -1052,6 +1054,24 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
         find_package(Threads REQUIRED)
         target_link_libraries(AilaMultiGpuProbe PRIVATE Threads::Threads)
     endif()
+endif()
+add_executable(AilaInterGpuTransportTests
+    tests/core/InterGpuTransportTests.cpp
+    src/core/InterGpuTransport.cpp
+    src/core/ContextAurex.cpp
+    src/core/ExecutionTrace.cpp
+    src/memory/LargePages.cpp
+    src/profile/Profiling.cpp)
+target_compile_definitions(AilaInterGpuTransportTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(AilaInterGpuTransportTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
+)
+target_link_libraries(AilaInterGpuTransportTests PRIVATE
+    Aurex::aurex simdjson AilaSyclOptions)
+if(TARGET AilaLevelZero)
+    target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaLevelZero)
 endif()
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp

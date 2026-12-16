@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -26,7 +27,10 @@ struct DxgiLocalVramInfo {
 // Queries Windows DXGI local VRAM budget & current process-wide usage for the
 // primary Intel/discrete hardware GPU adapter without adding a static dxgi.lib
 // dependency. Returns {false, ...} on non-Windows or if DXGI is unavailable.
-inline DxgiLocalVramInfo QueryDxgiLocalVram() noexcept {
+// Queries Windows DXGI local VRAM budget & current usage for a specific adapter
+// identified by its 8-byte LUID (matching Level Zero ze_device_luid_ext_properties_t).
+// When targetLuid is nullptr, selects the primary Intel/discrete GPU adapter.
+inline DxgiLocalVramInfo QueryDxgiLocalVramImpl(const uint8_t* targetLuid) noexcept {
     DxgiLocalVramInfo result;
 #ifdef _WIN32
     using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
@@ -62,8 +66,19 @@ inline DxgiLocalVramInfo QueryDxgiLocalVram() noexcept {
             IDXGIAdapter3* adapter3 = nullptr;
             if (SUCCEEDED(adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) &&
                 adapter3) {
+                bool exactLuid = false;
+                if (targetLuid != nullptr) {
+                    static_assert(sizeof(desc.AdapterLuid) == 8, "Expected 8-byte Windows LUID");
+                    exactLuid = (std::memcmp(&desc.AdapterLuid, targetLuid, 8) == 0);
+                    if (!exactLuid) {
+                        adapter3->Release();
+                        adapter1->Release();
+                        continue;
+                    }
+                }
                 const bool isIntel = (desc.VendorId == 0x8086);
                 const bool better =
+                    exactLuid ||
                     !bestAdapter ||
                     (isIntel && !bestIsIntel) ||
                     (isIntel == bestIsIntel && desc.DedicatedVideoMemory > bestDedicated);
@@ -98,6 +113,17 @@ inline DxgiLocalVramInfo QueryDxgiLocalVram() noexcept {
     FreeLibrary(dxgiMod);
 #endif
     return result;
+}
+
+inline DxgiLocalVramInfo QueryDxgiLocalVram() noexcept {
+    return QueryDxgiLocalVramImpl(nullptr);
+}
+
+inline DxgiLocalVramInfo QueryDxgiLocalVramByLuid(const uint8_t luid[8]) noexcept {
+    if (!luid) return QueryDxgiLocalVramImpl(nullptr);
+    DxgiLocalVramInfo exact = QueryDxgiLocalVramImpl(luid);
+    if (exact.valid) return exact;
+    return QueryDxgiLocalVramImpl(nullptr);
 }
 
 } // namespace aila
