@@ -1,0 +1,186 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "win-dev-jit",
+      "displayName": "Windows x64 Dev (JIT)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "icx-cl",
+        "CMAKE_C_COMPILER": "icx-cl",
+        "AILA_SYCL_AOT_DG2": "OFF"
+      }
+    },
+    {
+      "name": "win-dev-aot",
+      "displayName": "Windows x64 Dev (DG2 AOT, per_source)",
+      "inherits": "win-dev-jit",
+      "binaryDir": "${sourceDir}/build-aot",
+      "cacheVariables": {
+        "AILA_SYCL_AOT_DG2": "ON",
+        "AILA_SYCL_NO_RDC": "ON",
+        "AILA_SYCL_DEVICE_CODE_SPLIT": "per_source"
+      }
+    },
+    {
+      "name": "win-release",
+      "displayName": "Windows x64 Release (DG2 AOT, per_kernel)",
+      "inherits": "win-dev-jit",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "AILA_SYCL_AOT_DG2": "ON",
+        "AILA_SYCL_NO_RDC": "ON",
+        "AILA_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
+      }
+    },
+    {
+      "name": "linux-dev-aot",
+      "displayName": "Linux x64 Dev (DG2 AOT, per_source)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-dg2",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "icpx",
+        "CMAKE_C_COMPILER": "icx",
+        "AILA_SYCL_AOT_DG2": "ON",
+        "AILA_SYCL_NO_RDC": "ON",
+        "AILA_SYCL_DEVICE_CODE_SPLIT": "per_source"
+      }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux x64 Release (DG2 AOT, per_kernel)",
+      "inherits": "linux-dev-aot",
+      "cacheVariables": {
+        "AILA_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
+      },
+      "binaryDir": "${sourceDir}/build-dg2-release"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-dev-jit",
+      "configurePreset": "win-dev-jit",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-dev-aot",
+      "configurePreset": "win-dev-aot",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-release",
+      "configurePreset": "win-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux-dev-aot",
+      "configurePreset": "linux-dev-aot",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-cpu",
+      "displayName": "Windows CPU & ABI Tests",
+      "configurePreset": "win-dev-aot",
+      "filter": {
+        "include": {
+          "label": "cpu|abi"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-qwen4exp",
+      "displayName": "Windows Qwen4Exp GPU Tests",
+      "configurePreset": "win-dev-aot",
+      "filter": {
+        "include": {
+          "label": "qwen4_exp"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux-cpu",
+      "displayName": "Linux CPU Tests",
+      "configurePreset": "linux-dev-aot",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ]
+}

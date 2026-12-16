@@ -4,7 +4,8 @@ param(
     [string]$BuildRoot = 'build-refactor-server',
     [string]$DependencyRoot = 'build-refactor-server-deps',
     [int]$Parallelism = 4,
-    [switch]$SkipDependencies
+    [switch]$SkipDependencies,
+    [switch]$Fresh
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,26 @@ function Test-AilaPathContains {
 
 $WorkerBuildDir = Resolve-AilaBuildPath $WorkerBuildDir
 $BuildRoot = Resolve-AilaBuildPath $BuildRoot
+if (-not $PSBoundParameters.ContainsKey('DependencyRoot')) {
+    $defaultDepsLock = Join-Path (Resolve-AilaBuildPath $DependencyRoot) 'dependency-lock.json'
+    if (-not (Test-Path -LiteralPath $defaultDepsLock -PathType Leaf)) {
+        $sharedCandidates = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:AILA_SERVER_DEPS_DIR)) {
+            $sharedCandidates += $env:AILA_SERVER_DEPS_DIR
+        }
+        $siblingAilaDeps = Join-Path (Join-Path (Split-Path -Parent $repoRoot) 'Aila') 'build-refactor-server-deps'
+        $sharedCandidates += $siblingAilaDeps
+        foreach ($cand in $sharedCandidates) {
+            $candLock = Join-Path $cand 'dependency-lock.json'
+            if (Test-Path -LiteralPath $candLock -PathType Leaf) {
+                Write-Host "Reusing shared server dependencies at: $cand (pass -DependencyRoot to override)"
+                $DependencyRoot = $cand
+                $SkipDependencies = $true
+                break
+            }
+        }
+    }
+}
 $DependencyRoot = Resolve-AilaBuildPath $DependencyRoot
 foreach ($outputRoot in @($BuildRoot, $DependencyRoot)) {
     if (Test-AilaPathContains $outputRoot $repoRoot) {
@@ -330,9 +351,21 @@ function Assert-ServerHeaderDependencies {
 
 $prefix = $dependencyLock.prefix
 $vcpkgPrefix = $dependencyLock.vcpkgPrefix
-# --fresh drops cached oneAPI or package search settings if this build directory
-# has been configured before; it preserves the separately installed dependencies.
-$configureArguments = @('--fresh', '-S', $PSScriptRoot, '-B', $BuildRoot,
+# Use --fresh only when explicitly requested, on first configure, or when
+# compiler / dependency prefix / worker build identity changes.
+$cacheFile = Join-Path $BuildRoot 'CMakeCache.txt'
+$sigFile = Join-Path $BuildRoot 'server-configure-signature.txt'
+$configSignature = "$compiler|$prefix|$vcpkgPrefix|$workerBuildId|$fakeWorkerExecutable"
+$needFresh = $Fresh -or (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf))
+if (-not $needFresh) {
+    $prevSig = if (Test-Path -LiteralPath $sigFile -PathType Leaf) { Get-Content -LiteralPath $sigFile -Raw } else { $null }
+    if ([string]::IsNullOrEmpty($prevSig) -or ($prevSig.Trim() -ne $configSignature)) {
+        $needFresh = $true
+    }
+}
+$configureArguments = @()
+if ($needFresh) { $configureArguments += '--fresh' }
+$configureArguments += @('-S', $PSScriptRoot, '-B', $BuildRoot,
     '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_CXX_COMPILER=$compiler",
     '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',
     '-DCMAKE_TOOLCHAIN_FILE=', "-DCMAKE_PREFIX_PATH=$prefix;$vcpkgPrefix",
@@ -344,6 +377,7 @@ $configureArguments = @('--fresh', '-S', $PSScriptRoot, '-B', $BuildRoot,
     '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON', '-DCMAKE_DISABLE_FIND_PACKAGE_Botan=ON',
     "-DAILA_WORKER_BUILD_ID=$workerBuildId", "-DAILA_FAKE_WORKER_PATH=$fakeWorkerExecutable")
 Invoke-ServerBuildCommand $cmake $configureArguments 'configure-server'
+Set-Content -LiteralPath $sigFile -Value $configSignature -Encoding UTF8
 Invoke-ServerBuildCommand $cmake @('--build', $BuildRoot, '--config', 'Release',
     '--parallel', "$Parallelism", '--target', 'AilaServer', 'AilaServerChatTests',
     'AilaServerClientTests', 'AilaServerPipeTests', 'AilaServerChannelTests', 'AilaServerV4Tests', 'AilaTuiPreview', 'AilaTuiDashboardTests') 'build-server'
