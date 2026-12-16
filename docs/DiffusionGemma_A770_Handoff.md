@@ -7,7 +7,7 @@ checkpoint (replace `$ModelDir` below with your local `true14g` export directory
 note that `validate_checkpoint.py` checks quant state and layer scalar ranges):
 
 ```powershell
-$ModelDir = 'E:\RiderProjects\Aila\models\diffusiongemma-26B-A4B-it-bnb-nf4-true14g'
+$ModelDir = '.\models\diffusiongemma-26B-A4B-it-bnb-nf4-true14g'
 ```
 
 Do not use older broken NF4 exports whose quantization state was invalid.
@@ -18,7 +18,7 @@ Do not use older broken NF4 exports whose quantization state was invalid.
 The trusted MI300X export/reference notebook is:
 
 ```text
-D:\Downloads\DiffusionGemma_26B_True14GB_BNB_NF4_Complete_v3.ipynb
+<path-to>\DiffusionGemma_26B_True14GB_BNB_NF4_Complete_v3.ipynb
 ```
 
 Do not execute that notebook's global model reconstruction on the A770. It can
@@ -143,7 +143,7 @@ ctest --test-dir build-diffusiongemma --output-on-failure
 InferRef fresh-run passed with **100% exact match (max_abs_error = 0.0)** across all 4096 elements:
 
 ```powershell
-& 'C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe' `
+python `
   tools\diffusion_gemma_inferref\make_nf4_gemm_testcase.py `
   build-diffusiongemma\inferref-dg-nf4
 

@@ -7,7 +7,9 @@
   <a href="README.md">English</a> &middot;
   <a href="docs/inference-server.md">HTTP/SSE 服务文档</a> &middot;
   <a href="docs/C_API.md">C API 文档</a> &middot;
-  <a href="docs/Environment_Variables.md">环境变量参考</a>
+  <a href="docs/Environment_Variables.md">环境变量参考</a> &middot;
+  <a href="docs/README.md">全部文档索引</a> &middot;
+  <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
 ---

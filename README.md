@@ -7,7 +7,9 @@
   <a href="README_zh.md">简体中文</a> &middot;
   <a href="docs/inference-server.md">HTTP/SSE Server</a> &middot;
   <a href="docs/C_API.md">C API</a> &middot;
-  <a href="docs/Environment_Variables.md">Environment Variables</a>
+  <a href="docs/Environment_Variables.md">Environment Variables</a> &middot;
+  <a href="docs/README.md">All Docs</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---

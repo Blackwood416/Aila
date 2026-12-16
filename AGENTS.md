@@ -7,10 +7,10 @@ Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for 
 ## 1. Quick Start & Build
 
 ### Requirements
-- **OS**: Windows 10/11 x64
+- **OS**: Windows 10/11 x64 (primary release target) and Linux x64 (source build; see `docs/Linux-A770.md` & `docs/Linux-chat-server.md`)
 - **Toolchains**:
-  - Intel oneAPI Base Toolkit 2026.2 (`icx-cl 2026.2.0`, oneDNN 3.13.2, oneTBB, SYCL / Level Zero SDK 1.33.1)
-  - Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex)
+  - Intel oneAPI Base Toolkit 2026.2+ (`icx-cl` on Windows / `icx` & `icpx` on Linux, oneTBB, SYCL / Level Zero SDK 1.33.1+)
+  - Windows host: Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex); Linux host: GCC/Clang C++17 for `AilaServer`
   - CMake >= 3.24, Ninja >= 1.12, Python >= 3.10, PowerShell 7 (`pwsh`)
   - Sibling **Aurex** repo (`../Aurex` by default, override via `build.ps1 -AurexDir <path>` or `-DAILA_AUREX_DIR=<path>`)
 
@@ -116,7 +116,7 @@ Artifacts produced in `build-refactor-server/`:
 ### Model Backends
 - `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
-- `Qwen4ExpBnb4Backend`: Qwen3.8-Flash-Next (48-layer Hybrid: 36 Gated DeltaNet + 12 Query-Sparse Attention, 512 routed NF4 experts top-8 + 1 shared expert, 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`). See `docs/Qwen4Exp_A770.md`.
+- `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/Qwen4Exp_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
 - `Gemma4VisionEncoder` / `YOLO26`: Vision tower and object detection modules.
 

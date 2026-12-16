@@ -15,7 +15,7 @@
 | CPU | Intel Xeon E5-2696 v3 (18C / 18T, AVX2) |
 | Host RAM | 64 GiB quad-channel DDR3-1866 (~45–52 GB/s sustained) |
 | Toolchain | Intel oneAPI 2026.2 (`icx-cl 2026.2.0`, oneDNN 3.13.2, oneTBB 2023.2, SYCL / Level Zero 1.33.1, DG2 AOT `-fno-sycl-rdc` via `build.ps1 -Profile Dev-AOT|Release`), MSVC |
-| Checkpoint | `D:\QwenModels\Qwen3.8-Flash-Next-BNB-NF4-v2` (bitsandbytes NF4 with nested block-256 absmax) |
+| Checkpoint | `<MODEL_DIR> (e.g. ./models/Qwen4-35B-A3B-BNB-NF4 or Qwen3.8-Flash-Next-BNB-NF4)` (bitsandbytes NF4 with nested block-256 absmax) |
 
 Model geometry (`qwen4_exp`):
 

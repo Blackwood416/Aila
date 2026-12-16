@@ -87,13 +87,13 @@ Qwen3.5 使用有效 `AILA_VLM_KV_QUANT`，未设置时回退到 `AILA_KV_QUANT`
 pwsh -NoProfile -File build.ps1 -BuildDir build-refactor
 ctest --test-dir build-refactor -C Release -R '^AilaSessionMemoryTests$' --output-on-failure
 
-$env:AILA_QWEN35_TEST_MODEL = 'E:\RiderProjects\Aila\models\qwen3.5-0.8B-bnb-nf4-offline'
+$env:AILA_QWEN35_TEST_MODEL = '.\models\qwen3.5-0.8B-bnb-nf4-offline'
 $env:AILA_KV_QUANT = '0'
 $env:AILA_VLM_KV_QUANT = '0'
 ctest --test-dir build-refactor -C Release -R '^AilaQwen35SessionTests$' --output-on-failure
 
 # 串行验证 4B 的分组 DeltaNet，或单独复现混合形状的 logits 检查。
-$env:AILA_QWEN35_TEST_MODEL = 'E:\RiderProjects\Aila\models\qwen3.5-4B-bnb-nf4-offline'
+$env:AILA_QWEN35_TEST_MODEL = '.\models\qwen3.5-4B-bnb-nf4-offline'
 ctest --test-dir build-refactor -C Release -R '^AilaQwen35SessionTests$' --output-on-failure
 ./build-refactor/AilaQwen35SessionTests.exe --model $env:AILA_QWEN35_TEST_MODEL --case interleaved-logits
 
