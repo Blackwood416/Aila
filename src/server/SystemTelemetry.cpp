@@ -1,13 +1,7 @@
 #include "server/SystemTelemetry.hpp"
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <Windows.h>
+#include "utils/Win32Utf8.hpp"
 #include <dxgi1_4.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -26,12 +20,7 @@ uint64_t FileTimeToU64(const FILETIME& ft) noexcept {
 }
 
 std::string WideToUtf8(const wchar_t* wide) {
-    if (!wide || !*wide) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
-    if (needed <= 1) return {};
-    std::string out(static_cast<size_t>(needed - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), needed, nullptr, nullptr);
-    return out;
+    return aila::win32::wide_to_utf8(wide, false);
 }
 
 int QueryPhysicalCoreCount() {
