@@ -684,6 +684,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
+        if (flag == "--pp-devices") return "0,1";
+        if (flag == "--pp-split") return "20,20";
+        if (flag == "--pp-prefill-micro-chunk") return "1024";
         if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
         if (flag == "--process-priority") return "above_normal";
         if (flag == "--default-temperature") return "0.6";

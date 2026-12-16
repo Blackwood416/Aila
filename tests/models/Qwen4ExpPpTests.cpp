@@ -52,6 +52,8 @@ struct GoldenRecord {
     std::vector<int> batch1_tokens;
     std::vector<int> truncate_tokens;
     std::vector<float> after_suspend_logits;
+    std::vector<float> long_prefill_logits;
+    std::vector<int> long_prefill_tokens;
 };
 
 void write_vec_f(std::ofstream& out, const std::vector<float>& v) {
@@ -88,6 +90,8 @@ void save_golden(const std::string& path, const GoldenRecord& g) {
     write_vec_i(out, g.batch1_tokens);
     write_vec_i(out, g.truncate_tokens);
     write_vec_f(out, g.after_suspend_logits);
+    write_vec_f(out, g.long_prefill_logits);
+    write_vec_i(out, g.long_prefill_tokens);
 }
 
 GoldenRecord load_golden(const std::string& path) {
@@ -102,6 +106,8 @@ GoldenRecord load_golden(const std::string& path) {
     read_vec_i(in, g.batch1_tokens);
     read_vec_i(in, g.truncate_tokens);
     read_vec_f(in, g.after_suspend_logits);
+    read_vec_f(in, g.long_prefill_logits);
+    read_vec_i(in, g.long_prefill_tokens);
     return g;
 }
 
@@ -186,6 +192,48 @@ GoldenRecord run_workload(const std::string& model_dir) {
     std::cout << "[PPTest] 4. Reset + replay verification...\n";
     sess_a->Reset();
     rec.after_suspend_logits = sess_a->ForwardLogits(prompt_a);
+
+    // 5. Long Prefill (640 tokens -> triggers PP micro-chunk double-buffered pipelining when micro_chunk=256)
+    std::cout << "[PPTest] 5. Long Prefill micro-chunk pipelining (640 tokens + 8 decode)...\n";
+    sess_a->Reset();
+    std::vector<int> long_prompt;
+    long_prompt.reserve(640);
+    while (long_prompt.size() < 640) {
+        for (int id : prompt_a) {
+            long_prompt.push_back(id);
+            if (long_prompt.size() == 640) break;
+        }
+        for (int id : prompt_b) {
+            if (long_prompt.size() == 640) break;
+            long_prompt.push_back(id);
+        }
+    }
+    const char* pp_env = std::getenv("AILA_PP_DEVICES");
+    const bool is_pp = (pp_env && *pp_env);
+    int rec_chunk = 0;
+    if (!is_pp) {
+        if (const char* mc_env = std::getenv("AILA_PP_PREFILL_MICRO_CHUNK"); mc_env && *mc_env) {
+            rec_chunk = std::atoi(mc_env);
+        }
+    }
+    if (!is_pp && rec_chunk > 0 && rec_chunk < static_cast<int>(long_prompt.size())) {
+        for (size_t off = 0; off < long_prompt.size(); off += static_cast<size_t>(rec_chunk)) {
+            const size_t end = std::min(long_prompt.size(), off + static_cast<size_t>(rec_chunk));
+            std::vector<int> slice(long_prompt.begin() + static_cast<std::ptrdiff_t>(off),
+                                   long_prompt.begin() + static_cast<std::ptrdiff_t>(end));
+            auto lg = sess_a->ForwardLogits(slice);
+            if (end == long_prompt.size()) rec.long_prefill_logits = std::move(lg);
+        }
+    } else {
+        rec.long_prefill_logits = sess_a->ForwardLogits(long_prompt);
+    }
+    int lt = argmax_logits(rec.long_prefill_logits);
+    rec.long_prefill_tokens.push_back(lt);
+    for (int step = 1; step < 8; ++step) {
+        auto logits = sess_a->ForwardLogits({lt});
+        lt = argmax_logits(logits);
+        rec.long_prefill_tokens.push_back(lt);
+    }
     return rec;
 }
 
@@ -212,12 +260,14 @@ int main(int argc, char** argv) {
             const float decode1_diff = max_abs_diff(cur.decode1_logits, ref.decode1_logits);
             const float decode2_diff = max_abs_diff(cur.decode2_logits, ref.decode2_logits);
             const float replay_diff = max_abs_diff(cur.after_suspend_logits, ref.after_suspend_logits);
+            const float long_prefill_diff = max_abs_diff(cur.long_prefill_logits, ref.long_prefill_logits);
             std::cout << std::fixed << std::setprecision(6);
             std::cout << "[PPTest] Parity Summary:\n"
                       << "  Prefill logits max_abs_diff : " << prefill_diff << "\n"
                       << "  Decode1 logits max_abs_diff : " << decode1_diff << "\n"
                       << "  Decode2 logits max_abs_diff : " << decode2_diff << "\n"
-                      << "  Replay  logits max_abs_diff : " << replay_diff << "\n";
+                      << "  Replay  logits max_abs_diff : " << replay_diff << "\n"
+                      << "  LongPF  logits max_abs_diff : " << long_prefill_diff << "\n";
             if (!ref.decode2_logits.empty() && !cur.decode2_logits.empty()) {
                 int r2 = ref.single_decode_tokens[2];
                 int c2 = cur.single_decode_tokens[2];
@@ -247,8 +297,17 @@ int main(int argc, char** argv) {
             require(replay_diff <= 0.05f, "Replay logits diverged beyond BF16 tolerance");
             check_tokens("Single L0 Decode (24 tok)", cur.single_decode_tokens, ref.single_decode_tokens);
             check_tokens("Truncate + Suffix (12 tok)", cur.truncate_tokens, ref.truncate_tokens);
+            if (!ref.long_prefill_tokens.empty() && !cur.long_prefill_tokens.empty()) {
+                int rl = ref.long_prefill_tokens[0];
+                int cl = cur.long_prefill_tokens[0];
+                std::cout << "  LongPF ref[" << rl << "]=" << ref.long_prefill_logits[rl]
+                          << " | cur[" << cl << "]=" << cur.long_prefill_logits[cl]
+                          << " (cur[" << rl << "]=" << cur.long_prefill_logits[rl] << ")\n";
+            }
             check_tokens("Batch L0 Decode Row0 (16 tok)", cur.batch0_tokens, ref.batch0_tokens);
             check_tokens("Batch L0 Decode Row1 (16 tok)", cur.batch1_tokens, ref.batch1_tokens);
+            check_tokens("LongPF Micro-Chunk Decode (8 tok)", cur.long_prefill_tokens, ref.long_prefill_tokens);
+            require(long_prefill_diff <= 0.25f, "Long Prefill micro-chunk logits diverged beyond BF16 tolerance");
             require(all_ok, "One or more token parity checks mismatched");
             std::cout << "\nALL Qwen4ExpPpTests PARITY CHECKS PASSED!\n";
             return 0;

@@ -100,6 +100,9 @@ struct CLIOptions {
     std::string dflash2_model_dir;   // --dflash2-model <path> (opt-in DFlash 2 drafter)
     bool dflash2_gpu_codebooks = false; // --dflash2-gpu-codebooks (keep 242MB codebooks in VRAM)
     std::string dflash2_quant = "nf4";  // --dflash2-quant <nf4|bf16|q1|q2|q3> (default: nf4=q2)
+    std::string pp_devices;             // --pp-devices <0,1> (Qwen4Exp multi-GPU pipeline parallelism)
+    std::string pp_split;               // --pp-split <20,20> (optional per-stage layer counts)
+    int pp_prefill_micro_chunk = -1;    // --pp-prefill-micro-chunk <N> (-1 = default 1024, 0 = off)
 };
 
 // Parse command-line arguments

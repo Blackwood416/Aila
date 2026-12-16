@@ -46,9 +46,9 @@ namespace detail {
 Context MakeDeviceContext(ExecutionTrace* trace) {
     static const bool s_queue_profiling =
         aila::env::read_flag("AILA_Q4E_DEVICE_QUEUE_PROFILING", false);
-    if (!s_queue_profiling) return Context(trace);
+    if (!s_queue_profiling) return Context::create_primary_context(trace, false);
     try {
-        return Context(trace, true);
+        return Context::create_primary_context(trace, true);
     } catch (const std::exception& error) {
         // Some backends reject the property at queue creation; keep the plain
         // in-order queue instead of failing the model load (warn once).
@@ -58,7 +58,7 @@ Context MakeDeviceContext(ExecutionTrace* trace) {
             AILA_LOG_WARN("[Q4E QueueProfiling] enable_profiling rejected (%s); "
                           "falling back to the default in-order queue", error.what());
         }
-        return Context(trace);
+        return Context::create_primary_context(trace, false);
     }
 }
 
@@ -1587,10 +1587,16 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
     const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-    const bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
+    const bool q4ePipelineEnabled = qwen4exp && !Context::parse_pp_device_indices().empty();
+    bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
     bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
+    if (q4ePipelineEnabled && (enableMtp || enableDFlash2)) {
+        AILA_LOG_WARN("[Qwen4Exp PP] MTP/DFlash2 speculative decoding is not yet supported in Pipeline Parallelism v1; disabling MTP/DFlash2 for this PP run.");
+        enableMtp = false;
+        enableDFlash2 = false;
+    }
     if (qwen4exp && options.allowQuantizedKv) {
 #ifdef _WIN32
         _putenv_s("AILA_KV_QUANT", "1");

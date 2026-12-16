@@ -22,10 +22,15 @@
 
 #include <cstddef>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -651,7 +656,10 @@ private:
     };
     Tensor& ForwardImpl(Context& ctx, Session& session,
                         const int* tokenIdsDevice, int count, bool lastTokenOnly,
-                        const ForwardOptions& options);
+                        const ForwardOptions& options, bool run_pp_relay = true);
+    Tensor& ForwardPrefillPipelined(Context& ctx, Session& session,
+                                    const int* tokenIdsDevice, int count,
+                                    const ForwardOptions& options, int micro_chunk);
     sycl::event RunCompactExpertDown(Context& ctx, int first, int acts,
         int pairs, int quads, const sycl::event& ready);
     void RunAttentionLayerTile(Context& ctx, Session& session, int layer,
@@ -850,12 +858,77 @@ private:
     bool mtp_sycl_idle_for_l0_ = false;
 
     // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
-    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (backend -> weights -> ctx).
+    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (worker -> backend -> weights -> ctx).
     PipelineStageConfig stage_cfg_{};
+    struct StageWorker {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void()> task;
+        std::exception_ptr error;
+        bool busy = false;
+        bool stop = false;
+        std::thread th;
+
+        StageWorker() : th([this] { RunLoop(); }) {}
+        StageWorker(const StageWorker&) = delete;
+        StageWorker& operator=(const StageWorker&) = delete;
+        ~StageWorker() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stop = true;
+            }
+            cv_work.notify_one();
+            if (th.joinable()) th.join();
+        }
+
+        void RunLoop() {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv_work.wait(lock, [this] { return stop || busy; });
+                    if (stop && !busy) return;
+                    fn = std::move(task);
+                }
+                std::exception_ptr caught;
+                try {
+                    if (fn) fn();
+                } catch (...) {
+                    caught = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    error = caught;
+                    busy = false;
+                }
+                cv_done.notify_one();
+            }
+        }
+
+        void Submit(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                task = std::move(fn);
+                error = nullptr;
+                busy = true;
+            }
+            cv_work.notify_one();
+        }
+
+        std::exception_ptr Wait() {
+            std::unique_lock<std::mutex> lock(mu);
+            cv_done.wait(lock, [this] { return !busy; });
+            std::exception_ptr out = error;
+            error = nullptr;
+            return out;
+        }
+    };
     struct PeerStage {
         std::unique_ptr<Context> ctx;
         ModelWeights weights;
         std::unique_ptr<Qwen4ExpBnb4Backend> backend;
+        std::unique_ptr<StageWorker> worker;
         int device_index = 0;
     };
     std::vector<PeerStage> pp_peers_;

@@ -1432,6 +1432,12 @@ constexpr CliOptionDef kCliOptions[] = {
      "DFlash 2 drafter weight precision: nf4/q2 (default), bf16, q1, q3"},
     {"--dflash2-gpu-codebooks", "--no-dflash2-gpu-codebooks", CliArgKind::None, "--dflash2-gpu-codebooks / --no-dflash2-gpu-codebooks",
      "Keep DFlash 2 selector codebooks in VRAM instead of host RAM (off)"},
+    {"--pp-devices", {}, CliArgKind::Required, "--pp-devices IDS",
+     "Multi-GPU pipeline parallelism device list for Qwen4Exp (e.g. 0,1)"},
+    {"--pp-split", {}, CliArgKind::Required, "--pp-split LAYERS",
+     "Optional per-stage layer split for --pp-devices (e.g. 20,20)"},
+    {"--pp-prefill-micro-chunk", {}, CliArgKind::Required, "--pp-prefill-micro-chunk N",
+     "Prefill micro-chunk size for PP double-buffered pipelining, 0=off (1024)"},
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
@@ -1874,6 +1880,58 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
                 throw std::invalid_argument("Invalid --dflash2-quant (expected nf4, bf16, q1, q2 or q3)");
             }
             result.cliEnvOverrides["AILA_DFLASH2_QUANT"] = std::string(value);
+            result.cliProvided.env = true;
+        } else if (name == "--pp-devices") {
+            if (value.empty()) {
+                throw std::invalid_argument("--pp-devices must not be empty (e.g. 0,1)");
+            }
+            size_t count = 0;
+            size_t pos = 0;
+            while (pos < value.size()) {
+                size_t sep = value.find(',', pos);
+                std::string_view tok = (sep == std::string_view::npos) ? value.substr(pos) : value.substr(pos, sep - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                if (tok.empty()) {
+                    throw std::invalid_argument("Invalid --pp-devices list: " + std::string(value));
+                }
+                (void)ParseCliUnsigned(tok, 0, 64, name);
+                ++count;
+                if (sep == std::string_view::npos) break;
+                pos = sep + 1;
+            }
+            if (count < 2) {
+                throw std::invalid_argument("--pp-devices requires at least 2 comma-separated GPU indices (e.g. 0,1)");
+            }
+            result.cliEnvOverrides["AILA_PP_DEVICES"] = std::string(value);
+            result.cliProvided.env = true;
+        } else if (name == "--pp-split") {
+            if (value.empty()) {
+                throw std::invalid_argument("--pp-split must not be empty (e.g. 20,20)");
+            }
+            size_t count = 0;
+            size_t pos = 0;
+            while (pos < value.size()) {
+                size_t sep = value.find(',', pos);
+                std::string_view tok = (sep == std::string_view::npos) ? value.substr(pos) : value.substr(pos, sep - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                if (tok.empty()) {
+                    throw std::invalid_argument("Invalid --pp-split list: " + std::string(value));
+                }
+                (void)ParseCliUnsigned(tok, 1, 1024, name);
+                ++count;
+                if (sep == std::string_view::npos) break;
+                pos = sep + 1;
+            }
+            if (count < 2) {
+                throw std::invalid_argument("--pp-split requires at least 2 comma-separated positive layer counts (e.g. 20,20)");
+            }
+            result.cliEnvOverrides["AILA_PP_SPLIT"] = std::string(value);
+            result.cliProvided.env = true;
+        } else if (name == "--pp-prefill-micro-chunk") {
+            const uint64_t mc = ParseCliUnsigned(value, 0, 65536, name);
+            result.cliEnvOverrides["AILA_PP_PREFILL_MICRO_CHUNK"] = std::to_string(mc);
             result.cliProvided.env = true;
         } else if (name == "--reuse-sessions") {
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;

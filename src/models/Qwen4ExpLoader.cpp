@@ -1171,10 +1171,11 @@ bool Qwen4ExpBnb4Backend::load(
             stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
         }
 
-        // Reuse Stage 0's sycl::context for any peer stage targeting the same physical device
-        // (e.g. single-card Virtual PP=2); build shared contexts across peer devices otherwise.
+        // Reuse Stage 0's sycl::context whenever target_dev is already a member of
+        // stage0_sycl_ctx (both single-card Virtual PP and real same-driver dual-GPU
+        // created via Context::create_primary_context); fall back to peer contexts otherwise.
         const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
-        const sycl::device stage0_sycl_dev = ctx.queue().get_device();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
         std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
         auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
 
@@ -1185,11 +1186,14 @@ bool Qwen4ExpBnb4Backend::load(
             PeerStage peer;
             peer.device_index = pp_device_indices[s];
             const sycl::device& target_dev = stage_devs[s];
+            const bool in_stage0_ctx =
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
             const sycl::context& target_sycl_ctx =
-                (target_dev == stage0_sycl_dev) ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
             peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
             peer.weights.borrow_host_index_from(weights, peer.ctx.get());
             peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
+            peer.worker = std::make_unique<StageWorker>();
 
             int share_div = 0;
             for (size_t k = s; k < pp_device_indices.size(); ++k) {
@@ -1677,6 +1681,9 @@ void Qwen4ExpBnb4Backend::TrimDecodeRuntimeBuffers(Context& ctx) {
         dxgi_after.valid ? dxgi_after.dedicatedVideoMemoryBytes / (1024.0 * 1024.0) : 0.0,
         dxgi_before.valid ? dxgi_before.availableBytes / (1024.0 * 1024.0) : 0.0,
         dxgi_after.valid ? dxgi_after.availableBytes / (1024.0 * 1024.0) : 0.0);
+    for (auto& peer : pp_peers_) {
+        peer.backend->TrimDecodeRuntimeBuffers(*peer.ctx);
+    }
 }
 
 void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
@@ -1694,12 +1701,18 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
         //    Warming linear_all_proj (2560->16480) first pre-allocates linear_scratch_.weight_bf16
         //    to its maximum 84.4 MB size during warmup instead of inside GenerateMessages.
         constexpr int kWarmSeq = 128;
+        int first_linear = -1;
+        int first_full = -1;
+        for (int l = stage_layer_begin(); l < stage_layer_end() && l < static_cast<int>(layers_.size()); ++l) {
+            if (layers_[l].is_linear && first_linear < 0) first_linear = l;
+            if (!layers_[l].is_linear && first_full < 0) first_full = l;
+        }
         Bnb4BitLinear* projections[5] = {
-            &layers_[0].linear_all_proj,
-            &layers_[0].linear_o_proj,
-            &layers_[0].shared_gate_up_proj,
-            &layers_[0].shared_down_proj,
-            layers_.size() > 3 ? &layers_[3].qkv_proj : nullptr
+            first_linear >= 0 ? &layers_[first_linear].linear_all_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].linear_o_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].shared_gate_up_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].shared_down_proj : nullptr,
+            first_full >= 0 ? &layers_[first_full].qkv_proj : nullptr
         };
         for (Bnb4BitLinear* projection : projections) {
             if (!projection || projection->in_features() <= 0 || projection->out_features() <= 0) continue;
@@ -1791,13 +1804,18 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
         }
 
         ctx.synchronize();
-        AILA_LOG_DEBUG("[Warmup] Q4E prefill kernels warmed: dense_onednn=%d (M=%d weight_scratch=%zu B) "
+        AILA_LOG_DEBUG("[Warmup] Q4E prefill kernels warmed (stage=%d/%d): dense_onednn=%d (M=%d weight_scratch=%zu B) "
                       "expert_xmx=%d phase_scratch=%zu B",
+                      stage_cfg_.stage_id, stage_cfg_.stage_count,
                       dense_warmed, kWarmSeq, size_t(linear_scratch_.weight_bf16.size_bytes()),
                       xmx_warmed, scratch_bytes);
     } catch (const std::exception& error) {
         AILA_LOG_WARN("[Warmup] Q4E prefill kernel warmup skipped: %s", error.what());
         try { ctx.queue().wait_and_throw(); } catch (...) {}
+    }
+    for (auto& peer : pp_peers_) {
+        peer.backend->EnsureStageHidden4Capacity(*peer.ctx, 128);
+        peer.backend->WarmupPrefillKernels(*peer.ctx);
     }
 }
 

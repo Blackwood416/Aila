@@ -639,7 +639,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnection(
 Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     Context& ctx, Session& session,
     const int* tokenIdsDevice, int count, bool lastTokenOnly,
-    const ForwardOptions& options) {
+    const ForwardOptions& options, bool run_pp_relay) {
     ValidateSession(session);
     last_l0_argmax_rows_ = 0;
     if (count <= 0) return buf_.logits;
@@ -690,6 +690,14 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     if (checkpoint_after < 0 || (checkpoint_after > 0 &&
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
+    }
+    if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.decode_verification &&
+        checkpoint_after == 0 && !options.capture_snapshot &&
+        !dflash2_capture_.aux_hidden_concat_dev) {
+        const int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", 1024);
+        if (micro_chunk > 0 && count > micro_chunk) {
+            return ForwardPrefillPipelined(ctx, session, tokenIdsDevice, count, options, micro_chunk);
+        }
     }
     if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
@@ -1750,7 +1758,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                       static_cast<unsigned long long>(d_sync));
     }
     // Pipeline Parallelism Head relay: transfer materialized hidden4 [count, 4*H] across follower stages
-    if (is_pipeline_head()) {
+    if (run_pp_relay && is_pipeline_head()) {
         if (session.peer_sessions_.size() != pp_peers_.size()) {
             throw std::runtime_error("Qwen4Exp PP: peer session count mismatch");
         }
@@ -1803,10 +1811,124 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     return options.need_logits ? lastTokenLogits_ : unusedLogits_;
 }
 
+Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, int count,
+    const ForwardOptions& options, int micro_chunk) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("Qwen4Exp PP: peer session count mismatch");
+    }
+    const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    const int base_start_pos = session.currentLength_;
+    ensure_runtime_buffers(ctx, micro_chunk);
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        pp_peers_[p].backend->EnsureStageHidden4Capacity(*pp_peers_[p].ctx, micro_chunk);
+    }
+
+    pp_transport_->ResetAbort();
+
+    auto make_chunk_opts = [&](int chunk_idx, int offset, int chunk_len, bool is_head, bool is_last) {
+        ForwardOptions co = options;
+        const bool is_final_chunk = (chunk_idx == num_chunks - 1);
+        const int tail_after_chunk = count - (offset + chunk_len);
+        co.host_token_ids = (is_head && options.host_token_ids) ? (options.host_token_ids + offset) : nullptr;
+        co.next_prefill_tokens = (is_head && is_final_chunk) ? options.next_prefill_tokens : nullptr;
+        co.next_prefill_count = (is_head && is_final_chunk) ? options.next_prefill_count : 0;
+        co.need_logits = is_final_chunk && options.need_logits;
+        co.prefill_remaining = (options.prefill_remaining >= 0)
+            ? (options.prefill_remaining + tail_after_chunk)
+            : (is_final_chunk ? options.prefill_remaining : tail_after_chunk);
+        co.defer_decode_trim = is_final_chunk ? options.defer_decode_trim : true;
+        co.snapshot_policy = is_final_chunk ? options.snapshot_policy : SnapshotPolicy::None;
+        co.checkpoint_after = 0;
+        co.capture_snapshot = false;
+        return co;
+    };
+
+    // Launch concurrent follower stage workers (double-buffered across slots 0 and 1).
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        auto& peer = pp_peers_[p];
+        auto* peer_sess = session.peer_sessions_[p].get();
+        const bool is_last = peer.backend->pipeline_stage_config().is_last_stage();
+        peer.worker->Submit([&, p, peer_sess, is_last]() {
+            auto& st = pp_peers_[p];
+            try {
+                for (int c = 0; c < num_chunks; ++c) {
+                    const int offset = c * micro_chunk;
+                    const int chunk_len = std::min(micro_chunk, count - offset);
+                    const uint32_t slot = static_cast<uint32_t>(c & 1);
+                    const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+                    const auto meta = pp_transport_->Recv(
+                        static_cast<int>(p), slot, *st.ctx,
+                        st.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+                    ForwardOptions popts = make_chunk_opts(c, offset, chunk_len, false, is_last);
+                    (void)st.backend->ForwardFollowerStage(*st.ctx, *peer_sess, chunk_len, true, popts);
+                    if (p + 1 < pp_peers_.size()) {
+                        pp_transport_->Send(
+                            static_cast<int>(p + 1), slot, *st.ctx,
+                            st.backend->StageHidden4Data(), h4_bytes, nullptr, 0, meta);
+                    }
+                }
+            } catch (...) {
+                pp_transport_->Abort("ForwardPrefillPipelined error");
+                throw;
+            }
+        });
+    }
+
+    // Run Stage 0 micro-chunks on caller thread, overlapping Stage 0(c+1) with Stage 1(c).
+    std::exception_ptr first_error;
+    try {
+        for (int c = 0; c < num_chunks; ++c) {
+            const int offset = c * micro_chunk;
+            const int chunk_len = std::min(micro_chunk, count - offset);
+            const uint32_t slot = static_cast<uint32_t>(c & 1);
+            const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+            ForwardOptions c0_opts = make_chunk_opts(c, offset, chunk_len, true, false);
+            const int* dev_ids_c = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
+            (void)ForwardImpl(ctx, session, dev_ids_c, chunk_len, true, c0_opts, /*run_pp_relay=*/false);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = chunk_len;
+            meta.start_pos = base_start_pos + offset;
+            meta.hidden_bytes = h4_bytes;
+            meta.sequence_id = static_cast<uint64_t>(base_start_pos + offset);
+            pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
+        }
+    } catch (...) {
+        first_error = std::current_exception();
+        pp_transport_->Abort("ForwardPrefillPipelined error");
+    }
+
+    for (auto& peer : pp_peers_) {
+        std::exception_ptr perr = peer.worker->Wait();
+        if (!first_error && perr) first_error = perr;
+    }
+    if (first_error) {
+        pp_transport_->ResetAbort();
+        std::rethrow_exception(first_error);
+    }
+
+    if (options.need_logits) {
+        auto& tail = pp_peers_.back();
+        if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+            buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+        }
+        const size_t logit_bytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+        pp_transport_->CopyDeviceToDevice(
+            *tail.ctx, tail.backend->lastTokenLogits_.data(),
+            ctx, buf_.logits.data(), logit_bytes);
+        lastTokenLogits_ = Tensor::view(
+            ctx, buf_.logits.data(),
+            {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+    }
+    return options.need_logits ? lastTokenLogits_ : unusedLogits_;
+}
+
 Tensor& Qwen4ExpBnb4Backend::ForwardFollowerStage(
     Context& ctx, Session& session, int count, bool lastTokenOnly,
     const ForwardOptions& options) {
-    return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options);
+    return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options, /*run_pp_relay=*/false);
 }
 
 Tensor& Qwen4ExpBnb4Backend::Forward(

@@ -198,6 +198,71 @@ public:
         return out;
     }
 
+    // Parses AILA_PP_DEVICES (comma/space-separated GPU indices, e.g. "0,1").
+    // Returns empty when unset or single-stage (< 2 devices).
+    static std::vector<int> parse_pp_device_indices() {
+        const std::string raw = aila::env::read_string("AILA_PP_DEVICES", "");
+        if (raw.empty()) return {};
+        std::vector<int> out;
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t sep = raw.find_first_of(", ", pos);
+            std::string tok = (sep == std::string::npos) ? raw.substr(pos) : raw.substr(pos, sep - pos);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+            if (!tok.empty()) {
+                out.push_back(std::stoi(tok));
+            }
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+        if (out.size() < 2) return {};
+        return out;
+    }
+
+    // Creates the primary Stage 0 Context. When AILA_PP_DEVICES specifies >=2
+    // stages, binds Stage 0 into a shared sycl::context spanning all same-platform
+    // PP devices so HostPinnedTransport uses its zero-CPU-copy shared-context path.
+    static Context create_primary_context(Trace* trace = nullptr, bool enableProfiling = false) {
+        const auto pp_devs = parse_pp_device_indices();
+        if (pp_devs.size() >= 2) {
+            const auto gpus = enumerate_gpu_devices();
+            std::vector<sycl::device> stage_devs;
+            stage_devs.reserve(pp_devs.size());
+            for (int dev_idx : pp_devs) {
+                if (dev_idx < 0 || static_cast<size_t>(dev_idx) >= gpus.size()) {
+                    throw std::invalid_argument(
+                        "AILA_PP_DEVICES index " + std::to_string(dev_idx) +
+                        " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))");
+                }
+                stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+            }
+            const auto stage_ctxs = build_stage_sycl_contexts(stage_devs);
+            return Context(stage_ctxs[0], stage_devs[0], trace, enableProfiling);
+        }
+        return Context(trace, enableProfiling);
+    }
+
+    static std::unique_ptr<Context> make_primary_context(Trace* trace = nullptr, bool enableProfiling = false) {
+        const auto pp_devs = parse_pp_device_indices();
+        if (pp_devs.size() >= 2) {
+            const auto gpus = enumerate_gpu_devices();
+            std::vector<sycl::device> stage_devs;
+            stage_devs.reserve(pp_devs.size());
+            for (int dev_idx : pp_devs) {
+                if (dev_idx < 0 || static_cast<size_t>(dev_idx) >= gpus.size()) {
+                    throw std::invalid_argument(
+                        "AILA_PP_DEVICES index " + std::to_string(dev_idx) +
+                        " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))");
+                }
+                stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+            }
+            const auto stage_ctxs = build_stage_sycl_contexts(stage_devs);
+            return std::make_unique<Context>(stage_ctxs[0], stage_devs[0], trace, enableProfiling);
+        }
+        return std::make_unique<Context>(trace, enableProfiling);
+    }
+
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
 

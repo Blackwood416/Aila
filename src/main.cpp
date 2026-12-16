@@ -204,6 +204,15 @@ int main(int argc, char** argv) {
     } else if (opts.ple_host_ram == 0) {
         set_process_env("AILA_Q4E_PLE_HOST_RAM", "0");
     }
+    if (!opts.pp_devices.empty()) {
+        set_process_env("AILA_PP_DEVICES", opts.pp_devices);
+    }
+    if (!opts.pp_split.empty()) {
+        set_process_env("AILA_PP_SPLIT", opts.pp_split);
+    }
+    if (opts.pp_prefill_micro_chunk >= 0) {
+        set_process_env("AILA_PP_PREFILL_MICRO_CHUNK", std::to_string(opts.pp_prefill_micro_chunk));
+    }
 
     // Check GPU device
     CheckDevice();
