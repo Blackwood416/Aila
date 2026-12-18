@@ -620,6 +620,11 @@ bool Qwen4ExpBnb4Backend::load(
     const auto dxgi_info = dxgi_budget_enabled ? aila::QueryDxgiLocalVram() : aila::DxgiLocalVramInfo{};
     size_t auto_vram_ceiling = 0;
     size_t auto_non_kv_reserve = 0;
+    const int env_resident_sessions = aila::env::read_int("AILA_Q4E_RESIDENT_SESSIONS", 0);
+    const size_t requested_resident_sessions = env_resident_sessions > 0
+        ? static_cast<size_t>(env_resident_sessions)
+        : std::max<size_t>(1, requested_resident_sessions_);
+    reserved_resident_sessions_ = requested_resident_sessions;
     resolved_kv_resident_tokens_ = kv_stream_plan.enabled ? kv_stream_plan.residentTokens : 0;
     if (expert_cache_mb > 0) {
         expert_cache_bytes = static_cast<size_t>(expert_cache_mb) << 20;
@@ -656,7 +661,8 @@ bool Qwen4ExpBnb4Backend::load(
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
             std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-        size_t mtp_reserve = 0;
+        size_t mtp_shared_reserve = 0;
+        size_t mtp_session_bytes = 0;
         if (mtp_enabled) {
             const int mtp_cap = std::clamp(
                 aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 262144),
@@ -665,7 +671,7 @@ bool Qwen4ExpBnb4Backend::load(
             const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
             const size_t mtp_hidden_rows_bytes =
                 static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
-            const size_t mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+            mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
             const size_t mtp_checkpoint_bytes =
                 (linear_layers * (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) +
                  9u * static_cast<size_t>(hc_hidden)) * sizeof(float);
@@ -685,8 +691,7 @@ bool Qwen4ExpBnb4Backend::load(
             const size_t mtp_draft_base = ((cfg_.num_experts == 512)
                 ? (static_cast<size_t>(705) << 20)
                 : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
-            mtp_reserve = mtp_draft_base + mtp_hidden_rows_bytes +
-                mtp_session_bytes + mtp_runtime_bytes;
+            mtp_shared_reserve = mtp_draft_base + mtp_hidden_rows_bytes + mtp_runtime_bytes;
         }
         // Estimate peak workspace allocated by ensure_runtime_buffers(prefill_chunk_cap)
         // plus WarmupPrefillKernels (linear_scratch_.weight_bf16 + xmx_scratch_)
@@ -781,22 +786,40 @@ bool Qwen4ExpBnb4Backend::load(
                 effective_vram_ceiling / (1024.0 * 1024.0));
         }
 
-        const size_t reserve = total_session_state + mtp_reserve + workspace_reserve;
         const size_t min_bytes = static_cast<size_t>(1024) << 20;
-        const size_t used = ctx.current_allocated_bytes() + reserve;
-        expert_cache_bytes = effective_vram_ceiling > used + min_bytes
-            ? effective_vram_ceiling - used
-            : min_bytes;
+        const size_t per_session_vram = total_session_state + mtp_session_bytes;
+        const size_t fixed_reserve = mtp_shared_reserve + workspace_reserve;
+        const auto residency_plan = aila::memory::qwen4exp_plan_session_residency(
+            requested_resident_sessions,
+            effective_vram_ceiling,
+            ctx.current_allocated_bytes(),
+            fixed_reserve,
+            per_session_vram,
+            min_bytes);
+        reserved_resident_sessions_ = residency_plan.admittedSessions;
+        expert_cache_bytes = residency_plan.expertCacheBytes;
         auto_vram_ceiling = effective_vram_ceiling;
-        auto_non_kv_reserve = non_kv_session_state + mtp_reserve + workspace_reserve;
+        auto_non_kv_reserve =
+            reserved_resident_sessions_ * (non_kv_session_state + mtp_session_bytes) +
+            mtp_shared_reserve + workspace_reserve;
+
+        if (residency_plan.capped) {
+            AILA_LOG_WARN(
+                "[Qwen4Exp] Resident session VRAM reservation capped: requested=%zu admitted=%zu "
+                "per_session=%.1f MB (extra sessions will offload to host RAM when idle)",
+                residency_plan.requestedSessions,
+                residency_plan.admittedSessions,
+                per_session_vram / (1024.0 * 1024.0));
+        }
 
         AILA_LOG_INFO(
             "[Qwen4Exp] Memory Admission Accounting: Total VRAM=%.0f MB, Static Weights=%.1f MB, "
-            "Session State=%.1f MB (KV=%.1f MB element_bytes=%zu kv_scales=%.1f MB, IndexerK=%.1f MB, "
+            "Session State=%zu x %.1f MB (KV=%.1f MB element_bytes=%zu kv_scales=%.1f MB, IndexerK=%.1f MB, "
             "IndexerCompressedK=%.1f MB, Recurrent=%.1f MB), MTP=%.1f MB, Workspace=%.1f MB, "
             "Reserve Headroom=%.0f MB, Expert Cache=%.0f MB",
             vram / (1024.0 * 1024.0),
             ctx.current_allocated_bytes() / (1024.0 * 1024.0),
+            reserved_resident_sessions_,
             total_session_state / (1024.0 * 1024.0),
             kv_bytes / (1024.0 * 1024.0),
             kv_element_bytes,
@@ -804,7 +827,7 @@ bool Qwen4ExpBnb4Backend::load(
             device_indexer_k_bytes / (1024.0 * 1024.0),
             indexer_compressed_k_bytes / (1024.0 * 1024.0),
             recurrent_bytes / (1024.0 * 1024.0),
-            mtp_reserve / (1024.0 * 1024.0),
+            (mtp_shared_reserve + reserved_resident_sessions_ * mtp_session_bytes) / (1024.0 * 1024.0),
             workspace_reserve / (1024.0 * 1024.0),
             max_reserve / (1024.0 * 1024.0),
             expert_cache_bytes / (1024.0 * 1024.0));
@@ -936,15 +959,20 @@ bool Qwen4ExpBnb4Backend::load(
         aila::env::read_string("AILA_Q4E_KV_RESIDENT_TOKENS", "").empty()) {
         const size_t committed = ctx.current_allocated_bytes() + auto_non_kv_reserve;
         const size_t budget_for_kv = auto_vram_ceiling > committed ? (auto_vram_ceiling - committed) : 0;
+        const size_t per_session_kv_budget =
+            budget_for_kv / std::max<size_t>(1, reserved_resident_sessions_);
         resolved_kv_resident_tokens_ = aila::memory::qwen4exp_kv_stream_select_auto_resident_tokens(
-            cfg_, max_seq_len_, budget_for_kv, kv_element_bytes);
+            cfg_, max_seq_len_, per_session_kv_budget, kv_element_bytes);
         const auto auto_plan = aila::memory::qwen4exp_kv_stream_plan(
             max_seq_len_, resolved_kv_resident_tokens_, kv_element_bytes);
         const size_t auto_kv_bytes = aila::memory::qwen4exp_kv_bytes(
             cfg_, static_cast<size_t>(auto_plan.residentTokens), kv_element_bytes).total();
         AILA_LOG_INFO(
-            "[Qwen4Exp] KV Streaming AutoTier: budget_for_kv_mb=%.1f resident_tokens=%d n_slots=%d device_kv_mb=%.1f",
+            "[Qwen4Exp] KV Streaming AutoTier: budget_for_kv_mb=%.1f resident_sessions=%zu "
+            "per_session_kv_budget_mb=%.1f resident_tokens=%d n_slots=%d device_kv_mb=%.1f",
             budget_for_kv / (1024.0 * 1024.0),
+            reserved_resident_sessions_,
+            per_session_kv_budget / (1024.0 * 1024.0),
             auto_plan.residentTokens, auto_plan.slotCount,
             auto_kv_bytes / (1024.0 * 1024.0));
     }

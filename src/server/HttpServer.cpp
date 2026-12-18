@@ -3170,6 +3170,15 @@ int RunHttpServer(const ServerOptions& options,
             " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
             " log_level=" + CanonicalLogLevelName(initialLogLevel) +
             " env_overrides=" + std::to_string(options.appliedEnvCount));
+        if (hasLlm && options.backend == "qwen4exp_nf4" && options.maxSessions > 1) {
+            DefaultServerLog().Warn("server",
+                "qwen4exp_nf4 does not support continuous decode batching: --sessions " +
+                std::to_string(options.maxSessions) +
+                " interleaves concurrent requests serially and reserves additional session VRAM "
+                "(reducing GPU expert cache slots). For maximum single-GPU throughput or multi-chat "
+                "prefix retention without concurrency overhead, prefer --sessions 1 (optionally with "
+                "AILA_Q4E_TWO_CHAT_CACHE=1) or cap GPU residency via AILA_Q4E_RESIDENT_SESSIONS=1.");
+        }
     }
 
     const uint32_t effectiveInitialContext = isDiffusionLlm

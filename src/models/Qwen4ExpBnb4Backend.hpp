@@ -410,6 +410,12 @@ public:
     int ResolvedKvResidentTokens() const noexcept {
         return resolved_kv_resident_tokens_;
     }
+    void SetRequestedResidentSessions(size_t count) noexcept {
+        requested_resident_sessions_ = count > 1 ? count : 1;
+    }
+    size_t ReservedResidentSessions() const noexcept {
+        return reserved_resident_sessions_;
+    }
     void TrimDecodeRuntimeBuffers(Context& ctx);
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
@@ -740,6 +746,8 @@ private:
     std::array<double, 5> component_profile_ms_for_test_{};
     int qsa_query_tile_ = 64;
     int resolved_kv_resident_tokens_ = 0;
+    size_t requested_resident_sessions_ = 1;
+    size_t reserved_resident_sessions_ = 1;
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
