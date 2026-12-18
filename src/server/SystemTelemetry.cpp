@@ -712,12 +712,19 @@ struct SystemTelemetrySampler::Impl {
         while (const dirent* process = readdir(proc)) {
             const char* pid = process->d_name;
             if (*pid < '0' || *pid > '9') continue;
-            const std::string fdinfoDir = std::string("/proc/") + pid + "/fdinfo";
-            DIR* fds = opendir(fdinfoDir.c_str());
+            const std::string base = std::string("/proc/") + pid;
+            const std::string fdinfoDir = base + "/fdinfo/";
+            DIR* fds = opendir((base + "/fd").c_str());
             if (!fds) continue;
             while (const dirent* fd = readdir(fds)) {
                 if (fd->d_name[0] < '0' || fd->d_name[0] > '9') continue;
-                std::ifstream in(fdinfoDir + "/" + fd->d_name);
+                // Non-DRM fdinfo (notably fanotify) can expand to many MiB per
+                // sample. Follow the proc link without opening the device.
+                // Still check driver and PCI below: fds can close or be reused.
+                struct stat st{};
+                if (fstatat(dirfd(fds), fd->d_name, &st, 0) != 0 ||
+                    !IsTelemetryDrmDevice(st)) continue;
+                std::ifstream in(fdinfoDir + fd->d_name);
                 std::string line, pdev, clientId;
                 std::map<std::string, EngineCounters> counters;
                 bool isDrm = false;
