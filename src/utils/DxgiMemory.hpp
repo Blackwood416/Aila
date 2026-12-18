@@ -393,11 +393,15 @@ inline DxgiLocalVramInfo QueryDxgiLocalVram() noexcept {
         totalFree += memState.free <= memState.size ? memState.free : memState.size;
         any = true;
     }
-    if (any && totalSize > 0) {
+    if (any && totalSize > 0 && totalFree < totalSize) {
+        // On Linux i915 without CAP_PERFMON/CAP_SYS_ADMIN, zesMemoryGetState reports
+        // free == size (0 bytes used) even after GPU allocations because the kernel
+        // hides unallocated_size from unprivileged callers. Fail closed rather than
+        // reporting 100% free VRAM to admission / decode-trim callers.
         result.valid = true;
         result.dedicatedVideoMemoryBytes = state.dedicatedBytes > 0 ? state.dedicatedBytes : totalSize;
         result.budgetBytes = totalSize;
-        result.currentUsageBytes = totalSize >= totalFree ? (totalSize - totalFree) : 0;
+        result.currentUsageBytes = totalSize - totalFree;
         result.availableBytes = totalFree;
     }
 #endif
