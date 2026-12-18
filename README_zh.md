@@ -242,6 +242,7 @@ pwsh -NoProfile -File tools/package-release.ps1
 | <a href="https://github.com/1830488003"><img src="https://github.com/1830488003.png?size=48" width="36" valign="middle" alt="1830488003" /></a> **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | 视觉会话后 `Qwen4Exp` 可选 L0 与 MTP 文本续写重放（`AILA_Q4E_VISION_TEXT_REPLAY`、Aurex RoPE 偏移支持）及单流双会话前缀缓存保留（`AILA_Q4E_TWO_CHAT_CACHE`） |
 | <a href="https://github.com/domm671"><img src="https://github.com/domm671.png?size=48" width="36" valign="middle" alt="domm671" /></a> **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30)) | 修复 `simdjson` 单头文件合并源码导致的 `AilaServer` 头文件依赖校验构建失败 |
 | <a href="https://github.com/yeweimei"><img src="https://github.com/yeweimei.png?size=48" width="36" valign="middle" alt="yeweimei" /></a> **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | 非 Windows 平台基于 `stb_image` 的图像解码支持 |
+| <a href="https://github.com/qqjoyko"><img src="https://github.com/qqjoyko.png?size=48" width="36" valign="middle" alt="qqjoyko" /></a> **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux 混合 P/E 核物理拓扑发现与 `pthread_setaffinity_np` 线程绑核（`CpuTilePool`），以及基于 Level Zero Sysman（`zesMemoryGetState`）的实时显存预算保护 |
 
 ---
 
