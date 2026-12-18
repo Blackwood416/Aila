@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <immintrin.h>
@@ -31,7 +32,6 @@
 #include <fstream>
 #include <pthread.h>
 #include <sched.h>
-#include <sstream>
 #include <system_error>
 #include <unordered_set>
 #endif
@@ -47,6 +47,8 @@ struct CpuTopologyEntry {
     int core_tier = 1; // 2 = P-core, 1 = E-core / default, 0 = LPE-core
     uint64_t capacity = 0;
     uint64_t max_freq_khz = 0;
+    int die_id = 0;
+    int core_group_id = -1; // >=0: lowest logical CPU from core_cpus_list / thread_siblings_list
 };
 
 struct PhysicalCoreLayout {
@@ -56,41 +58,45 @@ struct PhysicalCoreLayout {
 
 inline std::vector<int> ParseCpuList(const std::string& text) {
     std::vector<int> cpus;
-    std::stringstream ss(text);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        size_t first = 0;
-        while (first < item.size() && std::isspace(static_cast<unsigned char>(item[first]))) ++first;
-        size_t last = item.size();
-        while (last > first && std::isspace(static_cast<unsigned char>(item[last - 1]))) --last;
-        if (first >= last) continue;
-        const std::string token = item.substr(first, last - first);
-        const auto dash = token.find('-');
-        auto parse_nonneg = [](const std::string& s, int& out) -> bool {
-            if (s.empty()) return false;
-            int val = 0;
-            for (unsigned char c : s) {
-                if (!std::isdigit(c)) return false;
-                if (val > 1000000) return false;
-                val = val * 10 + (c - '0');
-            }
-            out = val;
-            return true;
-        };
-        if (dash == std::string::npos) {
-            int cpu = 0;
-            if (parse_nonneg(token, cpu)) cpus.push_back(cpu);
-        } else {
-            int start = 0;
-            int end = 0;
-            if (parse_nonneg(token.substr(0, dash), start) &&
-                parse_nonneg(token.substr(dash + 1), end) &&
-                start <= end && (end - start) <= 65536) {
-                for (int cpu = start; cpu <= end; ++cpu) {
-                    cpus.push_back(cpu);
+    auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        int val = 0;
+        for (unsigned char c : s) {
+            if (!std::isdigit(c)) return false;
+            if (val > 1000000) return false;
+            val = val * 10 + (c - '0');
+        }
+        out = val;
+        return true;
+    };
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t comma = text.find(',', pos);
+        const size_t end_pos = (comma == std::string::npos) ? text.size() : comma;
+        size_t first = pos;
+        while (first < end_pos && std::isspace(static_cast<unsigned char>(text[first]))) ++first;
+        size_t last = end_pos;
+        while (last > first && std::isspace(static_cast<unsigned char>(text[last - 1]))) --last;
+        if (first < last) {
+            const std::string token = text.substr(first, last - first);
+            const auto dash = token.find('-');
+            if (dash == std::string::npos) {
+                int cpu = 0;
+                if (parse_nonneg(token, cpu)) cpus.push_back(cpu);
+            } else {
+                int start = 0;
+                int end = 0;
+                if (parse_nonneg(token.substr(0, dash), start) &&
+                    parse_nonneg(token.substr(dash + 1), end) &&
+                    start <= end && (end - start) <= 65536) {
+                    for (int cpu = start; cpu <= end; ++cpu) {
+                        cpus.push_back(cpu);
+                    }
                 }
             }
         }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
     }
     return cpus;
 }
@@ -106,18 +112,20 @@ inline PhysicalCoreLayout BuildPhysicalCoreOrder(const std::vector<CpuTopologyEn
         uint64_t max_freq_khz = 0;
     };
 
-    std::map<std::pair<int, int>, AggregatedCore> unique_cores;
+    std::map<std::tuple<int, int, int, int>, AggregatedCore> unique_cores;
     for (const auto& entry : entries) {
-        const auto key = std::make_pair(entry.package_id, entry.core_id);
+        const auto key = (entry.core_group_id >= 0)
+            ? std::make_tuple(0, 0, 0, entry.core_group_id)
+            : std::make_tuple(1, entry.package_id, entry.die_id, entry.core_id);
         auto it = unique_cores.find(key);
         if (it == unique_cores.end()) {
             unique_cores.emplace(key, AggregatedCore{
                 entry.logical_cpu, entry.core_tier, entry.capacity, entry.max_freq_khz});
         } else {
-            it->second.logical_cpu = std::min(it->second.logical_cpu, entry.logical_cpu);
-            it->second.core_tier = std::max(it->second.core_tier, entry.core_tier);
-            it->second.capacity = std::max(it->second.capacity, entry.capacity);
-            it->second.max_freq_khz = std::max(it->second.max_freq_khz, entry.max_freq_khz);
+            it->second.logical_cpu = (std::min)(it->second.logical_cpu, entry.logical_cpu);
+            it->second.core_tier = (std::max)(it->second.core_tier, entry.core_tier);
+            it->second.capacity = (std::max)(it->second.capacity, entry.capacity);
+            it->second.max_freq_khz = (std::max)(it->second.max_freq_khz, entry.max_freq_khz);
         }
     }
 
@@ -133,15 +141,15 @@ inline PhysicalCoreLayout BuildPhysicalCoreOrder(const std::vector<CpuTopologyEn
     for (const auto& kv : unique_cores) {
         const auto& c = kv.second;
         sorted.push_back(c);
-        min_tier = std::min(min_tier, c.core_tier);
-        max_tier = std::max(max_tier, c.core_tier);
-        min_cap = std::min(min_cap, c.capacity);
-        max_cap = std::max(max_cap, c.capacity);
+        min_tier = (std::min)(min_tier, c.core_tier);
+        max_tier = (std::max)(max_tier, c.core_tier);
+        min_cap = (std::min)(min_cap, c.capacity);
+        max_cap = (std::max)(max_cap, c.capacity);
         if (c.max_freq_khz == 0) {
             all_have_freq = false;
         } else {
-            min_freq = (min_freq == 0) ? c.max_freq_khz : std::min(min_freq, c.max_freq_khz);
-            max_freq = std::max(max_freq, c.max_freq_khz);
+            min_freq = (min_freq == 0) ? c.max_freq_khz : (std::min)(min_freq, c.max_freq_khz);
+            max_freq = (std::max)(max_freq, c.max_freq_khz);
         }
     }
 
@@ -290,6 +298,17 @@ inline const detail::PhysicalCoreLayout& PhysicalCoreLayoutInfo() {
             e.logical_cpu = cpu;
             e.package_id = read_sysfs_int(cpu_dir + "/topology/physical_package_id", 0);
             e.core_id = read_sysfs_int(cpu_dir + "/topology/core_id", cpu);
+            e.die_id = read_sysfs_int(cpu_dir + "/topology/die_id", 0);
+            {
+                std::string sib_line;
+                if (read_sysfs_string(cpu_dir + "/topology/core_cpus_list", sib_line) ||
+                    read_sysfs_string(cpu_dir + "/topology/thread_siblings_list", sib_line)) {
+                    const auto sibs = detail::ParseCpuList(sib_line);
+                    if (!sibs.empty()) {
+                        e.core_group_id = *std::min_element(sibs.begin(), sibs.end());
+                    }
+                }
+            }
             e.capacity = read_sysfs_u64(cpu_dir + "/cpu_capacity", 0);
             e.max_freq_khz = read_sysfs_u64(cpu_dir + "/cpufreq/cpuinfo_max_freq", 0);
             if (has_hybrid_pmu) {

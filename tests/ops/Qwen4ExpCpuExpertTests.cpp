@@ -1411,6 +1411,47 @@ void test_cpu_tile_pool_topology_and_pinning() {
     expect(sock_layout.core_ids.size() == 8, "2-socket physical cores == 8");
     expect(sock_layout.performance_core_count == 8, "2-socket homogeneous P-cores == 8");
 
+    // 6. AMD multi-CCD (16C/32T across 2 CCDs/dies inside package 0 with repeating core_id 0..7)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_sibs;
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_die;
+    for (int ccd = 0; ccd < 2; ++ccd) {
+        for (int core = 0; core < 8; ++core) {
+            const int c0 = ccd * 8 + core;
+            const int c1 = c0 + 16;
+            amd_ccd_sibs.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_sibs.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_die.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+            amd_ccd_die.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+        }
+    }
+    const auto amd_sibs_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_sibs);
+    const auto amd_die_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_die);
+    expect(amd_sibs_layout.core_ids.size() == 16, "AMD multi-CCD (core_group_id) physical cores == 16");
+    expect(amd_sibs_layout.performance_core_count == 16, "AMD multi-CCD (core_group_id) P-cores == 16");
+    expect(amd_die_layout.core_ids.size() == 16, "AMD multi-CCD (die_id fallback) physical cores == 16");
+    expect(amd_die_layout.performance_core_count == 16, "AMD multi-CCD (die_id fallback) P-cores == 16");
+
+    // 7. Intel i7-13700K (8P x 2 SMT + 8E = 24 logical CPUs, 16 physical cores)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> raptor_13700k;
+    for (int p = 0; p < 8; ++p) {
+        for (int sib = 0; sib < 2; ++sib) {
+            raptor_13700k.push_back({p * 2 + sib, 0, p * 4, 2, 1024, 5400000ULL, 0, p * 2});
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        raptor_13700k.push_back({16 + e, 0, 32 + e, 1, 1024, 4200000ULL, 0, 16 + e});
+    }
+    const auto rpl_layout = ops::cpu::detail::BuildPhysicalCoreOrder(raptor_13700k);
+    expect(rpl_layout.core_ids.size() == 16, "13700K physical cores == 16");
+    expect(rpl_layout.performance_core_count == 8, "13700K P-cores == 8");
+    for (int i = 0; i < 8; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] < 16 && (rpl_layout.core_ids[size_t(i)] % 2) == 0,
+               "13700K P-cores ordered first");
+    }
+    for (int i = 8; i < 16; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] >= 16, "13700K E-cores ordered after P-cores");
+    }
+
 #ifdef __linux__
     const auto& live_ids = ops::cpu::PhysicalCoreIds();
     const int live_total = ops::cpu::PhysicalCoreCount();
