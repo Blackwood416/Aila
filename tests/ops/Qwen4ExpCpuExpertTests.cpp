@@ -19,6 +19,12 @@
 #include <future>
 #include <immintrin.h>
 #include <tbb/task_arena.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <set>
+#include <thread>
+#endif
 
 namespace {
 
@@ -1339,11 +1345,183 @@ void run_microbenchmark() {
     std::cout << "=================================================================\n\n";
 }
 
+void test_cpu_tile_pool_topology_and_pinning() {
+    std::cout << "\n=== [Test Topology] Physical Core Ordering & Thread Pinning ===\n";
+
+    // 1. ParseCpuList
+    expect(ops::cpu::detail::ParseCpuList("0-11") == std::vector<int>({0,1,2,3,4,5,6,7,8,9,10,11}),
+           "ParseCpuList range");
+    expect(ops::cpu::detail::ParseCpuList("0,2,4-7\n") == std::vector<int>({0,2,4,5,6,7}),
+           "ParseCpuList mixed");
+    expect(ops::cpu::detail::ParseCpuList("").empty(), "ParseCpuList empty");
+    expect(ops::cpu::detail::ParseCpuList("12") == std::vector<int>({12}), "ParseCpuList single");
+
+    // 2. Hybrid 6P (2-way SMT) + 8E with PMU core_tier
+    std::vector<ops::cpu::detail::CpuTopologyEntry> hybrid_pmu;
+    for (int p = 0; p < 6; ++p) {
+        for (int sib = 0; sib < 2; ++sib) {
+            hybrid_pmu.push_back({p * 2 + sib, 0, p * 4, 2, 1024, (p == 2 || p == 3) ? 4700000ULL : 4600000ULL});
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        hybrid_pmu.push_back({12 + e, 0, 24 + e, 1, 1024, 3500000ULL});
+    }
+    const auto pmu_layout = ops::cpu::detail::BuildPhysicalCoreOrder(hybrid_pmu);
+    expect(pmu_layout.core_ids.size() == 14, "hybrid PMU physical core count == 14");
+    expect(pmu_layout.performance_core_count == 6, "hybrid PMU P-core count == 6");
+    for (int i = 0; i < 6; ++i) {
+        expect(pmu_layout.core_ids[size_t(i)] < 12 && (pmu_layout.core_ids[size_t(i)] % 2) == 0,
+               "P-cores placed first with lowest SMT sibling");
+    }
+    for (int i = 6; i < 14; ++i) {
+        expect(pmu_layout.core_ids[size_t(i)] >= 12, "E-cores placed after P-cores");
+    }
+
+    // 3. Hybrid 6P+8E without PMU core_tier (freq fallback, e.g. container)
+    auto hybrid_freq = hybrid_pmu;
+    for (auto& entry : hybrid_freq) entry.core_tier = 1;
+    const auto freq_layout = ops::cpu::detail::BuildPhysicalCoreOrder(hybrid_freq);
+    expect(freq_layout.core_ids.size() == 14, "freq-fallback core count == 14");
+    expect(freq_layout.performance_core_count == 6, "freq-fallback P-core count == 6");
+    for (int i = 0; i < 6; ++i) {
+        expect(freq_layout.core_ids[size_t(i)] < 12, "freq-fallback P-cores first");
+    }
+
+    // 4. Heterogeneous capacity (ARM big.LITTLE)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> big_little = {
+        {0, 0, 0, 1, 512, 0},
+        {1, 0, 1, 1, 512, 0},
+        {2, 0, 2, 1, 1024, 0},
+        {3, 0, 3, 1, 1024, 0},
+    };
+    const auto bl_layout = ops::cpu::detail::BuildPhysicalCoreOrder(big_little);
+    expect(bl_layout.core_ids == std::vector<int>({2, 3, 0, 1}), "big.LITTLE ordering");
+    expect(bl_layout.performance_core_count == 2, "big.LITTLE P-core count == 2");
+
+    // 5. Two-socket homogeneous (overlapping core_id across packages)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> two_socket;
+    int lcpu = 0;
+    for (int pkg = 0; pkg < 2; ++pkg) {
+        for (int core = 0; core < 4; ++core) {
+            two_socket.push_back({lcpu++, pkg, core, 1, 1024, 3800000ULL});
+            two_socket.push_back({lcpu++, pkg, core, 1, 1024, 3800000ULL});
+        }
+    }
+    const auto sock_layout = ops::cpu::detail::BuildPhysicalCoreOrder(two_socket);
+    expect(sock_layout.core_ids.size() == 8, "2-socket physical cores == 8");
+    expect(sock_layout.performance_core_count == 8, "2-socket homogeneous P-cores == 8");
+
+    // 6. AMD multi-CCD (16C/32T across 2 CCDs/dies inside package 0 with repeating core_id 0..7)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_sibs;
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_die;
+    for (int ccd = 0; ccd < 2; ++ccd) {
+        for (int core = 0; core < 8; ++core) {
+            const int c0 = ccd * 8 + core;
+            const int c1 = c0 + 16;
+            amd_ccd_sibs.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_sibs.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_die.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+            amd_ccd_die.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+        }
+    }
+    const auto amd_sibs_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_sibs);
+    const auto amd_die_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_die);
+    expect(amd_sibs_layout.core_ids.size() == 16, "AMD multi-CCD (core_group_id) physical cores == 16");
+    expect(amd_sibs_layout.performance_core_count == 16, "AMD multi-CCD (core_group_id) P-cores == 16");
+    expect(amd_die_layout.core_ids.size() == 16, "AMD multi-CCD (die_id fallback) physical cores == 16");
+    expect(amd_die_layout.performance_core_count == 16, "AMD multi-CCD (die_id fallback) P-cores == 16");
+
+    // 7. Intel i7-13700K (8P x 2 SMT + 8E = 24 logical CPUs, 16 physical cores)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> raptor_13700k;
+    for (int p = 0; p < 8; ++p) {
+        for (int sib = 0; sib < 2; ++sib) {
+            raptor_13700k.push_back({p * 2 + sib, 0, p * 4, 2, 1024, 5400000ULL, 0, p * 2});
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        raptor_13700k.push_back({16 + e, 0, 32 + e, 1, 1024, 4200000ULL, 0, 16 + e});
+    }
+    const auto rpl_layout = ops::cpu::detail::BuildPhysicalCoreOrder(raptor_13700k);
+    expect(rpl_layout.core_ids.size() == 16, "13700K physical cores == 16");
+    expect(rpl_layout.performance_core_count == 8, "13700K P-cores == 8");
+    for (int i = 0; i < 8; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] < 16 && (rpl_layout.core_ids[size_t(i)] % 2) == 0,
+               "13700K P-cores ordered first");
+    }
+    for (int i = 8; i < 16; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] >= 16, "13700K E-cores ordered after P-cores");
+    }
+
+#ifdef __linux__
+    const auto& live_ids = ops::cpu::PhysicalCoreIds();
+    const int live_total = ops::cpu::PhysicalCoreCount();
+    const int live_p = ops::cpu::PerformanceCoreCount();
+    expect(live_total > 0 && live_total <= int(std::thread::hardware_concurrency()),
+           "live PhysicalCoreCount bounds");
+    expect(live_p >= 1 && live_p <= live_total, "live PerformanceCoreCount bounds");
+    std::set<int> uniq(live_ids.begin(), live_ids.end());
+    expect(static_cast<int>(uniq.size()) == live_total, "live core IDs unique");
+    std::cout << "  Live Linux topology: physical_cores=" << live_total
+              << ", performance_cores=" << live_p << ", ordered_ids=[";
+    for (int i = 0; i < live_total; ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << live_ids[size_t(i)];
+    }
+    std::cout << "]\n";
+
+    if (live_total >= 3) {
+        std::thread worker([&] {
+            ops::cpu::PinCurrentThreadToCore(2);
+            cpu_set_t mask{};
+            CPU_ZERO(&mask);
+            expect(pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) == 0,
+                   "pthread_getaffinity_np(PinCurrentThreadToCore)");
+            expect(CPU_COUNT(&mask) == 1, "PinCurrentThreadToCore sets exactly 1 CPU");
+            expect(CPU_ISSET(live_ids[2], &mask), "PinCurrentThreadToCore targets core[2]");
+        });
+        worker.join();
+    }
+
+    if (live_total >= 6) {
+        std::thread host_t([&] {
+            ops::cpu::PinCurrentThreadToNonWorkerCores(2, 4);
+            cpu_set_t mask{};
+            CPU_ZERO(&mask);
+            expect(pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) == 0,
+                   "pthread_getaffinity_np(PinCurrentThreadToNonWorkerCores)");
+            expect(CPU_ISSET(live_ids[0], &mask) && CPU_ISSET(live_ids[1], &mask),
+                   "non-worker mask includes cores 0 and 1");
+            for (int i = 2; i < 6; ++i) {
+                expect(!CPU_ISSET(live_ids[size_t(i)], &mask),
+                       "non-worker mask excludes reserved worker cores");
+            }
+            const bool hybrid_live = (live_p > 0 && live_p < live_total);
+            int non_worker_p = 0;
+            for (int i = 0; i < live_p; ++i) {
+                if (i < 2 || i >= 6) ++non_worker_p;
+            }
+            if (hybrid_live && non_worker_p >= 2) {
+                for (int i = live_p; i < live_total; ++i) {
+                    expect(!CPU_ISSET(live_ids[size_t(i)], &mask),
+                           "non-worker mask excludes E-cores when >=2 P-cores remain");
+                }
+            }
+        });
+        host_t.join();
+    }
+#endif
+    std::cout << "  => PASSED: Topology & thread pinning tests.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << "Starting Qwen4Exp CPU Expert H2a Verification Suite...\n";
     try {
+        if (argc == 2 && std::string(argv[1]) == "--topology") {
+            test_cpu_tile_pool_topology_and_pinning();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--nf4-q8") {
             test_nf4_q8_batch();
             return 0;
@@ -1379,6 +1557,7 @@ int main(int argc, char** argv) {
         test_nf4_q8_scale_shift();
         test_nf4_q8_activation64();
         test_nf4_q8_per_expert_dag();
+        test_cpu_tile_pool_topology_and_pinning();
         test_edge_cases_and_robustness();
         test_nested_rounding_contract();
         test_cpu_self_consistency();
