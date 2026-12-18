@@ -1,9 +1,13 @@
 #include "Device.hpp"
 #include "Profiling.hpp"
+#include "../utils/DxgiMemory.hpp"
+#include "../utils/EnvUtils.hpp"
 #include <string>
 
 int CheckDevice()
 {
+    aila::env::ensure_sycl_runtime_initialized();
+    aila::EnsureLocalVramMonitorInitialized();
     sycl::queue q(sycl::default_selector_v);
     auto dev = q.get_device();
     AILA_LOG_INFO("[Context] Device: %s",

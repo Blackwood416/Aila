@@ -4,12 +4,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <immintrin.h>
 
@@ -21,13 +26,166 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#include <pthread.h>
+#include <sched.h>
+#include <sstream>
+#include <system_error>
+#include <unordered_set>
 #endif
 
 namespace ops::cpu {
 
-inline const std::vector<int>& PhysicalCoreIds() {
-    static const std::vector<int> cores = [] {
-        std::vector<int> ids;
+namespace detail {
+
+struct CpuTopologyEntry {
+    int logical_cpu = 0;
+    int package_id = 0;
+    int core_id = 0;
+    int core_tier = 1; // 2 = P-core, 1 = E-core / default, 0 = LPE-core
+    uint64_t capacity = 0;
+    uint64_t max_freq_khz = 0;
+};
+
+struct PhysicalCoreLayout {
+    std::vector<int> core_ids;
+    int performance_core_count = 0;
+};
+
+inline std::vector<int> ParseCpuList(const std::string& text) {
+    std::vector<int> cpus;
+    std::stringstream ss(text);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        size_t first = 0;
+        while (first < item.size() && std::isspace(static_cast<unsigned char>(item[first]))) ++first;
+        size_t last = item.size();
+        while (last > first && std::isspace(static_cast<unsigned char>(item[last - 1]))) --last;
+        if (first >= last) continue;
+        const std::string token = item.substr(first, last - first);
+        const auto dash = token.find('-');
+        auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+            if (s.empty()) return false;
+            int val = 0;
+            for (unsigned char c : s) {
+                if (!std::isdigit(c)) return false;
+                if (val > 1000000) return false;
+                val = val * 10 + (c - '0');
+            }
+            out = val;
+            return true;
+        };
+        if (dash == std::string::npos) {
+            int cpu = 0;
+            if (parse_nonneg(token, cpu)) cpus.push_back(cpu);
+        } else {
+            int start = 0;
+            int end = 0;
+            if (parse_nonneg(token.substr(0, dash), start) &&
+                parse_nonneg(token.substr(dash + 1), end) &&
+                start <= end && (end - start) <= 65536) {
+                for (int cpu = start; cpu <= end; ++cpu) {
+                    cpus.push_back(cpu);
+                }
+            }
+        }
+    }
+    return cpus;
+}
+
+inline PhysicalCoreLayout BuildPhysicalCoreOrder(const std::vector<CpuTopologyEntry>& entries) {
+    PhysicalCoreLayout layout;
+    if (entries.empty()) return layout;
+
+    struct AggregatedCore {
+        int logical_cpu = 0;
+        int core_tier = 1;
+        uint64_t capacity = 0;
+        uint64_t max_freq_khz = 0;
+    };
+
+    std::map<std::pair<int, int>, AggregatedCore> unique_cores;
+    for (const auto& entry : entries) {
+        const auto key = std::make_pair(entry.package_id, entry.core_id);
+        auto it = unique_cores.find(key);
+        if (it == unique_cores.end()) {
+            unique_cores.emplace(key, AggregatedCore{
+                entry.logical_cpu, entry.core_tier, entry.capacity, entry.max_freq_khz});
+        } else {
+            it->second.logical_cpu = std::min(it->second.logical_cpu, entry.logical_cpu);
+            it->second.core_tier = std::max(it->second.core_tier, entry.core_tier);
+            it->second.capacity = std::max(it->second.capacity, entry.capacity);
+            it->second.max_freq_khz = std::max(it->second.max_freq_khz, entry.max_freq_khz);
+        }
+    }
+
+    std::vector<AggregatedCore> sorted;
+    sorted.reserve(unique_cores.size());
+    int min_tier = unique_cores.begin()->second.core_tier;
+    int max_tier = min_tier;
+    uint64_t min_cap = unique_cores.begin()->second.capacity;
+    uint64_t max_cap = min_cap;
+    uint64_t min_freq = unique_cores.begin()->second.max_freq_khz;
+    uint64_t max_freq = min_freq;
+    bool all_have_freq = true;
+    for (const auto& kv : unique_cores) {
+        const auto& c = kv.second;
+        sorted.push_back(c);
+        min_tier = std::min(min_tier, c.core_tier);
+        max_tier = std::max(max_tier, c.core_tier);
+        min_cap = std::min(min_cap, c.capacity);
+        max_cap = std::max(max_cap, c.capacity);
+        if (c.max_freq_khz == 0) {
+            all_have_freq = false;
+        } else {
+            min_freq = (min_freq == 0) ? c.max_freq_khz : std::min(min_freq, c.max_freq_khz);
+            max_freq = std::max(max_freq, c.max_freq_khz);
+        }
+    }
+
+    std::sort(sorted.begin(), sorted.end(), [](const AggregatedCore& a, const AggregatedCore& b) {
+        if (a.core_tier != b.core_tier) return a.core_tier > b.core_tier;
+        if (a.capacity != b.capacity) return a.capacity > b.capacity;
+        if (a.max_freq_khz != b.max_freq_khz) return a.max_freq_khz > b.max_freq_khz;
+        return a.logical_cpu < b.logical_cpu;
+    });
+
+    layout.core_ids.reserve(sorted.size());
+    for (const auto& c : sorted) {
+        layout.core_ids.push_back(c.logical_cpu);
+    }
+
+    if (max_tier > min_tier) {
+        int p_count = 0;
+        for (const auto& c : sorted) {
+            if (c.core_tier == max_tier) ++p_count;
+        }
+        layout.performance_core_count = p_count;
+    } else if (max_cap > min_cap) {
+        int p_count = 0;
+        for (const auto& c : sorted) {
+            if (c.capacity == max_cap) ++p_count;
+        }
+        layout.performance_core_count = p_count;
+    } else if (all_have_freq && min_freq > 0 && max_freq * 100ULL >= min_freq * 115ULL) {
+        int p_count = 0;
+        for (const auto& c : sorted) {
+            if (c.max_freq_khz * 100ULL >= max_freq * 90ULL) ++p_count;
+        }
+        layout.performance_core_count = p_count;
+    } else {
+        layout.performance_core_count = static_cast<int>(sorted.size());
+    }
+    return layout;
+}
+
+} // namespace detail
+
+inline const detail::PhysicalCoreLayout& PhysicalCoreLayoutInfo() {
+    static const detail::PhysicalCoreLayout layout = [] {
+        detail::PhysicalCoreLayout result;
 #ifdef _WIN32
         DWORD length = 0;
         GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
@@ -43,7 +201,7 @@ inline const std::vector<int>& PhysicalCoreIds() {
                         const GROUP_AFFINITY& group = entry->Processor.GroupMask[0];
                         for (int bit = 0; bit < 64; ++bit)
                             if (group.Mask & (KAFFINITY(1) << bit)) {
-                                ids.push_back(int(group.Group) * 64 + bit);
+                                result.core_ids.push_back(int(group.Group) * 64 + bit);
                                 break;
                             }
                     }
@@ -51,22 +209,127 @@ inline const std::vector<int>& PhysicalCoreIds() {
                 }
             }
         }
-        if (ids.empty())
+        if (result.core_ids.empty())
             for (WORD group = 0; group < GetActiveProcessorGroupCount(); ++group) {
                 const DWORD count = GetActiveProcessorCount(group);
                 for (DWORD index = 0; index < count && index < 64; ++index)
-                    ids.push_back(int(group) * 64 + int(index));
+                    result.core_ids.push_back(int(group) * 64 + int(index));
             }
+        result.performance_core_count = static_cast<int>(result.core_ids.size());
+#elif defined(__linux__)
+        auto read_sysfs_string = [](const std::string& path, std::string& out) -> bool {
+            std::ifstream in(path);
+            if (!in) return false;
+            std::getline(in, out);
+            return !out.empty();
+        };
+        auto read_sysfs_u64 = [&](const std::string& path, uint64_t fallback) -> uint64_t {
+            std::string line;
+            if (!read_sysfs_string(path, line)) return fallback;
+            try {
+                size_t idx = 0;
+                const unsigned long long val = std::stoull(line, &idx, 10);
+                return idx > 0 ? static_cast<uint64_t>(val) : fallback;
+            } catch (...) {
+                return fallback;
+            }
+        };
+        auto read_sysfs_int = [&](const std::string& path, int fallback) -> int {
+            std::string line;
+            if (!read_sysfs_string(path, line)) return fallback;
+            try {
+                size_t idx = 0;
+                const int val = std::stoi(line, &idx, 10);
+                return idx > 0 ? val : fallback;
+            } catch (...) {
+                return fallback;
+            }
+        };
+        auto read_cpu_set = [&](const char* path) -> std::unordered_set<int> {
+            std::unordered_set<int> cpus;
+            std::string line;
+            if (read_sysfs_string(path, line)) {
+                for (int cpu : detail::ParseCpuList(line)) cpus.insert(cpu);
+            }
+            return cpus;
+        };
+
+        cpu_set_t allowed{};
+        CPU_ZERO(&allowed);
+        const bool has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+
+        const auto p_set = read_cpu_set("/sys/devices/cpu_core/cpus");
+        const auto e_set = read_cpu_set("/sys/devices/cpu_atom/cpus");
+        const auto lpe_set = read_cpu_set("/sys/devices/cpu_lowpower/cpus");
+        const bool has_hybrid_pmu = !p_set.empty() && (!e_set.empty() || !lpe_set.empty());
+
+        std::vector<detail::CpuTopologyEntry> entries;
+        std::error_code dir_ec;
+        for (const auto& dir_entry : std::filesystem::directory_iterator("/sys/devices/system/cpu", dir_ec)) {
+            const std::string name_str = dir_entry.path().filename().string();
+            const char* name = name_str.c_str();
+            if (name_str.size() < 4 || name[0] != 'c' || name[1] != 'p' || name[2] != 'u') {
+                continue;
+            }
+            bool all_digits = true;
+            for (size_t idx = 3; idx < name_str.size(); ++idx) {
+                if (!std::isdigit(static_cast<unsigned char>(name_str[idx]))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (!all_digits) continue;
+            const int cpu = std::atoi(name + 3);
+            if (cpu < 0) continue;
+            if (has_allowed && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &allowed)) continue;
+
+            const std::string cpu_dir = "/sys/devices/system/cpu/" + name_str;
+            if (read_sysfs_int(cpu_dir + "/online", 1) == 0) continue;
+
+            detail::CpuTopologyEntry e;
+            e.logical_cpu = cpu;
+            e.package_id = read_sysfs_int(cpu_dir + "/topology/physical_package_id", 0);
+            e.core_id = read_sysfs_int(cpu_dir + "/topology/core_id", cpu);
+            e.capacity = read_sysfs_u64(cpu_dir + "/cpu_capacity", 0);
+            e.max_freq_khz = read_sysfs_u64(cpu_dir + "/cpufreq/cpuinfo_max_freq", 0);
+            if (has_hybrid_pmu) {
+                if (p_set.count(cpu)) e.core_tier = 2;
+                else if (e_set.count(cpu)) e.core_tier = 1;
+                else e.core_tier = 0;
+            } else {
+                e.core_tier = 1;
+            }
+            entries.push_back(e);
+        }
+
+        result = detail::BuildPhysicalCoreOrder(entries);
+        if (result.core_ids.empty()) {
+            const unsigned n = std::max(1u, std::thread::hardware_concurrency());
+            for (unsigned index = 0; index < n; ++index) {
+                const int cpu = static_cast<int>(index);
+                if (!has_allowed || (cpu < CPU_SETSIZE && CPU_ISSET(cpu, &allowed))) {
+                    result.core_ids.push_back(cpu);
+                }
+            }
+            result.performance_core_count = static_cast<int>(result.core_ids.size());
+        }
 #else
         for (unsigned index = 0; index < std::thread::hardware_concurrency(); ++index)
-            ids.push_back(int(index));
+            result.core_ids.push_back(int(index));
+        result.performance_core_count = static_cast<int>(result.core_ids.size());
 #endif
-        return ids;
+        return result;
     }();
-    return cores;
+    return layout;
+}
+
+inline const std::vector<int>& PhysicalCoreIds() {
+    return PhysicalCoreLayoutInfo().core_ids;
 }
 
 inline int PhysicalCoreCount() { return int(PhysicalCoreIds().size()); }
+
+inline int PerformanceCoreCount() { return PhysicalCoreLayoutInfo().performance_core_count; }
 
 inline void PinCurrentThreadToCore(int core_index) {
     if (core_index < 0) return;
@@ -78,6 +341,15 @@ inline void PinCurrentThreadToCore(int core_index) {
     target.Mask = KAFFINITY(1) << (unsigned(logical_cpu) & 63u);
     if (SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr)) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+#elif defined(__linux__)
+    const auto& ids = PhysicalCoreIds();
+    const int logical_cpu = (core_index < int(ids.size())) ? ids[size_t(core_index)] : core_index;
+    if (logical_cpu >= 0 && logical_cpu < CPU_SETSIZE) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(logical_cpu, &mask);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
     }
 #else
     (void)core_index;
@@ -125,6 +397,36 @@ inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserve
     }
     if (target.Mask != 0 && SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr)) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+#elif defined(__linux__)
+    const auto& ids = PhysicalCoreIds();
+    const int total = int(ids.size());
+    if (total < 6) return;
+    const int workers = reserved_count > 0 ? reserved_count : ConfiguredTilePoolThreads();
+    const int end = std::clamp(reserved_begin + workers, reserved_begin, total);
+    const int p_cores = PerformanceCoreCount();
+    const bool hybrid = (p_cores > 0 && p_cores < total);
+    int non_worker_p_cores = 0;
+    if (hybrid) {
+        for (int i = 0; i < p_cores; ++i) {
+            if (i < reserved_begin || i >= end) ++non_worker_p_cores;
+        }
+    }
+    const bool restrict_to_p_cores = hybrid && non_worker_p_cores >= 2;
+    const int limit = restrict_to_p_cores ? p_cores : total;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    int count = 0;
+    for (int i = 0; i < limit; ++i) {
+        if (i >= reserved_begin && i < end) continue;
+        const int logical_cpu = ids[size_t(i)];
+        if (logical_cpu >= 0 && logical_cpu < CPU_SETSIZE) {
+            CPU_SET(logical_cpu, &mask);
+            ++count;
+        }
+    }
+    if (count > 0) {
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
     }
 #else
     (void)reserved_begin;

@@ -16,6 +16,7 @@
 #include "core/AsyncErrorState.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
+#include "utils/DxgiMemory.hpp"
 #include "utils/EnvUtils.hpp"
 
 // ============================================================
@@ -434,6 +435,7 @@ public:
 private:
     static inline sycl::device select_default_device() {
         aila::env::ensure_sycl_runtime_initialized();
+        aila::EnsureLocalVramMonitorInitialized();
         return sycl::device(sycl::default_selector_v);
     }
 
