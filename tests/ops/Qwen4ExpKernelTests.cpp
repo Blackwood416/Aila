@@ -4,6 +4,8 @@
 #include "ops/MoeExpertOps.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #include "ops/QsaIndexerOps.hpp"
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
 #include "ops/QsaKvStreamOps.hpp"
 #include "ops/Bnb4BitLinear.hpp"
 #include "ops/Ops.hpp"
@@ -8283,6 +8285,24 @@ int main(int argc, char** argv) {
             if (ctx.device_allocation_count() || ctx.pinned_host_allocation_count())
                 throw std::runtime_error("QSA layer graph teardown USM leak");
             std::cout << "QSA layer graph checks PASSED; teardown USM zero\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--qsa-adv") {
+            test_qsa_selector_adversarial(ctx);
+            test_qsa_select_topk_blocks(ctx);
+            test_qsa_batched_scoring_and_selection(ctx);
+            ctx.synchronize(); ctx.release_execution_resources();
+            if (ctx.device_allocation_count() || ctx.pinned_host_allocation_count())
+                throw std::runtime_error("QSA adv teardown USM leak");
+            std::cout << "QSA adv checks PASSED; teardown USM zero\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--qsa-512k-bench") {
+            test_qsa_512k_bench(ctx);
+            ctx.synchronize(); ctx.release_execution_resources();
+            if (ctx.device_allocation_count() || ctx.pinned_host_allocation_count())
+                throw std::runtime_error("QSA 512K bench teardown USM leak");
+            std::cout << "QSA 512K bench & parity PASSED; teardown USM zero\n";
             return 0;
         }
         if (argc == 2 && (std::string(argv[1]) == "--qsa-batches" || std::string(argv[1]) == "--qsa-profile")) {

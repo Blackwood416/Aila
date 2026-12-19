@@ -67,6 +67,57 @@ void test_qsa_selector_adversarial(Context& ctx) {
             ++cases;
         }
     }
+    // Regression: high-concurrency (q=1024, stride=768, start=2048) heavy-tie stress
+    // reproduces the former slm_meta[4] read-write barrier deadlock in qsa_radix_select_blocks_12bit_fast.
+    {
+        constexpr int q_rows = 1024, q_stride = 768, q_start = 2048, topk = 512, out_stride = topk + 4;
+        auto q_scores = Tensor::allocate(ctx, {q_rows, q_stride}, aila::DType::f32);
+        auto q_out = Tensor::allocate(ctx, {q_rows, out_stride}, aila::DType::s32);
+        auto q_cnt = Tensor::allocate(ctx, {q_rows, 2}, aila::DType::s32);
+        std::vector<float> h_scores(static_cast<size_t>(q_rows) * q_stride);
+        std::vector<int> h_out(static_cast<size_t>(q_rows) * out_stride, sentinel);
+        std::vector<int> h_ref(out_stride, sentinel);
+        std::vector<int> h_cnt(static_cast<size_t>(q_rows) * 2, sentinel);
+        // 3 tie patterns: all-equal (eq_total > ties_needed), exact-fit boundary (eq_total == ties_needed),
+        // and 11-way ties (eq_total < ties_needed).
+        for (int tmode = 0; tmode < 3; ++tmode) {
+            for (int r = 0; r < q_rows; ++r) {
+                float* row = h_scores.data() + static_cast<size_t>(r) * q_stride;
+                const int nb = (q_start + r + 1) / 4;
+                for (int c = 0; c < q_stride; ++c) {
+                    if (tmode == 0) {
+                        row[c] = 1.0f;
+                    } else if (tmode == 1) {
+                        // First 500 blocks > threshold, next 12 blocks == threshold (eq_total == ties_needed == 12), rest < threshold
+                        row[c] = (c < 500) ? 2.0f : ((c < 512) ? 1.0f : -1.0f);
+                    } else {
+                        row[c] = sycl::bit_cast<float>(0x3f800000U + std::uint32_t((c + r) % 11));
+                    }
+                }
+                (void)nb;
+            }
+            ctx.memcpy_h2d(q_scores.data(), h_scores.data(), h_scores.size() * sizeof(float));
+            std::fill(h_out.begin(), h_out.end(), sentinel);
+            ctx.memcpy_h2d(q_out.data(), h_out.data(), h_out.size() * sizeof(int));
+            ops::qsa_select_topk_blocks_batched(ctx, q_scores, q_out, q_rows, q_stride, q_start, topk, 4, &q_cnt);
+            ctx.memcpy_d2h(h_out.data(), q_out.data(), h_out.size() * sizeof(int));
+            ctx.memcpy_d2h(h_cnt.data(), q_cnt.data(), h_cnt.size() * sizeof(int));
+            for (int r : {0, 1, 15, 255, 511, 1022, 1023}) {
+                const int length = q_start + r + 1;
+                std::fill(h_ref.begin(), h_ref.end(), sentinel);
+                const int expected = ops::qsa_select_topk_blocks_host(
+                    h_scores.data() + static_cast<size_t>(r) * q_stride,
+                    length / 4, topk, length, 4, h_ref.data());
+                if (h_cnt[2 * r] != expected || h_cnt[2 * r + 1] != length % 4)
+                    throw std::runtime_error("QSA adversarial q=1024 valid count mismatch tmode=" + std::to_string(tmode));
+                const int* got_row = h_out.data() + static_cast<size_t>(r) * out_stride;
+                if (!std::equal(h_ref.begin(), h_ref.end(), got_row))
+                    throw std::runtime_error("QSA adversarial q=1024 ids mismatch tmode=" + std::to_string(tmode) + " row=" + std::to_string(r));
+            }
+            ++cases;
+        }
+        ctx.synchronize();
+    }
     if (ctx.device_allocation_count() != live) throw std::runtime_error("QSA selector allocated USM");
     std::cout << "[QSA SELECTOR PASS] cases=" << cases << " exact_ids=1 sentinel_guards=1 hot_allocations=0\n";
 }
@@ -195,4 +246,155 @@ void test_qsa_decode_cost_curve(Context& ctx) {
         if(ctx.device_allocation_count()!=live)throw std::runtime_error("QSA cost probe live USM changed");
     }
     std::cout<<"[QSA COST END] model_free=1 device_time_measured=0 projections_norm_compression_excluded=1\n";
+}
+
+void test_qsa_512k_bench(Context& ctx) {
+    std::cout << std::unitbuf;
+    constexpr int kMaxSeq = 524288;
+    constexpr int kMaxBlocks = kMaxSeq / 4; // 131072
+    constexpr int kTopK = 512;
+    constexpr int kOutStride = kTopK + 4;
+    constexpr int kMaxRows = 128;
+
+    auto q_batched = Tensor::allocate(ctx, {kMaxRows, 4 * 128}, aila::DType::bf16);
+    auto comp_k = Tensor::allocate(ctx, {kMaxBlocks, 128}, aila::DType::bf16);
+    auto scores = Tensor::allocate(ctx, {kMaxRows, kMaxBlocks}, aila::DType::f32);
+    auto out_blocks = Tensor::allocate(ctx, {kMaxRows, kOutStride}, aila::DType::s32);
+    auto valid_counts = Tensor::allocate(ctx, {kMaxRows, 2}, aila::DType::s32);
+    struct Drain { Context& c; ~Drain() { try { c.synchronize(); } catch (...) {} } } drain{ctx};
+
+    std::mt19937 rng(512000);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<bf16> qh(size_t(kMaxRows) * 512), ckh(size_t(kMaxBlocks) * 128);
+    for (auto& v : qh) v = bf16(dist(rng));
+    for (auto& v : ckh) v = bf16(dist(rng));
+    ctx.memcpy_h2d(q_batched.data(), qh.data(), qh.size() * sizeof(bf16));
+    ctx.memcpy_h2d(comp_k.data(), ckh.data(), ckh.size() * sizeof(bf16));
+    ctx.synchronize();
+
+    // 1. SYCL Batched Prefill (rows=128) & DFlash2 Verify (rows=8) benchmark + exact parity
+    for (int rows : {8, 128}) {
+        for (int start_pos : {32768, 131072, 262144, 491520}) {
+            const int max_complete = (start_pos + rows) / 4;
+
+            ops::qsa_compute_block_scores_compressed_batched(ctx, q_batched, comp_k, scores, rows, max_complete, 4, start_pos);
+            ops::qsa_select_topk_blocks_batched(ctx, scores, out_blocks, rows, max_complete, start_pos, kTopK, 4, &valid_counts);
+            ctx.synchronize();
+
+            std::vector<float> row_sc(max_complete);
+            std::vector<int> row_got(kOutStride), row_ref(kOutStride);
+            for (int r : {0, rows - 1}) {
+                ctx.memcpy_d2h(row_sc.data(), scores.data_as<float>() + size_t(r) * max_complete, size_t(max_complete) * sizeof(float));
+                ctx.memcpy_d2h(row_got.data(), out_blocks.data_as<int>() + size_t(r) * kOutStride, size_t(kOutStride) * sizeof(int));
+                const int len = start_pos + r + 1;
+                const int nsel = ops::qsa_select_topk_blocks_host(row_sc.data(), len / 4, kTopK, len, 4, row_ref.data());
+                for (int j = 0; j < nsel + (len % 4); ++j) {
+                    if (row_got[j] != row_ref[j]) {
+                        throw std::runtime_error("512K SYCL select mismatch rows=" + std::to_string(rows) +
+                            " start=" + std::to_string(start_pos) + " r=" + std::to_string(r) + " j=" + std::to_string(j));
+                    }
+                }
+            }
+
+            constexpr int kIters = 10;
+            for (int i = 0; i < 3; ++i) {
+                ops::qsa_compute_block_scores_compressed_batched(ctx, q_batched, comp_k, scores, rows, max_complete, 4, start_pos);
+                ops::qsa_select_topk_blocks_batched(ctx, scores, out_blocks, rows, max_complete, start_pos, kTopK, 4, &valid_counts);
+            }
+            ctx.synchronize();
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i)
+                ops::qsa_compute_block_scores_compressed_batched(ctx, q_batched, comp_k, scores, rows, max_complete, 4, start_pos);
+            ctx.synchronize();
+            const double score_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
+
+            t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i)
+                ops::qsa_select_topk_blocks_batched(ctx, scores, out_blocks, rows, max_complete, start_pos, kTopK, 4, &valid_counts);
+            ctx.synchronize();
+            const double sel_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
+
+            std::cout << "[512K SYCL] rows=" << rows << " start=" << start_pos
+                      << " score_us=" << score_us << " select_us=" << sel_us
+                      << " total_us=" << (score_us + sel_us)
+                      << " (x10L_ms=" << ((score_us + sel_us) * 10.0 / 1000.0) << ")\n";
+        }
+    }
+
+    // 2. Aurex L0 Decode (append_qsa_score_and_select_blocks_ctrl_l0) benchmark + exact parity
+    auto& actx = ctx.aurex();
+    auto ze_dev = actx.ze_device();
+    auto ze_ctx = actx.ze_context();
+    auto ze_q = actx.ze_compute_queue();
+    auto ctrl_dev = Tensor::allocate(ctx, {4 * (int)sizeof(aurex::GraphControl)}, aila::DType::u8);
+    auto* d_ctrl = reinterpret_cast<aurex::GraphControl*>(ctrl_dev.data());
+
+    for (int rows : {1, 2, 4}) {
+        for (int seq_len : {32768, 131072, 262144, 491520}) {
+            std::vector<aurex::GraphControl> hctrl(rows);
+            for (int r = 0; r < rows; ++r) {
+                hctrl[r] = aurex::GraphControl{};
+                hctrl[r].seq_len = seq_len + r;
+            }
+            ctx.memcpy_h2d(d_ctrl, hctrl.data(), rows * sizeof(aurex::GraphControl));
+            ctx.synchronize();
+
+            ctx.queue().memset(scores.data(), 0, size_t(rows) * kMaxBlocks * sizeof(float));
+            ctx.queue().memset(out_blocks.data(), 0x7f, size_t(rows) * kOutStride * sizeof(int));
+            ctx.synchronize();
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            if (zeCommandListCreate(ze_ctx, ze_dev, &cl_desc, &cl) != ZE_RESULT_SUCCESS)
+                throw std::runtime_error("zeCommandListCreate failed");
+            aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                actx, cl,
+                q_batched.data_as<bf16>(),
+                comp_k.data_as<bf16>(),
+                scores.data_as<float>(),
+                out_blocks.data_as<int32_t>(),
+                d_ctrl, rows, kMaxBlocks, kTopK);
+            if (zeCommandListClose(cl) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeCommandListClose failed");
+
+            if (zeCommandQueueExecuteCommandLists(ze_q, 1, &cl, nullptr) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeExec failed");
+            zeCommandQueueSynchronize(ze_q, UINT64_MAX);
+
+            for (int r = 0; r < rows; ++r) {
+                const int len = seq_len + r;
+                const int nblk = len / 4;
+                std::vector<float> rsc(nblk);
+                std::vector<int> rgot(kOutStride), rref(kOutStride);
+                ctx.memcpy_d2h(rsc.data(), scores.data_as<float>() + size_t(r) * kMaxBlocks, size_t(nblk) * sizeof(float));
+                ctx.memcpy_d2h(rgot.data(), out_blocks.data_as<int>() + size_t(r) * kOutStride, size_t(kOutStride) * sizeof(int));
+                const int nsel = ops::qsa_select_topk_blocks_host(rsc.data(), nblk, kTopK, len, 4, rref.data());
+                for (int j = 0; j < nsel + (len % 4); ++j) {
+                    if (rgot[j] != rref[j]) {
+                        zeCommandListDestroy(cl);
+                        throw std::runtime_error("512K L0 select mismatch rows=" + std::to_string(rows) +
+                            " seq=" + std::to_string(seq_len) + " r=" + std::to_string(r) + " j=" + std::to_string(j));
+                    }
+                }
+            }
+
+            for (int i = 0; i < 3; ++i) {
+                if (zeCommandQueueExecuteCommandLists(ze_q, 1, &cl, nullptr) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeExec failed");
+                if (zeCommandQueueSynchronize(ze_q, UINT64_MAX) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeSync failed");
+            }
+            constexpr int kL0Iters = 20;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kL0Iters; ++i) {
+                if (zeCommandQueueExecuteCommandLists(ze_q, 1, &cl, nullptr) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeExec failed");
+                if (zeCommandQueueSynchronize(ze_q, UINT64_MAX) != ZE_RESULT_SUCCESS) throw std::runtime_error("zeSync failed");
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kL0Iters;
+            zeCommandListDestroy(cl);
+
+            std::vector<float> dbg_sc(4);
+            std::vector<int> dbg_id(4);
+            ctx.memcpy_d2h(dbg_sc.data(), scores.data(), 16);
+            ctx.memcpy_d2h(dbg_id.data(), out_blocks.data(), 16);
+            std::cout << "[512K L0] rows=" << rows << " seq=" << seq_len
+                      << " fused_us=" << us << " (x10L_ms=" << (us * 10.0 / 1000.0)
+                      << ") sc0=" << dbg_sc[0] << " sc1=" << dbg_sc[1] << " id0=" << dbg_id[0] << " id1=" << dbg_id[1] << "\n";
+        }
+    }
 }

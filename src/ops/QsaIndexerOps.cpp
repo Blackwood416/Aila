@@ -1,5 +1,7 @@
 #include "ops/QsaIndexerOps.hpp"
 #include "utils/EnvUtils.hpp"
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -52,6 +54,367 @@ inline bool qsa_candidate_is_worse(std::uint32_t a_key, int a_id, std::uint32_t 
 // Exact integer-key selection. Each subgroup owns a histogram to bound local
 // atomic contention; all lanes participate in digit scans and stable compaction.
 // Output remains ascending by block ID, including ties at the cutoff.
+// In-SLM bitonic sort (ascending) for power-of-two size N (up to 4096) with wg=256 threads.
+inline void slm_bitonic_sort_asc(
+    const sycl::local_accessor<int, 1>& arr, int N, int lid, int wg,
+    const sycl::group<1>& group) {
+    for (int k = 2; k <= N; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = lid; i < N; i += wg) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int a = arr[i];
+                    const int b = arr[ixj];
+                    const bool asc = ((i & k) == 0);
+                    if (asc ? (a > b) : (a < b)) {
+                        arr[i] = b;
+                        arr[ixj] = a;
+                    }
+                }
+            }
+            sycl::group_barrier(group);
+        }
+    }
+}
+
+// Fast 2-pass 12-bit SLM-compacted coalesced Top-K block selector (wg=256, 1..512 topk).
+// Uses zero work-group SYCL collectives (only explicit SLM + group_barrier) to avoid
+// IGC DG2 control-flow linearization bugs with early returns and large SLM.
+void qsa_radix_select_blocks_12bit_fast(
+    Context& ctx, const float* scores, int* output,
+    int queries, int score_stride, int start_pos, int topk, int ratio,
+    size_t output_stride, int* valid_counts) {
+    constexpr int wg = 256;
+    constexpr int kBins12 = 4096;
+    constexpr int kSlmCap = 4096;
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<std::uint32_t, 1> slm_u32(sycl::range<1>(kSlmCap), cgh);
+        sycl::local_accessor<int, 1> slm_i32(sycl::range<1>(kSlmCap), cgh);
+        sycl::local_accessor<int, 1> slm_out(sycl::range<1>(512), cgh);
+        sycl::local_accessor<int, 1> slm_meta(sycl::range<1>(320), cgh);
+        cgh.parallel_for(sycl::nd_range<1>(size_t(queries) * wg, wg),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int lid = item.get_local_id(0);
+                const int row = item.get_group(0);
+                const auto group = item.get_group();
+                const int length = start_pos + row + 1;
+                const int blocks = length / ratio;
+                const int tail = length % ratio;
+                const int selected = sycl::min(blocks, topk);
+                const float* sc = scores + size_t(row) * score_stride;
+                int* out = output + size_t(row) * output_stride;
+
+                if (valid_counts && lid == 0) {
+                    valid_counts[2 * row] = selected;
+                    valid_counts[2 * row + 1] = tail;
+                }
+                if (lid < tail) out[selected + lid] = blocks * ratio + lid;
+                if (blocks <= topk) {
+                    for (int b = lid; b < blocks; b += wg) out[b] = b;
+                    return;
+                }
+
+                // Pass 1: 12-bit coarse histogram (4096 bins in slm_u32[0..4095]).
+                for (int i = lid; i < kBins12; i += wg) slm_u32[i] = 0u;
+                sycl::group_barrier(group);
+
+                for (int b = lid * 4; b < blocks; b += wg * 4) {
+                    if (b + 4 <= blocks) {
+                        sycl::vec<float, 4> vals;
+                        vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(sc + b));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const std::uint32_t bin = qsa_score_order_key(vals[j]) >> 20;
+                            sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_u32[bin]).fetch_add(1u);
+                        }
+                    } else {
+                        for (int j = 0; b + j < blocks; ++j) {
+                            const std::uint32_t bin = qsa_score_order_key(sc[b + j]) >> 20;
+                            sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_u32[bin]).fetch_add(1u);
+                        }
+                    }
+                }
+                sycl::group_barrier(group);
+
+                // Descending reduction over 4096 bins (16 bins per thread -> 256 sums in slm_meta[64..319]).
+                int my_sum = 0;
+                const int desc_base = lid * 16;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    my_sum += static_cast<int>(slm_u32[4095 - (desc_base + j)]);
+                }
+                slm_meta[64 + lid] = my_sum;
+                sycl::group_barrier(group);
+
+                if (lid == 0) {
+                    int acc = 0;
+                    int found_bin = 0;
+                    int found_gt = 0;
+                    int found_eq = blocks;
+                    for (int t = 0; t < wg; ++t) {
+                        const int s = slm_meta[64 + t];
+                        if (acc + s >= topk) {
+                            const int tb = t * 16;
+                            for (int j = 0; j < 16; ++j) {
+                                const int bin = 4095 - (tb + j);
+                                const int c = static_cast<int>(slm_u32[bin]);
+                                if (acc + c >= topk) {
+                                    found_bin = bin;
+                                    found_gt = acc;
+                                    found_eq = c;
+                                    break;
+                                }
+                                acc += c;
+                            }
+                            break;
+                        }
+                        acc += s;
+                    }
+                    slm_meta[0] = found_bin;
+                    slm_meta[1] = found_gt;
+                    slm_meta[2] = found_eq;
+                    slm_meta[3] = 0; // cand_cnt
+                    slm_meta[4] = 0; // gt_cnt (read-only after Collect-gt barrier!)
+                    slm_meta[5] = 0; // eq_cnt
+                    slm_meta[8] = 0; // tie_write_cnt (separate from slm_meta[4] to prevent race!)
+                }
+                sycl::group_barrier(group);
+
+                const std::uint32_t cutoff_bin = static_cast<std::uint32_t>(slm_meta[0]);
+                const int count_gt = slm_meta[1];
+                const int count_eq = slm_meta[2];
+                const int total_cand = count_gt + count_eq;
+
+                if (total_cand <= kSlmCap) {
+                    // Fast path: Pass 2 coalesced vec4 scan compacts <= 4096 candidates into SLM.
+                    for (int b = lid * 4; b < blocks; b += wg * 4) {
+                        if (b + 4 <= blocks) {
+                            sycl::vec<float, 4> vals;
+                            vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(sc + b));
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const std::uint32_t key = qsa_score_order_key(vals[j]);
+                                if ((key >> 20) >= cutoff_bin) {
+                                    const int idx = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[3]).fetch_add(1);
+                                    if (idx < kSlmCap) {
+                                        slm_u32[idx] = key;
+                                        slm_i32[idx] = b + j;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int j = 0; b + j < blocks; ++j) {
+                                const std::uint32_t key = qsa_score_order_key(sc[b + j]);
+                                if ((key >> 20) >= cutoff_bin) {
+                                    const int idx = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[3]).fetch_add(1);
+                                    if (idx < kSlmCap) {
+                                        slm_u32[idx] = key;
+                                        slm_i32[idx] = b + j;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sycl::group_barrier(group);
+
+                    const int M = sycl::min(slm_meta[3], kSlmCap);
+                    std::uint32_t prefix = cutoff_bin << 20;
+                    std::uint32_t mask = 0xFFF00000u;
+                    int rank = topk - count_gt;
+
+                    if (count_eq == rank) {
+                        for (int i = lid; i < 512; i += wg) {
+                            slm_out[i] = (i < M) ? slm_i32[i] : 0x7FFFFFFF;
+                        }
+                        sycl::group_barrier(group);
+                        slm_bitonic_sort_asc(slm_out, 512, lid, wg, group);
+                        for (int i = lid; i < topk; i += wg) out[i] = slm_out[i];
+                        return;
+                    }
+
+                    // Refine remaining 20 bits (5 passes x 4 bits) purely in SLM.
+                    for (int shift = 16; shift >= 0; shift -= 4) {
+                        if (lid < 16) slm_meta[16 + lid] = 0;
+                        sycl::group_barrier(group);
+                        for (int i = lid; i < M; i += wg) {
+                            const std::uint32_t key = slm_u32[i];
+                            if ((key & mask) == prefix) {
+                                const int bin = static_cast<int>((key >> shift) & 0xFu);
+                                sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                    sycl::memory_scope::work_group,
+                                    sycl::access::address_space::local_space>(slm_meta[16 + bin]).fetch_add(1);
+                            }
+                        }
+                        sycl::group_barrier(group);
+                        if (lid == 0) {
+                            int acc = 0;
+                            int digit = 0;
+                            for (int b = 15; b >= 0; --b) {
+                                const int c = slm_meta[16 + b];
+                                if (acc + c >= rank) { digit = b; break; }
+                                acc += c;
+                            }
+                            slm_meta[6] = digit;
+                            slm_meta[7] = acc;
+                        }
+                        sycl::group_barrier(group);
+                        prefix |= (static_cast<std::uint32_t>(slm_meta[6]) << shift);
+                        mask |= (0xFu << shift);
+                        rank -= slm_meta[7];
+                    }
+
+                    // Collect strictly greater IDs into slm_out and count exact-equal ties.
+                    for (int i = lid; i < 512; i += wg) slm_out[i] = 0x7FFFFFFF;
+                    sycl::group_barrier(group);
+                    for (int i = lid; i < M; i += wg) {
+                        const std::uint32_t key = slm_u32[i];
+                        if (key > prefix) {
+                            const int dst = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[4]).fetch_add(1);
+                            if (dst < 512) slm_out[dst] = slm_i32[i];
+                        } else if (key == prefix) {
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[5]).fetch_add(1);
+                        }
+                    }
+                    sycl::group_barrier(group);
+
+                    const int gt_total = sycl::min(slm_meta[4], topk);
+                    const int eq_total = slm_meta[5];
+                    const int ties_needed = topk - gt_total;
+                    if (ties_needed > 0) {
+                        if (eq_total <= ties_needed) {
+                            for (int i = lid; i < M; i += wg) {
+                                if (slm_u32[i] == prefix) {
+                                    const int dst = gt_total + sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[8]).fetch_add(1);
+                                    if (dst < 512) slm_out[dst] = slm_i32[i];
+                                }
+                            }
+                            sycl::group_barrier(group);
+                        } else {
+                            int P = 512;
+                            while (P < M && P < kSlmCap) P <<= 1;
+                            for (int i = lid; i < P; i += wg) {
+                                if (i >= M || slm_u32[i] != prefix) {
+                                    slm_i32[i] = 0x7FFFFFFF;
+                                }
+                            }
+                            sycl::group_barrier(group);
+                            slm_bitonic_sort_asc(slm_i32, P, lid, wg, group);
+                            for (int i = lid; i < ties_needed; i += wg) {
+                                slm_out[gt_total + i] = slm_i32[i];
+                            }
+                            sycl::group_barrier(group);
+                        }
+                    }
+                    slm_bitonic_sort_asc(slm_out, 512, lid, wg, group);
+                    for (int i = lid; i < topk; i += wg) out[i] = slm_out[i];
+                    return;
+                }
+
+                // Fallback path (>4096 candidates in cutoff 12-bit bin, e.g., all-equal scores).
+                std::uint32_t prefix = cutoff_bin << 20;
+                std::uint32_t mask = 0xFFF00000u;
+                int rank = topk - count_gt;
+                for (int shift = 16; shift >= 0; shift -= 4) {
+                    if (lid < 16) slm_meta[16 + lid] = 0;
+                    sycl::group_barrier(group);
+                    int local_bins[16] = {0};
+                    for (int b = lid * 4; b < blocks; b += wg * 4) {
+                        if (b + 4 <= blocks) {
+                            sycl::vec<float, 4> vals;
+                            vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(sc + b));
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const auto key = qsa_score_order_key(vals[j]);
+                                if ((key & mask) == prefix) ++local_bins[(key >> shift) & 0xFu];
+                            }
+                        } else {
+                            for (int j = 0; b + j < blocks; ++j) {
+                                const auto key = qsa_score_order_key(sc[b + j]);
+                                if ((key & mask) == prefix) ++local_bins[(key >> shift) & 0xFu];
+                            }
+                        }
+                    }
+                    for (int bin = 0; bin < 16; ++bin) {
+                        if (local_bins[bin] > 0) {
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[16 + bin]).fetch_add(local_bins[bin]);
+                        }
+                    }
+                    sycl::group_barrier(group);
+                    if (lid == 0) {
+                        int acc = 0;
+                        int digit = 0;
+                        for (int b = 15; b >= 0; --b) {
+                            const int c = slm_meta[16 + b];
+                            if (acc + c >= rank) { digit = b; break; }
+                            acc += c;
+                        }
+                        slm_meta[6] = digit;
+                        slm_meta[7] = acc;
+                    }
+                    sycl::group_barrier(group);
+                    prefix |= (static_cast<std::uint32_t>(slm_meta[6]) << shift);
+                    mask |= (0xFu << shift);
+                    rank -= slm_meta[7];
+                }
+
+                const int per = (blocks + wg - 1) / wg;
+                const int begin = lid * per, end = sycl::min(begin + per, blocks);
+                int greater = 0, equal = 0;
+                for (int b = begin; b < end; ++b) {
+                    const auto key = qsa_score_order_key(sc[b]);
+                    greater += (key > prefix);
+                    equal += (key == prefix);
+                }
+                slm_meta[64 + lid] = greater;
+                slm_i32[lid] = equal;
+                sycl::group_barrier(group);
+                if (lid == 0) {
+                    int eq_before = 0;
+                    int out_off = 0;
+                    for (int t = 0; t < wg; ++t) {
+                        const int cg = slm_meta[64 + t];
+                        const int ce = slm_i32[t];
+                        const int rem = rank - eq_before;
+                        const int tt = rem <= 0 ? 0 : (ce < rem ? ce : rem);
+                        slm_meta[64 + t] = out_off;
+                        slm_i32[t] = tt;
+                        eq_before += ce;
+                        out_off += cg + tt;
+                    }
+                }
+                sycl::group_barrier(group);
+                int offset = slm_meta[64 + lid];
+                int ties = slm_i32[lid];
+                for (int b = begin; b < end; ++b) {
+                    const auto key = qsa_score_order_key(sc[b]);
+                    if (key > prefix || (key == prefix && ties > 0)) {
+                        out[offset++] = b;
+                        if (key == prefix) --ties;
+                    }
+                }
+            });
+    });
+}
+
 template <int Bits, int LoadWidth = 1>
 void qsa_radix_select_blocks(Context& ctx, const float* scores, int* output,
     int queries, int score_stride, int start_pos, int topk, int ratio,
@@ -1575,6 +1938,9 @@ int qsa_select_topk_blocks(
         else if (selector == 3)
             qsa_radix_select_blocks<8>(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
                 1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
+        else if (block_topk <= 512)
+            qsa_radix_select_blocks_12bit_fast(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
+                1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
         else
             qsa_radix_select_blocks<8, 4>(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
                 1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
@@ -2542,7 +2908,344 @@ void qsa_compute_block_scores_compressed_batched(
     constexpr int kNumHeads = 4;
     constexpr float inv_sqrt_d = 0.08838834764831845f;
 
+    static const bool s_xmx_scores = aila::env::read_flag("AILA_QSA_XMX_BLOCK_SCORES", true);
     static const bool s_fast_scores = aila::env::read_flag("AILA_QSA_FAST_BLOCK_SCORES", true);
+    if (s_fast_scores && s_xmx_scores && query_count >= 4 && max_complete_blocks >= 64) {
+        // ESIMD XMX dpas<8, 8, float> kernel with b_tile-outer L2 reuse & 64B cache-line loads:
+        //   - kQTile=8  (query_count <= 8):  4x4=16 threads, 1 M-tile x 2 N-tiles, 8KB Q + 4KB K
+        //   - kQTile=32 (query_count > 8):   8x4=32 threads, 2 M-tiles x 2 N-tiles (4 accs),
+        //     streamed K_step=32 (8KB Q_step + 4KB K_step = 12KB SLM, 4 iters, 64B cache-line loads!)
+        auto launch_xmx_small = [&]() {
+            namespace esimd = sycl::ext::intel::esimd;
+            constexpr int kQTile = 8;
+            constexpr int kThreadsM = 4;
+            constexpr int kThreadsN = 4;
+            constexpr int kWg = 16;
+            constexpr int kBTile = 64;
+            constexpr int kQSlmBytes = 8 * kThreadsM * 128 * 2; // 8 KB
+            constexpr int kKSlmOff = kQSlmBytes;
+            constexpr int kSlmTotalBytes = kQSlmBytes + 2 * 8 * 128 * 2; // 12 KB
+
+            const int block_tiles = (max_complete_blocks + kBTile - 1) / kBTile;
+            const int query_tiles = (query_count + kQTile - 1) / kQTile;
+            const uint32_t* ck32_ptr = reinterpret_cast<const uint32_t*>(comp_k_ptr);
+            const float inv_d = inv_sqrt_d;
+            constexpr esimd::properties props_ck{
+                esimd::alignment<64>,
+                esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+            ctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(static_cast<size_t>(query_tiles) * block_tiles * kWg, kWg),
+                    [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                        esimd::slm_init<kSlmTotalBytes>();
+                        const int group = static_cast<int>(item.get_group(0));
+                        const int b_tile = group / query_tiles;
+                        const int q_tile = group - b_tile * query_tiles;
+                        const int tid = static_cast<int>(item.get_local_linear_id());
+                        const int tm = tid >> 2;
+                        const int tn = tid & 3;
+
+                        const int q_start = q_tile * kQTile;
+                        const int q_cnt = (query_count - q_start) < kQTile ? (query_count - q_start) : kQTile;
+                        const int b_tile_start = b_tile * kBTile;
+                        const int tile_max_vis = (start_pos + q_start + q_cnt) / compress_ratio;
+
+                        if (b_tile_start >= tile_max_vis) {
+                            const int b0 = b_tile_start + tn * 16;
+                            const int q0 = q_start + tm * 2;
+                            for (int dq = 0; dq < 2; ++dq) {
+                                const int q = q0 + dq;
+                                if (q >= query_count) continue;
+                                float* dst = scores_ptr + static_cast<size_t>(q) * max_complete_blocks + b0;
+                                if (b0 + 16 <= max_complete_blocks && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+                                    esimd::block_store<float, 16>(dst, esimd::simd<float, 16>(-1e30f));
+                                } else {
+                                    for (int u = 0; u < 16 && b0 + u < max_complete_blocks; ++u) dst[u] = -1e30f;
+                                }
+                            }
+                            return;
+                        }
+
+                        #pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            const int row_local = tid * 2 + r;
+                            const int q_local = row_local >> 2;
+                            const int m_tile = row_local >> 3;
+                            const int r_in_m = row_local & 7;
+                            const int q_abs = q_start + q_local;
+                            const bf16* q_src = q_ptr + static_cast<size_t>(q_abs) * 512u + (row_local & 3) * 128;
+                            #pragma unroll
+                            for (int ks = 0; ks < 8; ++ks) {
+                                esimd::simd<bf16, 16> qv(bf16(0.0f));
+                                if (q_abs < query_count) qv = esimd::block_load<bf16, 16>(q_src + ks * 16);
+                                esimd::slm_block_store<bf16, 16>(
+                                    static_cast<uint32_t>(((ks * kThreadsM + m_tile) * 128 + r_in_m * 16) * 2), qv);
+                            }
+                        }
+
+                        esimd::simd<float, 64> acc0(0.0f);
+                        esimd::simd<float, 64> acc1(0.0f);
+
+                        // 16 threads: pack 8 N-tiles x 2 sub_k = 16 tiles using 64B cache-line loads (2 threads per N-tile: tid<8 loads 64B!)
+                        const int pack_nt = tid & 7;
+                        const int pack_half = tid >> 3; // 0: blocks 0..3, 1: blocks 4..7 (each loads 4 rows x 64B = 4 full cache lines!)
+                        const int pack_b0 = b_tile_start + pack_nt * 8 + pack_half * 4;
+
+                        #pragma unroll
+                        for (int ki = 0; ki < 4; ++ki) {
+                            const int ks_base = ki * 2;
+                            const int kpair0 = ks_base * 8; // 16 uint32 = 64 bytes = 1 full cache line!
+                            esimd::simd<uint32_t, 64> b0_v(0u), b1_v(0u);
+                            // Load 4 rows x 16 dwords (64B each), split into ks_base+0 and ks_base+1
+                            if (pack_half == 0) {
+                                // Only need 8 threads? Better: tid 0..7 packs all 8 rows for BOTH sk=0 & sk=1 using 64B loads!
+                                #pragma unroll
+                                for (int n = 0; n < 8; ++n) {
+                                    const int bn = b_tile_start + pack_nt * 8 + n;
+                                    if (bn < max_complete_blocks) {
+                                        esimd::simd<uint32_t, 16> line = esimd::block_load<uint32_t, 16>(
+                                            ck32_ptr + static_cast<size_t>(bn) * 64u + kpair0, props_ck);
+                                        b0_v.template select<8, 8>(n) = line.template select<8, 1>(0);
+                                        b1_v.template select<8, 8>(n) = line.template select<8, 1>(8);
+                                    }
+                                }
+                                esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(kKSlmOff + (0 * 8 + pack_nt) * 256), b0_v);
+                                esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(kKSlmOff + (1 * 8 + pack_nt) * 256), b1_v);
+                            }
+                            esimd::barrier();
+
+                            #pragma unroll
+                            for (int sk = 0; sk < 2; ++sk) {
+                                const int ks = ks_base + sk;
+                                esimd::simd<bf16, 128> a_op = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>((ks * kThreadsM + tm) * 256));
+                                esimd::simd<bf16, 128> b_op0 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2) * 256));
+                                esimd::simd<bf16, 128> b_op1 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 1) * 256));
+                                acc0 = esimd::xmx::dpas<8, 8, float>(acc0, b_op0, a_op);
+                                acc1 = esimd::xmx::dpas<8, 8, float>(acc1, b_op1, a_op);
+                            }
+                            if (ki + 1 < 4) esimd::barrier();
+                        }
+
+                        const int b0 = b_tile_start + tn * 16;
+                        const int b1 = b0 + 8;
+                        auto relu8 = [](esimd::simd<float, 8> v) SYCL_ESIMD_FUNCTION {
+                            v.merge(0.0f, v < 0.0f);
+                            return v;
+                        };
+                        auto store_q = [&](int q_abs, int base_row_off) SYCL_ESIMD_FUNCTION {
+                            if (q_abs >= query_count) return;
+                            const int num_vis = (start_pos + q_abs + 1) / compress_ratio;
+                            esimd::simd<float, 8> s0 =
+                                (relu8(acc0.template select<8, 1>(base_row_off + 0).read()) +
+                                 relu8(acc0.template select<8, 1>(base_row_off + 8).read()) +
+                                 relu8(acc0.template select<8, 1>(base_row_off + 16).read()) +
+                                 relu8(acc0.template select<8, 1>(base_row_off + 24).read())) * inv_d;
+                            esimd::simd<float, 8> s1 =
+                                (relu8(acc1.template select<8, 1>(base_row_off + 0).read()) +
+                                 relu8(acc1.template select<8, 1>(base_row_off + 8).read()) +
+                                 relu8(acc1.template select<8, 1>(base_row_off + 16).read()) +
+                                 relu8(acc1.template select<8, 1>(base_row_off + 24).read())) * inv_d;
+                            esimd::simd<int, 8> idx0(b0, 1);
+                            esimd::simd<int, 8> idx1(b1, 1);
+                            s0.merge(-1e30f, idx0 >= num_vis);
+                            s1.merge(-1e30f, idx1 >= num_vis);
+                            float* row_dst = scores_ptr + static_cast<size_t>(q_abs) * max_complete_blocks;
+                            const bool dst_aligned16 = ((reinterpret_cast<uintptr_t>(row_dst) & 15u) == 0u);
+                            if (b0 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b0, s0);
+                            else for (int u = 0; u < 8 && b0 + u < max_complete_blocks; ++u) row_dst[b0 + u] = s0[u];
+                            if (b1 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b1, s1);
+                            else for (int u = 0; u < 8 && b1 + u < max_complete_blocks; ++u) row_dst[b1 + u] = s1[u];
+                        };
+                        store_q(q_start + tm * 2 + 0, 0);
+                        store_q(q_start + tm * 2 + 1, 32);
+                    });
+            });
+        };
+
+        auto launch_xmx_large = [&]() {
+            namespace esimd = sycl::ext::intel::esimd;
+            // 1 WG = 32 queries (128 rows of Q) x 64 blocks of K, 32 threads (8 M x 4 N).
+            // Each thread computes 2 M-tiles (4 queries) x 2 N-tiles (16 blocks) = 4 DPAS accumulators.
+            // K=128 stepped in 2 iterations of K_step=64 (4 DPAS ksteps per iter, only 2 barriers!).
+            // Q_step SLM: 128 rows x 64 bf16 = 16 KB; K_step SLM: 64 blocks x 64 bf16 = 8 KB; Total = 24 KB SLM!
+            // Loads use 64-byte full cache-line block_load<uint32_t, 16> with b_tile outer for L2 reuse across Q-tiles!
+            constexpr int kQTile = 32;
+            constexpr int kThreadsM = 8;
+            constexpr int kThreadsN = 4;
+            constexpr int kWg = 32;
+            constexpr int kBTile = 64;
+            constexpr int kQSlmBytes = 4 * 16 * 128 * 2; // 4 ksteps x 16 M-tiles x 128 bf16 = 16 KB
+            constexpr int kKSlmOff = kQSlmBytes;
+            constexpr int kSlmTotalBytes = kQSlmBytes + 4 * 8 * 128 * 2; // +8 KB = 24 KB
+
+            const int block_tiles = (max_complete_blocks + kBTile - 1) / kBTile;
+            const int query_tiles = (query_count + kQTile - 1) / kQTile;
+            const uint32_t* q32_ptr = reinterpret_cast<const uint32_t*>(q_ptr);
+            const uint32_t* ck32_ptr = reinterpret_cast<const uint32_t*>(comp_k_ptr);
+            const float inv_d = inv_sqrt_d;
+            constexpr esimd::properties props_ck{
+                esimd::alignment<64>,
+                esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+            ctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(static_cast<size_t>(query_tiles) * block_tiles * kWg, kWg),
+                    [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                        esimd::slm_init<kSlmTotalBytes>();
+                        const int group = static_cast<int>(item.get_group(0));
+                        // b_tile outer -> all query_tiles for the same b_tile hit L2 cache for compressed_k!
+                        const int b_tile = group / query_tiles;
+                        const int q_tile = group - b_tile * query_tiles;
+                        const int tid = static_cast<int>(item.get_local_linear_id());
+                        const int tm = tid >> 2; // 0..7 (owns M-tiles tm*2 and tm*2+1 -> 4 queries)
+                        const int tn = tid & 3;  // 0..3 (owns N-tiles tn*2 and tn*2+1 -> 16 blocks)
+
+                        const int q_start = q_tile * kQTile;
+                        const int q_cnt = (query_count - q_start) < kQTile ? (query_count - q_start) : kQTile;
+                        const int b_tile_start = b_tile * kBTile;
+                        const int tile_max_vis = (start_pos + q_start + q_cnt) / compress_ratio;
+
+                        if (b_tile_start >= tile_max_vis) {
+                            const int b0 = b_tile_start + tn * 16;
+                            const int q0 = q_start + tm * 4;
+                            for (int dq = 0; dq < 4; ++dq) {
+                                const int q = q0 + dq;
+                                if (q >= query_count) continue;
+                                float* dst = scores_ptr + static_cast<size_t>(q) * max_complete_blocks + b0;
+                                if (b0 + 16 <= max_complete_blocks && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+                                    esimd::block_store<float, 16>(dst, esimd::simd<float, 16>(-1e30f));
+                                } else {
+                                    for (int u = 0; u < 16 && b0 + u < max_complete_blocks; ++u) dst[u] = -1e30f;
+                                }
+                            }
+                            return;
+                        }
+
+                        esimd::simd<float, 64> acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+                        // For K-packing: 16 threads (tid 0..15) pack 8 N-tiles x 2 pairs of 64B cache lines!
+                        //Wait: even better, all 32 threads participate? 8 N-tiles x 2 (64B-chunks) = 16 pairs;
+                        // each of the 16 pairs has 8 blocks -> split 4 blocks per thread -> ALL 32 threads load 4x64B!
+                        const int k_nt = tid & 7;         // 0..7 (8 N-tiles)
+                        const int k_pair = (tid >> 3) & 1; // 0: sk 0..1 (dwords 0..15), 1: sk 2..3 (dwords 16..31)
+                        const int k_half = tid >> 4;       // 0 or 1 (only k_half==0 packs 8 rows -> 16 active loaders, 8x64B each, or all 32 load 16-dword K!)
+
+                        #pragma unroll
+                        for (int ki = 0; ki < 2; ++ki) {
+                            const int kpair_base = ki * 32; // 0 or 32 dwords (64 bf16)
+                            // 1. Load 128 Q rows x 64 bf16 (32 dwords = 128B per row): 4 rows per thread!
+                            #pragma unroll
+                            for (int r = 0; r < 4; ++r) {
+                                const int row_local = tid * 4 + r; // 0..127
+                                const int q_abs = q_start + (row_local >> 2);
+                                const int m_tile = row_local >> 3; // 0..15
+                                const int r_in_m = row_local & 7;
+                                esimd::simd<uint32_t, 32> qv(0u);
+                                if (q_abs < query_count) {
+                                    const uint32_t* q_src = q32_ptr + static_cast<size_t>(q_abs) * 256u +
+                                                            (row_local & 3) * 64 + kpair_base;
+                                    qv = esimd::block_load<uint32_t, 32>(q_src);
+                                }
+                                #pragma unroll
+                                for (int sk = 0; sk < 4; ++sk) {
+                                    const uint32_t off = static_cast<uint32_t>(
+                                        ((sk * 16 + m_tile) * 64 + r_in_m * 8) * 4);
+                                    esimd::slm_block_store<uint32_t, 8>(off, qv.template select<8, 1>(sk * 8).read());
+                                }
+                            }
+
+                            // 2. Load 64 K blocks x 64 bf16 using 64B full cache-line loads (16 threads x 8 blocks x 64B).
+                            if (k_half == 0) {
+                                const int kpair0 = kpair_base + k_pair * 16;
+                                esimd::simd<uint32_t, 64> b0_v(0u), b1_v(0u);
+                                #pragma unroll
+                                for (int n = 0; n < 8; ++n) {
+                                    const int bn = b_tile_start + k_nt * 8 + n;
+                                    if (bn < max_complete_blocks) {
+                                        esimd::simd<uint32_t, 16> line = esimd::block_load<uint32_t, 16>(
+                                            ck32_ptr + static_cast<size_t>(bn) * 64u + kpair0, props_ck);
+                                        b0_v.template select<8, 8>(n) = line.template select<8, 1>(0);
+                                        b1_v.template select<8, 8>(n) = line.template select<8, 1>(8);
+                                    }
+                                }
+                                esimd::slm_block_store<uint32_t, 64>(
+                                    static_cast<uint32_t>(kKSlmOff + ((k_pair * 2 + 0) * 8 + k_nt) * 256), b0_v);
+                                esimd::slm_block_store<uint32_t, 64>(
+                                    static_cast<uint32_t>(kKSlmOff + ((k_pair * 2 + 1) * 8 + k_nt) * 256), b1_v);
+                            }
+                            esimd::barrier();
+
+                            // 3. 4 ksteps x 4 DPAS = 16 back-to-back XMX DPAS instructions!
+                            #pragma unroll
+                            for (int sk = 0; sk < 4; ++sk) {
+                                esimd::simd<bf16, 128> a0 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>((sk * 16 + tm * 2 + 0) * 256));
+                                esimd::simd<bf16, 128> a1 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>((sk * 16 + tm * 2 + 1) * 256));
+                                esimd::simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 0) * 256));
+                                esimd::simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(
+                                    static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 1) * 256));
+                                acc00 = esimd::xmx::dpas<8, 8, float>(acc00, b0, a0);
+                                acc01 = esimd::xmx::dpas<8, 8, float>(acc01, b1, a0);
+                                acc10 = esimd::xmx::dpas<8, 8, float>(acc10, b0, a1);
+                                acc11 = esimd::xmx::dpas<8, 8, float>(acc11, b1, a1);
+                            }
+                            if (ki == 0) esimd::barrier();
+                        }
+
+                        const int b0 = b_tile_start + tn * 16;
+                        const int b1 = b0 + 8;
+                        auto relu8 = [](esimd::simd<float, 8> v) SYCL_ESIMD_FUNCTION {
+                            v.merge(0.0f, v < 0.0f);
+                            return v;
+                        };
+                        auto store_pair = [&](int q_abs, esimd::simd<float, 64>& a_lo,
+                                              esimd::simd<float, 64>& a_hi, int base_row_off) SYCL_ESIMD_FUNCTION {
+                            if (q_abs >= query_count) return;
+                            const int num_vis = (start_pos + q_abs + 1) / compress_ratio;
+                            esimd::simd<float, 8> s0 =
+                                (relu8(a_lo.template select<8, 1>(base_row_off + 0).read()) +
+                                 relu8(a_lo.template select<8, 1>(base_row_off + 8).read()) +
+                                 relu8(a_lo.template select<8, 1>(base_row_off + 16).read()) +
+                                 relu8(a_lo.template select<8, 1>(base_row_off + 24).read())) * inv_d;
+                            esimd::simd<float, 8> s1 =
+                                (relu8(a_hi.template select<8, 1>(base_row_off + 0).read()) +
+                                 relu8(a_hi.template select<8, 1>(base_row_off + 8).read()) +
+                                 relu8(a_hi.template select<8, 1>(base_row_off + 16).read()) +
+                                 relu8(a_hi.template select<8, 1>(base_row_off + 24).read())) * inv_d;
+                            esimd::simd<int, 8> idx0(b0, 1);
+                            esimd::simd<int, 8> idx1(b1, 1);
+                            s0.merge(-1e30f, idx0 >= num_vis);
+                            s1.merge(-1e30f, idx1 >= num_vis);
+                            float* row_dst = scores_ptr + static_cast<size_t>(q_abs) * max_complete_blocks;
+                            const bool dst_aligned16 = ((reinterpret_cast<uintptr_t>(row_dst) & 15u) == 0u);
+                            if (b0 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b0, s0);
+                            else for (int u = 0; u < 8 && b0 + u < max_complete_blocks; ++u) row_dst[b0 + u] = s0[u];
+                            if (b1 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b1, s1);
+                            else for (int u = 0; u < 8 && b1 + u < max_complete_blocks; ++u) row_dst[b1 + u] = s1[u];
+                        };
+                        store_pair(q_start + tm * 4 + 0, acc00, acc01, 0);
+                        store_pair(q_start + tm * 4 + 1, acc00, acc01, 32);
+                        store_pair(q_start + tm * 4 + 2, acc10, acc11, 0);
+                        store_pair(q_start + tm * 4 + 3, acc10, acc11, 32);
+                    });
+            });
+        };
+
+        if (query_count <= 16) {
+            launch_xmx_small();
+        } else {
+            launch_xmx_large();
+        }
+        return;
+    }
     if (s_fast_scores) {
         // 2D Tiled kernel: 16 queries x 8 blocks per 128-thread work-group (8 sub-groups of 16 lanes).
         // Each sub-group loads compressed_k[b] ONCE into 8 FP32 registers and reuses it across up to
@@ -2753,6 +3456,9 @@ void qsa_select_topk_blocks_batched(
                 start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
         else if (selector == 3)
             qsa_radix_select_blocks<8>(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,
+                start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
+        else if (block_topk <= 512)
+            qsa_radix_select_blocks_12bit_fast(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,
                 start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
         else
             qsa_radix_select_blocks<8, 4>(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,
