@@ -1,4 +1,5 @@
 #include "ipc/InferenceProtocol.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
 #include "simdjson.h"
 
@@ -34,6 +35,9 @@ constexpr std::pair<Method, std::string_view> MethodNames[] = {
     {Method::WorkerMemoryQuery, "worker.memory_query"},
     {Method::SessionVisionEncode, "session.vision_encode"},
     {Method::SessionVisionApply, "session.vision_apply"},
+    {Method::SessionExportState, "session.export_state"},
+    {Method::SessionImportState, "session.import_state"},
+    {Method::SessionReleaseTransfer, "session.release_transfer"},
 };
 constexpr std::pair<ObjectType, std::string_view> ObjectNames[] = {
     {ObjectType::Model, "model"}, {ObjectType::Session, "session"}, {ObjectType::Request, "request"},
@@ -658,6 +662,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("vision_chat_v1");
     capabilities.emplace_back("vision_images_16_v1");
     capabilities.emplace_back("qwen3_bf16_bf16_kv");
+    capabilities.emplace_back("session_state_transfer_v1");
     return capabilities;
 }
 std::string_view model_capability(std::string_view backend, std::string_view kvType) noexcept {
@@ -1091,6 +1096,27 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             json.U64("promptTokenCount", command.promptIds.size());
             json.String("promptEncoding", "i32le");
             break;
+        case Method::SessionExportState:
+            if (!SharedMemorySegment::IsValidKey(command.transferKey)) {
+                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key");
+            }
+            json.U64("sessionId", command.sessionId);
+            json.String("transferKey", command.transferKey);
+            break;
+        case Method::SessionImportState:
+            if (!SharedMemorySegment::IsValidKey(command.transferKey) || command.transferBytes == 0) {
+                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key or byte size");
+            }
+            json.U64("sessionId", command.sessionId);
+            json.String("transferKey", command.transferKey);
+            json.U64("transferBytes", command.transferBytes);
+            break;
+        case Method::SessionReleaseTransfer:
+            if (!SharedMemorySegment::IsValidKey(command.transferKey)) {
+                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key");
+            }
+            json.String("transferKey", command.transferKey);
+            break;
         case Method::RequestSubmit: {
             if (command.stopTokenIds.size() > limits.maxStopTokenIds ||
                 !encode_token_ids(command.promptIds, candidate.attachment, error, limits)) {
@@ -1246,6 +1272,30 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
             if (!decode_token_ids(frame.attachment, tokenCount, parsed.promptIds, error, limits)) return false;
             break;
         }
+        case Method::SessionExportState:
+            if (!Fields(object, {"epoch", "sessionId", "transferKey"}, {}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code) ||
+                !Text(object, "transferKey", parsed.transferKey, 128, error, code)) return false;
+            if (!SharedMemorySegment::IsValidKey(parsed.transferKey)) {
+                return Fail(error, code, "Invalid state transfer key");
+            }
+            break;
+        case Method::SessionImportState:
+            if (!Fields(object, {"epoch", "sessionId", "transferKey", "transferBytes"}, {}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code) ||
+                !Text(object, "transferKey", parsed.transferKey, 128, error, code) ||
+                !Unsigned(object, "transferBytes", parsed.transferBytes, error, code)) return false;
+            if (!SharedMemorySegment::IsValidKey(parsed.transferKey) || parsed.transferBytes == 0) {
+                return Fail(error, code, "Invalid state transfer key or byte size");
+            }
+            break;
+        case Method::SessionReleaseTransfer:
+            if (!Fields(object, {"epoch", "transferKey"}, {}, error, code) ||
+                !Text(object, "transferKey", parsed.transferKey, 128, error, code)) return false;
+            if (!SharedMemorySegment::IsValidKey(parsed.transferKey)) {
+                return Fail(error, code, "Invalid state transfer key");
+            }
+            break;
         case Method::RequestSubmit: {
             uint64_t tokenCount = 0;
             std::string encoding;
@@ -1675,6 +1725,7 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             case Method::SessionReset:
             case Method::SessionTruncate:
             case Method::SessionVisionApply:
+            case Method::SessionImportState:
                 json.U64("sessionId", response.session.sessionId);
                 json.U64("modelId", response.session.modelId);
                 json.U64("capacity", response.session.capacity);
@@ -1682,6 +1733,26 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 if (response.method != Method::SessionCreate) json.Bool("busy", response.session.busy);
                 if (response.session.contextLength) json.U64("contextLength", *response.session.contextLength);
                 else json.Null("contextLength");
+                break;
+            case Method::SessionExportState: {
+                if (!PositiveId(response.stateTransfer.session.sessionId) ||
+                    !PositiveId(response.stateTransfer.session.modelId) ||
+                    !SharedMemorySegment::IsValidKey(response.stateTransfer.transferKey) ||
+                    response.stateTransfer.transferBytes == 0) {
+                    return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer export response");
+                }
+                json.U64("sessionId", response.stateTransfer.session.sessionId);
+                json.U64("modelId", response.stateTransfer.session.modelId);
+                json.U64("capacity", response.stateTransfer.session.capacity);
+                json.U64("cacheBytes", response.stateTransfer.session.cacheBytes);
+                json.Bool("busy", response.stateTransfer.session.busy);
+                if (response.stateTransfer.session.contextLength) json.U64("contextLength", *response.stateTransfer.session.contextLength);
+                else json.Null("contextLength");
+                json.String("transferKey", response.stateTransfer.transferKey);
+                json.U64("transferBytes", response.stateTransfer.transferBytes);
+                break;
+            }
+            case Method::SessionReleaseTransfer:
                 break;
             case Method::SessionVisionEncode: {
                 if (!PositiveId(response.vision.sessionId) ||
@@ -1844,7 +1915,8 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
             case Method::SessionQuery:
             case Method::SessionReset:
             case Method::SessionTruncate:
-            case Method::SessionVisionApply: {
+            case Method::SessionVisionApply:
+            case Method::SessionImportState: {
                 if (parsed.method == Method::SessionCreate) {
                     if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "contextLength"}, {}, error, code)) return false;
                 } else if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "busy", "contextLength"}, {}, error, code) ||
@@ -1864,11 +1936,35 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                     return Fail(error, code, "New, reset, or vision-applied sessions must have zero context length");
                 }
                 if ((parsed.method == Method::SessionReset || parsed.method == Method::SessionTruncate ||
-                     parsed.method == Method::SessionVisionApply) &&
+                     parsed.method == Method::SessionVisionApply || parsed.method == Method::SessionImportState) &&
                     (parsed.session.busy || !parsed.session.contextLength))
                     return Fail(error, code, "A completed context operation requires an idle Session and actual context length");
                 break;
             }
+            case Method::SessionExportState: {
+                if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "busy", "contextLength", "transferKey", "transferBytes"}, {}, error, code) ||
+                    !Boolean(object, "busy", parsed.stateTransfer.session.busy, error, code) ||
+                    !Id(object, "sessionId", parsed.stateTransfer.session.sessionId, error, code) ||
+                    !Id(object, "modelId", parsed.stateTransfer.session.modelId, error, code) ||
+                    !Unsigned(object, "capacity", parsed.stateTransfer.session.capacity, error, code) ||
+                    !Unsigned(object, "cacheBytes", parsed.stateTransfer.session.cacheBytes, error, code) ||
+                    !Text(object, "transferKey", parsed.stateTransfer.transferKey, 128, error, code) ||
+                    !Unsigned(object, "transferBytes", parsed.stateTransfer.transferBytes, error, code)) return false;
+                if (parsed.stateTransfer.session.capacity == 0 ||
+                    parsed.stateTransfer.session.capacity > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                    parsed.stateTransfer.session.cacheBytes == 0 ||
+                    !ReadContextLength(object, parsed.stateTransfer.session, error) ||
+                    parsed.stateTransfer.session.busy || !parsed.stateTransfer.session.contextLength ||
+                    !SharedMemorySegment::IsValidKey(parsed.stateTransfer.transferKey) ||
+                    parsed.stateTransfer.transferBytes == 0) {
+                    if (error.message.empty()) Fail(error, code, "Invalid state transfer export response");
+                    return false;
+                }
+                break;
+            }
+            case Method::SessionReleaseTransfer:
+                if (!Fields(object, {"epoch"}, {}, error, code)) return false;
+                break;
             case Method::SessionVisionEncode: {
                 uint32_t imageTokenId = 0;
                 if (!Fields(object, {"epoch", "sessionId", "imageTokenId", "segments"}, {}, error, code) ||

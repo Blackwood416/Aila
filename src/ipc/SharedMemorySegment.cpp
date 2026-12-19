@@ -1,0 +1,271 @@
+#include "ipc/SharedMemorySegment.hpp"
+
+#include <cctype>
+#include <cstdint>
+#include <stdexcept>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace aila::ipc {
+
+namespace {
+
+constexpr size_t kMaxShmKeyLen = 96;
+
+#ifdef _WIN32
+std::wstring Win32MappingName(std::string_view key) {
+    std::wstring name = L"Local\\";
+    name.reserve(name.size() + key.size());
+    for (unsigned char ch : key) {
+        name.push_back(static_cast<wchar_t>(ch));
+    }
+    return name;
+}
+
+std::string FormatWin32Error(const char* op, std::string_view key, DWORD err) {
+    return std::string("SharedMemorySegment::") + op + "(" + std::string(key) +
+           ") failed with Win32 error " + std::to_string(static_cast<unsigned long>(err));
+}
+#else
+std::string PosixShmName(std::string_view key) {
+    std::string name;
+    name.reserve(key.size() + 1);
+    name.push_back('/');
+    name.append(key.data(), key.size());
+    return name;
+}
+
+std::string FormatErrnoError(const char* op, std::string_view key, int err) {
+    return std::string("SharedMemorySegment::") + op + "(" + std::string(key) +
+           ") failed: " + std::strerror(err);
+}
+#endif
+
+} // namespace
+
+bool SharedMemorySegment::IsValidKey(std::string_view key) noexcept {
+    if (key.empty() || key.size() > kMaxShmKeyLen) return false;
+    for (unsigned char ch : key) {
+        const bool ok = std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.';
+        if (!ok) return false;
+    }
+    if (key == "." || key == "..") return false;
+    return true;
+}
+
+SharedMemorySegment::~SharedMemorySegment() {
+    Close();
+}
+
+SharedMemorySegment::SharedMemorySegment(SharedMemorySegment&& other) noexcept
+    : key_(std::move(other.key_)),
+      size_(other.size_),
+      data_(other.data_),
+#ifdef _WIN32
+      handle_(other.handle_),
+#else
+      fd_(other.fd_),
+#endif
+      owner_(other.owner_),
+      valid_(other.valid_) {
+    other.size_ = 0;
+    other.data_ = nullptr;
+#ifdef _WIN32
+    other.handle_ = nullptr;
+#else
+    other.fd_ = -1;
+#endif
+    other.owner_ = false;
+    other.valid_ = false;
+}
+
+SharedMemorySegment& SharedMemorySegment::operator=(SharedMemorySegment&& other) noexcept {
+    if (this == &other) return *this;
+    Close();
+    key_ = std::move(other.key_);
+    size_ = other.size_;
+    data_ = other.data_;
+#ifdef _WIN32
+    handle_ = other.handle_;
+    other.handle_ = nullptr;
+#else
+    fd_ = other.fd_;
+    other.fd_ = -1;
+#endif
+    owner_ = other.owner_;
+    valid_ = other.valid_;
+    other.size_ = 0;
+    other.data_ = nullptr;
+    other.owner_ = false;
+    other.valid_ = false;
+    return *this;
+}
+
+void SharedMemorySegment::Unmap() noexcept {
+    if (!data_) return;
+#ifdef _WIN32
+    ::UnmapViewOfFile(data_);
+#else
+    ::munmap(data_, size_);
+#endif
+    data_ = nullptr;
+}
+
+void SharedMemorySegment::Close() noexcept {
+    Unmap();
+#ifdef _WIN32
+    if (handle_) {
+        ::CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+#else
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+    if (owner_ && !key_.empty()) {
+        const std::string posixName = PosixShmName(key_);
+        ::shm_unlink(posixName.c_str());
+    }
+#endif
+    owner_ = false;
+    valid_ = false;
+    size_ = 0;
+    key_.clear();
+}
+
+SharedMemorySegment SharedMemorySegment::Create(std::string key, size_t byteSize) {
+    if (!IsValidKey(key)) {
+        throw std::invalid_argument("Invalid shared memory key: " + key);
+    }
+    if (byteSize == 0) {
+        throw std::invalid_argument("Shared memory size must be positive");
+    }
+
+    SharedMemorySegment seg;
+    seg.key_ = std::move(key);
+    seg.size_ = byteSize;
+    seg.owner_ = true;
+
+#ifdef _WIN32
+    const uint64_t sz = static_cast<uint64_t>(byteSize);
+    const DWORD hi = static_cast<DWORD>(sz >> 32u);
+    const DWORD lo = static_cast<DWORD>(sz & 0xFFFFFFFFull);
+    const std::wstring wname = Win32MappingName(seg.key_);
+    HANDLE h = ::CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, wname.c_str());
+    const DWORD lastErr = ::GetLastError();
+    if (!h) {
+        throw std::runtime_error(FormatWin32Error("CreateFileMappingW", seg.key_, lastErr));
+    }
+    if (lastErr == ERROR_ALREADY_EXISTS) {
+        ::CloseHandle(h);
+        throw std::runtime_error("SharedMemorySegment::Create: key already exists: " + seg.key_);
+    }
+    seg.handle_ = h;
+    seg.valid_ = true;
+    void* ptr = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, byteSize);
+    if (!ptr) {
+        const DWORD mapErr = ::GetLastError();
+        seg.Close();
+        throw std::runtime_error(FormatWin32Error("MapViewOfFile", seg.key_, mapErr));
+    }
+    seg.data_ = ptr;
+#else
+    const std::string posixName = PosixShmName(seg.key_);
+    int fd = ::shm_open(posixName.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        throw std::runtime_error(FormatErrnoError("shm_open", seg.key_, errno));
+    }
+    seg.fd_ = fd;
+    seg.valid_ = true;
+    if (::ftruncate(fd, static_cast<off_t>(byteSize)) != 0) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("ftruncate", seg.key_, err));
+    }
+    void* ptr = ::mmap(nullptr, byteSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("mmap", seg.key_, err));
+    }
+    seg.data_ = ptr;
+#endif
+    return seg;
+}
+
+SharedMemorySegment SharedMemorySegment::OpenReadOnly(std::string key, size_t byteSize) {
+    if (!IsValidKey(key)) {
+        throw std::invalid_argument("Invalid shared memory key: " + key);
+    }
+    if (byteSize == 0) {
+        throw std::invalid_argument("Shared memory size must be positive");
+    }
+
+    SharedMemorySegment seg;
+    seg.key_ = std::move(key);
+    seg.size_ = byteSize;
+    seg.owner_ = false;
+
+#ifdef _WIN32
+    const std::wstring wname = Win32MappingName(seg.key_);
+    HANDLE h = ::OpenFileMappingW(FILE_MAP_READ, FALSE, wname.c_str());
+    if (!h) {
+        throw std::runtime_error(FormatWin32Error("OpenFileMappingW", seg.key_, ::GetLastError()));
+    }
+    seg.handle_ = h;
+    seg.valid_ = true;
+    void* ptr = ::MapViewOfFile(h, FILE_MAP_READ, 0, 0, byteSize);
+    if (!ptr) {
+        const DWORD mapErr = ::GetLastError();
+        seg.Close();
+        throw std::runtime_error(FormatWin32Error("MapViewOfFile", seg.key_, mapErr));
+    }
+    seg.data_ = ptr;
+#else
+    const std::string posixName = PosixShmName(seg.key_);
+    int fd = ::shm_open(posixName.c_str(), O_RDONLY, 0);
+    if (fd < 0) {
+        throw std::runtime_error(FormatErrnoError("shm_open", seg.key_, errno));
+    }
+    seg.fd_ = fd;
+    seg.valid_ = true;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("fstat", seg.key_, err));
+    }
+    if (st.st_size < 0 || static_cast<size_t>(st.st_size) < byteSize) {
+        seg.Close();
+        throw std::runtime_error("SharedMemorySegment::OpenReadOnly: segment smaller than expected");
+    }
+    void* ptr = ::mmap(nullptr, byteSize, PROT_READ, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("mmap", seg.key_, err));
+    }
+    seg.data_ = ptr;
+#endif
+    return seg;
+}
+
+} // namespace aila::ipc

@@ -44,6 +44,9 @@ struct RestartRequiredConfig {
     std::string kvType = "auto";
     std::string llmDeviceSelector;
     std::string dpDevices;
+    std::string pdPrefillDevices;
+    std::string pdDecodeDevices;
+    uint32_t pdMinPrefillTokens = 256;
     std::string mediaDeviceSelector;
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
@@ -98,6 +101,9 @@ struct ConfigPresence {
     bool kvType = false;
     bool llmDeviceSelector = false;
     bool dpDevices = false;
+    bool pdPrefillDevices = false;
+    bool pdDecodeDevices = false;
+    bool pdMinPrefillTokens = false;
     bool mediaDeviceSelector = false;
     bool processPriority = false;
     bool host = false;

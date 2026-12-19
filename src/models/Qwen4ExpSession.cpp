@@ -926,6 +926,631 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
                   session.currentLength_, alloc_mb, after_bytes / (1024.0 * 1024.0));
 }
 
+
+namespace {
+
+struct PdTransferHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t flags;
+    int32_t num_layers;
+    int32_t current_length;
+    int32_t kv_is_int8;
+    int32_t linear_value_heads;
+    int32_t linear_conv_channels;
+    int32_t full_kv_heads;
+    int32_t full_head_dim;
+    int32_t indexer_dim;
+    int32_t ple_conv_state_len;
+    int32_t ple_conv_channels;
+    uint64_t payload_bytes;
+    uint64_t reserved[4];
+};
+static_assert(sizeof(PdTransferHeader) == 96, "PdTransferHeader layout must stay stable");
+
+struct PdPleHeader {
+    int32_t prev_tokens[2];
+    int32_t conv_head;
+    int32_t has_conv_state;
+};
+
+struct PdLayerLinearHeader {
+    int32_t layer_index;
+    int32_t linear_conv_head;
+    uint64_t linear_state_floats;
+    uint64_t linear_conv_floats;
+};
+
+struct PdLayerFullHeader {
+    int32_t layer_index;
+    int32_t num_compressed_blocks;
+    int32_t indexer_k_is_tail_only;
+    int32_t indexer_k_rows;
+    int32_t valid_tokens;
+    int32_t kv_is_int8;
+};
+
+constexpr char kPdMagic[8] = {'A', 'I', 'L', 'A', 'Q', '4', 'E', '1'};
+constexpr uint32_t kPdVersion = 1;
+
+size_t CheckedAdd(size_t a, size_t b) {
+    if (b > (std::numeric_limits<size_t>::max)() - a) {
+        throw std::overflow_error("PD state transfer byte size overflow");
+    }
+    return a + b;
+}
+
+class BinaryWriter {
+public:
+    BinaryWriter(void* base, size_t cap) : base_(static_cast<uint8_t*>(base)), cap_(cap) {}
+    void Write(const void* src, size_t n) {
+        if (n == 0) return;
+        if (n > cap_ - pos_) throw std::runtime_error("PD state export buffer overflow");
+        std::memcpy(base_ + pos_, src, n);
+        pos_ += n;
+    }
+    template <typename T>
+    void WritePod(const T& v) { Write(&v, sizeof(T)); }
+    uint8_t* Reserve(size_t n) {
+        if (n > cap_ - pos_) throw std::runtime_error("PD state export buffer overflow");
+        uint8_t* p = base_ + pos_;
+        pos_ += n;
+        return p;
+    }
+    size_t Pos() const noexcept { return pos_; }
+private:
+    uint8_t* base_ = nullptr;
+    size_t cap_ = 0;
+    size_t pos_ = 0;
+};
+
+class BinaryReader {
+public:
+    BinaryReader(const void* base, size_t size) : base_(static_cast<const uint8_t*>(base)), size_(size) {}
+    void Read(void* dst, size_t n) {
+        if (n == 0) return;
+        if (n > size_ - pos_) throw std::runtime_error("PD state import truncated payload");
+        std::memcpy(dst, base_ + pos_, n);
+        pos_ += n;
+    }
+    template <typename T>
+    void ReadPod(T& v) { Read(&v, sizeof(T)); }
+    const uint8_t* Consume(size_t n) {
+        if (n > size_ - pos_) throw std::runtime_error("PD state import truncated payload");
+        const uint8_t* p = base_ + pos_;
+        pos_ += n;
+        return p;
+    }
+    size_t Pos() const noexcept { return pos_; }
+private:
+    const uint8_t* base_ = nullptr;
+    size_t size_ = 0;
+    size_t pos_ = 0;
+};
+
+} // namespace
+
+size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) const {
+    ValidateSession(session);
+    if (is_pipeline_stage()) {
+        throw std::runtime_error("PD state transfer is not supported on pipeline-parallel sessions");
+    }
+    if (session.HasVisionOrMrope()) {
+        throw std::runtime_error("PD state transfer is not supported on vision/MRoPE sessions");
+    }
+    const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
+    size_t total = sizeof(PdTransferHeader);
+    if (valid_toks == 0) return total;
+
+    total = CheckedAdd(total, sizeof(PdPleHeader));
+    const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
+                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+    total = CheckedAdd(total, pleFloats * sizeof(float));
+
+    const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
+    const size_t row_bytes = 256u * elem_bytes;
+
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const auto& cache = session.layerCaches_[i];
+        if (layers_[i].is_linear) {
+            total = CheckedAdd(total, sizeof(PdLayerLinearHeader));
+            const size_t stateFloats = static_cast<size_t>(session.linear_value_heads_) * 128u * 128u;
+            const size_t convFloats = 3u * static_cast<size_t>(session.linear_conv_channels_);
+            total = CheckedAdd(total, stateFloats * sizeof(float));
+            total = CheckedAdd(total, convFloats * sizeof(float));
+        } else {
+            total = CheckedAdd(total, sizeof(PdLayerFullHeader));
+            const int compBlocks = std::max(0, cache.num_compressed_blocks);
+            total = CheckedAdd(total, static_cast<size_t>(compBlocks) * 128u * sizeof(sycl::ext::oneapi::bfloat16));
+            const int idxRows = cache.indexer_k_tail_only ? (valid_toks % 4) : valid_toks;
+            total = CheckedAdd(total, static_cast<size_t>(idxRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16));
+            // K + V: each [2, valid_toks, 256]
+            total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * row_bytes);
+            if (session.kv_host_int8_) {
+                // K_scale + V_scale: each [2, valid_toks] f32
+                total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * sizeof(float));
+            }
+        }
+    }
+    return total;
+}
+
+size_t Qwen4ExpBnb4Backend::ExportSessionState(
+    Context& ctx, Session& session, void* dst, size_t capacity) {
+    ValidateSession(session);
+    if (is_pipeline_stage()) {
+        throw std::runtime_error("PD state transfer is not supported on pipeline-parallel sessions");
+    }
+    if (session.HasVisionOrMrope()) {
+        throw std::runtime_error("PD state transfer is not supported on vision/MRoPE sessions");
+    }
+    if (session.gpu_suspended_) {
+        ResumeSession(ctx, session);
+    }
+    if (!dst) {
+        throw std::invalid_argument("PD state export destination buffer is null");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ctx.synchronize();
+    SynchronizeGdnDeviceHeadsToHost(ctx, session);
+
+    const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
+    const size_t required = EstimateStateTransferBytes(session);
+    if (capacity < required) {
+        throw std::runtime_error("PD state export buffer smaller than required bytes");
+    }
+
+    PdTransferHeader hdr{};
+    std::memcpy(hdr.magic, kPdMagic, sizeof(kPdMagic));
+    hdr.version = kPdVersion;
+    hdr.flags = 0;
+    hdr.num_layers = static_cast<int32_t>(layers_.size());
+    hdr.current_length = valid_toks;
+    hdr.kv_is_int8 = session.kv_host_int8_ ? 1 : 0;
+    hdr.linear_value_heads = session.linear_value_heads_;
+    hdr.linear_conv_channels = session.linear_conv_channels_;
+    hdr.full_kv_heads = 2;
+    hdr.full_head_dim = 256;
+    hdr.indexer_dim = 128;
+    hdr.ple_conv_state_len = Qwen4ExpPleState::CONV_STATE_LEN;
+    hdr.ple_conv_channels = Qwen4ExpPleState::CONV_CHANNELS;
+    hdr.payload_bytes = static_cast<uint64_t>(required);
+
+    BinaryWriter writer(dst, capacity);
+    writer.WritePod(hdr);
+    if (valid_toks == 0) {
+        return writer.Pos();
+    }
+
+    // Batch async D2H of all dirty GDN recurrent states before copying to shm.
+    sycl::event last_d2h{};
+    bool have_d2h = false;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if (!layers_[i].is_linear) continue;
+        auto& cache = session.layerCaches_[i];
+        if (cache.device_state_dirty) {
+            if (!cache.host_linear_state.empty() && cache.linear_state.valid()) {
+                last_d2h = ctx.memcpy_d2h_async(
+                    cache.host_linear_state.data(),
+                    cache.linear_state.data(),
+                    cache.host_linear_state.size() * sizeof(float));
+                have_d2h = true;
+            }
+            if (!cache.host_linear_conv_state.empty() && cache.linear_conv_state.valid()) {
+                last_d2h = ctx.memcpy_d2h_async(
+                    cache.host_linear_conv_state.data(),
+                    cache.linear_conv_state.data(),
+                    cache.host_linear_conv_state.size() * sizeof(float));
+                have_d2h = true;
+            }
+        }
+    }
+
+    Qwen4ExpPleSnapshot pleSnap;
+    ple_.capture_snapshot(ctx, session.ple_state_, pleSnap);
+    if (have_d2h) last_d2h.wait_and_throw();
+
+    const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
+                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+    PdPleHeader pleHdr{};
+    pleHdr.prev_tokens[0] = pleSnap.prev_tokens[0];
+    pleHdr.prev_tokens[1] = pleSnap.prev_tokens[1];
+    pleHdr.conv_head = pleSnap.conv_head;
+    pleHdr.has_conv_state = (pleSnap.conv_state.size() == pleFloats) ? 1 : 0;
+    writer.WritePod(pleHdr);
+    if (pleHdr.has_conv_state) {
+        writer.Write(pleSnap.conv_state.data(), pleFloats * sizeof(float));
+    } else {
+        uint8_t* zeros = writer.Reserve(pleFloats * sizeof(float));
+        std::memset(zeros, 0, pleFloats * sizeof(float));
+    }
+
+    const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
+    const size_t row_bytes = 256u * elem_bytes;
+    bool anyKvStream = false;
+
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        auto& cache = session.layerCaches_[i];
+        if (layers_[i].is_linear) {
+            cache.device_state_dirty = false;
+            PdLayerLinearHeader lhdr{};
+            lhdr.layer_index = static_cast<int32_t>(i);
+            lhdr.linear_conv_head = cache.linear_conv_head;
+            lhdr.linear_state_floats = static_cast<uint64_t>(cache.host_linear_state.size());
+            lhdr.linear_conv_floats = static_cast<uint64_t>(cache.host_linear_conv_state.size());
+            writer.WritePod(lhdr);
+            writer.Write(cache.host_linear_state.data(), cache.host_linear_state.size() * sizeof(float));
+            writer.Write(cache.host_linear_conv_state.data(), cache.host_linear_conv_state.size() * sizeof(float));
+        } else {
+            const int compBlocks = std::max(0, cache.num_compressed_blocks);
+            const int idxRows = cache.indexer_k_tail_only ? (valid_toks % 4) : valid_toks;
+            PdLayerFullHeader fhdr{};
+            fhdr.layer_index = static_cast<int32_t>(i);
+            fhdr.num_compressed_blocks = compBlocks;
+            fhdr.indexer_k_is_tail_only = cache.indexer_k_tail_only ? 1 : 0;
+            fhdr.indexer_k_rows = idxRows;
+            fhdr.valid_tokens = valid_toks;
+            fhdr.kv_is_int8 = session.kv_host_int8_ ? 1 : 0;
+            writer.WritePod(fhdr);
+
+            if (compBlocks > 0) {
+                const size_t bytes = static_cast<size_t>(compBlocks) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                uint8_t* out = writer.Reserve(bytes);
+                ctx.memcpy_d2h(out, cache.indexer_compressed_k.data(), bytes);
+            }
+            if (idxRows > 0) {
+                const size_t bytes = static_cast<size_t>(idxRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                uint8_t* out = writer.Reserve(bytes);
+                ctx.memcpy_d2h(out, cache.indexer_k.data(), bytes);
+            }
+
+            const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+            uint8_t* kOut = writer.Reserve(2u * kvHeadBytes);
+            uint8_t* vOut = writer.Reserve(2u * kvHeadBytes);
+            uint8_t* ksOut = session.kv_host_int8_
+                ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                : nullptr;
+            uint8_t* vsOut = session.kv_host_int8_
+                ? writer.Reserve(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                : nullptr;
+
+            if (cache.kv_stream_enabled) {
+                anyKvStream = true;
+                const int seg_tokens = cache.kv_host_segment_tokens;
+                int copied = 0;
+                for (size_t s = 0; s < cache.host_k_segs.size() && copied < valid_toks; ++s) {
+                    const int seg_rows = static_cast<int>(cache.host_k_segs[s].shape(1));
+                    const int take = std::min(seg_rows, valid_toks - copied);
+                    const size_t segHeadStride = static_cast<size_t>(seg_rows) * row_bytes;
+                    const size_t copyBytes = static_cast<size_t>(take) * row_bytes;
+                    const auto* kBase = static_cast<const uint8_t*>(cache.host_k_segs[s].data());
+                    const auto* vBase = static_cast<const uint8_t*>(cache.host_v_segs[s].data());
+                    for (int h = 0; h < 2; ++h) {
+                        std::memcpy(kOut + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes,
+                                    kBase + size_t(h) * segHeadStride, copyBytes);
+                        std::memcpy(vOut + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes,
+                                    vBase + size_t(h) * segHeadStride, copyBytes);
+                    }
+                    if (session.kv_host_int8_) {
+                        const auto* ksBase = cache.host_k_scale_segs[s].data_as<float>();
+                        const auto* vsBase = cache.host_v_scale_segs[s].data_as<float>();
+                        const size_t scaleCopyBytes = static_cast<size_t>(take) * sizeof(float);
+                        for (int h = 0; h < 2; ++h) {
+                            std::memcpy(ksOut + (size_t(h) * size_t(valid_toks) + size_t(copied)) * sizeof(float),
+                                        ksBase + size_t(h) * size_t(seg_rows), scaleCopyBytes);
+                            std::memcpy(vsOut + (size_t(h) * size_t(valid_toks) + size_t(copied)) * sizeof(float),
+                                        vsBase + size_t(h) * size_t(seg_rows), scaleCopyBytes);
+                        }
+                    }
+                    copied += take;
+                    (void)seg_tokens;
+                }
+                if (copied != valid_toks) {
+                    throw std::runtime_error("PD state export: host KV segments shorter than valid_toks");
+                }
+            } else {
+                const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+                for (int h = 0; h < 2; ++h) {
+                    ctx.memcpy_d2h(kOut + size_t(h) * kvHeadBytes,
+                                   static_cast<const uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                                   kvHeadBytes);
+                    ctx.memcpy_d2h(vOut + size_t(h) * kvHeadBytes,
+                                   static_cast<const uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                                   kvHeadBytes);
+                }
+                if (session.kv_host_int8_) {
+                    const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
+                    for (int h = 0; h < 2; ++h) {
+                        ctx.memcpy_d2h(ksOut + size_t(h) * scaleBytes,
+                                       cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                       scaleBytes);
+                        ctx.memcpy_d2h(vsOut + size_t(h) * scaleBytes,
+                                       cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                       scaleBytes);
+                    }
+                }
+            }
+        }
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double mb = static_cast<double>(writer.Pos()) / (1024.0 * 1024.0);
+    const double gbps = (ms > 0.001) ? (mb / 1024.0) / (ms / 1000.0) : 0.0;
+    AILA_LOG_INFO("[Q4E PDTransfer] export id=%llu len=%d mb=%.2f ms=%.2f bw=%.2fGB/s kv_stream=%d",
+                  static_cast<unsigned long long>(session.session_instance_id_),
+                  valid_toks, mb, ms, gbps, anyKvStream ? 1 : 0);
+    return writer.Pos();
+}
+
+void Qwen4ExpBnb4Backend::ImportSessionState(
+    Context& ctx, Session& session, const void* src, size_t size) {
+    ValidateSession(session);
+    if (is_pipeline_stage()) {
+        throw std::runtime_error("PD state transfer is not supported on pipeline-parallel sessions");
+    }
+    if (!src || size < sizeof(PdTransferHeader)) {
+        throw std::invalid_argument("PD state import buffer is invalid or too small");
+    }
+    if (session.gpu_suspended_) {
+        ResumeSession(ctx, session);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    BinaryReader reader(src, size);
+    PdTransferHeader hdr{};
+    reader.ReadPod(hdr);
+    if (std::memcmp(hdr.magic, kPdMagic, sizeof(kPdMagic)) != 0 || hdr.version != kPdVersion) {
+        throw std::runtime_error("PD state import header magic/version mismatch");
+    }
+    if (hdr.num_layers != static_cast<int32_t>(layers_.size()) ||
+        hdr.linear_value_heads != session.linear_value_heads_ ||
+        hdr.linear_conv_channels != session.linear_conv_channels_ ||
+        hdr.full_kv_heads != 2 || hdr.full_head_dim != 256 || hdr.indexer_dim != 128) {
+        throw std::runtime_error("PD state import model geometry mismatch");
+    }
+    if ((hdr.kv_is_int8 != 0) != session.kv_host_int8_) {
+        throw std::runtime_error("PD state import KV quantization format mismatch between P and D workers");
+    }
+    if (hdr.current_length < 0 || hdr.current_length > session.capacity_) {
+        throw std::runtime_error("PD state import context length exceeds destination session capacity");
+    }
+    if (hdr.payload_bytes > size) {
+        throw std::runtime_error("PD state import payload size exceeds shared memory segment");
+    }
+
+    // Drain & invalidate all L0 command lists and cached session state before mutating USM.
+    ctx.synchronize();
+    last_forward_was_l0_ = false;
+    consecutive_b1_decode_steps_ = 0;
+    for (auto& ways : session.l0_decode_plans_) { for (auto& p : ways) p.reset(); }
+    InvalidateBatchL0PlansForSession(session.session_instance_id_);
+    session.consecutive_no_miss_layers_ = 0;
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
+    for (auto& snap : session.snapshots_) snap.length = -1;
+    ple_ticket_.valid = false;
+    ple_next_ticket_.valid = false;
+
+    const int valid_toks = hdr.current_length;
+    if (valid_toks == 0) {
+        Reset(session);
+        return;
+    }
+
+    // Restore PLE snapshot.
+    const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
+                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+    PdPleHeader pleHdr{};
+    reader.ReadPod(pleHdr);
+    Qwen4ExpPleSnapshot pleSnap;
+    pleSnap.prev_tokens = {pleHdr.prev_tokens[0], pleHdr.prev_tokens[1]};
+    pleSnap.conv_head = pleHdr.conv_head;
+    pleSnap.conv_state.resize(pleFloats);
+    reader.Read(pleSnap.conv_state.data(), pleFloats * sizeof(float));
+
+    session.EnsureKvHostCapacity(ctx, valid_toks);
+
+    const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
+    const size_t row_bytes = 256u * elem_bytes;
+    sycl::event last_h2d{};
+    bool have_h2d = false;
+    bool anyKvStream = false;
+
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        auto& cache = session.layerCaches_[i];
+        if (layers_[i].is_linear) {
+            PdLayerLinearHeader lhdr{};
+            reader.ReadPod(lhdr);
+            if (lhdr.layer_index != static_cast<int32_t>(i) ||
+                lhdr.linear_state_floats != cache.host_linear_state.size() ||
+                lhdr.linear_conv_floats != cache.host_linear_conv_state.size()) {
+                throw std::runtime_error("PD state import linear layer geometry mismatch");
+            }
+            reader.Read(cache.host_linear_state.data(), cache.host_linear_state.size() * sizeof(float));
+            reader.Read(cache.host_linear_conv_state.data(), cache.host_linear_conv_state.size() * sizeof(float));
+            cache.linear_conv_head = lhdr.linear_conv_head;
+            cache.device_state_dirty = false;
+            last_h2d = ctx.memcpy_h2d_async(cache.linear_state.data(),
+                                            cache.host_linear_state.data(),
+                                            cache.host_linear_state.size() * sizeof(float));
+            last_h2d = ctx.memcpy_h2d_async(cache.linear_conv_state.data(),
+                                            cache.host_linear_conv_state.data(),
+                                            cache.host_linear_conv_state.size() * sizeof(float));
+            have_h2d = true;
+        } else {
+            PdLayerFullHeader fhdr{};
+            reader.ReadPod(fhdr);
+            if (fhdr.layer_index != static_cast<int32_t>(i) ||
+                fhdr.valid_tokens != valid_toks ||
+                (fhdr.kv_is_int8 != 0) != session.kv_host_int8_) {
+                throw std::runtime_error("PD state import full attention layer mismatch");
+            }
+            cache.num_compressed_blocks = fhdr.num_compressed_blocks;
+            if (fhdr.num_compressed_blocks > 0) {
+                const size_t bytes = static_cast<size_t>(fhdr.num_compressed_blocks) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                const uint8_t* ptr = reader.Consume(bytes);
+                ctx.memcpy_h2d(cache.indexer_compressed_k.data(), ptr, bytes);
+            }
+
+            const size_t idxBytes = static_cast<size_t>(fhdr.indexer_k_rows) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+            const uint8_t* idxPtr = reader.Consume(idxBytes);
+            const int rem = valid_toks % 4;
+            if (cache.indexer_k_tail_only) {
+                if (rem > 0) {
+                    const size_t remBytes = static_cast<size_t>(rem) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                    if (fhdr.indexer_k_is_tail_only) {
+                        if (fhdr.indexer_k_rows < rem) {
+                            throw std::runtime_error("PD state import indexer tail rows mismatch");
+                        }
+                        ctx.memcpy_h2d(cache.indexer_k.data(), idxPtr, remBytes);
+                    } else {
+                        const size_t baseRow = static_cast<size_t>(fhdr.num_compressed_blocks) * 4u;
+                        if (baseRow + static_cast<size_t>(rem) > static_cast<size_t>(fhdr.indexer_k_rows)) {
+                            throw std::runtime_error("PD state import full indexer rows shorter than tail");
+                        }
+                        const size_t offBytes = baseRow * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                        ctx.memcpy_h2d(cache.indexer_k.data(), idxPtr + offBytes, remBytes);
+                    }
+                }
+            } else {
+                if (!fhdr.indexer_k_is_tail_only) {
+                    if (idxBytes > 0) {
+                        ctx.memcpy_h2d(cache.indexer_k.data(), idxPtr, idxBytes);
+                    }
+                } else {
+                    if (!aila::env::read_flag("AILA_QSA_COMPRESSED_K", true) && valid_toks > 2051) {
+                        throw std::runtime_error(
+                            "PD state import: source used tail-only indexer_k while destination requires full indexer_k");
+                    }
+                    if (rem > 0 && fhdr.indexer_k_rows >= rem) {
+                        const size_t baseRow = static_cast<size_t>(fhdr.num_compressed_blocks) * 4u;
+                        const size_t dstOff = baseRow * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                        const size_t remBytes = static_cast<size_t>(rem) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                        ctx.memcpy_h2d(static_cast<uint8_t*>(cache.indexer_k.data()) + dstOff, idxPtr, remBytes);
+                    }
+                }
+            }
+
+            const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+            const uint8_t* kIn = reader.Consume(2u * kvHeadBytes);
+            const uint8_t* vIn = reader.Consume(2u * kvHeadBytes);
+            const uint8_t* ksIn = session.kv_host_int8_
+                ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                : nullptr;
+            const uint8_t* vsIn = session.kv_host_int8_
+                ? reader.Consume(2u * static_cast<size_t>(valid_toks) * sizeof(float))
+                : nullptr;
+
+            if (cache.kv_stream_enabled) {
+                anyKvStream = true;
+                int copied = 0;
+                for (size_t s = 0; s < cache.host_k_segs.size() && copied < valid_toks; ++s) {
+                    const int seg_rows = static_cast<int>(cache.host_k_segs[s].shape(1));
+                    const int take = std::min(seg_rows, valid_toks - copied);
+                    const size_t segHeadStride = static_cast<size_t>(seg_rows) * row_bytes;
+                    const size_t copyBytes = static_cast<size_t>(take) * row_bytes;
+                    auto* kBase = static_cast<uint8_t*>(cache.host_k_segs[s].data());
+                    auto* vBase = static_cast<uint8_t*>(cache.host_v_segs[s].data());
+                    for (int h = 0; h < 2; ++h) {
+                        std::memcpy(kBase + size_t(h) * segHeadStride,
+                                    kIn + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes, copyBytes);
+                        std::memcpy(vBase + size_t(h) * segHeadStride,
+                                    vIn + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes, copyBytes);
+                    }
+                    if (session.kv_host_int8_) {
+                        auto* ksBase = cache.host_k_scale_segs[s].data_as<float>();
+                        auto* vsBase = cache.host_v_scale_segs[s].data_as<float>();
+                        const size_t scaleCopyBytes = static_cast<size_t>(take) * sizeof(float);
+                        for (int h = 0; h < 2; ++h) {
+                            std::memcpy(ksBase + size_t(h) * size_t(seg_rows),
+                                        ksIn + (size_t(h) * size_t(valid_toks) + size_t(copied)) * sizeof(float),
+                                        scaleCopyBytes);
+                            std::memcpy(vsBase + size_t(h) * size_t(seg_rows),
+                                        vsIn + (size_t(h) * size_t(valid_toks) + size_t(copied)) * sizeof(float),
+                                        scaleCopyBytes);
+                        }
+                    }
+                    copied += take;
+                }
+                if (copied != valid_toks) {
+                    throw std::runtime_error("PD state import: destination host KV segments shorter than valid_toks");
+                }
+                ops::qsa_kv_stream_reset(ctx, cache.kv_stream_map);
+            } else {
+                const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+                for (int h = 0; h < 2; ++h) {
+                    ctx.memcpy_h2d(static_cast<uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                                   kIn + size_t(h) * kvHeadBytes, kvHeadBytes);
+                    ctx.memcpy_h2d(static_cast<uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                                   vIn + size_t(h) * kvHeadBytes, kvHeadBytes);
+                }
+                if (session.kv_host_int8_) {
+                    const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
+                    for (int h = 0; h < 2; ++h) {
+                        ctx.memcpy_h2d(cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                       ksIn + size_t(h) * scaleBytes, scaleBytes);
+                        ctx.memcpy_h2d(cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
+                                       vsIn + size_t(h) * scaleBytes, scaleBytes);
+                    }
+                }
+            }
+        }
+    }
+
+    if (have_h2d) last_h2d.wait_and_throw();
+    PublishGdnHostHeadsToDevice(ctx, session);
+    if (stage_cfg_.is_first_stage()) {
+        ple_.restore_snapshot(ctx, session.ple_state_, pleSnap);
+    }
+    session.currentLength_ = valid_toks;
+    session.bump_generation();
+    session.bump_buffer_generation();
+
+    // Seed snapshot slot 0 with the imported boundary so future multi-turn prefix
+    // truncation back to valid_toks can reuse this state without recomputing prefill.
+    if (!session.snapshots_.empty()) {
+        auto& snap = session.snapshots_[0];
+        snap.length = valid_toks;
+        snap.ple_snapshot = std::move(pleSnap);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& cache = session.layerCaches_[i];
+            if (layers_[i].is_linear) {
+                snap.layers[i].linear_state_host = cache.host_linear_state;
+                snap.layers[i].linear_conv_state_host = cache.host_linear_conv_state;
+                snap.layers[i].linear_conv_head = cache.linear_conv_head;
+            } else {
+                snap.layers[i].num_compressed_blocks = cache.num_compressed_blocks;
+                const int rem = valid_toks % 4;
+                if (cache.indexer_k_tail_only && rem > 0 && cache.indexer_k.valid()) {
+                    snap.layers[i].indexer_k_tail.resize(static_cast<size_t>(rem) * 128u);
+                    ctx.memcpy_d2h(snap.layers[i].indexer_k_tail.data(),
+                                   cache.indexer_k.data(),
+                                   snap.layers[i].indexer_k_tail.size() * sizeof(sycl::ext::oneapi::bfloat16));
+                } else {
+                    snap.layers[i].indexer_k_tail.clear();
+                }
+            }
+        }
+    }
+
+    ctx.synchronize();
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double mb = static_cast<double>(reader.Pos()) / (1024.0 * 1024.0);
+    const double gbps = (ms > 0.001) ? (mb / 1024.0) / (ms / 1000.0) : 0.0;
+    AILA_LOG_INFO("[Q4E PDTransfer] import id=%llu len=%d mb=%.2f ms=%.2f bw=%.2fGB/s kv_stream=%d",
+                  static_cast<unsigned long long>(session.session_instance_id_),
+                  valid_toks, mb, ms, gbps, anyKvStream ? 1 : 0);
+}
+
 bool Qwen4ExpBnb4Backend::truncate_kv_cache(int new_len) {
     if (new_len >= get_current_context_len()) return true;
     if (new_len <= 0) {

@@ -170,11 +170,15 @@ target_link_libraries(AilaServerSimdjson PUBLIC AilaServerBuildOptions)
 
 add_library(AilaServerProtocol STATIC
     "${AILA_REPO_ROOT}/src/ipc/IpcProtocol.cpp"
-    "${AILA_REPO_ROOT}/src/ipc/InferenceProtocol.cpp")
+    "${AILA_REPO_ROOT}/src/ipc/InferenceProtocol.cpp"
+    "${AILA_REPO_ROOT}/src/ipc/SharedMemorySegment.cpp")
 target_include_directories(AilaServerProtocol PUBLIC
     "${AILA_REPO_ROOT}/include"
     "${AILA_REPO_ROOT}/src")
 target_link_libraries(AilaServerProtocol PUBLIC AilaServerSimdjson)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(AilaServerProtocol PUBLIC rt)
+endif()
 
 add_library(AilaServerClient STATIC
     "${AILA_REPO_ROOT}/src/runtime/InferenceClient.cpp"

@@ -42,6 +42,12 @@ struct ServerOptions {
     // "level_zero:0,level_zero:1"). Empty = single LLM worker.
     std::string dpDevices;
     std::vector<std::string> dpDeviceSelectors;
+    std::string pdPrefillDevices;
+    std::string pdDecodeDevices;
+    std::vector<std::string> pdPrefillDeviceSelectors;
+    std::vector<std::string> pdDecodeDeviceSelectors;
+    uint32_t pdMinPrefillTokens = 256;
+    uint32_t pdPrefillSessions = 1;
     std::string mediaDeviceSelector;
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
@@ -63,13 +69,19 @@ struct ServerOptions {
         return twoChatCache && reuseSessions && maxSessions == 1 && backend == "qwen4exp_nf4"
             ? 2u : maxSessions;
     }
+    bool IsPdMode() const noexcept {
+        return !pdPrefillDeviceSelectors.empty() && !pdDecodeDeviceSelectors.empty();
+    }
     size_t WorkerCount() const noexcept {
+        if (IsPdMode()) return pdPrefillDeviceSelectors.size() + pdDecodeDeviceSelectors.size();
         return dpDeviceSelectors.empty() ? 1u : dpDeviceSelectors.size();
     }
     uint32_t TotalMaxSessions() const noexcept {
+        if (IsPdMode()) return static_cast<uint32_t>(pdDecodeDeviceSelectors.size()) * maxSessions;
         return static_cast<uint32_t>(WorkerCount()) * maxSessions;
     }
     uint32_t TotalSessionCapacity() const noexcept {
+        if (IsPdMode()) return static_cast<uint32_t>(pdDecodeDeviceSelectors.size()) * SessionCapacity();
         return static_cast<uint32_t>(WorkerCount()) * SessionCapacity();
     }
     uint32_t maxDecodeBatchSize = 4;

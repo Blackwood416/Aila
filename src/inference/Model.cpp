@@ -559,6 +559,101 @@ public:
         model->device->CheckUsable();
     }
 
+    bool SupportsStateTransfer() const noexcept override {
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            return !ModelBackend().is_pipeline_stage();
+        } else {
+            return false;
+        }
+    }
+
+    size_t EstimateStateTransferBytes() const override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        } else {
+            DeviceState::LifecycleLock lock(*model->device);
+            model->device->CheckUsable();
+            return ModelBackend().EstimateStateTransferBytes(*cache);
+        }
+    }
+
+    size_t ExportState(void* dst, size_t capacity) override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            (void)dst; (void)capacity;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        } else {
+            auto& device = *model->device;
+            DeviceState::LifecycleLock lock(device);
+            device.CheckUsable();
+            SyncPendingAuxL0();
+            try {
+                EnsureGpuResidentAndEvictIdlePeersLocked();
+                const size_t written = ModelBackend().ExportSessionState(device.context, *cache, dst, capacity);
+                device.context.synchronize();
+                device.CheckUsable();
+                return written;
+            } catch (const Error&) {
+                throw;
+            } catch (const std::invalid_argument& e) {
+                throw Error(ErrorCode::InvalidArgument, e.what());
+            } catch (const std::exception& e) {
+                device.RecordFaultNoThrow(e.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown Qwen4Exp state export failure");
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
+        }
+    }
+
+    void ImportState(const void* src, size_t size) override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            (void)src; (void)size;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        } else {
+            auto& device = *model->device;
+            DeviceState::LifecycleLock lock(device);
+            device.CheckUsable();
+            ClearPendingVision();
+            appliedVisionSpans.clear();
+            SyncPendingAuxL0();
+            try {
+                EnsureGpuResidentAndEvictIdlePeersLocked();
+                ModelBackend().ImportSessionState(device.context, *cache, src, size);
+                // Speculative draft states are not included in v1 state transfer;
+                // mark them invalid so IsSpecWindowValid() safely falls back to target decode.
+                if (model->mtp && mtpState) {
+                    model->mtp->RestoreSnapshot(*mtpState, 0);
+                    model->mtp->SyncDraftQueue();
+                }
+                if (model->dflash2 && dflash2State) {
+                    model->dflash2->RestoreSnapshot(device.context, *dflash2State, 0, false);
+                    model->dflash2->SyncDraftQueue();
+                    dflash2Valid = false;
+                } else if (dflash2State) {
+                    dflash2State->Reset();
+                    dflash2Valid = false;
+                }
+                device.context.synchronize();
+                device.CheckUsable();
+            } catch (const Error&) {
+                throw;
+            } catch (const std::invalid_argument& e) {
+                throw Error(ErrorCode::InvalidArgument, e.what());
+            } catch (const std::exception& e) {
+                device.RecordFaultNoThrow(e.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown Qwen4Exp state import failure");
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
+        }
+    }
+
     VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
         if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend> &&
                       !std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {

@@ -1687,11 +1687,15 @@ set_tests_properties(AilaIpcProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30
 # its whole-request WorkerProcess. None of these libraries loads a SYCL runtime.
 add_library(AilaInferenceProtocol STATIC
     src/ipc/IpcProtocol.cpp
-    src/ipc/InferenceProtocol.cpp)
+    src/ipc/InferenceProtocol.cpp
+    src/ipc/SharedMemorySegment.cpp)
 target_compile_definitions(AilaInferenceProtocol PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceProtocol PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_include_directories(AilaInferenceProtocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(AilaInferenceProtocol PUBLIC simdjson)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(AilaInferenceProtocol PUBLIC rt)
+endif()
 if(WIN32)
     target_link_directories(AilaInferenceProtocol PUBLIC "${AILA_COMPILER_ROOT}/lib")
 endif()

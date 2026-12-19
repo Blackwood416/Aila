@@ -501,6 +501,9 @@ public:
     int Truncate(Session& session, int newLength);
     bool SuspendSession(Context& ctx, Session& session);
     void ResumeSession(Context& ctx, Session& session);
+    size_t EstimateStateTransferBytes(const Session& session) const;
+    size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
+    void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
     void EnsureStageHidden4Capacity(Context& ctx, int count);

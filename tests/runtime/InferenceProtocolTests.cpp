@@ -1,4 +1,5 @@
 #include "ipc/InferenceProtocol.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
 #include <algorithm>
 #include <array>
@@ -375,6 +376,7 @@ void TestModelCapabilities() {
     current.emplace_back("vision_chat_v1");
     current.emplace_back("vision_images_16_v1");
     current.emplace_back("qwen3_bf16_bf16_kv");
+    current.emplace_back("session_state_transfer_v1");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
            wire::model_capability("qwen3_bf16", "bf16") == "qwen3_bf16_bf16_kv" &&
@@ -1372,6 +1374,73 @@ void TestToolCallGuardAndStopTokenIdExtension() {
 
 } // namespace
 
+
+void TestStateTransferExtension() {
+    wire::ValidationError error;
+    const auto caps = wire::supported_capabilities();
+    Expect(std::find(caps.begin(), caps.end(), "session_state_transfer_v1") != caps.end(),
+           "supported_capabilities must advertise session_state_transfer_v1");
+
+    auto expCmd = Command(wire::Method::SessionExportState);
+    expCmd.sessionId = 11;
+    expCmd.transferKey = "aila_pd_test_1";
+    Frame frame;
+    Success(wire::make_command(expCmd, frame, error), error);
+    wire::Command parsedCmd;
+    Success(wire::parse_command(frame, parsedCmd, error), error);
+    Expect(parsedCmd.sessionId == 11 && parsedCmd.transferKey == "aila_pd_test_1",
+           "session.export_state command round-trip mismatch");
+
+    expCmd.transferKey = "../bad/key";
+    Expect(!wire::make_command(expCmd, frame, error), "Invalid transferKey accepted");
+
+    auto impCmd = Command(wire::Method::SessionImportState);
+    impCmd.sessionId = 12;
+    impCmd.transferKey = "aila_pd_test_1";
+    impCmd.transferBytes = 4096;
+    Success(wire::make_command(impCmd, frame, error), error);
+    Success(wire::parse_command(frame, parsedCmd, error), error);
+    Expect(parsedCmd.sessionId == 12 && parsedCmd.transferKey == "aila_pd_test_1" &&
+           parsedCmd.transferBytes == 4096, "session.import_state command round-trip mismatch");
+
+    impCmd.transferBytes = 0;
+    Expect(!wire::make_command(impCmd, frame, error), "Zero transferBytes accepted");
+
+    auto relCmd = Command(wire::Method::SessionReleaseTransfer);
+    relCmd.transferKey = "aila_pd_test_1";
+    Success(wire::make_command(relCmd, frame, error), error);
+    Success(wire::parse_command(frame, parsedCmd, error), error);
+    Expect(parsedCmd.transferKey == "aila_pd_test_1", "session.release_transfer round-trip mismatch");
+
+    wire::Response expResp;
+    expResp.method = wire::Method::SessionExportState;
+    expResp.rpcId = 1;
+    expResp.epoch = Epoch;
+    expResp.stateTransfer.session = {11, 2, 4096, 65536, false, 128};
+    expResp.stateTransfer.transferKey = "aila_pd_test_1";
+    expResp.stateTransfer.transferBytes = 4096;
+    Success(wire::make_response(expResp, frame, error), error);
+    wire::Response parsedResp;
+    Success(wire::parse_response(frame, parsedResp, error), error);
+    Expect(parsedResp.stateTransfer.session.sessionId == 11 &&
+           parsedResp.stateTransfer.session.contextLength == std::optional<uint32_t>{128} &&
+           parsedResp.stateTransfer.transferKey == "aila_pd_test_1" &&
+           parsedResp.stateTransfer.transferBytes == 4096,
+           "session.export_state response round-trip mismatch");
+
+    // SharedMemorySegment create / unmap-preserve / open-readonly / close lifecycle
+    const std::string shmKey = "aila_pd_proto_unit_seg";
+    auto writerSeg = aila::ipc::SharedMemorySegment::Create(shmKey, 256);
+    const char payload[] = "AILA_PD_SHM_OK";
+    std::memcpy(writerSeg.Data(), payload, sizeof(payload));
+    writerSeg.Unmap();
+    Expect(writerSeg.Valid() && !writerSeg.IsMapped(), "Unmap must preserve OS backing handle");
+    auto readerSeg = aila::ipc::SharedMemorySegment::OpenReadOnly(shmKey, 256);
+    Expect(std::memcmp(readerSeg.Data(), payload, sizeof(payload)) == 0, "SharedMemorySegment content mismatch");
+    readerSeg.Close();
+    writerSeg.Close();
+}
+
 int main() {
     const std::pair<const char*, void (*)()> tests[]{
         {"versions and stable names", TestVersionsAndNames},
@@ -1397,6 +1466,7 @@ int main() {
         {"optional Worker log level and strict schema", TestWorkerLogControl},
         {"optional runtime memory states, exact integers and invariants", TestRuntimeMemory},
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
+        {"optional state transfer protocol and shm round-trip", TestStateTransferExtension},
         {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
     };
     for (const auto& test : tests) {

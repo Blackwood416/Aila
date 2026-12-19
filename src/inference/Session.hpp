@@ -179,6 +179,18 @@ public:
     virtual bool IsLeased() const noexcept { return false; }
     virtual bool IsGpuSuspended() const noexcept { return false; }
     virtual bool SuspendGpuStateLocked() { return false; }
+    virtual bool SupportsStateTransfer() const noexcept { return false; }
+    virtual size_t EstimateStateTransferBytes() const {
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
+    virtual size_t ExportState(void* dst, size_t capacity) {
+        (void)dst; (void)capacity;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
+    virtual void ImportState(const void* src, size_t size) {
+        (void)src; (void)size;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
 };
 
 class RequestState;
@@ -221,6 +233,10 @@ public:
     bool SupportsPipelineSpecPingPong() const noexcept { return backend->SupportsPipelineSpecPingPong(); }
     bool IsSpecWindowValid() const noexcept { return backend->IsSpecWindowValid(); }
     int MaxDecodeWindowWidth() const noexcept { return backend->MaxDecodeWindowWidth(); }
+    bool SupportsStateTransfer() const noexcept { return backend->SupportsStateTransfer(); }
+    size_t EstimateStateTransferBytes() const;
+    size_t ExportState(void* dst, size_t capacity);
+    void ImportState(const void* src, size_t size);
 
     void Reset();
     int Truncate(int length);

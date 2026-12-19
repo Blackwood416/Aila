@@ -1,4 +1,6 @@
 #include "worker/InferenceWorker.hpp"
+#include "ipc/SharedMemorySegment.hpp"
+#include <unordered_map>
 
 #include "inference/Scheduler.hpp"
 #include "ipc/InferenceProtocol.hpp"
@@ -132,7 +134,8 @@ core::SchedulerOptions CoreLimits(const wire::Limits& limits, uint32_t maxDecode
 bool IsControl(std::string_view method) noexcept {
     return method != "model.load" && method != "session.create" && method != "request.submit" &&
         method != "session.reset" && method != "session.truncate" && method != "worker.memory_query" &&
-        method != "session.vision_encode" && method != "session.vision_apply";
+        method != "session.vision_encode" && method != "session.vision_apply" &&
+        method != "session.export_state" && method != "session.import_state";
 }
 
 struct CommandFailure : std::runtime_error {
@@ -735,6 +738,144 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         } catch (...) { record->contextPending = false; throw; }
     }
 
+
+    void ExportState(const std::shared_ptr<Input>& input, wire::Command command) {
+        RequireReady();
+        auto record = Session(command.sessionId);
+        if (record->contextPending || record->session->Busy())
+            throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
+        {
+            std::lock_guard<std::mutex> lock(exportedTransfersMutex);
+            if (exportedTransfers.size() >= 32) {
+                throw CommandFailure(wire::ErrorCode::ResourceLimit, "Too many unreleased exported state transfers");
+            }
+            if (exportedTransfers.count(command.transferKey) != 0) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Duplicate state transfer key");
+            }
+        }
+        auto self = shared_from_this();
+        record->contextPending = true;
+        try {
+            Lifecycle([self, input, record, transferKey = std::move(command.transferKey)]() mutable {
+                std::exception_ptr failure;
+                uint64_t transferBytes = 0;
+                uint32_t contextLength = 0;
+                ipc::SharedMemorySegment segment;
+                try {
+                    self->RequireReady();
+                    const size_t required = record->session->EstimateStateTransferBytes();
+                    segment = ipc::SharedMemorySegment::Create(transferKey, required);
+                    const size_t written = record->session->ExportState(segment.Data(), segment.Size());
+                    segment.Unmap();
+                    transferBytes = static_cast<uint64_t>(written);
+                    contextLength = static_cast<uint32_t>(record->session->ContextLength());
+                    self->CheckLifecycleFault();
+                    self->RequireReady();
+                    {
+                        std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
+                        if (self->stopping.load() || self->domainFaulted.load()) {
+                            segment.Close();
+                            self->RequireReady();
+                        }
+                        self->exportedTransfers.emplace(transferKey, std::move(segment));
+                    }
+                } catch (...) {
+                    segment.Close();
+                    failure = std::current_exception();
+                    bool runtimeCause = false;
+                    try { std::rethrow_exception(failure); }
+                    catch (const core::Error& error) {
+                        runtimeCause = error.Code() == core::ErrorCode::RuntimeFault;
+                        if (runtimeCause) self->PublishFault(error.what());
+                    } catch (...) {}
+                    try {
+                        self->CheckLifecycleFault();
+                        if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
+                    } catch (...) { failure = std::current_exception(); }
+                }
+                self->Post([self, input, record, transferKey = std::move(transferKey), transferBytes, contextLength, failure] {
+                    record->contextPending = false;
+                    if (failure) { self->RejectException(input, failure); return; }
+                    if (self->stopping.load() || self->domainFaulted.load()) {
+                        {
+                            std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
+                            self->exportedTransfers.erase(transferKey);
+                        }
+                        self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
+                                     "Worker stopped before state export publication");
+                        return;
+                    }
+                    auto response = self->ResponseFor(*input);
+                    response.stateTransfer.session = {record->id, record->model->id,
+                        static_cast<uint32_t>(record->session->Capacity()), record->session->CacheBytes(), false, contextLength};
+                    response.stateTransfer.transferKey = transferKey;
+                    response.stateTransfer.transferBytes = transferBytes;
+                    self->SendResponse(std::move(response), input);
+                });
+            });
+        } catch (...) { record->contextPending = false; throw; }
+    }
+
+    void ImportState(const std::shared_ptr<Input>& input, wire::Command command) {
+        RequireReady();
+        auto record = Session(command.sessionId);
+        if (record->contextPending || record->session->Busy())
+            throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
+        auto self = shared_from_this();
+        record->contextPending = true;
+        try {
+            Lifecycle([self, input, record, transferKey = std::move(command.transferKey),
+                       transferBytes = command.transferBytes]() mutable {
+                std::exception_ptr failure;
+                uint32_t contextLength = 0;
+                try {
+                    self->RequireReady();
+                    auto segment = ipc::SharedMemorySegment::OpenReadOnly(
+                        transferKey, static_cast<size_t>(transferBytes));
+                    record->session->ImportState(segment.Data(), segment.Size());
+                    segment.Close();
+                    contextLength = static_cast<uint32_t>(record->session->ContextLength());
+                    self->CheckLifecycleFault();
+                    self->RequireReady();
+                } catch (...) {
+                    failure = std::current_exception();
+                    bool runtimeCause = false;
+                    try { std::rethrow_exception(failure); }
+                    catch (const core::Error& error) {
+                        runtimeCause = error.Code() == core::ErrorCode::RuntimeFault;
+                        if (runtimeCause) self->PublishFault(error.what());
+                    } catch (...) {}
+                    try {
+                        self->CheckLifecycleFault();
+                        if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
+                    } catch (...) { failure = std::current_exception(); }
+                }
+                self->Post([self, input, record, contextLength, failure] {
+                    record->contextPending = false;
+                    if (failure) { self->RejectException(input, failure); return; }
+                    if (self->stopping.load() || self->domainFaulted.load()) {
+                        self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
+                                     "Worker stopped before state import publication");
+                        return;
+                    }
+                    auto response = self->ResponseFor(*input);
+                    response.session = {record->id, record->model->id,
+                        static_cast<uint32_t>(record->session->Capacity()), record->session->CacheBytes(), false, contextLength};
+                    self->SendResponse(std::move(response), input);
+                });
+            });
+        } catch (...) { record->contextPending = false; throw; }
+    }
+
+    void ReleaseTransfer(const std::shared_ptr<Input>& input, const wire::Command& command) {
+        {
+            std::lock_guard<std::mutex> lock(exportedTransfersMutex);
+            exportedTransfers.erase(command.transferKey);
+        }
+        auto response = ResponseFor(*input);
+        SendResponse(std::move(response), input);
+    }
+
     void VisionEncode(const std::shared_ptr<Input>& input, wire::Command command) {
         RequireReady();
         auto record = Session(command.sessionId);
@@ -983,6 +1124,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 case wire::Method::SessionTruncate: ChangeContext(input, command); break;
                 case wire::Method::SessionVisionEncode: VisionEncode(input, std::move(command)); break;
                 case wire::Method::SessionVisionApply: VisionApply(input, std::move(command)); break;
+                case wire::Method::SessionExportState: ExportState(input, std::move(command)); break;
+                case wire::Method::SessionImportState: ImportState(input, std::move(command)); break;
+                case wire::Method::SessionReleaseTransfer: ReleaseTransfer(input, command); break;
                 case wire::Method::RequestSubmit: Submit(input, std::move(command)); break;
                 case wire::Method::RequestCancel: {
                     auto record = Request(command.inferenceId);
@@ -1291,6 +1435,10 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     retiredInputs.swap(inputs);
                 }
                 retiredCompletions.clear();
+                {
+                    std::lock_guard<std::mutex> lock(exportedTransfersMutex);
+                    exportedTransfers.clear();
+                }
                 requests.clear(); sessions.clear(); models.clear();
                 factory.reset();
             });
@@ -1334,6 +1482,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::map<uint64_t, std::shared_ptr<ModelRecord>> models;
     std::map<uint64_t, std::shared_ptr<SessionRecord>> sessions;
     std::map<uint64_t, std::shared_ptr<RequestRecord>> requests;
+    std::mutex exportedTransfersMutex;
+    std::unordered_map<std::string, ipc::SharedMemorySegment> exportedTransfers;
     uint64_t nextModelId = 1, nextSessionId = 1, roundRobinAfter = 0;
     size_t liveModels = 0, liveSessions = 0;
     static constexpr uint64_t RetainedHandleBytes = 2048;

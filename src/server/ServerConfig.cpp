@@ -186,6 +186,9 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            kvType == other.kvType &&
            llmDeviceSelector == other.llmDeviceSelector &&
            dpDevices == other.dpDevices &&
+           pdPrefillDevices == other.pdPrefillDevices &&
+           pdDecodeDevices == other.pdDecodeDevices &&
+           pdMinPrefillTokens == other.pdMinPrefillTokens &&
            mediaDeviceSelector == other.mediaDeviceSelector &&
            processPriority == other.processPriority &&
            host == other.host &&
@@ -484,10 +487,11 @@ bool IsValidDeviceSelector(std::string_view value) noexcept {
     return true;
 }
 
-std::vector<std::string> ParseDpDeviceSelectors(std::string_view value) {
+std::vector<std::string> ParseDeviceSelectorList(
+    std::string_view value, std::string_view flagName, size_t minCount, size_t maxCount) {
     if (value.empty()) return {};
     if (value.size() > 512 || !ValidUtf8(value)) {
-        throw std::invalid_argument("Invalid --dp-devices specification");
+        throw std::invalid_argument("Invalid " + std::string(flagName) + " specification");
     }
     std::vector<std::string> selectors;
     size_t pos = 0;
@@ -499,7 +503,7 @@ std::vector<std::string> ParseDpDeviceSelectors(std::string_view value) {
         while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
         while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
         if (tok.empty()) {
-            throw std::invalid_argument("Invalid --dp-devices list (empty entry): " + std::string(value));
+            throw std::invalid_argument("Invalid " + std::string(flagName) + " list (empty entry): " + std::string(value));
         }
         bool allDigits = true;
         for (unsigned char ch : tok) {
@@ -512,33 +516,50 @@ std::vector<std::string> ParseDpDeviceSelectors(std::string_view value) {
             uint64_t idx = 0;
             const auto rc = std::from_chars(tok.data(), tok.data() + tok.size(), idx);
             if (rc.ec != std::errc{} || rc.ptr != tok.data() + tok.size() || idx > 64) {
-                throw std::invalid_argument("Invalid GPU index in --dp-devices (expected 0..64): " + std::string(tok));
+                throw std::invalid_argument("Invalid GPU index in " + std::string(flagName) + " (expected 0..64): " + std::string(tok));
             }
             selectors.push_back("level_zero:" + std::to_string(idx));
         } else {
             if (tok.find(':') == std::string_view::npos || tok.find(',') != std::string_view::npos ||
                 !IsValidDeviceSelector(tok)) {
                 throw std::invalid_argument(
-                    "Invalid device selector in --dp-devices (expected GPU index 0..64 or ONEAPI_DEVICE_SELECTOR): " +
-                    std::string(tok));
+                    "Invalid device selector in " + std::string(flagName) +
+                    " (expected GPU index 0..64 or ONEAPI_DEVICE_SELECTOR): " + std::string(tok));
             }
             selectors.emplace_back(tok);
         }
-        if (selectors.size() > 16) {
-            throw std::invalid_argument("--dp-devices supports at most 16 workers");
+        if (selectors.size() > maxCount) {
+            throw std::invalid_argument(std::string(flagName) + " supports at most " + std::to_string(maxCount) + " workers");
         }
         if (sep == std::string_view::npos) break;
         pos = sep + 1;
     }
-    if (selectors.size() < 2) {
-        throw std::invalid_argument("--dp-devices requires at least 2 comma-separated devices (e.g. 0,1)");
+    if (selectors.size() < minCount) {
+        throw std::invalid_argument(std::string(flagName) + " requires at least " + std::to_string(minCount) + " device(s)");
     }
     return selectors;
+}
+
+std::vector<std::string> ParseDpDeviceSelectors(std::string_view value) {
+    return ParseDeviceSelectorList(value, "--dp-devices", 2, 16);
+}
+
+std::vector<std::string> ParsePdDeviceSelectors(std::string_view value, std::string_view flagName) {
+    return ParseDeviceSelectorList(value, flagName, 1, 8);
 }
 
 bool IsValidDpDevicesSpec(std::string_view value) noexcept {
     try {
         (void)ParseDpDeviceSelectors(value);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool IsValidPdDevicesSpec(std::string_view value, std::string_view flagName) noexcept {
+    try {
+        (void)ParsePdDeviceSelectors(value, flagName);
         return true;
     } catch (...) {
         return false;
@@ -714,6 +735,22 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
         InvalidParam("restart_required.dp_devices",
                      "dp_devices must be empty or >=2 comma-separated GPU indices / ONEAPI_DEVICE_SELECTOR entries (e.g. 0,1)");
     }
+    if (!IsValidPdDevicesSpec(config.pdPrefillDevices, "restart_required.pd_prefill_devices")) {
+        InvalidParam("restart_required.pd_prefill_devices",
+                     "pd_prefill_devices must be empty or 1..8 comma-separated GPU indices / ONEAPI_DEVICE_SELECTOR entries");
+    }
+    if (!IsValidPdDevicesSpec(config.pdDecodeDevices, "restart_required.pd_decode_devices")) {
+        InvalidParam("restart_required.pd_decode_devices",
+                     "pd_decode_devices must be empty or 1..8 comma-separated GPU indices / ONEAPI_DEVICE_SELECTOR entries");
+    }
+    if (config.pdPrefillDevices.empty() != config.pdDecodeDevices.empty()) {
+        InvalidParam("restart_required.pd_prefill_devices",
+                     "pd_prefill_devices and pd_decode_devices must both be set when enabling PD disaggregation");
+    }
+    if (config.pdMinPrefillTokens < 1 || config.pdMinPrefillTokens > 262144) {
+        InvalidParam("restart_required.pd_min_prefill_tokens",
+                     "pd_min_prefill_tokens must be in 1..262144");
+    }
     if (!IsValidDeviceSelector(config.mediaDeviceSelector)) {
         InvalidParam("restart_required.media_device_selector",
                      "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
@@ -879,7 +916,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("restart_required")) {
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
-            "model", "backend", "kv_type", "llm_device_selector", "dp_devices", "media_device_selector",
+            "model", "backend", "kv_type", "llm_device_selector", "dp_devices",
+            "pd_prefill_devices", "pd_decode_devices", "pd_min_prefill_tokens", "media_device_selector",
             "process_priority", "host", "port", "cors_origin", "api_key",
             "enable_webui", "log_file",
             "asr_model", "align_model", "tts_model", "yolo_model",
@@ -918,6 +956,29 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             }
             target.restartRequired.dpDevices = std::move(value);
             if (presence) presence->dpDevices = true;
+        }
+        if (rr.isMember("pd_prefill_devices")) {
+            auto value = RequireString(rr["pd_prefill_devices"], "restart_required.pd_prefill_devices", true, 512);
+            if (!IsValidPdDevicesSpec(value, "restart_required.pd_prefill_devices")) {
+                InvalidParam("restart_required.pd_prefill_devices",
+                             "pd_prefill_devices must be empty or 1..8 GPU indices / ONEAPI_DEVICE_SELECTOR entries");
+            }
+            target.restartRequired.pdPrefillDevices = std::move(value);
+            if (presence) presence->pdPrefillDevices = true;
+        }
+        if (rr.isMember("pd_decode_devices")) {
+            auto value = RequireString(rr["pd_decode_devices"], "restart_required.pd_decode_devices", true, 512);
+            if (!IsValidPdDevicesSpec(value, "restart_required.pd_decode_devices")) {
+                InvalidParam("restart_required.pd_decode_devices",
+                             "pd_decode_devices must be empty or 1..8 GPU indices / ONEAPI_DEVICE_SELECTOR entries");
+            }
+            target.restartRequired.pdDecodeDevices = std::move(value);
+            if (presence) presence->pdDecodeDevices = true;
+        }
+        if (rr.isMember("pd_min_prefill_tokens")) {
+            target.restartRequired.pdMinPrefillTokens = static_cast<uint32_t>(RequireUnsignedRange(
+                rr["pd_min_prefill_tokens"], "restart_required.pd_min_prefill_tokens", 1, 262144));
+            if (presence) presence->pdMinPrefillTokens = true;
         }
         if (rr.isMember("media_device_selector")) {
             auto value = RequireString(rr["media_device_selector"], "restart_required.media_device_selector", true, 256);
@@ -1166,6 +1227,9 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["kv_type"] = config.kvType;
     value["llm_device_selector"] = config.llmDeviceSelector;
     value["dp_devices"] = config.dpDevices;
+    value["pd_prefill_devices"] = config.pdPrefillDevices;
+    value["pd_decode_devices"] = config.pdDecodeDevices;
+    value["pd_min_prefill_tokens"] = Json::UInt64(config.pdMinPrefillTokens);
     value["media_device_selector"] = config.mediaDeviceSelector;
     value["process_priority"] = config.processPriority;
     value["host"] = config.host;
@@ -1280,6 +1344,9 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.kvType = options.configuredKvType;
     config.llmDeviceSelector = options.llmDeviceSelector;
     config.dpDevices = options.dpDevices;
+    config.pdPrefillDevices = options.pdPrefillDevices;
+    config.pdDecodeDevices = options.pdDecodeDevices;
+    config.pdMinPrefillTokens = options.pdMinPrefillTokens;
     config.mediaDeviceSelector = options.mediaDeviceSelector;
     config.processPriority = options.processPriority;
     config.host = options.host;
@@ -1511,6 +1578,12 @@ constexpr CliOptionDef kCliOptions[] = {
      "Keep DFlash 2 selector codebooks in VRAM instead of host RAM (off)"},
     {"--dp-devices", {}, CliArgKind::Required, "--dp-devices SPEC",
      "Data-parallel multi-worker GPU list (e.g. 0,1 or level_zero:0,level_zero:1; spawns one LLM worker per entry with --sessions slots each)"},
+    {"--pd-prefill-devices", {}, CliArgKind::Required, "--pd-prefill-devices SPEC",
+     "PD disaggregation Prefill-worker GPU list (e.g. 0 or level_zero:0; pair with --pd-decode-devices)"},
+    {"--pd-decode-devices", {}, CliArgKind::Required, "--pd-decode-devices SPEC",
+     "PD disaggregation Decode-worker GPU list (e.g. 1 or level_zero:1; pair with --pd-prefill-devices)"},
+    {"--pd-min-prefill-tokens", {}, CliArgKind::Required, "--pd-min-prefill-tokens N",
+     "Smart hybrid routing threshold for PD disaggregation: uncached prompt tokens >= N offload to P-worker (256)"},
     {"--pp-devices", {}, CliArgKind::Required, "--pp-devices IDS",
      "Multi-GPU pipeline parallelism device list for Qwen4Exp (e.g. 0,1)"},
     {"--pp-split", {}, CliArgKind::Required, "--pp-split LAYERS",
@@ -1964,6 +2037,17 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             (void)ParseDpDeviceSelectors(value);
             options.dpDevices = std::string(value);
             result.cliProvided.dpDevices = true;
+        } else if (name == "--pd-prefill-devices") {
+            (void)ParsePdDeviceSelectors(value, "--pd-prefill-devices");
+            options.pdPrefillDevices = std::string(value);
+            result.cliProvided.pdPrefillDevices = true;
+        } else if (name == "--pd-decode-devices") {
+            (void)ParsePdDeviceSelectors(value, "--pd-decode-devices");
+            options.pdDecodeDevices = std::string(value);
+            result.cliProvided.pdDecodeDevices = true;
+        } else if (name == "--pd-min-prefill-tokens") {
+            options.pdMinPrefillTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 262144, name));
+            result.cliProvided.pdMinPrefillTokens = true;
         } else if (name == "--pp-devices") {
             if (value.empty()) {
                 throw std::invalid_argument("--pp-devices must not be empty (e.g. 0,1)");
@@ -2182,6 +2266,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
             if (!cliProvided.llmDeviceSelector && filePresence.llmDeviceSelector && !fileConfig.restartRequired.llmDeviceSelector.empty()) options.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
             if (!cliProvided.dpDevices && filePresence.dpDevices && !fileConfig.restartRequired.dpDevices.empty()) options.dpDevices = fileConfig.restartRequired.dpDevices;
+            if (!cliProvided.pdPrefillDevices && filePresence.pdPrefillDevices && !fileConfig.restartRequired.pdPrefillDevices.empty()) options.pdPrefillDevices = fileConfig.restartRequired.pdPrefillDevices;
+            if (!cliProvided.pdDecodeDevices && filePresence.pdDecodeDevices && !fileConfig.restartRequired.pdDecodeDevices.empty()) options.pdDecodeDevices = fileConfig.restartRequired.pdDecodeDevices;
+            if (!cliProvided.pdMinPrefillTokens && filePresence.pdMinPrefillTokens) options.pdMinPrefillTokens = fileConfig.restartRequired.pdMinPrefillTokens;
             if (!cliProvided.mediaDeviceSelector && filePresence.mediaDeviceSelector && !fileConfig.restartRequired.mediaDeviceSelector.empty()) options.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
             if (!cliProvided.processPriority && filePresence.processPriority) options.processPriority = fileConfig.restartRequired.processPriority;
             if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
@@ -2427,7 +2514,34 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             options.dpDevices = *envDp;
         }
     }
+    if (!cliProvided.pdPrefillDevices && !filePresence.pdPrefillDevices && options.pdPrefillDevices.empty()) {
+        if (const auto envP = ReadProcessEnvUtf8("AILA_PD_PREFILL_DEVICES"); envP && !envP->empty()) {
+            options.pdPrefillDevices = *envP;
+        }
+    }
+    if (!cliProvided.pdDecodeDevices && !filePresence.pdDecodeDevices && options.pdDecodeDevices.empty()) {
+        if (const auto envD = ReadProcessEnvUtf8("AILA_PD_DECODE_DEVICES"); envD && !envD->empty()) {
+            options.pdDecodeDevices = *envD;
+        }
+    }
+    if (!cliProvided.pdMinPrefillTokens && !filePresence.pdMinPrefillTokens) {
+        if (const auto envThr = ReadProcessEnvUtf8("AILA_PD_MIN_PREFILL_TOKENS"); envThr && !envThr->empty()) {
+            options.pdMinPrefillTokens = static_cast<uint32_t>(ParseCliUnsigned(*envThr, 1, 262144, "AILA_PD_MIN_PREFILL_TOKENS"));
+        }
+    }
     options.dpDeviceSelectors = ParseDpDeviceSelectors(options.dpDevices);
+    if (options.pdPrefillDevices.empty() != options.pdDecodeDevices.empty()) {
+        throw std::invalid_argument("--pd-prefill-devices and --pd-decode-devices must both be specified");
+    }
+    options.pdPrefillDeviceSelectors = ParsePdDeviceSelectors(options.pdPrefillDevices, "--pd-prefill-devices");
+    options.pdDecodeDeviceSelectors = ParsePdDeviceSelectors(options.pdDecodeDevices, "--pd-decode-devices");
+    if (options.IsPdMode()) {
+        uint32_t pSessions = 1;
+        if (const auto envPs = ReadProcessEnvUtf8("AILA_PD_PREFILL_SESSIONS"); envPs && !envPs->empty()) {
+            pSessions = static_cast<uint32_t>(ParseCliUnsigned(*envPs, 1, 4, "AILA_PD_PREFILL_SESSIONS"));
+        }
+        options.pdPrefillSessions = std::min(pSessions, options.maxSessions);
+    }
     const bool hasPpMultiGpu = ppDevicesOpt.has_value() && ppDevicesOpt->find(',') != std::string::npos;
     if (!options.dpDeviceSelectors.empty()) {
         if (options.modelDirectory.empty()) {
@@ -2441,6 +2555,23 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         }
         if (!options.llmDeviceSelector.empty()) {
             throw std::invalid_argument("--dp-devices cannot be combined with --llm-device-selector");
+        }
+        if (options.IsPdMode()) {
+            throw std::invalid_argument("--dp-devices cannot be combined with --pd-prefill-devices / --pd-decode-devices");
+        }
+    }
+    if (options.IsPdMode()) {
+        if (options.modelDirectory.empty()) {
+            throw std::invalid_argument("--pd-prefill-devices / --pd-decode-devices require --model");
+        }
+        if (options.backend == "diffusion_gemma_nf4") {
+            throw std::invalid_argument("PD disaggregation is not supported for diffusion_gemma_nf4");
+        }
+        if (hasPpMultiGpu) {
+            throw std::invalid_argument("PD disaggregation cannot be combined with --pp-devices / AILA_PP_DEVICES");
+        }
+        if (!options.llmDeviceSelector.empty()) {
+            throw std::invalid_argument("PD disaggregation cannot be combined with --llm-device-selector");
         }
     }
     if (options.backend == "qwen4exp_nf4" && !hasPpMultiGpu && options.SessionCapacity() > 1 && options.contextTokens >= 16384) {
@@ -2651,6 +2782,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
         if (filePresence.llmDeviceSelector) saved.restartRequired.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
         if (filePresence.dpDevices) saved.restartRequired.dpDevices = fileConfig.restartRequired.dpDevices;
+        if (filePresence.pdPrefillDevices) saved.restartRequired.pdPrefillDevices = fileConfig.restartRequired.pdPrefillDevices;
+        if (filePresence.pdDecodeDevices) saved.restartRequired.pdDecodeDevices = fileConfig.restartRequired.pdDecodeDevices;
+        if (filePresence.pdMinPrefillTokens) saved.restartRequired.pdMinPrefillTokens = fileConfig.restartRequired.pdMinPrefillTokens;
         if (filePresence.mediaDeviceSelector) saved.restartRequired.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
         if (filePresence.processPriority) saved.restartRequired.processPriority = fileConfig.restartRequired.processPriority;
         if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;

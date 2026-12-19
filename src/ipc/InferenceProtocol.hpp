@@ -29,6 +29,7 @@ enum class Method {
     WorkerSetLogLevel,
     WorkerMemoryQuery,
     SessionVisionEncode, SessionVisionApply,
+    SessionExportState, SessionImportState, SessionReleaseTransfer,
 };
 enum class ObjectType { Model, Session, Request };
 enum class RequestStatus { Queued, Prefill, Decode, Finalizing, Completed, Cancelled, Failed };
@@ -263,6 +264,8 @@ struct Command {
     uint64_t sessionId = 0;
     uint32_t contextLength = 0; // session.truncate target; reply may restore an earlier checkpoint.
     std::vector<std::string> imagePaths; // Optional vision_chat_v1: session.vision_encode input paths.
+    std::string transferKey; // Optional session_state_transfer_v1: named shared memory key.
+    uint64_t transferBytes = 0; // Optional session_state_transfer_v1: shared memory payload size.
     uint64_t inferenceId = 0;
     uint32_t prefillChunkSize = 512;
     std::vector<int32_t> promptIds;
@@ -321,6 +324,11 @@ struct VisionEncodeInfo {
     int32_t imageTokenId = -1;
     std::vector<VisionSegmentMeta> segments;
 };
+struct StateTransferInfo {
+    SessionInfo session;
+    std::string transferKey;
+    uint64_t transferBytes = 0;
+};
 struct RequestInfo {
     Summary summary;
     uint64_t bufferedTokens = 0;
@@ -367,6 +375,7 @@ struct Response {
     ModelInfo model;
     SessionInfo session;
     VisionEncodeInfo vision;
+    StateTransferInfo stateTransfer;
     RequestInfo request;
     bool cancelRequested = false;
     uint64_t acknowledgedSequence = 0;

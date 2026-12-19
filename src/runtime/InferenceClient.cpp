@@ -27,7 +27,8 @@ bool control_method(wire::Method method) {
     return method != wire::Method::ModelLoad && method != wire::Method::SessionCreate &&
         method != wire::Method::RequestSubmit && method != wire::Method::SessionReset &&
         method != wire::Method::SessionTruncate && method != wire::Method::WorkerMemoryQuery &&
-        method != wire::Method::SessionVisionEncode && method != wire::Method::SessionVisionApply;
+        method != wire::Method::SessionVisionEncode && method != wire::Method::SessionVisionApply &&
+        method != wire::Method::SessionExportState && method != wire::Method::SessionImportState;
 }
 
 bool identity_equal(const wire::Identity& a, const wire::Identity& b) {
@@ -697,7 +698,8 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                 if (response.kind == wire::ResponseKind::Result &&
                     (response.method == wire::Method::SessionQuery || response.method == wire::Method::SessionReset ||
                      response.method == wire::Method::SessionTruncate ||
-                     response.method == wire::Method::SessionVisionApply)) {
+                     response.method == wire::Method::SessionVisionApply ||
+                     response.method == wire::Method::SessionImportState)) {
                     require(response.session.sessionId == item->command.sessionId &&
                             response.session.modelId == item->command.modelId &&
                             response.session.capacity == item->command.maxSequenceLength &&
@@ -712,6 +714,16 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                     require(response.vision.sessionId == item->command.sessionId &&
                             response.vision.segments.size() == item->command.imagePaths.size(),
                             "Vision encode response identity or segment count mismatch");
+                }
+                if (response.kind == wire::ResponseKind::Result &&
+                    response.method == wire::Method::SessionExportState) {
+                    require(response.stateTransfer.session.sessionId == item->command.sessionId &&
+                            response.stateTransfer.session.modelId == item->command.modelId &&
+                            response.stateTransfer.session.capacity == item->command.maxSequenceLength &&
+                            response.stateTransfer.session.cacheBytes == item->command.maxSessionCacheBytes &&
+                            response.stateTransfer.transferKey == item->command.transferKey &&
+                            response.stateTransfer.transferBytes > 0,
+                            "State export response identity or transfer metadata mismatch");
                 }
                 if (response.kind == wire::ResponseKind::Result && response.method == wire::Method::RequestQuery && item->route) {
                     require(response.request.summary.generatedTokens <= item->route->maxGenerated &&
@@ -1301,6 +1313,19 @@ wire::WorkerInfo InferenceClient::Query(std::chrono::milliseconds timeout) {
     return connection_->Call(std::move(command), timeout).worker;
 }
 
+bool InferenceClient::SupportsStateTransfer() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     "session_state_transfer_v1") != connection_->capabilities.end();
+}
+void InferenceClient::ReleaseTransfer(std::string transferKey, std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    wire::Command command;
+    command.method = wire::Method::SessionReleaseTransfer;
+    command.transferKey = std::move(transferKey);
+    (void)connection_->Call(std::move(command), timeout);
+}
 uint32_t InferenceClient::MaxVisionImages() const noexcept {
     std::lock_guard<std::mutex> lock(connection_->mutex);
     const auto& caps = connection_->capabilities;
@@ -1445,6 +1470,32 @@ wire::SessionInfo InferenceSession::ApplyVision(std::vector<int32_t> promptIds,
     command.maxSequenceLength = info_.capacity;
     command.maxSessionCacheBytes = info_.cacheBytes;
     command.promptIds = std::move(promptIds);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
+}
+wire::StateTransferInfo InferenceSession::ExportState(std::string transferKey, std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionExportState;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.transferKey = std::move(transferKey);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).stateTransfer;
+}
+wire::SessionInfo InferenceSession::ImportState(std::string transferKey, uint64_t transferBytes,
+                                                std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionImportState;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.transferKey = std::move(transferKey);
+    command.transferBytes = transferBytes;
     return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
 }
 wire::SessionInfo InferenceSession::ContextOperation(wire::Method method, uint32_t length,

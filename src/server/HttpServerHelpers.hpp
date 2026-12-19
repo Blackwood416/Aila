@@ -103,6 +103,49 @@ private:
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
 
+
+// PD Prefill workers only run prefill-only forward passes and state export;
+// disable MTP / DFlash2 draft model loading on P-workers so maximum VRAM goes
+// to the expert cache and prefill scratch without affecting D-workers.
+class ScopedPdPrefillEnv {
+public:
+    ScopedPdPrefillEnv()
+        : lock_(WorkerLaunchEnvMutex()) {
+        static constexpr std::string_view kUnsetKeys[] = {
+            "AILA_DFLASH2_MODEL",
+            "AILA_DFLASH2_QUANT",
+            "AILA_DFLASH2_GPU_CODEBOOKS",
+        };
+        for (const std::string_view key : kUnsetKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            UnsetProcessEnvUtf8(key);
+        }
+        static constexpr std::pair<std::string_view, std::string_view> kSetKeys[] = {
+            {"AILA_Q4E_SERVER_MTP", "0"},
+            {"AILA_Q4E_MTP_DRAFT", "0"},
+        };
+        for (const auto& [key, val] : kSetKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            SetProcessEnvUtf8(key, val);
+        }
+    }
+    ScopedPdPrefillEnv(const ScopedPdPrefillEnv&) = delete;
+    ScopedPdPrefillEnv& operator=(const ScopedPdPrefillEnv&) = delete;
+    ~ScopedPdPrefillEnv() {
+        for (const auto& [key, value] : saved_) {
+            if (value.has_value()) {
+                SetProcessEnvUtf8(key, *value);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+
 inline bool prefix_diag_enabled() {
     static const bool enabled = [] {
         return aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);

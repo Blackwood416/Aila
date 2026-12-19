@@ -685,6 +685,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
         if (flag == "--dp-devices" || flag == "--pp-devices") return "0,1";
+        if (flag == "--pd-prefill-devices" || flag == "--pd-decode-devices") return "0";
+        if (flag == "--pd-min-prefill-tokens") return "256";
         if (flag == "--pp-split") return "20,20";
         if (flag == "--pp-prefill-micro-chunk") return "1024";
         if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
@@ -1611,6 +1613,149 @@ void TestDpDevicesConfigAndPrecedence() {
 }
 
 
+
+void TestPdDevicesConfigAndPrecedence() {
+    using namespace aila::server;
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aila_v4_pd_test";
+    std::error_code initEc;
+    fs::remove_all(dir, initEc);
+    const auto modelDir = dir / "Qwen4-35B-A3B-BNB-NF4";
+    fs::create_directories(modelDir, initEc);
+    {
+        std::ofstream ofs(modelDir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto fakeWorker = dir / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+
+    struct EnvGuard {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit EnvGuard(std::string k) : key(std::move(k)) {
+            if (const char* v = std::getenv(key.c_str())) prev = v;
+        }
+        ~EnvGuard() {
+#ifdef _WIN32
+            if (prev) _putenv_s(key.c_str(), prev->c_str());
+            else _putenv_s(key.c_str(), "");
+#else
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+#endif
+        }
+        void Set(const char* val) {
+#ifdef _WIN32
+            _putenv_s(key.c_str(), val ? val : "");
+#else
+            if (val && *val) setenv(key.c_str(), val, 1);
+            else unsetenv(key.c_str());
+#endif
+        }
+    };
+    EnvGuard envP("AILA_PD_PREFILL_DEVICES");
+    EnvGuard envD("AILA_PD_DECODE_DEVICES");
+    EnvGuard envThr("AILA_PD_MIN_PREFILL_TOKENS");
+    EnvGuard envDp("AILA_DP_DEVICES");
+    EnvGuard envPp("AILA_PP_DEVICES");
+    envP.Set(""); envD.Set(""); envThr.Set(""); envDp.Set(""); envPp.Set("");
+
+    const auto emptyCfg = dir / "empty.json";
+
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--pd-min-prefill-tokens", "128", "--sessions", "4", "--decode-batch-size", "4",
+            "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.IsPdMode(), "PD mode must be active");
+        Expect(opts.pdPrefillDeviceSelectors == std::vector<std::string>{"level_zero:0"},
+               "PD prefill selector must normalize to level_zero:0");
+        Expect(opts.pdDecodeDeviceSelectors == std::vector<std::string>{"level_zero:1"},
+               "PD decode selector must normalize to level_zero:1");
+        Expect(opts.pdMinPrefillTokens == 128, "PD min prefill tokens must match CLI");
+        Expect(opts.WorkerCount() == 2, "1P1D worker count must be 2");
+        Expect(opts.TotalMaxSessions() == 4, "1P1D total max sessions must equal decode worker sessions");
+    }
+
+    const auto cfgPath = dir / "pd.json";
+    {
+        std::ofstream out(cfgPath);
+        out << R"({"restart_required":{"pd_prefill_devices":"level_zero:0","pd_decode_devices":"level_zero:1,level_zero:2","pd_min_prefill_tokens":512}})";
+    }
+    envP.Set("0");
+    envD.Set("3");
+    envThr.Set("64");
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.pdDecodeDeviceSelectors.size() == 2 && opts.pdMinPrefillTokens == 512,
+               "Config PD settings must override env");
+        Expect(opts.TotalMaxSessions() == 4, "1P2D with sessions=2 must have TotalMaxSessions=4");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1", "--pd-min-prefill-tokens", "32",
+            "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.pdDecodeDeviceSelectors.size() == 1 && opts.pdMinPrefillTokens == 32,
+               "CLI PD settings must override config and env");
+    }
+
+    envP.Set(""); envD.Set(""); envThr.Set("");
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "Unpaired --pd-prefill-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--dp-devices", "0,1", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --dp-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--pp-devices", "0,1", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --pp-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--llm-device-selector", "level_zero:0", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --llm-device-selector must throw");
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1628,6 +1773,7 @@ int main() {
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
         TestDpDevicesConfigAndPrecedence();
+        TestPdDevicesConfigAndPrecedence();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

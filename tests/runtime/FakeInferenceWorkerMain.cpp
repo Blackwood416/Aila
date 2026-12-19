@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <limits>
@@ -210,6 +211,45 @@ public:
     int Capacity() const override { return capacity; }
     int VocabSize() const override { return VocabularySize; }
     size_t CacheBytes() const override { return static_cast<size_t>(capacity) * 16; }
+    bool SupportsStateTransfer() const noexcept override { return true; }
+    size_t EstimateStateTransferBytes() const override {
+        return 16u + history.size() * sizeof(int32_t);
+    }
+    size_t ExportState(void* dst, size_t cap) override {
+        const size_t need = EstimateStateTransferBytes();
+        if (!dst || cap < need) throw std::invalid_argument("Fake export buffer too small");
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        static constexpr char kMagic[8] = {'A','I','L','A','F','A','K','E'};
+        std::memcpy(out, kMagic, 8);
+        const uint64_t count = static_cast<uint64_t>(history.size());
+        std::memcpy(out + 8, &count, sizeof(count));
+        for (size_t i = 0; i < history.size(); ++i) {
+            const int32_t tok = static_cast<int32_t>(history[i]);
+            std::memcpy(out + 16 + i * sizeof(int32_t), &tok, sizeof(tok));
+        }
+        return need;
+    }
+    void ImportState(const void* src, size_t size) override {
+        if (!src || size < 16u) throw std::invalid_argument("Fake import buffer truncated");
+        const uint8_t* in = static_cast<const uint8_t*>(src);
+        static constexpr char kMagic[8] = {'A','I','L','A','F','A','K','E'};
+        if (std::memcmp(in, kMagic, 8) != 0) throw std::runtime_error("Fake import magic mismatch");
+        uint64_t count = 0;
+        std::memcpy(&count, in + 8, sizeof(count));
+        if (count > static_cast<uint64_t>(capacity) || size < 16u + static_cast<size_t>(count) * sizeof(int32_t)) {
+            throw std::runtime_error("Fake import length exceeds capacity or buffer");
+        }
+        history.resize(static_cast<size_t>(count));
+        for (size_t i = 0; i < static_cast<size_t>(count); ++i) {
+            int32_t tok = 0;
+            std::memcpy(&tok, in + 16 + i * sizeof(int32_t), sizeof(tok));
+            history[i] = static_cast<int>(tok);
+        }
+        length = static_cast<int>(count);
+        toolOutput.clear();
+        toolCursor = 0;
+        toolSelected = false;
+    }
     void Reset() override {
         history.clear();
         length = 0;

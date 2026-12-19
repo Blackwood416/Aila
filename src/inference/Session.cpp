@@ -143,6 +143,45 @@ VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::strin
     }
 }
 
+size_t SessionState::EstimateStateTransferBytes() const {
+    std::lock_guard<std::mutex> lock(operationMutex);
+    return backend->EstimateStateTransferBytes();
+}
+
+size_t SessionState::ExportState(void* dst, size_t capacity) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!dst || capacity == 0) {
+            throw Error(ErrorCode::InvalidArgument, "ExportState destination buffer must be non-empty");
+        }
+        const size_t written = backend->ExportState(dst, capacity);
+        Release();
+        return written;
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+void SessionState::ImportState(const void* src, size_t size) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!src || size == 0) {
+            throw Error(ErrorCode::InvalidArgument, "ImportState source buffer must be non-empty");
+        }
+        backend->ImportState(src, size);
+        (void)CheckedContextLength(*backend, capacity);
+        Release();
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
 void SessionState::ApplyVisionPrompt(const std::vector<int>& promptIds) {
     aila::ScopedLogDeferral deferLogs;
     Acquire();
