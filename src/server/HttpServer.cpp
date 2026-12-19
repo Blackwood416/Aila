@@ -3376,6 +3376,11 @@ void RequestRun::Execute() noexcept {
                     ~TransferCleanup() { if (fn) fn(); }
                 } transferCleanup{releaseExportedTransfer};
 
+                const int pdQueueTimeoutMs = std::max(
+                    1000, aila::env::read_int("AILA_PD_QUEUE_TIMEOUT_MS", 120000));
+                const auto pdWaitDeadline = HasTimeout()
+                    ? Deadline()
+                    : (Clock::now() + std::chrono::milliseconds(pdQueueTimeoutMs));
                 const auto pdStartAt = Clock::now();
                 while (!pdCompleted && Alive()) {
                     std::shared_ptr<host::InferenceSession> pSession;
@@ -3391,11 +3396,11 @@ void RequestRun::Execute() noexcept {
                             break;
                         }
                         if (pAcq.allWorkersBusy || !pAcq.slotAcquired || !pAcq.model) {
-                            if (Clock::now() >= createDeadline) {
-                                lastPdError = "Prefill workers busy past wait budget";
+                            if (Clock::now() >= pdWaitDeadline) {
+                                lastPdError = "Prefill workers busy past PD queue wait budget";
                                 break;
                             }
-                            std::this_thread::sleep_for(2ms);
+                            std::this_thread::sleep_for(5ms);
                             continue;
                         }
                         pWorkerIdx = pAcq.workerIndex;
