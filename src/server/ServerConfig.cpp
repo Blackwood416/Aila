@@ -686,8 +686,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
         InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
     }
-    if (config.sessions < 1 || config.sessions > 4) {
-        InvalidParam("restart_required.sessions", "sessions must be in 1..4");
+    if (config.sessions < 1 || config.sessions > 8) {
+        InvalidParam("restart_required.sessions", "sessions must be in 1..8");
     }
     if (config.decodeBatchSize < 1 || config.decodeBatchSize > 4 || config.decodeBatchSize > config.sessions) {
         InvalidParam("restart_required.decode_batch_size", "decode_batch_size must be in 1..4 and <= sessions");
@@ -1441,7 +1441,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
-     "Concurrent request slots, 1..4 (4)"},
+     "Concurrent request slots, 1..8 (4; up to 8 for multi-GPU PP)"},
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
      "Compatible decode rows, 1..4 and <= sessions (4)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
@@ -1937,7 +1937,7 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
             result.cliProvided.reuseSessions = true;
         } else if (name == "--sessions") {
-            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
+            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8, name));
             result.cliProvided.sessions = true;
         } else if (name == "--decode-batch-size") {
             options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
@@ -2188,8 +2188,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
         throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
     }
-    if (options.maxSessions < 1 || options.maxSessions > 4) {
-        throw std::invalid_argument("--sessions must be in 1..4");
+    if (options.maxSessions < 1 || options.maxSessions > 8) {
+        throw std::invalid_argument("--sessions must be in 1..8");
     }
     if (!cliProvided.decodeBatchSize && !filePresence.decodeBatchSize &&
         options.maxDecodeBatchSize > options.maxSessions) {
@@ -2403,11 +2403,21 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             } else {
                 _putenv_s("AILA_DFLASH2_QUANT", "nf4");
             }
+            const auto ppEnvIt = options.env.find("AILA_PP_DEVICES");
+            const auto ppProcEnv = ReadProcessEnvUtf8("AILA_PP_DEVICES");
+            const bool hasPpMultiGpu =
+                (ppEnvIt != options.env.end() && ppEnvIt->second.find(',') != std::string::npos) ||
+                (ppProcEnv && ppProcEnv->find(',') != std::string::npos);
             bool gpuCodebooks = false;
             if (const auto it = options.env.find("AILA_DFLASH2_GPU_CODEBOOKS"); it != options.env.end()) {
                 gpuCodebooks = (it->second == "1" || it->second == "true" || it->second == "on");
             } else if (const auto envCb = ReadProcessEnvUtf8("AILA_DFLASH2_GPU_CODEBOOKS"); envCb) {
                 gpuCodebooks = (*envCb == "1" || *envCb == "true" || *envCb == "on");
+            } else if (hasPpMultiGpu) {
+                gpuCodebooks = true;
+                options.env["AILA_DFLASH2_GPU_CODEBOOKS"] = "1";
+                _putenv_s("AILA_DFLASH2_GPU_CODEBOOKS", "1");
+                DefaultServerLog().Info("server", "[DFlash2 PP] Auto-enabling --dflash2-gpu-codebooks (multi-GPU tail stage VRAM headroom)");
             }
             if (options.mtp == "on") {
                 DefaultServerLog().Warn("server", "[DFlash2] Both --dflash2-model and --mtp=on were configured; disabling built-in MTP so DFlash 2 owns speculative decoding and VRAM budget");
@@ -2422,6 +2432,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
                     ? (gpuCodebooks ? "2100" : "1800")
                     : (gpuCodebooks ? "1620" : "1320");
                 _putenv_s("AILA_Q4E_VRAM_RESERVE_MB", reserve);
+                _putenv_s("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", "1");
             }
         }
     }

@@ -179,8 +179,20 @@ int main(int argc, char** argv) {
             const auto df_abs = std::filesystem::absolute(df_raw, df_ec);
             opts.dflash2_model_dir = (df_ec ? df_raw : df_abs).lexically_normal().u8string();
         }
+        const char* pp_env = std::getenv("AILA_PP_DEVICES");
+        const bool has_pp_multi_gpu = (opts.pp_devices.find(',') != std::string::npos) ||
+                                      (pp_env && std::strchr(pp_env, ',') != nullptr);
+        bool eff_gpu_codebooks = false;
+        if (opts.dflash2_gpu_codebooks >= 0) {
+            eff_gpu_codebooks = (opts.dflash2_gpu_codebooks != 0);
+        } else if (const char* env_cb = std::getenv("AILA_DFLASH2_GPU_CODEBOOKS")) {
+            eff_gpu_codebooks = (std::string(env_cb) == "1" || std::string(env_cb) == "true" || std::string(env_cb) == "on");
+        } else if (has_pp_multi_gpu) {
+            eff_gpu_codebooks = true;
+            AILA_LOG_INFO("[DFlash2 PP] Auto-enabling --dflash2-gpu-codebooks (multi-GPU tail stage VRAM headroom)");
+        }
         set_process_env("AILA_DFLASH2_MODEL", opts.dflash2_model_dir);
-        set_process_env("AILA_DFLASH2_GPU_CODEBOOKS", opts.dflash2_gpu_codebooks ? "1" : "0");
+        set_process_env("AILA_DFLASH2_GPU_CODEBOOKS", eff_gpu_codebooks ? "1" : "0");
         set_process_env("AILA_DFLASH2_QUANT", opts.dflash2_quant);
         if (opts.mtp_mode == 1) {
             AILA_LOG_WARN("[DFlash2] --dflash2-model and --mtp were both specified; disabling built-in MTP so DFlash 2 owns speculative decoding and VRAM budget");
@@ -191,9 +203,10 @@ int main(int argc, char** argv) {
             const bool is_bf16 = (opts.dflash2_quant == "bf16" || opts.dflash2_quant == "BF16" ||
                                   opts.dflash2_quant == "q0" || opts.dflash2_quant == "Q0");
             const char* reserve = is_bf16
-                ? (opts.dflash2_gpu_codebooks ? "2100" : "1800")
-                : (opts.dflash2_gpu_codebooks ? "1620" : "1320");
+                ? (eff_gpu_codebooks ? "2100" : "1800")
+                : (eff_gpu_codebooks ? "1620" : "1320");
             set_process_env("AILA_Q4E_VRAM_RESERVE_MB", reserve);
+            set_process_env("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", "1");
         }
     }
     if (opts.cpu_threads > 0) {

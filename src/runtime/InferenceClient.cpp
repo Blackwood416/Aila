@@ -1234,6 +1234,12 @@ std::shared_ptr<InferenceClient> InferenceClient::Connect(
         std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_context_v1") == options.requiredCapabilities.end()) {
         options.requiredCapabilities.emplace_back("extended_context_v1");
     }
+    if ((options.limits.maxActiveRequests > defaults.maxActiveRequests ||
+         options.limits.maxSessions > defaults.maxSessions ||
+         options.limits.maxOutstandingTokens > wire::kExtendedMaxOutstandingTokens) &&
+        std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "extended_sessions_v1") == options.requiredCapabilities.end()) {
+        options.requiredCapabilities.emplace_back("extended_sessions_v1");
+    }
     if (options.maxDecodeBatchSize > 1 &&
         std::find(options.requiredCapabilities.begin(), options.requiredCapabilities.end(), "continuous_batching_v1") == options.requiredCapabilities.end()) {
         options.requiredCapabilities.emplace_back("continuous_batching_v1");

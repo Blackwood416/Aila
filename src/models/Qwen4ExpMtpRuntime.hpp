@@ -70,6 +70,7 @@ public:
     std::unique_ptr<State> CreateState();
     void SyncPendingL0();
     void SyncDraftQueue();
+    void InvalidateSession(uint64_t session_id, const State* state) noexcept;
     void SuspendState(State&);
     void ResumeState(State&);
     void SaveSnapshot(State&);

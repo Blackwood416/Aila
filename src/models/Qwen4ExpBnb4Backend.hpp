@@ -497,6 +497,7 @@ public:
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session,
                                 const int* tokenIdsDevice, int count);
     void Reset(Session& session);
+    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
     int Truncate(Session& session, int newLength);
     bool SuspendSession(Context& ctx, Session& session);
     void ResumeSession(Context& ctx, Session& session);
@@ -887,7 +888,6 @@ private:
                                 uint32_t sparse_mask, size_t slot_idx);
     bool TryForwardL0BatchDecode(Context& ctx, const std::vector<Session*>& sessions,
                                  const int* tokenIdsDevice, const int* hostTokenIds);
-    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
     static constexpr size_t kMaxBatchL0Plans = 8;
     std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kMaxBatchL0Plans> l0_batch_decode_plans_;
     uint64_t l0_batch_plan_tick_ = 0;

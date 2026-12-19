@@ -3853,6 +3853,7 @@ int RunHttpServer(const ServerOptions& options,
 
                     host::InferenceClientOptions clientOptions;
                     clientOptions.limits.maxActiveRequests = options.maxSessions;
+                    clientOptions.limits.maxSessions = options.SessionCapacity();
                     clientOptions.limits.maxPromptTokens = options.contextTokens;
                     clientOptions.limits.maxAttachmentBytes = std::max(clientOptions.limits.maxAttachmentBytes,
                         options.contextTokens * uint32_t{sizeof(int32_t)});

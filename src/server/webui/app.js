@@ -2678,7 +2678,7 @@
       cfgInputField('restart_required', 'tts_max_seq', 'int', 'cfgTtsMaxSeq', t('cfgTtsMaxSeqHint'), actRr.tts_max_seq ?? 4096, savRr.tts_max_seq ?? 4096, { min: 32, max: 262144, step: 64 }) +
       cfgInputField('restart_required', 'context', 'int', 'cfgContext', t('cfgContextHint'), actRr.context, savRr.context, { min: 32, max: 1048576, step: 64 }) +
       cfgInputField('restart_required', 'prefill_chunk_size', 'int', 'cfgPrefillChunk', t('cfgPrefillChunkHint'), actRr.prefill_chunk_size, savRr.prefill_chunk_size, { min: 1, max: 8192, step: 64 }) +
-      cfgInputField('restart_required', 'sessions', 'int', 'cfgSessions', t('cfgSessionsHint'), actRr.sessions, savRr.sessions, { min: 1, max: 4, step: 1 }) +
+      cfgInputField('restart_required', 'sessions', 'int', 'cfgSessions', t('cfgSessionsHint'), actRr.sessions, savRr.sessions, { min: 1, max: 8, step: 1 }) +
       cfgInputField('restart_required', 'decode_batch_size', 'int', 'cfgDecodeBatch', t('cfgDecodeBatchHint'), actRr.decode_batch_size, savRr.decode_batch_size, { min: 1, max: 4, step: 1 }) +
       cfgInputField('restart_required', 'reuse_sessions', 'bool', 'cfgReuseSessions', t('cfgReuseSessionsHint'), actRr.reuse_sessions, savRr.reuse_sessions) +
       cfgInputField('restart_required', 'mtp', 'select', 'cfgMtp', t('cfgMtpHint'), actRr.mtp, savRr.mtp, { options: ['auto', 'on', 'off'] }) +

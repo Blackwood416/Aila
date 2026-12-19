@@ -8,6 +8,7 @@
 #include <level_zero/ze_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -19,6 +20,8 @@
 
 struct Qwen4ExpMtpDraft::L0DraftCache {
     struct Entry {
+        uint64_t state_id = 0;
+        uint64_t buffer_gen = 0;
         const void* hidden_ptr = nullptr;
         const void* k_ptr = nullptr;
         const void* v_ptr = nullptr;
@@ -46,9 +49,11 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
         bool lm_head_q8 = false;
         bool with_argmax = false;
         ze_command_list_handle_t cl = nullptr;
+        aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
     };
 
     struct CopyEntry {
+        uint64_t state_id = 0;
         void* dst = nullptr;
         const void* src = nullptr;
         size_t bytes = 0;
@@ -67,7 +72,6 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     float* d_router_weights = nullptr;
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
-    aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
     float* d_sdpa_partials = nullptr;
     int32_t* d_argmax_scratch = nullptr;
     aurex::ArgmaxMarginResult* d_argmax_out = nullptr;
@@ -86,6 +90,10 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
             if (e.cl) {
                 (void)zeCommandListDestroy(e.cl);
                 e.cl = nullptr;
+            }
+            if (e.d_kv_maps && actx && actx->ze_context()) {
+                (void)zeMemFree(actx->ze_context(), e.d_kv_maps);
+                e.d_kv_maps = nullptr;
             }
         }
         entries.clear();
@@ -111,7 +119,6 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
             free_m(d_router_weights);
             free_m(d_kv_segs);
             free_m(h_kv_segs);
-            free_m(d_kv_maps);
             free_m(d_sdpa_partials);
             free_m(d_argmax_scratch);
             free_m(d_argmax_out);
@@ -687,7 +694,9 @@ size_t Qwen4ExpMtpDraft::StateDeviceBytes(int capacity) {
 std::unique_ptr<Qwen4ExpMtpDraft::State> Qwen4ExpMtpDraft::CreateState(int capacity) {
     Require(capacity > 0 && capacity <= target_.max_seq_len(),
             "MTP draft capacity exceeds the target sequence budget");
+    static std::atomic<uint64_t> s_next_mtp_state_id{1};
     auto state = std::make_unique<State>();
+    state->state_id = s_next_mtp_state_id.fetch_add(1, std::memory_order_relaxed);
     state->capacity = capacity;
     auto& cache = state->cache;
     if (ShouldStreamKv(capacity)) {
@@ -812,6 +821,8 @@ void Qwen4ExpMtpDraft::SuspendState(State& state, int validTokenCount) {
     cache.indexer_k = Tensor();
     cache.indexer_compressed_k = Tensor();
     state.gpu_suspended = true;
+    ++state.buffer_gen;
+    InvalidateState(state.state_id);
 }
 
 void Qwen4ExpMtpDraft::ResumeState(State& state) {
@@ -870,6 +881,7 @@ void Qwen4ExpMtpDraft::ResumeState(State& state) {
     std::vector<bf16>().swap(state.suspended_indexer_k);
     state.suspended_token_count = 0;
     state.gpu_suspended = false;
+    ++state.buffer_gen;
 }
 
 void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
@@ -1546,11 +1558,36 @@ void Qwen4ExpMtpDraft::FlushAsyncL0Kv() {
     }
 }
 
+void Qwen4ExpMtpDraft::InvalidateState(uint64_t state_id) noexcept {
+    if (state_id == 0 || !l0_cache_) return;
+    try { FlushAsyncL0Kv(); } catch (...) {}
+    auto& dc = *l0_cache_;
+    for (auto it = dc.entries.begin(); it != dc.entries.end(); ) {
+        if (it->state_id == state_id) {
+            if (it->cl) (void)zeCommandListDestroy(it->cl);
+            if (it->d_kv_maps && dc.actx && dc.actx->ze_context()) {
+                (void)zeMemFree(dc.actx->ze_context(), it->d_kv_maps);
+            }
+            it = dc.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = dc.copy_entries.begin(); it != dc.copy_entries.end(); ) {
+        if (it->state_id == state_id) {
+            if (it->cl) (void)zeCommandListDestroy(it->cl);
+            it = dc.copy_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool Qwen4ExpMtpDraft::LastStepUsedL0() const noexcept {
     return l0_cache_ && l0_cache_->last_step_was_l0;
 }
 
-bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t elems) {
+bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t elems, uint64_t state_id) {
     if (!l0_cache_ || !l0_cache_->actx || !l0_cache_->events || !dst || !src || elems == 0) {
         return false;
     }
@@ -1559,7 +1596,7 @@ bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t e
     const size_t bytes = elems * sizeof(bf16);
     L0DraftCache::CopyEntry* found = nullptr;
     for (auto& c : dc.copy_entries) {
-        if (c.dst == dst && c.src == src && c.bytes == bytes) {
+        if (c.state_id == state_id && c.dst == dst && c.src == src && c.bytes == bytes) {
             found = &c;
             break;
         }
@@ -1573,6 +1610,7 @@ bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t e
             dc.copy_entries.clear();
         }
         L0DraftCache::CopyEntry ce{};
+        ce.state_id = state_id;
         ce.dst = dst;
         ce.src = src;
         ce.bytes = bytes;
@@ -1678,7 +1716,6 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         l0_cache_->d_router_weights = static_cast<float*>(alloc_d(64));
         l0_cache_->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_d(sizeof(aurex::detail::KvStreamWriteDesc)));
         l0_cache_->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
-        l0_cache_->d_kv_maps = static_cast<aurex::detail::QsaKvStreamMapDesc*>(alloc_d(sizeof(aurex::detail::QsaKvStreamMapDesc)));
         l0_cache_->d_argmax_scratch = static_cast<int32_t*>(alloc_d(320 * sizeof(int32_t)));
         l0_cache_->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_d(sizeof(aurex::ArgmaxMarginResult)));
         l0_cache_->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_h(sizeof(aurex::ArgmaxMarginResult)));
@@ -1725,7 +1762,8 @@ bool Qwen4ExpMtpDraft::TryStepL0(
 
     L0DraftCache::Entry* found = nullptr;
     for (auto& e : dc.entries) {
-        if (e.hidden_ptr == hidden && e.k_ptr == k_ptr && e.v_ptr == v_ptr &&
+        if (e.state_id == state.state_id && e.buffer_gen == state.buffer_gen &&
+            e.hidden_ptr == hidden && e.k_ptr == k_ptr && e.v_ptr == v_ptr &&
             e.k_scale_ptr == ks_ptr && e.v_scale_ptr == vs_ptr &&
             e.idx_k_ptr == ik_ptr && e.comp_k_ptr == ck_ptr && e.pt_ptr == pt_ptr &&
             e.hidden4_ptr == b.hidden4.data() && e.x_ptr == b.x.data() &&
@@ -1747,10 +1785,20 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             actx.sync_compute();
             for (auto& e : dc.entries) {
                 if (e.cl) (void)zeCommandListDestroy(e.cl);
+                if (e.d_kv_maps && dc.actx && dc.actx->ze_context()) {
+                    (void)zeMemFree(dc.actx->ze_context(), e.d_kv_maps);
+                }
             }
             dc.entries.clear();
         }
+        L0DraftCache::Entry entry{};
         if (kv_stream) {
+            ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+            draft_l0_check(zeMemAllocDevice(actx.ze_context(), &mdesc,
+                                            sizeof(aurex::detail::QsaKvStreamMapDesc), 64,
+                                            actx.ze_device(),
+                                            reinterpret_cast<void**>(&entry.d_kv_maps)),
+                           "draft alloc entry.d_kv_maps");
             auto& m = cache.kv_stream_map;
             aurex::detail::QsaKvStreamMapDesc h_map{};
             h_map.page_table = m.page_table.data_as<int32_t>();
@@ -1762,10 +1810,10 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             h_map.ctl = m.ctl.data_as<int32_t>();
             h_map.n_blocks = m.n_blocks;
             h_map.n_slots = m.n_slots;
-            ctx_.memcpy_h2d(dc.d_kv_maps, &h_map, sizeof(h_map));
+            ctx_.memcpy_h2d(entry.d_kv_maps, &h_map, sizeof(h_map));
         }
-
-        L0DraftCache::Entry entry{};
+        entry.state_id = state.state_id;
+        entry.buffer_gen = state.buffer_gen;
         entry.hidden_ptr = hidden;
         entry.k_ptr = k_ptr;
         entry.v_ptr = v_ptr;
@@ -1899,7 +1947,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             if (kv_stream) {
                 aurex::detail::append_qsa_kv_stream_resolve_ctrl_l0(
                     actx, cl,
-                    dc.d_kv_maps, dc.d_kv_segs,
+                    entry.d_kv_maps, dc.d_kv_segs,
                     cache.k.data(), cache.v.data(), kv_dtype,
                     cache.k_scale.valid() ? cache.k_scale.data_as<float>() : nullptr,
                     cache.v_scale.valid() ? cache.v_scale.data_as<float>() : nullptr,

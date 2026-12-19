@@ -284,6 +284,19 @@ bool Qwen4ExpBnb4Backend::load(
                         for (int s = 0; s < stages; ++s) {
                             pp_layer_splits[static_cast<size_t>(s)] = (base_blocks + (s < rem_blocks ? 1 : 0)) * 4;
                         }
+                        const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+                        const bool auto_mtp = !auto_dflash2 &&
+                            (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                             aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+                        if (stages == 2 && (auto_dflash2 || auto_mtp) && blocks >= 6 && rem_blocks == 0) {
+                            // Shift 1 four-layer Hybrid block from tail to head so tail GPU headroom
+                            // balances lm_head + speculative drafter (MTP/DFlash2) under PP Ping-Pong.
+                            pp_layer_splits[0] += 4;
+                            pp_layer_splits[1] -= 4;
+                            AILA_LOG_INFO("[Qwen4Exp PP] Auto speculative asymmetric split (%s on tail stage): [%d, %d]",
+                                          auto_dflash2 ? "DFlash2" : "MTP",
+                                          pp_layer_splits[0], pp_layer_splits[1]);
+                        }
                     } else {
                         const int base = total_layers / stages;
                         const int rem = total_layers % stages;
@@ -770,8 +783,14 @@ bool Qwen4ExpBnb4Backend::load(
             (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) * sizeof(float);
         const size_t non_kv_session_state = device_indexer_k_bytes + indexer_compressed_k_bytes + recurrent_bytes;
         const size_t total_session_state = kv_bytes + kv_scale_bytes + kv_stream_map_bytes + non_kv_session_state;
+        const int raw_reserve_mb = aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050);
+        const bool tail_only_reserve = aila::env::read_flag("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", false);
+        const int effective_reserve_mb =
+            (tail_only_reserve && stage_cfg_.is_pipeline() && !stage_cfg_.is_last_stage())
+                ? 1050
+                : raw_reserve_mb;
         const size_t max_reserve =
-            static_cast<size_t>(std::max(0, aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050))) << 20;
+            static_cast<size_t>(std::max(0, effective_reserve_mb)) << 20;
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
             std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));

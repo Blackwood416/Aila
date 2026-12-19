@@ -230,6 +230,13 @@ public:
                 --model->q4eResidentCount;
             }
         }
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            const uint64_t sid = cache->session_instance_id();
+            if (model->mtp) {
+                model->mtp->InvalidateSession(sid, mtpState.get());
+            }
+            ModelBackend().InvalidateBatchL0PlansForSession(sid);
+        }
         dflash2State.reset();
         mtpState.reset();
         cache.reset();
@@ -255,8 +262,18 @@ public:
         if (model->dflash2) model->dflash2->SyncPendingL0();
     }
     void SyncPendingAuxL0NoThrow() noexcept {
-        try { if (model->mtp) model->mtp->SyncPendingL0(); } catch (...) {}
-        try { if (model->dflash2) model->dflash2->SyncPendingL0(); } catch (...) {}
+        try {
+            if (model->mtp) {
+                model->mtp->SyncPendingL0();
+                model->mtp->SyncDraftQueue();
+            }
+        } catch (...) {}
+        try {
+            if (model->dflash2) {
+                model->dflash2->SyncPendingL0();
+                model->dflash2->SyncDraftQueue();
+            }
+        } catch (...) {}
     }
     bool SuspendGpuStateLocked() override {
         if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
@@ -526,9 +543,13 @@ public:
         appliedVisionSpans.clear();
         SyncPendingAuxL0();
         MutateCache([&] { ModelBackend().Reset(*cache); });
-        if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
+        if (model->mtp && mtpState) {
+            model->mtp->RestoreSnapshot(*mtpState, 0);
+            model->mtp->SyncDraftQueue();
+        }
         if (model->dflash2 && dflash2State) {
             model->dflash2->RestoreSnapshot(model->device->context, *dflash2State, 0, false);
+            model->dflash2->SyncDraftQueue();
             dflash2Valid = false;
         } else if (dflash2State) {
             dflash2State->Reset();

@@ -360,6 +360,28 @@ void Qwen4ExpMtpRuntime::SyncDraftQueue() {
     }
 }
 
+void Qwen4ExpMtpRuntime::InvalidateSession(uint64_t session_id, const State* state) noexcept {
+    auto clear_stage = [session_id](StageState& st) {
+        if (st.l0Capture) {
+            try { st.l0Capture->wait_pending(); } catch (...) {}
+            for (auto& e : st.l0Capture->entries) {
+                if (e.session_id == session_id) st.l0Capture->destroy_entry(e);
+            }
+        }
+        if (st.l0Rollback) {
+            try { st.l0Rollback->wait_pending(); } catch (...) {}
+            for (auto& e : st.l0Rollback->entries) {
+                if (e.session_id == session_id) st.l0Rollback->destroy_entry(e);
+            }
+        }
+    };
+    for (auto& st : stages_) clear_stage(*st);
+    if (stage0_slot1_) clear_stage(*stage0_slot1_);
+    if (draft && state && state->draft) {
+        draft->InvalidateState(state->draft->state_id);
+    }
+}
+
 size_t Qwen4ExpMtpRuntime::SessionBytes(int cap) {
     return aila::memory::checked_memory_sum(
         Qwen4ExpMtpDraft::StateDeviceBytes(cap),
@@ -1696,7 +1718,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
                draft->TryCopyHiddenL0Async(
                    state.lastHidden.data_as<bf16>(),
                    draftTarget_->buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * hcStride,
-                   hcStride)) {
+                   hcStride, state.draft ? state.draft->state_id : 0u)) {
         state.draft->cache.num_compressed_blocks = savedDraftBlocksAfterStep1;
         zeroSyclTailUsed = true;
     } else {
@@ -2110,7 +2132,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::RunSpecStageTailAndDraft
         draft->TryCopyHiddenL0Async(
             state.lastHidden.data_as<bf16>(),
             draftTarget_->buf_.hidden4.data_as<bf16>() + size_t(emitted - 1) * hcStride,
-            hcStride)) {
+            hcStride, state.draft ? state.draft->state_id : 0u)) {
         state.draft->cache.num_compressed_blocks = sctx.savedDraftBlocksAfterStep1;
         zeroSyclTailUsed = true;
     } else {

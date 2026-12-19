@@ -98,7 +98,7 @@ struct CLIOptions {
     int cpu_threads = 0;             // --cpu-threads (0 = default, 1..18)
     int ple_host_ram = -1;           // --ple-host-ram / --no-ple-host-ram (-1 = env default)
     std::string dflash2_model_dir;   // --dflash2-model <path> (opt-in DFlash 2 drafter)
-    bool dflash2_gpu_codebooks = false; // --dflash2-gpu-codebooks (keep 242MB codebooks in VRAM)
+    int dflash2_gpu_codebooks = -1;     // --dflash2-gpu-codebooks / --no-dflash2-gpu-codebooks (-1 = auto: on for PP)
     std::string dflash2_quant = "nf4";  // --dflash2-quant <nf4|bf16|q1|q2|q3> (default: nf4=q2)
     std::string pp_devices;             // --pp-devices <0,1> (Qwen4Exp multi-GPU pipeline parallelism)
     std::string pp_split;               // --pp-split <20,20> (optional per-stage layer counts)

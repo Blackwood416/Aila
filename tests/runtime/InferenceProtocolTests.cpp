@@ -187,8 +187,20 @@ void TestLimitsAndNegotiation() {
     finite.maxSessionCacheBytes = 10;
     Expect(!wire::validate_limits(defaults, error, finite), "Unlimited requested cache escaped a finite ceiling");
     wire::Limits widenedCeiling = defaults;
-    widenedCeiling.maxSessions = 5;
+    widenedCeiling.maxSessions = wire::kExtendedMaxSessions + 1;
     Expect(!wire::validate_limits(widenedCeiling, error, widenedCeiling), "A caller-supplied ceiling bypassed absolute hard limits");
+    const wire::Limits extSess = wire::configure_limits_ceiling(
+        defaults, {std::string(wire::kExtendedSessionsCapability)});
+    Expect(extSess.maxSessions == wire::kExtendedMaxSessions &&
+           extSess.maxActiveRequests == wire::kExtendedMaxActiveRequests &&
+           extSess.maxOutstandingTokens == wire::kExtendedSessionsMaxOutstandingTokens &&
+           extSess.maxPromptTokens == defaults.maxPromptTokens,
+           "extended_sessions_v1 ceiling mismatch");
+    wire::Limits sessReq = defaults;
+    sessReq.maxSessions = wire::kExtendedMaxSessions;
+    sessReq.maxActiveRequests = wire::kExtendedMaxActiveRequests;
+    Expect(wire::validate_limits(sessReq, error, extSess), "extended_sessions_v1 rejected valid 8-session request");
+    Expect(!wire::validate_limits(sessReq, error, defaults), "default ceiling accepted 8-session request without capability");
 }
 
 void TestPrefixAndEnvelope() {
@@ -354,6 +366,7 @@ void TestModelCapabilities() {
     current.emplace_back("extended_generation_v1");
     current.emplace_back("extended_generation_v2");
     current.emplace_back("extended_context_v1");
+    current.emplace_back("extended_sessions_v1");
     current.emplace_back("worker_log_control_v1");
     current.emplace_back("runtime_memory_v1");
     current.emplace_back("continuous_batching_v1");
@@ -478,7 +491,9 @@ void TestExtendedContextLimits() {
     Expect(absolute.maxPromptTokens == wire::kExtendedMaxPromptTokens &&
                absolute.maxAttachmentBytes == wire::kExtendedMaxAttachmentBytes &&
                absolute.maxPrefillChunkSize == wire::kExtendedMaxPrefillChunkSize &&
-               absolute.maxOutstandingTokens == wire::kExtendedMaxOutstandingTokens &&
+               absolute.maxOutstandingTokens == wire::kExtendedSessionsMaxOutstandingTokens &&
+               absolute.maxActiveRequests == wire::kExtendedMaxActiveRequests &&
+               absolute.maxSessions == wire::kExtendedMaxSessions &&
                absolute.maxIngressBytes == wire::kExtendedMaxIngressBytes &&
                absolute.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
            "Absolute combination ceiling lost an extended field");

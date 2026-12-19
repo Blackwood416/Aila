@@ -122,6 +122,15 @@ inline constexpr uint64_t kExtendedMaxOutstandingTokens =
     4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 inline constexpr uint64_t kExtendedMaxIngressBytes = 32ULL * 1024 * 1024;
 Limits extended_context_limits() noexcept;
+// Optional extended_sessions_v1 raises concurrent session and active-request
+// ceilings to 8 (e.g. dual-GPU PP 4+4 micro-batch Ping-Pong) and scales the
+// aggregate outstanding token ceiling accordingly.
+inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
+inline constexpr uint32_t kExtendedMaxSessions = 8;
+inline constexpr uint32_t kExtendedMaxActiveRequests = 8;
+inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
+    8ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
+Limits extended_sessions_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1
 // alone or in combination; no single field is widened beyond its own design.

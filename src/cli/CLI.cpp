@@ -534,7 +534,11 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
             continue;
         }
         if (arg == "--dflash2-gpu-codebooks") {
-            opts.dflash2_gpu_codebooks = true;
+            opts.dflash2_gpu_codebooks = 1;
+            continue;
+        }
+        if (arg == "--no-dflash2-gpu-codebooks") {
+            opts.dflash2_gpu_codebooks = 0;
             continue;
         }
         if (arg == "--pp-devices" && i + 1 < argc) {

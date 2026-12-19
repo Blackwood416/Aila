@@ -1846,6 +1846,9 @@ void Qwen4ExpBnb4Backend::InvalidateBatchL0PlansForSession(uint64_t session_id) 
         }
         if (match) slot.reset();
     }
+    for (auto& peer : pp_peers_) {
+        if (peer.backend) peer.backend->InvalidateBatchL0PlansForSession(session_id);
+    }
 }
 
 bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(

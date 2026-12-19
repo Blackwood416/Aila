@@ -28,6 +28,8 @@ public:
     static constexpr int kMtpBatchEmbedTile = 512;
     static constexpr int kMtpStreamResidentTokens = 16384;
     struct State {
+        uint64_t state_id = 0;
+        uint64_t buffer_gen = 0;
         Qwen4ExpLayerCache cache;
         int capacity = 0;
         int kv_host_allocated_tokens = 0;
@@ -64,8 +66,10 @@ public:
     void StepBatchKvOnly(State& state, const sycl::ext::oneapi::bfloat16* hidden,
                          const int* tokens, int count, int startPosition);
     bool TryCopyHiddenL0Async(sycl::ext::oneapi::bfloat16* dst,
-                              const sycl::ext::oneapi::bfloat16* src, size_t elems);
+                              const sycl::ext::oneapi::bfloat16* src, size_t elems,
+                              uint64_t state_id = 0);
     void FlushAsyncL0Kv();
+    void InvalidateState(uint64_t state_id) noexcept;
     bool LastStepUsedL0() const noexcept;
     int NumExpertSlots() const noexcept { return num_slots_; }
 

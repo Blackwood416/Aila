@@ -583,11 +583,19 @@ Limits extended_context_limits() noexcept {
 // bound is independent of the others. The elementwise maximum therefore admits
 // either extension alone or both together without widening a single field past
 // its own designed ceiling.
+Limits extended_sessions_limits() noexcept {
+    auto limits = hard_limits();
+    limits.maxActiveRequests = kExtendedMaxActiveRequests;
+    limits.maxSessions = kExtendedMaxSessions;
+    limits.maxOutstandingTokens = kExtendedSessionsMaxOutstandingTokens;
+    return limits;
+}
 Limits absolute_limits() noexcept {
     const auto generation = extended_generation_v2_limits();
     const auto context = extended_context_limits();
+    const auto sessions = extended_sessions_limits();
     auto limits = hard_limits();
-#define AILA_ABSOLUTE_LIMIT(field) limits.field = (std::max)(generation.field, context.field);
+#define AILA_ABSOLUTE_LIMIT(field) limits.field = (std::max)((std::max)(generation.field, context.field), sessions.field);
     AILA_V2_LIMIT_FIELDS(AILA_ABSOLUTE_LIMIT)
 #undef AILA_ABSOLUTE_LIMIT
     return limits;
@@ -613,6 +621,14 @@ Limits configure_limits_ceiling(const Limits& offered,
         if (ceiling.maxOutstandingTokens == defaults.maxOutstandingTokens) ceiling.maxOutstandingTokens = kExtendedMaxOutstandingTokens;
         if (ceiling.maxIngressBytes == defaults.maxIngressBytes) ceiling.maxIngressBytes = kExtendedMaxIngressBytes;
     }
+    if (std::find(requiredCapabilities.begin(), requiredCapabilities.end(), kExtendedSessionsCapability) != requiredCapabilities.end()) {
+        if (ceiling.maxActiveRequests == defaults.maxActiveRequests) ceiling.maxActiveRequests = kExtendedMaxActiveRequests;
+        if (ceiling.maxSessions == defaults.maxSessions) ceiling.maxSessions = kExtendedMaxSessions;
+        if (ceiling.maxOutstandingTokens == defaults.maxOutstandingTokens ||
+            ceiling.maxOutstandingTokens == kExtendedMaxOutstandingTokens) {
+            ceiling.maxOutstandingTokens = kExtendedSessionsMaxOutstandingTokens;
+        }
+    }
     return ceiling;
 }
 std::vector<std::string> default_capabilities() {
@@ -633,6 +649,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("extended_generation_v1");
     capabilities.emplace_back("extended_generation_v2");
     capabilities.emplace_back("extended_context_v1");
+    capabilities.emplace_back("extended_sessions_v1");
     capabilities.emplace_back("worker_log_control_v1");
     capabilities.emplace_back("runtime_memory_v1");
     capabilities.emplace_back("continuous_batching_v1");
