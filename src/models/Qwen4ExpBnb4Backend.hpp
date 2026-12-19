@@ -462,7 +462,8 @@ public:
     bool SupportsDecodeBatch() const noexcept { return true; }
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* tokenIdsDevice,
-                               const int* hostTokenIds = nullptr);
+                               const int* hostTokenIds = nullptr,
+                               bool skipLogitsD2DIfL0Argmax = false);
     Tensor& Forward(Context& ctx, Session& session,
                     const int* tokenIdsDevice, int count,
                     const ForwardOptions& options = {});
@@ -485,7 +486,8 @@ public:
     bool TryForwardL0DecodeStage(Context& ctx, Session& session, const int* tokenIdsDevice,
                                  const ForwardOptions& options, int count);
     bool TryForwardL0BatchDecodeStage(Context& ctx, const std::vector<Session*>& sessions,
-                                      const int* tokenIdsDevice, const int* hostTokenIds);
+                                      const int* tokenIdsDevice, const int* hostTokenIds,
+                                      bool skipLogitsD2DIfL0Argmax = false);
     bool ConsumeLastL0Argmax(int* outToken) {
         if (last_l0_argmax_rows_ == 1) {
             const auto& lr = last_l0_argmax_[0];

@@ -694,7 +694,18 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.decode_verification &&
         checkpoint_after == 0 && !options.capture_snapshot &&
         !dflash2_capture_.aux_hidden_concat_dev) {
-        const int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", 1024);
+        int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+        if (micro_chunk < 0) {
+            // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
+            //   <=1024: single chunk (avoids small-tile XMX underutilization)
+            //   <=3072: 1024 (2-3 chunks)
+            //   <=6144: 2048 (2-3 chunks)
+            //   > 6144: 4096 (keeps >=128 tok/expert for LargeTile XMX while overlapping stages)
+            if (count <= 1024) micro_chunk = 0;
+            else if (count <= 3072) micro_chunk = 1024;
+            else if (count <= 6144) micro_chunk = 2048;
+            else micro_chunk = 4096;
+        }
         if (micro_chunk > 0 && count > micro_chunk) {
             return ForwardPrefillPipelined(ctx, session, tokenIdsDevice, count, options, micro_chunk);
         }
@@ -1827,6 +1838,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
     }
 
     pp_transport_->ResetAbort();
+    const bool pp_prof = aila::env::read_flag("AILA_PP_PROFILE", false);
+    const auto pp_t0 = std::chrono::steady_clock::now();
+    auto pp_ms = [&]() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+    };
 
     auto make_chunk_opts = [&](int chunk_idx, int offset, int chunk_len, bool is_head, bool is_last) {
         ForwardOptions co = options;
@@ -1859,11 +1875,19 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
                     const int chunk_len = std::min(micro_chunk, count - offset);
                     const uint32_t slot = static_cast<uint32_t>(c & 1);
                     const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+                    const double tr0 = pp_prof ? pp_ms() : 0.0;
                     const auto meta = pp_transport_->Recv(
                         static_cast<int>(p), slot, *st.ctx,
                         st.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+                    const double tf0 = pp_prof ? pp_ms() : 0.0;
                     ForwardOptions popts = make_chunk_opts(c, offset, chunk_len, false, is_last);
                     (void)st.backend->ForwardFollowerStage(*st.ctx, *peer_sess, chunk_len, true, popts);
+                    if (pp_prof) {
+                        st.ctx->synchronize();
+                        const double tf1 = pp_ms();
+                        AILA_LOG_INFO("[PP-Prof] Stage%zu chunk=%d/%d len=%d recv=[%.1f->%.1f]ms fwd=[%.1f->%.1f]ms (dur=%.1fms)",
+                                      p + 1, c, num_chunks, chunk_len, tr0, tf0, tf0, tf1, tf1 - tf0);
+                    }
                     if (p + 1 < pp_peers_.size()) {
                         pp_transport_->Send(
                             static_cast<int>(p + 1), slot, *st.ctx,
@@ -1885,9 +1909,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
             const int chunk_len = std::min(micro_chunk, count - offset);
             const uint32_t slot = static_cast<uint32_t>(c & 1);
             const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+            const double ts0 = pp_prof ? pp_ms() : 0.0;
             ForwardOptions c0_opts = make_chunk_opts(c, offset, chunk_len, true, false);
             const int* dev_ids_c = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
             (void)ForwardImpl(ctx, session, dev_ids_c, chunk_len, true, c0_opts, /*run_pp_relay=*/false);
+            const double tsend0 = pp_prof ? pp_ms() : 0.0;
 
             aila::multigpu::TransferMeta meta{};
             meta.rows = chunk_len;
@@ -1895,6 +1921,11 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
             meta.hidden_bytes = h4_bytes;
             meta.sequence_id = static_cast<uint64_t>(base_start_pos + offset);
             pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
+            if (pp_prof) {
+                const double tsend1 = pp_ms();
+                AILA_LOG_INFO("[PP-Prof] Stage0 chunk=%d/%d len=%d fwd_submit=[%.1f->%.1f]ms send_sync=[%.1f->%.1f]ms (total=%.1fms)",
+                              c, num_chunks, chunk_len, ts0, tsend0, tsend0, tsend1, tsend1 - ts0);
+            }
         }
     } catch (...) {
         first_error = std::current_exception();

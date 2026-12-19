@@ -1214,7 +1214,13 @@ bool Qwen4ExpBnb4Backend::load(
             PeerStage peer;
             peer.device_index = pp_device_indices[s];
             const sycl::device& target_dev = stage_devs[s];
-            const bool in_stage0_ctx =
+#ifdef _WIN32
+            constexpr bool kDefaultSharedCtx = false;
+#else
+            constexpr bool kDefaultSharedCtx = true;
+#endif
+            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+            const bool in_stage0_ctx = allow_shared_ctx &&
                 std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
             const sycl::context& target_sycl_ctx =
                 in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
@@ -1235,6 +1241,7 @@ bool Qwen4ExpBnb4Backend::load(
             pcfg.vram_share_divisor = std::max(1, share_div);
             cursor += pp_layer_splits[s];
             peer.backend->SetPipelineStageConfig(pcfg);
+            peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
 
             AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
                           pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,

@@ -1957,25 +1957,27 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     auto& actx = ctx.aurex();
     if (!actx.ze_compute_queue() || !actx.ze_context() || !actx.ze_device()) return false;
 
-    bool ple_l0_ok = ple_.is_initialized() &&
-        ple_.embed_dim() == hidden_size_ &&
-        ple_.hc_hidden_size() == 4 * hidden_size_ &&
-        ple_.pinned_staging_embed_slot0() != nullptr &&
-        ple_.dev_embed_slot0() != nullptr &&
-        bnb4_l0_eligible(ple_.key_proj()) &&
-        bnb4_l0_eligible(ple_.value_proj()) &&
-        ple_.norm_key_weight().valid() &&
-        ple_.norm_query_weight().valid() &&
-        ple_.norm_conv_weight().valid() &&
-        ple_.conv1d_weight_ptr() != nullptr;
-    for (int r = 0; r < rows && ple_l0_ok; ++r) {
-        const auto& s = *sessions[static_cast<size_t>(r)];
-        if (!s.ple_state_.conv_state.valid() || s.ple_state_.conv_head_dev.valid()) {
-            ple_l0_ok = false;
+    if (is_first) {
+        bool ple_l0_ok = ple_.is_initialized() &&
+            ple_.embed_dim() == hidden_size_ &&
+            ple_.hc_hidden_size() == 4 * hidden_size_ &&
+            ple_.pinned_staging_embed_slot0() != nullptr &&
+            ple_.dev_embed_slot0() != nullptr &&
+            bnb4_l0_eligible(ple_.key_proj()) &&
+            bnb4_l0_eligible(ple_.value_proj()) &&
+            ple_.norm_key_weight().valid() &&
+            ple_.norm_query_weight().valid() &&
+            ple_.norm_conv_weight().valid() &&
+            ple_.conv1d_weight_ptr() != nullptr;
+        for (int r = 0; r < rows && ple_l0_ok; ++r) {
+            const auto& s = *sessions[static_cast<size_t>(r)];
+            if (!s.ple_state_.conv_state.valid() || s.ple_state_.conv_head_dev.valid()) {
+                ple_l0_ok = false;
+            }
         }
+        if (!ple_l0_ok) return false;
+        ple_.ensure_l0_compute_capacity(ctx, rows);
     }
-    if (!ple_l0_ok) return false;
-    ple_.ensure_l0_compute_capacity(ctx, rows);
 
     auto plan = std::make_unique<Qwen4ExpL0DecodePlan>();
     plan->actx = &actx;
@@ -2026,7 +2028,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         plan->batch_session_ids[static_cast<size_t>(r)] = s.session_instance_id();
         plan->batch_session_gens[static_cast<size_t>(r)] = s.buffer_generation();
         plan->batch_session_caps[static_cast<size_t>(r)] = s.Capacity();
-        plan->batch_ple_conv_ptr[static_cast<size_t>(r)] = s.ple_state_.conv_state.data();
+        plan->batch_ple_conv_ptr[static_cast<size_t>(r)] = is_first ? s.ple_state_.conv_state.data() : nullptr;
         if (first_lin_L >= 0) {
             plan->batch_lin_ptr0[static_cast<size_t>(r)] = s.layerCaches_[first_lin_L].linear_state.data();
         }
@@ -2706,7 +2708,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
             p->tail_only != cur_tail_only ||
             p->runtime_gen != runtime_generation_ || p->topology_gen != topology_generation_ ||
             p->lm_head_q8 != lmHeadQ8Enabled_ || p->lm_head_nf4 != lmHeadNf4Enabled_ ||
-            p->ple_workspace_gen != ple_.workspace_generation() ||
+            (is_first && p->ple_workspace_gen != ple_.workspace_generation()) ||
             p->num_resident_slots != adaptive_cache_.NumGpuSlots() ||
             p->slot_table_dev_ptr != adaptive_cache_.DeviceSlotTable() ||
             p->hidden4_ptr != buf_.hidden4.data() ||
@@ -2735,8 +2737,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
             if (p->batch_session_ids[static_cast<size_t>(r)] != s.session_instance_id() ||
                 p->batch_session_gens[static_cast<size_t>(r)] != s.buffer_generation() ||
                 p->batch_session_caps[static_cast<size_t>(r)] != s.Capacity() ||
-                p->batch_ple_conv_ptr[static_cast<size_t>(r)] != s.ple_state_.conv_state.data() ||
-                s.ple_state_.conv_head_dev.valid()) {
+                (is_first && (p->batch_ple_conv_ptr[static_cast<size_t>(r)] != s.ple_state_.conv_state.data() ||
+                              s.ple_state_.conv_head_dev.valid()))) {
                 sessions_match = false;
                 break;
             }
@@ -3264,7 +3266,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
 
 Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions,
-    const int* tokenIdsDevice, const int* hostTokenIds) {
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
     const int count = static_cast<int>(sessions.size());
     if (count < 1 || count > 4 || (!tokenIdsDevice && !hostTokenIds) || &ctx != context_) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend::ForwardDecodeBatch requires 1..4 sessions and model context");
@@ -3287,9 +3290,10 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatch(
         ForwardOptions opts;
         opts.need_logits = true;
         opts.host_token_ids = hostTokenIds;
+        opts.skip_logits_d2d_if_l0_argmax = skipLogitsD2DIfL0Argmax;
         return Forward(ctx, *sessions[0], tokenIdsDevice, 1, opts);
     }
-    if (TryForwardL0BatchDecodeStage(ctx, sessions, tokenIdsDevice, hostTokenIds)) {
+    if (TryForwardL0BatchDecodeStage(ctx, sessions, tokenIdsDevice, hostTokenIds, skipLogitsD2DIfL0Argmax)) {
         return lastTokenLogits_;
     }
 
@@ -3372,10 +3376,14 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
         if (!buf_.logits.valid() || buf_.logits.shape(0) < count) {
             buf_.logits = Tensor::allocate(ctx, {std::max(4, count), cfg_.vocab_size}, aila::DType::bf16);
         }
-        const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-        pp_transport_->CopyDeviceToDevice(
-            *tail.ctx, tail.backend->lastTokenLogits_.data(),
-            ctx, buf_.logits.data(), logit_bytes);
+        const bool skip_d2d = options.skip_logits_d2d_if_l0_argmax &&
+                              (last_l0_argmax_rows_ == count);
+        if (!skip_d2d) {
+            const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            pp_transport_->CopyDeviceToDevice(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                ctx, buf_.logits.data(), logit_bytes);
+        }
         lastTokenLogits_ = Tensor::view(
             ctx, buf_.logits.data(),
             {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
@@ -3386,7 +3394,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
 
 bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecodeStage(
     Context& ctx, const std::vector<Session*>& sessions,
-    const int* tokenIdsDevice, const int* hostTokenIds) {
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
     if (!is_pipeline_head()) {
         return TryForwardL0BatchDecode(ctx, sessions, tokenIdsDevice, hostTokenIds);
     }
@@ -3430,10 +3439,13 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecodeStage(
     if (!buf_.logits.valid() || buf_.logits.shape(0) < count) {
         buf_.logits = Tensor::allocate(ctx, {4, cfg_.vocab_size}, aila::DType::bf16);
     }
-    const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-    pp_transport_->CopyDeviceToDevice(
-        *tail.ctx, tail.backend->lastTokenLogits_.data(),
-        ctx, buf_.logits.data(), logit_bytes);
+    const bool skip_d2d = skipLogitsD2DIfL0Argmax && (last_l0_argmax_rows_ == count);
+    if (!skip_d2d) {
+        const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+        pp_transport_->CopyDeviceToDevice(
+            *tail.ctx, tail.backend->lastTokenLogits_.data(),
+            ctx, buf_.logits.data(), logit_bytes);
+    }
     lastTokenLogits_ = Tensor::view(
         ctx, buf_.logits.data(),
         {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());

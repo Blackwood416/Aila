@@ -25,6 +25,10 @@ struct ForwardOptions {
     // input ids on the host, so a backend that gathers embedding rows from a
     // host mmap never has to read them back from the device.
     const int* host_token_ids = nullptr;
+    // In Pipeline Parallelism L0 greedy decode, tail stage already publishes
+    // host argmax IDs via last_l0_argmax_; callers that consume L0 argmax
+    // directly can skip copying 496 KB..2 MB of tail logits back to Stage 0.
+    bool skip_logits_d2d_if_l0_argmax = false;
 };
 
 class IModelBackend {

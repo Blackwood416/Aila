@@ -1017,6 +1017,10 @@ private:
                         // The ids are still in this std::vector, so the host
                         // embedding gather needs no device readback.
                         options.host_token_ids = tokenIds.data();
+                        const bool hasBannedTokens = sampling && sampling->bannedTokenIds && !sampling->bannedTokenIds->empty();
+                        options.skip_logits_d2d_if_l0_argmax =
+                            (tokenIds.size() == 1 && sampling != nullptr &&
+                             !sampling->config.do_sample && !hasBannedTokens && !captureLogits);
                         if (prefillRemaining >= 0) {
                             options.next_prefill_tokens = nextTokens;
                             options.next_prefill_count = nextCount;
@@ -1175,11 +1179,20 @@ public:
                 if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     context.memcpy_h2d_async(slot.tokenIds.data(), tokens.data(), tokens.size() * sizeof(int));
                 }
+                bool allGreedyNoCapturePre = rows.size() > 1;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (!rows[i].sampling || rows[i].sampling->config.do_sample || rows[i].captureLogits) {
+                        allGreedyNoCapturePre = false;
+                        break;
+                    }
+                }
                 Tensor* logits = nullptr;
                 {
                     ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
-                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
-                                  std::is_same_v<Backend, Qwen35HybridBackend>) {
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                        logits = &ModelBackend().ForwardDecodeBatch(
+                            context, caches, slot.tokenIds.data_as<int>(), tokens.data(), allGreedyNoCapturePre);
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>(), tokens.data());
                     } else {
                         logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>());

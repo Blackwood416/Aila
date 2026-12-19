@@ -1437,7 +1437,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--pp-split", {}, CliArgKind::Required, "--pp-split LAYERS",
      "Optional per-stage layer split for --pp-devices (e.g. 20,20)"},
     {"--pp-prefill-micro-chunk", {}, CliArgKind::Required, "--pp-prefill-micro-chunk N",
-     "Prefill micro-chunk size for PP double-buffered pipelining, 0=off (1024)"},
+     "Prefill micro-chunk size for PP double-buffered pipelining, 0=off (auto)"},
     {"--reuse-sessions", {}, CliArgKind::Required, "--reuse-sessions 0|1",
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",

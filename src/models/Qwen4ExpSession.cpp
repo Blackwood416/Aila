@@ -951,8 +951,10 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
             cacheBytes = aila::memory::checked_memory_sum(cacheBytes, cache.indexer_k.size_bytes());
         }
     }
-    cacheBytes = aila::memory::checked_memory_sum(
-        cacheBytes, session->gdn_conv_heads_dev_.size_bytes());
+    if (stage_cfg_.is_first_stage()) {
+        cacheBytes = aila::memory::checked_memory_sum(
+            cacheBytes, session->gdn_conv_heads_dev_.size_bytes());
+    }
     session->cacheBytes_ = aila::memory::checked_memory_sum(
         cacheBytes, session->ple_state_.conv_state.size_bytes());
     session->cacheBytes_ = aila::memory::checked_memory_sum(
@@ -973,7 +975,10 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
     if (is_pipeline_head()) {
         session->peer_sessions_.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
-            session->peer_sessions_.push_back(peer.backend->CreateSession(*peer.ctx, maxSnapshots));
+            auto peer_sess = peer.backend->CreateSession(*peer.ctx, maxSnapshots);
+            session->cacheBytes_ = aila::memory::checked_memory_sum(
+                session->cacheBytes_, peer_sess->CacheBytes());
+            session->peer_sessions_.push_back(std::move(peer_sess));
         }
     }
     return session;
