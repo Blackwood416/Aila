@@ -43,6 +43,7 @@ struct RestartRequiredConfig {
     std::string backend = "auto";
     std::string kvType = "auto";
     std::string llmDeviceSelector;
+    std::string dpDevices;
     std::string mediaDeviceSelector;
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
@@ -96,6 +97,7 @@ struct ConfigPresence {
     bool backend = false;
     bool kvType = false;
     bool llmDeviceSelector = false;
+    bool dpDevices = false;
     bool mediaDeviceSelector = false;
     bool processPriority = false;
     bool host = false;
@@ -139,6 +141,8 @@ bool IsValidHost(std::string_view value) noexcept;
 bool IsConcreteBackend(std::string_view value) noexcept;
 bool IsValidBackend(std::string_view value) noexcept;
 bool IsValidKvType(std::string_view value) noexcept;
+bool IsValidDpDevicesSpec(std::string_view value) noexcept;
+std::vector<std::string> ParseDpDeviceSelectors(std::string_view value);
 bool IsValidProcessPriority(std::string_view value) noexcept;
 bool IsValidMtpMode(std::string_view value) noexcept;
 bool IsValidTemperature(double value) noexcept;

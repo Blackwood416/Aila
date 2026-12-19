@@ -210,6 +210,7 @@ struct Record {
     bool hasFirstToken = false;
     uint64_t promptTokens = 0;
     uint64_t cachedPromptTokens = 0;
+    std::optional<size_t> workerIndex;
     uint64_t sessionId = 0;
     bool sessionLocked = false;
     uint64_t maxNewTokens = 0;
@@ -239,6 +240,7 @@ struct Record {
         value["ttft_ms"] = ttftMs;
         value["duration_ms"] = Json::Int64(durationMs);
         value["vram_hit_rate"] = vramHitRate ? Json::Value(*vramHitRate) : Json::Value();
+        if (workerIndex) value["worker_index"] = Json::UInt64(*workerIndex);
         return value;
     }
 };
@@ -286,13 +288,37 @@ public:
         std::vector<VisionTokenSpan> imageSpans;
         bool locked = false;
     };
+    struct LlmWorkerInstance {
+        size_t index = 0;
+        std::string deviceSelector;
+        std::string logSource = "worker:llm";
+        std::shared_ptr<host::InferenceClient> client;
+        std::shared_ptr<host::InferenceModel> model;
+        std::unique_ptr<WorkerLogCapture> workerLog;
+        std::vector<CachedSession> cachedSessions;
+        size_t activeSlots = 0;
+        uint64_t totalServed = 0;
+        uint64_t totalFailed = 0;
+        uint64_t prefixHits = 0;
+        uint64_t cachedPromptTokens = 0;
+        std::optional<wire::RuntimeMemoryInfo> memoryInfo;
+        const char* memoryError = nullptr;
+        uint64_t memorySamples = 0;
+        uint64_t memoryBusySamples = 0;
+        uint64_t memoryFailures = 0;
+    };
     struct TakeSessionResult {
+        size_t workerIndex = 0;
+        std::shared_ptr<host::InferenceModel> model;
         std::shared_ptr<host::InferenceSession> session;
         std::vector<int32_t> cachedTokenIds;
         std::vector<VisionTokenSpan> cachedImageSpans;
         size_t cachedTokens = 0;
         size_t commonPrefix = 0;
         bool locked = false;
+        bool slotAcquired = false;
+        bool allWorkersBusy = false;
+        bool noHealthyWorkers = false;
     };
     struct ConfigSnapshot {
         ServerOptions options;
@@ -308,7 +334,7 @@ public:
 
     Service(ServerOptions options, uint32_t maxNewTokensCeiling)
         : options(std::move(options)),
-          pool(this->options.maxSessions), mediaPool(4),
+          pool(this->options.TotalMaxSessions()), mediaPool(4),
           maxNewTokensCeiling(maxNewTokensCeiling) {
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
@@ -398,26 +424,52 @@ public:
         initFailed = true;
     }
 
-    void PublishLlm(std::shared_ptr<host::InferenceClient> loadedClient,
-                    std::unique_ptr<WorkerLogCapture> loadedLog,
-                    std::shared_ptr<host::InferenceModel> loadedModel,
-                    std::shared_ptr<const Tokenizer> loadedTokenizer,
-                    uint32_t newCeiling) {
+    uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept {
+        if (localSessionId == 0) return 0;
+        if (workers.size() <= 1) return localSessionId;
+        return static_cast<uint64_t>(workerIndex + 1) * 1000000ULL + localSessionId;
+    }
+
+    std::vector<std::shared_ptr<host::InferenceClient>> SnapshotLlmClients() const {
         std::lock_guard<std::mutex> lock(mutex);
-        client = std::move(loadedClient);
-        workerLog = std::move(loadedLog);
-        model = std::move(loadedModel);
+        std::vector<std::shared_ptr<host::InferenceClient>> out;
+        out.reserve(workers.size());
+        for (const auto& w : workers) out.push_back(w.client);
+        return out;
+    }
+
+    void PublishLlmWorkers(std::vector<LlmWorkerInstance> loadedWorkers,
+                           std::shared_ptr<const Tokenizer> loadedTokenizer,
+                           uint32_t newCeiling) {
+        std::lock_guard<std::mutex> lock(mutex);
+        workers = std::move(loadedWorkers);
         tokenizer = std::move(loadedTokenizer);
-        chat.maxContextTokens = model ? model->Info().maxSequenceLength : options.contextTokens;
+        uint32_t minContext = options.contextTokens;
+        bool hasContext = false;
+        bool hasVision = false;
+        uint32_t maxVision = wire::kLegacyMaxVisionImages;
+        bool hasVisionCap = false;
+        for (size_t i = 0; i < workers.size(); ++i) {
+            workers[i].index = i;
+            if (workers[i].model) {
+                const uint32_t seq = workers[i].model->Info().maxSequenceLength;
+                minContext = hasContext ? std::min(minContext, seq) : seq;
+                hasContext = true;
+                const auto& caps = workers[i].model->Info().capabilities;
+                const bool wVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
+                hasVision = (i == 0) ? wVision : (hasVision && wVision);
+            }
+            if (workers[i].client) {
+                const uint32_t wMaxVis = workers[i].client->MaxVisionImages();
+                maxVision = hasVisionCap ? std::min(maxVision, wMaxVis) : wMaxVis;
+                hasVisionCap = true;
+            }
+        }
+        chat.maxContextTokens = hasContext ? minContext : options.contextTokens;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(options.prefillChunkSize, chat.maxPromptTokens);
-        bool hasVision = false;
-        if (model) {
-            const auto& caps = model->Info().capabilities;
-            hasVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
-        }
         chat.allowVision = hasVision;
-        chat.maxVisionImages = client ? client->MaxVisionImages() : wire::kLegacyMaxVisionImages;
+        chat.maxVisionImages = maxVision;
         chat.reasoningEffort = tokenizer
             ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
             : chat::ReasoningEffortCapabilities{};
@@ -432,18 +484,21 @@ public:
         visionTokenCountOrder.clear();
     }
 
-    // A faulted or closed LLM domain cannot recover in-process: every later
-    // request is rejected with 503. Report it so a supervisor-managed server
-    // can exit non-zero and restart cleanly when opted in.
+    // A faulted or closed LLM domain cannot recover in-process. Under DP, the
+    // service remains alive (degraded) as long as at least one LLM worker stays
+    // healthy; only when all LLM workers are faulted/closed is the domain dead.
     bool LlmDomainDead() const {
-        std::shared_ptr<host::InferenceClient> snapClient;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            snapClient = client;
+        const auto snapClients = SnapshotLlmClients();
+        if (snapClients.empty()) return false;
+        size_t deadCount = 0;
+        for (const auto& c : snapClients) {
+            if (!c) { ++deadCount; continue; }
+            const auto status = c->Snapshot().status;
+            if (status == wire::DomainStatus::Faulted || status == wire::DomainStatus::Closed) {
+                ++deadCount;
+            }
         }
-        if (!snapClient) return false;
-        const auto status = snapClient->Snapshot().status;
-        return status == wire::DomainStatus::Faulted || status == wire::DomainStatus::Closed;
+        return deadCount == snapClients.size();
     }
 
     void PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker, bool visionEnabled, uint32_t maxSeq) {
@@ -504,7 +559,7 @@ public:
         }
         const Json::Value root = ParseStrictConfigJson(body);
         std::string appliedLogLevel;
-        std::shared_ptr<host::InferenceClient> llmClient;
+        std::vector<std::shared_ptr<host::InferenceClient>> llmClients;
         std::shared_ptr<MediaWorkerClient> diffusion;
         std::shared_ptr<MediaWorkerClient> asr;
         std::shared_ptr<MediaWorkerClient> align;
@@ -535,7 +590,10 @@ public:
                                             chat.maxVisionImages);
             if (options.logLevel != prevLogLevel || root.isMember("immediate") && root["immediate"].isMember("log_level")) {
                 appliedLogLevel = options.logLevel;
-                llmClient = client;
+                llmClients.reserve(workers.size());
+                for (const auto& w : workers) {
+                    if (w.client) llmClients.push_back(w.client);
+                }
                 diffusion = diffusionWorker;
                 asr = asrWorker;
                 align = alignWorker;
@@ -547,10 +605,13 @@ public:
             const auto parsedLevel = TryParseLogLevel(appliedLogLevel).value_or(aila::LogLevel::Info);
             SyncLogLevelsToRuntime(parsedLevel);
             const int workerLevel = std::max(0, static_cast<int>(parsedLevel));
-            if (llmClient && llmClient->Snapshot().status == wire::DomainStatus::Ready) {
-                try { llmClient->SetLogLevel(static_cast<uint32_t>(workerLevel), 2s); }
-                catch (const std::exception& e) {
-                    DefaultServerLog().Warn("config", std::string("Failed pushing log_level to LLM worker: ") + e.what());
+            for (size_t i = 0; i < llmClients.size(); ++i) {
+                auto& llmClient = llmClients[i];
+                if (llmClient && llmClient->Snapshot().status == wire::DomainStatus::Ready) {
+                    try { llmClient->SetLogLevel(static_cast<uint32_t>(workerLevel), 2s); }
+                    catch (const std::exception& e) {
+                        DefaultServerLog().Warn("config", "Failed pushing log_level to LLM worker[" + std::to_string(i) + "]: " + e.what());
+                    }
                 }
             }
             if (diffusion) diffusion->SetLogLevel(workerLevel);
@@ -626,127 +687,233 @@ public:
         }
     }
 
-    // Remove a reusable session lease under the CPU lock; all RPC, reset,
-    // truncate, and teardown work stays on the request job.
-    TakeSessionResult TakeSession(const std::vector<int32_t>& prompt,
-                                  const std::vector<VisionTokenSpan>& promptSpans = {},
-                                  bool allowFullMatch = false,
-                                  bool forceEvict = false,
-                                  const RequestRun* requester = nullptr) {
+    // Prefix-Aware + Least-Loaded routing across all healthy LLM workers.
+    // Atomically reserves a slot on the selected worker (`++w.activeSlots`) and
+    // optionally takes a cached session lease under `mutex`; all blocking RPC
+    // work stays on the request thread.
+    TakeSessionResult AcquireWorkerSession(const std::vector<int32_t>& prompt,
+                                           const std::vector<VisionTokenSpan>& promptSpans = {},
+                                           bool allowFullMatch = false,
+                                           bool forceEvict = false,
+                                           const RequestRun* requester = nullptr,
+                                           const std::vector<bool>& skipWorkers = {}) {
+        // Snapshot worker health outside `mutex` to preserve strict lock ordering.
+        const auto snapClients = SnapshotLlmClients();
+        std::vector<bool> workerHealthy(snapClients.size(), false);
+        for (size_t i = 0; i < snapClients.size(); ++i) {
+            if (i < skipWorkers.size() && skipWorkers[i]) continue;
+            if (snapClients[i] && snapClients[i]->Snapshot().status == wire::DomainStatus::Ready) {
+                workerHealthy[i] = true;
+            }
+        }
+
         TakeSessionResult result;
         std::vector<std::string> diagLines;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!options.reuseSessions || cachedSessions.empty()) return {};
+            const size_t W = workers.size();
+            if (W == 0) {
+                result.noHealthyWorkers = true;
+                return result;
+            }
+            size_t healthyCount = 0;
+            size_t availableCount = 0;
+            for (size_t wi = 0; wi < W; ++wi) {
+                const bool ok = wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model != nullptr;
+                if (!ok) continue;
+                ++healthyCount;
+                if (workers[wi].activeSlots < options.maxSessions) {
+                    ++availableCount;
+                }
+            }
+            if (healthyCount == 0) {
+                result.noHealthyWorkers = true;
+                return result;
+            }
+            if (availableCount == 0) {
+                result.allWorkersBusy = true;
+                return result;
+            }
+
             const size_t maxPrefix = allowFullMatch
                 ? prompt.size()
                 : (prompt.size() > 1 ? prompt.size() - 1 : 0);
-            std::vector<size_t> slotLcps(cachedSessions.size(), 0);
+
+            std::vector<std::vector<size_t>> allLcps(W);
             bool hasStrong = false;
-            size_t strongSelected = 0, strongBestLcp = 0;
+            size_t strongWorker = 0;
+            size_t strongSlot = 0;
+            size_t strongBestLcp = 0;
             bool strongBestExact = false;
-            for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                const auto& tokens = cachedSessions[i].tokens;
-                const auto& spans = cachedSessions[i].imageSpans;
-                const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
-                slotLcps[i] = lcp;
-                const bool exact = (lcp == tokens.size());
-                const bool strong = !tokens.empty() &&
-                    (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
-                if (strong && (!hasStrong || lcp > strongBestLcp || (lcp == strongBestLcp && exact && !strongBestExact))) {
-                    hasStrong = true;
-                    strongSelected = i;
-                    strongBestLcp = lcp;
-                    strongBestExact = exact;
-                }
-            }
-            size_t selected = 0;
-            size_t bestLcp = 0;
-            bool bestExact = false;
-            bool haveCandidate = false;
-            if (hasStrong) {
-                selected = strongSelected;
-                bestLcp = strongBestLcp;
-                bestExact = strongBestExact;
-                haveCandidate = true;
-            } else {
-                size_t otherActive = 0;
-                for (const auto& entry : active) {
-                    if (entry.first != requester && entry.second.run && entry.second.run->UsesInferenceSlot()) {
-                        ++otherActive;
-                    }
-                }
-                if (forceEvict || cachedSessions.size() + otherActive >= options.SessionCapacity()) {
-                    for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                        if (cachedSessions[i].locked) continue;
-                        const size_t candLen = cachedSessions[i].tokens.size();
-                        const size_t candLcp = slotLcps[i];
-                        const bool promptMatch = maxPrefix > 0 &&
-                            (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
-                        if (promptMatch && (!haveCandidate || candLcp > bestLcp ||
-                            (candLcp == bestLcp && candLen < cachedSessions[selected].tokens.size()))) {
-                            haveCandidate = true;
-                            selected = i;
-                            bestLcp = candLcp;
-                            bestExact = (candLcp == candLen);
-                        }
-                    }
-                    if (!haveCandidate) {
-                        for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                            if (cachedSessions[i].locked) continue;
-                            const size_t candLen = cachedSessions[i].tokens.size();
-                            const size_t candLcp = slotLcps[i];
-                            if (!haveCandidate ||
-                                candLen < cachedSessions[selected].tokens.size() ||
-                                (candLen == cachedSessions[selected].tokens.size() && candLcp < bestLcp)) {
-                                haveCandidate = true;
-                                selected = i;
-                                bestLcp = candLcp;
-                                bestExact = (candLcp == candLen);
+            size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
+
+            if (options.reuseSessions) {
+                for (size_t wi = 0; wi < W; ++wi) {
+                    if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model)) continue;
+                    if (workers[wi].activeSlots >= options.maxSessions) continue;
+                    auto& csList = workers[wi].cachedSessions;
+                    allLcps[wi].resize(csList.size(), 0);
+                    for (size_t si = 0; si < csList.size(); ++si) {
+                        const auto& tokens = csList[si].tokens;
+                        const auto& spans = csList[si].imageSpans;
+                        const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
+                        allLcps[wi][si] = lcp;
+                        const bool exact = (lcp == tokens.size());
+                        const bool strong = !tokens.empty() &&
+                            (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
+                        if (strong) {
+                            const bool better = !hasStrong ||
+                                lcp > strongBestLcp ||
+                                (lcp == strongBestLcp && exact && !strongBestExact) ||
+                                (lcp == strongBestLcp && exact == strongBestExact && workers[wi].activeSlots < strongWorkerLoad);
+                            if (better) {
+                                hasStrong = true;
+                                strongWorker = wi;
+                                strongSlot = si;
+                                strongBestLcp = lcp;
+                                strongBestExact = exact;
+                                strongWorkerLoad = workers[wi].activeSlots;
                             }
                         }
                     }
                 }
             }
+
+            size_t chosenWorker = 0;
+            size_t selectedSlot = 0;
+            size_t bestLcp = 0;
+            bool bestExact = false;
+            bool haveCachedCandidate = false;
+
+            if (hasStrong) {
+                chosenWorker = strongWorker;
+                selectedSlot = strongSlot;
+                bestLcp = strongBestLcp;
+                bestExact = strongBestExact;
+                haveCachedCandidate = true;
+            } else {
+                // Least-loaded selection among healthy workers with free slots.
+                // Tie-break: prefer workers with free session capacity (avoids
+                // evicting hot prefixes on peers), then round-robin cursor.
+                bool foundWorker = false;
+                size_t bestLoad = std::numeric_limits<size_t>::max();
+                bool bestNeedsEvict = true;
+                bool bestCanSatisfy = false;
+                size_t bestRrDist = std::numeric_limits<size_t>::max();
+                const uint32_t cap = options.SessionCapacity();
+                for (size_t wi = 0; wi < W; ++wi) {
+                    if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model)) continue;
+                    if (workers[wi].activeSlots >= options.maxSessions) continue;
+                    const auto& w = workers[wi];
+                    const bool needsEvict = (w.cachedSessions.size() + w.activeSlots >= cap);
+                    bool hasUnlocked = false;
+                    for (const auto& cs : w.cachedSessions) {
+                        if (!cs.locked) { hasUnlocked = true; break; }
+                    }
+                    const bool canSatisfy = (!needsEvict) || hasUnlocked;
+                    const size_t rrDist = (wi + W - (rrCursor % W)) % W;
+                    const bool better = !foundWorker ||
+                        (canSatisfy && !bestCanSatisfy) ||
+                        (canSatisfy == bestCanSatisfy && w.activeSlots < bestLoad) ||
+                        (canSatisfy == bestCanSatisfy && w.activeSlots == bestLoad && !needsEvict && bestNeedsEvict) ||
+                        (canSatisfy == bestCanSatisfy && w.activeSlots == bestLoad && needsEvict == bestNeedsEvict && rrDist < bestRrDist);
+                    if (better) {
+                        foundWorker = true;
+                        chosenWorker = wi;
+                        bestLoad = w.activeSlots;
+                        bestNeedsEvict = needsEvict;
+                        bestCanSatisfy = canSatisfy;
+                        bestRrDist = rrDist;
+                    }
+                }
+                rrCursor = (chosenWorker + 1) % W;
+
+                auto& w = workers[chosenWorker];
+                if (options.reuseSessions && !w.cachedSessions.empty()) {
+                    if (forceEvict || w.cachedSessions.size() + w.activeSlots >= options.SessionCapacity()) {
+                        for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                            if (w.cachedSessions[i].locked) continue;
+                            const size_t candLen = w.cachedSessions[i].tokens.size();
+                            const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                            const bool promptMatch = maxPrefix > 0 &&
+                                (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
+                            if (promptMatch && (!haveCachedCandidate || candLcp > bestLcp ||
+                                (candLcp == bestLcp && candLen < w.cachedSessions[selectedSlot].tokens.size()))) {
+                                haveCachedCandidate = true;
+                                selectedSlot = i;
+                                bestLcp = candLcp;
+                                bestExact = (candLcp == candLen);
+                            }
+                        }
+                        if (!haveCachedCandidate) {
+                            for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                                if (w.cachedSessions[i].locked) continue;
+                                const size_t candLen = w.cachedSessions[i].tokens.size();
+                                const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                                if (!haveCachedCandidate ||
+                                    candLen < w.cachedSessions[selectedSlot].tokens.size() ||
+                                    (candLen == w.cachedSessions[selectedSlot].tokens.size() && candLcp < bestLcp)) {
+                                    haveCachedCandidate = true;
+                                    selectedSlot = i;
+                                    bestLcp = candLcp;
+                                    bestExact = (candLcp == candLen);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            auto& target = workers[chosenWorker];
             if (prefix_diag_enabled()) {
-                // Collect [PfxDiag] lines under `mutex`, then emit after unlock:
-                // AILA_LOG_WARN routes to ObserveLogLine("aila") which locks `mutex`.
-                diagLines.reserve(cachedSessions.size() + 1);
+                diagLines.reserve(target.cachedSessions.size() + 1);
                 char buf[512];
-                for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                    const auto& tokens = cachedSessions[i].tokens;
-                    const auto& spans = cachedSessions[i].imageSpans;
+                for (size_t i = 0; i < target.cachedSessions.size(); ++i) {
+                    const auto& tokens = target.cachedSessions[i].tokens;
+                    const auto& spans = target.cachedSessions[i].imageSpans;
                     const size_t diagCommon = std::min(tokens.size(), prompt.size());
                     size_t diverge = 0;
                     while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
-                    const size_t slotLcp = slotLcps[i];
+                    const size_t slotLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
                     const bool slotExact = (slotLcp == tokens.size());
                     std::snprintf(buf, sizeof(buf),
-                        "[PfxDiag] take slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
+                        "[PfxDiag] take worker=%zu slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
                         "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
-                        i, tokens.size(), spans.size(), cachedSessions[i].locked ? 1 : 0,
+                        chosenWorker, i, tokens.size(), spans.size(), target.cachedSessions[i].locked ? 1 : 0,
                         prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
                         diverge < tokens.size() ? (long long)tokens[diverge] : -1,
                         diverge < prompt.size() ? (long long)prompt[diverge] : -1);
                     diagLines.emplace_back(buf);
                 }
                 std::snprintf(buf, sizeof(buf),
-                    "[PfxDiag] take prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
-                    prompt.size(), promptSpans.size(), cachedSessions.size(), haveCandidate ? 1 : 0,
-                    haveCandidate ? selected : 0,
-                    haveCandidate ? cachedSessions[selected].tokens.size() : 0,
-                    haveCandidate ? bestLcp : 0, haveCandidate && bestExact ? 1 : 0,
+                    "[PfxDiag] take worker=%zu prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
+                    chosenWorker, prompt.size(), promptSpans.size(), target.cachedSessions.size(),
+                    haveCachedCandidate ? 1 : 0,
+                    haveCachedCandidate ? selectedSlot : 0,
+                    haveCachedCandidate ? target.cachedSessions[selectedSlot].tokens.size() : 0,
+                    haveCachedCandidate ? bestLcp : 0, haveCachedCandidate && bestExact ? 1 : 0,
                     hasStrong ? 1 : 0, forceEvict ? 1 : 0);
                 diagLines.emplace_back(buf);
             }
-            if (haveCandidate) {
-                result.session = std::move(cachedSessions[selected].session);
-                result.cachedTokens = cachedSessions[selected].tokens.size();
-                result.cachedTokenIds = std::move(cachedSessions[selected].tokens);
-                result.cachedImageSpans = std::move(cachedSessions[selected].imageSpans);
+
+            result.workerIndex = chosenWorker;
+            result.model = target.model;
+            result.slotAcquired = true;
+            ++target.activeSlots;
+            if (requester) {
+                const auto found = active.find(requester);
+                if (found != active.end()) {
+                    found->second.record.workerIndex = chosenWorker;
+                }
+            }
+            if (haveCachedCandidate) {
+                result.session = std::move(target.cachedSessions[selectedSlot].session);
+                result.cachedTokens = target.cachedSessions[selectedSlot].tokens.size();
+                result.cachedTokenIds = std::move(target.cachedSessions[selectedSlot].tokens);
+                result.cachedImageSpans = std::move(target.cachedSessions[selectedSlot].imageSpans);
                 result.commonPrefix = bestLcp;
-                result.locked = cachedSessions[selected].locked;
-                cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(selected));
+                result.locked = target.cachedSessions[selectedSlot].locked;
+                target.cachedSessions.erase(target.cachedSessions.begin() + static_cast<std::ptrdiff_t>(selectedSlot));
             }
         }
         for (const auto& line : diagLines) {
@@ -755,16 +922,46 @@ public:
         return result;
     }
 
-    bool HasUnlockedCachedSession() const {
+    void ReleaseWorkerSlot(size_t workerIndex) noexcept {
         std::lock_guard<std::mutex> lock(mutex);
-        return std::any_of(cachedSessions.begin(), cachedSessions.end(),
-            [](const CachedSession& cs) { return !cs.locked; });
+        if (workerIndex < workers.size() && workers[workerIndex].activeSlots > 0) {
+            --workers[workerIndex].activeSlots;
+        }
     }
 
-    bool CanPotentiallyAcquireSession(const RequestRun* requester) const {
+    bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const {
         std::lock_guard<std::mutex> lock(mutex);
-        for (const auto& cs : cachedSessions) {
-            if (!cs.locked) return true;
+        if (workerIndex) {
+            if (*workerIndex >= workers.size()) return false;
+            return std::any_of(workers[*workerIndex].cachedSessions.begin(),
+                workers[*workerIndex].cachedSessions.end(),
+                [](const CachedSession& cs) { return !cs.locked; });
+        }
+        for (const auto& w : workers) {
+            if (std::any_of(w.cachedSessions.begin(), w.cachedSessions.end(),
+                            [](const CachedSession& cs) { return !cs.locked; })) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool CanPotentiallyAcquireSession(const RequestRun* requester,
+                                      std::optional<size_t> workerIndex = std::nullopt) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto checkWorker = [&](const LlmWorkerInstance& w) {
+            for (const auto& cs : w.cachedSessions) {
+                if (!cs.locked) return true;
+            }
+            if (w.cachedSessions.size() < options.SessionCapacity()) return true;
+            return false;
+        };
+        if (workerIndex) {
+            if (*workerIndex < workers.size() && checkWorker(workers[*workerIndex])) return true;
+        } else {
+            for (const auto& w : workers) {
+                if (checkWorker(w)) return true;
+            }
         }
         size_t otherActive = 0;
         for (const auto& entry : active) {
@@ -772,15 +969,15 @@ public:
                 ++otherActive;
             }
         }
-        if (otherActive > 0) return true;
-        return cachedSessions.size() < options.SessionCapacity();
+        return otherActive > 0;
     }
 
-    void ObserveSession(const RequestRun* run, uint64_t sessionId, bool locked) {
+    void ObserveSession(const RequestRun* run, size_t workerIndex, uint64_t localSessionId, bool locked) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
         if (found == active.end()) return;
-        found->second.record.sessionId = sessionId;
+        found->second.record.workerIndex = workerIndex;
+        found->second.record.sessionId = EncodePublicSessionIdLocked(workerIndex, localSessionId);
         found->second.record.sessionLocked = locked;
     }
 
@@ -796,17 +993,19 @@ public:
                 return true;
             }
         }
-        for (auto& cs : cachedSessions) {
-            if (cs.session && cs.session->Info().sessionId == sessionId) {
-                cs.locked = locked;
-                stateOut = "cached";
-                return true;
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+            for (auto& cs : workers[wi].cachedSessions) {
+                if (cs.session && EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) == sessionId) {
+                    cs.locked = locked;
+                    stateOut = "cached";
+                    return true;
+                }
             }
         }
         return false;
     }
 
-    void KeepSession(CachedSession value, const RequestRun* sourceRun = nullptr) {
+    void KeepSession(size_t workerIndex, CachedSession value, const RequestRun* sourceRun = nullptr) {
         std::vector<std::shared_ptr<host::InferenceSession>> evicted;
         const bool diag = prefix_diag_enabled();
         size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
@@ -817,14 +1016,16 @@ public:
             if (sourceRun) {
                 value.locked = sourceRun->SessionLocked();
             }
-            bool keep = options.reuseSessions && !stopping.load() && options.maxSessions > 0;
+            bool keep = workerIndex < workers.size() && options.reuseSessions &&
+                        !stopping.load() && options.maxSessions > 0;
             size_t evictedCount = 0;
             if (keep) {
-                while (cachedSessions.size() >= options.SessionCapacity()) {
+                auto& csList = workers[workerIndex].cachedSessions;
+                while (csList.size() >= options.SessionCapacity()) {
                     std::optional<size_t> victim;
-                    for (size_t i = 0; i < cachedSessions.size(); ++i) {
-                        if (cachedSessions[i].locked) continue;
-                        if (!victim || cachedSessions[i].tokens.size() < cachedSessions[*victim].tokens.size()) {
+                    for (size_t i = 0; i < csList.size(); ++i) {
+                        if (csList[i].locked) continue;
+                        if (!victim || csList[i].tokens.size() < csList[*victim].tokens.size()) {
                             victim = i;
                         }
                     }
@@ -832,32 +1033,34 @@ public:
                         keep = false;
                         break;
                     }
-                    if (cachedSessions[*victim].session) {
-                        evicted.push_back(std::move(cachedSessions[*victim].session));
+                    if (csList[*victim].session) {
+                        evicted.push_back(std::move(csList[*victim].session));
                     }
-                    cachedSessions.erase(cachedSessions.begin() + static_cast<std::ptrdiff_t>(*victim));
+                    csList.erase(csList.begin() + static_cast<std::ptrdiff_t>(*victim));
                     ++evictedCount;
                 }
-            }
-            if (diag) {
-                diagTokens = value.tokens.size();
-                diagImgs = value.imageSpans.size();
-                diagLocked = value.locked;
-                diagIdleBefore = cachedSessions.size() + evictedCount;
-                diagMaxSessions = options.SessionCapacity();
-                diagEvicted = evictedCount;
-                diagStored = keep;
-            }
-            if (keep) {
-                cachedSessions.push_back(std::move(value));
+                if (diag) {
+                    diagTokens = value.tokens.size();
+                    diagImgs = value.imageSpans.size();
+                    diagLocked = value.locked;
+                    diagIdleBefore = csList.size() + evictedCount;
+                    diagMaxSessions = options.SessionCapacity();
+                    diagEvicted = evictedCount;
+                    diagStored = keep;
+                }
+                if (keep) {
+                    csList.push_back(std::move(value));
+                } else if (value.session) {
+                    evicted.push_back(std::move(value.session));
+                }
             } else if (value.session) {
                 evicted.push_back(std::move(value.session));
             }
         }
         if (diag) {
             // Emit outside `mutex` to avoid ObserveLogLine("aila") self-deadlock.
-            AILA_LOG_WARN("[PfxDiag] keep tokens=%zu imgs=%zu locked=%d idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
-                diagTokens, diagImgs, diagLocked ? 1 : 0,
+            AILA_LOG_WARN("[PfxDiag] keep worker=%zu tokens=%zu imgs=%zu locked=%d idle_before=%zu max_sessions=%u evicted=%zu stored=%d",
+                workerIndex, diagTokens, diagImgs, diagLocked ? 1 : 0,
                 diagIdleBefore, diagMaxSessions,
                 diagEvicted, diagStored ? 1 : 0);
         }
@@ -869,7 +1072,14 @@ public:
     void ObserveCache(const RequestRun* run, uint64_t count) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
-        if (found != active.end()) found->second.record.cachedPromptTokens = count;
+        if (found != active.end()) {
+            found->second.record.cachedPromptTokens = count;
+            if (found->second.record.workerIndex && *found->second.record.workerIndex < workers.size()) {
+                auto& w = workers[*found->second.record.workerIndex];
+                w.cachedPromptTokens += count;
+                if (count) ++w.prefixHits;
+            }
+        }
         cachedPromptTokens += count;
         if (count) ++prefixHits;
     }
@@ -934,7 +1144,9 @@ public:
     }
 
     void ObserveLogLine(const ServerLogEntry& entry) {
-        if (entry.source != "worker:llm" && entry.source != "aila") return;
+        const bool isLlmWorkerLog = entry.source == "worker:llm" ||
+            entry.source.rfind("worker:llm:", 0) == 0;
+        if (!isLlmWorkerLog && entry.source != "aila") return;
         const std::string_view msg = entry.message;
         std::lock_guard<std::mutex> lock(mutex);
         if (msg.find("Loading native RAM complement:") != std::string_view::npos) {
@@ -1078,57 +1290,119 @@ public:
     }
 
     void StartMemorySampling() {
-        if (!client || options.memorySampleInterval == 0ms) return;
+        if (options.memorySampleInterval == 0ms) return;
+        const auto initClients = SnapshotLlmClients();
+        if (initClients.empty()) return;
         memorySamplingStopped = false; // Started before the shutdown thread/HTTP loop.
         memoryThread = std::thread([this] {
             std::unique_lock<std::mutex> lock(mutex);
             while (!memoryStopRequested) {
+                std::vector<std::shared_ptr<host::InferenceClient>> snapClients;
+                snapClients.reserve(workers.size());
+                for (const auto& w : workers) snapClients.push_back(w.client);
+                const uint64_t expectedDevLim = options.maxDeviceBytes;
+                const uint64_t expectedPinLim = options.maxPinnedHostBytes;
                 lock.unlock();
-                std::optional<wire::RuntimeMemoryInfo> sample;
-                const char* error = nullptr;
-                bool fatalClientError = false;
-                std::string errorDetail;
-                try {
-                    sample = client->QueryMemory(1s);
-                    if (sample->usage && (sample->usage->deviceLimitBytes != options.maxDeviceBytes ||
-                        sample->usage->pinnedHostLimitBytes != options.maxPinnedHostBytes)) {
-                        sample.reset();
-                        error = "limit_mismatch";
+
+                struct WorkerMemSample {
+                    std::optional<wire::RuntimeMemoryInfo> info;
+                    const char* error = nullptr;
+                    std::string errorDetail;
+                    bool dead = false;
+                };
+                std::vector<WorkerMemSample> perWorker(snapClients.size());
+                size_t deadWorkers = 0;
+                for (size_t i = 0; i < snapClients.size(); ++i) {
+                    auto& c = snapClients[i];
+                    auto& out = perWorker[i];
+                    if (!c) { out.dead = true; ++deadWorkers; continue; }
+                    try {
+                        out.info = c->QueryMemory(1s);
+                        if (out.info->usage && (out.info->usage->deviceLimitBytes != expectedDevLim ||
+                            out.info->usage->pinnedHostLimitBytes != expectedPinLim)) {
+                            out.info.reset();
+                            out.error = "limit_mismatch";
+                        }
+                    } catch (const host::InferenceClientError& failure) {
+                        out.error = failure.Code() == host::ClientErrorCode::Timeout ? "timeout" : "query_failed";
+                        out.errorDetail = failure.what();
+                        out.dead = (failure.Code() == host::ClientErrorCode::Closed);
+                    } catch (const std::exception& failure) {
+                        out.error = "query_failed";
+                        out.errorDetail = failure.what();
+                    } catch (...) {
+                        out.error = "query_failed";
+                    }
+                    const auto status = c->Snapshot().status;
+                    if (status == wire::DomainStatus::Closed || status == wire::DomainStatus::Faulted) {
+                        out.dead = true;
+                    }
+                    if (out.dead) ++deadWorkers;
+                }
+
+                // Aggregate across all workers for top-level compatibility.
+                std::optional<wire::RuntimeMemoryInfo> aggSample;
+                const char* aggError = nullptr;
+                bool anyBusy = false;
+                bool anyUsage = false;
+                wire::RuntimeMemoryInfo combined{};
+                combined.state = wire::RuntimeMemoryState::Ready;
+                wire::RuntimeMemoryUsage sumUsage{};
+                for (const auto& s : perWorker) {
+                    if (s.info) {
+                        if (s.info->state == wire::RuntimeMemoryState::Busy) anyBusy = true;
+                        if (s.info->usage) {
+                            anyUsage = true;
+                            sumUsage.deviceBytes += s.info->usage->deviceBytes;
+                            sumUsage.peakDeviceBytes += s.info->usage->peakDeviceBytes;
+                            sumUsage.pinnedHostBytes += s.info->usage->pinnedHostBytes;
+                            sumUsage.peakPinnedHostBytes += s.info->usage->peakPinnedHostBytes;
+                            sumUsage.deviceAllocations += s.info->usage->deviceAllocations;
+                            sumUsage.pinnedHostAllocations += s.info->usage->pinnedHostAllocations;
+                            sumUsage.deviceLimitBytes += s.info->usage->deviceLimitBytes;
+                            sumUsage.pinnedHostLimitBytes += s.info->usage->pinnedHostLimitBytes;
+                        }
+                    } else if (s.error && !aggError) {
+                        aggError = s.error;
                     }
                 }
-                catch (const host::InferenceClientError& failure) {
-                    error = failure.Code() == host::ClientErrorCode::Timeout ? "timeout" : "query_failed";
-                    errorDetail = failure.what();
-                    fatalClientError = (failure.Code() == host::ClientErrorCode::Closed);
-                } catch (const std::exception& failure) {
-                    error = "query_failed";
-                    errorDetail = failure.what();
-                } catch (...) {
-                    error = "query_failed";
+                if (anyUsage || (!aggError && !perWorker.empty())) {
+                    combined.state = anyBusy ? wire::RuntimeMemoryState::Busy : wire::RuntimeMemoryState::Ready;
+                    if (anyUsage) combined.usage = sumUsage;
+                    aggSample = combined;
                 }
-                const auto clientStatus = client->Snapshot().status;
-                if (clientStatus == wire::DomainStatus::Closed || clientStatus == wire::DomainStatus::Faulted) {
-                    fatalClientError = true;
-                }
+
+                std::vector<std::string> warnings;
                 lock.lock();
                 memoryObservedAt = Clock::now();
-                memoryInfo = std::move(sample);
-                memoryError = error;
-                ++memorySamples;
-                if (error) {
-                    ++memoryFailures;
-                    // The log observer (ObserveLogLine) takes `mutex` for
-                    // worker:llm lines; logging while holding it self-deadlocks.
-                    const std::string warning = std::string("Runtime memory query failed (") + error +
-                        (errorDetail.empty() ? "" : (": " + errorDetail)) + ")";
-                    lock.unlock();
-                    DefaultServerLog().Warn("worker:llm", warning);
-                    lock.lock();
-                    if (fatalClientError) {
-                        break;
+                for (size_t i = 0; i < perWorker.size() && i < workers.size(); ++i) {
+                    auto& w = workers[i];
+                    w.memoryInfo = perWorker[i].info;
+                    w.memoryError = perWorker[i].error;
+                    ++w.memorySamples;
+                    if (perWorker[i].error) {
+                        ++w.memoryFailures;
+                        warnings.push_back("Runtime memory query failed on " + w.logSource + " (" +
+                            perWorker[i].error + (perWorker[i].errorDetail.empty() ? "" : (": " + perWorker[i].errorDetail)) + ")");
+                    } else if (w.memoryInfo && w.memoryInfo->state == wire::RuntimeMemoryState::Busy) {
+                        ++w.memoryBusySamples;
                     }
+                }
+                memoryInfo = std::move(aggSample);
+                memoryError = aggSample ? nullptr : aggError;
+                ++memorySamples;
+                if (memoryError) {
+                    ++memoryFailures;
                 } else if (memoryInfo && memoryInfo->state == wire::RuntimeMemoryState::Busy) {
                     ++memoryBusySamples;
+                }
+                if (!warnings.empty()) {
+                    lock.unlock();
+                    for (const auto& msg : warnings) DefaultServerLog().Warn("worker:llm", msg);
+                    lock.lock();
+                }
+                if (deadWorkers == perWorker.size() && !perWorker.empty()) {
+                    break;
                 }
                 if (memoryChanged.wait_for(lock, options.memorySampleInterval, [&] { return memoryStopRequested; })) break;
             }
@@ -1204,12 +1478,25 @@ public:
             throw ApiError(503, "worker_unavailable", "The inference service is stopping");
         if (!ready.load())
             throw ApiError(503, "server_initializing", "Models are still loading; please wait");
-        const bool hasSharedLlm = static_cast<bool>(client && model && tokenizer);
+        const auto snapClients = SnapshotLlmClients();
+        const bool hasSharedLlm = !snapClients.empty() && static_cast<bool>(tokenizer);
         const bool hasDiffusionLlm = static_cast<bool>(diffusionWorker);
         if (!hasSharedLlm && !hasDiffusionLlm)
             throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
-        if (hasSharedLlm && client->Snapshot().status != wire::DomainStatus::Ready)
-            throw ApiError(503, "worker_unavailable", "The inference service is not ready");
+        size_t healthyLlmWorkers = 0;
+        std::string primaryEpoch;
+        if (hasSharedLlm) {
+            for (const auto& c : snapClients) {
+                if (!c) continue;
+                const auto s = c->Snapshot();
+                if (s.status == wire::DomainStatus::Ready) {
+                    ++healthyLlmWorkers;
+                    if (primaryEpoch.empty()) primaryEpoch = s.epoch;
+                }
+            }
+            if (healthyLlmWorkers == 0)
+                throw ApiError(503, "worker_unavailable", "The inference service is not ready");
+        }
         if (hasDiffusionLlm && !diffusionWorker->IsHealthy())
             throw ApiError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
         auto connection = request->getConnectionPtr().lock();
@@ -1225,7 +1512,7 @@ public:
         if (request->body().size() > bodyLimit)
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
-        const std::string epochTag = hasSharedLlm ? client->Snapshot().epoch.substr(0, 12) : "diffusionv1";
+        const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
         identity.id = "chatcmpl-" + epochTag + "-" + std::to_string(++nextId);
         identity.model = snap.options.modelId;
         identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1239,7 +1526,10 @@ public:
             // admission so an agent can immediately submit its tool result.
             const auto occupied = std::count_if(active.begin(), active.end(),
                 [](const auto& entry) { return entry.second.run->UsesInferenceSlot(); });
-            if (stopping.load() || occupied >= options.maxSessions) {
+            const size_t effectiveMaxSlots = hasSharedLlm
+                ? healthyLlmWorkers * static_cast<size_t>(options.maxSessions)
+                : static_cast<size_t>(options.maxSessions);
+            if (stopping.load() || static_cast<size_t>(occupied) >= effectiveMaxSlots) {
                 ++rejected;
                 throw ApiError(429, "server_busy", "All request slots are occupied; retry after a request finishes");
             }
@@ -1303,6 +1593,11 @@ public:
         }
         rec.vramHitRate = engineTelemetry.vramHitRate;
         const auto& result = rec.status;
+        if (rec.workerIndex && *rec.workerIndex < workers.size()) {
+            auto& w = workers[*rec.workerIndex];
+            if (result == "completed") ++w.totalServed;
+            else if (result == "failed") ++w.totalFailed;
+        }
         if (result == "completed") ++completed;
         else if (result == "failed") ++failed;
         else {
@@ -1342,14 +1637,16 @@ public:
         StopTelemetrySampling();
         StopMemorySampling();
         bool graceful = true;
-        if (client) {
-            try { client->Shutdown(30s); }
-            catch (const std::exception& error) {
-                graceful = false;
-                DefaultServerLog().Error("worker:llm", std::string("Worker shutdown error: ") + error.what());
+        for (auto& w : workers) {
+            if (w.client) {
+                try { w.client->Shutdown(30s); }
+                catch (const std::exception& error) {
+                    graceful = false;
+                    DefaultServerLog().Error(w.logSource, std::string("Worker shutdown error: ") + error.what());
+                }
             }
+            w.workerLog.reset();
         }
-        workerLog.reset();
         if (diffusionWorker) diffusionWorker->Shutdown();
         if (asrWorker) asrWorker->Shutdown();
         if (alignWorker) alignWorker->Shutdown();
@@ -1366,8 +1663,14 @@ public:
 
     Json::Value Report() const {
         const bool isReady = ready.load();
-        std::shared_ptr<host::InferenceClient> snapClient;
-        std::shared_ptr<host::InferenceModel> snapModel;
+        struct WorkerSnap {
+            size_t index = 0;
+            std::string deviceSelector;
+            std::shared_ptr<host::InferenceClient> client;
+            std::shared_ptr<host::InferenceModel> model;
+            host::InferenceClientSnapshot ipc;
+        };
+        std::vector<WorkerSnap> snapWorkers;
         std::shared_ptr<MediaWorkerClient> snapDiffusion;
         std::shared_ptr<MediaWorkerClient> snapAsr;
         std::shared_ptr<MediaWorkerClient> snapAlign;
@@ -1375,8 +1678,10 @@ public:
         std::shared_ptr<MediaWorkerClient> snapYolo;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            snapClient = client;
-            snapModel = model;
+            snapWorkers.reserve(workers.size());
+            for (const auto& w : workers) {
+                snapWorkers.push_back(WorkerSnap{w.index, w.deviceSelector, w.client, w.model, {}});
+            }
             snapDiffusion = diffusionWorker;
             snapAsr = asrWorker;
             snapAlign = alignWorker;
@@ -1388,14 +1693,40 @@ public:
         std::string llmError;
         uint64_t llmOutstanding = 0;
         uint64_t llmPending = 0;
+        size_t healthyLlmWorkers = 0;
+        const bool hasLlmClients = !snapWorkers.empty();
         const bool isStopping = stopping.load();
-        if (snapClient) {
-            const auto snapshot = snapClient->Snapshot(); // No RPC or device lock on an HTTP loop.
-            llmStatus = snapshot.status;
-            llmEpoch = snapshot.epoch;
-            llmError = snapshot.error;
-            llmOutstanding = snapshot.outstandingRequests;
-            llmPending = snapshot.pendingCommands;
+        if (hasLlmClients) {
+            bool anyFaulted = false;
+            bool anyClosed = false;
+            for (auto& sw : snapWorkers) {
+                if (sw.client) {
+                    sw.ipc = sw.client->Snapshot(); // No RPC or device lock on an HTTP loop.
+                } else {
+                    sw.ipc.status = wire::DomainStatus::Closed;
+                }
+                if (sw.ipc.status == wire::DomainStatus::Ready) {
+                    ++healthyLlmWorkers;
+                    if (llmEpoch.empty()) llmEpoch = sw.ipc.epoch;
+                } else if (sw.ipc.status == wire::DomainStatus::Faulted) {
+                    anyFaulted = true;
+                } else if (sw.ipc.status == wire::DomainStatus::Closed) {
+                    anyClosed = true;
+                }
+                if (llmError.empty() && !sw.ipc.error.empty()) llmError = sw.ipc.error;
+                llmOutstanding += sw.ipc.outstandingRequests;
+                llmPending += sw.ipc.pendingCommands;
+            }
+            if (llmEpoch.empty() && !snapWorkers.empty()) llmEpoch = snapWorkers.front().ipc.epoch;
+            if (healthyLlmWorkers > 0) {
+                llmStatus = wire::DomainStatus::Ready;
+            } else if (anyFaulted) {
+                llmStatus = wire::DomainStatus::Faulted;
+            } else if (anyClosed) {
+                llmStatus = wire::DomainStatus::Closed;
+            } else {
+                llmStatus = snapWorkers.front().ipc.status;
+            }
         } else if (snapDiffusion) {
             llmEpoch = "diffusion-v1";
             llmError = snapDiffusion->LastError();
@@ -1407,13 +1738,15 @@ public:
                 llmStatus = wire::DomainStatus::Faulted;
             }
         }
+        const bool allLlmHealthy = !hasLlmClients || (healthyLlmWorkers == snapWorkers.size());
+        const bool someLlmHealthy = hasLlmClients && healthyLlmWorkers > 0 && healthyLlmWorkers < snapWorkers.size();
         const bool diffusionHealthy = !snapDiffusion || snapDiffusion->IsHealthy();
         const bool asrHealthy = !snapAsr || snapAsr->IsHealthy();
         const bool alignHealthy = !snapAlign || snapAlign->IsHealthy();
         const bool ttsHealthy = !snapTts || snapTts->IsHealthy();
         const bool yoloHealthy = !snapYolo || snapYolo->IsHealthy();
-        const bool allHealthy = (!snapClient || llmStatus == wire::DomainStatus::Ready) &&
-                                diffusionHealthy && asrHealthy && alignHealthy && ttsHealthy && yoloHealthy;
+        const bool mediaHealthy = diffusionHealthy && asrHealthy && alignHealthy && ttsHealthy && yoloHealthy;
+        const bool allHealthy = allLlmHealthy && mediaHealthy;
 
         std::lock_guard<std::mutex> lock(mutex);
         Json::Value value;
@@ -1430,8 +1763,9 @@ public:
             }
         } else {
             value["status"] = allHealthy && !isStopping ? "ok" :
-                isStopping && allHealthy ? "stopping" :
-                (snapClient || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : "faulted";
+                isStopping && (allHealthy || someLlmHealthy) ? "stopping" :
+                (someLlmHealthy && mediaHealthy) ? "degraded" :
+                (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : "faulted";
             value["initializing"] = false;
         }
         value["init_stage"] = initStage;
@@ -1447,7 +1781,7 @@ public:
         value["host"] = options.host;
         value["port"] = Json::UInt(options.port);
         value["log_level"] = options.logLevel;
-        const bool llmLoaded = static_cast<bool>(snapModel) || static_cast<bool>(snapDiffusion);
+        const bool llmLoaded = (hasLlmClients && snapWorkers.front().model != nullptr) || static_cast<bool>(snapDiffusion);
         value["modalities"]["llm"] = llmLoaded;
         value["modalities"]["vision"] = chat.allowVision;
         value["reasoning_effort_supported"] = chat.reasoningEffort.supported;
@@ -1465,7 +1799,10 @@ public:
         value["modality_models"]["align"] = snapAlign ? snapAlign->ModelDirectory().u8string() : "";
         value["modality_models"]["tts"] = snapTts ? snapTts->ModelDirectory().u8string() : "";
         value["modality_models"]["yolo"] = snapYolo ? snapYolo->ModelDirectory().u8string() : "";
-        value["max_sessions"] = options.maxSessions;
+        value["max_sessions"] = options.TotalMaxSessions();
+        value["per_worker_sessions"] = options.maxSessions;
+        value["dp_size"] = Json::UInt64(hasLlmClients ? snapWorkers.size() : options.WorkerCount());
+        value["healthy_workers"] = Json::UInt64(hasLlmClients ? healthyLlmWorkers : (snapDiffusion && snapDiffusion->IsHealthy() ? 1 : 0));
         value["max_decode_batch_size"] = options.maxDecodeBatchSize;
         value["context_tokens"] = chat.maxContextTokens;
         value["max_new_tokens"] = chat.maxNewTokens;
@@ -1494,26 +1831,60 @@ public:
                 ++healthLockedSessions;
             }
         }
-        for (const auto& cs : cachedSessions) {
-            if (cs.locked) ++healthLockedSessions;
+        size_t totalIdleSessions = 0;
+        for (const auto& w : workers) {
+            totalIdleSessions += w.cachedSessions.size();
+            for (const auto& cs : w.cachedSessions) {
+                if (cs.locked) ++healthLockedSessions;
+            }
         }
         value["prefix_cache"]["enabled"] = options.reuseSessions;
-        value["prefix_cache"]["capacity"] = options.reuseSessions ? options.SessionCapacity() : 0u;
-        value["prefix_cache"]["idle_sessions"] = Json::UInt64(cachedSessions.size());
+        value["prefix_cache"]["capacity"] = options.reuseSessions ? options.TotalSessionCapacity() : 0u;
+        value["prefix_cache"]["idle_sessions"] = Json::UInt64(totalIdleSessions);
         value["prefix_cache"]["locked_sessions"] = Json::UInt64(healthLockedSessions);
         value["prefix_cache"]["hits"] = Json::UInt64(prefixHits);
         value["prefix_cache"]["reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        if (snapModel && snapModel->Info().memory) {
-            const auto& memory = *snapModel->Info().memory;
+        if (hasLlmClients) {
+            Json::Value dpArr(Json::arrayValue);
+            for (size_t i = 0; i < snapWorkers.size(); ++i) {
+                const auto& sw = snapWorkers[i];
+                Json::Value wj(Json::objectValue);
+                wj["index"] = Json::UInt64(sw.index);
+                wj["device_selector"] = sw.deviceSelector;
+                wj["status"] = std::string(wire::to_string(sw.ipc.status));
+                wj["epoch"] = sw.ipc.epoch;
+                if (!sw.ipc.error.empty()) wj["error"] = sw.ipc.error;
+                wj["outstanding_requests"] = Json::UInt64(sw.ipc.outstandingRequests);
+                wj["max_sessions"] = options.maxSessions;
+                if (i < workers.size()) {
+                    wj["active_requests"] = Json::UInt64(workers[i].activeSlots);
+                    wj["cached_sessions"] = Json::UInt64(workers[i].cachedSessions.size());
+                    wj["prefix_hits"] = Json::UInt64(workers[i].prefixHits);
+                    wj["reused_tokens"] = Json::UInt64(workers[i].cachedPromptTokens);
+                    wj["total_served"] = Json::UInt64(workers[i].totalServed);
+                    wj["total_failed"] = Json::UInt64(workers[i].totalFailed);
+                }
+                dpArr.append(std::move(wj));
+            }
+            value["dp_workers"] = std::move(dpArr);
+        }
+        if (hasLlmClients && snapWorkers.front().model && snapWorkers.front().model->Info().memory) {
+            const auto& memory = *snapWorkers.front().model->Info().memory;
+            uint64_t totalResidentAtLoad = 0;
+            for (const auto& sw : snapWorkers) {
+                if (sw.model && sw.model->Info().memory) {
+                    totalResidentAtLoad += sw.model->Info().memory->residentDeviceBytes;
+                }
+            }
             auto& budget = value["memory"];
             budget["max_device_bytes"] = Json::UInt64(memory.limits.maxDeviceBytes);
             budget["max_pinned_host_bytes"] = Json::UInt64(memory.limits.maxPinnedHostBytes);
             budget["max_session_host_bytes"] = Json::UInt64(memory.limits.maxSessionHostBytes);
-            budget["model_resident_device_bytes_at_load"] = Json::UInt64(memory.residentDeviceBytes);
+            budget["model_resident_device_bytes_at_load"] = Json::UInt64(totalResidentAtLoad);
             budget["session_host_reservation_bytes"] = Json::UInt64(memory.sessionHostReservationBytes);
-            budget["session_device_reservation_bytes"] = Json::UInt64(snapModel->Info().sessionReservationBytes);
+            budget["session_device_reservation_bytes"] = Json::UInt64(snapWorkers.front().model->Info().sessionReservationBytes);
         }
-        if (options.memorySampleInterval != 0ms && snapClient) {
+        if (options.memorySampleInterval != 0ms && hasLlmClients) {
             auto& sample = value["runtime_memory"];
             sample["interval_ms"] = Json::Int64(options.memorySampleInterval.count());
             sample["epoch"] = llmEpoch;
@@ -1545,6 +1916,9 @@ public:
             Json::Value detail(Json::objectValue);
             detail["id"] = entry.second.record.id;
             detail["status"] = entry.second.record.status;
+            if (entry.second.record.workerIndex) {
+                detail["worker_index"] = Json::UInt64(*entry.second.record.workerIndex);
+            }
             detail["cached_prompt_tokens"] = Json::UInt64(entry.second.record.cachedPromptTokens);
             detail["peak_pending_bytes"] = Json::UInt64(entry.second.record.peakPending);
             detail["pause_ticks"] = Json::UInt64(entry.second.record.pauses);
@@ -1563,7 +1937,7 @@ public:
         transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
         transport["pause_ticks"] = Json::UInt64(pauseTicks);
         auto& ipc = value["ipc"];
-        ipc["status"] = (snapClient || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
+        ipc["status"] = (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
         ipc["epoch"] = llmEpoch;
         if (!llmError.empty()) ipc["error"] = llmError;
         ipc["outstanding_requests"] = Json::UInt64(llmOutstanding);
@@ -1584,6 +1958,12 @@ public:
     Json::Value TelemetryReport() const {
         const bool isReady = ready.load();
         const auto latestLog = DefaultServerLog().LatestEntry();
+        const auto snapClients = SnapshotLlmClients();
+        std::vector<host::InferenceClientSnapshot> workerIpcSnaps(snapClients.size());
+        for (size_t i = 0; i < snapClients.size(); ++i) {
+            if (snapClients[i]) workerIpcSnaps[i] = snapClients[i]->Snapshot();
+            else workerIpcSnaps[i].status = wire::DomainStatus::Closed;
+        }
         std::lock_guard<std::mutex> lock(mutex);
         const auto now = Clock::now();
         Json::Value root(Json::objectValue);
@@ -1596,7 +1976,9 @@ public:
         mdl["backend"] = options.backend;
         mdl["kv_type"] = options.kvType;
         mdl["context_tokens"] = chat.maxContextTokens;
-        mdl["max_sessions"] = options.maxSessions;
+        mdl["max_sessions"] = options.TotalMaxSessions();
+        mdl["per_worker_sessions"] = options.maxSessions;
+        mdl["dp_size"] = Json::UInt64(workers.empty() ? options.WorkerCount() : workers.size());
         mdl["max_decode_batch_size"] = options.maxDecodeBatchSize;
         mdl["prefill_chunk_size"] = chat.prefillChunkSize;
         mdl["host"] = options.host;
@@ -1639,6 +2021,7 @@ public:
             Json::Value s(Json::objectValue);
             if (rec.sessionLocked) ++lockedSessions;
             s["slot"] = Json::UInt(slotNum++);
+            if (rec.workerIndex) s["worker_index"] = Json::UInt64(*rec.workerIndex);
             s["state"] = isGen ? "generating" : "reading";
             s["request_id"] = rec.id;
             s["session_id"] = Json::UInt64(rec.sessionId);
@@ -1662,33 +2045,39 @@ public:
             slotsArr.append(std::move(s));
         }
 
-        for (const auto& cs : cachedSessions) {
-            if (slotNum > options.SessionCapacity()) break;
-            const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
-            maxContextUsed = std::max(maxContextUsed, ctxUsed);
-            Json::Value s(Json::objectValue);
-            if (cs.locked) ++lockedSessions;
-            s["slot"] = Json::UInt(slotNum++);
-            s["state"] = "idle";
-            s["request_id"] = "";
-            s["session_id"] = Json::UInt64(cs.session ? cs.session->Info().sessionId : 0);
-            s["locked"] = cs.locked;
-            s["mode"] = "cached";
-            s["live_tok_per_s"] = 0.0;
-            s["last_tok_per_s"] = lastDecodeTokPerS;
-            s["output_tokens"] = Json::UInt64(0);
-            s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
-            s["prompt_tokens"] = Json::UInt64(ctxUsed);
-            s["cached_tokens"] = Json::UInt64(ctxUsed);
-            s["context_used"] = Json::UInt64(ctxUsed);
-            s["context_capacity"] = chat.maxContextTokens;
-            s["cache_hit_pct"] = ctxUsed > 0 ? 100.0 : 0.0;
-            s["prefill_tok_per_s"] = lastPrefillTokPerS;
-            s["ttft_ms"] = lastTtftMs;
-            s["elapsed_ms"] = Json::Int64(0);
-            slotsArr.append(std::move(s));
+        size_t totalIdleCached = 0;
+        const uint32_t totalSlotCap = options.TotalSessionCapacity();
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+            totalIdleCached += workers[wi].cachedSessions.size();
+            for (const auto& cs : workers[wi].cachedSessions) {
+                if (slotNum > totalSlotCap) break;
+                const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
+                maxContextUsed = std::max(maxContextUsed, ctxUsed);
+                Json::Value s(Json::objectValue);
+                if (cs.locked) ++lockedSessions;
+                s["slot"] = Json::UInt(slotNum++);
+                if (workers.size() > 1) s["worker_index"] = Json::UInt64(wi);
+                s["state"] = "idle";
+                s["request_id"] = "";
+                s["session_id"] = Json::UInt64(cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0);
+                s["locked"] = cs.locked;
+                s["mode"] = "cached";
+                s["live_tok_per_s"] = 0.0;
+                s["last_tok_per_s"] = lastDecodeTokPerS;
+                s["output_tokens"] = Json::UInt64(0);
+                s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
+                s["prompt_tokens"] = Json::UInt64(ctxUsed);
+                s["cached_tokens"] = Json::UInt64(ctxUsed);
+                s["context_used"] = Json::UInt64(ctxUsed);
+                s["context_capacity"] = chat.maxContextTokens;
+                s["cache_hit_pct"] = ctxUsed > 0 ? 100.0 : 0.0;
+                s["prefill_tok_per_s"] = lastPrefillTokPerS;
+                s["ttft_ms"] = lastTtftMs;
+                s["elapsed_ms"] = Json::Int64(0);
+                slotsArr.append(std::move(s));
+            }
         }
-        while (slotNum <= options.SessionCapacity()) {
+        while (slotNum <= totalSlotCap) {
             Json::Value s(Json::objectValue);
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
@@ -1756,8 +2145,12 @@ public:
         uint64_t usmDevice = 0;
         if (memoryInfo && memoryInfo->usage) {
             usmDevice = memoryInfo->usage->deviceBytes;
-        } else if (model && model->Info().memory) {
-            usmDevice = model->Info().memory->residentDeviceBytes;
+        } else {
+            for (const auto& w : workers) {
+                if (w.model && w.model->Info().memory) {
+                    usmDevice += w.model->Info().memory->residentDeviceBytes;
+                }
+            }
         }
         hw["vram_used_bytes"] = Json::UInt64(latestHardware.vramUsedBytes > 0 ? latestHardware.vramUsedBytes : usmDevice);
         hw["vram_budget_bytes"] = Json::UInt64(latestHardware.vramBudgetBytes);
@@ -1796,15 +2189,52 @@ public:
         eng["layers"] = engineTelemetry.layers;
         eng["linear_layers"] = engineTelemetry.linearLayers;
         eng["prefix_cache_enabled"] = options.reuseSessions;
-        eng["prefix_cache_capacity"] = options.reuseSessions ? options.SessionCapacity() : 0u;
+        eng["prefix_cache_capacity"] = options.reuseSessions ? options.TotalSessionCapacity() : 0u;
         eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
         eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        eng["prefix_cache_idle_sessions"] = Json::UInt64(cachedSessions.size());
+        eng["prefix_cache_idle_sessions"] = Json::UInt64(totalIdleCached);
         eng["prefix_cache_locked_sessions"] = Json::UInt64(lockedSessions);
         eng["context_used_tokens"] = Json::UInt64(maxContextUsed);
         eng["context_capacity_tokens"] = chat.maxContextTokens;
 
         root["slots"] = std::move(slotsArr);
+
+        Json::Value workersArr(Json::arrayValue);
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+            const auto& w = workers[wi];
+            double wLiveTps = 0.0;
+            for (const auto& entry : active) {
+                const auto& rec = entry.second.record;
+                if (rec.status == "running" && rec.workerIndex && *rec.workerIndex == wi &&
+                    rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
+                    (now - rec.recentTokenTimes.back()) < 2500ms) {
+                    wLiveTps += rec.liveDecodeTokPerS;
+                }
+            }
+            uint64_t wUsmBytes = 0;
+            if (w.memoryInfo && w.memoryInfo->usage) {
+                wUsmBytes = w.memoryInfo->usage->deviceBytes;
+            } else if (w.model && w.model->Info().memory) {
+                wUsmBytes = w.model->Info().memory->residentDeviceBytes;
+            }
+            Json::Value wj(Json::objectValue);
+            wj["index"] = Json::UInt64(wi);
+            wj["device_selector"] = w.deviceSelector;
+            wj["status"] = wi < workerIpcSnaps.size()
+                ? std::string(wire::to_string(workerIpcSnaps[wi].status))
+                : std::string("unknown");
+            wj["active_requests"] = Json::UInt64(w.activeSlots);
+            wj["max_sessions"] = options.maxSessions;
+            wj["cached_sessions"] = Json::UInt64(w.cachedSessions.size());
+            wj["prefix_hits"] = Json::UInt64(w.prefixHits);
+            wj["reused_tokens"] = Json::UInt64(w.cachedPromptTokens);
+            wj["total_served"] = Json::UInt64(w.totalServed);
+            wj["total_failed"] = Json::UInt64(w.totalFailed);
+            wj["live_decode_tok_per_s"] = wLiveTps;
+            wj["usm_device_bytes"] = Json::UInt64(wUsmBytes);
+            workersArr.append(std::move(wj));
+        }
+        root["workers"] = std::move(workersArr);
 
         auto& hist = root["history"];
         hist["interval_ms"] = 1000;
@@ -1900,7 +2330,7 @@ public:
             return item;
         };
 
-        const bool hasLlmLoaded = static_cast<bool>(model) || static_cast<bool>(diffusionWorker);
+        const bool hasLlmLoaded = (!workers.empty() && workers.front().model != nullptr) || static_cast<bool>(diffusionWorker);
         const int mediaCount =
             (asrWorker ? 1 : 0) + (alignWorker ? 1 : 0) + (ttsWorker ? 1 : 0) + (yoloWorker ? 1 : 0);
         const bool singleMediaOnly = !hasLlmLoaded && mediaCount == 1;
@@ -1964,8 +2394,10 @@ public:
         ChatSettings snapChat;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            snapClient = client;
-            snapModel = model;
+            if (!workers.empty()) {
+                snapClient = workers.front().client;
+                snapModel = workers.front().model;
+            }
             snapDiffusion = diffusionWorker;
             snapAsr = asrWorker;
             snapAlign = alignWorker;
@@ -1983,7 +2415,9 @@ public:
         event["kv_type"] = snapOptions.kvType;
         event["context_tokens"] = snapChat.maxContextTokens;
         event["max_new_tokens"] = snapChat.maxNewTokens;
-        event["max_sessions"] = snapOptions.maxSessions;
+        event["max_sessions"] = snapOptions.TotalMaxSessions();
+        event["per_worker_sessions"] = snapOptions.maxSessions;
+        event["dp_size"] = Json::UInt64(snapOptions.WorkerCount());
         event["max_decode_batch_size"] = snapOptions.maxDecodeBatchSize;
         event["worker_build_id"] = snapOptions.expectedBuildId;
         event["epoch"] = snapClient ? snapClient->Snapshot().epoch
@@ -2005,15 +2439,13 @@ public:
 
     ServerOptions options;
     ChatSettings chat;
-    std::shared_ptr<host::InferenceClient> client;
-    std::shared_ptr<host::InferenceModel> model;
+    std::vector<LlmWorkerInstance> workers;
     std::shared_ptr<const Tokenizer> tokenizer;
     std::shared_ptr<MediaWorkerClient> diffusionWorker;
     std::shared_ptr<MediaWorkerClient> asrWorker;
     std::shared_ptr<MediaWorkerClient> alignWorker;
     std::shared_ptr<MediaWorkerClient> ttsWorker;
     std::shared_ptr<MediaWorkerClient> yoloWorker;
-    std::unique_ptr<WorkerLogCapture> workerLog;
     PlannedModalities plannedModalities;
     std::atomic<bool> stopping{false};
     std::atomic<bool> ready{false};
@@ -2038,7 +2470,7 @@ private:
     std::map<const trantor::TcpConnection*, Connection> connections;
     std::map<const RequestRun*, Active> active;
     std::deque<Record> recent;
-    std::vector<CachedSession> cachedSessions;
+    size_t rrCursor = 0;
     std::unordered_map<std::string, uint32_t> visionTokenCountCache;
     std::deque<std::string> visionTokenCountOrder;
     uint64_t prefixHits = 0, cachedPromptTokens = 0;
@@ -2456,6 +2888,7 @@ void RequestRun::CloseOnLoop(bool force) {
 void RequestRun::Execute() noexcept {
     const auto requestStart = Clock::now();
     auto service = owner.lock();
+    std::optional<size_t> boundWorkerIndex;
     std::shared_ptr<host::InferenceSession> session;
     std::shared_ptr<host::InferenceRequest> request;
     std::unique_ptr<ChatOutput> output;
@@ -2555,14 +2988,19 @@ void RequestRun::Execute() noexcept {
                         " ctx_len=" + (state.contextLength ? std::to_string(*state.contextLength) : std::string("-1")) +
                         " completed=" + std::to_string(completedTokens.size()));
                 }
-                if (keep) {
+                if (keep && boundWorkerIndex) {
                     completedTokens.resize(keepLen);
-                    service->KeepSession({std::move(session), std::move(completedTokens),
+                    service->KeepSession(*boundWorkerIndex,
+                                         {std::move(session), std::move(completedTokens),
                                           std::move(completedImageSpans)}, this);
                 }
             } catch (...) { /* A cache miss does not invalidate generated output. */ }
         }
         if (session) { session->Release(); session.reset(); }
+        if (boundWorkerIndex && service) {
+            service->ReleaseWorkerSlot(*boundWorkerIndex);
+            boundWorkerIndex.reset();
+        }
         inferenceDone.store(true);
     };
     struct ScopedVisionTempFiles {
@@ -2764,62 +3202,83 @@ void RequestRun::Execute() noexcept {
         };
         Service::TakeSessionResult deferredVisionCached;
         bool forceWeakEvict = false;
+        std::vector<bool> skipWorkers(service->options.WorkerCount(), false);
         // Session release is asynchronous. A just-finished predecessor can
         // still own its final lifecycle task; permit a short bounded retry.
         const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
         while (!session && Alive()) {
             try {
                 const auto budget = RemainingBudget();
+                Service::TakeSessionResult acquired;
                 if (!hasVisionRequest) {
-                    auto cached = service->TakeSession(prepared.promptIds, {}, false, forceWeakEvict, this);
-                    session = std::move(cached.session);
-                    if (session) {
-                        SetSessionLocked(cached.locked);
-                        alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
-                    }
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers);
                 } else if (visionMetaAllCached) {
-                    auto cached = service->TakeSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this);
-                    session = std::move(cached.session);
-                    if (session) {
-                        SetSessionLocked(cached.locked);
-                        alignSessionPrefix(cached.cachedTokens, cached.commonPrefix, false, budget);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers);
+                } else {
+                    acquired = visionProbeIds.empty()
+                        ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers)
+                        : service->AcquireWorkerSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this, skipWorkers);
+                }
+                if (acquired.noHealthyWorkers) {
+                    throw ApiError(503, "worker_unavailable", "No healthy LLM workers are available");
+                }
+                if (acquired.allWorkersBusy || !acquired.slotAcquired || !acquired.model) {
+                    if (Clock::now() >= createDeadline) {
+                        throw ApiError(429, "server_busy", "All healthy worker slots are occupied");
+                    }
+                    std::this_thread::sleep_for(2ms);
+                    continue;
+                }
+                boundWorkerIndex = acquired.workerIndex;
+                session = std::move(acquired.session);
+                if (session) {
+                    SetSessionLocked(acquired.locked);
+                    if (!hasVisionRequest || visionMetaAllCached) {
+                        alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
+                    } else if (acquired.commonPrefix == 0) {
+                        session->Reset(budget);
+                        cachedPromptTokens = 0;
+                    } else {
+                        deferredVisionCached = std::move(acquired);
                     }
                 } else {
-                    // Defer Truncate until EncodeVision + FinalizeVisionChat produce
-                    // exact promptIds so we match the full pre-image prefix cleanly.
-                    auto cached = visionProbeIds.empty()
-                        ? service->TakeSession({}, {}, false, forceWeakEvict, this)
-                        : service->TakeSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this);
-                    session = std::move(cached.session);
-                    if (session) {
-                        SetSessionLocked(cached.locked);
-                        if (cached.commonPrefix == 0) {
-                            session->Reset(budget);
-                            cachedPromptTokens = 0;
-                        } else {
-                            deferredVisionCached = std::move(cached);
-                        }
-                    }
-                }
-                if (!session) {
                     SetSessionLocked(false);
-                    session = service->model->CreateSession(budget);
+                    session = acquired.model->CreateSession(budget);
                 }
                 break;
             }
             catch (const host::InferenceClientError& error) {
+                const std::optional<size_t> failedIdx = boundWorkerIndex;
+                if (session) { session->Release(); session.reset(); }
+                if (boundWorkerIndex) {
+                    service->ReleaseWorkerSlot(*boundWorkerIndex);
+                    boundWorkerIndex.reset();
+                }
+                const bool isWorkerFault =
+                    error.Code() == host::ClientErrorCode::Closed ||
+                    error.RemoteCode() == wire::ErrorCode::RuntimeFault ||
+                    error.RemoteCode() == wire::ErrorCode::SchedulerStopped ||
+                    error.RemoteCode() == wire::ErrorCode::TransportError;
+                if (isWorkerFault && failedIdx && *failedIdx < skipWorkers.size() &&
+                    service->options.WorkerCount() > 1 && !skipWorkers[*failedIdx]) {
+                    skipWorkers[*failedIdx] = true;
+                    DefaultServerLog().Warn("http",
+                        "Failing over id=" + identity.id + " away from faulted LLM worker[" +
+                        std::to_string(*failedIdx) + "]: " + error.what());
+                    continue;
+                }
                 if (error.RemoteCode() != wire::ErrorCode::ResourceLimit || Clock::now() >= createDeadline) throw;
-                if (!forceWeakEvict && service->HasUnlockedCachedSession()) {
+                if (!forceWeakEvict && service->HasUnlockedCachedSession(failedIdx)) {
                     forceWeakEvict = true;
                     continue;
                 }
-                if (!service->CanPotentiallyAcquireSession(this)) throw;
+                if (!service->CanPotentiallyAcquireSession(this, failedIdx)) throw;
                 std::this_thread::sleep_for(2ms);
             }
         }
         if (timedOut.load() && !cancelled.load()) throw makeTimeoutError();
-        if (!session || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
-        service->ObserveSession(this, session->Info().sessionId, SessionLocked());
+        if (!session || !boundWorkerIndex || !Alive()) throw ApiError(503, "request_cancelled", "Request cancelled before submit");
+        service->ObserveSession(this, *boundWorkerIndex, session->Info().sessionId, SessionLocked());
         TouchActivity();
         if (hasVisionRequest) {
             bool allImagesAlreadyCached = false;
@@ -2910,6 +3369,9 @@ void RequestRun::Execute() noexcept {
         }
         DefaultServerLog().Info("http",
             "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
+            (service->options.WorkerCount() > 1 && boundWorkerIndex
+                ? (" worker=" + std::to_string(*boundWorkerIndex))
+                : std::string{}) +
             " stream=" + (streaming ? "true" : "false") +
             " images=" + std::to_string(prepared.images.size()) +
             " prompt_tokens=" + std::to_string(totalPromptTokens) +
@@ -3166,6 +3628,11 @@ int RunHttpServer(const ServerOptions& options,
             " context=" + std::to_string(options.contextTokens) +
             " max_new_tokens=" + (options.maxNewTokens == 0 ? std::string("auto") : std::to_string(options.maxNewTokens)) +
             " sessions=" + std::to_string(options.maxSessions) +
+            (options.WorkerCount() > 1
+                ? (" dp_workers=" + std::to_string(options.WorkerCount()) +
+                   " total_sessions=" + std::to_string(options.TotalMaxSessions()) +
+                   " dp_devices=" + options.dpDevices)
+                : std::string{}) +
             " decode_batch=" + std::to_string(options.maxDecodeBatchSize) +
             " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
             " log_level=" + CanonicalLogLevelName(initialLogLevel) +
@@ -3264,7 +3731,8 @@ int RunHttpServer(const ServerOptions& options,
     });
     app.registerHandler("/health", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         auto report = service->Report();
-        const int status = report["status"].asString() == "ok" ? 200 : 503;
+        const std::string healthState = report["status"].asString();
+        const int status = (healthState == "ok" || healthState == "degraded") ? 200 : 503;
         if (status >= 400) {
             if (report["initializing"].asBool()) {
                 DefaultServerLog().Debug("http", "GET /health status=503 (initializing: " + report["init_stage"].asString() + ")");
@@ -3797,8 +4265,7 @@ int RunHttpServer(const ServerOptions& options,
                 }
                 initSyncCv.notify_all();
             };
-            std::shared_ptr<host::InferenceClient> loadedClient;
-            std::unique_ptr<WorkerLogCapture> loadedLog;
+            std::vector<Service::LlmWorkerInstance> loadedWorkers;
             std::shared_ptr<MediaWorkerClient> loadedDiffusion;
             std::shared_ptr<MediaWorkerClient> loadedAsr;
             std::shared_ptr<MediaWorkerClient> loadedAlign;
@@ -3880,16 +4347,14 @@ int RunHttpServer(const ServerOptions& options,
                     }
                     if (options.memorySampleInterval != 0ms) clientOptions.requiredCapabilities.emplace_back("runtime_memory_v1");
 
-                    DefaultServerLog().Info("worker:llm", "Starting LLM worker: " + options.workerExecutable.u8string() +
-                        (options.llmDeviceSelector.empty() ? std::string{} : " device_selector=" + options.llmDeviceSelector));
-                    const auto loadStart = Clock::now();
-                    {
-                        ScopedDeviceSelector selectorGuard(options.llmDeviceSelector);
-                        loadedClient = host::InferenceClient::Start(
-                            options.workerExecutable.parent_path(), options.workerExecutable,
-                            options.expectedBuildId, clientOptions);
+                    std::vector<std::string> workerSelectors;
+                    if (!options.dpDeviceSelectors.empty()) {
+                        workerSelectors = options.dpDeviceSelectors;
+                    } else {
+                        workerSelectors.push_back(options.llmDeviceSelector);
                     }
-                    loadedLog = std::make_unique<WorkerLogCapture>(loadedClient);
+                    const size_t numWorkers = workerSelectors.size();
+                    loadedWorkers.resize(numWorkers);
 
                     host::InferenceModelOptions modelOptions;
                     modelOptions.maxSequenceLength = options.contextTokens;
@@ -3897,29 +4362,99 @@ int RunHttpServer(const ServerOptions& options,
                     modelOptions.kvType = options.kvType;
                     modelOptions.allocationLimits = wire::AllocationLimits{
                         options.maxDeviceBytes, options.maxPinnedHostBytes, options.maxSessionHostBytes};
-                    DefaultServerLog().Info("worker:llm",
-                        "Loading LLM model backend=" + options.backend + " kv_type=" + options.kvType +
-                        " path=" + options.modelDirectory.u8string() + " warmup=" + (options.warmup ? "on" : "off"));
 
-                    std::shared_ptr<host::InferenceModel> loadedModel;
-                    if (options.backend == "qwen3_nf4") loadedModel = loadedClient->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
-                    else if (options.backend == "qwen3_bf16") loadedModel = loadedClient->LoadQwen3Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
-                    else if (options.backend == "qwen35_nf4") loadedModel = loadedClient->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
-                    else if (options.backend == "qwen35_bf16") loadedModel = loadedClient->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
-                    else if (options.backend == "qwen4exp_nf4") loadedModel = loadedClient->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
-                    else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
+                    const auto loadStart = Clock::now();
+                    std::vector<std::exception_ptr> workerErrors(numWorkers);
+                    auto startOneWorker = [&](size_t wi) {
+                        try {
+                            const std::string& sel = workerSelectors[wi];
+                            const std::string logSrc = numWorkers > 1
+                                ? ("worker:llm:" + std::to_string(wi))
+                                : std::string("worker:llm");
+                            const std::string diagSuffix = numWorkers > 1
+                                ? (".dp" + std::to_string(wi))
+                                : std::string{};
+                            DefaultServerLog().Info(logSrc,
+                                "Starting LLM worker: " + options.workerExecutable.u8string() +
+                                (sel.empty() ? std::string{} : " device_selector=" + sel));
+                            std::shared_ptr<host::InferenceClient> wClient;
+                            {
+                                ScopedDeviceSelector selectorGuard(sel);
+                                wClient = host::InferenceClient::Start(
+                                    options.workerExecutable.parent_path(), options.workerExecutable,
+                                    options.expectedBuildId, clientOptions);
+                            }
+                            auto wLog = std::make_unique<WorkerLogCapture>(wClient, logSrc, diagSuffix);
+                            loadedWorkers[wi].index = wi;
+                            loadedWorkers[wi].deviceSelector = sel;
+                            loadedWorkers[wi].logSource = logSrc;
+                            loadedWorkers[wi].client = wClient;
+                            loadedWorkers[wi].workerLog = std::move(wLog);
 
-                    if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > loadedModel->Info().vocabSize)
-                        throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
-                    const uint32_t newCeiling = loadedModel->Info().maxSequenceLength > 1
-                        ? std::min<uint32_t>(negotiatedMaxGenerated, loadedModel->Info().maxSequenceLength - 1)
+                            DefaultServerLog().Info(logSrc,
+                                "Loading LLM model backend=" + options.backend + " kv_type=" + options.kvType +
+                                " path=" + options.modelDirectory.u8string() + " warmup=" + (options.warmup ? "on" : "off"));
+
+                            std::shared_ptr<host::InferenceModel> wModel;
+                            if (options.backend == "qwen3_nf4") wModel = wClient->LoadQwen3(options.modelDirectory.u8string(), modelOptions, 10min);
+                            else if (options.backend == "qwen3_bf16") wModel = wClient->LoadQwen3Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
+                            else if (options.backend == "qwen35_nf4") wModel = wClient->LoadQwen35(options.modelDirectory.u8string(), modelOptions, 10min);
+                            else if (options.backend == "qwen35_bf16") wModel = wClient->LoadQwen35Bf16(options.modelDirectory.u8string(), modelOptions, 10min);
+                            else if (options.backend == "qwen4exp_nf4") wModel = wClient->LoadQwen4Exp(options.modelDirectory.u8string(), modelOptions, 10min);
+                            else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
+
+                            if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)
+                                throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
+                            loadedWorkers[wi].model = std::move(wModel);
+                        } catch (...) {
+                            workerErrors[wi] = std::current_exception();
+                        }
+                    };
+
+                    // Default to staggered sequential loading across DP workers so
+                    // worker 0 warms the OS page cache with sequential disk I/O and
+                    // subsequent workers load from RAM cache without disk contention.
+                    // Opt in to parallel startup with AILA_DP_PARALLEL_LOAD=1.
+                    const bool parallelLoad = numWorkers > 1 && aila::env::read_flag("AILA_DP_PARALLEL_LOAD", false);
+                    if (!parallelLoad) {
+                        for (size_t wi = 0; wi < numWorkers; ++wi) {
+                            if (stopRequested.load() || appEnded.load()) break;
+                            if (numWorkers > 1) {
+                                service->SetInitProgress("loading_llm",
+                                    "worker " + std::to_string(wi + 1) + "/" + std::to_string(numWorkers) +
+                                    " (" + workerSelectors[wi] + ")");
+                            }
+                            startOneWorker(wi);
+                            if (workerErrors[wi]) break;
+                        }
+                    } else {
+                        std::vector<std::thread> loaders;
+                        loaders.reserve(numWorkers);
+                        for (size_t wi = 0; wi < numWorkers; ++wi) {
+                            loaders.emplace_back(startOneWorker, wi);
+                        }
+                        for (auto& t : loaders) {
+                            if (t.joinable()) t.join();
+                        }
+                    }
+                    for (size_t wi = 0; wi < numWorkers; ++wi) {
+                        if (workerErrors[wi]) std::rethrow_exception(workerErrors[wi]);
+                    }
+
+                    uint32_t minMaxSeq = options.contextTokens;
+                    for (size_t wi = 0; wi < numWorkers; ++wi) {
+                        const uint32_t wSeq = loadedWorkers[wi].model->Info().maxSequenceLength;
+                        minMaxSeq = (wi == 0) ? wSeq : std::min(minMaxSeq, wSeq);
+                    }
+                    const uint32_t newCeiling = minMaxSeq > 1
+                        ? std::min<uint32_t>(negotiatedMaxGenerated, minMaxSeq - 1)
                         : 1;
                     const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
                     DefaultServerLog().Info("worker:llm",
-                        "LLM model ready in " + std::to_string(loadMs) + " ms (epoch=" + loadedClient->Snapshot().epoch +
-                        ", max_seq=" + std::to_string(loadedModel->Info().maxSequenceLength) + ")");
-                    service->PublishLlm(std::move(loadedClient), std::move(loadedLog),
-                                        std::move(loadedModel), std::move(loadedTokenizer), newCeiling);
+                        "LLM model ready in " + std::to_string(loadMs) + " ms (workers=" + std::to_string(numWorkers) +
+                        ", epoch=" + loadedWorkers.front().client->Snapshot().epoch +
+                        ", max_seq=" + std::to_string(minMaxSeq) + ")");
+                    service->PublishLlmWorkers(std::move(loadedWorkers), std::move(loadedTokenizer), newCeiling);
                 }
 
                 auto startMediaWorker = [&](std::shared_ptr<MediaWorkerClient>& holder,
@@ -3971,10 +4506,12 @@ int RunHttpServer(const ServerOptions& options,
                 }
                 finishInitSignal();
             } catch (const std::exception& error) {
-                if (loadedClient) {
-                    try { loadedClient->Shutdown(5s); } catch (...) {}
+                for (auto& w : loadedWorkers) {
+                    if (w.client) {
+                        try { w.client->Shutdown(5s); } catch (...) {}
+                    }
+                    w.workerLog.reset();
                 }
-                loadedLog.reset();
                 if (loadedDiffusion) loadedDiffusion->Shutdown();
                 if (loadedAsr) loadedAsr->Shutdown();
                 if (loadedAlign) loadedAlign->Shutdown();
@@ -3985,10 +4522,12 @@ int RunHttpServer(const ServerOptions& options,
                 finishInitSignal();
                 stopRequested.store(true);
             } catch (...) {
-                if (loadedClient) {
-                    try { loadedClient->Shutdown(5s); } catch (...) {}
+                for (auto& w : loadedWorkers) {
+                    if (w.client) {
+                        try { w.client->Shutdown(5s); } catch (...) {}
+                    }
+                    w.workerLog.reset();
                 }
-                loadedLog.reset();
                 if (loadedDiffusion) loadedDiffusion->Shutdown();
                 if (loadedAsr) loadedAsr->Shutdown();
                 if (loadedAlign) loadedAlign->Shutdown();

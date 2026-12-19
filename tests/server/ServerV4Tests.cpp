@@ -684,7 +684,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
-        if (flag == "--pp-devices") return "0,1";
+        if (flag == "--dp-devices" || flag == "--pp-devices") return "0,1";
         if (flag == "--pp-split") return "20,20";
         if (flag == "--pp-prefill-micro-chunk") return "1024";
         if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
@@ -1478,6 +1478,139 @@ void TestMultimodalPrefixReuseHelpers() {
     }
 }
 
+
+void TestDpDevicesConfigAndPrecedence() {
+    using namespace aila::server;
+    struct EnvResetGuard {
+        ~EnvResetGuard() {
+#ifdef _WIN32
+            _wputenv_s(L"AILA_DP_DEVICES", L"");
+            _wputenv_s(L"AILA_PP_DEVICES", L"");
+#else
+            unsetenv("AILA_DP_DEVICES");
+            unsetenv("AILA_PP_DEVICES");
+#endif
+        }
+    } envResetGuard;
+#ifdef _WIN32
+    _wputenv_s(L"AILA_DP_DEVICES", L"");
+    _wputenv_s(L"AILA_PP_DEVICES", L"");
+#else
+    unsetenv("AILA_DP_DEVICES");
+    unsetenv("AILA_PP_DEVICES");
+#endif
+
+    // 1. ParseDpDeviceSelectors normalization & validation
+    Expect(ParseDpDeviceSelectors("").empty(), "Empty dp-devices must produce empty vector");
+    {
+        const auto sels = ParseDpDeviceSelectors("0, 1");
+        Expect(sels.size() == 2 && sels[0] == "level_zero:0" && sels[1] == "level_zero:1",
+               "Numeric dp-devices must normalize to level_zero:<idx>");
+    }
+    {
+        const auto sels = ParseDpDeviceSelectors("level_zero:0,level_zero:1,opencl:2");
+        Expect(sels.size() == 3 && sels[0] == "level_zero:0" && sels[2] == "opencl:2",
+               "Explicit selectors must be preserved");
+    }
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0"); }, "Single device in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,"); }, "Trailing comma in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,99"); }, "Out-of-range GPU index in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,gpu1"); }, "Selector without colon in --dp-devices must throw");
+    Expect(!IsValidDpDevicesSpec("0"), "IsValidDpDevicesSpec must reject single entry");
+    Expect(IsValidDpDevicesSpec("0,1"), "IsValidDpDevicesSpec must accept 0,1");
+
+    // 2. Config JSON patch & roundtrip
+    {
+        PersistentServerConfig cfg;
+        cfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"dp_devices":"0,1"}})"),
+                         cfg, 4096, false);
+        Expect(cfg.restartRequired.dpDevices == "0,1", "Config patch dp_devices failed");
+        Expect(ToJson(cfg.restartRequired)["dp_devices"].asString() == "0,1", "ToJson dp_devices mismatch");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"dp_devices":"0"}})"),
+                             cfg, 4096, false);
+        }, "Invalid dp_devices config patch must throw");
+    }
+
+    // 3. Precedence (CLI > Config > Env) and mutual-exclusion checks
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dp_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto cfgPath = base / "aila-server.json";
+    {
+        PersistentServerConfig diskCfg;
+        diskCfg.restartRequired.model = q4Dir.u8string();
+        diskCfg.restartRequired.backend = "auto";
+        diskCfg.restartRequired.dpDevices = "0,1";
+        SaveConfigFileAtomic(cfgPath, diskCfg);
+    }
+    const auto emptyCfgPath = base / "aila-server-empty.json";
+
+    try {
+        // Env applies when CLI & Config omit dp_devices
+        {
+#ifdef _WIN32
+            _wputenv_s(L"AILA_DP_DEVICES", L"0,1");
+#else
+            setenv("AILA_DP_DEVICES", "0,1", 1);
+#endif
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--sessions", "3", "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.WorkerCount() == 2 && opts.TotalMaxSessions() == 6 && opts.TotalSessionCapacity() == 6,
+                   "AILA_DP_DEVICES must scale WorkerCount and TotalMaxSessions");
+        }
+        // CLI overrides Config and Env
+        {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1,2", "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.WorkerCount() == 3 && opts.TotalMaxSessions() == 6,
+                   "CLI --dp-devices must override config and env");
+        }
+        // Mutual exclusion with --pp-devices
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1", "--pp-devices", "0,1", "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "--dp-devices with --pp-devices must throw");
+        // Mutual exclusion with --llm-device-selector
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1", "--llm-device-selector", "level_zero:0",
+                "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "--dp-devices with --llm-device-selector must throw");
+    } catch (...) {
+        std::filesystem::remove_all(base, ec);
+        throw;
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
+
 } // namespace
 
 int main() {
@@ -1494,6 +1627,7 @@ int main() {
         TestTelemetryGpuSelection();
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
+        TestDpDevicesConfigAndPrecedence();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

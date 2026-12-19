@@ -175,11 +175,18 @@ inline std::string ContentTypeBase(std::string_view raw) {
 // Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
 class WorkerLogCapture {
 public:
-    explicit WorkerLogCapture(std::shared_ptr<runtime::InferenceClient> client) {
+    explicit WorkerLogCapture(std::shared_ptr<runtime::InferenceClient> client,
+                              std::string logSource = "worker:llm",
+                              std::string diagnosticFileSuffix = {})
+        : source(std::move(logSource)) {
         if (!client) return;
         const auto path = aila::env::read_string("AILA_SERVER_WORKER_LOG", "");
         if (!path.empty()) {
-            file.open(std::filesystem::u8path(path), std::ios::binary);
+            std::filesystem::path diagPath = std::filesystem::u8path(path);
+            if (!diagnosticFileSuffix.empty()) {
+                diagPath += diagnosticFileSuffix;
+            }
+            file.open(diagPath, std::ios::binary);
             if (!file) throw std::runtime_error("Cannot open worker diagnostic log");
         }
         const int initLevel = std::max(0, static_cast<int>(DefaultServerLog().Level()));
@@ -192,7 +199,7 @@ public:
                     dropped = entry.droppedLogs;
                     if (entry.event) {
                         DefaultServerLog().Log(
-                            ClampWorkerLogLevel(entry.event->level), "worker:llm", entry.event->message);
+                            ClampWorkerLogLevel(entry.event->level), source, entry.event->message);
                         if (file.is_open()) file << entry.event->message << '\n';
                     }
                     if (entry.status == runtime::InferenceReadStatus::Closed ||
@@ -200,17 +207,18 @@ public:
                 }
                 if (file.is_open()) file << "[WorkerLogCapture] host_dropped=" << dropped << '\n';
                 if (dropped > 0) {
-                    DefaultServerLog().Warn("worker:llm",
+                    DefaultServerLog().Warn(source,
                         "Host log queue dropped " + std::to_string(dropped) + " worker log entry(ies)");
                 }
             } catch (const std::exception& e) {
                 if (file.is_open()) file << "[WorkerLogCapture] error=" << e.what() << '\n';
-                DefaultServerLog().Warn("worker:llm", std::string("Log reader stopped: ") + e.what());
+                DefaultServerLog().Warn(source, std::string("Log reader stopped: ") + e.what());
             }
         });
     }
     ~WorkerLogCapture() { stopping.store(true); if (reader.joinable()) reader.join(); }
 private:
+    std::string source;
     std::ofstream file;
     std::atomic<bool> stopping{false};
     std::thread reader;

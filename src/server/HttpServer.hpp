@@ -38,6 +38,10 @@ struct ServerOptions {
     // Optional ONEAPI_DEVICE_SELECTOR values applied only while launching the
     // corresponding worker process (empty = inherit process environment).
     std::string llmDeviceSelector;
+    // Optional comma-separated DP worker device list (e.g. "0,1" or
+    // "level_zero:0,level_zero:1"). Empty = single LLM worker.
+    std::string dpDevices;
+    std::vector<std::string> dpDeviceSelectors;
     std::string mediaDeviceSelector;
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
@@ -58,6 +62,15 @@ struct ServerOptions {
     uint32_t SessionCapacity() const noexcept {
         return twoChatCache && reuseSessions && maxSessions == 1 && backend == "qwen4exp_nf4"
             ? 2u : maxSessions;
+    }
+    size_t WorkerCount() const noexcept {
+        return dpDeviceSelectors.empty() ? 1u : dpDeviceSelectors.size();
+    }
+    uint32_t TotalMaxSessions() const noexcept {
+        return static_cast<uint32_t>(WorkerCount()) * maxSessions;
+    }
+    uint32_t TotalSessionCapacity() const noexcept {
+        return static_cast<uint32_t>(WorkerCount()) * SessionCapacity();
     }
     uint32_t maxDecodeBatchSize = 4;
     uint32_t contextTokens = 4096;

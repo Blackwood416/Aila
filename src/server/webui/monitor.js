@@ -247,7 +247,7 @@
     }
   }
 
-  function renderSlots(slots, maxSessions, mtpEnabled, dflash2Enabled) {
+  function renderSlots(slots, maxSessions, mtpEnabled, dflash2Enabled, dpSize) {
     const grid = $('mon-slots-grid');
     const summary = $('mon-slots-summary');
     if (!grid) return;
@@ -257,7 +257,8 @@
     const busyCount = list.filter((s) => s && (s.state === 'generating' || s.state === 'reading')).length;
 
     if (summary) {
-      summary.textContent = t('monSlotsBusyFmt', { busy: busyCount, total });
+      const dpTag = Number(dpSize) > 1 ? (' · DP×' + fmtInt(dpSize)) : '';
+      summary.textContent = t('monSlotsBusyFmt', { busy: busyCount, total }) + dpTag;
       summary.className = 'badge mono' + (busyCount > 0 ? ' badge-ok' : '');
     }
 
@@ -329,9 +330,12 @@
       const outStr = output === null ? '—' : fmtInt(output) +
         (metric(s.max_new_tokens) > 0 ? ' / ' + fmtInt(s.max_new_tokens) : '');
 
-      const modeBadge = dflash2Enabled
+      const workerBadge = (typeof s.worker_index === 'number' && Number(dpSize) > 1)
+        ? '<span class="mon-mini-badge mono">W' + fmtInt(s.worker_index) + '</span>'
+        : '';
+      const modeBadge = workerBadge + (dflash2Enabled
         ? '<span class="mon-mini-badge mon-badge-emerald mono">DFlash2</span>'
-        : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '');
+        : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : ''));
       const lockBtn = sessionId > 0
         ? '<button type="button" class="mon-slot-lock-btn mono' + (isLocked ? ' is-locked' : '') + '"' +
             ' data-session-id="' + esc(String(sessionId)) + '"' +
@@ -724,7 +728,7 @@
 
     // Expert residency and live worker slots
     drawExpertHexGrid(eng, Boolean(opts.forceHex));
-    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled);
+    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled, model.dp_size);
 
     // D. Recent Requests Table
     renderRecentRequests(data.recent_requests);
