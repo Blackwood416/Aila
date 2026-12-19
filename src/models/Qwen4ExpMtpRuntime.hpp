@@ -2,9 +2,16 @@
 #include "Qwen4ExpMtpDraft.hpp"
 #include "inference/Session.hpp"
 #include "ops/GreedyOps.hpp"
+#include <array>
+#include <memory>
+#include <vector>
 
 // Called only under the owning DeviceRuntime execution mutex. Weights and
 // rollback scratch are shared; each session owns its draft KV and last hidden.
+// Under Pipeline Parallelism (PP), the draft model runs on the tail stage
+// (where final_norm, lm_head, logits, and output hidden4 reside) while
+// recurrent target checkpoints and rollbacks run stage-locally in parallel
+// across all pipeline stages.
 class Qwen4ExpMtpRuntime {
 public:
     struct State {
@@ -27,7 +34,7 @@ public:
     ~Qwen4ExpMtpRuntime();
     static size_t SessionBytes(int capacity);
     // Load-time policy for the draft window, clamped to the model's sequence
-    // budget. AILA_Q4E_MTP_MAX_CONTEXT (default 2048) keeps today's bound;
+    // budget. AILA_Q4E_MTP_MAX_CONTEXT (default 262144) keeps today's bound;
     // raising it only widens which sessions may draft, never the T1 path.
     static int EffectiveCapacity(int maxSequenceLength);
     // MTP service window in tokens. Decode windows are used only while the
@@ -40,21 +47,25 @@ public:
     std::array<ops::GreedyResult, 4> Select(int rows);
     std::unique_ptr<State> CreateState();
     void SyncPendingL0();
+    void SyncDraftQueue();
     void SuspendState(State&);
     void ResumeState(State&);
     void SaveSnapshot(State&);
     bool RestoreSnapshot(State&, int length);
+    void ConsumePipelinedPrefillChunk(State&, int baseStart, const int* allTokens, int totalCount,
+                                      int chunkOffset, int chunkLen, bool isLastChunk);
     void AfterForward(State&, int start, const std::vector<int>& tokens);
     aila::inference::DecodeWindowResult ForwardWindow(Qwen4ExpBnb4Backend::Session&,
         State&, int pending, const aila::inference::DecodeWindowSelector&, int maxWidth = 0,
         const aila::inference::SamplingInput* sampling = nullptr);
 private:
-    Context& ctx;
-    Qwen4ExpBnb4Backend& target;
+    Context& headCtx;
+    Qwen4ExpBnb4Backend& headTarget;
+    Context* draftCtx_ = nullptr;
+    Qwen4ExpBnb4Backend* draftTarget_ = nullptr;
     int capacity;
     int configuredWidth = 2;
     int numLayers_ = 48;
-    int numLinearLayers_ = 36;
     int hcHidden_ = 10240;
     int linearAllDim_ = 16480;
     int stateFloats_ = 48 * 128 * 128;
@@ -63,37 +74,43 @@ private:
     int stateChunks_ = (48 * 128 * 128) / 4;
     int convChunks_ = (3 * 10240) / 4;
     int layerChunks_ = (48 * 128 * 128 + 3 * 10240) / 4;
-    int convRecurrentChunks_ = (36 * 3 * 10240 + 9 * 10240) / 4;
-    int recurrentChunks_ = (36 * (48 * 128 * 128 + 3 * 10240) + 9 * 10240) / 4;
+    size_t maxGdnVDim_ = 48u * 128u;
     std::unique_ptr<Qwen4ExpMtpDraft> draft;
-    Tensor hiddenRows, checkpoint, linearInputs, plePrefix, ids, greedyPartials, greedyResult;
+    Tensor hiddenRows, ids, greedyPartials, greedyResult;
     ops::GreedyResult* greedyResultHost = nullptr;
     int32_t* sampleIdsHost_ = nullptr;
     int32_t* draftTopkIdsHost_ = nullptr;
     float* draftTopkProbsHost_ = nullptr;
     int32_t* targetTopkIdsHost_ = nullptr;
     float* targetTopkProbsHost_ = nullptr;
-    std::array<int, 48> convHeads{}, blocks{};
-    std::array<int, 2> pleTokens{};
-    int pleHead = 0, length = 0, noMiss = 0;
     uint64_t windows = 0, accepted = 0;
-    // Device pointers of the recurrent checkpoint layout: 36 DeltaNet layers
-    // (state then conv ring, layer-major) followed by the PLE conv ring.
+
+    // Device pointers of one stage's recurrent checkpoint layout: stage DeltaNet
+    // layers (state then conv ring, layer-major), followed on Stage 0 by the PLE conv ring.
     struct RecurrentCheckpointPtrs;
     struct L0CopyCapture;
     struct L0RollbackCache;
-    std::unique_ptr<L0CopyCapture> l0Capture_;
-    std::unique_ptr<L0RollbackCache> l0Rollback_;
-    void BindRecurrentCheckpoint(Qwen4ExpBnb4Backend::Session&, RecurrentCheckpointPtrs&);
-    // One kernel launch for the whole 118 MB recurrent checkpoint instead of
-    // 73 in-order queue copies. capture=true copies session -> checkpoint.
-    void SubmitRecurrentCheckpoint(const RecurrentCheckpointPtrs&, bool capture, int keepPleRows = 1,
-                                   bool skipLinearState = false);
-    bool TrySubmitL0CopyCapture(Qwen4ExpBnb4Backend::Session&, const RecurrentCheckpointPtrs&);
-    bool TrySubmitL0Rollback(Qwen4ExpBnb4Backend::Session&, int emitted);
+    struct StageState;
+    std::vector<std::unique_ptr<StageState>> stages_;
+
+    Qwen4ExpBnb4Backend::Session& StageSession(Qwen4ExpBnb4Backend::Session& headSess, size_t stageIdx);
+    void BindStageCheckpoint(StageState&, Qwen4ExpBnb4Backend::Session&, RecurrentCheckpointPtrs&);
+    void SubmitStageCheckpoint(StageState&, const RecurrentCheckpointPtrs&, bool capture,
+                               int keepPleRows = 1, bool skipLinearState = false);
+    bool TrySubmitStageL0CopyCapture(StageState&, Qwen4ExpBnb4Backend::Session&,
+                                     const RecurrentCheckpointPtrs&);
+    bool TrySubmitStageL0Rollback(StageState&, Qwen4ExpBnb4Backend::Session&, int emitted);
+    void WaitStageL0Capture(StageState&);
+    void WaitStageL0Rollback(StageState&);
     void WaitPendingL0Capture();
     void WaitPendingL0Rollback();
-    bool Capture(Qwen4ExpBnb4Backend::Session&, bool syclAlreadyIdle = false);
-    void Restore(Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1, bool skipLinearState = false,
-                 bool publishGdnHeads = true);
+    bool CaptureStage(StageState&, Qwen4ExpBnb4Backend::Session&, bool syclAlreadyIdle);
+    bool CaptureAll(Qwen4ExpBnb4Backend::Session&, bool tailSyclAlreadyIdle,
+                    std::vector<bool>& stageUsedL0Copy);
+    void RestoreStage(StageState&, Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1,
+                      bool skipLinearState = false, bool publishGdnHeads = true);
+    bool RollbackStage(StageState&, Qwen4ExpBnb4Backend::Session&,
+                       const std::array<int, 4>& proposal, int start, int emitted, bool verifyOrder);
+    bool RollbackAll(Qwen4ExpBnb4Backend::Session&, const std::array<int, 4>& proposal,
+                     int start, int emitted, bool verifyOrder);
 };

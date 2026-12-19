@@ -125,6 +125,11 @@ void Qwen4ExpBnb4Backend::PrepareDecodeVerification(Context& ctx) {
         verify_weights_ = Tensor::allocate(ctx, {4LL * top_k}, aila::DType::f32);
     if (!buf_.logits.valid() || buf_.logits.shape(0) < 4)
         buf_.logits = Tensor::allocate(ctx, {4LL, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    if (is_pipeline_head()) {
+        for (auto& peer : pp_peers_) {
+            peer.backend->PrepareDecodeVerification(*peer.ctx);
+        }
+    }
 }
 
 void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {
@@ -736,22 +741,26 @@ bool Qwen4ExpBnb4Backend::load(
     } else {
         size_t vram = ctx.queue().get_device().get_info<sycl::info::device::global_mem_size>();
         if (ctx.device_allocation_limit() > 0) vram = std::min(vram, ctx.device_allocation_limit());
-        const size_t full_layers = static_cast<size_t>(
-            std::count_if(layers_.begin(), layers_.end(), [](const Qwen4ExpLayer& l) { return !l.is_linear; }));
-        const size_t linear_layers = layers_.size() - full_layers;
+        const size_t total_full_layers = std::max<size_t>(1, static_cast<size_t>(cfg_.num_hidden_layers) / 4u);
+        size_t full_layers = 0;
+        size_t linear_layers = 0;
+        for (int l = stage_l_begin; l < stage_l_end; ++l) {
+            if (layers_[static_cast<size_t>(l)].is_linear) ++linear_layers;
+            else ++full_layers;
+        }
         const size_t device_kv_cap = kv_stream_plan.enabled
             ? static_cast<size_t>(kv_stream_plan.residentTokens)
             : static_cast<size_t>(max_seq_len_);
         const auto kv_layout = aila::memory::qwen4exp_kv_bytes(
             cfg_, device_kv_cap, kv_element_bytes);
-        const size_t kv_bytes = kv_layout.kv;
-        const size_t kv_scale_bytes = kv_layout.scales;
+        const size_t kv_bytes = (kv_layout.kv / total_full_layers) * full_layers;
+        const size_t kv_scale_bytes = (kv_layout.scales / total_full_layers) * full_layers;
         const size_t kv_stream_map_bytes = kv_stream_plan.enabled
             ? full_layers * aila::memory::qwen4exp_kv_stream_map_bytes_per_layer(
                 kv_stream_plan.blockCount, kv_stream_plan.slotCount)
             : 0;
         const size_t indexer_k_bytes = full_layers * cfg_.indexer_head_dim * sizeof(bf16) * static_cast<size_t>(max_seq_len_);
-        const bool tail_only_indexer_k = kv_stream_plan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true);
+        const bool tail_only_indexer_k = aila::memory::qwen4exp_tail_only_indexer_k(max_seq_len_, kv_stream_plan.enabled);
         const size_t device_indexer_k_bytes = tail_only_indexer_k
             ? (full_layers * 8u * cfg_.indexer_head_dim * sizeof(bf16))
             : (kv_stream_plan.enabled ? 0u : indexer_k_bytes);
@@ -773,30 +782,37 @@ bool Qwen4ExpBnb4Backend::load(
                 aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 262144),
                 2,
                 std::max(2, max_seq_len_));
-            const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
-            const size_t mtp_hidden_rows_bytes =
-                static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
-            mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+            const size_t ple_ckpt_floats = stage_cfg_.is_first_stage()
+                ? (9u * static_cast<size_t>(hc_hidden)) : 0u;
             const size_t mtp_checkpoint_bytes =
                 (linear_layers * (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) +
-                 9u * static_cast<size_t>(hc_hidden)) * sizeof(float);
-            const size_t mtp_runtime_bytes =
+                 ple_ckpt_floats) * sizeof(float);
+            const size_t stage_layers_n = static_cast<size_t>(std::max(1, stage_layer_end() - stage_layer_begin()));
+            const size_t mtp_stage_runtime_bytes =
                 mtp_checkpoint_bytes +
-                static_cast<size_t>(cfg_.num_hidden_layers) * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
-                size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16) +
+                stage_layers_n * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
                 (static_cast<size_t>(2) << 20);
-            const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
-            const int draft_slots = std::clamp(
-                aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
-                std::min(cfg_.num_experts, 64), cfg_.num_experts);
-            const size_t extra_draft_slots = static_cast<size_t>(std::max(0, draft_slots - 64));
-            const size_t draft_slot_bytes =
-                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 2) +
-                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
-            const size_t mtp_draft_base = ((cfg_.num_experts == 512)
-                ? (static_cast<size_t>(705) << 20)
-                : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
-            mtp_shared_reserve = mtp_draft_base + mtp_hidden_rows_bytes + mtp_runtime_bytes;
+            if (stage_cfg_.is_last_stage()) {
+                const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
+                const size_t mtp_hidden_rows_bytes =
+                    static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
+                mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+                const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
+                const int draft_slots = std::clamp(
+                    aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
+                    std::min(cfg_.num_experts, 64), cfg_.num_experts);
+                const size_t extra_draft_slots = static_cast<size_t>(std::max(0, draft_slots - 64));
+                const size_t draft_slot_bytes =
+                    size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 2) +
+                    size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
+                const size_t mtp_draft_base = ((cfg_.num_experts == 512)
+                    ? (static_cast<size_t>(705) << 20)
+                    : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
+                mtp_shared_reserve = mtp_draft_base + mtp_hidden_rows_bytes + mtp_stage_runtime_bytes +
+                    size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            } else {
+                mtp_shared_reserve = mtp_stage_runtime_bytes;
+            }
         }
         // Estimate peak workspace allocated by ensure_runtime_buffers(prefill_chunk_cap)
         // plus WarmupPrefillKernels (linear_scratch_.weight_bf16 + xmx_scratch_)
@@ -1067,24 +1083,51 @@ bool Qwen4ExpBnb4Backend::load(
     if (!adaptive_cache_.Allocate(ctx,cache_cfg,error_message)) return false;
     if (kv_stream_plan.enabled && auto_vram_ceiling > 0 &&
         aila::env::read_string("AILA_Q4E_KV_RESIDENT_TOKENS", "").empty()) {
-        const size_t committed = ctx.current_allocated_bytes() + auto_non_kv_reserve;
-        const size_t budget_for_kv = auto_vram_ceiling > committed ? (auto_vram_ceiling - committed) : 0;
-        const size_t per_session_kv_budget =
-            budget_for_kv / std::max<size_t>(1, reserved_resident_sessions_);
-        resolved_kv_resident_tokens_ = aila::memory::qwen4exp_kv_stream_select_auto_resident_tokens(
-            cfg_, max_seq_len_, per_session_kv_budget, kv_element_bytes);
-        const auto auto_plan = aila::memory::qwen4exp_kv_stream_plan(
-            max_seq_len_, resolved_kv_resident_tokens_, kv_element_bytes);
-        const size_t auto_kv_bytes = aila::memory::qwen4exp_kv_bytes(
-            cfg_, static_cast<size_t>(auto_plan.residentTokens), kv_element_bytes).total();
-        AILA_LOG_INFO(
-            "[Qwen4Exp] KV Streaming AutoTier: budget_for_kv_mb=%.1f resident_sessions=%zu "
-            "per_session_kv_budget_mb=%.1f resident_tokens=%d n_slots=%d device_kv_mb=%.1f",
-            budget_for_kv / (1024.0 * 1024.0),
-            reserved_resident_sessions_,
-            per_session_kv_budget / (1024.0 * 1024.0),
-            auto_plan.residentTokens, auto_plan.slotCount,
-            auto_kv_bytes / (1024.0 * 1024.0));
+        size_t stage_full = 0;
+        for (int l = stage_l_begin; l < stage_l_end; ++l) {
+            if (!layers_[static_cast<size_t>(l)].is_linear) ++stage_full;
+        }
+        const size_t total_full = std::max<size_t>(1, static_cast<size_t>(cfg_.num_hidden_layers) / 4u);
+        // If full GPU-resident KV disables kv_stream, ensure_runtime_buffers won't need ws_kv_stage
+        // (~1.04 GB at 512K INT8), so evaluate full-residency feasibility against reclaimed workspace too.
+        const size_t committed_stream = ctx.current_allocated_bytes() + auto_non_kv_reserve;
+        const size_t budget_stream = auto_vram_ceiling > committed_stream ? (auto_vram_ceiling - committed_stream) : 0;
+        const size_t ws_kv_stage_est =
+            2u * size_t(full_kv_heads_) * size_t(max_seq_len_) * size_t(full_head_dim_) * kv_element_bytes +
+            (int8_kv ? 2u * size_t(full_kv_heads_) * size_t(max_seq_len_) * sizeof(float) : 0u);
+        const size_t budget_full_check = budget_stream + ws_kv_stage_est;
+        const size_t full_stage_kv_bytes =
+            (aila::memory::qwen4exp_kv_bytes(cfg_, static_cast<size_t>(max_seq_len_), kv_element_bytes).total() / total_full) *
+            stage_full;
+        bool forced_stream = false;
+        const bool has_stream_env = aila::env::read_flag_if_present("AILA_Q4E_KV_STREAM", &forced_stream);
+        const size_t per_sess_full_budget = budget_full_check / std::max<size_t>(1, reserved_resident_sessions_);
+        if (!(has_stream_env && forced_stream) && full_stage_kv_bytes <= per_sess_full_budget) {
+            resolved_kv_resident_tokens_ = max_seq_len_;
+            AILA_LOG_INFO(
+                "[Qwen4Exp] KV Streaming AutoTier: FULL GPU-RESIDENT KV unlocked! "
+                "stage_full_layers=%zu budget_mb=%.1f resident_sessions=%zu full_kv_per_sess_mb=%.1f (PCIe staging OFF)",
+                stage_full, budget_full_check / (1024.0 * 1024.0),
+                reserved_resident_sessions_, full_stage_kv_bytes / (1024.0 * 1024.0));
+        } else {
+            const size_t per_session_kv_budget =
+                budget_stream / std::max<size_t>(1, reserved_resident_sessions_);
+            resolved_kv_resident_tokens_ = aila::memory::qwen4exp_kv_stream_select_auto_resident_tokens(
+                cfg_, max_seq_len_, per_session_kv_budget, kv_element_bytes, stage_full);
+            const auto auto_plan = aila::memory::qwen4exp_kv_stream_plan(
+                max_seq_len_, resolved_kv_resident_tokens_, kv_element_bytes);
+            const size_t auto_kv_bytes =
+                (aila::memory::qwen4exp_kv_bytes(cfg_, static_cast<size_t>(auto_plan.residentTokens), kv_element_bytes).total() / total_full) *
+                stage_full;
+            AILA_LOG_INFO(
+                "[Qwen4Exp] KV Streaming AutoTier: stage_full_layers=%zu budget_for_kv_mb=%.1f resident_sessions=%zu "
+                "per_session_kv_budget_mb=%.1f resident_tokens=%d n_slots=%d stage_device_kv_mb=%.1f",
+                stage_full, budget_stream / (1024.0 * 1024.0),
+                reserved_resident_sessions_,
+                per_session_kv_budget / (1024.0 * 1024.0),
+                auto_plan.residentTokens, auto_plan.slotCount,
+                auto_kv_bytes / (1024.0 * 1024.0));
+        }
     }
     auto gpu_owners=adaptive_cache_.InitializeResidency(
         profile_hotset ? &initial_ranked_profile : nullptr);
@@ -1253,6 +1296,22 @@ bool Qwen4ExpBnb4Backend::load(
             }
             pp_peers_.push_back(std::move(peer));
         }
+        if (!pp_peers_.empty() && resolved_kv_resident_tokens_ > 0) {
+            int min_res = resolved_kv_resident_tokens_;
+            for (const auto& peer : pp_peers_) {
+                const int pr = peer.backend->ResolvedKvResidentTokens();
+                if (pr > 0) min_res = std::min(min_res, pr);
+            }
+            resolved_kv_resident_tokens_ = min_res;
+            for (auto& peer : pp_peers_) {
+                peer.backend->SetResolvedKvResidentTokens(min_res);
+            }
+        }
+        if (!pp_peers_.empty() && embed_host_.valid()) {
+            // Share Stage 0's locked host embedding table read-only with the tail stage
+            // so tail-mounted MTP / DFlash2 drafters reuse it at zero extra RAM/VRAM.
+            pp_peers_.back().backend->SetSharedEmbedHost(embed_host_);
+        }
 
         std::vector<Context*> all_ctxs;
         all_ctxs.reserve(1 + pp_peers_.size());
@@ -1329,7 +1388,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
                          aila::env::kv_quant_format_is_int8();
     const size_t kv_elem_bytes = int8_kv ? 1u : sizeof(bf16);
-    const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_elem_bytes);
+    const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, resolved_kv_resident_tokens_, kv_elem_bytes);
     const size_t kv_stage_k_max = (alias_prefill_phases && kv_stream_plan.enabled)
         ? align256(size_t(full_kv_heads_) * size_t(max_seq_len_) * size_t(full_head_dim_) * kv_elem_bytes)
         : 0u;
@@ -1445,7 +1504,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // QSA Indexer buffers (M2, A3, A4)
     buf_.indexer_qk = phase_at(off_qsa_idx_qk, {attn_cap, indexer_out_dim}, aila::DType::bf16);
     buf_.indexer_q = phase_at(off_qsa_idx_q, {attn_cap, indexer_q_dim}, aila::DType::bf16);
-    if (kv_stream_plan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true)) {
+    if (aila::memory::qwen4exp_tail_only_indexer_k(max_seq_len_, kv_stream_plan.enabled)) {
         buf_.indexer_k_stage = Tensor::allocate(ctx, {attn_cap + 4, cfg_.indexer_head_dim}, aila::DType::bf16);
     } else {
         buf_.indexer_k_stage = Tensor{};
@@ -1467,8 +1526,9 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // so the curve peaks near 1024. The buffer is bounded by a byte budget rather than a fixed
     // tile count, which keeps qsa_tile_block_scores at 16 MB whatever max_seq is; at max_seq 16384
     // that yields 1024 rows and at max_seq 4096 it yields 4096 rows, clamped to 1024.
-    static const int s_qsa_logits_budget =
-        aila::env::read_int("AILA_QSA_LOGITS_BUDGET_BYTES", 16 * 1024 * 1024);
+    const int default_qsa_budget = (max_seq_len_ > 131072) ? (64 * 1024 * 1024) : (16 * 1024 * 1024);
+    const int s_qsa_logits_budget =
+        aila::env::read_int("AILA_QSA_LOGITS_BUDGET_BYTES", default_qsa_budget);
     const size_t row_bytes = static_cast<size_t>(max_complete_blocks) * sizeof(float);
     int default_tile = 64;
     if (row_bytes > 0) {

@@ -135,7 +135,12 @@ Qwen4ExpBnb4Backend::Session::Session(
                     cache.k_scale = Tensor::allocate(ctx, {2, capacity}, aila::DType::f32);
                     cache.v_scale = Tensor::allocate(ctx, {2, capacity}, aila::DType::f32);
                 }
-                cache.indexer_k = Tensor::allocate(ctx, {capacity, 128}, aila::DType::bf16);
+                if (aila::memory::qwen4exp_tail_only_indexer_k(capacity, false)) {
+                    cache.indexer_k_tail_only = true;
+                    cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
+                } else {
+                    cache.indexer_k = Tensor::allocate(ctx, {capacity, 128}, aila::DType::bf16);
+                }
             }
             const int max_blocks = std::max(1, capacity / 4);
             cache.indexer_compressed_k = Tensor::allocate(ctx, {max_blocks, 128}, aila::DType::bf16);
@@ -698,10 +703,18 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
                         }
                     }
                     if (cache.indexer_k.valid()) {
-                        cache.suspended_indexer_k.resize(static_cast<size_t>(valid_toks) * 128u);
-                        ctx.memcpy_d2h(cache.suspended_indexer_k.data(),
-                                       cache.indexer_k.data(),
-                                       static_cast<size_t>(valid_toks) * 128u * sizeof(bf16));
+                        if (cache.indexer_k_tail_only) {
+                            const size_t elems = static_cast<size_t>(cache.indexer_k.numel());
+                            cache.suspended_indexer_k_tail.resize(elems);
+                            ctx.memcpy_d2h(cache.suspended_indexer_k_tail.data(),
+                                           cache.indexer_k.data(),
+                                           elems * sizeof(bf16));
+                        } else {
+                            cache.suspended_indexer_k.resize(static_cast<size_t>(valid_toks) * 128u);
+                            ctx.memcpy_d2h(cache.suspended_indexer_k.data(),
+                                           cache.indexer_k.data(),
+                                           static_cast<size_t>(valid_toks) * 128u * sizeof(bf16));
+                        }
                     }
                 } else {
                     cache.suspended_k.clear();
@@ -822,7 +835,18 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
                     cache.k_scale = Tensor::allocate(ctx, {2, session.capacity_}, aila::DType::f32);
                     cache.v_scale = Tensor::allocate(ctx, {2, session.capacity_}, aila::DType::f32);
                 }
-                cache.indexer_k = Tensor::allocate(ctx, {session.capacity_, 128}, aila::DType::bf16);
+                if (cache.indexer_k_tail_only) {
+                    cache.indexer_k = Tensor::allocate(ctx, {8, 128}, aila::DType::bf16);
+                    if (!cache.suspended_indexer_k_tail.empty()) {
+                        ctx.memcpy_h2d(cache.indexer_k.data(),
+                                       cache.suspended_indexer_k_tail.data(),
+                                       cache.suspended_indexer_k_tail.size() * sizeof(bf16));
+                    } else {
+                        ctx.queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+                    }
+                } else {
+                    cache.indexer_k = Tensor::allocate(ctx, {session.capacity_, 128}, aila::DType::bf16);
+                }
                 const int valid_toks = cache.suspended_kv_tokens;
                 if (valid_toks > 0 && !cache.suspended_k.empty()) {
                     const size_t elem_bytes = int8_kv ? 1u : sizeof(bf16);
@@ -850,7 +874,7 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
                                 size_t(valid_toks) * sizeof(float));
                         }
                     }
-                    if (!cache.suspended_indexer_k.empty()) {
+                    if (!cache.indexer_k_tail_only && !cache.suspended_indexer_k.empty()) {
                         ctx.memcpy_h2d(cache.indexer_k.data(),
                                        cache.suspended_indexer_k.data(),
                                        cache.suspended_indexer_k.size() * sizeof(bf16));

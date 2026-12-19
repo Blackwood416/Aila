@@ -692,8 +692,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
     }
     if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.decode_verification &&
-        checkpoint_after == 0 && !options.capture_snapshot &&
-        !dflash2_capture_.aux_hidden_concat_dev) {
+        checkpoint_after == 0 && !options.capture_snapshot) {
         int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
         if (micro_chunk < 0) {
             // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
@@ -1808,16 +1807,23 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         if (options.need_logits) {
             auto& tail = pp_peers_.back();
             const int logit_rows = lastTokenOnly ? 1 : count;
-            if (!buf_.logits.valid() || buf_.logits.shape(0) < logit_rows) {
-                buf_.logits = Tensor::allocate(ctx, {logit_rows, cfg_.vocab_size}, aila::DType::bf16);
+            if (options.keep_logits_on_tail_stage) {
+                lastTokenLogits_ = Tensor::view(
+                    *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)},
+                    tail.backend->lastTokenLogits_.dtype());
+            } else {
+                if (!buf_.logits.valid() || buf_.logits.shape(0) < logit_rows) {
+                    buf_.logits = Tensor::allocate(ctx, {logit_rows, cfg_.vocab_size}, aila::DType::bf16);
+                }
+                const size_t logit_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+                pp_transport_->CopyDeviceToDevice(
+                    *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                    ctx, buf_.logits.data(), logit_bytes);
+                lastTokenLogits_ = Tensor::view(
+                    ctx, buf_.logits.data(),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
             }
-            const size_t logit_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-            pp_transport_->CopyDeviceToDevice(
-                *tail.ctx, tail.backend->lastTokenLogits_.data(),
-                ctx, buf_.logits.data(), logit_bytes);
-            lastTokenLogits_ = Tensor::view(
-                ctx, buf_.logits.data(),
-                {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
         }
     }
     return options.need_logits ? lastTokenLogits_ : unusedLogits_;
@@ -1862,12 +1868,53 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
         return co;
     };
 
+    auto slice_dflash2_capture = [&](const DFlash2CaptureHook& base, int offset, int chunk_len) -> DFlash2CaptureHook {
+        DFlash2CaptureHook out{};
+        if (!base.aux_hidden_concat_dev || !base.capture_layer_indices || base.capture_layer_indices->empty()) {
+            return out;
+        }
+        const int total_cap_off = std::max(0, base.aux_row_offset);
+        const int cap_abs_begin = std::max(offset, total_cap_off);
+        const int chunk_end = offset + chunk_len;
+        if (cap_abs_begin >= chunk_end) {
+            return out;
+        }
+        const int dst_row_base = cap_abs_begin - total_cap_off;
+        if (dst_row_base >= base.aux_max_rows) {
+            return out;
+        }
+        const size_t row_stride = base.capture_layer_indices->size() * static_cast<size_t>(hidden_size_);
+        out.capture_layer_indices = base.capture_layer_indices;
+        out.aux_hidden_concat_dev = base.aux_hidden_concat_dev + static_cast<size_t>(dst_row_base) * row_stride;
+        out.aux_max_rows = base.aux_max_rows - dst_row_base;
+        out.aux_row_offset = cap_abs_begin - offset;
+        return out;
+    };
+
+    const DFlash2CaptureHook head_saved_df2 = dflash2_capture_;
+    std::vector<DFlash2CaptureHook> peer_saved_df2(pp_peers_.size());
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        peer_saved_df2[p] = pp_peers_[p].backend->dflash2_capture_;
+    }
+    struct RestoreDf2Guard {
+        Qwen4ExpBnb4Backend* head;
+        DFlash2CaptureHook head_cap;
+        std::vector<DFlash2CaptureHook>* peer_caps;
+        ~RestoreDf2Guard() {
+            head->dflash2_capture_ = head_cap;
+            for (size_t p = 0; p < head->pp_peers_.size() && p < peer_caps->size(); ++p) {
+                head->pp_peers_[p].backend->dflash2_capture_ = (*peer_caps)[p];
+            }
+        }
+    } restore_df2_guard{this, head_saved_df2, &peer_saved_df2};
+
     // Launch concurrent follower stage workers (double-buffered across slots 0 and 1).
     for (size_t p = 0; p < pp_peers_.size(); ++p) {
         auto& peer = pp_peers_[p];
         auto* peer_sess = session.peer_sessions_[p].get();
         const bool is_last = peer.backend->pipeline_stage_config().is_last_stage();
-        peer.worker->Submit([&, p, peer_sess, is_last]() {
+        const DFlash2CaptureHook saved_p_df2 = peer_saved_df2[p];
+        peer.worker->Submit([&, p, peer_sess, is_last, saved_p_df2]() {
             auto& st = pp_peers_[p];
             try {
                 for (int c = 0; c < num_chunks; ++c) {
@@ -1881,6 +1928,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
                         st.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
                     const double tf0 = pp_prof ? pp_ms() : 0.0;
                     ForwardOptions popts = make_chunk_opts(c, offset, chunk_len, false, is_last);
+                    st.backend->dflash2_capture_ = slice_dflash2_capture(saved_p_df2, offset, chunk_len);
                     (void)st.backend->ForwardFollowerStage(*st.ctx, *peer_sess, chunk_len, true, popts);
                     if (pp_prof) {
                         st.ctx->synchronize();
@@ -1892,6 +1940,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
                         pp_transport_->Send(
                             static_cast<int>(p + 1), slot, *st.ctx,
                             st.backend->StageHidden4Data(), h4_bytes, nullptr, 0, meta);
+                    } else if (pp_tail_hidden4_hook_) {
+                        pp_tail_hidden4_hook_(offset, chunk_len, c == num_chunks - 1);
                     }
                 }
             } catch (...) {
@@ -1912,6 +1962,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
             const double ts0 = pp_prof ? pp_ms() : 0.0;
             ForwardOptions c0_opts = make_chunk_opts(c, offset, chunk_len, true, false);
             const int* dev_ids_c = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
+            dflash2_capture_ = slice_dflash2_capture(head_saved_df2, offset, chunk_len);
             (void)ForwardImpl(ctx, session, dev_ids_c, chunk_len, true, c0_opts, /*run_pp_relay=*/false);
             const double tsend0 = pp_prof ? pp_ms() : 0.0;
 
@@ -1943,16 +1994,23 @@ Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
 
     if (options.need_logits) {
         auto& tail = pp_peers_.back();
-        if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
-            buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+        if (options.keep_logits_on_tail_stage) {
+            lastTokenLogits_ = Tensor::view(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)},
+                tail.backend->lastTokenLogits_.dtype());
+        } else {
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+                buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+            }
+            const size_t logit_bytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            pp_transport_->CopyDeviceToDevice(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                ctx, buf_.logits.data(), logit_bytes);
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
         }
-        const size_t logit_bytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-        pp_transport_->CopyDeviceToDevice(
-            *tail.ctx, tail.backend->lastTokenLogits_.data(),
-            ctx, buf_.logits.data(), logit_bytes);
-        lastTokenLogits_ = Tensor::view(
-            ctx, buf_.logits.data(),
-            {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
     }
     return options.need_logits ? lastTokenLogits_ : unusedLogits_;
 }

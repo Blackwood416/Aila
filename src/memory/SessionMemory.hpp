@@ -178,17 +178,39 @@ inline Qwen4ExpKvBytes qwen4exp_kv_bytes(
     return bytes;
 }
 
+inline bool qwen4exp_tail_only_indexer_k(int capacity, bool kvStreamEnabled) {
+    return aila::env::read_flag("AILA_QSA_COMPRESSED_K", true) &&
+           (kvStreamEnabled || capacity >= 32768);
+}
+
 inline int qwen4exp_kv_stream_select_auto_resident_tokens(
-    const Qwen4ExpTextConfig& config, int capacity, size_t availableBytesForKv, size_t kvElementBytes) {
-    constexpr int kTiers[] = {65536, 32768, 16384, 8208};
+    const Qwen4ExpTextConfig& config, int capacity, size_t availableBytesForKv, size_t kvElementBytes,
+    size_t stageFullLayers = 0) {
     const int blockCount = (capacity + 3) / 4;
-    const size_t fullLayers = positive_memory_dimension(config.num_hidden_layers) / kQwen4ExpFullAttentionInterval;
+    const size_t allFullLayers = positive_memory_dimension(config.num_hidden_layers) / kQwen4ExpFullAttentionInterval;
+    const size_t effFullLayers = (stageFullLayers > 0 && stageFullLayers <= allFullLayers)
+        ? stageFullLayers : allFullLayers;
+    auto stage_kv_bytes = [&](size_t tokens) -> size_t {
+        const size_t allBytes = qwen4exp_kv_bytes(config, tokens, kvElementBytes).total();
+        return (allBytes / allFullLayers) * effFullLayers;
+    };
+    // If the entire context KV fits in this stage's VRAM (and user did not force streaming),
+    // return `capacity` so qwen4exp_kv_stream_plan disables KV streaming completely (zero PCIe staging!).
+    bool forcedStream = false;
+    const bool hasStreamEnv = aila::env::read_flag_if_present("AILA_Q4E_KV_STREAM", &forcedStream);
+    if (!(hasStreamEnv && forcedStream)) {
+        const size_t fullKvBytes = stage_kv_bytes(static_cast<size_t>(capacity));
+        if (fullKvBytes <= availableBytesForKv) {
+            return capacity;
+        }
+    }
+    constexpr int kTiers[] = {262144, 131072, 65536, 32768, 16384, 8208};
     for (int tier : kTiers) {
         const int slots = tier / 4;
         if (slots >= blockCount) continue;
-        const size_t kvTotal = qwen4exp_kv_bytes(config, static_cast<size_t>(tier), kvElementBytes).total();
+        const size_t kvTotal = stage_kv_bytes(static_cast<size_t>(tier));
         const size_t mapTotal = checked_memory_product(
-            qwen4exp_kv_stream_map_bytes_per_layer(blockCount, slots), fullLayers);
+            qwen4exp_kv_stream_map_bytes_per_layer(blockCount, slots), effFullLayers);
         if (checked_memory_sum(kvTotal, mapTotal) <= availableBytesForKv) {
             return tier;
         }
@@ -260,7 +282,7 @@ inline SessionMemoryReservation qwen4exp_session_memory(
         fullBytes = checked_memory_sum(residentKvBytes, mapBytes);
     }
 
-    const bool tailOnlyIndexer = streamPlan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true);
+    const bool tailOnlyIndexer = qwen4exp_tail_only_indexer_k(capacity, streamPlan.enabled);
     const size_t compressed = cached / kIndexerCompressRatio > 0 ? cached / kIndexerCompressRatio : 1;
     const size_t indexerRawBytes = checked_memory_product(
         checked_memory_product(tailOnlyIndexer ? size_t{8} : cached, static_cast<size_t>(kIndexerHeadDim)),

@@ -2332,7 +2332,14 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     // GPU-resident across 2..4 sessions (~488 MB/session) exhausts DXGI headroom and
     // triggers WDDM paging. Auto-enable QSA KV streaming (~165 MB/session) unless
     // explicitly configured by the user.
-    if (options.backend == "qwen4exp_nf4" && options.SessionCapacity() > 1 && options.contextTokens >= 16384) {
+    const auto ppDevicesOpt = [&]() -> std::optional<std::string> {
+        if (auto it = options.env.find("AILA_PP_DEVICES"); it != options.env.end() && !it->second.empty()) {
+            return it->second;
+        }
+        return ReadProcessEnvUtf8("AILA_PP_DEVICES");
+    }();
+    const bool hasPpMultiGpu = ppDevicesOpt.has_value() && ppDevicesOpt->find(',') != std::string::npos;
+    if (options.backend == "qwen4exp_nf4" && !hasPpMultiGpu && options.SessionCapacity() > 1 && options.contextTokens >= 16384) {
         const bool hasKvStream = (options.env.find("AILA_Q4E_KV_STREAM") != options.env.end()) ||
                                  ReadProcessEnvUtf8("AILA_Q4E_KV_STREAM").has_value();
         if (!hasKvStream) {

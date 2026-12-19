@@ -403,8 +403,21 @@ public:
     };
 
     void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
+    void SetSharedEmbedHost(const HostTensorView& view) noexcept { embed_host_ = view; }
+    void SetPpTailHidden4Hook(std::function<void(int, int, bool)> hook) {
+        pp_tail_hidden4_hook_ = std::move(hook);
+    }
     const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    bool SupportsPipelinePingPong() const noexcept { return pp_peers_.size() == 1 && pp_transport_ != nullptr; }
+    Context& PipelineTailContext() { return *pp_peers_.back().ctx; }
+    void SubmitPipelineTailTask(std::function<void()> fn) { pp_peers_.back().worker->Submit(std::move(fn)); }
+    std::exception_ptr WaitPipelineTailTask() { return pp_peers_.back().worker->Wait(); }
+    void ForwardDecodeStage0(Context& ctx, const std::vector<Session*>& sessions,
+                             const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot);
+    Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
+                                   int* outL0ArgmaxRows = nullptr,
+                                   std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
     bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
     int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
     int stage_layer_begin() const noexcept {
@@ -448,6 +461,9 @@ public:
     uint64_t topology_generation() const noexcept { return topology_generation_; }
     int ResolvedKvResidentTokens() const noexcept {
         return resolved_kv_resident_tokens_;
+    }
+    void SetResolvedKvResidentTokens(int tokens) noexcept {
+        resolved_kv_resident_tokens_ = tokens;
     }
     void SetRequestedResidentSessions(size_t count) noexcept {
         requested_resident_sessions_ = count > 1 ? count : 1;
@@ -945,6 +961,7 @@ private:
     };
     std::vector<PeerStage> pp_peers_;
     std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
+    std::function<void(int, int, bool)> pp_tail_hidden4_hook_;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the

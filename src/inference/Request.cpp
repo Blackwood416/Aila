@@ -587,4 +587,161 @@ RequestProgress RequestState::Progress() const {
     return result;
 }
 
+std::vector<StepResult> RequestState::StepPipelinePingPongBeat(
+    const std::vector<std::shared_ptr<RequestState>>& stage0Requests,
+    uint32_t stage0Slot,
+    PingPongBatchState& outStage0State,
+    PingPongBatchState* inflightTailState,
+    uint32_t tailSlot) {
+    outStage0State = PingPongBatchState{};
+    if (stage0Requests.size() > MaxDecodeBatchSize) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 batch exceeds MaxDecodeBatchSize");
+    }
+    if (inflightTailState && inflightTailState->requests.size() > MaxDecodeBatchSize) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong tail batch exceeds MaxDecodeBatchSize");
+    }
+
+    std::vector<std::shared_ptr<RequestState>> allRetained;
+    allRetained.reserve(stage0Requests.size() + (inflightTailState ? inflightTailState->requests.size() : 0));
+    for (const auto& r : stage0Requests) {
+        if (!r) throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 request is null");
+        allRetained.push_back(r);
+    }
+    if (inflightTailState) {
+        for (const auto& r : inflightTailState->requests) {
+            if (!r) throw Error(ErrorCode::InvalidArgument, "PP ping-pong tail request is null");
+            allRetained.push_back(r);
+        }
+    }
+    if (allRetained.empty()) return {};
+
+    struct ReleaseFlags {
+        std::array<std::atomic<bool>*, MaxDecodeBatchSize * 2> flags{};
+        size_t count = 0;
+        ~ReleaseFlags() {
+            for (size_t i = 0; i < count; ++i) flags[i]->store(false, std::memory_order_release);
+        }
+    } releaseFlags;
+    for (const auto& r : allRetained) {
+        bool expected = false;
+        if (!r->stepInProgress.compare_exchange_strong(expected, true,
+                std::memory_order_acquire, std::memory_order_relaxed)) {
+            throw Error(ErrorCode::Busy, "PP ping-pong request step is already in progress");
+        }
+        releaseFlags.flags[releaseFlags.count++] = &r->stepInProgress;
+    }
+
+    aila::ScopedLogDeferral deferLogs;
+    std::vector<RequestState*> lockOrder;
+    lockOrder.reserve(allRetained.size());
+    for (const auto& r : allRetained) lockOrder.push_back(r.get());
+    std::sort(lockOrder.begin(), lockOrder.end());
+    if (std::adjacent_find(lockOrder.begin(), lockOrder.end()) != lockOrder.end()) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 and tail must be disjoint");
+    }
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(lockOrder.size());
+    for (auto* r : lockOrder) locks.emplace_back(r->stepMutex);
+
+    outStage0State.requests = stage0Requests;
+    outStage0State.preSteps.resize(stage0Requests.size());
+    std::vector<SessionDecodeInput> stage0Rows;
+    stage0Rows.reserve(stage0Requests.size());
+    for (size_t i = 0; i < stage0Requests.size(); ++i) {
+        auto& req = *stage0Requests[i];
+        outStage0State.preSteps[i] = {req.snapshot.status, std::nullopt, false};
+        if (IsTerminal(req.snapshot.status)) continue;
+        if (req.cancelRequested.load(std::memory_order_acquire)) {
+            outStage0State.preSteps[i] = req.Finish(RequestStatus::Cancelled);
+            continue;
+        }
+        if ((req.snapshot.status != RequestStatus::Decode && req.snapshot.status != RequestStatus::Finalizing) ||
+            !req.DecodeBatchReady()) {
+            throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 request is not decode-batch ready");
+        }
+        const bool closeEx = req.PrepareThinkingClose();
+        const bool suppressEos = req.options.toolCallGuard && req.insideToolCall &&
+            !req.options.stopTokenIds.empty() &&
+            (req.options.toolCallGuard->maxToolTokens == 0 ||
+             req.toolCallTokensUsed < req.options.toolCallGuard->maxToolTokens);
+        const bool wantSamp = !(req.snapshot.status == RequestStatus::Finalizing ||
+                                req.forcingThinkingClose || closeEx);
+        outStage0State.activeRowIndices.push_back(i);
+        outStage0State.tokenIds.push_back(req.pendingToken);
+        outStage0State.closeExceedsRemaining.push_back(closeEx);
+        outStage0State.suppressToolEos.push_back(suppressEos);
+        outStage0State.wantSample.push_back(wantSamp);
+        stage0Rows.push_back({req.session.get(), req.pendingToken, nullptr, false});
+    }
+
+    std::vector<StepResult> tailSteps;
+    std::vector<SessionDecodeInput> tailRows;
+    std::array<std::optional<SamplingInput>, MaxDecodeBatchSize> tailSampling;
+    if (inflightTailState) {
+        tailSteps = inflightTailState->preSteps;
+        tailRows.reserve(inflightTailState->activeRowIndices.size());
+        for (size_t r = 0; r < inflightTailState->activeRowIndices.size(); ++r) {
+            const size_t idx = inflightTailState->activeRowIndices[r];
+            auto& req = *inflightTailState->requests[idx];
+            const SamplingInput* sampPtr = nullptr;
+            if (inflightTailState->wantSample[r]) {
+                tailSampling[r].emplace(SamplingInput{
+                    req.options.generation, req.snapshot.generatedIds, req.rng,
+                    req.options.forceHostSampling, req.options.legacyPrefillLogits,
+                    inflightTailState->suppressToolEos[r] ? &req.options.stopTokenIds : nullptr});
+                sampPtr = &*tailSampling[r];
+            }
+            tailRows.push_back({req.session.get(), inflightTailState->tokenIds[r], sampPtr, false});
+        }
+    }
+
+    try {
+        auto tailResults = SessionState::ExecutePipelinePingPongStep(
+            stage0Rows, stage0Slot, tailRows, tailSlot);
+
+        for (size_t r = 0; r < outStage0State.activeRowIndices.size(); ++r) {
+            auto& req = *outStage0State.requests[outStage0State.activeRowIndices[r]];
+            req.pendingToken = -1;
+            req.decodeBatchReady.store(false, std::memory_order_release);
+        }
+
+        if (inflightTailState) {
+            for (size_t r = 0; r < inflightTailState->activeRowIndices.size(); ++r) {
+                const size_t idx = inflightTailState->activeRowIndices[r];
+                auto& req = *inflightTailState->requests[idx];
+                if (req.cancelRequested.load(std::memory_order_acquire)) {
+                    tailSteps[idx] = req.Finish(RequestStatus::Cancelled);
+                } else if (req.snapshot.status == RequestStatus::Finalizing) {
+                    tailSteps[idx] = req.Finish(RequestStatus::Completed, {}, std::nullopt, RequestEndReason::Length);
+                } else {
+                    tailSteps[idx] = req.PublishSample(std::move(tailResults[r]),
+                                                       inflightTailState->closeExceedsRemaining[r]);
+                }
+            }
+        }
+    } catch (const Error& error) {
+        for (const auto& r : allRetained) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, error.what(), error.Code());
+            }
+        }
+        throw;
+    } catch (const std::exception& error) {
+        for (const auto& r : allRetained) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, error.what());
+            }
+        }
+        throw;
+    } catch (...) {
+        for (const auto& r : allRetained) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, "Unknown PP ping-pong failure");
+            }
+        }
+        throw;
+    }
+    return tailSteps;
+}
+
 } // namespace aila::inference

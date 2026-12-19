@@ -706,7 +706,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             l0_barrier(cl);
             if (rows > 1 && verification_linear_inputs_for_test_ != nullptr) {
                 bf16* dst_lin = verification_linear_inputs_for_test_ +
-                                static_cast<size_t>(L) * 4u * linear_all_dim_;
+                                static_cast<size_t>(L - l_begin) * 4u * linear_all_dim_;
                 l0_check(zeCommandListAppendMemoryCopy(
                              cl, dst_lin, buf_.linear_all.data(),
                              static_cast<size_t>(rows) * linear_all_dim_ * sizeof(bf16),
@@ -3363,7 +3363,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
         peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
 
         if (!peer.backend->TryForwardL0Decode(*peer.ctx, peer_sess, nullptr, peer_opts, count)) {
-            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, true, peer_opts);
+            const bool peer_last_only = (count == 1 && !options.decode_verification);
+            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, peer_last_only, peer_opts);
         }
         cur_ctx = peer.ctx.get();
         cur_hidden4 = peer.backend->StageHidden4Data();
@@ -3373,20 +3374,32 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
     last_l0_argmax_ = tail.backend->last_l0_argmax_;
     last_l0_argmax_rows_ = tail.backend->last_l0_argmax_rows_;
     if (options.need_logits) {
-        if (!buf_.logits.valid() || buf_.logits.shape(0) < count) {
-            buf_.logits = Tensor::allocate(ctx, {std::max(4, count), cfg_.vocab_size}, aila::DType::bf16);
-        }
-        const bool skip_d2d = options.skip_logits_d2d_if_l0_argmax &&
-                              (last_l0_argmax_rows_ == count);
+        const bool skip_d2d = options.keep_logits_on_tail_stage ||
+                              (options.skip_logits_d2d_if_l0_argmax && (last_l0_argmax_rows_ == count));
         if (!skip_d2d) {
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < count) {
+                buf_.logits = Tensor::allocate(ctx, {std::max(4, count), cfg_.vocab_size}, aila::DType::bf16);
+            }
             const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
             pp_transport_->CopyDeviceToDevice(
                 *tail.ctx, tail.backend->lastTokenLogits_.data(),
                 ctx, buf_.logits.data(), logit_bytes);
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+        } else if (options.keep_logits_on_tail_stage) {
+            lastTokenLogits_ = Tensor::view(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)},
+                tail.backend->lastTokenLogits_.dtype());
+        } else {
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < count) {
+                buf_.logits = Tensor::allocate(ctx, {std::max(4, count), cfg_.vocab_size}, aila::DType::bf16);
+            }
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
         }
-        lastTokenLogits_ = Tensor::view(
-            ctx, buf_.logits.data(),
-            {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
     }
     last_forward_was_l0_ = true;
     return true;
@@ -3495,4 +3508,102 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatchFollowerStage(
                                     {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)},
                                     batchLogits_.dtype());
     return lastTokenLogits_;
+}
+
+
+void Qwen4ExpBnb4Backend::ForwardDecodeStage0(
+    Context& ctx, const std::vector<Session*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("Qwen4Exp PP Ping-Pong requires 2-stage pipeline head");
+    }
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > 4) {
+        throw std::invalid_argument("ForwardDecodeStage0: count must be in 1..4");
+    }
+    for (auto* s : sessions) {
+        if (!s || s->peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("ForwardDecodeStage0: peer session mismatch");
+        }
+    }
+    if (count == 1) {
+        ForwardOptions opts;
+        // Stage 0 has no LM head; need_logits=true signals steady decode so TryForwardL0Decode activates.
+        opts.need_logits = true;
+        opts.host_token_ids = hostTokenIds;
+        if (consecutive_b1_decode_steps_ < 1) consecutive_b1_decode_steps_ = 1;
+        if (!TryForwardL0Decode(ctx, *sessions[0], tokenIdsDevice, opts, 1)) {
+            opts.need_logits = false;
+            (void)ForwardImpl(ctx, *sessions[0], tokenIdsDevice, 1, true, opts, /*run_pp_relay=*/false);
+        }
+    } else {
+        if (!TryForwardL0BatchDecode(ctx, sessions, tokenIdsDevice, hostTokenIds)) {
+            std::vector<int> hostIds(static_cast<size_t>(count), 0);
+            if (hostTokenIds) {
+                std::memcpy(hostIds.data(), hostTokenIds, static_cast<size_t>(count) * sizeof(int));
+            } else if (tokenIdsDevice) {
+                ctx.memcpy_d2h(hostIds.data(), tokenIdsDevice, static_cast<size_t>(count) * sizeof(int));
+            }
+            const size_t row_bytes = StageHidden4Bytes(1);
+            Tensor packed_h4 = Tensor::allocate(ctx, {count, static_cast<int64_t>(4 * hidden_size_)}, aila::DType::bf16);
+            for (int r = 0; r < count; ++r) {
+                ForwardOptions opts;
+                opts.need_logits = false;
+                opts.host_token_ids = &hostIds[static_cast<size_t>(r)];
+                (void)ForwardImpl(ctx, *sessions[static_cast<size_t>(r)],
+                                  tokenIdsDevice ? (tokenIdsDevice + r) : nullptr,
+                                  1, true, opts, /*run_pp_relay=*/false);
+                ctx.queue().memcpy(
+                    static_cast<uint8_t*>(packed_h4.data()) + static_cast<size_t>(r) * row_bytes,
+                    buf_.hidden4.data(), row_bytes).wait_and_throw();
+            }
+            EnsureStageHidden4Capacity(ctx, count);
+            ctx.queue().memcpy(buf_.hidden4.data(), packed_h4.data(),
+                               static_cast<size_t>(count) * row_bytes).wait_and_throw();
+        }
+    }
+    const size_t h4_bytes = StageHidden4Bytes(count);
+    aila::multigpu::TransferMeta meta{};
+    meta.rows = count;
+    meta.hidden_bytes = h4_bytes;
+    pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardDecodeStageTail(
+    const std::vector<Session*>& sessions, uint32_t slot,
+    int* outL0ArgmaxRows, std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("Qwen4Exp PP Ping-Pong requires 2-stage pipeline head");
+    }
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > 4) {
+        throw std::invalid_argument("ForwardDecodeStageTail: count must be in 1..4");
+    }
+    auto& tail = pp_peers_.back();
+    std::vector<Session*> peer_sessions;
+    peer_sessions.reserve(sessions.size());
+    for (auto* s : sessions) {
+        if (!s || s->peer_sessions_.empty() || !s->peer_sessions_.back()) {
+            throw std::runtime_error("ForwardDecodeStageTail: missing peer session");
+        }
+        peer_sessions.push_back(s->peer_sessions_.back().get());
+    }
+    const size_t h4_bytes = StageHidden4Bytes(count);
+    tail.backend->EnsureStageHidden4Capacity(*tail.ctx, count);
+    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+
+    if (count == 1) {
+        ForwardOptions peer_opts;
+        peer_opts.need_logits = true;
+        if (!tail.backend->TryForwardL0Decode(*tail.ctx, *peer_sessions[0], nullptr, peer_opts, 1)) {
+            (void)tail.backend->ForwardFollowerStage(*tail.ctx, *peer_sessions[0], 1, true, peer_opts);
+        }
+    } else {
+        if (!tail.backend->TryForwardL0BatchDecode(*tail.ctx, peer_sessions, nullptr, nullptr)) {
+            (void)tail.backend->ForwardDecodeBatchFollowerStage(*tail.ctx, peer_sessions);
+        }
+    }
+    if (outL0ArgmaxRows) *outL0ArgmaxRows = tail.backend->last_l0_argmax_rows_;
+    if (outL0Argmax) *outL0Argmax = tail.backend->last_l0_argmax_;
+    return tail.backend->lastTokenLogits_;
 }

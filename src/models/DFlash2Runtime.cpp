@@ -201,9 +201,68 @@ struct DFlash2Runtime::Q4L0RollbackCache {
     }
 };
 
+struct DFlash2Runtime::Q4StageState {
+    Context* ctx = nullptr;
+    Qwen4ExpBnb4Backend* backend = nullptr;
+    bool is_first_stage = false;
+    bool is_last_stage = false;
+    int layer_begin = 0;
+    int layer_end = 0;
+    int num_stage_linear = 0;
+    int num_stage_full = 0;
+    Tensor gdn_state_ckpt;
+    Tensor gdn_conv_ckpt;
+    Tensor ple_conv_ckpt;
+    Tensor indexer_k_tail_ckpt;
+    Tensor linear_inputs_dev;
+    Tensor rollback_dummy;
+    std::vector<int> saved_conv_heads;
+    std::vector<int> saved_compressed_blocks;
+    std::array<int, 2> saved_ple_tokens{};
+    int saved_ple_head = 0;
+    int saved_len = 0;
+    int saved_no_miss = 0;
+    bool last_step_sycl_rollback = false;
+    sycl::event rollback_ev{};
+    bool sycl_queue_idle = false;
+    std::unique_ptr<Q4L0CopyCapture> l0_capture;
+    std::unique_ptr<Q4L0RollbackCache> l0_rollback;
+
+    // Cross-stage DFlash2 tap capture buffers (used only on non-tail stages that own >=1 tap layer).
+    std::vector<int> stage_tap_layer_indices;
+    std::vector<int> stage_tap_global_slots;
+    Tensor stage_aux_buf;      // [B, num_stage_taps * H] bf16 on *ctx
+    Tensor stage_aux_tmp;      // transient prefill buffer on *ctx
+    Tensor tail_aux_recv_buf;  // [B, num_stage_taps * H] bf16 on *tail_ctx
+    Tensor tail_aux_recv_tmp;  // transient prefill recv buffer on *tail_ctx
+    Context* tail_ctx = nullptr;
+    std::array<ze_command_list_handle_t, 8> tail_scatter_cl{};
+    const void* tail_scatter_dst_ptr = nullptr;
+    const void* tail_scatter_src_ptr = nullptr;
+
+    void destroy_scatter_cls() noexcept {
+        if (tail_ctx) {
+            try { tail_ctx->aurex().sync_compute(); } catch (...) {}
+        }
+        for (auto& c : tail_scatter_cl) {
+            if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
+        }
+        tail_scatter_dst_ptr = nullptr;
+        tail_scatter_src_ptr = nullptr;
+    }
+
+    ~Q4StageState() {
+        destroy_scatter_cls();
+        l0_capture.reset();
+        l0_rollback.reset();
+        if (ctx) {
+            try { ctx->synchronize(); } catch (...) {}
+        }
+    }
+};
+
 DFlash2Runtime::~DFlash2Runtime() {
-    q4_l0_capture_.reset();
-    q4_l0_rollback_.reset();
+    q4_stages_.clear();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
         if (q4_anchor_embed_host_) {
@@ -294,56 +353,116 @@ void DFlash2Runtime::EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& targ
     q35_saved_conv_heads_.assign(static_cast<size_t>(num_layers), 0);
 }
 
-void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& ctx, Qwen4ExpBnb4Backend& target) {
-    const int B = draft_.Config().block_size;
-    const int num_layers = target.num_hidden_layers();
-    int num_linear = 0;
-    for (const auto& layer : target.layers_) {
-        if (layer.is_linear) ++num_linear;
-    }
-    q4_state_floats_ = static_cast<size_t>(target.linear_kv_heads_) *
-                       static_cast<size_t>(target.linear_head_dim_) *
-                       static_cast<size_t>(target.linear_head_dim_);
-    q4_conv_floats_ = 3u * static_cast<size_t>(target.linear_qkv_dim_);
-    q4_ple_row_floats_ = static_cast<size_t>(target.cfg_.hc_count) * static_cast<size_t>(target.hidden_size_);
+void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& head_ctx, Qwen4ExpBnb4Backend& head_target) {
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int num_layers = head_target.num_hidden_layers();
 
-    if (num_linear > 0) {
-        q4_gdn_state_ckpt_ = Tensor::allocate(
-            ctx, {num_linear, static_cast<int64_t>(q4_state_floats_)}, aila::DType::f32);
-        q4_gdn_conv_ckpt_ = Tensor::allocate(
-            ctx, {num_linear, static_cast<int64_t>(q4_conv_floats_)}, aila::DType::f32);
-        runtime_device_bytes_ += q4_gdn_state_ckpt_.size_bytes() + q4_gdn_conv_ckpt_.size_bytes();
+    q4_state_floats_ = static_cast<size_t>(head_target.linear_kv_heads_) *
+                       static_cast<size_t>(head_target.linear_head_dim_) *
+                       static_cast<size_t>(head_target.linear_head_dim_);
+    q4_conv_floats_ = 3u * static_cast<size_t>(head_target.linear_qkv_dim_);
+    q4_ple_row_floats_ = static_cast<size_t>(head_target.cfg_.hc_count) * static_cast<size_t>(head_target.hidden_size_);
+    q4_max_gdn_v_dim_ = 0;
+    for (const auto& layer : head_target.layers_) {
+        if (!layer.is_linear) continue;
+        q4_max_gdn_v_dim_ = std::max(
+            q4_max_gdn_v_dim_,
+            static_cast<size_t>(layer.geom.v_heads) * static_cast<size_t>(layer.geom.head_v_dim));
     }
-    q4_ple_conv_ckpt_ = Tensor::allocate(
-        ctx, {Qwen4ExpPleState::CONV_STATE_LEN, static_cast<int64_t>(q4_ple_row_floats_)}, aila::DType::f32);
-    const int num_full = num_layers - num_linear;
-    if (num_full > 0 && target.cfg_.indexer_head_dim > 0) {
-        q4_indexer_k_tail_ckpt_ = Tensor::allocate(
-            ctx, {num_full, 3, target.cfg_.indexer_head_dim}, aila::DType::bf16);
-        runtime_device_bytes_ += q4_indexer_k_tail_ckpt_.size_bytes();
+    if (q4_max_gdn_v_dim_ == 0) {
+        q4_max_gdn_v_dim_ = static_cast<size_t>(head_target.linear_kv_heads_) * 128u;
     }
-    q4_linear_inputs_dev_ = Tensor::allocate(
-        ctx, {std::max(1, num_linear), B, target.linear_all_dim_}, aila::DType::bf16);
-    runtime_device_bytes_ += q4_ple_conv_ckpt_.size_bytes() + q4_linear_inputs_dev_.size_bytes();
 
-    q4_saved_conv_heads_.assign(static_cast<size_t>(num_layers), 0);
-    q4_saved_compressed_blocks_.assign(static_cast<size_t>(num_layers), 0);
-    target.ensure_runtime_buffers(ctx, std::max(B, 16));
+    q4_stages_.clear();
+    auto add_stage = [&](Context& sctx, Qwen4ExpBnb4Backend& sb) {
+        auto st = std::make_unique<Q4StageState>();
+        st->ctx = &sctx;
+        st->backend = &sb;
+        st->tail_ctx = ctx_;
+        st->is_first_stage = sb.pipeline_stage_config().is_first_stage();
+        st->is_last_stage = sb.pipeline_stage_config().is_last_stage();
+        st->layer_begin = sb.stage_layer_begin();
+        st->layer_end = sb.stage_layer_end();
+        int n_lin = 0;
+        int n_full = 0;
+        for (int l = st->layer_begin; l < st->layer_end; ++l) {
+            if (sb.layers_[static_cast<size_t>(l)].is_linear) ++n_lin;
+            else ++n_full;
+        }
+        st->num_stage_linear = n_lin;
+        st->num_stage_full = n_full;
+        if (n_lin > 0) {
+            st->gdn_state_ckpt = Tensor::allocate(
+                sctx, {n_lin, static_cast<int64_t>(q4_state_floats_)}, aila::DType::f32);
+            st->gdn_conv_ckpt = Tensor::allocate(
+                sctx, {n_lin, static_cast<int64_t>(q4_conv_floats_)}, aila::DType::f32);
+            runtime_device_bytes_ += st->gdn_state_ckpt.size_bytes() + st->gdn_conv_ckpt.size_bytes();
+        }
+        if (st->is_first_stage) {
+            st->ple_conv_ckpt = Tensor::allocate(
+                sctx, {Qwen4ExpPleState::CONV_STATE_LEN, static_cast<int64_t>(q4_ple_row_floats_)}, aila::DType::f32);
+            runtime_device_bytes_ += st->ple_conv_ckpt.size_bytes();
+        }
+        if (n_full > 0 && sb.cfg_.indexer_head_dim > 0) {
+            st->indexer_k_tail_ckpt = Tensor::allocate(
+                sctx, {n_full, 3, sb.cfg_.indexer_head_dim}, aila::DType::bf16);
+            runtime_device_bytes_ += st->indexer_k_tail_ckpt.size_bytes();
+        }
+        st->linear_inputs_dev = Tensor::allocate(
+            sctx, {std::max(1, n_lin), B, sb.linear_all_dim_}, aila::DType::bf16);
+        const int64_t dummy_elems = static_cast<int64_t>(std::max(1, n_lin)) * 3LL * static_cast<int64_t>(q4_max_gdn_v_dim_);
+        st->rollback_dummy = Tensor::allocate(sctx, {dummy_elems}, aila::DType::bf16);
+        runtime_device_bytes_ += st->linear_inputs_dev.size_bytes() + st->rollback_dummy.size_bytes();
 
-    const size_t row_bytes = static_cast<size_t>(draft_.Config().hidden_size) * sizeof(bf16);
+        st->saved_conv_heads.assign(static_cast<size_t>(num_layers), 0);
+        st->saved_compressed_blocks.assign(static_cast<size_t>(num_layers), 0);
+        sb.ensure_runtime_buffers(sctx, std::max(B, 16));
+
+        if (!st->is_last_stage) {
+            for (int t = 0; t < cfg.num_taps(); ++t) {
+                const int tap_l = cfg.capture_layer_indices[static_cast<size_t>(t)];
+                if (tap_l >= st->layer_begin && tap_l < st->layer_end) {
+                    st->stage_tap_layer_indices.push_back(tap_l);
+                    st->stage_tap_global_slots.push_back(t);
+                }
+            }
+            if (!st->stage_tap_layer_indices.empty()) {
+                const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+                const int cap_rows = std::max(kPrefillChunkCap, B);
+                st->stage_aux_buf = Tensor::allocate(sctx, {cap_rows, nt * H}, aila::DType::bf16);
+                st->tail_aux_recv_buf = Tensor::allocate(*ctx_, {cap_rows, nt * H}, aila::DType::bf16);
+                runtime_device_bytes_ += st->stage_aux_buf.size_bytes() + st->tail_aux_recv_buf.size_bytes();
+            }
+        }
+        q4_stages_.push_back(std::move(st));
+    };
+
+    add_stage(head_ctx, head_target);
+    if (head_target.is_pipeline_head()) {
+        for (auto& peer : head_target.pp_peers_) {
+            add_stage(*peer.ctx, *peer.backend);
+        }
+        // Keep block_ids_dev_ on Stage 0 (head_ctx) for fallback non-host-embed target forwards.
+        block_ids_dev_ = Tensor::allocate(head_ctx, {std::max(kPrefillChunkCap, B)}, aila::DType::s32);
+    }
+
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
     if (!q4_anchor_embed_host_) {
-        q4_anchor_embed_host_ = static_cast<uint8_t*>(ctx.alloc_host(row_bytes));
+        q4_anchor_embed_host_ = static_cast<uint8_t*>(ctx_->alloc_host(row_bytes));
     }
     q4_mask_embeds_cached_ = false;
-    const int mask_id = draft_.Config().mask_token_id;
-    if (target.embed_host_.valid() && mask_id >= 0 && mask_id < target.embed_host_.shape[0]) {
+    const int mask_id = cfg.mask_token_id;
+    const auto& emb = q4_draft_target_->embed_host_.valid() ? q4_draft_target_->embed_host_ : head_target.embed_host_;
+    if (emb.valid() && mask_id >= 0 && mask_id < emb.shape[0]) {
         std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
-        const uint8_t* src_mask = target.embed_host_.ptr + static_cast<size_t>(mask_id) * row_bytes;
+        const uint8_t* src_mask = emb.ptr + static_cast<size_t>(mask_id) * row_bytes;
         for (int r = 0; r < B - 1; ++r) {
             std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, src_mask, row_bytes);
         }
-        ctx.memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
-                       mask_rows.data(), mask_rows.size());
+        ctx_->memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
+                         mask_rows.data(), mask_rows.size());
         q4_mask_embeds_cached_ = true;
     }
 }
@@ -376,7 +495,9 @@ bool DFlash2Runtime::InitQwen4Exp(Context& ctx,
                                   const std::string& draft_model_dir,
                                   const DFlash2LoadOptions& options,
                                   std::string* error_message) {
-    if (!draft_.Load(ctx, draft_model_dir, options, error_message)) {
+    Context& draft_ctx = target.is_pipeline_head() ? *target.pp_peers_.back().ctx : ctx;
+    Qwen4ExpBnb4Backend& draft_target = target.is_pipeline_head() ? *target.pp_peers_.back().backend : target;
+    if (!draft_.Load(draft_ctx, draft_model_dir, options, error_message)) {
         return false;
     }
     if (!ValidateDFlash2AgainstTarget(
@@ -390,12 +511,16 @@ bool DFlash2Runtime::InitQwen4Exp(Context& ctx,
         }
         return false;
     }
-    ctx_ = &ctx;
-    EnsureCommonBuffers(ctx);
+    ctx_ = &draft_ctx;
+    head_ctx_ = &ctx;
+    q4_head_target_ = &target;
+    q4_draft_target_ = &draft_target;
+    EnsureCommonBuffers(draft_ctx);
     EnsureQwen4ExpBuffers(ctx, target);
     target.PrepareDecodeVerification(ctx);
     stats_.Reset(draft_.Config().num_proposals());
-    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Qwen4Exp target: runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Qwen4Exp target (pp_stages=%zu): runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+                  q4_stages_.size(),
                   static_cast<double>(runtime_device_bytes_) / (1024.0 * 1024.0),
                   static_cast<double>(draft_.WeightDeviceBytes()) / (1024.0 * 1024.0),
                   static_cast<double>(draft_.WeightHostBytes()) / (1024.0 * 1024.0));
@@ -759,56 +884,166 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
 // Qwen4Exp Target Implementation
 // ============================================================================
 
-bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
-                                              Qwen4ExpBnb4Backend& target,
-                                              Qwen4ExpBnb4Backend::Session& session) {
+Qwen4ExpBnb4Backend::Session& DFlash2Runtime::Q4StageSession(
+    Qwen4ExpBnb4Backend::Session& head_sess, size_t stage_idx) {
+    if (stage_idx == 0) return head_sess;
+    if (stage_idx - 1 >= head_sess.peer_sessions_.size() || !head_sess.peer_sessions_[stage_idx - 1]) {
+        throw std::runtime_error("DFlash2 PP peer session missing");
+    }
+    return *head_sess.peer_sessions_[stage_idx - 1];
+}
+
+void DFlash2Runtime::MergePeerAuxTapsToTail(
+    Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev, int rows, bool use_l0_decode_path) {
+    if (rows <= 0 || q4_stages_.size() <= 1 || !head_target.pp_transport_) return;
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int total_taps = cfg.num_taps();
+    Context& dctx = *ctx_;
+
+    for (size_t s = 0; s + 1 < q4_stages_.size(); ++s) {
+        auto& st = *q4_stages_[s];
+        const int local_taps = static_cast<int>(st.stage_tap_layer_indices.size());
+        if (local_taps == 0) continue;
+
+        const bf16* src_stage = st.stage_aux_tmp.valid()
+            ? st.stage_aux_tmp.data_as<bf16>()
+            : st.stage_aux_buf.data_as<bf16>();
+        const size_t copy_bytes = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) *
+                                  static_cast<size_t>(H) * sizeof(bf16);
+
+        if (use_l0_decode_path && rows <= 8 && !st.stage_aux_tmp.valid() &&
+            tail_dst_dev == aux_capture_buf_.data_as<bf16>()) {
+            head_target.pp_transport_->CopyDeviceToDevice(
+                *st.ctx, src_stage, dctx, st.tail_aux_recv_buf.data(), copy_bytes);
+
+            auto& actx = dctx.aurex();
+            const void* src_ptr = st.tail_aux_recv_buf.data();
+            if (st.tail_scatter_dst_ptr != tail_dst_dev || st.tail_scatter_src_ptr != src_ptr) {
+                st.destroy_scatter_cls();
+                st.tail_scatter_dst_ptr = tail_dst_dev;
+                st.tail_scatter_src_ptr = src_ptr;
+            }
+            ze_command_list_handle_t& scl = st.tail_scatter_cl[static_cast<size_t>(rows - 1)];
+            if (!scl) {
+                ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+                if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &scl) == ZE_RESULT_SUCCESS) {
+                    const size_t vec_bytes = static_cast<size_t>(H) * sizeof(bf16);
+                    bool ok = true;
+                    for (int r = 0; r < rows && ok; ++r) {
+                        for (int lt = 0; lt < local_taps && ok; ++lt) {
+                            const int gt = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+                            bf16* dst_p = tail_dst_dev +
+                                (static_cast<size_t>(r) * static_cast<size_t>(total_taps) +
+                                 static_cast<size_t>(gt)) * static_cast<size_t>(H);
+                            const bf16* src_p = st.tail_aux_recv_buf.data_as<bf16>() +
+                                (static_cast<size_t>(r) * static_cast<size_t>(local_taps) +
+                                 static_cast<size_t>(lt)) * static_cast<size_t>(H);
+                            if (zeCommandListAppendMemoryCopy(scl, dst_p, src_p, vec_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if (!ok ||
+                        zeCommandListAppendBarrier(scl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                        zeCommandListClose(scl) != ZE_RESULT_SUCCESS) {
+                        (void)zeCommandListDestroy(scl);
+                        scl = nullptr;
+                    }
+                }
+            }
+            if (scl) {
+                if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &scl, nullptr) == ZE_RESULT_SUCCESS) {
+                    continue;
+                }
+            }
+        }
+
+        // Prefill or fallback path: copy compact stage aux to tail GPU and scatter via SYCL kernel.
+        bf16* recv_ptr = st.tail_aux_recv_buf.data_as<bf16>();
+        if (rows > st.tail_aux_recv_buf.shape(0)) {
+            st.tail_aux_recv_tmp = Tensor::allocate(dctx, {rows, local_taps * H}, aila::DType::bf16);
+            recv_ptr = st.tail_aux_recv_tmp.data_as<bf16>();
+        }
+        head_target.pp_transport_->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
+
+        std::array<int, 16> slot_map{};
+        for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+            slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+        }
+        const int h_vec8 = H / 8;
+        const size_t total_items = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+        using vec8 = sycl::vec<bf16, 8>;
+        const vec8* src8 = reinterpret_cast<const vec8*>(recv_ptr);
+        vec8* dst8 = reinterpret_cast<vec8*>(tail_dst_dev);
+        dctx.queue().submit([&](sycl::handler& cgh) {
+            cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                const size_t i = idx[0];
+                const size_t v = i % static_cast<size_t>(h_vec8);
+                const size_t rl = i / static_cast<size_t>(h_vec8);
+                const size_t lt = rl % static_cast<size_t>(local_taps);
+                const size_t r = rl / static_cast<size_t>(local_taps);
+                const size_t gt = static_cast<size_t>(slot_map[lt]);
+                dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+            });
+        });
+        if (st.tail_aux_recv_tmp.valid()) {
+            dctx.synchronize();
+            st.tail_aux_recv_tmp = Tensor{};
+        }
+    }
+}
+
+bool DFlash2Runtime::TrySubmitQ4StageL0CopyCapture(Q4StageState& st,
+                                                   Qwen4ExpBnb4Backend::Session& session) {
     static const bool s_l0_copy = aila::env::read_flag("AILA_DFLASH2_L0_COPY_CAPTURE", true);
     if (!s_l0_copy) return false;
-    auto& actx = ctx.aurex();
+    auto& actx = st.ctx->aurex();
     if (!actx.device_info().has_dedicated_copy_engine) return false;
-    if (!q4_gdn_state_ckpt_.valid() || !q4_gdn_conv_ckpt_.valid() || !q4_ple_conv_ckpt_.valid()) return false;
-    if (!session.ple_state_.conv_state.valid()) return false;
+    if (st.num_stage_linear > 0 && (!st.gdn_state_ckpt.valid() || !st.gdn_conv_ckpt.valid())) return false;
+    if (st.is_first_stage && (!st.ple_conv_ckpt.valid() || !session.ple_state_.conv_state.valid())) return false;
 
     const void* state_ptr0 = nullptr;
     const void* idxk_ptr0 = nullptr;
     bool has_idxk_tail = false;
-    for (size_t l = 0; l < target.layers_.size(); ++l) {
-        if (target.layers_[l].is_linear) {
-            if (!state_ptr0) state_ptr0 = session.layerCaches_[l].linear_state.data();
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        if (st.backend->layers_[static_cast<size_t>(l)].is_linear) {
+            if (!state_ptr0) state_ptr0 = session.layerCaches_[static_cast<size_t>(l)].linear_state.data();
         } else {
-            auto& lc = session.layerCaches_[l];
+            auto& lc = session.layerCaches_[static_cast<size_t>(l)];
             if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
                 has_idxk_tail = true;
                 if (!idxk_ptr0) idxk_ptr0 = lc.indexer_k.data();
             }
         }
     }
-    if (!state_ptr0) return false;
-    if (has_idxk_tail && !q4_indexer_k_tail_ckpt_.valid()) return false;
+    if (st.num_stage_linear > 0 && !state_ptr0) return false;
+    if (has_idxk_tail && !st.indexer_k_tail_ckpt.valid()) return false;
 
-    if (!q4_l0_capture_) {
-        q4_l0_capture_ = std::make_unique<Q4L0CopyCapture>();
-        q4_l0_capture_->actx = &actx;
+    if (!st.l0_capture) {
+        st.l0_capture = std::make_unique<Q4L0CopyCapture>();
+        st.l0_capture->actx = &actx;
         ze_command_queue_desc_t qd{
             ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr,
             actx.copy_ordinal(), 0, 0,
             ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
             ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
-        if (zeCommandQueueCreate(actx.ze_context(), actx.ze_device(), &qd, &q4_l0_capture_->copy_q) != ZE_RESULT_SUCCESS) {
-            q4_l0_capture_.reset();
+        if (zeCommandQueueCreate(actx.ze_context(), actx.ze_device(), &qd, &st.l0_capture->copy_q) != ZE_RESULT_SUCCESS) {
+            st.l0_capture.reset();
             return false;
         }
-        q4_l0_capture_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+        st.l0_capture->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
     }
-    auto& cap = *q4_l0_capture_;
+    auto& cap = *st.l0_capture;
     cap.wait_pending();
-    WaitPendingQ4L0Rollback();
+    WaitStageQ4L0Rollback(st);
 
+    const void* ple_ptr = st.is_first_stage ? session.ple_state_.conv_state.data() : nullptr;
     const bool valid_cl = cap.cl != nullptr &&
         cap.session_id == session.session_instance_id() &&
         cap.session_gen == session.buffer_generation() &&
         cap.state_ptr0 == state_ptr0 &&
-        cap.ple_ptr == session.ple_state_.conv_state.data() &&
+        cap.ple_ptr == ple_ptr &&
         cap.has_idxk_tail == has_idxk_tail &&
         cap.idxk_ptr0 == idxk_ptr0;
     if (!valid_cl) {
@@ -824,11 +1059,11 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
         const size_t state_bytes = q4_state_floats_ * sizeof(float);
         const size_t conv_bytes = q4_conv_floats_ * sizeof(float);
         int lin_idx = 0;
-        for (size_t l = 0; l < target.layers_.size(); ++l) {
-            if (!target.layers_[l].is_linear) continue;
-            auto& lc = session.layerCaches_[l];
-            float* dst_s = q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_;
-            float* dst_c = q4_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_;
+        for (int l = st.layer_begin; l < st.layer_end; ++l) {
+            if (!st.backend->layers_[static_cast<size_t>(l)].is_linear) continue;
+            auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+            float* dst_s = st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_;
+            float* dst_c = st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_;
             if (zeCommandListAppendMemoryCopy(cap.cl, dst_s, lc.linear_state.data(), state_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
                 zeCommandListAppendMemoryCopy(cap.cl, dst_c, lc.linear_conv_state.data(), conv_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
                 (void)zeCommandListDestroy(cap.cl);
@@ -838,14 +1073,14 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
             ++lin_idx;
         }
         if (has_idxk_tail) {
-            const size_t tail_elems = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
+            const size_t tail_elems = static_cast<size_t>(3) * static_cast<size_t>(st.backend->cfg_.indexer_head_dim);
             const size_t tail_bytes = tail_elems * sizeof(bf16);
             int full_idx = 0;
-            for (size_t l = 0; l < target.layers_.size(); ++l) {
-                if (target.layers_[l].is_linear) continue;
-                auto& lc = session.layerCaches_[l];
+            for (int l = st.layer_begin; l < st.layer_end; ++l) {
+                if (st.backend->layers_[static_cast<size_t>(l)].is_linear) continue;
+                auto& lc = session.layerCaches_[static_cast<size_t>(l)];
                 if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
-                    bf16* dst_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+                    bf16* dst_k = st.indexer_k_tail_ckpt.data_as<bf16>() +
                                   static_cast<size_t>(full_idx) * tail_elems;
                     if (zeCommandListAppendMemoryCopy(cap.cl, dst_k, lc.indexer_k.data(),
                                                       tail_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
@@ -857,11 +1092,17 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
                 ++full_idx;
             }
         }
-        const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
-                                          q4_ple_conv_ckpt_.size_bytes());
-        if (zeCommandListAppendMemoryCopy(cap.cl, q4_ple_conv_ckpt_.data(), session.ple_state_.conv_state.data(),
-                                          ple_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
-            zeCommandListAppendBarrier(cap.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+        if (st.is_first_stage) {
+            const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
+                                              st.ple_conv_ckpt.size_bytes());
+            if (zeCommandListAppendMemoryCopy(cap.cl, st.ple_conv_ckpt.data(), session.ple_state_.conv_state.data(),
+                                              ple_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(cap.cl);
+                cap.cl = nullptr;
+                return false;
+            }
+        }
+        if (zeCommandListAppendBarrier(cap.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
             zeCommandListClose(cap.cl) != ZE_RESULT_SUCCESS) {
             (void)zeCommandListDestroy(cap.cl);
             cap.cl = nullptr;
@@ -870,7 +1111,7 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
         cap.session_id = session.session_instance_id();
         cap.session_gen = session.buffer_generation();
         cap.state_ptr0 = state_ptr0;
-        cap.ple_ptr = session.ple_state_.conv_state.data();
+        cap.ple_ptr = ple_ptr;
         cap.has_idxk_tail = has_idxk_tail;
         cap.idxk_ptr0 = idxk_ptr0;
     }
@@ -882,102 +1123,152 @@ bool DFlash2Runtime::TrySubmitQ4L0CopyCapture(Context& ctx,
     return true;
 }
 
-void DFlash2Runtime::WaitPendingQ4L0Capture() {
-    if (q4_l0_capture_) q4_l0_capture_->wait_pending();
+void DFlash2Runtime::WaitStageQ4L0Capture(Q4StageState& st) {
+    if (st.l0_capture) st.l0_capture->wait_pending();
 }
 
-void DFlash2Runtime::CaptureQwen4ExpState(Context& ctx,
-                                          Qwen4ExpBnb4Backend& target,
+void DFlash2Runtime::WaitPendingQ4L0Capture() {
+    for (auto& st : q4_stages_) WaitStageQ4L0Capture(*st);
+}
+
+void DFlash2Runtime::WaitStageQ4L0Rollback(Q4StageState& st) {
+    if (st.l0_rollback) st.l0_rollback->wait_pending();
+}
+
+void DFlash2Runtime::WaitPendingQ4L0Rollback() {
+    for (auto& st : q4_stages_) WaitStageQ4L0Rollback(*st);
+}
+
+void DFlash2Runtime::CaptureQwen4ExpStage(Q4StageState& st,
                                           Qwen4ExpBnb4Backend::Session& session,
                                           bool sycl_already_idle) {
-    q4_saved_len_ = session.currentLength_;
-    q4_saved_no_miss_ = session.consecutive_no_miss_layers_;
-    q4_saved_ple_tokens_ = session.ple_state_.prev_tokens;
-    q4_saved_ple_head_ = session.ple_state_.conv_head;
-    const bool has_dev_heads = session.ple_state_.conv_head_dev.valid() || session.graph_gdn_state_enabled_;
-    if (session.ple_state_.conv_head_dev.valid()) {
-        ctx.memcpy_d2h(&q4_saved_ple_head_, session.ple_state_.conv_head_dev.data(),
-                       sizeof(q4_saved_ple_head_));
+    if (st.last_step_sycl_rollback) {
+        if (st.rollback_ev != sycl::event{}) {
+            st.rollback_ev.wait_and_throw();
+            st.rollback_ev = sycl::event{};
+        } else {
+            st.ctx->synchronize();
+        }
+        st.last_step_sycl_rollback = false;
+    }
+    WaitStageQ4L0Rollback(st);
+    st.saved_len = session.currentLength_;
+    st.saved_no_miss = session.consecutive_no_miss_layers_;
+    bool has_dev_heads = session.graph_gdn_state_enabled_;
+    if (st.is_first_stage) {
+        st.saved_ple_tokens = session.ple_state_.prev_tokens;
+        st.saved_ple_head = session.ple_state_.conv_head;
+        has_dev_heads = has_dev_heads || session.ple_state_.conv_head_dev.valid();
+        if (session.ple_state_.conv_head_dev.valid()) {
+            st.ctx->memcpy_d2h(&st.saved_ple_head, session.ple_state_.conv_head_dev.data(),
+                               sizeof(st.saved_ple_head));
+        }
     }
     if (has_dev_heads) {
-        target.SynchronizeGdnDeviceHeadsToHost(ctx, session);
+        st.backend->SynchronizeGdnDeviceHeadsToHost(*st.ctx, session);
     }
-    const size_t num_layers = target.layers_.size();
-    for (size_t l = 0; l < num_layers; ++l) {
-        auto& lc = session.layerCaches_[l];
-        q4_saved_conv_heads_[l] = lc.linear_conv_head;
-        q4_saved_compressed_blocks_[l] = lc.num_compressed_blocks;
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+        st.saved_conv_heads[static_cast<size_t>(l)] = lc.linear_conv_head;
+        st.saved_compressed_blocks[static_cast<size_t>(l)] = lc.num_compressed_blocks;
     }
-    if (sycl_already_idle && !has_dev_heads && TrySubmitQ4L0CopyCapture(ctx, target, session)) {
+    if (sycl_already_idle && !has_dev_heads && TrySubmitQ4StageL0CopyCapture(st, session)) {
         return;
     }
 
     int lin_idx = 0;
     int full_idx = 0;
-    const size_t idxk_tail_elems = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
-    for (size_t l = 0; l < num_layers; ++l) {
-        const auto& layer = target.layers_[l];
-        auto& lc = session.layerCaches_[l];
+    const size_t idxk_tail_elems = static_cast<size_t>(3) * static_cast<size_t>(st.backend->cfg_.indexer_head_dim);
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        const auto& layer = st.backend->layers_[static_cast<size_t>(l)];
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
         if (!layer.is_linear) {
-            if (lc.indexer_k_tail_only && lc.indexer_k.valid() && q4_indexer_k_tail_ckpt_.valid()) {
-                ctx.queue().memcpy(
-                    q4_indexer_k_tail_ckpt_.data_as<bf16>() + static_cast<size_t>(full_idx) * idxk_tail_elems,
+            if (lc.indexer_k_tail_only && lc.indexer_k.valid() && st.indexer_k_tail_ckpt.valid()) {
+                st.ctx->queue().memcpy(
+                    st.indexer_k_tail_ckpt.data_as<bf16>() + static_cast<size_t>(full_idx) * idxk_tail_elems,
                     lc.indexer_k.data(),
                     idxk_tail_elems * sizeof(bf16));
             }
             ++full_idx;
             continue;
         }
-        if (lc.linear_state.valid() && q4_gdn_state_ckpt_.valid()) {
-            ctx.queue().memcpy(
-                q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_,
+        if (lc.linear_state.valid() && st.gdn_state_ckpt.valid()) {
+            st.ctx->queue().memcpy(
+                st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_,
                 lc.linear_state.data(),
                 q4_state_floats_ * sizeof(float));
         }
-        if (lc.linear_conv_state.valid() && q4_gdn_conv_ckpt_.valid()) {
-            ctx.queue().memcpy(
-                q4_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_,
+        if (lc.linear_conv_state.valid() && st.gdn_conv_ckpt.valid()) {
+            st.ctx->queue().memcpy(
+                st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_,
                 lc.linear_conv_state.data(),
                 q4_conv_floats_ * sizeof(float));
         }
         ++lin_idx;
     }
-    if (session.ple_state_.conv_state.valid() && q4_ple_conv_ckpt_.valid()) {
+    if (st.is_first_stage && session.ple_state_.conv_state.valid() && st.ple_conv_ckpt.valid()) {
         const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
-                                          q4_ple_conv_ckpt_.size_bytes());
-        ctx.queue().memcpy(q4_ple_conv_ckpt_.data(), session.ple_state_.conv_state.data(), ple_bytes);
+                                          st.ple_conv_ckpt.size_bytes());
+        st.ctx->queue().memcpy(st.ple_conv_ckpt.data(), session.ple_state_.conv_state.data(), ple_bytes);
     }
+    st.sycl_queue_idle = false;
 }
 
-void DFlash2Runtime::WaitPendingQ4L0Rollback() {
-    if (q4_l0_rollback_) q4_l0_rollback_->wait_pending();
+void DFlash2Runtime::CaptureQwen4ExpState(Context& /*ctx*/,
+                                          Qwen4ExpBnb4Backend& head_target,
+                                          Qwen4ExpBnb4Backend::Session& head_session,
+                                          bool sycl_already_idle) {
+    const size_t n = q4_stages_.size();
+    if (n == 1) {
+        CaptureQwen4ExpStage(*q4_stages_[0], head_session, sycl_already_idle);
+        return;
+    }
+    for (size_t s = 1; s < n; ++s) {
+        auto& peer = head_target.pp_peers_[s - 1];
+        auto& peer_sess = Q4StageSession(head_session, s);
+        const bool stage_idle = sycl_already_idle && (s == n - 1 || q4_stages_[s]->sycl_queue_idle);
+        peer.worker->Submit([&, s, stage_idle]() {
+            CaptureQwen4ExpStage(*q4_stages_[s], peer_sess, stage_idle);
+        });
+    }
+    std::exception_ptr first_err;
+    try {
+        const bool stage0_idle = sycl_already_idle && q4_stages_[0]->sycl_queue_idle;
+        CaptureQwen4ExpStage(*q4_stages_[0], head_session, stage0_idle);
+    } catch (...) {
+        first_err = std::current_exception();
+    }
+    for (size_t s = 1; s < n; ++s) {
+        std::exception_ptr err = head_target.pp_peers_[s - 1].worker->Wait();
+        if (!first_err && err) first_err = err;
+    }
+    if (first_err) std::rethrow_exception(first_err);
 }
 
-bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
-                                           Qwen4ExpBnb4Backend& target,
-                                           Qwen4ExpBnb4Backend::Session& session,
-                                           const int32_t* verify_tokens,
-                                           int commit_len,
-                                           int restore_idxk_tail_slots) {
+bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
+                                                Qwen4ExpBnb4Backend::Session& session,
+                                                const int32_t* verify_tokens,
+                                                int commit_len,
+                                                int restore_idxk_tail_slots) {
     static const bool s_l0_rollback = aila::env::read_flag("AILA_DFLASH2_L0_ROLLBACK", true);
     if (!s_l0_rollback || commit_len < 1 || commit_len > 3) return false;
     if (restore_idxk_tail_slots < 0 || restore_idxk_tail_slots > 2) return false;
-    if (restore_idxk_tail_slots > 0 && !q4_indexer_k_tail_ckpt_.valid()) return false;
-    if (session.ple_state_.conv_head_dev.valid() || session.graph_gdn_state_enabled_) return false;
-    if (!q4_gdn_state_ckpt_.valid() || !q4_gdn_conv_ckpt_.valid() ||
-        !q4_ple_conv_ckpt_.valid() || !q4_linear_inputs_dev_.valid() ||
-        !session.ple_state_.conv_state.valid()) {
+    if (restore_idxk_tail_slots > 0 && !st.indexer_k_tail_ckpt.valid()) return false;
+    if ((st.is_first_stage && session.ple_state_.conv_head_dev.valid()) || session.graph_gdn_state_enabled_) return false;
+    if (st.num_stage_linear > 0 && (!st.gdn_state_ckpt.valid() || !st.gdn_conv_ckpt.valid() || !st.linear_inputs_dev.valid())) {
+        return false;
+    }
+    if (st.is_first_stage && (!st.ple_conv_ckpt.valid() || !session.ple_state_.conv_state.valid())) {
         return false;
     }
 
     int num_linear = 0;
-    size_t max_gdn_v_dim = 0;
     const void* state_ptr0 = nullptr;
     const void* idxk_ptr0 = nullptr;
-    for (size_t l = 0; l < target.layers_.size(); ++l) {
-        const auto& layer = target.layers_[l];
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        const auto& layer = st.backend->layers_[static_cast<size_t>(l)];
         if (!layer.is_linear) {
-            auto& lc = session.layerCaches_[l];
+            auto& lc = session.layerCaches_[static_cast<size_t>(l)];
             if (!idxk_ptr0 && lc.indexer_k_tail_only && lc.indexer_k.valid()) {
                 idxk_ptr0 = lc.indexer_k.data();
             }
@@ -990,66 +1281,72 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
             return false;
         }
         if (layer.geom.conv_rows != 3) return false;
-        if (!state_ptr0) state_ptr0 = session.layerCaches_[l].linear_state.data();
-        max_gdn_v_dim = std::max(max_gdn_v_dim,
-            static_cast<size_t>(layer.geom.v_heads) * static_cast<size_t>(layer.geom.head_v_dim));
+        if (!state_ptr0) state_ptr0 = session.layerCaches_[static_cast<size_t>(l)].linear_state.data();
         ++num_linear;
     }
-    if (num_linear <= 0 || num_linear > Q4L0RollbackCache::kMaxLin || !state_ptr0) return false;
-    const size_t per_layer_dummy_elems = static_cast<size_t>(commit_len) * max_gdn_v_dim;
-    if (!target.buf_.logits.valid() ||
-        static_cast<size_t>(num_linear) * per_layer_dummy_elems > static_cast<size_t>(target.buf_.logits.numel())) {
+    if (num_linear != st.num_stage_linear || num_linear > Q4L0RollbackCache::kMaxLin) return false;
+    if (num_linear > 0 && !state_ptr0) return false;
+    const size_t per_layer_dummy_elems = 3u * q4_max_gdn_v_dim_;
+    if (!st.rollback_dummy.valid() ||
+        static_cast<size_t>(std::max(1, num_linear)) * per_layer_dummy_elems > static_cast<size_t>(st.rollback_dummy.numel())) {
         return false;
     }
 
-    auto& actx = ctx.aurex();
-    if (!q4_l0_rollback_) {
-        q4_l0_rollback_ = std::make_unique<Q4L0RollbackCache>();
-        q4_l0_rollback_->actx = &actx;
+    auto& actx = st.ctx->aurex();
+    if (!st.l0_rollback) {
+        st.l0_rollback = std::make_unique<Q4L0RollbackCache>();
+        st.l0_rollback->actx = &actx;
         ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
         ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
         const size_t hbytes = static_cast<size_t>(Q4L0RollbackCache::kMaxLin) * sizeof(int);
         if (zeMemAllocHost(actx.ze_context(), &hdesc, hbytes, 64,
-                           reinterpret_cast<void**>(&q4_l0_rollback_->h_conv_heads)) != ZE_RESULT_SUCCESS ||
+                           reinterpret_cast<void**>(&st.l0_rollback->h_conv_heads)) != ZE_RESULT_SUCCESS ||
             zeMemAllocDevice(actx.ze_context(), &mdesc, hbytes, 64, actx.ze_device(),
-                             reinterpret_cast<void**>(&q4_l0_rollback_->d_conv_heads)) != ZE_RESULT_SUCCESS) {
-            q4_l0_rollback_.reset();
+                             reinterpret_cast<void**>(&st.l0_rollback->d_conv_heads)) != ZE_RESULT_SUCCESS) {
+            st.l0_rollback.reset();
             return false;
         }
-        q4_l0_rollback_->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
+        st.l0_rollback->events = std::make_unique<aurex::EventPool>(actx, 2, true, false);
     }
-    auto& rb = *q4_l0_rollback_;
+    auto& rb = *st.l0_rollback;
     const int B = draft_.Config().block_size;
-    bf16* dummy_base = target.buf_.logits.data_as<bf16>();
-    const int actual_row_floats = static_cast<int>(
-        session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
+    bf16* dummy_base = st.rollback_dummy.data_as<bf16>();
+    const void* ple_ptr = st.is_first_stage ? session.ple_state_.conv_state.data() : nullptr;
+    const void* ple_ckpt_ptr = st.is_first_stage ? st.ple_conv_ckpt.data() : nullptr;
     const bool valid_cache =
         rb.session_id == session.session_instance_id() &&
         rb.session_gen == session.buffer_generation() &&
-        rb.state_ckpt_ptr == q4_gdn_state_ckpt_.data() &&
-        rb.conv_ckpt_ptr == q4_gdn_conv_ckpt_.data() &&
-        rb.ple_ckpt_ptr == q4_ple_conv_ckpt_.data() &&
-        rb.lin_in_ptr == q4_linear_inputs_dev_.data() &&
+        rb.state_ckpt_ptr == (st.gdn_state_ckpt.valid() ? st.gdn_state_ckpt.data() : nullptr) &&
+        rb.conv_ckpt_ptr == (st.gdn_conv_ckpt.valid() ? st.gdn_conv_ckpt.data() : nullptr) &&
+        rb.ple_ckpt_ptr == ple_ckpt_ptr &&
+        rb.lin_in_ptr == st.linear_inputs_dev.data() &&
         rb.state_ptr0 == state_ptr0 &&
-        rb.ple_ptr == session.ple_state_.conv_state.data() &&
+        rb.ple_ptr == ple_ptr &&
         rb.idxk_ptr0 == idxk_ptr0 &&
-        rb.idxk_ckpt_ptr == (q4_indexer_k_tail_ckpt_.valid() ? q4_indexer_k_tail_ckpt_.data() : nullptr) &&
+        rb.idxk_ckpt_ptr == (st.indexer_k_tail_ckpt.valid() ? st.indexer_k_tail_ckpt.data() : nullptr) &&
         rb.dummy_out_ptr == dummy_base &&
-        rb.ple_row_cl[0] != nullptr;
+        rb.signal_cl != nullptr &&
+        (!st.is_first_stage || rb.ple_row_cl[0] != nullptr);
     if (!valid_cache) {
         rb.destroy_cls();
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
-        const size_t pleRowBytes = static_cast<size_t>(actual_row_floats) * sizeof(float);
-        float* ple_dst = session.ple_state_.conv_state.data_as<float>();
-        const float* ple_src = q4_ple_conv_ckpt_.data_as<float>();
-        for (int r = 0; r < 9; ++r) {
-            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats);
-            if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
-                zeCommandListAppendMemoryCopy(rb.ple_row_cl[r], ple_dst + off, ple_src + off,
-                                              pleRowBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
-                zeCommandListClose(rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
-                rb.destroy_cls();
-                return false;
+        if (st.is_first_stage) {
+            const int actual_row_floats = static_cast<int>(
+                session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
+            const size_t ple_row_bytes = static_cast<size_t>(actual_row_floats) * sizeof(float);
+            const float* ckpt_ple = st.ple_conv_ckpt.data_as<float>();
+            float* dst_ple = session.ple_state_.conv_state.data_as<float>();
+            for (int r = 0; r < Qwen4ExpPleState::CONV_STATE_LEN; ++r) {
+                if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
+                    zeCommandListAppendMemoryCopy(
+                        rb.ple_row_cl[r],
+                        dst_ple + static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats),
+                        ckpt_ple + static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats),
+                        ple_row_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                    zeCommandListClose(rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
+                    rb.destroy_cls();
+                    return false;
+                }
             }
         }
         if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.signal_cl) != ZE_RESULT_SUCCESS ||
@@ -1060,14 +1357,14 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
         }
         rb.session_id = session.session_instance_id();
         rb.session_gen = session.buffer_generation();
-        rb.state_ckpt_ptr = q4_gdn_state_ckpt_.data();
-        rb.conv_ckpt_ptr = q4_gdn_conv_ckpt_.data();
-        rb.ple_ckpt_ptr = q4_ple_conv_ckpt_.data();
-        rb.lin_in_ptr = q4_linear_inputs_dev_.data();
+        rb.state_ckpt_ptr = st.gdn_state_ckpt.valid() ? st.gdn_state_ckpt.data() : nullptr;
+        rb.conv_ckpt_ptr = st.gdn_conv_ckpt.valid() ? st.gdn_conv_ckpt.data() : nullptr;
+        rb.ple_ckpt_ptr = ple_ckpt_ptr;
+        rb.lin_in_ptr = st.linear_inputs_dev.data();
         rb.state_ptr0 = state_ptr0;
-        rb.ple_ptr = session.ple_state_.conv_state.data();
+        rb.ple_ptr = ple_ptr;
         rb.idxk_ptr0 = idxk_ptr0;
-        rb.idxk_ckpt_ptr = q4_indexer_k_tail_ckpt_.valid() ? q4_indexer_k_tail_ckpt_.data() : nullptr;
+        rb.idxk_ckpt_ptr = st.indexer_k_tail_ckpt.valid() ? st.indexer_k_tail_ckpt.data() : nullptr;
         rb.dummy_out_ptr = dummy_base;
     }
 
@@ -1078,97 +1375,102 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
             gcl = nullptr;
             return false;
         }
-        const size_t convBytes = q4_conv_floats_ * sizeof(float);
-        const size_t headBytes = static_cast<size_t>(num_linear) * sizeof(int);
-        if (zeCommandListAppendMemoryCopy(gcl, rb.d_conv_heads, rb.h_conv_heads, headBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
-        }
-        int li = 0;
-        for (size_t l = 0; l < target.layers_.size(); ++l) {
-            if (!target.layers_[l].is_linear) continue;
-            const float* src_conv = q4_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(li) * q4_conv_floats_;
-            if (zeCommandListAppendMemoryCopy(gcl, session.layerCaches_[l].linear_conv_state.data(), src_conv, convBytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        if (num_linear > 0) {
+            const size_t head_bytes = static_cast<size_t>(num_linear) * sizeof(int);
+            const size_t conv_bytes = q4_conv_floats_ * sizeof(float);
+            if (zeCommandListAppendMemoryCopy(gcl, rb.d_conv_heads, rb.h_conv_heads, head_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
                 (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
             }
-            ++li;
-        }
-        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-            (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
-        }
-        li = 0;
-        for (size_t l = 0; l < target.layers_.size(); ++l) {
-            const auto& layer = target.layers_[l];
-            if (!layer.is_linear) continue;
-            auto& lc = session.layerCaches_[l];
-            const float* ckpt_state = q4_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(li) * q4_state_floats_;
-            const bf16* lin_in = q4_linear_inputs_dev_.data_as<bf16>() +
-                                 static_cast<size_t>(li) * static_cast<size_t>(B) * static_cast<size_t>(target.linear_all_dim_);
-            bf16* dummy_out = dummy_base + static_cast<size_t>(li) * per_layer_dummy_elems;
-            if (commit_len == 1) {
-                aurex::detail::append_gdn_decode_esimd_bf16_l0(
-                    actx, gcl, lin_in,
-                    layer.linear_conv1d_weight->data_as<bf16>(),
-                    layer.linear_norm_weight->data_as<float>(),
-                    layer.linear_A_log->data_as<float>(),
-                    layer.linear_dt_bias->data_as<bf16>(),
-                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
-                    0, &rb.d_conv_heads[li],
-                    layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale,
-                    /*sigmoid_gate=*/true, /*commit_history=*/true,
-                    /*state_in=*/ckpt_state);
-            } else if (commit_len == 2) {
-                aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
-                    actx, gcl, lin_in,
-                    layer.linear_conv1d_weight->data_as<bf16>(),
-                    layer.linear_norm_weight->data_as<float>(),
-                    layer.linear_A_log->data_as<float>(),
-                    layer.linear_dt_bias->data_as<bf16>(),
-                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
-                    0, &rb.d_conv_heads[li],
-                    layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale,
-                    /*sigmoid_gate=*/true, /*commit_history=*/true,
-                    /*state_in=*/ckpt_state);
-            } else {
-                aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
-                    actx, gcl, lin_in,
-                    layer.linear_conv1d_weight->data_as<bf16>(),
-                    layer.linear_norm_weight->data_as<float>(),
-                    layer.linear_A_log->data_as<float>(),
-                    layer.linear_dt_bias->data_as<bf16>(),
-                    lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
-                    0, &rb.d_conv_heads[li],
-                    layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale,
-                    /*sigmoid_gate=*/true, /*commit_history=*/true,
-                    /*state_in=*/ckpt_state);
+            int li = 0;
+            for (int l = st.layer_begin; l < st.layer_end; ++l) {
+                if (!st.backend->layers_[static_cast<size_t>(l)].is_linear) continue;
+                auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+                const float* ckpt_conv = st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(li) * q4_conv_floats_;
+                if (zeCommandListAppendMemoryCopy(gcl, lc.linear_conv_state.data(), ckpt_conv, conv_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                    (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+                }
+                ++li;
             }
-            ++li;
+            if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+            }
+            li = 0;
+            for (int l = st.layer_begin; l < st.layer_end; ++l) {
+                const auto& layer = st.backend->layers_[static_cast<size_t>(l)];
+                if (!layer.is_linear) continue;
+                auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+                const float* ckpt_state = st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(li) * q4_state_floats_;
+                const bf16* lin_in = st.linear_inputs_dev.data_as<bf16>() +
+                    static_cast<size_t>(li) * static_cast<size_t>(B) * static_cast<size_t>(st.backend->linear_all_dim_);
+                bf16* dummy_out = dummy_base + static_cast<size_t>(li) * per_layer_dummy_elems;
+                if (commit_len == 1) {
+                    aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                        actx, gcl, lin_in,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                        0, &rb.d_conv_heads[li],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true,
+                        /*state_in=*/ckpt_state);
+                } else if (commit_len == 2) {
+                    aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
+                        actx, gcl, lin_in,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                        0, &rb.d_conv_heads[li],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true,
+                        /*state_in=*/ckpt_state);
+                } else {
+                    aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                        actx, gcl, lin_in,
+                        layer.linear_conv1d_weight->data_as<bf16>(),
+                        layer.linear_norm_weight->data_as<float>(),
+                        layer.linear_A_log->data_as<float>(),
+                        layer.linear_dt_bias->data_as<bf16>(),
+                        lc.linear_state.data_as<float>(), lc.linear_conv_state.data_as<float>(), dummy_out,
+                        0, &rb.d_conv_heads[li],
+                        layer.geom.q_heads, layer.geom.v_heads,
+                        layer.geom.eps, layer.geom.scale,
+                        /*sigmoid_gate=*/true, /*commit_history=*/true,
+                        /*state_in=*/ckpt_state);
+                }
+                ++li;
+            }
+            if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
+            }
         }
-        if (zeCommandListAppendBarrier(gcl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
-            zeCommandListClose(gcl) != ZE_RESULT_SUCCESS) {
+        if (zeCommandListClose(gcl) != ZE_RESULT_SUCCESS) {
             (void)zeCommandListDestroy(gcl); gcl = nullptr; return false;
         }
     }
 
     ze_command_list_handle_t idxk_cl = nullptr;
-    if (restore_idxk_tail_slots > 0) {
+    if (restore_idxk_tail_slots > 0 && idxk_ptr0 != nullptr) {
         ze_command_list_handle_t& slot_cl = rb.idxk_restore_cl[restore_idxk_tail_slots - 1];
         if (!slot_cl) {
             ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
             if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &slot_cl) != ZE_RESULT_SUCCESS) {
                 return false;
             }
-            const size_t ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
+            const size_t ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(st.backend->cfg_.indexer_head_dim);
             const size_t copy_bytes = static_cast<size_t>(restore_idxk_tail_slots) *
-                                      static_cast<size_t>(target.cfg_.indexer_head_dim) * sizeof(bf16);
+                                      static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16);
             int full_idx = 0;
-            for (size_t l = 0; l < target.layers_.size(); ++l) {
-                if (target.layers_[l].is_linear) continue;
-                auto& lc = session.layerCaches_[l];
+            for (int l = st.layer_begin; l < st.layer_end; ++l) {
+                if (st.backend->layers_[static_cast<size_t>(l)].is_linear) continue;
+                auto& lc = session.layerCaches_[static_cast<size_t>(l)];
                 if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
-                    const bf16* src_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+                    const bf16* src_k = st.indexer_k_tail_ckpt.data_as<bf16>() +
                                         static_cast<size_t>(full_idx) * ckpt_stride;
                     if (zeCommandListAppendMemoryCopy(slot_cl, lc.indexer_k.data(), src_k,
                                                       copy_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
@@ -1188,17 +1490,17 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
     rb.wait_pending();
     session.InvalidateMtpRestoreState();
     int li = 0;
-    for (size_t l = 0; l < target.layers_.size(); ++l) {
-        auto& lc = session.layerCaches_[l];
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
         if (lc.indexer_k_tail_only) {
-            const int ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
-            lc.num_compressed_blocks = std::min(lc.num_compressed_blocks, (q4_saved_len_ + commit_len) / ratio);
+            const int ratio = st.backend->cfg_.indexer_compress_ratio > 0 ? st.backend->cfg_.indexer_compress_ratio : 4;
+            lc.num_compressed_blocks = std::min(lc.num_compressed_blocks, (st.saved_len + commit_len) / ratio);
         } else {
-            lc.num_compressed_blocks = q4_saved_compressed_blocks_[l];
+            lc.num_compressed_blocks = st.saved_compressed_blocks[static_cast<size_t>(l)];
         }
-        if (target.layers_[l].is_linear) {
-            rb.h_conv_heads[li++] = q4_saved_conv_heads_[l] % 3;
-            lc.linear_conv_head = (q4_saved_conv_heads_[l] + commit_len) % 3;
+        if (st.backend->layers_[static_cast<size_t>(l)].is_linear) {
+            rb.h_conv_heads[li++] = st.saved_conv_heads[static_cast<size_t>(l)] % 3;
+            lc.linear_conv_head = (st.saved_conv_heads[static_cast<size_t>(l)] + commit_len) % 3;
             lc.device_state_dirty = true;
             if (lc.linear_conv_head_dev != nullptr) {
                 lc.linear_conv_head_device_authority = false;
@@ -1206,23 +1508,27 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
             }
         }
     }
-    session.ple_state_.conv_head = (q4_saved_ple_head_ + commit_len) % Qwen4ExpPleState::CONV_STATE_LEN;
-    session.ple_state_.prev_tokens = q4_saved_ple_tokens_;
-    std::array<int64_t, 256> ngrams{};
-    std::array<int, 2> prev{};
-    target.ple_.compute_ngram_ids_pure(session.ple_state_, verify_tokens, commit_len, ngrams.data(), prev);
-    session.ple_state_.prev_tokens = prev;
-    session.currentLength_ = q4_saved_len_ + commit_len;
+    if (st.is_first_stage) {
+        session.ple_state_.conv_head = (st.saved_ple_head + commit_len) % Qwen4ExpPleState::CONV_STATE_LEN;
+        session.ple_state_.prev_tokens = st.saved_ple_tokens;
+        std::array<int64_t, 256> ngrams{};
+        std::array<int, 2> prev{};
+        st.backend->ple_.compute_ngram_ids_pure(session.ple_state_, verify_tokens, commit_len, ngrams.data(), prev);
+        session.ple_state_.prev_tokens = prev;
+    }
+    session.currentLength_ = st.saved_len + commit_len;
     session.consecutive_no_miss_layers_ = 0;
 
     ze_command_list_handle_t exec_cls[12]{};
     uint32_t n_cls = 0;
     exec_cls[n_cls++] = gcl;
-    constexpr int kPleRows = Qwen4ExpPleState::CONV_STATE_LEN;
-    for (int row = 0; row < kPleRows; ++row) {
-        const int rel = (row - q4_saved_ple_head_ + kPleRows) % kPleRows;
-        if (rel < commit_len) continue;
-        exec_cls[n_cls++] = rb.ple_row_cl[row];
+    if (st.is_first_stage) {
+        constexpr int kPleRows = Qwen4ExpPleState::CONV_STATE_LEN;
+        for (int row = 0; row < kPleRows; ++row) {
+            const int rel = (row - st.saved_ple_head + kPleRows) % kPleRows;
+            if (rel < commit_len) continue;
+            exec_cls[n_cls++] = rb.ple_row_cl[row];
+        }
     }
     if (idxk_cl) exec_cls[n_cls++] = idxk_cl;
     exec_cls[n_cls++] = rb.signal_cl;
@@ -1235,53 +1541,51 @@ bool DFlash2Runtime::TrySubmitQ4L0Rollback(Context& ctx,
     return true;
 }
 
-bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
-                                                   Qwen4ExpBnb4Backend& target,
+bool DFlash2Runtime::RestoreAndReplayQwen4ExpStage(Q4StageState& st,
                                                    Qwen4ExpBnb4Backend::Session& session,
                                                    const int32_t* verify_tokens,
                                                    int commit_len,
                                                    int restore_idxk_tail_slots) {
-    if (TrySubmitQ4L0Rollback(ctx, target, session, verify_tokens, commit_len, restore_idxk_tail_slots)) {
+    if (TrySubmitQ4StageL0Rollback(st, session, verify_tokens, commit_len, restore_idxk_tail_slots)) {
         return true;
     }
-    WaitPendingQ4L0Rollback();
+    WaitStageQ4L0Rollback(st);
     session.InvalidateMtpRestoreState();
     const int B = draft_.Config().block_size;
-    const size_t num_layers = target.layers_.size();
     int lin_idx = 0;
     int full_idx = 0;
-    const size_t idxk_ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(target.cfg_.indexer_head_dim);
+    const size_t idxk_ckpt_stride = static_cast<size_t>(3) * static_cast<size_t>(st.backend->cfg_.indexer_head_dim);
 
-    for (size_t l = 0; l < num_layers; ++l) {
-        auto& layer = target.layers_[l];
-        auto& lc = session.layerCaches_[l];
-        lc.linear_conv_head = q4_saved_conv_heads_[l];
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        auto& layer = st.backend->layers_[static_cast<size_t>(l)];
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+        lc.linear_conv_head = st.saved_conv_heads[static_cast<size_t>(l)];
         if (lc.indexer_k_tail_only) {
-            const int ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
-            lc.num_compressed_blocks = std::min(lc.num_compressed_blocks, (q4_saved_len_ + commit_len) / ratio);
+            const int ratio = st.backend->cfg_.indexer_compress_ratio > 0 ? st.backend->cfg_.indexer_compress_ratio : 4;
+            lc.num_compressed_blocks = std::min(lc.num_compressed_blocks, (st.saved_len + commit_len) / ratio);
         } else {
-            lc.num_compressed_blocks = q4_saved_compressed_blocks_[l];
+            lc.num_compressed_blocks = st.saved_compressed_blocks[static_cast<size_t>(l)];
         }
         if (!layer.is_linear) {
-            if (restore_idxk_tail_slots > 0 && lc.indexer_k_tail_only && lc.indexer_k.valid() && q4_indexer_k_tail_ckpt_.valid()) {
-                const bf16* src_k = q4_indexer_k_tail_ckpt_.data_as<bf16>() +
+            if (restore_idxk_tail_slots > 0 && lc.indexer_k_tail_only && lc.indexer_k.valid() && st.indexer_k_tail_ckpt.valid()) {
+                const bf16* src_k = st.indexer_k_tail_ckpt.data_as<bf16>() +
                                     static_cast<size_t>(full_idx) * idxk_ckpt_stride;
-                ctx.queue().memcpy(
+                st.ctx->queue().memcpy(
                     lc.indexer_k.data(), src_k,
-                    static_cast<size_t>(restore_idxk_tail_slots) * static_cast<size_t>(target.cfg_.indexer_head_dim) * sizeof(bf16));
+                    static_cast<size_t>(restore_idxk_tail_slots) * static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16));
             }
             ++full_idx;
             continue;
         }
 
-        const float* ckpt_state = q4_gdn_state_ckpt_.data_as<float>() +
+        const float* ckpt_state = st.gdn_state_ckpt.data_as<float>() +
                                   static_cast<size_t>(lin_idx) * q4_state_floats_;
-        const float* ckpt_conv = q4_gdn_conv_ckpt_.data_as<float>() +
+        const float* ckpt_conv = st.gdn_conv_ckpt.data_as<float>() +
                                  static_cast<size_t>(lin_idx) * q4_conv_floats_;
-        ctx.queue().memcpy(lc.linear_conv_state.data(), ckpt_conv, q4_conv_floats_ * sizeof(float));
+        st.ctx->queue().memcpy(lc.linear_conv_state.data(), ckpt_conv, q4_conv_floats_ * sizeof(float));
 
-        const bf16* lin_in = q4_linear_inputs_dev_.data_as<bf16>() +
-                             static_cast<size_t>(lin_idx) * static_cast<size_t>(B) * static_cast<size_t>(target.linear_all_dim_);
+        const bf16* lin_in = st.linear_inputs_dev.data_as<bf16>() +
+                             static_cast<size_t>(lin_idx) * static_cast<size_t>(B) * static_cast<size_t>(st.backend->linear_all_dim_);
         ::ops::DeltaNetWeights d_weights{
             layer.linear_conv1d_weight->data_as<bf16>(),
             layer.linear_norm_weight->data_as<float>(),
@@ -1303,39 +1607,36 @@ bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
         if (use_esimd_replay) {
             if (commit_len == 1) {
                 aurex::gdn_decode_esimd_bf16(
-                    ctx.aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
+                    st.ctx->aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
                     d_weights.a_log, d_weights.dt_bias, lc.linear_state.data_as<float>(),
-                    lc.linear_conv_state.data_as<float>(), target.buf_.attn_out.data_as<bf16>(),
-                    d_state.conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale, /*sigmoid_gate=*/true,
-                    /*commit_history=*/true, ckpt_state);
+                    lc.linear_conv_state.data_as<float>(), st.backend->buf_.attn_out.data_as<bf16>(),
+                    lc.linear_conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale, true, true, ckpt_state);
             } else if (commit_len == 2) {
                 aurex::gdn_decode_2step_esimd_bf16(
-                    ctx.aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
+                    st.ctx->aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
                     d_weights.a_log, d_weights.dt_bias, lc.linear_state.data_as<float>(),
-                    lc.linear_conv_state.data_as<float>(), target.buf_.attn_out.data_as<bf16>(),
-                    d_state.conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale, /*sigmoid_gate=*/true,
-                    /*commit_history=*/true, ckpt_state);
+                    lc.linear_conv_state.data_as<float>(), st.backend->buf_.attn_out.data_as<bf16>(),
+                    lc.linear_conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale, true, true, ckpt_state);
             } else {
                 aurex::gdn_decode_3step_esimd_bf16(
-                    ctx.aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
+                    st.ctx->aurex(), lin_in, d_weights.conv_weight, d_weights.norm_weight,
                     d_weights.a_log, d_weights.dt_bias, lc.linear_state.data_as<float>(),
-                    lc.linear_conv_state.data_as<float>(), target.buf_.attn_out.data_as<bf16>(),
-                    d_state.conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
-                    layer.geom.eps, layer.geom.scale, /*sigmoid_gate=*/true,
-                    /*commit_history=*/true, ckpt_state);
+                    lc.linear_conv_state.data_as<float>(), st.backend->buf_.attn_out.data_as<bf16>(),
+                    lc.linear_conv_head, nullptr, layer.geom.q_heads, layer.geom.v_heads,
+                    layer.geom.eps, layer.geom.scale, true, true, ckpt_state);
             }
-            lc.linear_conv_head = (d_state.conv_head + commit_len) % layer.geom.conv_rows;
+            lc.linear_conv_head = (lc.linear_conv_head + commit_len) % 3;
+            lc.device_state_dirty = true;
         } else {
             ::ops::run_linear_delta_prefill_gpu_batched(
-                ctx, layer.geom, d_weights, d_state,
-                lin_in, target.buf_.attn_out.data_as<bf16>(),
-                commit_len, /*verify_order=*/false, /*skip_state_out=*/false,
-                /*skip_conv_update=*/false, ckpt_state);
+                *st.ctx, layer.geom, d_weights, d_state,
+                lin_in, st.backend->buf_.attn_out.data_as<bf16>(),
+                commit_len, false, false, false, ckpt_state);
             lc.linear_conv_head = d_state.conv_head;
+            lc.device_state_dirty = d_state.device_state_dirty;
         }
-        lc.device_state_dirty = true;
         if (lc.linear_conv_head_dev != nullptr) {
             lc.linear_conv_head_device_authority = false;
             lc.linear_conv_head_device_synced = false;
@@ -1343,30 +1644,68 @@ bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& ctx,
         ++lin_idx;
     }
 
-    // Restore PLE conv ring rows >= commit_len while keeping rows < commit_len
-    if (session.ple_state_.conv_state.valid() && q4_ple_conv_ckpt_.valid()) {
-        const int actual_row_floats = static_cast<int>(
-            session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
-        restore_ple_conv_partial(ctx,
-                                 session.ple_state_.conv_state.data_as<float>(),
-                                 q4_ple_conv_ckpt_.data_as<float>(),
-                                 q4_saved_ple_head_, commit_len, actual_row_floats);
+    if (st.is_first_stage) {
+        if (session.ple_state_.conv_state.valid() && st.ple_conv_ckpt.valid()) {
+            const int actual_row_floats = static_cast<int>(
+                session.ple_state_.conv_state.numel() / Qwen4ExpPleState::CONV_STATE_LEN);
+            restore_ple_conv_partial(*st.ctx, session.ple_state_.conv_state.data_as<float>(),
+                                     st.ple_conv_ckpt.data_as<float>(), st.saved_ple_head,
+                                     commit_len, actual_row_floats);
+        }
+        session.ple_state_.conv_head = (st.saved_ple_head + commit_len) % Qwen4ExpPleState::CONV_STATE_LEN;
+        if (session.ple_state_.conv_head_dev.valid()) {
+            st.ctx->memcpy_h2d(session.ple_state_.conv_head_dev.data(), &session.ple_state_.conv_head,
+                               sizeof(session.ple_state_.conv_head));
+        }
+        session.ple_state_.prev_tokens = st.saved_ple_tokens;
+        std::array<int64_t, 256> ngrams{};
+        std::array<int, 2> prev{};
+        st.backend->ple_.compute_ngram_ids_pure(session.ple_state_, verify_tokens, commit_len, ngrams.data(), prev);
+        session.ple_state_.prev_tokens = prev;
     }
-    session.ple_state_.conv_head = (q4_saved_ple_head_ + commit_len) % Qwen4ExpPleState::CONV_STATE_LEN;
-    if (session.ple_state_.conv_head_dev.valid()) {
-        ctx.memcpy_h2d(session.ple_state_.conv_head_dev.data(), &session.ple_state_.conv_head,
-                       sizeof(session.ple_state_.conv_head));
-    }
-    session.ple_state_.prev_tokens = q4_saved_ple_tokens_;
-    std::array<int64_t, 256> ngrams{};
-    std::array<int, 2> prev{};
-    target.ple_.compute_ngram_ids_pure(session.ple_state_, verify_tokens, commit_len, ngrams.data(), prev);
-    session.ple_state_.prev_tokens = prev;
 
-    target.PublishGdnHostHeadsToDevice(ctx, session);
-    session.currentLength_ = q4_saved_len_ + commit_len;
+    st.backend->PublishGdnHostHeadsToDevice(*st.ctx, session);
+    session.currentLength_ = st.saved_len + commit_len;
     session.consecutive_no_miss_layers_ = 0;
+    st.rollback_ev = st.ctx->queue().ext_oneapi_submit_barrier();
+    st.last_step_sycl_rollback = true;
+    st.sycl_queue_idle = false;
     return false;
+}
+
+bool DFlash2Runtime::RestoreAndReplayQwen4ExpState(Context& /*ctx*/,
+                                                   Qwen4ExpBnb4Backend& head_target,
+                                                   Qwen4ExpBnb4Backend::Session& head_session,
+                                                   const int32_t* verify_tokens,
+                                                   int commit_len,
+                                                   int restore_idxk_tail_slots) {
+    const size_t n = q4_stages_.size();
+    if (n == 1) {
+        return RestoreAndReplayQwen4ExpStage(
+            *q4_stages_[0], head_session, verify_tokens, commit_len, restore_idxk_tail_slots);
+    }
+    std::vector<bool> ok(n, false);
+    for (size_t s = 1; s < n; ++s) {
+        auto& peer = head_target.pp_peers_[s - 1];
+        auto& peer_sess = Q4StageSession(head_session, s);
+        peer.worker->Submit([&, s]() {
+            ok[s] = RestoreAndReplayQwen4ExpStage(
+                *q4_stages_[s], peer_sess, verify_tokens, commit_len, restore_idxk_tail_slots);
+        });
+    }
+    std::exception_ptr first_err;
+    try {
+        ok[0] = RestoreAndReplayQwen4ExpStage(
+            *q4_stages_[0], head_session, verify_tokens, commit_len, restore_idxk_tail_slots);
+    } catch (...) {
+        first_err = std::current_exception();
+    }
+    for (size_t s = 1; s < n; ++s) {
+        std::exception_ptr err = head_target.pp_peers_[s - 1].worker->Wait();
+        if (!first_err && err) first_err = err;
+    }
+    if (first_err) std::rethrow_exception(first_err);
+    return ok.back();
 }
 
 int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
@@ -1380,21 +1719,35 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
     }
     WaitPendingQ4L0Rollback();
     WaitPendingQ4L0Capture();
+    for (auto& st : q4_stages_) st->sycl_queue_idle = false;
     state.Reset();
     q4_last_swap_pos_ = 0;
     const auto& cfg = draft_.Config();
+    Context& dctx = ctx_ ? *ctx_ : ctx;
 
     struct CaptureGuard {
-        Qwen4ExpBnb4Backend& b;
-        ~CaptureGuard() { b.dflash2_capture_ = {}; }
-    } guard{target};
+        std::vector<std::unique_ptr<Q4StageState>>& stages;
+        ~CaptureGuard() {
+            for (auto& st : stages) {
+                st->backend->dflash2_capture_ = {};
+                st->stage_aux_tmp = Tensor{};
+            }
+        }
+    } guard{q4_stages_};
 
     Tensor* last_logits = nullptr;
     const int total = static_cast<int>(prompt_tokens.size());
-    // Align with Qwen4ExpBnb4Backend default prefill chunk (8192 via AILA_Q35_PREFILL_CHUNK).
-    const int prefill_chunk_cap = std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192));
+    const bool has_sw_cap = (cfg.sliding_window > 0 && state.kv_capacity > 0);
+    // Only the final `state.kv_capacity` prompt tokens survive in the draft sliding-window KV ring.
+    // On PP, passing the full prompt in one Forward() call lets ForwardPrefillPipelined stream all
+    // 4K micro-chunks back-to-back with zero inter-chunk pipeline bubbles and only capture taps on
+    // the surviving tail window.
+    const int global_cap_start = has_sw_cap ? std::max(0, total - state.kv_capacity) : 0;
+    const int prefill_chunk_cap = (target.is_pipeline_head() && has_sw_cap)
+        ? total
+        : std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192));
     const int max_needed_chunk = std::min(total, prefill_chunk_cap);
-    const int max_capture_rows = (cfg.sliding_window > 0 && state.kv_capacity > 0)
+    const int max_capture_rows = has_sw_cap
         ? std::min(max_needed_chunk, state.kv_capacity)
         : max_needed_chunk;
     Tensor prefill_ids_tmp;
@@ -1407,39 +1760,65 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
         ids_dev_ptr = prefill_ids_tmp.data_as<int32_t>();
     }
     if (max_capture_rows > kPrefillChunkCap) {
-        prefill_aux_tmp = Tensor::allocate(ctx, {max_capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        prefill_aux_tmp = Tensor::allocate(dctx, {max_capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         aux_dev_ptr = prefill_aux_tmp.data_as<bf16>();
         aux_cap_rows = max_capture_rows;
+        for (size_t s = 0; s + 1 < q4_stages_.size(); ++s) {
+            auto& st = *q4_stages_[s];
+            if (!st.stage_tap_layer_indices.empty()) {
+                const int nt = static_cast<int>(st.stage_tap_layer_indices.size());
+                st.stage_aux_tmp = Tensor::allocate(*st.ctx, {max_capture_rows, nt * cfg.hidden_size}, aila::DType::bf16);
+            }
+        }
     }
 
     for (int off = 0; off < total; off += prefill_chunk_cap) {
         const int chunk = std::min(prefill_chunk_cap, total - off);
         const int start_pos = session.CurrentLength();
         const int remaining_after = total - (off + chunk);
-        const int capture_rows = (cfg.sliding_window > 0 && state.kv_capacity > 0)
-            ? std::min(chunk, state.kv_capacity)
-            : chunk;
-        const int capture_off = chunk - capture_rows;
+        const int chunk_end = off + chunk;
+        const int cap_abs_begin = std::max(off, global_cap_start);
+        const int capture_rows = (cap_abs_begin < chunk_end) ? (chunk_end - cap_abs_begin) : 0;
+        const int capture_off = cap_abs_begin - off;
         ctx.memcpy_h2d(ids_dev_ptr, prompt_tokens.data() + off,
                        static_cast<size_t>(chunk) * sizeof(int32_t));
-        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = aux_dev_ptr;
-        target.dflash2_capture_.aux_max_rows = aux_cap_rows;
-        target.dflash2_capture_.aux_row_offset = capture_off;
-        target.dflash2_capture_.linear_inputs_dev = nullptr;
-        target.dflash2_capture_.linear_inputs_stride = 0;
+        for (size_t s = 0; s < q4_stages_.size(); ++s) {
+            auto& st = *q4_stages_[s];
+            if (capture_rows <= 0) {
+                st.backend->dflash2_capture_ = {};
+            } else if (st.is_last_stage) {
+                st.backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+                st.backend->dflash2_capture_.aux_hidden_concat_dev = aux_dev_ptr;
+                st.backend->dflash2_capture_.aux_max_rows = aux_cap_rows;
+                st.backend->dflash2_capture_.aux_row_offset = capture_off;
+            } else if (!st.stage_tap_layer_indices.empty()) {
+                bf16* st_aux = st.stage_aux_tmp.valid() ? st.stage_aux_tmp.data_as<bf16>()
+                                                        : st.stage_aux_buf.data_as<bf16>();
+                st.backend->dflash2_capture_.capture_layer_indices = &st.stage_tap_layer_indices;
+                st.backend->dflash2_capture_.aux_hidden_concat_dev = st_aux;
+                st.backend->dflash2_capture_.aux_max_rows = aux_cap_rows;
+                st.backend->dflash2_capture_.aux_row_offset = capture_off;
+            } else {
+                st.backend->dflash2_capture_ = {};
+            }
+            st.backend->dflash2_capture_.linear_inputs_dev = nullptr;
+            st.backend->dflash2_capture_.linear_inputs_stride = 0;
+        }
 
         ForwardOptions opts{SnapshotPolicy::None, remaining_after == 0};
         opts.prefill_remaining = remaining_after;
         opts.host_token_ids = prompt_tokens.data() + off;
+        opts.keep_logits_on_tail_stage = target.is_pipeline_head();
         last_logits = &target.Forward(ctx, session, ids_dev_ptr, chunk, opts);
 
-        const auto tc0 = Clock::now();
-        draft_.AppendTargetContext(ctx, state, aux_dev_ptr, start_pos + capture_off, capture_rows);
-        stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
+        if (capture_rows > 0) {
+            const auto tc0 = Clock::now();
+            MergePeerAuxTapsToTail(target, aux_dev_ptr, capture_rows, /*use_l0_decode_path=*/false);
+            draft_.AppendTargetContext(dctx, state, aux_dev_ptr, start_pos + capture_off, capture_rows);
+            stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
+        }
     }
     if (prefill_aux_tmp.valid()) {
-        // Ensure async AppendTargetContext finishes reading transient prefill_aux_tmp before freeing!
         draft_.WaitPendingContextSync();
     }
 
@@ -1447,20 +1826,20 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
         ? sampling->banned_tokens : nullptr;
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+        ::ops::mask_banned_logits_bf16(dctx, *last_logits, 1, V, *banned);
     }
     if (sampling && sampling->do_sample && sampling->rng) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         const float u0 = uniform(*sampling->rng);
         aurex::sample_topk_topp_bf16(
-            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            dctx.aurex(), last_logits->data_as<bf16>(), V,
             sampling->inv_temperature, eff_k, sampling->top_p, u0,
             sample_ids_host_).wait_and_throw();
         return sample_ids_host_[0];
     }
     std::vector<int32_t> first_tok;
-    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
+    GreedyRows(dctx, last_logits->data_as<bf16>(), 1, V, first_tok);
     return first_tok[0];
 }
 
@@ -1485,17 +1864,12 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     const int V = cfg.vocab_size;
     const int start_pos = session.CurrentLength();
 
-    // 0. Kick off async Copy Engine GDN/PLE checkpoint capture BEFORE Drafter so it overlaps 100%!
+    Context& dctx = ctx_ ? *ctx_ : ctx;
+    Qwen4ExpBnb4Backend& dtarget = q4_draft_target_ ? *q4_draft_target_ : target;
+    const auto& emb_host = dtarget.embed_host_.valid() ? dtarget.embed_host_ : target.embed_host_;
+
+    // 0. Kick off async Copy Engine GDN/PLE checkpoint capture across all stages BEFORE Drafter!
     const auto t0 = Clock::now();
-    if (q4_last_step_sycl_rollback_) {
-        if (q4_rollback_ev_ != sycl::event{}) {
-            q4_rollback_ev_.wait_and_throw();
-            q4_rollback_ev_ = sycl::event{};
-        } else {
-            ctx.synchronize();
-        }
-        q4_last_step_sycl_rollback_ = false;
-    }
     const bool pre_captured_chunk0 = (!session.ple_state_.conv_head_dev.valid() && !session.graph_gdn_state_enabled_);
     if (pre_captured_chunk0) {
         CaptureQwen4ExpState(ctx, target, session, /*sycl_already_idle=*/true);
@@ -1506,7 +1880,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         ? sampling->banned_tokens : nullptr;
     const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
 
-    // 1-4. Try Monolithic Level Zero Fused Draft + LM Head + TopK + Selector fast path!
+    // 1-4. Try Monolithic Level Zero Fused Draft + LM Head + TopK + Selector fast path on Tail GPU!
     std::vector<int32_t> proposals;
     std::vector<float> draft_margins;
     DFlash2DraftDist draft_dist{};
@@ -1515,31 +1889,31 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
 
     {
         DFlash2LmHeadL0Desc lm_desc{};
-        if (target.lmHeadNf4Enabled_) {
+        if (dtarget.lmHeadNf4Enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
-            lm_desc.weight_ptr = target.lm_head_nf4_weight_.data();
-            lm_desc.scale_ptr = target.lm_head_nf4_absmax_.data();
-            lm_desc.scale_is_bf16 = (target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.weight_ptr = dtarget.lm_head_nf4_weight_.data();
+            lm_desc.scale_ptr = dtarget.lm_head_nf4_absmax_.data();
+            lm_desc.scale_is_bf16 = (dtarget.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
             lm_desc.group_size = 64;
-        } else if (target.lmHeadQ8Enabled_) {
+        } else if (dtarget.lmHeadQ8Enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
-            lm_desc.weight_ptr = target.lm_head_q8_weight_.data();
-            lm_desc.scale_ptr = target.lm_head_q8_scale_.data();
-            lm_desc.weight_is_u8 = (target.lm_head_q8_weight_.dtype() == aila::DType::u8);
-            lm_desc.scale_is_bf16 = (target.lm_head_q8_scale_.dtype() == aila::DType::bf16);
+            lm_desc.weight_ptr = dtarget.lm_head_q8_weight_.data();
+            lm_desc.scale_ptr = dtarget.lm_head_q8_scale_.data();
+            lm_desc.weight_is_u8 = (dtarget.lm_head_q8_weight_.dtype() == aila::DType::u8);
+            lm_desc.scale_is_bf16 = (dtarget.lm_head_q8_scale_.dtype() == aila::DType::bf16);
             lm_desc.group_size = 64;
         }
 
-        const bool has_host_anchor = (q4_mask_embeds_cached_ && target.embed_host_.valid() &&
-                                      anchor_token >= 0 && anchor_token < target.embed_host_.shape[0]);
+        const bool has_host_anchor = (q4_mask_embeds_cached_ && emb_host.valid() &&
+                                      anchor_token >= 0 && anchor_token < emb_host.shape[0]);
         if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
             const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
             const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
-                target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+                emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes);
             const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
             t1 = Clock::now();
             used_l0_draft = draft_.TryRunDraftAndSelectL0(
-                ctx, state, anchor_host_src, mask_dev, nullptr,
+                dctx, state, anchor_host_src, mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
                 proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr);
             if (used_l0_draft) {
@@ -1551,15 +1925,15 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     }
 
     if (!used_l0_draft) {
-        // Fallback: eager SYCL Draft + LM Head + Selector
+        // Fallback: eager SYCL Draft + LM Head + Selector on Tail GPU
         bf16* draft_input_embeds = nullptr;
-        if (q4_mask_embeds_cached_ && target.embed_host_.valid() && q4_anchor_embed_host_ &&
-            anchor_token >= 0 && anchor_token < target.embed_host_.shape[0]) {
+        if (q4_mask_embeds_cached_ && emb_host.valid() && q4_anchor_embed_host_ &&
+            anchor_token >= 0 && anchor_token < emb_host.shape[0]) {
             const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
             std::memcpy(q4_anchor_embed_host_,
-                        target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                        emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes,
                         row_bytes);
-            (void)ctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
+            (void)dctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
             draft_input_embeds = block_embeds_dev_.data_as<bf16>();
         } else {
             std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
@@ -1571,19 +1945,26 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                 target.embed_h2d_event_.wait_and_throw();
                 target.embed_h2d_event_ = sycl::event{};
             }
-            draft_input_embeds = target.buf_.x.data_as<bf16>();
+            if (target.is_pipeline_head() && target.pp_transport_) {
+                target.pp_transport_->CopyDeviceToDevice(
+                    ctx, target.buf_.x.data(), dctx, block_embeds_dev_.data(),
+                    static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
+                draft_input_embeds = block_embeds_dev_.data_as<bf16>();
+            } else {
+                draft_input_embeds = target.buf_.x.data_as<bf16>();
+            }
         }
         t1 = Clock::now();
 
-        Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, draft_input_embeds, start_pos);
+        Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, draft_input_embeds, start_pos);
         t2 = Clock::now();
 
         bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
-        Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-        (void)target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
+        Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+        (void)dtarget.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
         t3 = Clock::now();
 
-        draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+        draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
                                       anchor_token, proposals, sel_sampling,
                                       do_sample ? &draft_dist : nullptr, &draft_margins);
         t4 = Clock::now();
@@ -1613,28 +1994,36 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     double step_ctx_ms = 0.0;
 
     struct DeferSwapGuard {
-        Qwen4ExpBnb4Backend& backend;
+        std::vector<std::unique_ptr<Q4StageState>>& stages;
         Qwen4ExpBnb4Backend::Session& session;
-        Context& ctx;
         int& last_swap_pos;
-        DeferSwapGuard(Qwen4ExpBnb4Backend& b, Qwen4ExpBnb4Backend::Session& s, Context& c, int& last_pos)
-            : backend(b), session(s), ctx(c), last_swap_pos(last_pos) {
-            backend.defer_adaptive_swap_to_caller_ = true;
+        DeferSwapGuard(std::vector<std::unique_ptr<Q4StageState>>& st_vec,
+                       Qwen4ExpBnb4Backend::Session& s, int& last_pos)
+            : stages(st_vec), session(s), last_swap_pos(last_pos) {
+            for (auto& st : stages) st->backend->defer_adaptive_swap_to_caller_ = true;
         }
         ~DeferSwapGuard() {
-            backend.defer_adaptive_swap_to_caller_ = false;
-            if (backend.pending_adaptive_swap_) {
+            bool any_pending = false;
+            for (auto& st : stages) {
+                st->backend->defer_adaptive_swap_to_caller_ = false;
+                if (st->backend->pending_adaptive_swap_) any_pending = true;
+            }
+            if (any_pending) {
                 static const int s_swap_interval = aila::env::read_int_raw("AILA_DFLASH2_SWAP_INTERVAL", 32);
                 const int cur_pos = session.CurrentLength();
-                if (s_swap_interval > 0 && (cur_pos < last_swap_pos || (cur_pos - last_swap_pos) >= s_swap_interval)) {
-                    last_swap_pos = cur_pos;
-                    try { backend.RunPendingAdaptiveSwap(ctx); } catch (...) {}
-                } else {
-                    backend.pending_adaptive_swap_ = false;
+                const bool do_swap = (s_swap_interval > 0 && (cur_pos < last_swap_pos || (cur_pos - last_swap_pos) >= s_swap_interval));
+                if (do_swap) last_swap_pos = cur_pos;
+                for (auto& st : stages) {
+                    if (!st->backend->pending_adaptive_swap_) continue;
+                    if (do_swap) {
+                        try { st->backend->RunPendingAdaptiveSwap(*st->ctx); } catch (...) {}
+                    } else {
+                        st->backend->pending_adaptive_swap_ = false;
+                    }
                 }
             }
         }
-    } deferSwapGuard(target, session, ctx, q4_last_swap_pos_);
+    } deferSwapGuard(q4_stages_, session, q4_last_swap_pos_);
 
     bool finished = false;
     constexpr int kVerifyChunk = 4;
@@ -1653,11 +2042,17 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     static const float s_sample_c2_q01 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q01", 0.30f);
     static const float s_sample_c3_q012 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK3_Q012", 0.25f);
     static const bool s_log_margins = aila::env::read_flag("AILA_DFLASH2_LOG_MARGINS", false);
-    // Under low GPU expert residency (<55%), extra verify rows trigger proportionally more
-    // cold CPU expert GEMVs; tighten chunk=2/3 promotion thresholds unless user overrides via env.
+    // Sum GPU expert cache slots across all PP stages so multi-GPU 100% residency
+    // is never misclassified as low_residency.
     const int total_experts = target.cfg_.num_hidden_layers * target.cfg_.num_experts;
-    const float gpu_residency = (total_experts > 0 && target.adaptive_cache_.IsAllocated())
-        ? (static_cast<float>(target.adaptive_cache_.NumGpuSlots()) / static_cast<float>(total_experts))
+    int total_gpu_slots = 0;
+    for (const auto& st : q4_stages_) {
+        if (st->backend->adaptive_cache_.IsAllocated()) {
+            total_gpu_slots += st->backend->adaptive_cache_.NumGpuSlots();
+        }
+    }
+    const float gpu_residency = (total_experts > 0 && total_gpu_slots > 0)
+        ? (static_cast<float>(total_gpu_slots) / static_cast<float>(total_experts))
         : 1.0f;
     const bool low_residency = (gpu_residency < 0.55f);
     const float eff_c2_m0 = (!s_has_c2_m0 && low_residency) ? 2.8f : s_chunk2_m0;
@@ -1728,36 +2123,57 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         Tensor* verify_logits = nullptr;
         {
             struct CaptureGuard {
-                Qwen4ExpBnb4Backend& b;
+                std::vector<std::unique_ptr<Q4StageState>>& stages;
                 ~CaptureGuard() {
-                    b.dflash2_capture_ = {};
-                    b.mtp_sycl_idle_for_l0_ = false;
+                    for (auto& st : stages) {
+                        st->backend->dflash2_capture_ = {};
+                        st->backend->mtp_sycl_idle_for_l0_ = false;
+                    }
                 }
-            } guard{target};
+            } guard{q4_stages_};
 
-            target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-            target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
-            target.dflash2_capture_.aux_max_rows = B;
-            target.dflash2_capture_.linear_inputs_dev = q4_linear_inputs_dev_.data_as<bf16>();
-            target.dflash2_capture_.linear_inputs_stride = B;
-            target.mtp_sycl_idle_for_l0_ = (off == 0 && used_l0_draft && pre_captured_chunk0 && target.embed_host_.valid());
+            for (size_t si = 0; si < q4_stages_.size(); ++si) {
+                auto& st = *q4_stages_[si];
+                if (st.is_last_stage) {
+                    st.backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+                    st.backend->dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+                    st.backend->dflash2_capture_.aux_max_rows = B;
+                } else if (!st.stage_tap_layer_indices.empty()) {
+                    st.backend->dflash2_capture_.capture_layer_indices = &st.stage_tap_layer_indices;
+                    st.backend->dflash2_capture_.aux_hidden_concat_dev = st.stage_aux_buf.data_as<bf16>();
+                    st.backend->dflash2_capture_.aux_max_rows = B;
+                } else {
+                    st.backend->dflash2_capture_ = {};
+                }
+                st.backend->dflash2_capture_.aux_row_offset = 0;
+                st.backend->dflash2_capture_.linear_inputs_dev = st.linear_inputs_dev.data_as<bf16>();
+                st.backend->dflash2_capture_.linear_inputs_stride = B;
+                const bool stage_idle = st.is_last_stage
+                    ? (off == 0 && used_l0_draft && pre_captured_chunk0 && target.embed_host_.valid())
+                    : (st.sycl_queue_idle && target.embed_host_.valid());
+                st.backend->mtp_sycl_idle_for_l0_ = stage_idle;
+            }
 
             ForwardOptions opts{SnapshotPolicy::None, true};
             opts.decode_verification = true;
             opts.host_token_ids = verify_ids_host.data() + off;
+            opts.keep_logits_on_tail_stage = target.is_pipeline_head();
             verify_logits = &target.ForwardImpl(ctx, session, block_ids_dev_.data_as<int>(), chunk,
                                                 /*lastTokenOnly=*/false, opts);
+        }
+        for (size_t si = 0; si + 1 < q4_stages_.size(); ++si) {
+            q4_stages_[si]->sycl_queue_idle = q4_stages_[si]->backend->last_forward_was_l0_;
         }
 
         int chunk_commit = 0;
         if (banned) {
-            ::ops::mask_banned_logits_bf16(ctx, *verify_logits, chunk, V, *banned);
+            ::ops::mask_banned_logits_bf16(dctx, *verify_logits, chunk, V, *banned);
         }
         if (do_sample) {
             std::array<float, kVerifyChunk> u_target{};
             for (int r = 0; r < chunk; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
             aurex::sample_topk_topp_rows_bf16(
-                ctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
+                dctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
                 sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
                 sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
             const auto tv1 = Clock::now();
@@ -1839,7 +2255,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         } else {
             chunk_top1.resize(static_cast<size_t>(chunk));
             if (banned || !target.ConsumeLastL0ArgmaxRows(chunk, chunk_top1.data())) {
-                GreedyRows(ctx, verify_logits->data_as<bf16>(), chunk, V, chunk_top1);
+                GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, chunk_top1);
             }
             const auto tv1 = Clock::now();
             step_verify_ms += elapsed_ms(tv0, tv1);
@@ -1873,39 +2289,47 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         }
         res.commit_len += chunk_commit;
 
-        const bool used_l0_verify = target.last_forward_was_l0_;
+        const bool used_l0_verify = dtarget.last_forward_was_l0_;
         const int idx_ratio = target.cfg_.indexer_compress_ratio > 0 ? target.cfg_.indexer_compress_ratio : 4;
         const int r0 = chunk_start_pos % idx_ratio;
         int restore_idxk_slots = 0;
         if (used_l0_verify && chunk_commit < chunk && r0 > 0 &&
             (r0 + chunk > idx_ratio) && (r0 + chunk_commit < idx_ratio)) {
-            for (size_t l = 0; l < target.layers_.size(); ++l) {
-                if (!target.layers_[l].is_linear && session.layerCaches_[l].indexer_k_tail_only) {
-                    restore_idxk_slots = r0;
-                    break;
+            for (size_t si = 0; si < q4_stages_.size() && restore_idxk_slots == 0; ++si) {
+                auto& st = *q4_stages_[si];
+                auto& st_sess = Q4StageSession(session, si);
+                for (int l = st.layer_begin; l < st.layer_end; ++l) {
+                    if (!st.backend->layers_[static_cast<size_t>(l)].is_linear &&
+                        st_sess.layerCaches_[static_cast<size_t>(l)].indexer_k_tail_only) {
+                        restore_idxk_slots = r0;
+                        break;
+                    }
                 }
             }
         }
         const auto tr0 = Clock::now();
         if (chunk_commit < chunk) {
-            const bool used_l0_rb = RestoreAndReplayQwen4ExpState(
+            (void)RestoreAndReplayQwen4ExpState(
                 ctx, target, session, verify_ids_host.data() + off, chunk_commit, restore_idxk_slots);
-            if (!used_l0_rb) {
-                q4_rollback_ev_ = ctx.queue().ext_oneapi_submit_barrier();
-                q4_last_step_sycl_rollback_ = true;
-            }
         }
-        if (!used_l0_verify) {
-            target.CommitStreamedIndexerTail(ctx, session, chunk_start_pos, chunk_start_pos + chunk_commit);
+        for (size_t si = 0; si < q4_stages_.size(); ++si) {
+            auto& st = *q4_stages_[si];
+            if (!st.backend->last_forward_was_l0_) {
+                auto& st_sess = Q4StageSession(session, si);
+                st.backend->CommitStreamedIndexerTail(*st.ctx, st_sess, chunk_start_pos, chunk_start_pos + chunk_commit);
+                st.sycl_queue_idle = false;
+            }
         }
         const auto tr1 = Clock::now();
         step_rollback_ms += elapsed_ms(tr0, tr1);
 
         if (chunk_commit > 0) {
             const auto tc0 = Clock::now();
-            if (!draft_.TryAppendTargetContextL0(ctx, state, aux_capture_buf_.data_as<bf16>(),
+            MergePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), chunk_commit,
+                                   /*use_l0_decode_path=*/used_l0_verify);
+            if (!draft_.TryAppendTargetContextL0(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                                  chunk_start_pos, chunk_commit)) {
-                draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
+                draft_.AppendTargetContext(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                            chunk_start_pos, chunk_commit);
             }
             const auto tc1 = Clock::now();
@@ -1958,27 +2382,30 @@ void DFlash2Runtime::SyncPendingL0() {
 
 void DFlash2Runtime::SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state) {
     SyncPendingL0();
-    draft_.SaveSnapshot(ctx, state);
+    draft_.SaveSnapshot(ctx_ ? *ctx_ : ctx, state);
 }
 
 bool DFlash2Runtime::RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid) {
     SyncPendingL0();
-    return draft_.RestoreSnapshot(ctx, state, target_len, was_valid);
+    for (auto& st : q4_stages_) st->sycl_queue_idle = false;
+    return draft_.RestoreSnapshot(ctx_ ? *ctx_ : ctx, state, target_len, was_valid);
 }
 
 void DFlash2Runtime::SuspendState(Context& ctx, DFlash2DraftModel::State& state) {
     SyncPendingL0();
-    draft_.SuspendState(ctx, state);
+    draft_.SuspendState(ctx_ ? *ctx_ : ctx, state);
 }
 
 void DFlash2Runtime::ResumeState(Context& ctx, DFlash2DraftModel::State& state) {
     SyncPendingL0();
-    draft_.ResumeState(ctx, state);
+    draft_.ResumeState(ctx_ ? *ctx_ : ctx, state);
 }
 
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
     SyncPendingL0();
+    for (auto& st : q4_stages_) st->sycl_queue_idle = false;
+    Context& dctx = ctx_ ? *ctx_ : ctx;
     const auto& cfg = draft_.Config();
     const int sw_cap = (cfg.sliding_window > 0) ? (cfg.sliding_window + cfg.block_size) : count;
     const int capture_rows = std::min(count, sw_cap);
@@ -1986,7 +2413,7 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, 
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
     if (capture_rows > cap) {
-        aux_capture_tmp_ = Tensor::allocate(ctx, {capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        aux_capture_tmp_ = Tensor::allocate(dctx, {capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
         cap = capture_rows;
     } else {
@@ -1994,16 +2421,38 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, 
     }
     aux_capture_active_rows_ = count;
     aux_capture_row_offset_ = capture_off;
-    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-    target.dflash2_capture_.aux_hidden_concat_dev = dst;
-    target.dflash2_capture_.aux_max_rows = cap;
-    target.dflash2_capture_.aux_row_offset = capture_off;
-    target.dflash2_capture_.linear_inputs_dev = nullptr;
-    target.dflash2_capture_.linear_inputs_stride = 0;
+    for (auto& st : q4_stages_) {
+        if (st->is_last_stage) {
+            st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = dst;
+            st->backend->dflash2_capture_.aux_max_rows = cap;
+            st->backend->dflash2_capture_.aux_row_offset = capture_off;
+        } else if (!st->stage_tap_layer_indices.empty()) {
+            const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+            bf16* st_dst = st->stage_aux_buf.data_as<bf16>();
+            if (capture_rows > st->stage_aux_buf.shape(0)) {
+                st->stage_aux_tmp = Tensor::allocate(*st->ctx, {capture_rows, nt * cfg.hidden_size}, aila::DType::bf16);
+                st_dst = st->stage_aux_tmp.data_as<bf16>();
+            } else {
+                st->stage_aux_tmp = Tensor{};
+            }
+            st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = st_dst;
+            st->backend->dflash2_capture_.aux_max_rows = cap;
+            st->backend->dflash2_capture_.aux_row_offset = capture_off;
+        } else {
+            st->backend->dflash2_capture_ = {};
+        }
+        st->backend->dflash2_capture_.linear_inputs_dev = nullptr;
+        st->backend->dflash2_capture_.linear_inputs_stride = 0;
+    }
 }
 
 void DFlash2Runtime::EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept {
     target.dflash2_capture_ = {};
+    for (auto& st : q4_stages_) {
+        st->backend->dflash2_capture_ = {};
+    }
 }
 
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count) {
@@ -2034,17 +2483,24 @@ void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
 void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state,
                                       int start_pos, int count) {
     if (!IsReady() || count <= 0 || aux_capture_active_rows_ < count) return;
-    const bf16* src = aux_capture_tmp_.valid() ? aux_capture_tmp_.data_as<bf16>()
-                                               : aux_capture_buf_.data_as<bf16>();
+    Context& dctx = ctx_ ? *ctx_ : ctx;
+    bf16* src = aux_capture_tmp_.valid() ? aux_capture_tmp_.data_as<bf16>()
+                                         : aux_capture_buf_.data_as<bf16>();
     const auto tc0 = Clock::now();
     const int cap_off = std::clamp(aux_capture_row_offset_, 0, count);
     const int cap_rows = count - cap_off;
     if (cap_rows > 0) {
-        draft_.AppendTargetContext(ctx, state, src, start_pos + cap_off, cap_rows);
+        if (q4_head_target_ && q4_stages_.size() > 1) {
+            MergePeerAuxTapsToTail(*q4_head_target_, src, cap_rows, /*use_l0_decode_path=*/false);
+        }
+        draft_.AppendTargetContext(dctx, state, src, start_pos + cap_off, cap_rows);
     }
     if (aux_capture_tmp_.valid()) {
         draft_.WaitPendingContextSync();
         aux_capture_tmp_ = Tensor{};
+    }
+    for (auto& st : q4_stages_) {
+        st->stage_aux_tmp = Tensor{};
     }
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     aux_capture_active_rows_ = 0;

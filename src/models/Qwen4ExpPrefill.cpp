@@ -142,7 +142,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             component_end(0,component_start);
             if (dflash2_capture_.linear_inputs_dev && count <= dflash2_capture_.linear_inputs_stride && !interior) {
                 int lin_idx = 0;
-                for (int k = 0; k < L; ++k) {
+                for (int k = stage_layer_begin(); k < L; ++k) {
                     if (layers_[k].is_linear) ++lin_idx;
                 }
                 bf16* dst = dflash2_capture_.linear_inputs_dev +
@@ -162,7 +162,7 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             const int initial_conv_head = layer.geom.conv_rows > 0 ? d_state.conv_head % layer.geom.conv_rows : 0;
             const int save_linear_rows = std::max(1, count - 1);
             bf16* save_linear_row0 = (verification_linear_inputs_for_test_ && allowQ8 && count <= 4 && !interior)
-                ? (verification_linear_inputs_for_test_ + size_t(L) * 4 * linear_all_dim_) : nullptr;
+                ? (verification_linear_inputs_for_test_ + size_t(L - stage_layer_begin()) * 4 * linear_all_dim_) : nullptr;
             if (save_linear_row0 && (!defer_verify_history || count < 2 || count > 4)) {
                 ctx.queue().memcpy(save_linear_row0, buf_.linear_all.data(),
                     size_t(count) * linear_all_dim_ * sizeof(bf16));

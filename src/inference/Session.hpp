@@ -138,6 +138,14 @@ public:
     }
     virtual std::vector<ExecutionResult> ForwardDecodeBatch(
         const std::vector<BackendDecodeInput>& rows);
+    virtual bool SupportsPipelinePingPong() const noexcept { return false; }
+    virtual void ExecutePipelinePingPongStep(
+        const std::vector<BackendDecodeInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<BackendDecodeInput>& tailRows, uint32_t tailSlot,
+        std::vector<ExecutionResult>& tailResults) {
+        (void)stage0Rows; (void)stage0Slot; (void)tailRows; (void)tailSlot; (void)tailResults;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP ping-pong");
+    }
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
     virtual void OnLeaseAcquired() noexcept {}
@@ -172,6 +180,7 @@ public:
     const void* DecodeBatchKey() const noexcept { return backend->DecodeBatchKey(); }
     bool Busy() const noexcept { return busy.load(); }
     bool SupportsDecodeWindow() const noexcept { return backend->SupportsDecodeWindow(); }
+    bool SupportsPipelinePingPong() const noexcept { return backend->SupportsPipelinePingPong(); }
     int MaxDecodeWindowWidth() const noexcept { return backend->MaxDecodeWindowWidth(); }
 
     void Reset();
@@ -201,6 +210,9 @@ private:
                             const int* nextTokens = nullptr, int nextCount = 0);
     static std::vector<ExecutionResult> ExecuteDecodeBatch(
         const std::vector<SessionDecodeInput>& rows);
+    static std::vector<ExecutionResult> ExecutePipelinePingPongStep(
+        const std::vector<SessionDecodeInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<SessionDecodeInput>& tailRows, uint32_t tailSlot);
 
     std::unique_ptr<SessionBackend> backend;
     const int capacity;

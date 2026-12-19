@@ -122,6 +122,22 @@ public:
     // True when a decode-batch row can be fed pendingToken: a token is pending
     // and no unpublished decode-window bonus tokens (DFlash2/MTP) are held.
     bool DecodeBatchReady() const noexcept { return decodeBatchReady.load(std::memory_order_acquire); }
+    bool SupportsPipelinePingPong() const noexcept { return session->SupportsPipelinePingPong(); }
+    struct PingPongBatchState {
+        std::vector<std::shared_ptr<RequestState>> requests;
+        std::vector<size_t> activeRowIndices;
+        std::vector<int> tokenIds;
+        std::vector<bool> closeExceedsRemaining;
+        std::vector<bool> suppressToolEos;
+        std::vector<bool> wantSample;
+        std::vector<StepResult> preSteps;
+    };
+    static std::vector<StepResult> StepPipelinePingPongBeat(
+        const std::vector<std::shared_ptr<RequestState>>& stage0Requests,
+        uint32_t stage0Slot,
+        PingPongBatchState& outStage0State,
+        PingPongBatchState* inflightTailState,
+        uint32_t tailSlot);
     RequestSnapshot Snapshot() const;
     RequestProgress Progress() const;
 

@@ -310,6 +310,93 @@ std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
     return results;
 }
 
+std::vector<ExecutionResult> SessionState::ExecutePipelinePingPongStep(
+    const std::vector<SessionDecodeInput>& stage0Rows, uint32_t stage0Slot,
+    const std::vector<SessionDecodeInput>& tailRows, uint32_t tailSlot) {
+    if (stage0Rows.empty() && tailRows.empty()) {
+        return {};
+    }
+    if (stage0Rows.size() > MaxDecodeBatchSize || tailRows.size() > MaxDecodeBatchSize) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong micro-batch exceeds MaxDecodeBatchSize");
+    }
+    std::vector<SessionState*> ordered;
+    ordered.reserve(stage0Rows.size() + tailRows.size());
+    for (const auto& row : stage0Rows) {
+        if (!row.session) throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 session must not be null");
+        ordered.push_back(row.session);
+    }
+    for (const auto& row : tailRows) {
+        if (!row.session) throw Error(ErrorCode::InvalidArgument, "PP ping-pong tail session must not be null");
+        ordered.push_back(row.session);
+    }
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong requires disjoint stage0 and tail sessions");
+    }
+    SessionState* anchor = !stage0Rows.empty() ? stage0Rows.front().session : tailRows.front().session;
+    const void* key = anchor->DecodeBatchKey();
+    if (!key || !anchor->SupportsPipelinePingPong()) {
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP ping-pong");
+    }
+    for (auto* s : ordered) {
+        if (s->DecodeBatchKey() != key) {
+            throw Error(ErrorCode::InvalidArgument, "PP ping-pong sessions must share the same loaded model");
+        }
+    }
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    std::vector<int> stage0Positions;
+    std::vector<BackendDecodeInput> stage0Inputs;
+    stage0Positions.reserve(stage0Rows.size());
+    stage0Inputs.reserve(stage0Rows.size());
+    for (const auto& row : stage0Rows) {
+        auto& session = *row.session;
+        if (row.tokenId < 0 || row.tokenId >= session.vocabSize) {
+            throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 token ID out of range");
+        }
+        const int position = CheckedContextLength(*session.backend, session.capacity);
+        if (position == session.capacity) {
+            throw Error(ErrorCode::ContextOverflow, "PP ping-pong stage0 token exceeds context capacity");
+        }
+        stage0Positions.push_back(position);
+        stage0Inputs.push_back({session.backend.get(), row.tokenId, row.sampling, row.captureLogits});
+    }
+
+    std::vector<BackendDecodeInput> tailInputs;
+    tailInputs.reserve(tailRows.size());
+    for (const auto& row : tailRows) {
+        auto& session = *row.session;
+        tailInputs.push_back({session.backend.get(), row.tokenId, row.sampling, row.captureLogits});
+    }
+
+    std::vector<ExecutionResult> tailResults;
+    anchor->backend->ExecutePipelinePingPongStep(
+        stage0Inputs, stage0Slot, tailInputs, tailSlot, tailResults);
+
+    for (size_t i = 0; i < stage0Rows.size(); ++i) {
+        const auto& session = *stage0Rows[i].session;
+        if (CheckedContextLength(*session.backend, session.capacity) != stage0Positions[i] + 1) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong stage0 did not advance session length by 1");
+        }
+    }
+    if (tailResults.size() != tailRows.size()) {
+        throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail returned invalid result count");
+    }
+    for (size_t i = 0; i < tailRows.size(); ++i) {
+        const auto& session = *tailRows[i].session;
+        if (tailRows[i].sampling && (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= session.vocabSize)) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail sampled invalid token ID");
+        }
+        if (tailRows[i].captureLogits && tailResults[i].logits.size() != static_cast<size_t>(session.vocabSize)) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail returned invalid logits size");
+        }
+    }
+    return tailResults;
+}
+
 std::vector<std::vector<float>> SessionState::ForwardDecodeBatchLogits(
     const std::vector<std::shared_ptr<SessionState>>& sessions,
     const std::vector<int>& tokenIds) {

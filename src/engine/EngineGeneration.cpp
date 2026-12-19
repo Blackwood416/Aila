@@ -142,16 +142,32 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                                      token_ids.data() + pos,
                                      static_cast<size_t>(slice_len) * sizeof(int));
                 }
+                auto* q4e_pp_b = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
+                struct PpMtpHookGuard {
+                    Qwen4ExpBnb4Backend* b = nullptr;
+                    ~PpMtpHookGuard() { if (b) b->SetPpTailHidden4Hook({}); }
+                } pp_mtp_guard{};
+                if (q4e_pp_b && q4e_pp_b->is_pipeline_head() && mtp_ && mtp_state_ &&
+                    mtp_state_->valid && mtp_state_->length == pos &&
+                    pos + slice_len <= mtp_->Capacity() && slice_len > 1) {
+                    const int* slice_toks = token_ids.data() + pos;
+                    q4e_pp_b->SetPpTailHidden4Hook([this, pos, slice_toks, slice_len](int chunk_off, int chunk_len, bool is_last) {
+                        mtp_->ConsumePipelinedPrefillChunk(*mtp_state_, pos, slice_toks, slice_len,
+                                                           chunk_off, chunk_len, is_last);
+                    });
+                    pp_mtp_guard.b = q4e_pp_b;
+                }
                 Tensor& output = backend_->forward(*ctx_, token_ids_device, slice_len, slice_options);
+                pp_mtp_guard.b = nullptr;
+                if (q4e_pp_b) q4e_pp_b->SetPpTailHidden4Hook({});
                 logits_ptr = slice_options.need_logits ? &output : nullptr;
                 if (mtp_ && mtp_state_) {
                     std::vector<int> slice_vec(token_ids.begin() + pos, token_ids.begin() + next);
                     mtp_->AfterForward(*mtp_state_, pos, slice_vec);
-                    if (auto* q4e_b = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())) {
-                        if (mtp_state_->valid && q4e_b->DefaultSession(*ctx_).HasSnapshotAt(mtp_state_->length)) {
-                            mtp_->SaveSnapshot(*mtp_state_);
-                        }
+                    if (q4e_pp_b && mtp_state_->valid && q4e_pp_b->DefaultSession(*ctx_).HasSnapshotAt(mtp_state_->length)) {
+                        mtp_->SaveSnapshot(*mtp_state_);
                     }
+                    mtp_->SyncDraftQueue();
                 }
                 ctx_->synchronize();
             } catch (...) {

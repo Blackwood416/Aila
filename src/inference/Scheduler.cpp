@@ -104,7 +104,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     }
 
     void Shutdown() noexcept {
-        std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize> runningRequests;
+        std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize * 2> runningRequests;
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
@@ -122,7 +122,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     }
 
     void Fault(std::string_view message) noexcept {
-        std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize> runningRequests;
+        std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize * 2> runningRequests;
         {
             std::lock_guard<std::mutex> lock(mutex);
             fault.Record(message);
@@ -386,6 +386,120 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
         return allCompleted;
     }
 
+
+    // True inter-step continuous 2-microbatch Ping-Pong for 2-stage PP:
+    // overlaps Stage 0 (GPU 0) of micro-batch B with Stage 1 + sampling (GPU 1) of micro-batch A,
+    // publishing tokens after every beat and exiting immediately (1 beat = ~8 ms) if external work arrives.
+    uint64_t RunPipelinePingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries) noexcept {
+        const size_t total = entries.size();
+        const uint64_t allCompleted = (total >= 64) ? ~uint64_t{0} : ((uint64_t{1} << total) - 1u);
+        std::vector<std::shared_ptr<ScheduledRequestState>> allEntries(entries.begin(), entries.end());
+        uint64_t completedMask = 0;
+
+        auto entryCanContinue = [&](const std::shared_ptr<ScheduledRequestState>& e) -> bool {
+            std::lock_guard<std::mutex> lk(e->mutex);
+            if (e->detached || e->cancellation.load(std::memory_order_acquire) != RequestEndReason::None) {
+                return false;
+            }
+            if (e->buffered >= e->buffer.size()) return false;
+            if (e->snapshot.status != RequestStatus::Decode && e->snapshot.status != RequestStatus::Finalizing) {
+                return false;
+            }
+            return e->request && e->request->DecodeBatchReady();
+        };
+
+        auto hasExternalWork = [&]() -> bool {
+            std::lock_guard<std::mutex> lock(mutex);
+            return stopping || fault.Faulted() || !waiting.empty() || !runnable.empty();
+        };
+
+        std::array<std::vector<size_t>, 2> groupIdx;
+        const size_t half = total / 2;
+        for (size_t i = 0; i < total; ++i) {
+            groupIdx[i < half ? 0 : 1].push_back(i);
+        }
+
+        std::vector<std::shared_ptr<RequestState>> allReqs(total);
+        auto failRemaining = [&](std::optional<ErrorCode> code, std::string_view msg) {
+            for (size_t i = 0; i < total; ++i) {
+                if (!(completedMask & (uint64_t{1} << i))) {
+                    FailOne(allEntries[i], code, msg);
+                    completedMask |= (uint64_t{1} << i);
+                }
+            }
+        };
+
+        try {
+            for (size_t i = 0; i < total; ++i) {
+                size_t processed = 0;
+                allReqs[i] = PrepareOne(allEntries[i], processed);
+            }
+
+            auto gatherReqs = [&](const std::vector<size_t>& idxs) {
+                std::vector<std::shared_ptr<RequestState>> out;
+                out.reserve(idxs.size());
+                for (size_t idx : idxs) out.push_back(allReqs[idx]);
+                return out;
+            };
+
+            auto publishGroup = [&](std::vector<size_t>& idxs, const std::vector<StepResult>& steps) {
+                std::vector<size_t> survivors;
+                survivors.reserve(idxs.size());
+                for (size_t k = 0; k < idxs.size(); ++k) {
+                    const size_t orig = idxs[k];
+                    const auto prog = allReqs[orig]->Progress();
+                    if (prog.errorCode == ErrorCode::RuntimeFault) Fault(prog.ErrorMessage());
+                    if (PublishOne(allEntries[orig], allReqs[orig], steps[k], prog)) {
+                        completedMask |= (uint64_t{1} << orig);
+                    } else if (entryCanContinue(allEntries[orig])) {
+                        survivors.push_back(orig);
+                    }
+                }
+                idxs.swap(survivors);
+            };
+
+            // Prelude: submit Group 0 into Stage 0 (slot 0).
+            std::array<RequestState::PingPongBatchState, 2> states;
+            int inflight = 0;
+            uint32_t inflightSlot = 0;
+            {
+                auto reqs0 = gatherReqs(groupIdx[0]);
+                (void)RequestState::StepPipelinePingPongBeat(reqs0, inflightSlot, states[0], nullptr, 0);
+            }
+
+            // Steady-state Ping-Pong: overlap StageTail(inflight) with Stage0(next).
+            for (;;) {
+                const int next = 1 - inflight;
+                const uint32_t nextSlot = 1u - inflightSlot;
+                const bool canSubmitNext = !groupIdx[next].empty() && !hasExternalWork();
+                if (!canSubmitNext) {
+                    // Epilogue: drain inflight on Tail Stage and exit cleanly.
+                    RequestState::PingPongBatchState dummyState;
+                    const auto steps = RequestState::StepPipelinePingPongBeat(
+                        {}, 0u, dummyState, &states[inflight], inflightSlot);
+                    publishGroup(groupIdx[inflight], steps);
+                    break;
+                }
+                auto reqsNext = gatherReqs(groupIdx[next]);
+                const auto steps = RequestState::StepPipelinePingPongBeat(
+                    reqsNext, nextSlot, states[next], &states[inflight], inflightSlot);
+                publishGroup(groupIdx[inflight], steps);
+
+                inflight = next;
+                inflightSlot = nextSlot;
+            }
+            return completedMask;
+        } catch (const Error& error) {
+            if (error.Code() == ErrorCode::RuntimeFault) Fault(error.what());
+            failRemaining(error.Code(), error.what());
+        } catch (const std::exception& error) {
+            failRemaining(std::nullopt, error.what());
+        } catch (...) {
+            failRemaining(std::nullopt, "Unknown PP ping-pong scheduler failure");
+        }
+        return allCompleted;
+    }
+
     const void* EligibleBatchKey(const std::shared_ptr<ScheduledRequestState>& entry) const noexcept {
         // Called with the scheduler mutex held. Read only the preallocated
         // stream snapshot and immutable model identity, never Progress/Step.
@@ -445,8 +559,17 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     const void* batchKey = options.maxDecodeBatchSize > 1
                         ? EligibleBatchKey(current.front()) : nullptr;
                     if (batchKey && !stopping && !fault.Faulted()) {
+                        bool ppPingPongCapable = false;
+                        {
+                            std::lock_guard<std::mutex> entryLock(current.front()->mutex);
+                            ppPingPongCapable = current.front()->request &&
+                                current.front()->request->SupportsPipelinePingPong();
+                        }
+                        const size_t targetBatchLimit = ppPingPongCapable
+                            ? std::min<size_t>(options.maxDecodeBatchSize * 2, MaxDecodeBatchSize * 2)
+                            : options.maxDecodeBatchSize;
                         for (auto it = runnable.begin(); it != runnable.end() &&
-                             current.size() < options.maxDecodeBatchSize;) {
+                             current.size() < targetBatchLimit;) {
                             auto candidate = it++;
                             if (EligibleBatchKey(*candidate) == batchKey) {
                                 current.splice(current.end(), runnable, candidate);
@@ -460,8 +583,15 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 for (const auto& entry : current) running[index++] = entry;
             }
 
-            const unsigned completed = current.size() == 1
-                ? (RunOne(current.front()) ? 1u : 0u) : RunBatch(current);
+            bool usePpPingPong = false;
+            if (current.size() >= 2 && wasActive) {
+                std::lock_guard<std::mutex> entryLock(current.front()->mutex);
+                usePpPingPong = current.front()->request &&
+                    current.front()->request->SupportsPipelinePingPong();
+            }
+            const uint64_t completed = current.size() == 1
+                ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
+                : (usePpPingPong ? RunPipelinePingPong(current) : static_cast<uint64_t>(RunBatch(current)));
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (wasActive) {
@@ -476,7 +606,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     size_t index = 0;
                     for (auto it = current.begin(); it != current.end(); ++index) {
                         auto selected = it++;
-                        if (!(completed & (1u << index))) {
+                        if (!(completed & (uint64_t{1} << index))) {
                             runnable.splice(runnable.end(), current, selected);
                         }
                     }
@@ -499,7 +629,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     std::condition_variable changed;
     std::list<std::shared_ptr<ScheduledRequestState>> waiting;
     std::list<std::shared_ptr<ScheduledRequestState>> runnable;
-    std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize> running;
+    std::array<std::shared_ptr<ScheduledRequestState>, MaxDecodeBatchSize * 2> running;
     size_t activeRequests = 0; // Includes all currently executing batch rows.
     size_t outstandingRequests = 0;
     size_t reservedTokens = 0;

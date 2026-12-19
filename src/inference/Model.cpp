@@ -176,6 +176,7 @@ struct LoadedModelState {
     bool visionEnabled = false;
     int visionImageTokenId = -1;
     std::unique_ptr<ExecutionWorkspace> workspace;
+    Tensor tailSampledId; // Allocated on PP tail Context (freed before backend)
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp;
     std::unique_ptr<aila::DFlash2Runtime> dflash2;
     // Protected by device->mutex. Caps GPU-resident Qwen4Exp sessions to
@@ -191,6 +192,7 @@ struct LoadedModelState {
         std::lock_guard<std::mutex> lock(device->mutex);
         ExecutionScope stage(device->trace.get(), ExecutionStage::ModelDestroy, {traceModelId});
         device->DrainNoThrow();
+        tailSampledId = Tensor{};
         workspace.reset();
         dflash2.reset();
         mtp.reset();
@@ -1025,6 +1027,24 @@ private:
                             options.next_prefill_tokens = nextTokens;
                             options.next_prefill_count = nextCount;
                         }
+                        struct PpMtpHookGuard {
+                            Qwen4ExpBnb4Backend* b = nullptr;
+                            ~PpMtpHookGuard() { if (b) b->SetPpTailHidden4Hook({}); }
+                        } ppMtpGuard{};
+                        if (model->mtp && mtpState && ModelBackend().is_pipeline_head() &&
+                            mtpState->valid && mtpState->length == cache->CurrentLength() &&
+                            cache->CurrentLength() + static_cast<int>(tokenIds.size()) <= model->mtp->Capacity() &&
+                            tokenIds.size() > 1) {
+                            const int mtpBaseStart = cache->CurrentLength();
+                            const int* mtpToks = tokenIds.data();
+                            const int mtpTotal = static_cast<int>(tokenIds.size());
+                            ModelBackend().SetPpTailHidden4Hook(
+                                [this, mtpBaseStart, mtpToks, mtpTotal](int chunkOff, int chunkLen, bool isLast) {
+                                    model->mtp->ConsumePipelinedPrefillChunk(
+                                        *mtpState, mtpBaseStart, mtpToks, mtpTotal, chunkOff, chunkLen, isLast);
+                                });
+                            ppMtpGuard.b = &ModelBackend();
+                        }
                         forwardedLogits = &ModelBackend().Forward(context, *cache,
                             slot.tokenIds.data_as<int>(), static_cast<int>(tokenIds.size()), options);
                     } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
@@ -1083,6 +1103,12 @@ private:
             // bindings when the caller destroys/switches the session.
             // ReadOutput already drained the in-order queue via synchronous
             // memcpy_d2h whenever sampling or logits capture was requested.
+            if (model->mtp) {
+                model->mtp->SyncDraftQueue();
+            }
+            if (model->dflash2) {
+                model->dflash2->SyncDraftQueue();
+            }
             if (model->mtp || model->dflash2 || (!sampling && !captureLogits)) {
                 context.synchronize();
             }
@@ -1125,6 +1151,200 @@ private:
     }
 
 public:
+
+    bool SupportsPipelinePingPong() const noexcept override {
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            static const bool s_pingpong = aila::env::read_flag("AILA_PP_PINGPONG", true);
+            return s_pingpong && ModelBackend().SupportsPipelinePingPong();
+        } else {
+            return false;
+        }
+    }
+
+    void ExecutePipelinePingPongStep(
+        const std::vector<BackendDecodeInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<BackendDecodeInput>& tailRows, uint32_t tailSlot,
+        std::vector<ExecutionResult>& tailResults) override {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+            (void)stage0Rows; (void)stage0Slot; (void)tailRows; (void)tailSlot; (void)tailResults;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP ping-pong");
+        } else {
+            tailResults.clear();
+            if (stage0Rows.empty() && tailRows.empty()) return;
+            if (!ModelBackend().SupportsPipelinePingPong()) {
+                throw Error(ErrorCode::UnsupportedModel, "Qwen4Exp PP ping-pong is not enabled");
+            }
+            std::vector<ModelSessionBackend*> stage0Members, tailMembers;
+            std::vector<typename Backend::Session*> stage0Caches, tailCaches;
+            std::vector<int> stage0Tokens;
+            stage0Members.reserve(stage0Rows.size());
+            stage0Caches.reserve(stage0Rows.size());
+            stage0Tokens.reserve(stage0Rows.size());
+            for (const auto& row : stage0Rows) {
+                auto* member = dynamic_cast<ModelSessionBackend*>(row.backend);
+                if (!member || member->model.get() != model.get()) {
+                    throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 session belongs to another model");
+                }
+                stage0Members.push_back(member);
+                stage0Caches.push_back(member->cache.get());
+                stage0Tokens.push_back(row.tokenId);
+            }
+            tailMembers.reserve(tailRows.size());
+            tailCaches.reserve(tailRows.size());
+            for (const auto& row : tailRows) {
+                auto* member = dynamic_cast<ModelSessionBackend*>(row.backend);
+                if (!member || member->model.get() != model.get()) {
+                    throw Error(ErrorCode::InvalidArgument, "PP ping-pong tail session belongs to another model");
+                }
+                tailMembers.push_back(member);
+                tailCaches.push_back(member->cache.get());
+            }
+
+            aila::ScopedLogDeferral deferLogs;
+            auto& device = *model->device;
+            DeviceState::StepLock lock(device);
+            device.CheckUsable();
+            auto& context = device.context;
+            auto& slot = *model->workspace;
+            auto& tailCtx = ModelBackend().PipelineTailContext();
+            try {
+                SyncPendingAuxL0();
+                for (auto* member : stage0Members) member->EnsureGpuResidentAndEvictIdlePeersLocked();
+                for (auto* member : tailMembers) member->EnsureGpuResidentAndEvictIdlePeersLocked();
+                if (!stage0Rows.empty()) {
+                    slot.Ensure(context, stage0Rows.size());
+                }
+                if (!tailRows.empty() && !model->tailSampledId.valid()) {
+                    model->tailSampledId = Tensor::allocate(
+                        tailCtx, {static_cast<int64_t>(MaxDecodeBatchSize)}, aila::DType::s32);
+                }
+
+                tailResults.resize(tailRows.size());
+                const bool runTail = !tailRows.empty();
+                const bool runStage0 = !stage0Rows.empty();
+
+                auto run_tail_fn = [&]() {
+                    int tailArgmaxRows = 0;
+                    std::array<aurex::ArgmaxMarginResult, 4> tailArgmax{};
+                    Tensor& tailLogits = ModelBackend().ForwardDecodeStageTail(
+                        tailCaches, tailSlot, &tailArgmaxRows, &tailArgmax);
+                    const size_t batchCount = tailRows.size();
+                    bool allGreedyNoCapture = true;
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        const auto* s = tailRows[i].sampling;
+                        const bool hasBanned = s && s->bannedTokenIds && !s->bannedTokenIds->empty();
+                        if (!s || s->config.do_sample || hasBanned || tailRows[i].captureLogits) {
+                            allGreedyNoCapture = false;
+                            break;
+                        }
+                    }
+                    if (allGreedyNoCapture && tailArgmaxRows == static_cast<int>(batchCount)) {
+                        for (size_t i = 0; i < batchCount; ++i) {
+                            if (tailArgmax[i].nonfinite || tailArgmax[i].index < 0 ||
+                                tailArgmax[i].index >= VocabSize()) {
+                                throw std::runtime_error("PP ping-pong tail L0 argmax nonfinite/invalid");
+                            }
+                            tailResults[i].tokenId = tailArgmax[i].index;
+                        }
+                        return;
+                    }
+                    using bf16 = sycl::ext::oneapi::bfloat16;
+                    std::array<bool, MaxDecodeBatchSize> deviceSampled{};
+                    bool anyDeviceSampled = false;
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        const auto* sampling = tailRows[i].sampling;
+                        if (!sampling) continue;
+                        if (!sampling->config.do_sample ||
+                            (!sampling->forceHost && ops::can_use_device_sampling(VocabSize(), sampling->config))) {
+                            Tensor rowLogits = Tensor::view(tailCtx,
+                                tailLogits.data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                                {1, static_cast<int64_t>(VocabSize())}, tailLogits.dtype());
+                            if (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty()) {
+                                ops::mask_banned_logits_bf16(tailCtx, rowLogits, 1, VocabSize(), *sampling->bannedTokenIds);
+                            }
+                            if (!sampling->config.do_sample) {
+                                ops::argmax(tailCtx, rowLogits, VocabSize(), model->tailSampledId.data_as<int>() + i);
+                            } else {
+                                std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                                ops::sample_with_config_device(tailCtx, rowLogits, VocabSize(), sampling->config,
+                                                               uniform(sampling->rng), model->tailSampledId.data_as<int>() + i);
+                            }
+                            deviceSampled[i] = true;
+                            anyDeviceSampled = true;
+                        }
+                    }
+                    bool queueDrained = false;
+                    if (anyDeviceSampled) {
+                        std::array<int, MaxDecodeBatchSize> sampledIds{};
+                        tailCtx.memcpy_d2h(sampledIds.data(), model->tailSampledId.data(), batchCount * sizeof(int));
+                        queueDrained = true;
+                        for (size_t i = 0; i < batchCount; ++i) {
+                            if (deviceSampled[i]) tailResults[i].tokenId = sampledIds[i];
+                        }
+                    }
+                    for (size_t i = 0; i < batchCount; ++i) {
+                        const bool needHostSample = tailRows[i].sampling && !deviceSampled[i];
+                        if (!needHostSample && !tailRows[i].captureLogits) continue;
+                        Tensor rowLogits = Tensor::view(tailCtx,
+                            tailLogits.data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                            {1, static_cast<int64_t>(VocabSize())}, tailLogits.dtype());
+                        if (needHostSample) {
+                            tailResults[i].tokenId = ops::sample_with_config(
+                                tailCtx, rowLogits, VocabSize(),
+                                tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
+                                tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
+                            queueDrained = true;
+                        }
+                        if (tailRows[i].captureLogits) {
+                            std::vector<bf16> hostLogits(static_cast<size_t>(VocabSize()));
+                            tailCtx.memcpy_d2h(hostLogits.data(), rowLogits.data(), hostLogits.size() * sizeof(bf16));
+                            tailResults[i].logits.resize(hostLogits.size());
+                            std::transform(hostLogits.begin(), hostLogits.end(), tailResults[i].logits.begin(),
+                                           [](bf16 v) { return static_cast<float>(v); });
+                            queueDrained = true;
+                        }
+                    }
+                    if (!queueDrained) {
+                        tailCtx.synchronize();
+                    }
+                };
+
+                if (runTail && runStage0) {
+                    ModelBackend().SubmitPipelineTailTask(run_tail_fn);
+                    std::exception_ptr stage0Err;
+                    try {
+                        ModelBackend().ForwardDecodeStage0(
+                            context, stage0Caches, slot.tokenIds.data_as<int>(), stage0Tokens.data(), stage0Slot);
+                    } catch (...) {
+                        stage0Err = std::current_exception();
+                    }
+                    std::exception_ptr tailErr = ModelBackend().WaitPipelineTailTask();
+                    if (stage0Err) std::rethrow_exception(stage0Err);
+                    if (tailErr) std::rethrow_exception(tailErr);
+                } else if (runTail) {
+                    run_tail_fn();
+                } else if (runStage0) {
+                    ModelBackend().ForwardDecodeStage0(
+                        context, stage0Caches, slot.tokenIds.data_as<int>(), stage0Tokens.data(), stage0Slot);
+                }
+
+                for (auto* member : stage0Members) {
+                    if (member->mtpState) member->mtpState->valid = false;
+                    member->dflash2Valid = false;
+                }
+                device.CheckUsable();
+            } catch (const std::exception& e) {
+                device.RecordFaultNoThrow(e.what());
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown PP ping-pong execution failure");
+                device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
+        }
+    }
+
     std::vector<ExecutionResult> ForwardDecodeBatch(
         const std::vector<BackendDecodeInput>& rows) override {
         if (rows.empty() || rows.size() > MaxDecodeBatchSize) {
@@ -1613,16 +1833,10 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
     const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-    const bool q4ePipelineEnabled = qwen4exp && !Context::parse_pp_device_indices().empty();
     bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
     bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
-    if (q4ePipelineEnabled && (enableMtp || enableDFlash2)) {
-        AILA_LOG_WARN("[Qwen4Exp PP] MTP/DFlash2 speculative decoding is not yet supported in Pipeline Parallelism v1; disabling MTP/DFlash2 for this PP run.");
-        enableMtp = false;
-        enableDFlash2 = false;
-    }
     if (qwen4exp && options.allowQuantizedKv) {
 #ifdef _WIN32
         _putenv_s("AILA_KV_QUANT", "1");

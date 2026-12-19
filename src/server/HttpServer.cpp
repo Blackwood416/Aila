@@ -3170,7 +3170,10 @@ int RunHttpServer(const ServerOptions& options,
             " reuse_sessions=" + (options.reuseSessions ? "1" : "0") +
             " log_level=" + CanonicalLogLevelName(initialLogLevel) +
             " env_overrides=" + std::to_string(options.appliedEnvCount));
-        if (hasLlm && options.backend == "qwen4exp_nf4" && options.maxSessions > 1) {
+        const auto ppEnvIt = options.env.find("AILA_PP_DEVICES");
+        const bool hasPpMultiGpu = (ppEnvIt != options.env.end() && ppEnvIt->second.find(',') != std::string::npos) ||
+            (std::getenv("AILA_PP_DEVICES") && std::strchr(std::getenv("AILA_PP_DEVICES"), ',') != nullptr);
+        if (hasLlm && options.backend == "qwen4exp_nf4" && options.maxSessions > 1 && !hasPpMultiGpu) {
             DefaultServerLog().Warn("server",
                 "qwen4exp_nf4 does not support continuous decode batching: --sessions " +
                 std::to_string(options.maxSessions) +
