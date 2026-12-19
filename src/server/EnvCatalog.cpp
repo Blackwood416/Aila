@@ -1,10 +1,8 @@
 #include "server/EnvCatalog.hpp"
 
 #include "runtime/ChildEnvironment.hpp"
+#include "utils/Win32Utf8.hpp"
 
-#ifdef _WIN32
-#include <Windows.h>
-#endif
 #include <json/json.h>
 
 #include <algorithm>
@@ -18,25 +16,11 @@ namespace {
 
 #ifdef _WIN32
 std::wstring Utf8ToWide(std::string_view value) {
-    if (value.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                        static_cast<int>(value.size()), out.data(), needed);
-    return out;
+    return aila::win32::utf8_to_wide(value, true);
 }
 
 std::string WideToUtf8(std::wstring_view value) {
-    if (value.empty()) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-                        static_cast<int>(value.size()), out.data(), needed, nullptr, nullptr);
-    return out;
+    return aila::win32::wide_to_utf8(value, true);
 }
 #endif
 
@@ -142,6 +126,12 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Quantize [248320, 2560] LM head to block-64 INT8 at load.", ""},
         {"AILA_Q4E_STAGING_SLOTS", "Qwen3.8-Flash-Next", "int", "16",
          "Number of expert slots per GPU staging bank.", ""},
+        {"AILA_Q4E_TWO_CHAT_CACHE", "Qwen3.8-Flash-Next", "bool", "0",
+         "Keep two reusable Qwen4Exp sessions with --sessions 1. Only one request runs at a time.",
+         "Requires session reuse. A second session can increase host and device memory use."},
+        {"AILA_Q4E_RESIDENT_SESSIONS", "Qwen3.8-Flash-Next", "int", "",
+         "Target GPU-resident Qwen4Exp sessions reserved from VRAM at load (empty=auto from --sessions; 1 under TWO_CHAT_CACHE).",
+         "Values >1 reserve extra session VRAM from the GPU expert cache to avoid SessionOffload thrashing under concurrent --sessions N."},
         {"AILA_Q4E_KV_STREAM", "Qwen3.8-Flash-Next", "bool", "",
          "Enable QSA KV streaming (empty=auto at >=64K BF16 / >=128K INT8).", ""},
         {"AILA_Q4E_KV_RESIDENT_TOKENS", "Qwen3.8-Flash-Next", "int", "",
@@ -192,6 +182,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Lock host embed_tokens in MEM_LARGE_PAGES.", ""},
         {"AILA_Q4E_L0_DECODE", "Qwen3.8-Flash-Next", "bool", "1",
          "Enable single-queue native Level Zero per-layer decode replay on Qwen4Exp (dense KV phase).", ""},
+        {"AILA_Q4E_VISION_TEXT_REPLAY", "Qwen3.8-Flash-Next", "bool", "0",
+         "Experimental Qwen4Exp L0 and MTP text decode after images. Requires Aurex RoPE delta support.", ""},
 
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",

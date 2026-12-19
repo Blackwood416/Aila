@@ -178,10 +178,12 @@ struct LoadedModelState {
     std::unique_ptr<ExecutionWorkspace> workspace;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp;
     std::unique_ptr<aila::DFlash2Runtime> dflash2;
-    // Protected by device->mutex. Keeps at most one idle Qwen4Exp session
-    // resident in GPU VRAM so multi-session prefix caches do not overflow DXGI.
+    // Protected by device->mutex. Caps GPU-resident Qwen4Exp sessions to
+    // q4eMaxResidentSessions so concurrent sessions fit admitted VRAM without
+    // thrashing offload while overflow prefix caches suspend to host RAM.
     std::vector<SessionBackend*> q4eSessions;
     size_t q4eResidentCount = 0;
+    size_t q4eMaxResidentSessions = 1;
     bool q4eIdleOffloadEnabled = false;
 
     ~LoadedModelState() {
@@ -274,9 +276,12 @@ public:
         }
     }
 
-    static void SuspendIdleQ4ePeersLocked(LoadedModelState& m, const SessionBackend* exclude) {
+    static void SuspendIdleQ4ePeersLocked(LoadedModelState& m, const SessionBackend* exclude,
+                                          size_t maxResidentAfter) {
         if (!m.q4eIdleOffloadEnabled) return;
+        if (m.q4eResidentCount <= maxResidentAfter) return;
         for (SessionBackend* peer : m.q4eSessions) {
+            if (m.q4eResidentCount <= maxResidentAfter) break;
             if (!peer || peer == exclude) continue;
             if (!peer->IsLeased() && !peer->IsGpuSuspended() && peer->ContextLength() > 0) {
                 if (peer->SuspendGpuStateLocked() && m.q4eResidentCount > 0) {
@@ -289,8 +294,9 @@ public:
     void EnsureGpuResidentAndEvictIdlePeersLocked() {
         if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             if (!model->q4eIdleOffloadEnabled) return;
+            const size_t maxResident = std::max<size_t>(1, model->q4eMaxResidentSessions);
             if (gpuSuspended) {
-                SuspendIdleQ4ePeersLocked(*model, this);
+                SuspendIdleQ4ePeersLocked(*model, this, maxResident - 1);
                 ModelBackend().ResumeSession(model->device->context, *cache);
                 if (model->mtp && mtpState) {
                     model->mtp->ResumeState(*mtpState);
@@ -300,8 +306,8 @@ public:
                 }
                 gpuSuspended = false;
                 ++model->q4eResidentCount;
-            } else if (model->q4eResidentCount > 1) {
-                SuspendIdleQ4ePeersLocked(*model, this);
+            } else if (model->q4eResidentCount > maxResident) {
+                SuspendIdleQ4ePeersLocked(*model, this, maxResident);
             }
         }
     }
@@ -322,7 +328,8 @@ public:
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionCreate, TraceFields());
         RunDeviceLifecycle<sycl::exception, aurex::AurexException>(model->device->fault, [&] {
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                SuspendIdleQ4ePeersLocked(*model, nullptr);
+                const size_t maxResident = std::max<size_t>(1, model->q4eMaxResidentSessions);
+                SuspendIdleQ4ePeersLocked(*model, nullptr, maxResident - 1);
             }
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
@@ -482,7 +489,7 @@ public:
                 throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
             }
             if (!model->mtp || !mtpState->valid || mtpState->length != cache->CurrentLength() ||
-                cache->HasVisionOrMrope() ||
+                !cache->CanReplayTextSuffix() ||
                 cache->CurrentLength() < 1 || cache->CurrentLength() + 2 > model->mtp->Capacity()) return std::nullopt;
             try {
                 const int effWidth = maxWidth > 0
@@ -724,8 +731,14 @@ public:
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
                 ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
                 appliedVisionSpans = std::move(newSpans);
+                // Keep the draft synchronized with the actual target hidden rows.
+                // Its proposals use a separate text-only cache. Only the target
+                // sees vision overrides and verifies proposals with shifted RoPE.
+                // A failed snapshot restore remains invalid (single-row L0).
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-                    if (mtpState) mtpState->valid = false;
+                    if (mtpState && (!cache->VisionTextReplayEnabled() || mtpState->length != curLen)) {
+                        mtpState->valid = false;
+                    }
                 }
             } catch (const aila::memory::AllocationLimitExceeded& error) {
                 if (curLen > 0 && !appliedVisionSpans.empty()) {
@@ -1760,7 +1773,14 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             }
         }
         if (hybrid) loaded->backend = std::make_unique<Qwen35HybridBackend>();
-        else if (qwen4exp) loaded->backend = std::make_unique<Qwen4ExpBnb4Backend>();
+        else if (qwen4exp) {
+            auto q4eBackend = std::make_unique<Qwen4ExpBnb4Backend>();
+            const bool twoChatCache = aila::env::read_flag("AILA_Q4E_TWO_CHAT_CACHE", false);
+            q4eBackend->SetRequestedResidentSessions(
+                aila::memory::qwen4exp_default_requested_resident_sessions(
+                    options.maxSessions, twoChatCache));
+            loaded->backend = std::move(q4eBackend);
+        }
         else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
@@ -1833,6 +1853,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             }
             loaded->sessionReservationBytes = updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
+            loaded->q4eMaxResidentSessions = std::max<size_t>(
+                1, static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend).ReservedResidentSessions());
             loaded->q4eIdleOffloadEnabled =
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }

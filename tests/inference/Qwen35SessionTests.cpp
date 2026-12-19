@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "inference/Model.hpp"
 #include "inference/Request.hpp"
 #include "inference/Scheduler.hpp"
@@ -87,28 +88,7 @@ std::optional<std::string> environment_value(const char* name) {
 
 // Only change environment settings while there is no Scheduler worker. Scoped
 // KV admission reads are intentionally dynamic; no kernel option is toggled.
-class ScopedEnvironment final {
-public:
-    ScopedEnvironment(const char* variable, std::optional<std::string> value)
-        : name(variable), original(environment_value(variable)) {
-        expect(Set(value) == 0, "Could not set fixture environment: " + name);
-    }
-    ~ScopedEnvironment() { Set(original); }
-    ScopedEnvironment(const ScopedEnvironment&) = delete;
-    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
-
-private:
-    int Set(const std::optional<std::string>& value) const noexcept {
-#ifdef _WIN32
-        return _putenv_s(name.c_str(), value ? value->c_str() : "");
-#else
-        return value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str());
-#endif
-    }
-
-    std::string name;
-    std::optional<std::string> original;
-};
+using ScopedEnvironment = aila::test::ScopedEnv;
 
 class ScopedKvOverride final {
 public:

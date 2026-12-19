@@ -1,0 +1,264 @@
+#pragma once
+
+#include "server/EnvCatalog.hpp"
+#include "server/ServerLog.hpp"
+#include "runtime/InferenceClient.hpp"
+#include "utils/EnvUtils.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace aila::server::detail {
+
+// Serializes the temporary process-environment mutations made while launching
+// worker processes (the Scoped* guards below). Recursive because the media
+// launch nests the selector guard and the DFlash2 scrub guard.
+inline std::recursive_mutex& WorkerLaunchEnvMutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
+// Temporarily applies a per-role ONEAPI_DEVICE_SELECTOR while a worker
+// process is being launched. WorkerProcess / InferencePipeTransport snapshot
+// the current process environment when building the child environment, so the
+// selector only affects the child started inside this scope.
+class ScopedDeviceSelector {
+public:
+    explicit ScopedDeviceSelector(std::string_view selector)
+        : lock_(WorkerLaunchEnvMutex()) {
+        saved_ = ReadProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
+        if (!selector.empty()) {
+            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", std::string(selector));
+        }
+    }
+    ScopedDeviceSelector(const ScopedDeviceSelector&) = delete;
+    ScopedDeviceSelector& operator=(const ScopedDeviceSelector&) = delete;
+    ~ScopedDeviceSelector() {
+        if (saved_.has_value()) {
+            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", *saved_);
+        } else {
+            UnsetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::optional<std::string> saved_;
+};
+
+// The server publishes AILA_DFLASH2_MODEL (and its QUANT/GPU_CODEBOOKS
+// companions) into its own process environment for the LLM worker. Media
+// workers (ASR/align/TTS/YOLO) inherit that environment, and the legacy
+// engine init path treats a non-empty AILA_DFLASH2_MODEL as a request to
+// initialize the DFlash2 drafter, which only Qwen4Exp/Qwen35Hybrid targets
+// support - ASR init then fails outright. Scrub the three variables while a
+// media worker process is being launched; the LLM worker is unaffected.
+class ScopedDFlash2EnvScrub {
+public:
+    ScopedDFlash2EnvScrub()
+        : lock_(WorkerLaunchEnvMutex()) {
+        static constexpr std::string_view kKeys[] = {
+            "AILA_DFLASH2_MODEL",
+            "AILA_DFLASH2_QUANT",
+            "AILA_DFLASH2_GPU_CODEBOOKS",
+        };
+        for (const std::string_view key : kKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            UnsetProcessEnvUtf8(key);
+        }
+    }
+    ScopedDFlash2EnvScrub(const ScopedDFlash2EnvScrub&) = delete;
+    ScopedDFlash2EnvScrub& operator=(const ScopedDFlash2EnvScrub&) = delete;
+    ~ScopedDFlash2EnvScrub() {
+        for (const auto& [key, value] : saved_) {
+            if (value.has_value()) {
+                SetProcessEnvUtf8(key, *value);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+
+inline bool prefix_diag_enabled() {
+    static const bool enabled = [] {
+        return aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);
+    }();
+    return enabled;
+}
+
+inline bool ParseAfterToken(std::string_view text, std::string_view token, double& out) noexcept {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    const char* begin = text.data() + start;
+    char* end = nullptr;
+    const double val = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+inline bool ParseIntAfterToken(std::string_view text, std::string_view token, int64_t& out) noexcept {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    const char* begin = text.data() + start;
+    char* end = nullptr;
+    const long long val = std::strtoll(begin, &end, 10);
+    if (end == begin) return false;
+    out = static_cast<int64_t>(val);
+    return true;
+}
+
+inline bool ParseStringAfterToken(std::string_view text, std::string_view token, std::string& out) {
+    const size_t pos = text.find(token);
+    if (pos == std::string_view::npos) return false;
+    const size_t start = pos + token.size();
+    if (start >= text.size()) return false;
+    size_t end = start;
+    while (end < text.size() && text[end] != ',' && text[end] != ')' &&
+           text[end] != ' ' && text[end] != ';') {
+        ++end;
+    }
+    if (end == start) return false;
+    out.assign(text.data() + start, end - start);
+    return true;
+}
+
+inline std::string TrimAsciiWhitespace(std::string_view text) {
+    size_t start = 0;
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) {
+        ++start;
+    }
+    size_t end = text.size();
+    while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(text.substr(start, end - start));
+}
+
+inline std::string ContentTypeBase(std::string_view raw) {
+    const auto delimiter = raw.find(';');
+    std::string base = TrimAsciiWhitespace(raw.substr(0, delimiter));
+    for (char& ch : base) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return base;
+}
+
+// Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
+class WorkerLogCapture {
+public:
+    explicit WorkerLogCapture(std::shared_ptr<runtime::InferenceClient> client) {
+        if (!client) return;
+        const auto path = aila::env::read_string("AILA_SERVER_WORKER_LOG", "");
+        if (!path.empty()) {
+            file.open(std::filesystem::u8path(path), std::ios::binary);
+            if (!file) throw std::runtime_error("Cannot open worker diagnostic log");
+        }
+        const int initLevel = std::max(0, static_cast<int>(DefaultServerLog().Level()));
+        try { client->SetLogLevel(static_cast<uint32_t>(initLevel), std::chrono::seconds(5)); } catch (...) {}
+        reader = std::thread([this, client] {
+            try {
+                uint64_t dropped = 0;
+                for (;;) {
+                    const auto entry = client->ReadLog(stopping.load() ? std::chrono::milliseconds(0) : std::chrono::milliseconds(50));
+                    dropped = entry.droppedLogs;
+                    if (entry.event) {
+                        DefaultServerLog().Log(
+                            ClampWorkerLogLevel(entry.event->level), "worker:llm", entry.event->message);
+                        if (file.is_open()) file << entry.event->message << '\n';
+                    }
+                    if (entry.status == runtime::InferenceReadStatus::Closed ||
+                        (stopping.load() && entry.status == runtime::InferenceReadStatus::Timeout)) break;
+                }
+                if (file.is_open()) file << "[WorkerLogCapture] host_dropped=" << dropped << '\n';
+                if (dropped > 0) {
+                    DefaultServerLog().Warn("worker:llm",
+                        "Host log queue dropped " + std::to_string(dropped) + " worker log entry(ies)");
+                }
+            } catch (const std::exception& e) {
+                if (file.is_open()) file << "[WorkerLogCapture] error=" << e.what() << '\n';
+                DefaultServerLog().Warn("worker:llm", std::string("Log reader stopped: ") + e.what());
+            }
+        });
+    }
+    ~WorkerLogCapture() { stopping.store(true); if (reader.joinable()) reader.join(); }
+private:
+    std::ofstream file;
+    std::atomic<bool> stopping{false};
+    std::thread reader;
+};
+
+class JobPool final {
+public:
+    explicit JobPool(size_t count) : limit(count) {
+        try {
+            for (size_t index = 0; index < count; ++index) threads.emplace_back([this] { Run(); });
+        } catch (...) { Stop(); throw; }
+    }
+    ~JobPool() { Stop(); }
+    bool Post(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (stopping || jobs.size() >= limit) return false;
+            jobs.push_back(std::move(job));
+        }
+        changed.notify_one();
+        return true;
+    }
+    void Stop() noexcept {
+        { std::lock_guard<std::mutex> lock(mutex); stopping = true; }
+        changed.notify_all();
+        for (auto& thread : threads) if (thread.joinable()) thread.join();
+        threads.clear();
+    }
+private:
+    void Run() noexcept {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return stopping || !jobs.empty(); });
+                if (jobs.empty()) return;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            try { job(); } catch (...) { /* Each admitted job owns its cleanup. */ }
+        }
+    }
+    const size_t limit;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::function<void()>> jobs;
+    std::vector<std::thread> threads;
+    bool stopping = false;
+};
+
+} // namespace aila::server::detail

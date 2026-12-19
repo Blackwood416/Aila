@@ -922,8 +922,9 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         if (!s_host_pinned) {
             ops::cpu::PinCurrentThreadToNonWorkerCores();
             s_host_pinned = true;
-            AILA_LOG_DEBUG("[Q4E HostThreadPin] pinned_non_worker_cores=1 worker_threads=%d physical_cores=%d",
-                          ops::cpu::ConfiguredTilePoolThreads(), ops::cpu::PhysicalCoreCount());
+            AILA_LOG_DEBUG("[Q4E HostThreadPin] pinned_non_worker_cores=1 worker_threads=%d physical_cores=%d p_cores=%d",
+                          ops::cpu::ConfiguredTilePoolThreads(), ops::cpu::PhysicalCoreCount(),
+                          ops::cpu::PerformanceCoreCount());
         }
     }
     cold_split_this_forward_ = cold_split_num_ > 0 && direct_arena_stage_ &&

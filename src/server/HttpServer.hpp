@@ -53,6 +53,12 @@ struct ServerOptions {
     int tuiRefreshMs = 250;
     std::string attachUrl;
     uint32_t maxSessions = 4;
+    // Limit live requests with maxSessions even when the worker can retain an idle peer.
+    bool twoChatCache = false;
+    uint32_t SessionCapacity() const noexcept {
+        return twoChatCache && reuseSessions && maxSessions == 1 && backend == "qwen4exp_nf4"
+            ? 2u : maxSessions;
+    }
     uint32_t maxDecodeBatchSize = 4;
     uint32_t contextTokens = 4096;
     uint32_t asrMaxSeq = 4096;

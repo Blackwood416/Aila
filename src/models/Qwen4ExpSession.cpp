@@ -176,6 +176,27 @@ void Qwen4ExpBnb4Backend::Session::EnsureKvHostCapacity(Context& ctx, int requir
     kv_host_allocated_tokens_ = max_covered;
 }
 
+bool Qwen4ExpBnb4Backend::Session::VisionTextReplayEnabled() noexcept {
+#if defined(AUREX_HAS_QSA_ROPE_DELTA) && AUREX_HAS_QSA_ROPE_DELTA
+    static const bool enabled = aila::env::read_flag("AILA_Q4E_VISION_TEXT_REPLAY", false);
+    return enabled;
+#else
+    // Older Aurex kernels ignore the RoPE delta in GraphControl.
+    return false;
+#endif
+}
+
+bool Qwen4ExpBnb4Backend::Session::CanReplayTextSuffix() const noexcept {
+    if (!HasVisionOrMrope()) return true;
+    // Fused QSA rotates a complete four-token block with one scalar delta.
+    // Any block containing explicit 3-axis positions needs the reference path.
+    if (!VisionTextReplayEnabled() || mropePromptLength_ <= 0 ||
+        !mropePosT_.valid() || !mropePosH_.valid() || !mropePosW_.valid() ||
+        (currentLength_ & ~3) < mropePromptLength_) return false;
+    return std::all_of(embeddingOverridePositions_.begin(), embeddingOverridePositions_.end(),
+                       [this](int pos) { return pos >= 0 && pos < mropePromptLength_; });
+}
+
 Qwen4ExpBnb4Backend::Session::~Session() {
     if (context_) {
         (void)context_->drain_noexcept();

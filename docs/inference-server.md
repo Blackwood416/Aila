@@ -9,7 +9,7 @@
 先按主项目要求安装 Intel oneAPI、Visual Studio C++ x64 工具链、CMake 和 Ninja。分别构建 Worker 与普通宿主：
 
 ```powershell
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Config Release -Jobs 6
+pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release -Jobs 6
 pwsh -NoProfile -File tools/server/build.ps1 -Parallelism 6
 ```
 
@@ -304,23 +304,4 @@ python tests/server/tool_socket_tests.py --server ./build-refactor-server/AilaSe
 ```
 
 Fake 工具夹具同时覆盖独立标签 token 和普通 BPE 标签；真实模型组验证实际生成的调用与单请求参考，不能要求模型稳定生成专门的损坏输出。Qwen3.5 的 GPU 用例明确要求完整 XML 格式：0.8B NF4 在原较短请求中漏生成 `<function=weather>`，逐 token 记录与独立词表解码确认该错误来自模型输出，服务正确返回 502；原失败、格式明确后成功的诊断均保留。因此这些用例验收协议、解码与会话隔离，不代表任意自然语言请求的工具调用成功率。GPU 执行由外层机器守卫、Windows Job 和 watchdog 串行管理，独立旧 Server 的普通文本对照与工具验证分别留档。
-
-## 用户体验改进清单（UX Backlog）
-
-按真实普通用户体感梳理的服务端与 WebUI 体验改进项（**1–11 项均已完成**）：
-
-1. **早期 HTTP 就绪与加载进度页 + `--open` 自动打开浏览器** *(已实现)*：服务先绑定 HTTP 端口再异步加载 LLM/ASR/TTS/YOLO 模型；加载期间 `/health` 返回 `503` + `init_stage`，WebUI 显示实时初始化进度与日志流并在就绪后自动切入工作台；新增 `--open` 参数于监听绑定后自动拉起默认浏览器。
-2. **WebUI 一键「保存并重启服务」（`POST /api/restart`）** *(已实现)*：支持将当前/已编辑配置持久化到 `aila-server.json` 后受控释放 Worker 与监听端口，并以纯净初始 OS 环境块及 `--worker` + `--config` 自重启 `AilaServer.exe`（避免旧 CLI 参数或上一轮 `_putenv_s` 覆盖新配置），前端自动轮询目标地址直到重新就绪并跳转刷新。
-3. **多模态融入主对话与实验室操作效率提升** *(已实现)*：
-   - 对话输入框支持麦克风语音输入（浏览器录制并重采样编码为 16kHz 单声道 PCM16 WAV 送入 `/v1/audio/transcriptions`）；
-   - 助手回复操作栏支持一键朗读（调用 `/v1/audio/speech` 在气泡下方内联播放）；
-   - 顶栏提供 `ASR / Align / TTS / YOLO` 一级模态直达入口与加载状态指示灯；多模态实验室支持拖拽文件、`Ctrl+V` 剪贴板粘贴图片、ASR 分段上下文开关与一键发送到对齐、ForcedAligner 交互式字/词级时间轴播放定位与 JSON/SRT 导出、TTS 音色/语言预设与 `voice_clone_mode` + 高级采样参数，YOLO 支持下载带检测框的标注 PNG。
-4. **首 Token 前排队/Prefill 等待状态反馈** *(已实现)*：从发出请求到首 token 到达之间在气泡内显示动态阶段提示与已等待秒数（如等待推理槽位 / 正在处理上下文 Prefill），消除长提示词等待期间空白光标带来的“假死”感。
-5. **危险操作二次确认 + 会话导出/导入与重命名** *(已完成)*：「清空所有会话」及删除非空会话增加确认；支持会话重命名、导出 Markdown / JSON 与备份导入（合并去重且不干扰流式输出会话）。
-6. **键盘快捷键与全局 Toast 反馈** *(已完成)*：支持 `Esc` 按优先级关闭最上层弹窗/菜单/抽屉/编辑态、全局操作轻量 Toast 提示、以及 `Enter` / `Ctrl+Enter` 发送快捷键切换（`localStorage` 持久化并同步单聊/并发窗格）。
-7. **顶栏自适应精简** *(已完成)*：将 `.topbar-actions` 次要操作（日志、API、语言、主题）收拢进 `#topbar-more-wrap` 响应式分组（宽屏 `>= 1180px` 内联平铺，中窄屏自动折叠为弹出菜单），避免挤压标题与模型徽章。
-8. **纯多模态（无 LLM）模式首页引导** *(已完成)*：当 `modalities.llm === false` 时禁用对话输入并隐藏并发/参数入口，在首页直接呈现可点击的已加载模态能力卡片与未加载提示，并在首次就绪时自动打开首个已加载模态实验室。
-9. **CORS 跨域支持** *(已完成)*：新增 `--cors-origin`（默认 `*`，`none`/`off` 可关闭）及 `restart_required.cors_origin`；`registerPreRoutingAdvice` 在鉴权与路由检查之前处理 `OPTIONS` 预检返回 `204 No Content`，`registerPreSendingAdvice` 为所有 JSON/SSE/4xx/5xx/OPTIONS 响应统一附加 `Access-Control-Allow-*` 响应头，支持 Cherry Studio / LobeChat / 浏览器端客户端直连。
-10. **局域网共享可选 API Key 鉴权（`--api-key`）** *(已完成)*：支持 `--api-key`、环境变量 `AILA_SERVER_API_KEY` 与 `aila-server.json` 持久化重启；对 `/v1/*` 与 `/api/*` 执行常量时间 Bearer 校验（无效返回 401 + `WWW-Authenticate`），保留 `OPTIONS`、`/health`（含 `auth_required`）及静态 WebUI 页面公开访问；`GET /api/config` 对专用 `api_key` 字段仅返回 `api_key_configured` 不泄露明文（环境变量映射按受保护接口回显）；WebUI 内置 `#auth-modal` 登录弹窗（`localStorage` 持久化并自动注入 Bearer 头）、顶栏入口及 `#api-modal` 自动示例集成。
-11. **错误提示友好化映射** *(已完成)*：新增共享 `formatFriendlyError` 中英文映射器，将 401 鉴权失败、413 超限、上下文溢出（`context_length_exceeded`）、429 槽位繁忙、503 初始化/模型未加载、超时/流式停滞、音视频/图片解码失败及网络断连翻译为带可操作参数建议的提示卡片，并在聊天错误框、多模态实验室与服务配置横幅中保留可折叠原始报错详情。
 

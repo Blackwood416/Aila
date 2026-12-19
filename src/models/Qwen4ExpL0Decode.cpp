@@ -1086,7 +1086,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         !options.need_logits || options.checkpoint_after > 0 ||
         decodeHcReferenceForTest_ || gpuNf4Q8ReferenceForTest_ ||
         component_profile_active_for_test_ || resident_probe_ != nullptr ||
-        session.HasVisionOrMrope() ||
+        !session.CanReplayTextSuffix() ||
         session.graph_gdn_state_enabled_ || !adaptive_cache_.IsAllocated() ||
         host_arena_.NumLayers() <= 0 ||
         (stage_cfg_.is_last_stage() && !lmHeadQ8Enabled_ && !lmHeadNf4Enabled_) ||
@@ -1235,7 +1235,10 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
                 ctx, cache.indexer_k, *layers_[L].index_k_norm_weight, cache.indexer_compressed_k,
                 cache.num_compressed_blocks, to_comp, cfg_.rope.rope_theta,
                 cfg_.rope.mrope_interleaved,
-                nullptr, nullptr, nullptr, 0, 0,
+                session.mropePosT_.valid() ? session.mropePosT_.data_as<int>() : nullptr,
+                session.mropePosH_.valid() ? session.mropePosH_.data_as<int>() : nullptr,
+                session.mropePosW_.valid() ? session.mropePosW_.data_as<int>() : nullptr,
+                session.mropePromptLength_, session.mropeTextPositionDelta_,
                 cfg_.rope.mrope_section[0], cfg_.rope.mrope_section[1], cfg_.rope.mrope_section[2], 0);
             cache.num_compressed_blocks = expected_start_blocks;
             compressed_catchup = true;
@@ -1326,6 +1329,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     for (int r = 0; r < count; ++r) {
         plan.h_ctrl[r] = aurex::GraphControl{};
         plan.h_ctrl[r].step = start_pos + r;
+        plan.h_ctrl[r].reserved0 = session.mropeTextPositionDelta_;
         plan.h_ctrl[r].seq_len = start_pos + r + 1;
         for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
             plan.h_conv_heads[r * 48 + L] = (owns_layer(L) && layers_[L].is_linear)

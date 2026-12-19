@@ -310,4 +310,61 @@ inline SessionMemoryReservation qwen4exp_session_memory(
     return {deviceBytes, hostBytes};
 }
 
+struct Qwen4ExpSessionResidencyPlan {
+    size_t requestedSessions = 1;
+    size_t admittedSessions = 1;
+    size_t reservedSessionBytes = 0;
+    size_t expertCacheBytes = 0;
+    bool capped = false;
+};
+
+inline size_t qwen4exp_default_requested_resident_sessions(
+    size_t maxSessions, bool twoChatCache, int envOverride = 0) noexcept {
+    if (envOverride > 0) return static_cast<size_t>(envOverride);
+    if (twoChatCache && maxSessions <= 2) return 1;
+    return maxSessions > 1 ? maxSessions : 1;
+}
+
+inline Qwen4ExpSessionResidencyPlan qwen4exp_plan_session_residency(
+    size_t requestedSessions,
+    size_t vramCeiling,
+    size_t staticAllocatedBytes,
+    size_t fixedReserveBytes,
+    size_t perSessionBytes,
+    size_t minExpertCacheBytes) noexcept {
+    constexpr size_t kMaxSize = (std::numeric_limits<size_t>::max)();
+    const size_t req = requestedSessions > 1 ? requestedSessions : 1;
+    const size_t baseFixed = staticAllocatedBytes <= kMaxSize - fixedReserveBytes
+        ? (staticAllocatedBytes + fixedReserveBytes)
+        : kMaxSize;
+    const size_t headroom = vramCeiling > baseFixed ? (vramCeiling - baseFixed) : 0;
+
+    size_t admitted = 1;
+    if (req > 1) {
+        if (perSessionBytes == 0) {
+            admitted = req;
+        } else if (headroom > minExpertCacheBytes) {
+            const size_t maxFit = (headroom - minExpertCacheBytes) / perSessionBytes;
+            admitted = maxFit >= req ? req : (maxFit > 1 ? maxFit : 1);
+        }
+    }
+
+    const size_t reservedSessionBytes =
+        (perSessionBytes > 0 && admitted > kMaxSize / perSessionBytes)
+            ? kMaxSize
+            : (admitted * perSessionBytes);
+    const size_t totalReserve = fixedReserveBytes <= kMaxSize - reservedSessionBytes
+        ? (fixedReserveBytes + reservedSessionBytes)
+        : kMaxSize;
+    const size_t used = staticAllocatedBytes <= kMaxSize - totalReserve
+        ? (staticAllocatedBytes + totalReserve)
+        : kMaxSize;
+    const size_t expertCacheBytes =
+        (vramCeiling > used && (vramCeiling - used) > minExpertCacheBytes)
+            ? (vramCeiling - used)
+            : minExpertCacheBytes;
+
+    return {req, admitted, reservedSessionBytes, expertCacheBytes, admitted < req};
+}
+
 } // namespace aila::memory

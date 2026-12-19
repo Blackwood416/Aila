@@ -146,11 +146,11 @@ ctest --test-dir build-refactor -R '^Aila(Scheduler|RuntimeFault)Tests$' --outpu
 GPU 测试与 benchmark 必须串行运行：
 
 ```powershell
-$env:AILA_QWEN3_TEST_MODEL = 'E:\RiderProjects\Aila\models\qwen3-0.6B-bnb-nf4-offline'
+$env:AILA_QWEN3_TEST_MODEL = '.\models\qwen3-0.6B-bnb-nf4-offline'
 $env:AILA_KV_QUANT = '0'
 ctest --test-dir build-refactor -C Release -R '^AilaQwen3(Session|Scheduler)Tests$' --output-on-failure
 
-$env:AILA_QWEN35_TEST_MODEL = 'E:\RiderProjects\Aila\models\qwen3.5-0.8B-bnb-nf4-offline'
+$env:AILA_QWEN35_TEST_MODEL = '.\models\qwen3.5-0.8B-bnb-nf4-offline'
 $env:AILA_VLM_KV_QUANT = '0'
 ctest --test-dir build-refactor -C Release -R '^AilaQwen35SessionTests$' --output-on-failure
 

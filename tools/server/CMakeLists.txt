@@ -245,6 +245,7 @@ target_link_libraries(AilaServerCore PUBLIC AilaServerChat Drogon::Drogon)
 
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
+    "${AILA_REPO_ROOT}/src/server/HttpMediaParsers.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpServer.cpp"
     "${AILA_WEBUI_GENERATED_HPP}"
     "${AILA_WEBUI_GENERATED_CPP}")

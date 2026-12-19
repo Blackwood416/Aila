@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Cross-platform build & test coordinator for Aila (stdlib only).
+
+Wraps the platform-native build scripts (build.ps1 / tools/server/build.ps1 on Windows,
+cmake + tools/server/build-linux.sh on Linux) behind one consistent CLI so developers
+and worktrees do not need to memorize per-OS flags or directory names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+IS_WIN = platform.system() == "Windows"
+
+
+def run(cmd: list[str], cwd: Path = REPO_ROOT, env: dict[str, str] | None = None) -> int:
+    print(f"[aila.py] $ {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, cwd=str(cwd), env=env)
+    return res.returncode
+
+
+def default_worker_dir(profile: str) -> str:
+    if IS_WIN:
+        return {
+            "dev": "build-dev",
+            "dev-aot": "build-aot",
+            "release": "build-release",
+        }[profile]
+    return "build-dg2"
+
+
+def default_server_dir(worker_dir: str) -> str:
+    if worker_dir.endswith("-main"):
+        return "build-main-server"
+    if worker_dir == "build-refactor":
+        return "build-refactor-server"
+    return "build-server"
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    worker_dir = args.build_dir or default_worker_dir(args.profile)
+    server_dir = args.server_dir or default_server_dir(worker_dir)
+
+    if IS_WIN:
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            print("[aila.py] Error: PowerShell 7 (pwsh) not found in PATH.", file=sys.stderr)
+            return 2
+
+        ps_profile = {"dev": "Dev", "dev-aot": "Dev-AOT", "release": "Release"}[args.profile]
+        cmd = [pwsh, "-NoProfile", "-File", str(REPO_ROOT / "build.ps1"),
+               "-BuildDir", worker_dir, "-Profile", ps_profile]
+        if args.jobs:
+            cmd += ["-Jobs", str(args.jobs)]
+        if args.aurex_dir:
+            cmd += ["-AurexDir", args.aurex_dir]
+        if args.targets:
+            cmd += ["-Targets", ",".join(args.targets)]
+        if args.clean:
+            cmd.append("-Clean")
+
+        rc = run(cmd)
+        if rc != 0:
+            return rc
+
+        if args.with_server:
+            srv_cmd = [
+                pwsh, "-NoProfile", "-File", str(REPO_ROOT / "tools" / "server" / "build.ps1"),
+                "-WorkerBuildDir", worker_dir,
+                "-BuildRoot", server_dir,
+            ]
+            if args.deps_dir:
+                srv_cmd += ["-DependencyRoot", args.deps_dir]
+            if args.skip_deps:
+                srv_cmd.append("-SkipDependencies")
+            if args.fresh_server:
+                srv_cmd.append("-Fresh")
+            if args.jobs:
+                srv_cmd += ["-Parallelism", str(args.jobs)]
+            rc = run(srv_cmd)
+            if rc != 0:
+                return rc
+        return 0
+
+    # Linux build
+    if args.profile == "dev":
+        print("[aila.py] Note: Linux uses DG2 AOT preset (linux-dev-aot) for --profile dev.", flush=True)
+    preset = "linux-release" if args.profile == "release" else "linux-dev-aot"
+    if args.clean:
+        target_path = REPO_ROOT / worker_dir
+        if target_path.exists():
+            shutil.rmtree(target_path)
+    cfg_cmd = ["cmake", "--preset", preset, "-B", worker_dir]
+    if args.aurex_dir:
+        cfg_cmd.append(f"-DAILA_AUREX_DIR={args.aurex_dir}")
+    rc = run(cfg_cmd)
+    if rc != 0:
+        return rc
+
+    bld_cmd = ["cmake", "--build", worker_dir]
+    if args.jobs:
+        bld_cmd += ["-j", str(args.jobs)]
+    if args.targets:
+        bld_cmd += ["--target", *args.targets]
+    rc = run(bld_cmd)
+    if rc != 0:
+        return rc
+
+    if args.with_server:
+        srv_env = os.environ.copy()
+        if args.jobs:
+            srv_env["JOBS"] = str(args.jobs)
+        srv_cmd = ["bash", str(REPO_ROOT / "tools" / "server" / "build-linux.sh"), worker_dir, server_dir]
+        if args.deps_dir:
+            srv_cmd.append(args.deps_dir)
+        rc = run(srv_cmd, env=srv_env)
+        if rc != 0:
+            return rc
+    return 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    worker_dir = args.build_dir or default_worker_dir(args.profile)
+    server_dir = args.server_dir or default_server_dir(worker_dir)
+    rc = 0
+
+    if args.suite in ("cpu", "all"):
+        label = "cpu|abi" if IS_WIN else "cpu"
+        rc = run(["ctest", "--test-dir", worker_dir, "-L", label, "--output-on-failure"])
+        if rc != 0:
+            return rc
+
+    if args.suite in ("qwen4exp",):
+        rc = run(["ctest", "--test-dir", worker_dir, "-L", "qwen4_exp", "--output-on-failure"])
+        if rc != 0:
+            return rc
+
+    if args.suite in ("server", "all"):
+        cmd = ["ctest", "--test-dir", server_dir, "--output-on-failure"]
+        if IS_WIN:
+            cmd += ["-C", "Release"]
+        rc = run(cmd)
+        if rc != 0:
+            return rc
+
+    if args.suite in ("socket-fake", "all"):
+        srv_bin = Path(server_dir) / ("AilaServer.exe" if IS_WIN else "AilaServer")
+        fake_bin = (Path(worker_dir) / "AilaFakeInferenceWorker.exe") if IS_WIN else (Path(server_dir) / "AilaFakeInferenceWorker")
+        rc = run([
+            sys.executable,
+            str(REPO_ROOT / "tests" / "server" / "socket_tests.py"),
+            "--server", str(srv_bin),
+            "--worker", str(fake_bin),
+            "--mode", "fake",
+            "--output", str(Path(server_dir) / "socket-tests-fake"),
+        ])
+        if rc != 0:
+            return rc
+
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="aila.py", description="Unified Aila build & test coordinator.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pb = sub.add_parser("build", help="Build Aila runtime/worker and optionally AilaServer")
+    pb.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="dev-aot")
+    pb.add_argument("--build-dir", help="Override worker/core build directory")
+    pb.add_argument("--server-dir", help="Override server build directory")
+    pb.add_argument("--deps-dir", help="Override server dependency root (Win -DependencyRoot / Linux deps-prefix)")
+    pb.add_argument("--aurex-dir", help="Override path to sibling Aurex repo")
+    pb.add_argument("--with-server", action="store_true", help="Also build AilaServer")
+    pb.add_argument("--skip-deps", action="store_true", help="Skip server dependency bootstrap (Windows)")
+    pb.add_argument("--fresh-server", action="store_true", help="Force --fresh on server CMake configure (Windows)")
+    pb.add_argument("--clean", action="store_true", help="Clean worker build directory first")
+    pb.add_argument("-j", "--jobs", type=int, help="Parallel build jobs")
+    pb.add_argument("--targets", nargs="*", help="Specific CMake targets to build")
+    pb.set_defaults(func=cmd_build)
+
+    pt = sub.add_parser("test", help="Run CTest and fake-worker socket test suites")
+    pt.add_argument("--suite", choices=["cpu", "server", "socket-fake", "qwen4exp", "all"], default="all")
+    pt.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="dev-aot")
+    pt.add_argument("--build-dir", help="Override worker/core build directory")
+    pt.add_argument("--server-dir", help="Override server build directory")
+    pt.set_defaults(func=cmd_test)
+
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

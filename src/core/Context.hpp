@@ -18,6 +18,9 @@
 #include "core/AsyncErrorState.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
+#ifdef __linux__
+#include "utils/DxgiMemory.hpp"
+#endif
 #include "utils/EnvUtils.hpp"
 
 // ============================================================
@@ -129,6 +132,9 @@ public:
     // falls back to all GPUs only if the system has no discrete GPUs.
     static std::vector<GpuDeviceInfo> enumerate_gpu_devices(bool discrete_only = true) {
         aila::env::ensure_sycl_runtime_initialized();
+#ifdef __linux__
+        aila::EnsureLocalVramMonitorInitialized();
+#endif
         std::vector<GpuDeviceInfo> l0_gpus;
         std::vector<GpuDeviceInfo> fallback_gpus;
         for (const auto& plat : sycl::platform::get_platforms()) {
@@ -651,6 +657,9 @@ public:
 private:
     static inline sycl::device select_default_device() {
         aila::env::ensure_sycl_runtime_initialized();
+#ifdef __linux__
+        aila::EnsureLocalVramMonitorInitialized();
+#endif
         return sycl::device(sycl::default_selector_v);
     }
 

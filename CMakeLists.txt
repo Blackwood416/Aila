@@ -32,6 +32,15 @@ endif()
 
 option(AILA_ALLOW_LEGACY_ONEAPI_BASELINE
     "Allow the temporary oneAPI 2025.3 comparison build" OFF)
+option(AILA_ENABLE_COMPILER_CACHE "Enable sccache/ccache compiler launcher if available" OFF)
+if(AILA_ENABLE_COMPILER_CACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(AILA_CCACHE_PROGRAM NAMES sccache ccache)
+    if(AILA_CCACHE_PROGRAM)
+        message(STATUS "Aila: enabling compiler cache via ${AILA_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${AILA_CCACHE_PROGRAM}")
+        set(CMAKE_C_COMPILER_LAUNCHER "${AILA_CCACHE_PROGRAM}")
+    endif()
+endif()
 option(AILA_SYCL_AOT_DG2
     "Compile Aila + Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
 option(AILA_SYCL_NO_RDC
@@ -190,6 +199,7 @@ if(WIN32 AND MSVC)
     get_filename_component(AILA_SYCL_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     file(GLOB AILA_SYCL_CANDIDATE_DLLS LIST_DIRECTORIES FALSE
         "${AILA_SYCL_COMPILER_BIN_DIR}/sycl*.dll")
+    list(SORT AILA_SYCL_CANDIDATE_DLLS COMPARE NATURAL ORDER DESCENDING)
     set(AILA_SYCL_RUNTIME_DLL "")
     string(TOUPPER "${CMAKE_BUILD_TYPE}" AILA_SYCL_BUILD_TYPE_UPPER)
     set(AILA_SYCL_DLL_PATTERN "^sycl[0-9]+\\.dll$")
@@ -566,6 +576,9 @@ add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
 target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
+if(NOT WIN32)
+    target_link_libraries(AilaCoreOps PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
 endif()
@@ -948,7 +961,7 @@ target_compile_definitions(AilaQwen4ExpSessionTests PRIVATE NOMINMAX WIN32_LEAN_
 target_link_libraries(AilaQwen4ExpSessionTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpSessionTests COMMAND AilaQwen4ExpSessionTests)
 set_tests_properties(AilaQwen4ExpSessionTests PROPERTIES
-    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference;qwen4_exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaQwen4ExpPpTests tests/models/Qwen4ExpPpTests.cpp)
@@ -1174,7 +1187,7 @@ target_include_directories(AilaQwen4ExpKernelTests PRIVATE
 target_link_libraries(AilaQwen4ExpKernelTests PRIVATE AilaCoreOps)
 add_test(NAME AilaQwen4ExpKernelTests COMMAND AilaQwen4ExpKernelTests)
 set_tests_properties(AilaQwen4ExpKernelTests PROPERTIES
-    LABELS "gpu;ops;qwen4exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;ops;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 add_executable(AilaGdnChunkTests tests/ops/GdnChunkTests.cpp)
 target_compile_definitions(AilaGdnChunkTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaGdnChunkTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1307,6 +1320,10 @@ target_link_libraries(AilaQwen4ExpModuleTests PRIVATE AilaModelQwen4Exp)
 add_test(NAME AilaQwen4ExpModuleTests COMMAND AilaQwen4ExpModuleTests)
 set_tests_properties(AilaQwen4ExpModuleTests PROPERTIES
     LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+add_test(NAME AilaQwen4ExpVisionTextReplayTests COMMAND AilaQwen4ExpModuleTests --vision-text-replay-only)
+set_tests_properties(AilaQwen4ExpVisionTextReplayTests PROPERTIES
+    ENVIRONMENT "AILA_Q4E_VISION_TEXT_REPLAY=1"
+    LABELS "gpu;models;qwen4_exp" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpGenerationTests tests/models/Qwen4ExpGenerationTests.cpp)
 target_compile_definitions(AilaQwen4ExpGenerationTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1357,7 +1374,7 @@ else()
 endif()
 add_test(NAME AilaQwen4ExpCpuExpertTests COMMAND AilaQwen4ExpCpuExpertTests)
 set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES
-    LABELS "gpu;ops;qwen4exp;h2a" RESOURCE_LOCK aila_gpu TIMEOUT 120)
+    LABELS "gpu;ops;qwen4_exp;h2a" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaQwen4ExpGpuQ8Tests tests/ops/Qwen4ExpGpuQ8Tests.cpp)
 target_compile_definitions(AilaQwen4ExpGpuQ8Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1369,11 +1386,11 @@ target_include_directories(AilaQwen4ExpGpuQ8Tests PRIVATE
 target_link_libraries(AilaQwen4ExpGpuQ8Tests PRIVATE AilaCoreOps)
 add_test(NAME AilaQwen4ExpGpuQ8Tests COMMAND AilaQwen4ExpGpuQ8Tests)
 set_tests_properties(AilaQwen4ExpGpuQ8Tests PROPERTIES
-    LABELS "gpu;ops;qwen4exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+    LABELS "gpu;ops;qwen4_exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_test(NAME AilaQwen4ExpGpuQ8FastTests COMMAND AilaQwen4ExpGpuQ8Tests)
 set_tests_properties(AilaQwen4ExpGpuQ8FastTests PROPERTIES
     ENVIRONMENT "AILA_Q4E_GPU_Q8_FAST_RTE=1"
-    LABELS "gpu;ops;qwen4exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+    LABELS "gpu;ops;qwen4_exp;q8" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(AilaMoeExpertXmxTests tests/ops/MoeExpertXmxTests.cpp)
 target_compile_definitions(AilaMoeExpertXmxTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1385,7 +1402,7 @@ target_include_directories(AilaMoeExpertXmxTests PRIVATE
 target_link_libraries(AilaMoeExpertXmxTests PRIVATE AilaCoreOps)
 add_test(NAME AilaMoeExpertXmxTests COMMAND AilaMoeExpertXmxTests)
 set_tests_properties(AilaMoeExpertXmxTests PROPERTIES
-    LABELS "gpu;ops;qwen4exp;prefill_xmx" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;ops;qwen4_exp;prefill_xmx" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpExpertReaderTests
     tests/models/Qwen4ExpExpertReaderTests.cpp
@@ -1429,7 +1446,7 @@ set_tests_properties(AilaQwen4ExpAdaptiveCacheTests PROPERTIES
     LABELS "gpu;models;qwen4_exp;cache" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 add_test(NAME AilaQwen4ExpAdaptiveCacheStressTests COMMAND AilaQwen4ExpAdaptiveCacheTests --stress)
 set_tests_properties(AilaQwen4ExpAdaptiveCacheStressTests PROPERTIES
-    LABELS "gpu;models;qwen4exp;cache;stress" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;models;qwen4_exp;cache;stress" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpArenaVerifyTests
     tests/models/Qwen4ExpArenaVerifyTests.cpp
@@ -1996,6 +2013,10 @@ if(WIN32)
     )
     target_link_directories(AilaRuntimeIsolationTests PRIVATE
         "${AILA_FAKE_WORKER_COMPILER_ROOT}/lib")
+    target_compile_options(AilaRuntimeIsolationTests PRIVATE
+        -fno-sycl
+        -Wno-unused-command-line-argument)
+    target_link_options(AilaRuntimeIsolationTests PRIVATE -fno-sycl)
     target_link_libraries(AilaRuntimeIsolationTests PRIVATE simdjson)
     add_dependencies(AilaRuntimeIsolationTests AilaFakeWorker)
     add_test(NAME AilaRuntimeIsolationTests COMMAND AilaRuntimeIsolationTests)
@@ -2009,10 +2030,6 @@ if(WIN32)
         AILA_PROXY_DLL_PATH="$<TARGET_FILE:AilaShared>"
         AILA_FAKE_WORKER_PATH="$<TARGET_FILE:AilaFakeWorker>"
     )
-    target_compile_options(AilaRuntimeIsolationTests PRIVATE
-        -fno-sycl
-        -Wno-unused-command-line-argument)
-    target_link_options(AilaRuntimeIsolationTests PRIVATE -fno-sycl)
     target_compile_options(AilaProxyAbiTests PRIVATE
         -fno-sycl
         -Wno-unused-command-line-argument)
