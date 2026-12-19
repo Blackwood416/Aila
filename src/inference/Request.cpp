@@ -744,4 +744,314 @@ std::vector<StepResult> RequestState::StepPipelinePingPongBeat(
     return tailSteps;
 }
 
+
+bool RequestState::SpecWindowEligible(size_t outputSlots) const {
+    std::lock_guard<std::mutex> lock(stepMutex);
+    if (outputSlots < 2 || snapshot.status != RequestStatus::Decode ||
+        cancelRequested.load(std::memory_order_acquire) ||
+        verifiedBonus.has_value() || pendingToken < 0 ||
+        !session || !session->SupportsDecodeWindow() || !session->IsSpecWindowValid()) {
+        return false;
+    }
+    const auto& g = options.generation;
+    if (g.repetition_penalty != 1.0f || g.presence_penalty != 0.0f || g.frequency_penalty != 0.0f ||
+        options.forceHostSampling || options.legacyPrefillLogits || forcingThinkingClose) {
+        return false;
+    }
+    const int effTopK = (g.top_k <= 0 || g.top_k > session->VocabSize())
+        ? session->VocabSize() : g.top_k;
+    const bool sampleWindowOk = !g.do_sample ||
+        (effTopK > 0 && effTopK <= 64 && g.temperature > 0.0f && g.top_p > 0.0f &&
+         aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1) != 0);
+    if (!sampleWindowOk) return false;
+    if (static_cast<size_t>(g.max_new_tokens) <= snapshot.generatedIds.size()) return false;
+    size_t maxWindowLimit = std::min<size_t>(
+        static_cast<size_t>(std::max(1, session->MaxDecodeWindowWidth())),
+        static_cast<size_t>(g.max_new_tokens) - snapshot.generatedIds.size());
+    if (options.thinkingBudget && insideThinking &&
+        (!options.thinkingBudget->closeOnce || !thinkingCloseWasForced)) {
+        const size_t remThink = (options.thinkingBudget->maxTokens > thinkingTokensUsed)
+            ? size_t(options.thinkingBudget->maxTokens - thinkingTokensUsed) : 0;
+        if (remThink < 2) return false;
+        maxWindowLimit = std::min(maxWindowLimit, remThink);
+    }
+    const bool suppressToolEos = options.toolCallGuard && insideToolCall && !options.stopTokenIds.empty() &&
+        (options.toolCallGuard->maxToolTokens == 0 ||
+         toolCallTokensUsed < options.toolCallGuard->maxToolTokens);
+    if (suppressToolEos && options.toolCallGuard->maxToolTokens > 0) {
+        const size_t remTool = size_t(options.toolCallGuard->maxToolTokens - toolCallTokensUsed);
+        if (remTool < 2) return false;
+        maxWindowLimit = std::min(maxWindowLimit, remTool);
+    }
+    return maxWindowLimit >= 2;
+}
+
+std::shared_ptr<void> RequestState::BeginPipelineSpecPingPong(
+    const std::vector<std::shared_ptr<RequestState>>& requests) {
+    if (requests.empty()) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong requires at least one request");
+    }
+    std::vector<SessionState*> sessions;
+    sessions.reserve(requests.size());
+    for (const auto& r : requests) {
+        if (!r || !r->session) {
+            throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong request/session is null");
+        }
+        sessions.push_back(r->session.get());
+    }
+    return SessionState::BeginPipelineSpecPingPong(sessions);
+}
+
+std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
+    const std::shared_ptr<RequestState>& anchor,
+    void* poolHandle,
+    const std::shared_ptr<RequestState>& stage0Req,
+    size_t stage0OutputSlots,
+    uint32_t stage0Slot,
+    SpecPingPongInflightState& outStage0State,
+    SpecPingPongInflightState* inflightTailState,
+    size_t tailOutputSlots,
+    uint32_t tailSlot,
+    bool tailDraftNext,
+    const std::vector<std::shared_ptr<RequestState>>& preludeDraftReqs) {
+    outStage0State = SpecPingPongInflightState{};
+    if (!anchor || !poolHandle) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong beat requires valid anchor and pool");
+    }
+
+    std::vector<std::shared_ptr<RequestState>> allRetained;
+    if (stage0Req) allRetained.push_back(stage0Req);
+    if (inflightTailState && inflightTailState->request) allRetained.push_back(inflightTailState->request);
+    for (const auto& r : preludeDraftReqs) {
+        if (r) allRetained.push_back(r);
+    }
+    if (allRetained.empty()) {
+        (void)SessionState::ExecutePipelineSpecPingPongBeat(
+            anchor->session.get(), poolHandle, nullptr, 0u, nullptr, 0u, {});
+        return {};
+    }
+
+    // Deduplicate while preserving stepInProgress + lock order.
+    std::vector<RequestState*> lockOrder;
+    lockOrder.reserve(allRetained.size());
+    for (const auto& r : allRetained) lockOrder.push_back(r.get());
+    std::sort(lockOrder.begin(), lockOrder.end());
+    lockOrder.erase(std::unique(lockOrder.begin(), lockOrder.end()), lockOrder.end());
+
+    if (stage0Req && inflightTailState && inflightTailState->request &&
+        stage0Req.get() == inflightTailState->request.get()) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong stage0 and tail must be disjoint");
+    }
+
+    struct ReleaseFlags {
+        std::vector<std::atomic<bool>*> flags;
+        ~ReleaseFlags() {
+            for (auto* f : flags) f->store(false, std::memory_order_release);
+        }
+    } releaseFlags;
+    releaseFlags.flags.reserve(lockOrder.size());
+    for (auto* r : lockOrder) {
+        bool expected = false;
+        if (!r->stepInProgress.compare_exchange_strong(expected, true,
+                std::memory_order_acquire, std::memory_order_relaxed)) {
+            throw Error(ErrorCode::Busy, "PP spec ping-pong request step is already in progress");
+        }
+        releaseFlags.flags.push_back(&r->stepInProgress);
+    }
+
+    aila::ScopedLogDeferral deferLogs;
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(lockOrder.size());
+    for (auto* r : lockOrder) locks.emplace_back(r->stepMutex);
+
+    auto makeAcceptSelector = [](const RequestState& req) -> DecodeWindowSelector {
+        return [&req](int tok) -> bool {
+            if (req.cancelRequested.load(std::memory_order_acquire)) return false;
+            if (std::find(req.options.stopTokenIds.begin(), req.options.stopTokenIds.end(), tok) !=
+                req.options.stopTokenIds.end()) return false;
+            if (req.options.thinkingBudget && tok == req.options.thinkingBudget->openTokenId) return false;
+            if (req.options.toolCallGuard &&
+                (tok == req.options.toolCallGuard->openTokenId ||
+                 tok == req.options.toolCallGuard->closeTokenId)) return false;
+            return true;
+        };
+    };
+
+    auto computeWindowBudget = [](const RequestState& req, int& outTotalRem) -> int {
+        const auto& g = req.options.generation;
+        const size_t remTotal = (static_cast<size_t>(g.max_new_tokens) > req.snapshot.generatedIds.size())
+            ? (static_cast<size_t>(g.max_new_tokens) - req.snapshot.generatedIds.size()) : 0;
+        size_t lim = remTotal;
+        if (req.options.thinkingBudget && req.insideThinking &&
+            (!req.options.thinkingBudget->closeOnce || !req.thinkingCloseWasForced)) {
+            const size_t remThink = (req.options.thinkingBudget->maxTokens > req.thinkingTokensUsed)
+                ? size_t(req.options.thinkingBudget->maxTokens - req.thinkingTokensUsed) : 0;
+            lim = std::min(lim, remThink);
+        }
+        const bool suppressToolEos = req.options.toolCallGuard && req.insideToolCall &&
+            !req.options.stopTokenIds.empty() &&
+            (req.options.toolCallGuard->maxToolTokens == 0 ||
+             req.toolCallTokensUsed < req.options.toolCallGuard->maxToolTokens);
+        if (suppressToolEos && req.options.toolCallGuard->maxToolTokens > 0) {
+            const size_t remTool = size_t(req.options.toolCallGuard->maxToolTokens - req.toolCallTokensUsed);
+            lim = std::min(lim, remTool);
+        }
+        outTotalRem = static_cast<int>(std::min<size_t>(lim, static_cast<size_t>(1 << 20)));
+        const int maxW = std::max(1, req.session->MaxDecodeWindowWidth());
+        return static_cast<int>(std::min<size_t>(lim, static_cast<size_t>(maxW)));
+    };
+
+    std::optional<SamplingInput> s0Sampling;
+    SessionSpecPingPongInput s0Input{};
+    const SessionSpecPingPongInput* s0Ptr = nullptr;
+    if (stage0Req) {
+        auto& req = *stage0Req;
+        int totalRem = 0;
+        const int maxEmit = computeWindowBudget(req, totalRem);
+        const bool suppressToolEos = req.options.toolCallGuard && req.insideToolCall &&
+            !req.options.stopTokenIds.empty() &&
+            (req.options.toolCallGuard->maxToolTokens == 0 ||
+             req.toolCallTokensUsed < req.options.toolCallGuard->maxToolTokens);
+        if (req.options.generation.do_sample || suppressToolEos) {
+            s0Sampling.emplace(SamplingInput{
+                req.options.generation, req.snapshot.generatedIds, req.rng,
+                req.options.forceHostSampling, req.options.legacyPrefillLogits,
+                suppressToolEos ? &req.options.stopTokenIds : nullptr});
+        }
+        outStage0State.request = stage0Req;
+        outStage0State.pendingToken = req.pendingToken;
+        outStage0State.maxEmitTokens = maxEmit;
+        outStage0State.totalRemBudget = totalRem;
+        outStage0State.suppressToolEos = suppressToolEos;
+        outStage0State.doSample = req.options.generation.do_sample;
+
+        s0Input.session = req.session.get();
+        s0Input.pendingToken = req.pendingToken;
+        s0Input.maxEmitTokens = maxEmit;
+        s0Input.acceptToken = makeAcceptSelector(req);
+        s0Input.sampling = s0Sampling ? &*s0Sampling : nullptr;
+        s0Ptr = &s0Input;
+        (void)stage0OutputSlots;
+    }
+
+    std::optional<SamplingInput> tailSampling;
+    SessionSpecPingPongInput tailInput{};
+    const SessionSpecPingPongInput* tailPtr = nullptr;
+    if (inflightTailState && inflightTailState->request) {
+        auto& req = *inflightTailState->request;
+        if (inflightTailState->doSample || inflightTailState->suppressToolEos) {
+            tailSampling.emplace(SamplingInput{
+                req.options.generation, req.snapshot.generatedIds, req.rng,
+                req.options.forceHostSampling, req.options.legacyPrefillLogits,
+                inflightTailState->suppressToolEos ? &req.options.stopTokenIds : nullptr});
+        }
+        tailInput.session = req.session.get();
+        tailInput.pendingToken = inflightTailState->pendingToken;
+        tailInput.maxEmitTokens = inflightTailState->maxEmitTokens;
+        tailInput.acceptToken = makeAcceptSelector(req);
+        tailInput.sampling = tailSampling ? &*tailSampling : nullptr;
+        tailInput.draftNextIfContinuing = tailDraftNext;
+        tailInput.nextMaxEmitTokens = inflightTailState->totalRemBudget;
+        tailInput.nextSampling = tailSampling ? &*tailSampling : nullptr;
+        tailPtr = &tailInput;
+    }
+
+    std::vector<std::optional<SamplingInput>> pdSamplings(preludeDraftReqs.size());
+    std::vector<SessionSpecPingPongInput> pdInputs;
+    pdInputs.reserve(preludeDraftReqs.size());
+    for (size_t i = 0; i < preludeDraftReqs.size(); ++i) {
+        auto& req = *preludeDraftReqs[i];
+        int totalRem = 0;
+        const int maxEmit = computeWindowBudget(req, totalRem);
+        const bool suppressToolEos = req.options.toolCallGuard && req.insideToolCall &&
+            !req.options.stopTokenIds.empty() &&
+            (req.options.toolCallGuard->maxToolTokens == 0 ||
+             req.toolCallTokensUsed < req.options.toolCallGuard->maxToolTokens);
+        if (req.options.generation.do_sample || suppressToolEos) {
+            pdSamplings[i].emplace(SamplingInput{
+                req.options.generation, req.snapshot.generatedIds, req.rng,
+                req.options.forceHostSampling, req.options.legacyPrefillLogits,
+                suppressToolEos ? &req.options.stopTokenIds : nullptr});
+        }
+        SessionSpecPingPongInput in{};
+        in.session = req.session.get();
+        in.pendingToken = req.pendingToken;
+        in.maxEmitTokens = maxEmit;
+        in.acceptToken = makeAcceptSelector(req);
+        in.sampling = pdSamplings[i] ? &*pdSamplings[i] : nullptr;
+        pdInputs.push_back(std::move(in));
+    }
+
+    std::vector<StepResult> publishedSteps;
+    try {
+        auto tailWindow = SessionState::ExecutePipelineSpecPingPongBeat(
+            anchor->session.get(), poolHandle, s0Ptr, stage0Slot, tailPtr, tailSlot, pdInputs);
+
+        if (stage0Req) {
+            stage0Req->pendingToken = -1;
+            stage0Req->decodeBatchReady.store(false, std::memory_order_release);
+        }
+
+        if (inflightTailState && inflightTailState->request) {
+            auto& req = *inflightTailState->request;
+            if (req.cancelRequested.load(std::memory_order_acquire)) {
+                publishedSteps.push_back(req.Finish(RequestStatus::Cancelled));
+            } else if (tailWindow) {
+                req.usedDecodeWindow = true;
+                std::vector<int> tokens;
+                tokens.reserve(static_cast<size_t>(1 + (tailWindow->firstTokenCached ? 1 + tailWindow->extraBonusCount : 0)));
+                tokens.push_back(tailWindow->tokenId);
+                if (tailWindow->firstTokenCached && tailWindow->bonusTokenId) {
+                    tokens.push_back(*tailWindow->bonusTokenId);
+                    for (int i = 0; i < tailWindow->extraBonusCount; ++i) {
+                        tokens.push_back(tailWindow->extraBonusTokenIds[static_cast<size_t>(i)]);
+                    }
+                }
+                const size_t maxPub = std::max<size_t>(1, tailOutputSlots);
+                for (size_t k = 0; k < tokens.size(); ++k) {
+                    if (k < maxPub) {
+                        ExecutionResult er{tokens[k], {}};
+                        StepResult sr = req.PublishSample(std::move(er), false);
+                        publishedSteps.push_back(sr);
+                        if (IsTerminal(sr.status)) break;
+                    } else {
+                        // Ring buffer filled mid-window: stash remaining verified tokens for zero-cost drain.
+                        req.pendingToken = -1;
+                        req.verifiedBonus = tokens[k];
+                        req.verifiedExtraBonusCount = 0;
+                        req.verifiedExtraBonusIdx = 0;
+                        for (size_t j = k + 1; j < tokens.size() && req.verifiedExtraBonusCount < DecodeWindowResult::kMaxExtraBonus; ++j) {
+                            req.verifiedExtraBonus[static_cast<size_t>(req.verifiedExtraBonusCount++)] = tokens[j];
+                        }
+                        req.decodeBatchReady.store(false, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
+        }
+    } catch (const Error& error) {
+        for (auto* r : lockOrder) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, error.what(), error.Code());
+            }
+        }
+        throw;
+    } catch (const std::exception& error) {
+        for (auto* r : lockOrder) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, error.what());
+            }
+        }
+        throw;
+    } catch (...) {
+        for (auto* r : lockOrder) {
+            if (!IsTerminal(r->snapshot.status)) {
+                (void)r->Finish(RequestStatus::Failed, "Unknown PP spec ping-pong failure");
+            }
+        }
+        throw;
+    }
+    return publishedSteps;
+}
+
 } // namespace aila::inference

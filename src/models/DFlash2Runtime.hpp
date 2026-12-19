@@ -62,6 +62,30 @@ struct DFlash2StepResult {
     bool stopped_budget = false;
 };
 
+struct DFlash2SpecSessionCtx {
+    Qwen4ExpBnb4Backend::Session* session = nullptr;
+    DFlash2DraftModel::State* state = nullptr;
+    int32_t anchor_token = -1;
+    std::vector<int32_t> verify_ids;   // [B]: [anchor, prop_0, ..., prop_{B-2}]
+    std::vector<float> draft_margins;  // [B-1]
+    DFlash2DraftDist draft_dist{};
+    int block_off = 0;                 // offset within current B-token draft block
+    bool used_l0_draft = false;
+    bool has_draft = false;
+    bool stage0_was_l0 = false;
+};
+
+struct DFlash2PendingStage0Rollback {
+    bool valid = false;
+    Qwen4ExpBnb4Backend::Session* session = nullptr;
+    std::array<int32_t, 4> verify_tokens{};
+    int chunk_start_pos = 0;
+    int chunk = 0;
+    int commit_len = 0;
+    int restore_idxk_slots = 0;
+    bool stage0_was_l0 = true;
+};
+
 class DFlash2Runtime {
 public:
     DFlash2Runtime();
@@ -165,6 +189,35 @@ public:
     void SuspendState(Context& ctx, DFlash2DraftModel::State& state);
     void ResumeState(Context& ctx, DFlash2DraftModel::State& state);
 
+    // --- Overlapped PP=2 Speculative Ping-Pong hooks (Qwen4Exp) ---
+    void DraftQwen4ExpSpecPingPong(Qwen4ExpBnb4Backend& target,
+                                   Qwen4ExpBnb4Backend::Session& session,
+                                   DFlash2DraftModel::State& state,
+                                   int32_t anchor_token,
+                                   const DFlash2DraftSamplingParams* sampling,
+                                   DFlash2SpecSessionCtx& out_ctx);
+    int ChooseQwen4ExpVerifyChunk(const DFlash2SpecSessionCtx& sctx,
+                                  int max_emit_tokens,
+                                  bool do_sample) const;
+    void RunQwen4ExpSpecStage0(Context& head_ctx,
+                               Qwen4ExpBnb4Backend& head_target,
+                               DFlash2SpecSessionCtx& sctx,
+                               int chunk,
+                               uint32_t slot,
+                               const DFlash2PendingStage0Rollback* prev_rb);
+    DFlash2StepResult RunQwen4ExpSpecStageTailAndDraft(
+        Qwen4ExpBnb4Backend& head_target,
+        DFlash2SpecSessionCtx& sctx,
+        int chunk,
+        uint32_t slot,
+        int max_emit_tokens,
+        const std::function<bool(int32_t)>& is_eos,
+        const DFlash2DraftSamplingParams* sampling,
+        DFlash2PendingStage0Rollback& out_stage0_rb,
+        bool draft_next_if_continuing,
+        const DFlash2DraftSamplingParams* next_sampling);
+    void FlushQwen4ExpSpecStage0Rollback(uint32_t slot, DFlash2PendingStage0Rollback& rb);
+
 private:
     void EnsureCommonBuffers(Context& ctx);
     void EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& target);
@@ -184,6 +237,8 @@ private:
     Qwen4ExpBnb4Backend::Session& Q4StageSession(Qwen4ExpBnb4Backend::Session& head_sess, size_t stage_idx);
     void MergePeerAuxTapsToTail(Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev,
                                 int rows, bool use_l0_decode_path);
+    void ScatterReceivedStage0AuxToTail(bf16* tail_dst_dev, int rows, bool use_l0_decode_path);
+    Q4StageState& GetQ4Stage0Slot(uint32_t slot);
     void CaptureQwen4ExpStage(Q4StageState& st, Qwen4ExpBnb4Backend::Session& session,
                               bool sycl_already_idle);
     void CaptureQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
@@ -240,6 +295,7 @@ private:
 
     // Qwen4Exp per-stage GDN + PLE + QSA checkpoint, replay, and cross-stage aux tap buffers
     std::vector<std::unique_ptr<Q4StageState>> q4_stages_;
+    std::unique_ptr<Q4StageState> q4_stage0_slot1_;
     size_t q4_state_floats_ = 0;
     size_t q4_conv_floats_ = 0;
     size_t q4_ple_row_floats_ = 0;

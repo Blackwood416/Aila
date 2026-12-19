@@ -285,6 +285,7 @@ public:
         Session& operator=(Session&&) = delete;
 
         int CurrentLength() const { return currentLength_; }
+        int PipelineTailLength() const noexcept { return (!peer_sessions_.empty() && peer_sessions_.back()) ? peer_sessions_.back()->CurrentLength() : currentLength_; }
         int Capacity() const { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
@@ -386,7 +387,9 @@ public:
         std::vector<int> embeddingOverridePositions_;
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
-        std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
+        static constexpr int kL0DecodePlanWays = 2;
+        std::array<std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kL0DecodePlanWays>, 4> l0_decode_plans_;
+        std::array<int, 4> l0_decode_plan_next_evict_{};
         // Follower stage sessions when this backend is a pipeline head (size == pp_peers_.size()).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
@@ -416,6 +419,14 @@ public:
     void ForwardDecodeStage0(Context& ctx, const std::vector<Session*>& sessions,
                              const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot);
     Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
+                                   int* outL0ArgmaxRows = nullptr,
+                                   std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
+    void ForwardVerifyStage0(Context& ctx, Session& session,
+                             const int* tokenIdsDevice, const int* hostTokenIds,
+                             int count, uint32_t slot,
+                             const void* stageAuxSrcDev = nullptr, size_t stageAuxBytes = 0);
+    Tensor& ForwardVerifyStageTail(Session& headSession, int count, uint32_t slot,
+                                   void* tailAuxDstDev = nullptr, size_t tailAuxCap = 0,
                                    int* outL0ArgmaxRows = nullptr,
                                    std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
     bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
@@ -727,6 +738,9 @@ private:
         int aux_row_offset = 0;
         bf16* linear_inputs_dev = nullptr;
         int linear_inputs_stride = 0;
+        // True when the caller (DFlash2Runtime) captures and restores indexer_k[0..2] tail
+        // on rollback for this stage even if this stage owns 0 DFlash2 tap layers.
+        bool indexer_tail_rollback_safe = false;
     };
     DFlash2CaptureHook dflash2_capture_{};
     friend class InferenceEngine;
@@ -866,7 +880,7 @@ private:
     void (*resident_probe_)(void*,Qwen4ExpBnb4Backend&,int) = nullptr;
     sycl::event RunResidentDecode(Context& ctx, int layer, bool fuse_shared, int count,
                                   bool verify_rows = false);
-    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false);
+    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false, int plan_way = 0);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
     bool BuildL0BatchDecodePlan(Context& ctx, const std::vector<Session*>& sessions,

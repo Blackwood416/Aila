@@ -30,6 +30,28 @@ public:
         std::vector<sycl::ext::oneapi::bfloat16> suspendedLastHidden;
         std::vector<Snapshot> snapshots;
     };
+    struct SpecSessionCtx {
+        Qwen4ExpBnb4Backend::Session* session = nullptr;
+        State* state = nullptr;
+        std::array<int, 4> proposal{};
+        int width = 0;
+        int start = 0;
+        int savedDraftBlocksAfterStep1 = 0;
+        int effK = 1;
+        bool doSample = false;
+        bool allDraftL0 = false;
+        bool hasDraft = false;
+        std::array<int32_t, 3 * 64> draftTopkIds{};
+        std::array<float, 3 * 64> draftTopkProbs{};
+    };
+    struct PendingStage0Rollback {
+        bool valid = false;
+        Qwen4ExpBnb4Backend::Session* session = nullptr;
+        std::array<int, 4> proposal{};
+        int start = 0;
+        int width = 0;
+        int emitted = 0;
+    };
     Qwen4ExpMtpRuntime(Context&, Qwen4ExpBnb4Backend&, ModelWeights&, int capacity);
     ~Qwen4ExpMtpRuntime();
     static size_t SessionBytes(int capacity);
@@ -58,6 +80,17 @@ public:
     aila::inference::DecodeWindowResult ForwardWindow(Qwen4ExpBnb4Backend::Session&,
         State&, int pending, const aila::inference::DecodeWindowSelector&, int maxWidth = 0,
         const aila::inference::SamplingInput* sampling = nullptr);
+    // --- Overlapped PP=2 Speculative Ping-Pong hooks ---
+    void DraftForSpecPingPong(Qwen4ExpBnb4Backend::Session&, State&, int pending, int maxWidth,
+                              const aila::inference::SamplingInput* sampling, SpecSessionCtx& outCtx);
+    void RunSpecStage0(Qwen4ExpBnb4Backend::Session&, const SpecSessionCtx&, uint32_t slot,
+                       const PendingStage0Rollback* prevRb);
+    aila::inference::DecodeWindowResult RunSpecStageTailAndDraft(
+        Qwen4ExpBnb4Backend::Session&, State&, SpecSessionCtx&, uint32_t slot,
+        const aila::inference::DecodeWindowSelector&, const aila::inference::SamplingInput* sampling,
+        PendingStage0Rollback& outStage0Rb,
+        bool draftNext, int nextPendingLimit, const aila::inference::SamplingInput* nextSampling);
+    void FlushSpecStage0Rollback(uint32_t slot, PendingStage0Rollback& rb);
 private:
     Context& headCtx;
     Qwen4ExpBnb4Backend& headTarget;
@@ -92,6 +125,8 @@ private:
     struct L0RollbackCache;
     struct StageState;
     std::vector<std::unique_ptr<StageState>> stages_;
+    std::unique_ptr<StageState> stage0_slot1_;
+    StageState& GetStage0Slot(uint32_t slot);
 
     Qwen4ExpBnb4Backend::Session& StageSession(Qwen4ExpBnb4Backend::Session& headSess, size_t stageIdx);
     void BindStageCheckpoint(StageState&, Qwen4ExpBnb4Backend::Session&, RecurrentCheckpointPtrs&);

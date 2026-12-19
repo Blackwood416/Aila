@@ -196,7 +196,7 @@ void fill_kv_stream_write_desc(aurex::detail::KvStreamWriteDesc& dst,
 
 } // namespace
 
-bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int rows, bool sparse_phase) {
+bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int rows, bool sparse_phase, int plan_way) {
     if (rows < 1 || rows > 4) return false;
     const bool dims_ok =
         (hidden_size_ == 2560 && cfg_.hc_lowrank == 320 && cfg_.num_experts == 512) ||
@@ -291,7 +291,9 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             }
             // tail_only ring wrap inside prepare_q_compress_k is rollback-exact for rows <= 2,
             // and for rows <= 4 when DFlash2 captures and restores the pre-chunk indexer_k[0..2] tail.
-            if (rows > 2 && cache.indexer_k_tail_only && dflash2_capture_.aux_hidden_concat_dev == nullptr) return false;
+            if (rows > 2 && cache.indexer_k_tail_only &&
+                !dflash2_capture_.indexer_tail_rollback_safe &&
+                dflash2_capture_.aux_hidden_concat_dev == nullptr) return false;
             if (cache.kv_stream_enabled) {
                 if (!cache.kv_stream_map.valid() || !buf_.qsa_resolved_blocks.valid() ||
                     buf_.qsa_resolved_blocks.shape(0) < rows ||
@@ -1045,7 +1047,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     plan->compiled = true;
     const bool dbg_mono = plan->monolithic_enabled;
-    session.l0_decode_plans_[static_cast<size_t>(rows - 1)] = std::move(plan);
+    session.l0_decode_plans_[static_cast<size_t>(rows - 1)][static_cast<size_t>(plan_way)] = std::move(plan);
     AILA_LOG_DEBUG("[Q4E L0Decode] compiled %d-layer rows=%d single-queue native L0 decode plan "
                    "(hidden=%d, experts=%d, q8_head=1, monolithic=%d, sparse=%d, kv_stream=%d, kv_i8=%d, tail_only=%d, capacity=%d)",
                    cfg_.num_hidden_layers, rows, hidden_size_, cfg_.num_experts,
@@ -1062,12 +1064,13 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     static const bool s_l0_decode = aila::env::read_flag("AILA_Q4E_L0_DECODE", true);
     if (!s_l0_decode) return false;
 
-    auto& plan_slot = session.l0_decode_plans_[static_cast<size_t>(count - 1)];
+    auto& plan_ways = session.l0_decode_plans_[static_cast<size_t>(count - 1)];
+    const bool has_any_plan = (plan_ways[0] != nullptr || plan_ways[1] != nullptr);
 
     // For count==1, activate on the 2nd consecutive count==1 decode step so MTP mode
     // (which only runs count==1 once at token 0 before switching to count>=2 verify windows)
     // avoids building an unused single-token L0 plan.
-    if (count == 1 && !plan_slot && stage_cfg_.is_first_stage() && consecutive_b1_decode_steps_ < 1) return false;
+    if (count == 1 && !has_any_plan && stage_cfg_.is_first_stage() && consecutive_b1_decode_steps_ < 1) return false;
 
     static const std::string s_dump_dir = aila::env::read_string("AILA_DEBUG_Q4E_DUMP_DIR", "");
     static const bool s_profile = aila::env::read_flag("AILA_PROFILE_Q4E_DECODE", false);
@@ -1098,7 +1101,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     const bool is_first = stage_cfg_.is_first_stage();
     const bool is_last = stage_cfg_.is_last_stage();
     if (count > 1) {
-        if (!verify_down_.valid() || buf_.logits.shape(0) < count ||
+        if (!verify_down_.valid() || (is_last && buf_.logits.shape(0) < count) ||
             verification_hidden_in_for_test_ || verification_attn_in_for_test_ ||
             verification_attn_raw_for_test_ || verification_attn_out_for_test_ ||
             verification_router_inputs_for_test_ || verification_router_x_for_test_) {
@@ -1146,7 +1149,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     const void* expected_qsa_resolved = (cur_kv_stream && buf_.qsa_resolved_blocks.valid())
         ? buf_.qsa_resolved_blocks.data() : nullptr;
 
-    const bool plan_valid = plan_slot && plan_slot->compiled &&
+    auto is_plan_valid = [&](const std::unique_ptr<Qwen4ExpL0DecodePlan>& plan_slot) -> bool {
+        return plan_slot && plan_slot->compiled &&
         plan_slot->rows == count &&
         plan_slot->sparse_phase == sparse_phase &&
         plan_slot->kv_stream_enabled == cur_kv_stream &&
@@ -1192,14 +1196,32 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
                  plan_slot->indexer_k_ptr0 == c0->indexer_k.data() &&
                  plan_slot->compressed_k_ptr0 == c0->indexer_compressed_k.data() &&
                  plan_slot->page_table_ptr0 == (cur_kv_stream ? c0->kv_stream_map.page_table.data() : nullptr)));
-    if (!plan_valid) {
-        plan_slot.reset();
-        if (!BuildL0DecodePlan(ctx, session, count, sparse_phase)) {
-            return false;
+    };
+    int matched_way = -1;
+    for (int w = 0; w < Session::kL0DecodePlanWays; ++w) {
+        if (is_plan_valid(plan_ways[static_cast<size_t>(w)])) {
+            matched_way = w;
+            break;
         }
     }
+    if (matched_way < 0) {
+        int target_way = -1;
+        for (int w = 0; w < Session::kL0DecodePlanWays; ++w) {
+            if (!plan_ways[static_cast<size_t>(w)]) { target_way = w; break; }
+        }
+        if (target_way < 0) {
+            int& next_ev = session.l0_decode_plan_next_evict_[static_cast<size_t>(count - 1)];
+            target_way = next_ev;
+            next_ev = (next_ev + 1) % Session::kL0DecodePlanWays;
+        }
+        plan_ways[static_cast<size_t>(target_way)].reset();
+        if (!BuildL0DecodePlan(ctx, session, count, sparse_phase, target_way)) {
+            return false;
+        }
+        matched_way = target_way;
+    }
 
-    auto& plan = *plan_slot;
+    auto& plan = *plan_ways[static_cast<size_t>(matched_way)];
     auto& actx = *plan.actx;
     using prof_clock = std::chrono::steady_clock;
     auto prof_ms = [](prof_clock::time_point a, prof_clock::time_point b) {
@@ -1779,7 +1801,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     }
 
     session.currentLength_ = cached_len;
-    last_forward_was_l0_ = (count == 1 && !used_sycl_tail);
+    last_forward_was_l0_ = !used_sycl_tail;
 
     if (s_work_summary) {
         const auto& a = adaptive_cache_.Stats();
@@ -3603,6 +3625,72 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeStageTail(
             (void)tail.backend->ForwardDecodeBatchFollowerStage(*tail.ctx, peer_sessions);
         }
     }
+    if (outL0ArgmaxRows) *outL0ArgmaxRows = tail.backend->last_l0_argmax_rows_;
+    if (outL0Argmax) *outL0Argmax = tail.backend->last_l0_argmax_;
+    return tail.backend->lastTokenLogits_;
+}
+
+void Qwen4ExpBnb4Backend::ForwardVerifyStage0(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    int count, uint32_t slot,
+    const void* stageAuxSrcDev, size_t stageAuxBytes) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("Qwen4Exp PP Verify Ping-Pong requires 2-stage pipeline head");
+    }
+    if (count < 2 || count > 4) {
+        throw std::invalid_argument("ForwardVerifyStage0: count must be in 2..4");
+    }
+    if (session.peer_sessions_.size() != pp_peers_.size() || !session.peer_sessions_.back()) {
+        throw std::runtime_error("ForwardVerifyStage0: peer session mismatch");
+    }
+    ForwardOptions opts{SnapshotPolicy::None, true};
+    opts.decode_verification = true;
+    opts.host_token_ids = hostTokenIds;
+    opts.keep_logits_on_tail_stage = true;
+    if (!TryForwardL0Decode(ctx, session, tokenIdsDevice, opts, count)) {
+        (void)ForwardImpl(ctx, session, tokenIdsDevice, count, /*lastTokenOnly=*/false, opts,
+                          /*run_pp_relay=*/false);
+    }
+    const size_t h4_bytes = StageHidden4Bytes(count);
+    aila::multigpu::TransferMeta meta{};
+    meta.rows = count;
+    meta.start_pos = session.currentLength_ - count;
+    meta.hidden_bytes = h4_bytes;
+    meta.aux_bytes = stageAuxBytes;
+    pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes,
+                        stageAuxSrcDev, stageAuxBytes, meta);
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardVerifyStageTail(
+    Session& headSession, int count, uint32_t slot,
+    void* tailAuxDstDev, size_t tailAuxCap,
+    int* outL0ArgmaxRows, std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("Qwen4Exp PP Verify Ping-Pong requires 2-stage pipeline head");
+    }
+    if (count < 2 || count > 4) {
+        throw std::invalid_argument("ForwardVerifyStageTail: count must be in 2..4");
+    }
+    if (headSession.peer_sessions_.empty() || !headSession.peer_sessions_.back()) {
+        throw std::runtime_error("ForwardVerifyStageTail: missing peer session");
+    }
+    auto& tail = pp_peers_.back();
+    auto& peer_sess = *headSession.peer_sessions_.back();
+    const size_t h4_bytes = StageHidden4Bytes(count);
+    tail.backend->EnsureStageHidden4Capacity(*tail.ctx, count);
+    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHidden4Data(), h4_bytes,
+                              tailAuxDstDev, tailAuxCap);
+
+    ForwardOptions peer_opts{SnapshotPolicy::None, true};
+    peer_opts.decode_verification = true;
+    peer_opts.need_logits = true;
+    peer_opts.keep_logits_on_tail_stage = true;
+    if (!tail.backend->TryForwardL0Decode(*tail.ctx, peer_sess, nullptr, peer_opts, count)) {
+        (void)tail.backend->ForwardFollowerStage(*tail.ctx, peer_sess, count, /*lastTokenOnly=*/false, peer_opts);
+    }
+    last_l0_argmax_ = tail.backend->last_l0_argmax_;
+    last_l0_argmax_rows_ = tail.backend->last_l0_argmax_rows_;
     if (outL0ArgmaxRows) *outL0ArgmaxRows = tail.backend->last_l0_argmax_rows_;
     if (outL0Argmax) *outL0Argmax = tail.backend->last_l0_argmax_;
     return tail.backend->lastTokenLogits_;

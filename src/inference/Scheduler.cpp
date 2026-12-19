@@ -5,6 +5,7 @@
 #include <array>
 #include <condition_variable>
 #include <limits>
+#include <deque>
 #include <list>
 #include <string_view>
 #include <thread>
@@ -390,6 +391,151 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     // True inter-step continuous 2-microbatch Ping-Pong for 2-stage PP:
     // overlaps Stage 0 (GPU 0) of micro-batch B with Stage 1 + sampling (GPU 1) of micro-batch A,
     // publishing tokens after every beat and exiting immediately (1 beat = ~8 ms) if external work arrives.
+    // True overlapped 2-stage PP Speculative Ping-Pong for DFlash2 & MTP (c=2..8):
+    // overlaps GPU 0 (deferred Stage 0 rollback + Capture0 + VerifyStage0 of next session)
+    // with GPU 1 (Capture1 + VerifyStageTail + Verify/Sample + UpdateDraftKV + Rollback1 + DraftNext
+    // of inflight session), publishing all accepted tokens every beat and preserving 100%
+    // speculative state validity across all sessions on exit.
+    uint64_t RunPipelineSpecPingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries) noexcept {
+        const size_t total = entries.size();
+        const uint64_t allCompleted = (total >= 64) ? ~uint64_t{0} : ((uint64_t{1} << total) - 1u);
+        std::vector<std::shared_ptr<ScheduledRequestState>> allEntries(entries.begin(), entries.end());
+        uint64_t completedMask = 0;
+
+        auto freeOutputSlots = [](const std::shared_ptr<ScheduledRequestState>& e) -> size_t {
+            std::lock_guard<std::mutex> lk(e->mutex);
+            return (e->buffer.size() > e->buffered) ? (e->buffer.size() - e->buffered) : 0;
+        };
+
+        auto entrySpecCanContinue = [&](const std::shared_ptr<ScheduledRequestState>& e) -> bool {
+            std::shared_ptr<RequestState> req;
+            size_t availSlots = 0;
+            {
+                std::lock_guard<std::mutex> lk(e->mutex);
+                if (e->detached || e->cancellation.load(std::memory_order_acquire) != RequestEndReason::None) {
+                    return false;
+                }
+                if (e->snapshot.status != RequestStatus::Decode) return false;
+                availSlots = (e->buffer.size() > e->buffered) ? (e->buffer.size() - e->buffered) : 0;
+                if (availSlots < 2) return false;
+                req = e->request;
+            }
+            return req && req->SpecWindowEligible(availSlots);
+        };
+
+        auto hasExternalWork = [&]() -> bool {
+            std::lock_guard<std::mutex> lock(mutex);
+            return stopping || fault.Faulted() || !waiting.empty() || !runnable.empty();
+        };
+
+        std::vector<std::shared_ptr<RequestState>> allReqs(total);
+        auto failRemaining = [&](std::optional<ErrorCode> code, std::string_view msg) {
+            for (size_t i = 0; i < total; ++i) {
+                if (!(completedMask & (uint64_t{1} << i))) {
+                    FailOne(allEntries[i], code, msg);
+                    completedMask |= (uint64_t{1} << i);
+                }
+            }
+        };
+
+        try {
+            std::deque<size_t> readyQueue;
+            std::vector<std::shared_ptr<RequestState>> eligibleReqs;
+            eligibleReqs.reserve(total);
+            for (size_t i = 0; i < total; ++i) {
+                size_t processed = 0;
+                allReqs[i] = PrepareOne(allEntries[i], processed);
+                if (entrySpecCanContinue(allEntries[i])) {
+                    readyQueue.push_back(i);
+                    eligibleReqs.push_back(allReqs[i]);
+                }
+            }
+            if (readyQueue.size() < 2) {
+                // Fewer than 2 entries remain spec-eligible: safely run anchor via RunOne and yield peers.
+                if (RunOne(allEntries[0])) completedMask |= uint64_t{1};
+                return completedMask;
+            }
+
+            auto anchorReq = eligibleReqs.front();
+            auto pool = RequestState::BeginPipelineSpecPingPong(eligibleReqs);
+
+            auto publishBeatSteps = [&](size_t origIdx, const std::vector<StepResult>& steps) -> bool {
+                const auto prog = allReqs[origIdx]->Progress();
+                if (prog.errorCode == ErrorCode::RuntimeFault) Fault(prog.ErrorMessage());
+                for (const auto& st : steps) {
+                    if (PublishOne(allEntries[origIdx], allReqs[origIdx], st, prog)) {
+                        completedMask |= (uint64_t{1} << origIdx);
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // Prelude (Beat 0): GPU 0 runs Stage 0 of session 0 while GPU 1 drafts sessions 1..c-1 in parallel!
+            std::array<RequestState::SpecPingPongInflightState, 2> states{};
+            const size_t idx0 = readyQueue.front();
+            readyQueue.pop_front();
+            std::vector<std::shared_ptr<RequestState>> preludeDrafts;
+            preludeDrafts.reserve(readyQueue.size());
+            for (size_t idx : readyQueue) preludeDrafts.push_back(allReqs[idx]);
+
+            uint32_t inflightSlot = 0;
+            size_t inflightIdx = idx0;
+            (void)RequestState::StepPipelineSpecPingPongBeat(
+                anchorReq, pool.get(),
+                allReqs[idx0], freeOutputSlots(allEntries[idx0]), inflightSlot,
+                states[inflightSlot], nullptr, 0, 0u, false, preludeDrafts);
+
+            // Steady-state Ping-Pong loop
+            for (;;) {
+                const uint32_t nextSlot = 1u - inflightSlot;
+                while (!readyQueue.empty() && !entrySpecCanContinue(allEntries[readyQueue.front()])) {
+                    readyQueue.pop_front();
+                }
+                const bool canSubmitNext = !readyQueue.empty() && !hasExternalWork();
+                if (!canSubmitNext) {
+                    // Epilogue: drain last inflight on Tail GPU AND flush all pending Stage 0 rollbacks!
+                    RequestState::SpecPingPongInflightState dummyState{};
+                    const auto steps = RequestState::StepPipelineSpecPingPongBeat(
+                        anchorReq, pool.get(),
+                        nullptr, 0, 0u, dummyState,
+                        &states[inflightSlot], freeOutputSlots(allEntries[inflightIdx]), inflightSlot,
+                        false, {});
+                    (void)publishBeatSteps(inflightIdx, steps);
+                    break;
+                }
+
+                const size_t nextIdx = readyQueue.front();
+                readyQueue.pop_front();
+                const size_t inflightFree = freeOutputSlots(allEntries[inflightIdx]);
+                const bool draftNext = (inflightFree >= 4) && !hasExternalWork();
+
+                const auto steps = RequestState::StepPipelineSpecPingPongBeat(
+                    anchorReq, pool.get(),
+                    allReqs[nextIdx], freeOutputSlots(allEntries[nextIdx]), nextSlot,
+                    states[nextSlot],
+                    &states[inflightSlot], inflightFree, inflightSlot,
+                    draftNext, {});
+
+                const bool finished = publishBeatSteps(inflightIdx, steps);
+                if (!finished && entrySpecCanContinue(allEntries[inflightIdx])) {
+                    readyQueue.push_back(inflightIdx);
+                }
+                inflightIdx = nextIdx;
+                inflightSlot = nextSlot;
+            }
+            return completedMask;
+        } catch (const Error& error) {
+            if (error.Code() == ErrorCode::RuntimeFault) Fault(error.what());
+            failRemaining(error.Code(), error.what());
+        } catch (const std::exception& error) {
+            failRemaining(std::nullopt, error.what());
+        } catch (...) {
+            failRemaining(std::nullopt, "Unknown scheduler PP spec ping-pong failure");
+        }
+        return allCompleted;
+    }
+
     uint64_t RunPipelinePingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries) noexcept {
         const size_t total = entries.size();
         const uint64_t allCompleted = (total >= 64) ? ~uint64_t{0} : ((uint64_t{1} << total) - 1u);
@@ -560,19 +706,46 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                         ? EligibleBatchKey(current.front()) : nullptr;
                     if (batchKey && !stopping && !fault.Faulted()) {
                         bool ppPingPongCapable = false;
+                        bool ppSpecPingPongCapable = false;
+                        bool anchorSpecEligible = false;
                         {
-                            std::lock_guard<std::mutex> entryLock(current.front()->mutex);
-                            ppPingPongCapable = current.front()->request &&
-                                current.front()->request->SupportsPipelinePingPong();
+                            std::shared_ptr<RequestState> anchorReq;
+                            size_t anchorAvail = 0;
+                            {
+                                std::lock_guard<std::mutex> entryLock(current.front()->mutex);
+                                anchorReq = current.front()->request;
+                                anchorAvail = (current.front()->buffer.size() > current.front()->buffered)
+                                    ? (current.front()->buffer.size() - current.front()->buffered) : 0;
+                            }
+                            if (anchorReq) {
+                                ppSpecPingPongCapable = anchorReq->SupportsPipelineSpecPingPong();
+                                ppPingPongCapable = anchorReq->SupportsPipelinePingPong();
+                                if (ppSpecPingPongCapable) {
+                                    anchorSpecEligible = anchorReq->SpecWindowEligible(anchorAvail);
+                                }
+                            }
                         }
-                        const size_t targetBatchLimit = ppPingPongCapable
-                            ? std::min<size_t>(options.maxDecodeBatchSize * 2, MaxDecodeBatchSize * 2)
-                            : options.maxDecodeBatchSize;
-                        for (auto it = runnable.begin(); it != runnable.end() &&
-                             current.size() < targetBatchLimit;) {
-                            auto candidate = it++;
-                            if (EligibleBatchKey(*candidate) == batchKey) {
-                                current.splice(current.end(), runnable, candidate);
+                        if (!ppSpecPingPongCapable || anchorSpecEligible) {
+                            const size_t targetBatchLimit = (ppPingPongCapable || ppSpecPingPongCapable)
+                                ? std::min<size_t>(options.maxDecodeBatchSize * 2, MaxDecodeBatchSize * 2)
+                                : options.maxDecodeBatchSize;
+                            for (auto it = runnable.begin(); it != runnable.end() &&
+                                 current.size() < targetBatchLimit;) {
+                                auto candidate = it++;
+                                if (EligibleBatchKey(*candidate) == batchKey) {
+                                    if (ppSpecPingPongCapable) {
+                                        std::shared_ptr<RequestState> candReq;
+                                        size_t candAvail = 0;
+                                        {
+                                            std::lock_guard<std::mutex> candLock((*candidate)->mutex);
+                                            candReq = (*candidate)->request;
+                                            candAvail = ((*candidate)->buffer.size() > (*candidate)->buffered)
+                                                ? ((*candidate)->buffer.size() - (*candidate)->buffered) : 0;
+                                        }
+                                        if (!candReq || !candReq->SpecWindowEligible(candAvail)) continue;
+                                    }
+                                    current.splice(current.end(), runnable, candidate);
+                                }
                             }
                         }
                     }
@@ -584,14 +757,19 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             }
 
             bool usePpPingPong = false;
+            bool usePpSpecPingPong = false;
             if (current.size() >= 2 && wasActive) {
                 std::lock_guard<std::mutex> entryLock(current.front()->mutex);
-                usePpPingPong = current.front()->request &&
-                    current.front()->request->SupportsPipelinePingPong();
+                if (current.front()->request) {
+                    usePpSpecPingPong = current.front()->request->SupportsPipelineSpecPingPong();
+                    usePpPingPong = !usePpSpecPingPong && current.front()->request->SupportsPipelinePingPong();
+                }
             }
             const uint64_t completed = current.size() == 1
                 ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
-                : (usePpPingPong ? RunPipelinePingPong(current) : static_cast<uint64_t>(RunBatch(current)));
+                : (usePpSpecPingPong ? RunPipelineSpecPingPong(current)
+                                     : (usePpPingPong ? RunPipelinePingPong(current)
+                                                      : static_cast<uint64_t>(RunBatch(current))));
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (wasActive) {

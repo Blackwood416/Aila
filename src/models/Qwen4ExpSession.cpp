@@ -206,7 +206,7 @@ Qwen4ExpBnb4Backend::Session::~Session() {
     if (context_) {
         (void)context_->drain_noexcept();
     }
-    for (auto& p : l0_decode_plans_) p.reset();
+    for (auto& ways : l0_decode_plans_) { for (auto& p : ways) p.reset(); }
 }
 
 bool Qwen4ExpBnb4Backend::GdnDeviceHeadReadable(
@@ -741,7 +741,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
         session.ple_state_.conv_state = Tensor();
         session.ple_state_.conv_head_dev = Tensor();
     }
-    for (auto& p : session.l0_decode_plans_) p.reset();
+    for (auto& ways : session.l0_decode_plans_) { for (auto& p : ways) p.reset(); }
     InvalidateBatchL0PlansForSession(session.session_instance_id_);
     session.bump_buffer_generation();
     session.gpu_suspended_ = true;

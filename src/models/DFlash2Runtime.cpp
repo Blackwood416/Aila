@@ -117,16 +117,22 @@ std::string DFlash2Stats::FormatSummary() const {
 
 
 struct DFlash2Runtime::Q4L0CopyCapture {
+    static constexpr int kMaxEntries = 8;
+    struct Entry {
+        ze_command_list_handle_t cl = nullptr;
+        uint64_t last_used = 0;
+        uint64_t session_id = 0;
+        uint64_t session_gen = 0;
+        const void* state_ptr0 = nullptr;
+        const void* ple_ptr = nullptr;
+        const void* idxk_ptr0 = nullptr;
+        bool has_idxk_tail = false;
+    };
     aurex::Context* actx = nullptr;
     ze_command_queue_handle_t copy_q = nullptr;
-    ze_command_list_handle_t cl = nullptr;
+    std::array<Entry, kMaxEntries> entries{};
+    uint64_t use_clock = 0;
     std::unique_ptr<aurex::EventPool> events;
-    uint64_t session_id = 0;
-    uint64_t session_gen = 0;
-    const void* state_ptr0 = nullptr;
-    const void* ple_ptr = nullptr;
-    const void* idxk_ptr0 = nullptr;
-    bool has_idxk_tail = false;
     bool pending = false;
 
     void wait_pending() {
@@ -135,10 +141,23 @@ struct DFlash2Runtime::Q4L0CopyCapture {
         pending = false;
     }
 
+    void destroy_entry(Entry& e) {
+        if (e.cl) {
+            wait_pending();
+            if (copy_q) (void)zeCommandQueueSynchronize(copy_q, UINT64_MAX);
+            (void)zeCommandListDestroy(e.cl);
+            e.cl = nullptr;
+        }
+        e.session_id = 0;
+        e.last_used = 0;
+    }
+
     ~Q4L0CopyCapture() {
         wait_pending();
         if (copy_q) (void)zeCommandQueueSynchronize(copy_q, UINT64_MAX);
-        if (cl) (void)zeCommandListDestroy(cl);
+        for (auto& e : entries) {
+            if (e.cl) { (void)zeCommandListDestroy(e.cl); e.cl = nullptr; }
+        }
         events.reset();
         if (copy_q) (void)zeCommandQueueDestroy(copy_q);
     }
@@ -148,27 +167,33 @@ DFlash2Runtime::DFlash2Runtime() = default;
 
 struct DFlash2Runtime::Q4L0RollbackCache {
     static constexpr int kMaxLin = 36;
+    static constexpr int kMaxEntries = 8;
+    struct Entry {
+        ze_command_list_handle_t gdn_cl[3]{nullptr, nullptr, nullptr};
+        ze_command_list_handle_t ple_row_cl[9]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        ze_command_list_handle_t idxk_restore_cl[2]{nullptr, nullptr};
+        uint64_t last_used = 0;
+        uint64_t session_id = 0;
+        uint64_t session_gen = 0;
+        const void* state_ckpt_ptr = nullptr;
+        const void* conv_ckpt_ptr = nullptr;
+        const void* ple_ckpt_ptr = nullptr;
+        const void* lin_in_ptr = nullptr;
+        const void* state_ptr0 = nullptr;
+        const void* ple_ptr = nullptr;
+        const void* idxk_ptr0 = nullptr;
+        const void* idxk_ckpt_ptr = nullptr;
+        const void* dummy_out_ptr = nullptr;
+        bool valid = false;
+    };
     aurex::Context* actx = nullptr;
-    ze_command_list_handle_t gdn_cl[3]{nullptr, nullptr, nullptr};
-    ze_command_list_handle_t ple_row_cl[9]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    ze_command_list_handle_t idxk_restore_cl[2]{nullptr, nullptr};
+    std::array<Entry, kMaxEntries> entries{};
+    uint64_t use_clock = 0;
     ze_command_list_handle_t signal_cl = nullptr;
     std::unique_ptr<aurex::EventPool> events;
     int* h_conv_heads = nullptr;
     int* d_conv_heads = nullptr;
     bool pending = false;
-
-    uint64_t session_id = 0;
-    uint64_t session_gen = 0;
-    const void* state_ckpt_ptr = nullptr;
-    const void* conv_ckpt_ptr = nullptr;
-    const void* ple_ckpt_ptr = nullptr;
-    const void* lin_in_ptr = nullptr;
-    const void* state_ptr0 = nullptr;
-    const void* ple_ptr = nullptr;
-    const void* idxk_ptr0 = nullptr;
-    const void* idxk_ckpt_ptr = nullptr;
-    const void* dummy_out_ptr = nullptr;
 
     void wait_pending() {
         if (!pending) return;
@@ -176,17 +201,43 @@ struct DFlash2Runtime::Q4L0RollbackCache {
         pending = false;
     }
 
+    void destroy_entry(Entry& e) {
+        wait_pending();
+        bool any = false;
+        for (int i = 0; i < 3; ++i) if (e.gdn_cl[i]) any = true;
+        for (int i = 0; i < 9; ++i) if (e.ple_row_cl[i]) any = true;
+        for (int i = 0; i < 2; ++i) if (e.idxk_restore_cl[i]) any = true;
+        if (any && actx) (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
+        for (int i = 0; i < 3; ++i) {
+            if (e.gdn_cl[i]) { (void)zeCommandListDestroy(e.gdn_cl[i]); e.gdn_cl[i] = nullptr; }
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (e.ple_row_cl[i]) { (void)zeCommandListDestroy(e.ple_row_cl[i]); e.ple_row_cl[i] = nullptr; }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (e.idxk_restore_cl[i]) { (void)zeCommandListDestroy(e.idxk_restore_cl[i]); e.idxk_restore_cl[i] = nullptr; }
+        }
+        e.valid = false;
+        e.session_id = 0;
+        e.last_used = 0;
+    }
+
     void destroy_cls() {
         wait_pending();
         if (actx) (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
-        for (int i = 0; i < 3; ++i) {
-            if (gdn_cl[i]) { (void)zeCommandListDestroy(gdn_cl[i]); gdn_cl[i] = nullptr; }
-        }
-        for (int i = 0; i < 9; ++i) {
-            if (ple_row_cl[i]) { (void)zeCommandListDestroy(ple_row_cl[i]); ple_row_cl[i] = nullptr; }
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (idxk_restore_cl[i]) { (void)zeCommandListDestroy(idxk_restore_cl[i]); idxk_restore_cl[i] = nullptr; }
+        for (auto& e : entries) {
+            for (int i = 0; i < 3; ++i) {
+                if (e.gdn_cl[i]) { (void)zeCommandListDestroy(e.gdn_cl[i]); e.gdn_cl[i] = nullptr; }
+            }
+            for (int i = 0; i < 9; ++i) {
+                if (e.ple_row_cl[i]) { (void)zeCommandListDestroy(e.ple_row_cl[i]); e.ple_row_cl[i] = nullptr; }
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (e.idxk_restore_cl[i]) { (void)zeCommandListDestroy(e.idxk_restore_cl[i]); e.idxk_restore_cl[i] = nullptr; }
+            }
+            e.valid = false;
+            e.session_id = 0;
+            e.last_used = 0;
         }
         if (signal_cl) { (void)zeCommandListDestroy(signal_cl); signal_cl = nullptr; }
     }
@@ -262,6 +313,7 @@ struct DFlash2Runtime::Q4StageState {
 };
 
 DFlash2Runtime::~DFlash2Runtime() {
+    q4_stage0_slot1_.reset();
     q4_stages_.clear();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
@@ -1039,21 +1091,31 @@ bool DFlash2Runtime::TrySubmitQ4StageL0CopyCapture(Q4StageState& st,
     WaitStageQ4L0Rollback(st);
 
     const void* ple_ptr = st.is_first_stage ? session.ple_state_.conv_state.data() : nullptr;
-    const bool valid_cl = cap.cl != nullptr &&
-        cap.session_id == session.session_instance_id() &&
-        cap.session_gen == session.buffer_generation() &&
-        cap.state_ptr0 == state_ptr0 &&
-        cap.ple_ptr == ple_ptr &&
-        cap.has_idxk_tail == has_idxk_tail &&
-        cap.idxk_ptr0 == idxk_ptr0;
-    if (!valid_cl) {
-        if (cap.cl) {
-            (void)zeCommandQueueSynchronize(cap.copy_q, UINT64_MAX);
-            (void)zeCommandListDestroy(cap.cl);
-            cap.cl = nullptr;
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_clock = UINT64_MAX;
+    for (int i = 0; i < Q4L0CopyCapture::kMaxEntries; ++i) {
+        const auto& e = cap.entries[static_cast<size_t>(i)];
+        if (e.cl != nullptr &&
+            e.session_id == session.session_instance_id() &&
+            e.session_gen == session.buffer_generation() &&
+            e.state_ptr0 == state_ptr0 &&
+            e.ple_ptr == ple_ptr &&
+            e.has_idxk_tail == has_idxk_tail &&
+            e.idxk_ptr0 == idxk_ptr0) {
+            slot = i;
+            break;
         }
+        if (e.cl == nullptr && empty_slot < 0) empty_slot = i;
+        if (e.last_used < lru_clock) { lru_clock = e.last_used; lru_slot = i; }
+    }
+    if (slot < 0) {
+        slot = (empty_slot >= 0) ? empty_slot : lru_slot;
+        auto& e = cap.entries[static_cast<size_t>(slot)];
+        cap.destroy_entry(e);
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.copy_ordinal(), 0};
-        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cap.cl) != ZE_RESULT_SUCCESS) {
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &e.cl) != ZE_RESULT_SUCCESS) {
             return false;
         }
         const size_t state_bytes = q4_state_floats_ * sizeof(float);
@@ -1064,10 +1126,10 @@ bool DFlash2Runtime::TrySubmitQ4StageL0CopyCapture(Q4StageState& st,
             auto& lc = session.layerCaches_[static_cast<size_t>(l)];
             float* dst_s = st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_state_floats_;
             float* dst_c = st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q4_conv_floats_;
-            if (zeCommandListAppendMemoryCopy(cap.cl, dst_s, lc.linear_state.data(), state_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
-                zeCommandListAppendMemoryCopy(cap.cl, dst_c, lc.linear_conv_state.data(), conv_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-                (void)zeCommandListDestroy(cap.cl);
-                cap.cl = nullptr;
+            if (zeCommandListAppendMemoryCopy(e.cl, dst_s, lc.linear_state.data(), state_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                zeCommandListAppendMemoryCopy(e.cl, dst_c, lc.linear_conv_state.data(), conv_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
                 return false;
             }
             ++lin_idx;
@@ -1082,10 +1144,10 @@ bool DFlash2Runtime::TrySubmitQ4StageL0CopyCapture(Q4StageState& st,
                 if (lc.indexer_k_tail_only && lc.indexer_k.valid()) {
                     bf16* dst_k = st.indexer_k_tail_ckpt.data_as<bf16>() +
                                   static_cast<size_t>(full_idx) * tail_elems;
-                    if (zeCommandListAppendMemoryCopy(cap.cl, dst_k, lc.indexer_k.data(),
+                    if (zeCommandListAppendMemoryCopy(e.cl, dst_k, lc.indexer_k.data(),
                                                       tail_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-                        (void)zeCommandListDestroy(cap.cl);
-                        cap.cl = nullptr;
+                        (void)zeCommandListDestroy(e.cl);
+                        e.cl = nullptr;
                         return false;
                     }
                 }
@@ -1095,28 +1157,30 @@ bool DFlash2Runtime::TrySubmitQ4StageL0CopyCapture(Q4StageState& st,
         if (st.is_first_stage) {
             const size_t ple_bytes = std::min(session.ple_state_.conv_state.size_bytes(),
                                               st.ple_conv_ckpt.size_bytes());
-            if (zeCommandListAppendMemoryCopy(cap.cl, st.ple_conv_ckpt.data(), session.ple_state_.conv_state.data(),
+            if (zeCommandListAppendMemoryCopy(e.cl, st.ple_conv_ckpt.data(), session.ple_state_.conv_state.data(),
                                               ple_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
-                (void)zeCommandListDestroy(cap.cl);
-                cap.cl = nullptr;
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
                 return false;
             }
         }
-        if (zeCommandListAppendBarrier(cap.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
-            zeCommandListClose(cap.cl) != ZE_RESULT_SUCCESS) {
-            (void)zeCommandListDestroy(cap.cl);
-            cap.cl = nullptr;
+        if (zeCommandListAppendBarrier(e.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(e.cl) != ZE_RESULT_SUCCESS) {
+            (void)zeCommandListDestroy(e.cl);
+            e.cl = nullptr;
             return false;
         }
-        cap.session_id = session.session_instance_id();
-        cap.session_gen = session.buffer_generation();
-        cap.state_ptr0 = state_ptr0;
-        cap.ple_ptr = ple_ptr;
-        cap.has_idxk_tail = has_idxk_tail;
-        cap.idxk_ptr0 = idxk_ptr0;
+        e.session_id = session.session_instance_id();
+        e.session_gen = session.buffer_generation();
+        e.state_ptr0 = state_ptr0;
+        e.ple_ptr = ple_ptr;
+        e.has_idxk_tail = has_idxk_tail;
+        e.idxk_ptr0 = idxk_ptr0;
     }
+    auto& active_entry = cap.entries[static_cast<size_t>(slot)];
+    active_entry.last_used = ++cap.use_clock;
     cap.events->reset(0);
-    if (zeCommandQueueExecuteCommandLists(cap.copy_q, 1, &cap.cl, nullptr) != ZE_RESULT_SUCCESS) {
+    if (zeCommandQueueExecuteCommandLists(cap.copy_q, 1, &active_entry.cl, nullptr) != ZE_RESULT_SUCCESS) {
         return false;
     }
     cap.pending = true;
@@ -1129,6 +1193,7 @@ void DFlash2Runtime::WaitStageQ4L0Capture(Q4StageState& st) {
 
 void DFlash2Runtime::WaitPendingQ4L0Capture() {
     for (auto& st : q4_stages_) WaitStageQ4L0Capture(*st);
+    if (q4_stage0_slot1_) WaitStageQ4L0Capture(*q4_stage0_slot1_);
 }
 
 void DFlash2Runtime::WaitStageQ4L0Rollback(Q4StageState& st) {
@@ -1137,6 +1202,7 @@ void DFlash2Runtime::WaitStageQ4L0Rollback(Q4StageState& st) {
 
 void DFlash2Runtime::WaitPendingQ4L0Rollback() {
     for (auto& st : q4_stages_) WaitStageQ4L0Rollback(*st);
+    if (q4_stage0_slot1_) WaitStageQ4L0Rollback(*q4_stage0_slot1_);
 }
 
 void DFlash2Runtime::CaptureQwen4ExpStage(Q4StageState& st,
@@ -1313,22 +1379,47 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
     bf16* dummy_base = st.rollback_dummy.data_as<bf16>();
     const void* ple_ptr = st.is_first_stage ? session.ple_state_.conv_state.data() : nullptr;
     const void* ple_ckpt_ptr = st.is_first_stage ? st.ple_conv_ckpt.data() : nullptr;
-    const bool valid_cache =
-        rb.session_id == session.session_instance_id() &&
-        rb.session_gen == session.buffer_generation() &&
-        rb.state_ckpt_ptr == (st.gdn_state_ckpt.valid() ? st.gdn_state_ckpt.data() : nullptr) &&
-        rb.conv_ckpt_ptr == (st.gdn_conv_ckpt.valid() ? st.gdn_conv_ckpt.data() : nullptr) &&
-        rb.ple_ckpt_ptr == ple_ckpt_ptr &&
-        rb.lin_in_ptr == st.linear_inputs_dev.data() &&
-        rb.state_ptr0 == state_ptr0 &&
-        rb.ple_ptr == ple_ptr &&
-        rb.idxk_ptr0 == idxk_ptr0 &&
-        rb.idxk_ckpt_ptr == (st.indexer_k_tail_ckpt.valid() ? st.indexer_k_tail_ckpt.data() : nullptr) &&
-        rb.dummy_out_ptr == dummy_base &&
-        rb.signal_cl != nullptr &&
-        (!st.is_first_stage || rb.ple_row_cl[0] != nullptr);
-    if (!valid_cache) {
-        rb.destroy_cls();
+    const void* state_ckpt_ptr = st.gdn_state_ckpt.valid() ? st.gdn_state_ckpt.data() : nullptr;
+    const void* conv_ckpt_ptr = st.gdn_conv_ckpt.valid() ? st.gdn_conv_ckpt.data() : nullptr;
+    const void* idxk_ckpt_ptr = st.indexer_k_tail_ckpt.valid() ? st.indexer_k_tail_ckpt.data() : nullptr;
+    if (!rb.signal_cl) {
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.signal_cl) != ZE_RESULT_SUCCESS ||
+            zeCommandListAppendBarrier(rb.signal_cl, rb.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
+            zeCommandListClose(rb.signal_cl) != ZE_RESULT_SUCCESS) {
+            if (rb.signal_cl) { (void)zeCommandListDestroy(rb.signal_cl); rb.signal_cl = nullptr; }
+            return false;
+        }
+    }
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_clock = UINT64_MAX;
+    for (int i = 0; i < Q4L0RollbackCache::kMaxEntries; ++i) {
+        const auto& e = rb.entries[static_cast<size_t>(i)];
+        if (e.valid &&
+            e.session_id == session.session_instance_id() &&
+            e.session_gen == session.buffer_generation() &&
+            e.state_ckpt_ptr == state_ckpt_ptr &&
+            e.conv_ckpt_ptr == conv_ckpt_ptr &&
+            e.ple_ckpt_ptr == ple_ckpt_ptr &&
+            e.lin_in_ptr == st.linear_inputs_dev.data() &&
+            e.state_ptr0 == state_ptr0 &&
+            e.ple_ptr == ple_ptr &&
+            e.idxk_ptr0 == idxk_ptr0 &&
+            e.idxk_ckpt_ptr == idxk_ckpt_ptr &&
+            e.dummy_out_ptr == dummy_base &&
+            (!st.is_first_stage || e.ple_row_cl[0] != nullptr)) {
+            slot = i;
+            break;
+        }
+        if (!e.valid && empty_slot < 0) empty_slot = i;
+        if (e.last_used < lru_clock) { lru_clock = e.last_used; lru_slot = i; }
+    }
+    if (slot < 0) {
+        slot = (empty_slot >= 0) ? empty_slot : lru_slot;
+        auto& e = rb.entries[static_cast<size_t>(slot)];
+        rb.destroy_entry(e);
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
         if (st.is_first_stage) {
             const int actual_row_floats = static_cast<int>(
@@ -1337,38 +1428,35 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
             const float* ckpt_ple = st.ple_conv_ckpt.data_as<float>();
             float* dst_ple = session.ple_state_.conv_state.data_as<float>();
             for (int r = 0; r < Qwen4ExpPleState::CONV_STATE_LEN; ++r) {
-                if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
+                if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &e.ple_row_cl[r]) != ZE_RESULT_SUCCESS ||
                     zeCommandListAppendMemoryCopy(
-                        rb.ple_row_cl[r],
+                        e.ple_row_cl[r],
                         dst_ple + static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats),
                         ckpt_ple + static_cast<size_t>(r) * static_cast<size_t>(actual_row_floats),
                         ple_row_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
-                    zeCommandListClose(rb.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
-                    rb.destroy_cls();
+                    zeCommandListClose(e.ple_row_cl[r]) != ZE_RESULT_SUCCESS) {
+                    rb.destroy_entry(e);
                     return false;
                 }
             }
         }
-        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rb.signal_cl) != ZE_RESULT_SUCCESS ||
-            zeCommandListAppendBarrier(rb.signal_cl, rb.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
-            zeCommandListClose(rb.signal_cl) != ZE_RESULT_SUCCESS) {
-            rb.destroy_cls();
-            return false;
-        }
-        rb.session_id = session.session_instance_id();
-        rb.session_gen = session.buffer_generation();
-        rb.state_ckpt_ptr = st.gdn_state_ckpt.valid() ? st.gdn_state_ckpt.data() : nullptr;
-        rb.conv_ckpt_ptr = st.gdn_conv_ckpt.valid() ? st.gdn_conv_ckpt.data() : nullptr;
-        rb.ple_ckpt_ptr = ple_ckpt_ptr;
-        rb.lin_in_ptr = st.linear_inputs_dev.data();
-        rb.state_ptr0 = state_ptr0;
-        rb.ple_ptr = ple_ptr;
-        rb.idxk_ptr0 = idxk_ptr0;
-        rb.idxk_ckpt_ptr = st.indexer_k_tail_ckpt.valid() ? st.indexer_k_tail_ckpt.data() : nullptr;
-        rb.dummy_out_ptr = dummy_base;
+        e.session_id = session.session_instance_id();
+        e.session_gen = session.buffer_generation();
+        e.state_ckpt_ptr = state_ckpt_ptr;
+        e.conv_ckpt_ptr = conv_ckpt_ptr;
+        e.ple_ckpt_ptr = ple_ckpt_ptr;
+        e.lin_in_ptr = st.linear_inputs_dev.data();
+        e.state_ptr0 = state_ptr0;
+        e.ple_ptr = ple_ptr;
+        e.idxk_ptr0 = idxk_ptr0;
+        e.idxk_ckpt_ptr = idxk_ckpt_ptr;
+        e.dummy_out_ptr = dummy_base;
+        e.valid = true;
     }
+    auto& entry = rb.entries[static_cast<size_t>(slot)];
+    entry.last_used = ++rb.use_clock;
 
-    ze_command_list_handle_t& gcl = rb.gdn_cl[commit_len - 1];
+    ze_command_list_handle_t& gcl = entry.gdn_cl[commit_len - 1];
     if (!gcl) {
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
         if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &gcl) != ZE_RESULT_SUCCESS) {
@@ -1456,7 +1544,7 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
 
     ze_command_list_handle_t idxk_cl = nullptr;
     if (restore_idxk_tail_slots > 0 && idxk_ptr0 != nullptr) {
-        ze_command_list_handle_t& slot_cl = rb.idxk_restore_cl[restore_idxk_tail_slots - 1];
+        ze_command_list_handle_t& slot_cl = entry.idxk_restore_cl[restore_idxk_tail_slots - 1];
         if (!slot_cl) {
             ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
             if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &slot_cl) != ZE_RESULT_SUCCESS) {
@@ -1527,7 +1615,7 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
         for (int row = 0; row < kPleRows; ++row) {
             const int rel = (row - st.saved_ple_head + kPleRows) % kPleRows;
             if (rel < commit_len) continue;
-            exec_cls[n_cls++] = rb.ple_row_cl[row];
+            exec_cls[n_cls++] = entry.ple_row_cl[row];
         }
     }
     if (idxk_cl) exec_cls[n_cls++] = idxk_cl;
@@ -1720,6 +1808,7 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
     WaitPendingQ4L0Rollback();
     WaitPendingQ4L0Capture();
     for (auto& st : q4_stages_) st->sycl_queue_idle = false;
+    if (q4_stage0_slot1_) q4_stage0_slot1_->sycl_queue_idle = false;
     state.Reset();
     q4_last_swap_pos_ = 0;
     const auto& cfg = draft_.Config();
@@ -2148,6 +2237,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                 st.backend->dflash2_capture_.aux_row_offset = 0;
                 st.backend->dflash2_capture_.linear_inputs_dev = st.linear_inputs_dev.data_as<bf16>();
                 st.backend->dflash2_capture_.linear_inputs_stride = B;
+                st.backend->dflash2_capture_.indexer_tail_rollback_safe = true;
                 const bool stage_idle = st.is_last_stage
                     ? (off == 0 && used_l0_draft && pre_captured_chunk0 && target.embed_host_.valid())
                     : (st.sycl_queue_idle && target.embed_host_.valid());
@@ -2505,6 +2595,633 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     aux_capture_active_rows_ = 0;
     aux_capture_row_offset_ = 0;
+}
+
+
+DFlash2Runtime::Q4StageState& DFlash2Runtime::GetQ4Stage0Slot(uint32_t slot) {
+    if (slot == 0 || q4_stages_.empty()) {
+        return *q4_stages_[0];
+    }
+    if (!q4_stage0_slot1_) {
+        const auto& src = *q4_stages_[0];
+        auto& sctx = *src.ctx;
+        auto& sb = *src.backend;
+        const auto& cfg = draft_.Config();
+        const int B = cfg.block_size;
+        const int H = cfg.hidden_size;
+        auto st = std::make_unique<Q4StageState>();
+        st->ctx = src.ctx;
+        st->backend = src.backend;
+        st->tail_ctx = src.tail_ctx;
+        st->is_first_stage = src.is_first_stage;
+        st->is_last_stage = src.is_last_stage;
+        st->layer_begin = src.layer_begin;
+        st->layer_end = src.layer_end;
+        st->num_stage_linear = src.num_stage_linear;
+        st->num_stage_full = src.num_stage_full;
+        if (st->num_stage_linear > 0) {
+            st->gdn_state_ckpt = Tensor::allocate(
+                sctx, {st->num_stage_linear, static_cast<int64_t>(q4_state_floats_)}, aila::DType::f32);
+            st->gdn_conv_ckpt = Tensor::allocate(
+                sctx, {st->num_stage_linear, static_cast<int64_t>(q4_conv_floats_)}, aila::DType::f32);
+        }
+        if (st->is_first_stage) {
+            st->ple_conv_ckpt = Tensor::allocate(
+                sctx, {Qwen4ExpPleState::CONV_STATE_LEN, static_cast<int64_t>(q4_ple_row_floats_)}, aila::DType::f32);
+        }
+        if (st->num_stage_full > 0 && sb.cfg_.indexer_head_dim > 0) {
+            st->indexer_k_tail_ckpt = Tensor::allocate(
+                sctx, {st->num_stage_full, 3, sb.cfg_.indexer_head_dim}, aila::DType::bf16);
+        }
+        st->linear_inputs_dev = Tensor::allocate(
+            sctx, {std::max(1, st->num_stage_linear), B, sb.linear_all_dim_}, aila::DType::bf16);
+        const int64_t dummy_elems = static_cast<int64_t>(std::max(1, st->num_stage_linear)) *
+                                    3LL * static_cast<int64_t>(q4_max_gdn_v_dim_);
+        st->rollback_dummy = Tensor::allocate(sctx, {dummy_elems}, aila::DType::bf16);
+        st->saved_conv_heads.assign(src.saved_conv_heads.size(), 0);
+        st->saved_compressed_blocks.assign(src.saved_compressed_blocks.size(), 0);
+        st->stage_tap_layer_indices = src.stage_tap_layer_indices;
+        st->stage_tap_global_slots = src.stage_tap_global_slots;
+        if (!st->stage_tap_layer_indices.empty()) {
+            const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+            st->stage_aux_buf = Tensor::allocate(sctx, {B, nt * H}, aila::DType::bf16);
+        }
+        q4_stage0_slot1_ = std::move(st);
+    }
+    return *q4_stage0_slot1_;
+}
+
+void DFlash2Runtime::ScatterReceivedStage0AuxToTail(
+    bf16* tail_dst_dev, int rows, bool use_l0_decode_path) {
+    if (rows <= 0 || q4_stages_.size() <= 1) return;
+    auto& st = *q4_stages_[0];
+    const int local_taps = static_cast<int>(st.stage_tap_layer_indices.size());
+    if (local_taps == 0) return;
+
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int total_taps = cfg.num_taps();
+    Context& dctx = *ctx_;
+
+    if (use_l0_decode_path && rows <= 8 &&
+        tail_dst_dev == aux_capture_buf_.data_as<bf16>()) {
+        auto& actx = dctx.aurex();
+        const void* src_ptr = st.tail_aux_recv_buf.data();
+        if (st.tail_scatter_dst_ptr != tail_dst_dev || st.tail_scatter_src_ptr != src_ptr) {
+            st.destroy_scatter_cls();
+            st.tail_scatter_dst_ptr = tail_dst_dev;
+            st.tail_scatter_src_ptr = src_ptr;
+        }
+        ze_command_list_handle_t& scl = st.tail_scatter_cl[static_cast<size_t>(rows - 1)];
+        if (!scl) {
+            ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+            if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &scl) == ZE_RESULT_SUCCESS) {
+                const size_t vec_bytes = static_cast<size_t>(H) * sizeof(bf16);
+                bool ok = true;
+                for (int r = 0; r < rows && ok; ++r) {
+                    for (int lt = 0; lt < local_taps && ok; ++lt) {
+                        const int gt = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+                        bf16* dst_p = tail_dst_dev +
+                            (static_cast<size_t>(r) * static_cast<size_t>(total_taps) +
+                             static_cast<size_t>(gt)) * static_cast<size_t>(H);
+                        const bf16* src_p = st.tail_aux_recv_buf.data_as<bf16>() +
+                            (static_cast<size_t>(r) * static_cast<size_t>(local_taps) +
+                             static_cast<size_t>(lt)) * static_cast<size_t>(H);
+                        if (zeCommandListAppendMemoryCopy(scl, dst_p, src_p, vec_bytes, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                            ok = false;
+                        }
+                    }
+                }
+                if (!ok ||
+                    zeCommandListAppendBarrier(scl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+                    zeCommandListClose(scl) != ZE_RESULT_SUCCESS) {
+                    (void)zeCommandListDestroy(scl);
+                    scl = nullptr;
+                }
+            }
+        }
+        if (scl &&
+            zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &scl, nullptr) == ZE_RESULT_SUCCESS) {
+            return;
+        }
+    }
+
+    std::array<int, 16> slot_map{};
+    for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+        slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+    }
+    const int h_vec8 = H / 8;
+    const size_t total_items = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+    using vec8 = sycl::vec<bf16, 8>;
+    const vec8* src8 = reinterpret_cast<const vec8*>(st.tail_aux_recv_buf.data_as<bf16>());
+    vec8* dst8 = reinterpret_cast<vec8*>(tail_dst_dev);
+    dctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const size_t v = i % static_cast<size_t>(h_vec8);
+            const size_t rl = i / static_cast<size_t>(h_vec8);
+            const size_t lt = rl % static_cast<size_t>(local_taps);
+            const size_t r = rl / static_cast<size_t>(local_taps);
+            const size_t gt = static_cast<size_t>(slot_map[lt]);
+            dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] =
+                src8[(r * static_cast<size_t>(local_taps) + lt) * static_cast<size_t>(h_vec8) + v];
+        });
+    });
+}
+
+void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
+    Qwen4ExpBnb4Backend& target,
+    Qwen4ExpBnb4Backend::Session& session,
+    DFlash2DraftModel::State& state,
+    int32_t anchor_token,
+    const DFlash2DraftSamplingParams* sampling,
+    DFlash2SpecSessionCtx& out_ctx) {
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+
+    Context& dctx = *ctx_;
+    Qwen4ExpBnb4Backend& dtarget = q4_draft_target_ ? *q4_draft_target_ : target;
+    auto& tail_sess = Q4StageSession(session, q4_stages_.size() - 1);
+    const int start_pos = tail_sess.CurrentLength();
+    const auto& emb_host = dtarget.embed_host_.valid() ? dtarget.embed_host_ : target.embed_host_;
+
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
+
+    std::vector<int32_t> proposals;
+    out_ctx.draft_margins.clear();
+    out_ctx.draft_dist = {};
+    bool used_l0_draft = false;
+
+    DFlash2LmHeadL0Desc lm_desc{};
+    if (dtarget.lmHeadNf4Enabled_) {
+        lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
+        lm_desc.weight_ptr = dtarget.lm_head_nf4_weight_.data();
+        lm_desc.scale_ptr = dtarget.lm_head_nf4_absmax_.data();
+        lm_desc.scale_is_bf16 = (dtarget.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+        lm_desc.group_size = 64;
+    } else if (dtarget.lmHeadQ8Enabled_) {
+        lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
+        lm_desc.weight_ptr = dtarget.lm_head_q8_weight_.data();
+        lm_desc.scale_ptr = dtarget.lm_head_q8_scale_.data();
+        lm_desc.weight_is_u8 = (dtarget.lm_head_q8_weight_.dtype() == aila::DType::u8);
+        lm_desc.scale_is_bf16 = (dtarget.lm_head_q8_scale_.dtype() == aila::DType::bf16);
+        lm_desc.group_size = 64;
+    }
+
+    const bool has_host_anchor = (q4_mask_embeds_cached_ && emb_host.valid() &&
+                                  anchor_token >= 0 && anchor_token < emb_host.shape[0]);
+    if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
+            emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+        const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
+        used_l0_draft = draft_.TryRunDraftAndSelectL0(
+            dctx, state, anchor_host_src, mask_dev, nullptr,
+            start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
+            proposals, &out_ctx.draft_margins, sel_sampling,
+            do_sample ? &out_ctx.draft_dist : nullptr);
+    }
+
+    if (!used_l0_draft) {
+        if (!has_host_anchor || !q4_anchor_embed_host_) {
+            throw std::runtime_error("DFlash2 PP-Spec-PingPong requires host-resident anchor embeddings");
+        }
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        std::memcpy(q4_anchor_embed_host_,
+                    emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                    row_bytes);
+        (void)dctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
+        Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+        bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
+        Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+        dtarget.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
+        draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+                                      anchor_token, proposals, sel_sampling,
+                                      do_sample ? &out_ctx.draft_dist : nullptr, &out_ctx.draft_margins);
+    }
+
+    out_ctx.session = &session;
+    out_ctx.state = &state;
+    out_ctx.anchor_token = anchor_token;
+    out_ctx.verify_ids.resize(static_cast<size_t>(B));
+    out_ctx.verify_ids[0] = anchor_token;
+    for (int j = 0; j < B - 1; ++j) {
+        if (proposals[static_cast<size_t>(j)] < 0 || proposals[static_cast<size_t>(j)] >= V) {
+            throw std::runtime_error("DFlash2Runtime PP-Spec: invalid proposal token");
+        }
+        out_ctx.verify_ids[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
+    }
+    out_ctx.block_off = 0;
+    out_ctx.used_l0_draft = used_l0_draft;
+    out_ctx.has_draft = true;
+}
+
+int DFlash2Runtime::ChooseQwen4ExpVerifyChunk(
+    const DFlash2SpecSessionCtx& sctx, int max_emit_tokens, bool do_sample) const {
+    const int B = draft_.Config().block_size;
+    const int off = sctx.block_off;
+    const int rem_block = B - off;
+    if (rem_block <= 1) return 0;
+    constexpr int kVerifyChunk = 4;
+    int chunk = std::min(kVerifyChunk, rem_block);
+    if (rem_block - chunk == 1 && chunk > 2) chunk -= 1;
+    const bool can_use_2 = (rem_block == 2 || rem_block >= 4);
+    const bool can_use_3 = (rem_block == 3 || rem_block >= 5);
+
+    static const int s_adaptive_chunk = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK", 1);
+    static const int s_adaptive_chunk3 = aila::env::read_int_raw("AILA_DFLASH2_ADAPTIVE_CHUNK3", 1);
+    static const float s_chunk2_m0 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M0", 2.0f);
+    static const float s_chunk2_m1 = aila::env::read_float("AILA_DFLASH2_CHUNK2_M1", 1.5f);
+    static const float s_chunk3_m2 = aila::env::read_float("AILA_DFLASH2_CHUNK3_M2", 1.5f);
+    static const float s_sample_c2_q0 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q0", 0.55f);
+    static const float s_sample_c2_q01 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK2_Q01", 0.30f);
+    static const float s_sample_c3_q012 = aila::env::read_float("AILA_DFLASH2_SAMPLE_CHUNK3_Q012", 0.25f);
+
+    if (max_emit_tokens <= 2 && can_use_2) {
+        chunk = 2;
+    } else if (max_emit_tokens == 3 && can_use_3) {
+        chunk = 3;
+    } else if (s_adaptive_chunk > 0 && chunk >= 3 &&
+               static_cast<int>(sctx.draft_margins.size()) >= off + 2) {
+        if (do_sample) {
+            const float q0 = sctx.draft_margins[static_cast<size_t>(off)];
+            const float q1 = sctx.draft_margins[static_cast<size_t>(off + 1)];
+            if (can_use_2 && (q0 < s_sample_c2_q0 || (q0 * q1) < s_sample_c2_q01)) {
+                chunk = 2;
+            } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
+                       static_cast<int>(sctx.draft_margins.size()) >= off + 3) {
+                const float q2 = sctx.draft_margins[static_cast<size_t>(off + 2)];
+                if ((q0 * q1 * q2) < s_sample_c3_q012) chunk = 3;
+            }
+        } else {
+            const float m0 = sctx.draft_margins[static_cast<size_t>(off)];
+            const float m1 = sctx.draft_margins[static_cast<size_t>(off + 1)];
+            if (can_use_2 && (m0 < s_chunk2_m0 || (m0 < s_chunk2_m0 * 2.0f && m1 < s_chunk2_m1))) {
+                chunk = 2;
+            } else if (s_adaptive_chunk3 > 0 && chunk == 4 && can_use_3 &&
+                       static_cast<int>(sctx.draft_margins.size()) >= off + 3) {
+                const float m2 = sctx.draft_margins[static_cast<size_t>(off + 2)];
+                if (m2 < s_chunk3_m2) chunk = 3;
+            }
+        }
+    }
+    return chunk;
+}
+
+void DFlash2Runtime::FlushQwen4ExpSpecStage0Rollback(
+    uint32_t slot, DFlash2PendingStage0Rollback& rb) {
+    if (!rb.valid || !rb.session) {
+        rb.valid = false;
+        return;
+    }
+    auto& st0 = GetQ4Stage0Slot(slot);
+    if (rb.commit_len < rb.chunk) {
+        (void)RestoreAndReplayQwen4ExpStage(
+            st0, *rb.session, rb.verify_tokens.data(), rb.commit_len, rb.restore_idxk_slots);
+        WaitStageQ4L0Rollback(st0);
+    }
+    if (!rb.stage0_was_l0) {
+        st0.backend->CommitStreamedIndexerTail(
+            *st0.ctx, *rb.session, rb.chunk_start_pos, rb.chunk_start_pos + rb.commit_len);
+        st0.sycl_queue_idle = false;
+    }
+    rb.valid = false;
+}
+
+void DFlash2Runtime::RunQwen4ExpSpecStage0(
+    Context& head_ctx,
+    Qwen4ExpBnb4Backend& head_target,
+    DFlash2SpecSessionCtx& sctx,
+    int chunk,
+    uint32_t slot,
+    const DFlash2PendingStage0Rollback* prev_rb) {
+    auto& st0 = GetQ4Stage0Slot(slot);
+    // 1. Execute any deferred Stage 0 rollback belonging to this slot before overwriting checkpoint!
+    if (prev_rb && prev_rb->valid && prev_rb->session) {
+        DFlash2PendingStage0Rollback rbCopy = *prev_rb;
+        FlushQwen4ExpSpecStage0Rollback(slot, rbCopy);
+    }
+    // 2. Capture Stage 0 GDN/PLE/QSA checkpoint for next session.
+    CaptureQwen4ExpStage(st0, *sctx.session, /*sycl_already_idle=*/st0.sycl_queue_idle);
+    WaitStageQ4L0Capture(st0);
+
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
+    const int off = sctx.block_off;
+
+    if (!head_target.embed_host_.valid()) {
+        head_ctx.memcpy_h2d(block_ids_dev_.data(), sctx.verify_ids.data() + off,
+                            static_cast<size_t>(chunk) * sizeof(int32_t));
+    }
+
+    struct Stage0Guard {
+        Qwen4ExpBnb4Backend* b;
+        ~Stage0Guard() {
+            b->dflash2_capture_ = {};
+            b->mtp_sycl_idle_for_l0_ = false;
+            b->defer_adaptive_swap_to_caller_ = false;
+        }
+    } guard{st0.backend};
+
+    st0.backend->defer_adaptive_swap_to_caller_ = true;
+    if (local_taps > 0) {
+        st0.backend->dflash2_capture_.capture_layer_indices = &st0.stage_tap_layer_indices;
+        st0.backend->dflash2_capture_.aux_hidden_concat_dev = st0.stage_aux_buf.data_as<bf16>();
+        st0.backend->dflash2_capture_.aux_max_rows = B;
+    } else {
+        st0.backend->dflash2_capture_ = {};
+    }
+    st0.backend->dflash2_capture_.aux_row_offset = 0;
+    st0.backend->dflash2_capture_.linear_inputs_dev = st0.linear_inputs_dev.data_as<bf16>();
+    st0.backend->dflash2_capture_.linear_inputs_stride = B;
+    st0.backend->dflash2_capture_.indexer_tail_rollback_safe = true;
+    st0.backend->mtp_sycl_idle_for_l0_ = (st0.sycl_queue_idle && head_target.embed_host_.valid());
+
+    const void* aux_src = (local_taps > 0) ? st0.stage_aux_buf.data() : nullptr;
+    const size_t aux_bytes = static_cast<size_t>(chunk) * static_cast<size_t>(local_taps) *
+                             static_cast<size_t>(H) * sizeof(bf16);
+    head_target.ForwardVerifyStage0(
+        head_ctx, *sctx.session,
+        head_target.embed_host_.valid() ? nullptr : block_ids_dev_.data_as<int>(),
+        sctx.verify_ids.data() + off, chunk, slot, aux_src, aux_bytes);
+
+    sctx.stage0_was_l0 = st0.backend->last_forward_was_l0_;
+    st0.sycl_queue_idle = sctx.stage0_was_l0;
+}
+
+DFlash2StepResult DFlash2Runtime::RunQwen4ExpSpecStageTailAndDraft(
+    Qwen4ExpBnb4Backend& head_target,
+    DFlash2SpecSessionCtx& sctx,
+    int chunk,
+    uint32_t slot,
+    int max_emit_tokens,
+    const std::function<bool(int32_t)>& is_eos,
+    const DFlash2DraftSamplingParams* sampling,
+    DFlash2PendingStage0Rollback& out_stage0_rb,
+    bool draft_next_if_continuing,
+    const DFlash2DraftSamplingParams* next_sampling) {
+    out_stage0_rb = {};
+    DFlash2StepResult res{};
+    if (max_emit_tokens <= 0) {
+        res.stopped_budget = true;
+        return res;
+    }
+
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int off = sctx.block_off;
+
+    Context& dctx = *ctx_;
+    auto& st_tail = *q4_stages_.back();
+    auto& st0_ref = *q4_stages_[0];
+    auto& tail_sess = Q4StageSession(*sctx.session, q4_stages_.size() - 1);
+    const int chunk_start_pos = tail_sess.CurrentLength();
+
+    // 1. Capture Tail Stage checkpoint (overlapped with Stage 0 running on GPU 0!).
+    CaptureQwen4ExpStage(st_tail, tail_sess, /*sycl_already_idle=*/st_tail.sycl_queue_idle);
+    WaitStageQ4L0Capture(st_tail);
+
+    const int local_taps = static_cast<int>(st0_ref.stage_tap_layer_indices.size());
+    void* tail_aux_dst = (local_taps > 0) ? st0_ref.tail_aux_recv_buf.data() : nullptr;
+    const size_t tail_aux_cap = (local_taps > 0) ? st0_ref.tail_aux_recv_buf.size_bytes() : 0u;
+
+    Tensor* verify_logits = nullptr;
+    int tail_argmax_rows = 0;
+    std::array<aurex::ArgmaxMarginResult, 4> tail_argmax{};
+    {
+        struct TailGuard {
+            Qwen4ExpBnb4Backend* b;
+            ~TailGuard() {
+                b->dflash2_capture_ = {};
+                b->mtp_sycl_idle_for_l0_ = false;
+                b->defer_adaptive_swap_to_caller_ = false;
+            }
+        } guard{st_tail.backend};
+
+        st_tail.backend->defer_adaptive_swap_to_caller_ = true;
+        st_tail.backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        st_tail.backend->dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+        st_tail.backend->dflash2_capture_.aux_max_rows = B;
+        st_tail.backend->dflash2_capture_.aux_row_offset = 0;
+        st_tail.backend->dflash2_capture_.linear_inputs_dev = st_tail.linear_inputs_dev.data_as<bf16>();
+        st_tail.backend->dflash2_capture_.linear_inputs_stride = B;
+        st_tail.backend->dflash2_capture_.indexer_tail_rollback_safe = true;
+        st_tail.backend->mtp_sycl_idle_for_l0_ = st_tail.sycl_queue_idle;
+
+        verify_logits = &head_target.ForwardVerifyStageTail(
+            *sctx.session, chunk, slot, tail_aux_dst, tail_aux_cap,
+            &tail_argmax_rows, &tail_argmax);
+    }
+
+    const bool used_l0_verify = st_tail.backend->last_forward_was_l0_;
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    const int eff_k = do_sample ? ((sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k) : 1;
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
+    bool finished_block = false;
+    int chunk_commit = 0;
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, chunk, V, *banned);
+    }
+    if (do_sample) {
+        std::array<float, 4> u_target{};
+        for (int r = 0; r < chunk; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        aurex::sample_topk_topp_rows_bf16(
+            dctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+
+        const int K = sctx.draft_dist.top_k;
+        for (int i = 0; i < chunk; ++i) {
+            const int global_idx = off + i;
+            const bool has_next_draft = (global_idx + 1 < B);
+            if (!has_next_draft) {
+                const int32_t bonus = sample_ids_host_[i];
+                res.emitted_tokens.push_back(bonus);
+                chunk_commit = i + 1;
+                if (is_eos && is_eos(bonus)) res.stopped_eos = true;
+                else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+                finished_block = true;
+                break;
+            }
+            const int32_t x = sctx.verify_ids[static_cast<size_t>(global_idx + 1)];
+            const int32_t* t_ids = target_topk_ids_host_ + static_cast<size_t>(i) * static_cast<size_t>(eff_k);
+            const float* t_probs = target_topk_probs_host_ + static_cast<size_t>(i) * static_cast<size_t>(eff_k);
+            const int d_cnt = (global_idx < static_cast<int>(sctx.draft_dist.counts.size()))
+                ? sctx.draft_dist.counts[static_cast<size_t>(global_idx)] : 0;
+            const int32_t* d_ids = sctx.draft_dist.ids.data() + static_cast<size_t>(global_idx) * static_cast<size_t>(K);
+            const float* d_probs = sctx.draft_dist.probs.data() + static_cast<size_t>(global_idx) * static_cast<size_t>(K);
+
+            float p_x = 0.0f;
+            for (int t = 0; t < eff_k; ++t) { if (t_ids[t] == x) { p_x = t_probs[t]; break; } }
+            float q_x = 0.0f;
+            for (int t = 0; t < d_cnt; ++t) { if (d_ids[t] == x) { q_x = d_probs[t]; break; } }
+            const float alpha = (q_x > 0.0f) ? std::min(1.0f, p_x / q_x) : 0.0f;
+            if (uniform(*sampling->rng) <= alpha) {
+                res.emitted_tokens.push_back(x);
+                chunk_commit = i + 1;
+                res.accept_len += 1;
+                if (is_eos && is_eos(x)) { res.stopped_eos = true; finished_block = true; break; }
+                if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                    res.stopped_budget = true; finished_block = true; break;
+                }
+            } else {
+                float res_probs[64]{};
+                float res_sum = 0.0f;
+                for (int t = 0; t < eff_k; ++t) {
+                    const int id = t_ids[t];
+                    const float pv = (id >= 0) ? t_probs[t] : 0.0f;
+                    float qv = 0.0f;
+                    if (id >= 0 && pv > 0.0f) {
+                        for (int u = 0; u < d_cnt; ++u) { if (d_ids[u] == id) { qv = d_probs[u]; break; } }
+                    }
+                    const float rv = std::max(0.0f, pv - qv);
+                    res_probs[t] = rv;
+                    res_sum += rv;
+                }
+                int32_t chosen = sample_ids_host_[i];
+                if (res_sum > 1e-12f) {
+                    const float u_res = uniform(*sampling->rng) * res_sum;
+                    float cdf = 0.0f;
+                    for (int t = 0; t < eff_k; ++t) {
+                        if (res_probs[t] <= 0.0f) continue;
+                        cdf += res_probs[t];
+                        chosen = t_ids[t];
+                        if (u_res <= cdf) break;
+                    }
+                }
+                res.emitted_tokens.push_back(chosen);
+                chunk_commit = i + 1;
+                if (is_eos && is_eos(chosen)) res.stopped_eos = true;
+                else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+                finished_block = true;
+                break;
+            }
+        }
+    } else {
+        std::vector<int32_t> chunk_top1(static_cast<size_t>(chunk), 0);
+        if (!banned && tail_argmax_rows == chunk) {
+            for (int i = 0; i < chunk; ++i) {
+                const auto& lr = tail_argmax[static_cast<size_t>(i)];
+                if (lr.nonfinite || lr.index < 0 || lr.index >= V) {
+                    throw std::runtime_error("DFlash2 PP-Spec: nonfinite/invalid L0 argmax");
+                }
+                chunk_top1[static_cast<size_t>(i)] = lr.index;
+            }
+        } else {
+            GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, chunk_top1);
+        }
+        for (int i = 0; i < chunk; ++i) {
+            const int32_t pred = chunk_top1[static_cast<size_t>(i)];
+            const int global_idx = off + i;
+            const bool has_next_draft = (global_idx + 1 < B);
+            const int32_t next_draft = has_next_draft ? sctx.verify_ids[static_cast<size_t>(global_idx + 1)] : -1;
+
+            res.emitted_tokens.push_back(pred);
+            chunk_commit = i + 1;
+
+            if (is_eos && is_eos(pred)) { res.stopped_eos = true; finished_block = true; break; }
+            if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                res.stopped_budget = true; finished_block = true; break;
+            }
+            if (has_next_draft && pred == next_draft) {
+                res.accept_len += 1;
+            } else {
+                finished_block = true;
+                break;
+            }
+        }
+    }
+    res.commit_len = chunk_commit;
+    if (!res.emitted_tokens.empty()) res.next_anchor = res.emitted_tokens.back();
+
+    // 2. Roll back Tail Stage locally & schedule deferred Stage 0 rollback for GPU 0!
+    const int idx_ratio = head_target.cfg_.indexer_compress_ratio > 0 ? head_target.cfg_.indexer_compress_ratio : 4;
+    const int r0 = chunk_start_pos % idx_ratio;
+    int restore_idxk_slots = 0;
+    if (used_l0_verify && chunk_commit < chunk && r0 > 0 &&
+        (r0 + chunk > idx_ratio) && (r0 + chunk_commit < idx_ratio)) {
+        for (int l = st_tail.layer_begin; l < st_tail.layer_end; ++l) {
+            if (!st_tail.backend->layers_[static_cast<size_t>(l)].is_linear &&
+                tail_sess.layerCaches_[static_cast<size_t>(l)].indexer_k_tail_only) {
+                restore_idxk_slots = r0;
+                break;
+            }
+        }
+        if (restore_idxk_slots == 0) {
+            for (int l = st0_ref.layer_begin; l < st0_ref.layer_end; ++l) {
+                if (!st0_ref.backend->layers_[static_cast<size_t>(l)].is_linear &&
+                    sctx.session->layerCaches_[static_cast<size_t>(l)].indexer_k_tail_only) {
+                    restore_idxk_slots = r0;
+                    break;
+                }
+            }
+        }
+    }
+    if (chunk_commit < chunk) {
+        (void)RestoreAndReplayQwen4ExpStage(
+            st_tail, tail_sess, sctx.verify_ids.data() + off, chunk_commit, restore_idxk_slots);
+    }
+    if (!used_l0_verify) {
+        st_tail.backend->CommitStreamedIndexerTail(
+            dctx, tail_sess, chunk_start_pos, chunk_start_pos + chunk_commit);
+        st_tail.sycl_queue_idle = false;
+    } else {
+        st_tail.sycl_queue_idle = !do_sample && !banned;
+    }
+
+    if (chunk_commit < chunk || !sctx.stage0_was_l0) {
+        out_stage0_rb.valid = true;
+        out_stage0_rb.session = sctx.session;
+        for (int i = 0; i < chunk && i < 4; ++i) {
+            out_stage0_rb.verify_tokens[static_cast<size_t>(i)] = sctx.verify_ids[static_cast<size_t>(off + i)];
+        }
+        out_stage0_rb.chunk_start_pos = chunk_start_pos;
+        out_stage0_rb.chunk = chunk;
+        out_stage0_rb.commit_len = chunk_commit;
+        out_stage0_rb.restore_idxk_slots = restore_idxk_slots;
+        out_stage0_rb.stage0_was_l0 = sctx.stage0_was_l0;
+    }
+
+    // 3. Scatter already-received Stage 0 aux taps & append committed rows to Draft KV on GPU 1!
+    if (chunk_commit > 0) {
+        ScatterReceivedStage0AuxToTail(aux_capture_buf_.data_as<bf16>(), chunk_commit, used_l0_verify);
+        if (!draft_.TryAppendTargetContextL0(dctx, *sctx.state, aux_capture_buf_.data_as<bf16>(),
+                                             chunk_start_pos, chunk_commit)) {
+            draft_.AppendTargetContext(dctx, *sctx.state, aux_capture_buf_.data_as<bf16>(),
+                                       chunk_start_pos, chunk_commit);
+        }
+    }
+    WaitStageQ4L0Rollback(st_tail);
+
+    stats_.verify_steps += 1;
+    stats_.total_emitted += static_cast<uint64_t>(res.emitted_tokens.size());
+    stats_.total_accepted_draft += static_cast<uint64_t>(res.accept_len);
+
+    // 4. Advance or re-draft on GPU 1 while GPU 0 is still crunching the next session!
+    if (!finished_block && !res.stopped_eos && !res.stopped_budget && (off + chunk < B)) {
+        sctx.block_off = off + chunk;
+        sctx.has_draft = true;
+    } else {
+        sctx.block_off = 0;
+        sctx.has_draft = false;
+        if (draft_next_if_continuing && !res.stopped_eos && !res.stopped_budget && res.next_anchor >= 0) {
+            DraftQwen4ExpSpecPingPong(head_target, *sctx.session, *sctx.state,
+                                      res.next_anchor, next_sampling, sctx);
+        }
+    }
+    return res;
 }
 
 } // namespace aila
