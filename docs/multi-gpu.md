@@ -51,7 +51,9 @@ Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 
 | `--pd-min-prefill-tokens N` | `AILA_PD_MIN_PREFILL_TOKENS` | `256` | 智能混合路由阈值：D-Worker 前缀缓存未命中 token `< N` 的请求直接走 D-Worker |
 | — | `AILA_PD_PREFILL_SESSIONS` | `1` | 每个 P-Worker 并发会话槽上限（`1..4`，且不超过 `--sessions`） |
 | — | `AILA_PD_QUEUE_TIMEOUT_MS` | `120000` | P-Worker 队列等待超时（毫秒），防止突发排队过早回退到 D-Worker |
-| — | `AILA_PD_SHM_POOL` | `1` | 启用 P-Worker 预热复用 SHM 池与 D-Worker 只读映射 LRU 缓存（配合 USM pinned staging、异步 DMA 重叠与 4 线程并行 KV 拷贝，暖池下 6.4K–13K 状态移交：export `19–26 ms` / `6.5–7.5 GB/s`，import `32–41 ms` / `4.0–4.8 GB/s`；设 `0` 可回退一次性 SHM） |
+| — | `AILA_PD_SHM_POOL` | `1` | 启用 P-Worker 预热复用 SHM 池（默认槽位 **`256 MiB`**，按 `64 MiB` 步长扩至 `512 MiB`、最多 4 槽）与 D-Worker 只读映射 LRU 缓存（上限 4 槽，扩池自动淘汰旧 `_g` 代句柄）；设 `0` 可回退一次性 SHM |
+| — | `AILA_PD_PREWARM_DECODE_SESSIONS` | `1` | PD 启动时在每个 D-Worker 预创建的空白空闲 Session 数（`> 0` 时 P-Worker 同时预建 1 个），消除冷请求首次 `CreateSession` 约 `~200–250 ms` 分配开销（设 `0` 关闭） |
+| — | `AILA_PD_DRAFT_SYNC` | `1` | 启用跨卡 MTP / DFlash 2 草稿 KV 状态同步（向后兼容 `PdTransferHeader` v1 尾部扩展，P-Worker 自动设 `AILA_DFLASH2_GPU_CODEBOOKS=0` 节省 `242.5 MB` 显存）；设 `0` 关闭 P-Worker 草稿加载 |
 
 ---
 
@@ -104,9 +106,51 @@ Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 
 
 ---
 
+## 实测参考与多级压测
+
+以下实测均在双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM）上使用 `Qwen4-35B-A3B-BNB-NF4`（`--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`，Warmup ON）采集。
+
+### PD 256 MiB 暖池、会话预热与跨卡草稿同步
+
+- **空闲会话预创建**：`AILA_PD_PREWARM_DECODE_SESSIONS=1` 启动时完成预分配（P-Worker `140–173 ms`，D-Worker `173–221 ms`），消除冷请求首次 `CreateSession` 开销。
+- **跨卡草稿同步**（`AILA_PD_DRAFT_SYNC=1`，向后兼容 `PdTransferHeader` v1 尾部扩展）：
+
+| 配置 | 草稿体积与窗口 | 导出耗时 | 导入耗时 | `2K` / `6K` 端到端解码参考 |
+|---|---|---|---|---|
+| PD + MTP | `1.84 MB` (`2K`) / `5.59 MB` (`6K`) | `1.60` / `2.01 ms` | `2.81` / `4.40 ms`（`ok=1`） | `56.14` / `41.09 tok/s`（纯 decode `~86 tok/s`） |
+| PD + DFlash 2 | `7.34 MB` (`[0,1503)`) / `10.04 MB` (`[3238,5294)`) | `2.51` / `3.30 ms` | `8.63` / `11.29 ms`（`ok=1`） | `62.36` (`256t`) / `27.76 tok/s` (`147t`) |
+
+### PP / DP / PD 多级加长压测
+
+压测脚本 [`tools/bench/multigpu_stress_bench.py`](../tools/bench/multigpu_stress_bench.py) 依次执行 4 阶段：冷 prefill/decode 阶梯（`3,172` → `104,672` tokens）、`65s` 静置后的多轮保缓存续聊、4 并发混压（2 条冷长请求 + 2 条 4K 续聊）及压测后健康回归（`--mtp=off`）：
+
+| 模式 | 启动耗时 | `3.2K` / `12.6K` / `25.8K` / `51.8K` / `104.7K` 耗时 | 65s 静置 Turn2 / Turn3 | 4 并发混压（暖续聊 / 冷请求） | 结果 |
+|---|---|---|---|---|---|
+| **PP** | `49.13 s` | `2.85` / `6.34` / `10.96` / `21.15` / `43.10 s` | `0.38 s` (`11,095/11,122`) / `2.36 s` (`11,129/11,779`) | `13.70–13.73 s` / `13.76 s` | **PASS** |
+| **DP** | `77.93 s` | `3.15` / `7.58` / `14.46` / `27.58` / `55.78 s` | `5.07 s` (`11,097/11,124`) / `8.15 s` (`11,131/11,781`) | `8.18–10.36 s` / `8.38–11.11 s` | **PASS** |
+| **PD** | `89.93 s` | `3.22` / `7.75` / `14.72` / `27.78` / `55.91 s` | `0.57 s` (`11,098/11,125`) / `1.72 s` (`11,132/11,782`) | **`1.94–2.39 s`** / `7.44–16.40 s` | **PASS** |
+
+- **PD 关键传输与资源峰值**：`5.9K` / `11.3K` / `17.4K`（`125.41` / `182.05` / `246.06 MB`，256 MiB 暖池零扩池）总移交 `79.0–94.7` / `95.2` / `127.3 ms`（export `6.53–7.93 GB/s`）；`104.7K`（`1,165.14 MB`）一次性 SHM 移交 `1,469.9 ms` 零崩溃；压测峰值 `RAM 45.7 GB`、`VRAM 29.8 GB`（`G0 15.1 GB` / `G1 14.7 GB`），压测后 `health=ok`（回归请求 `0.44 s`）。
+- **状态一致性验证**：已修复 PD 状态传输中硬编码 `CONV_CHANNELS=10240` 导致 `ple_.hc_hidden_size()=8192` 模型 PLE `conv_state` 被清零的问题（`1e463b9`）；`AILA_Q4E_MTP_BOUNDARY_DUMP=1` 复核 `pos=8946` 处 P-Worker `post` 与 D-Worker `pre` 全部 10 项状态张量 FNV-1a 哈希 100% 比特级一致（含 `ple=15461990233c9f6b`）。
+
+复现命令示例（PD 模式）：
+
+```powershell
+python tools/bench/multigpu_stress_bench.py `
+  --mode pd `
+  --server build-pp-server/AilaServer.exe `
+  --worker build-pp/AilaWorker.exe `
+  --model D:/QwenModels/Qwen4-35B-A3B-BNB-NF4 `
+  --devices 0,1 `
+  --levels 2048,8192,16384,32768,65536 `
+  --idle-sec 65 --concurrency 4 `
+  --output stress_pd.json
+```
+
+---
+
 ## 注意事项与硬件探针
 
-- **P-Worker 自动关闭投机解码**：PD 模式下启动 P-Worker 时会自动关闭 MTP 与 DFlash2（`AILA_Q4E_SERVER_MTP=0`、`AILA_Q4E_MTP_DRAFT=0` 并清除 `AILA_DFLASH2_*`），将更多显存留给 MoE 专家缓存。
-- **PD v1 投机解码回退**：当前 PD v1 导入会话状态时会重置 `mtpState` / `dflash2Valid`，因此经 P-Worker 移交后的请求在 D-Worker 安全回退至 target decode（后续版本规划跨卡草稿 KV 同步）。
+- **跨卡草稿 KV 同步（`AILA_PD_DRAFT_SYNC`）**：默认 `1`，PD 模式下保留 P-Worker 的 MTP / DFlash 2 加载（强制 `AILA_DFLASH2_GPU_CODEBOOKS=0` 节省 `242.5 MB` 显存），并将草稿状态追加到 `PdTransferHeader` v1 尾部供 D-Worker 恢复投机解码；若草稿配置/窗口不匹配，D-Worker 会安全回退至 target decode。设为 `0` 可恢复旧行为（P-Worker 关闭投机解码以最大化 MoE 专家显存）。
 - **Windows 大页 / 锁页**：多卡高内存配置下建议为当前账户授予 `Lock Pages in Memory`，并预留充足物理内存供 pinned host KV 与 PLE 使用。
 - **多卡硬件探针（`AilaMultiGpuProbe`）**：在部署前可用探针检测多卡拓扑、PCIe 带宽与 P2P/拷贝能力。*注意：Xe2 系列目前仅在多卡硬件探针工具范围内受支持，并非 Aila 官方推理支持平台。*
