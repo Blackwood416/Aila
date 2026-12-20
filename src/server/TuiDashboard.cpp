@@ -1129,13 +1129,15 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
 
     const bool showMultiGpu = snap.pdMode || (snap.ppMode && snap.ppStages > 1) || snap.dpSize > 1 || snap.workers.size() > 1;
     if (showMultiGpu && static_cast<int>(leftRows.size()) + 5 < bodyH) {
+        auto curMaxW = [&]() {
+            const size_t idx = std::min(leftRows.size(), lw.size() - 1);
+            return std::max(8, lw[idx] - 4);
+        };
         const std::string topo = FormatTopologyBadge(snap);
-        const int rNow = static_cast<int>(leftRows.size());
-        const int contentMaxW = std::max(20, lw[static_cast<size_t>(rNow)] - 4);
         pushL("");
         const int rRule = static_cast<int>(leftRows.size());
         pushL(MakeSectionRuleRow("MULTI-GPU TOPOLOGY", topo.empty() ? "MULTI-GPU" : topo,
-                                 lw[static_cast<size_t>(rRule)], kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
+                                 std::max(12, lw[static_cast<size_t>(rRule)] - 1), kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
         if (snap.ppMode && snap.ppStages > 1) {
             std::string chain;
             for (size_t i = 0; i < snap.ppDevices.size(); ++i) {
@@ -1144,7 +1146,8 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
             }
             if (chain.empty()) chain = std::to_string(snap.ppStages) + " stages";
             if (!snap.ppStageLayers.empty()) chain += " · layers " + snap.ppStageLayers;
-            pushL("   " + Fg(kColPureWhite, plain) + "STAGES " + Fg(kColText, plain) + FitDisplayWidth(chain, std::max(8, contentMaxW - 7), false));
+            const int rowW = curMaxW();
+            pushL("   " + Fg(kColPureWhite, plain) + "STAGES " + Fg(kColText, plain) + FitDisplayWidth(chain, std::max(8, rowW - 7), false));
         } else {
             const int maxWorkersShow = std::min(4, static_cast<int>(snap.workers.size()));
             const int availWorkerRows = std::max(0, bodyH - static_cast<int>(leftRows.size()) - (snap.pdMode ? 4 : 3));
@@ -1161,7 +1164,8 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
                     : (w.usmDeviceBytes > 0 ? (FmtDouble(usmG, 1) + "G") : "-");
                 std::string rowText = "W" + std::to_string(w.index) + " " + roleTag + " " + devTag + " " + stTag + " " + slotTag + " " + tail;
                 const bool ready = (w.status == "ready" || w.status == "Ready");
-                pushL("   " + Fg(ready ? kColPureWhite : kColMuted, plain) + FitDisplayWidth(rowText, contentMaxW, false));
+                const int rowW = curMaxW();
+                pushL("   " + Fg(ready ? kColPureWhite : kColMuted, plain) + FitDisplayWidth(rowText, rowW, false));
             }
             if (snap.pdMode && static_cast<int>(leftRows.size()) + 3 < bodyH) {
                 const std::string shmStr = (snap.pdLastTransferBytes > 0 || snap.pdLastTransferMs > 0.0)
@@ -1171,7 +1175,8 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
                                    + " · bypass " + std::to_string(snap.pdBypassedRequests)
                                    + " · fb " + std::to_string(snap.pdFallbackRequests)
                                    + " · SHM " + shmStr;
-                pushL("   " + Fg(kColMuted, plain) + FitDisplayWidth(pdLine, contentMaxW, false));
+                const int rowW = curMaxW();
+                pushL("   " + Fg(kColMuted, plain) + FitDisplayWidth(pdLine, rowW, false));
             }
         }
     }

@@ -378,7 +378,7 @@
         '<div class="mon-worker-metrics">' +
           '<span>' + esc(t('monWorkerSlots')) + ': <strong class="mono">' + fmtInt(activeReq) + (maxSess > 0 ? '/' + fmtInt(maxSess) : '') + '</strong></span>' +
           (liveTps > 0 ? '<span><strong class="mono">' + liveTps.toFixed(1) + ' t/s</strong></span>' : '') +
-          '<span>' + esc(t('monWorkerVram')) + ': <strong class="mono">' + (usmBytes > 0 ? esc(fmtGb(usmBytes)) : '—') + '</strong></span>' +
+          '<span>' + esc(t('monWorkerVram')) + ': <strong class="mono">' + (usmBytes > 0 ? esc(fmtGb(usmBytes) + ' GB') : '—') + '</strong></span>' +
           '<span>' + esc(t('monWorkerServed')) + ': <strong class="mono">' + fmtInt(served) + (failed > 0 ? '/' + fmtInt(failed) + '!' : '') + '</strong></span>' +
           '<span>' + esc(t('monWorkerHits')) + ': <strong class="mono">' + fmtInt(hits) + '</strong></span>' +
         '</div>' +
@@ -470,7 +470,8 @@
       const outStr = output === null ? '—' : fmtInt(output) +
         (metric(s.max_new_tokens) > 0 ? ' / ' + fmtInt(s.max_new_tokens) : '');
 
-      const workerBadge = (typeof s.worker_index === 'number' && Boolean(topo))
+      const multiWorker = Boolean(model && (model.pd_mode || Number(model.dp_size) > 1));
+      const workerBadge = (typeof s.worker_index === 'number' && multiWorker)
         ? '<span class="mon-mini-badge mono">W' + fmtInt(s.worker_index) + '</span>'
         : '';
       const modeBadge = workerBadge + (dflash2Enabled

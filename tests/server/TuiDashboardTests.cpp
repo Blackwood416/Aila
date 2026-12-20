@@ -552,6 +552,14 @@ void TestMultiGpuTelemetryAndRendering() {
         CheckFrameExactGeometry(snap, state, 120, 36);
         CheckFrameExactGeometry(snap, state, 160, 44);
         CheckFrameExactGeometry(snap, state, 90, 28);
+        const std::string pp144 = StripAnsi(RenderTuiFrame(snap, state, 144, 40));
+        for (const auto& line : SplitLines(pp144)) {
+            if (line.find("MULTI-GPU TOPOLOGY") != std::string::npos ||
+                line.find("STAGES S0:0") != std::string::npos) {
+                assert(line.find('~') == std::string::npos);
+            }
+        }
+        CheckFrameExactGeometry(snap, state, 144, 40);
     }
 
     // DP mode
@@ -615,6 +623,17 @@ void TestMultiGpuTelemetryAndRendering() {
         CheckFrameExactGeometry(snap, state, 120, 38);
         CheckFrameExactGeometry(snap, state, 160, 44);
         CheckFrameExactGeometry(snap, state, 90, 28);
+        // Verify zero diagonal-seam '~' clipping on 144x40 PD topology rows
+        const std::string pd144 = StripAnsi(RenderTuiFrame(snap, state, 144, 40));
+        for (const auto& line : SplitLines(pd144)) {
+            if (line.find("MULTI-GPU TOPOLOGY") != std::string::npos ||
+                line.find("W0 PREFILL") != std::string::npos ||
+                line.find("W1 DECODE") != std::string::npos ||
+                line.find("PD routed") != std::string::npos) {
+                assert(line.find('~') == std::string::npos);
+            }
+        }
+        CheckFrameExactGeometry(snap, state, 144, 40);
     }
 }
 
