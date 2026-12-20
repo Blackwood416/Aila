@@ -2,6 +2,8 @@
 
 Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 部署模式，均基于隔离的 Worker 进程与 Level Zero / SYCL 运行时，无需 P2P 显存直连即可在双卡 **Intel Arc A770 16 GB** 上工作。
 
+> **致谢**：特别感谢 **`大地女神`** 出借双卡 Intel Arc A770 16 GB 实机，支撑本分支 PP / DP / PD 与复杂拓扑的真实硬件开发与高压验证。
+
 ## 模式对比与选型矩阵
 
 以下数据来自双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM，驱动 `32.0.101.9261`），模型 `Qwen4-35B-A3B-BNB-NF4`，开启 `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1` 及预热：
@@ -28,7 +30,7 @@ Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 
 | CLI 旗标 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `--pp-devices IDS` | `AILA_PP_DEVICES` | 未启用 | 逗号分隔的 GPU 索引（至少 2 个，如 `0,1`） |
-| `--pp-split LAYERS` | `AILA_PP_SPLIT` | 均匀切分 | 各 stage 层数（如 `20,20`），之和须等于模型层数 |
+| `--pp-split LAYERS` | `AILA_PP_SPLIT` | 均匀切分（异构 DG2 自动显存加权） | 各 stage 层数（如 `20,20`），之和须等于模型层数；省略时异构显存 DG2 按 4-layer block 加权自动切分（如 40 层 `A770+A750` 自动 `[28, 12]`） |
 | `--pp-prefill-micro-chunk N` | `AILA_PP_PREFILL_MICRO_CHUNK` | `auto`（`-1`） | PP 双缓冲 prefill micro-chunk 大小，`0` 关闭 |
 | — | `AILA_PP_PINGPONG` | `1` | 启用 PP ping-pong 流水调度 |
 | — | `AILA_PP_SPEC_PINGPONG` | `1` | 启用投机解码下的 PP ping-pong |
@@ -130,7 +132,12 @@ Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 
 | **DP** | `77.93 s` | `3.15` / `7.58` / `14.46` / `27.58` / `55.78 s` | `5.07 s` (`11,097/11,124`) / `8.15 s` (`11,131/11,781`) | `8.18–10.36 s` / `8.38–11.11 s` | **PASS** |
 | **PD** | `89.93 s` | `3.22` / `7.75` / `14.72` / `27.78` / `55.91 s` | `0.57 s` (`11,098/11,125`) / `1.72 s` (`11,132/11,782`) | **`1.94–2.39 s`** / `7.44–16.40 s` | **PASS** |
 
-- **PD 关键传输与资源峰值**：`5.9K` / `11.3K` / `17.4K`（`125.41` / `182.05` / `246.06 MB`，256 MiB 暖池零扩池）总移交 `79.0–94.7` / `95.2` / `127.3 ms`（export `6.53–7.93 GB/s`）；`104.7K`（`1,165.14 MB`）一次性 SHM 移交 `1,469.9 ms` 零崩溃；压测峰值 `RAM 45.7 GB`、`VRAM 29.8 GB`（`G0 15.1 GB` / `G1 14.7 GB`），压测后 `health=ok`（回归请求 `0.44 s`）。
+- **PD 关键传输与资源峰值（共享 PLE 前旧基线）**：`5.9K` / `11.3K` / `17.4K`（`125.41` / `182.05` / `246.06 MB`，256 MiB 暖池零扩池）总移交 `79.0–94.7` / `95.2` / `127.3 ms`（export `6.53–7.93 GB/s`）；`104.7K`（`1,165.14 MB`）一次性 SHM 移交 `1,469.9 ms` 零崩溃；共享内存去重前压测峰值 `RAM 45.7–56.0 GiB`、`VRAM 29.8 GB`（`G0 15.1 GB` / `G1 14.7 GB`），压测后 `health=ok`（回归请求 `0.44 s`）。
+- **Windows 跨进程共享 `--ple-host-ram` 去重（`aa48e41`，默认 `AILA_Q4E_PLE_SHM=1`）**：DP / PD 双 Worker 仅保留 1 份 `11.92 GiB` 只读共享 N-gram 表（第二个 Worker 直接 `Attached` 零拷贝复用，启动大幅缩短）；同口径 `3.2K→104.7K` + 4 并发突发实测：
+  - **DP `--ple-host-ram`**：启动 `82.4 s → 53.6 s`，峰值 RAM `46.4 GiB`（65s 静置轮 `57.8 GiB`）`→ 23.3 GiB`，`25.8K` / `104.7K` 为 `1930.3 / 51.08` 与 `1919.6 / 38.10 tok/s`（`pp / tg_net`）。
+  - **PD `--ple-host-ram`**：启动 `132.7 s → 52.1 s`，峰值 RAM `56.0 GiB → 22.3 GiB`（降幅 `-60%`），`25.8K` / `104.7K` 为 `1893.6 / 63.40` 与 `1895.1 / 49.46 tok/s`（`pp / tg_net`）。
+- **`--no-ple-host-ram` 实测（mmap）**：PP / DP / PD 三模式均通过 `3.2K→104.7K` + 65s 静置 + 4 并发突发，峰值 RAM `11.3` / `35.8` / `23.6 GiB`、启动 `21.7` / `41.5` / `84.1 s`；热页缓存下吞吐与开启基本持平，冷页缓存回读盘时可见约 `507 MB/s` 突发读盘。
+- **并发与遥测修复**：已修复跨会话 batch L0 decode 下 `append_qsa_score_and_select_blocks_ctrl_l0` 复用 `wg_hist` 无 trailing barrier 引发的 `L=3` `ZE_RESULT_ERROR_DEVICE_LOST`（`ce5b4db`），以及 PD 模式下 `ObserveRequestStart()` 晚于 P-Worker prefill 导致的 `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s` 失真（`6a0adb3`）。
 - **状态一致性验证**：已修复 PD 状态传输中硬编码 `CONV_CHANNELS=10240` 导致 `ple_.hc_hidden_size()=8192` 模型 PLE `conv_state` 被清零的问题（`1e463b9`）；`AILA_Q4E_MTP_BOUNDARY_DUMP=1` 复核 `pos=8946` 处 P-Worker `post` 与 D-Worker `pre` 全部 10 项状态张量 FNV-1a 哈希 100% 比特级一致（含 `ple=15461990233c9f6b`）。
 
 复现命令示例（PD 模式）：
@@ -179,4 +186,9 @@ python tools/bench/multigpu_stress_bench.py `
 
 - **跨卡草稿 KV 同步（`AILA_PD_DRAFT_SYNC`）**：默认 `1`，PD 模式下保留 P-Worker 的 MTP / DFlash 2 加载（强制 `AILA_DFLASH2_GPU_CODEBOOKS=0` 节省 `242.5 MB` 显存），并将草稿状态追加到 `PdTransferHeader` v1 尾部供 D-Worker 恢复投机解码；若草稿配置/窗口不匹配，D-Worker 会安全回退至 target decode。设为 `0` 可恢复旧行为（P-Worker 关闭投机解码以最大化 MoE 专家显存）。
 - **Windows 大页 / 锁页**：多卡高内存配置下建议为当前账户授予 `Lock Pages in Memory`，并预留充足物理内存供 pinned host KV 与 PLE 使用。
+- **已知平台与功能限制**：
+  - **Linux `--ple-host-ram`**：跨进程共享内存去重目前仅在 Windows 实现（`Local\AilaPleArena_<hash>`）；Linux 下多 Worker 仍各自 `malloc` 私有副本（2 Worker = `2× 11.92 GiB`），小内存 Linux 主机建议关闭 `--ple-host-ram` 改用 mmap + `AILA_Q4E_PLE_PREFETCH=1`。
+  - **PD `cached_tokens` 口径**：P-Worker 自身命中的 `p_cached` 属于内部统计；OpenAI `usage.prompt_tokens_details.cached_tokens` 仍仅上报 D-Worker 前缀缓存复用，而服务端 `/api/telemetry` 的 `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s` 已完整覆盖 P-Worker prefill + SHM 移交 + D-Worker 首 token。
+  - **`QueryDxgiLocalVram()` 多卡遥测**：Windows 上 `worker:llm:1` 等副卡日志中上报的 DXGI 占用当前仍读取 adapter 0（仅影响遥测显示与自动 `DecodeTrim` 触发判断，不影响推理正确性）。
+  - **并发批处理提示**：`qwen4exp_nf4` 的 `--sessions > 1` 会按需交错调度多会话并预留额外 KV 显存（会减少 GPU 专家缓存槽位）。
 - **多卡硬件探针（`AilaMultiGpuProbe`）**：在部署前可用探针检测多卡拓扑、PCIe 带宽与 P2P/拷贝能力。*注意：Xe2 系列目前仅在多卡硬件探针工具范围内受支持，并非 Aila 官方推理支持平台。*
