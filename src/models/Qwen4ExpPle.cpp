@@ -63,9 +63,13 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
     rows_per_shard_ = other.rows_per_shard_;
     host_shard_arena_ = other.host_shard_arena_;
     host_shard_arena_bytes_ = other.host_shard_arena_bytes_;
+    host_shard_shm_handle_ = other.host_shard_shm_handle_;
+    host_shard_is_shm_ = other.host_shard_is_shm_;
     resident_host_shards_ = other.resident_host_shards_;
     other.host_shard_arena_ = nullptr;
     other.host_shard_arena_bytes_ = 0;
+    other.host_shard_shm_handle_ = nullptr;
+    other.host_shard_is_shm_ = false;
     other.resident_host_shards_ = false;
 
     key_proj_ = std::move(other.key_proj_);
@@ -94,6 +98,31 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
 
     other.cleanup();
     return *this;
+}
+
+void Qwen4ExpPle::release_host_shard_arena() {
+#ifdef _WIN32
+    if (host_shard_arena_) {
+        if (host_shard_is_shm_) {
+            UnmapViewOfFile(host_shard_arena_);
+        } else {
+            VirtualFree(host_shard_arena_, 0, MEM_RELEASE);
+        }
+    }
+    if (host_shard_shm_handle_) {
+        CloseHandle(static_cast<HANDLE>(host_shard_shm_handle_));
+    }
+#else
+    if (host_shard_arena_) {
+        // Non-Windows keeps the existing private malloc arena (no shm_open path here).
+        std::free(host_shard_arena_);
+    }
+#endif
+    host_shard_arena_ = nullptr;
+    host_shard_shm_handle_ = nullptr;
+    host_shard_is_shm_ = false;
+    host_shard_arena_bytes_ = 0;
+    resident_host_shards_ = false;
 }
 
 void Qwen4ExpPle::cleanup() {
@@ -145,16 +174,7 @@ void Qwen4ExpPle::cleanup() {
     staging_embed_bytes_ = 0;
     shards_.clear();
     rows_per_shard_ = 0;
-    if (host_shard_arena_) {
-#ifdef _WIN32
-        VirtualFree(host_shard_arena_, 0, MEM_RELEASE);
-#else
-        std::free(host_shard_arena_);
-#endif
-        host_shard_arena_ = nullptr;
-    }
-    host_shard_arena_bytes_ = 0;
-    resident_host_shards_ = false;
+    release_host_shard_arena();
     dev_embed_ = Tensor();
     key_buf_ = Tensor();
     value_buf_ = Tensor();
@@ -444,8 +464,309 @@ bool Qwen4ExpPle::maybe_offload_shards_to_host_ram() {
     }
     if (total_bytes == 0) return false;
 
+    auto point_shards_to = [&](uint8_t* base) {
+        for (size_t s = 0; s < shards_.size(); ++s) {
+            const auto& lay = layouts[s];
+            if (lay.packed_bytes) shards_[s].packed_weight = base + lay.packed_off;
+            if (lay.absmax_bytes) shards_[s].absmax = reinterpret_cast<const float*>(base + lay.absmax_off);
+            if (lay.qmap_bytes) shards_[s].quant_map = reinterpret_cast<const float*>(base + lay.qmap_off);
+        }
+    };
+    auto copy_shards = [&](uint8_t* base) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::atomic<size_t> next_shard{0};
+        const int copy_threads = std::clamp(ops::cpu::PhysicalCoreCount() / 4, 1, 4);
+        auto copy_worker = [&]() {
+            while (true) {
+                const size_t s = next_shard.fetch_add(1, std::memory_order_relaxed);
+                if (s >= shards_.size()) break;
+                const auto& src = shards_[s];
+                const auto& lay = layouts[s];
+                if (lay.packed_bytes && src.packed_weight) {
+                    std::memcpy(base + lay.packed_off, src.packed_weight, lay.packed_bytes);
+                }
+                if (lay.absmax_bytes && src.absmax) {
+                    std::memcpy(base + lay.absmax_off, src.absmax, lay.absmax_bytes);
+                }
+                if (lay.qmap_bytes && src.quant_map) {
+                    std::memcpy(base + lay.qmap_off, src.quant_map, lay.qmap_bytes);
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<size_t>(std::max(0, copy_threads - 1)));
+        for (int t = 1; t < copy_threads; ++t) threads.emplace_back(copy_worker);
+        copy_worker();
+        for (auto& th : threads) th.join();
+        return std::chrono::steady_clock::now() - t0;
+    };
+
 #ifdef _WIN32
     constexpr size_t kMinHeadroomBytes = size_t(4) << 30; // Keep >= 4 GiB physical RAM free
+    if (aila::env::read_flag("AILA_Q4E_PLE_SHM", true)) {
+        struct alignas(64) PleShmHeader {
+            uint64_t magic;
+            uint32_t version;
+            LONG ready;
+            uint64_t payload_bytes;
+            uint64_t shard_count;
+            int64_t rows_per_shard;
+            int64_t row_packed_bytes;
+            int64_t row_scales_count;
+        };
+        static_assert(sizeof(PleShmHeader) == 64, "PleShmHeader must be 64 bytes");
+        constexpr uint64_t kPleShmMagic = 0x41494C5045314C41ULL;
+        constexpr uint32_t kPleShmVersion = 1;
+
+        // FNV-1a 64-bit fingerprint: layout + model byte samples + optional user key.
+        uint64_t fp = 14695981039346656037ULL;
+        auto fnv = [&](const void* data, size_t len) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < len; ++i) {
+                fp ^= bytes[i];
+                fp *= 1099511628211ULL;
+            }
+        };
+        auto fnv_u64 = [&](uint64_t v) { fnv(&v, sizeof(v)); };
+        const std::string user_key = aila::env::read_string("AILA_Q4E_PLE_SHM_KEY");
+        if (!user_key.empty()) fnv(user_key.data(), user_key.size());
+        fnv_u64(static_cast<uint64_t>(total_bytes));
+        fnv_u64(static_cast<uint64_t>(shards_.size()));
+        fnv_u64(static_cast<uint64_t>(rows_per_shard_));
+        fnv_u64(static_cast<uint64_t>(row_packed_bytes_));
+        fnv_u64(static_cast<uint64_t>(row_scales_count_));
+        auto sample = [&](const void* ptr, size_t len) {
+            if (!ptr || len == 0) return;
+            const auto* bytes = static_cast<const uint8_t*>(ptr);
+            const size_t head = std::min<size_t>(64, len);
+            fnv(bytes, head);
+            if (len > head) {
+                const size_t tail = std::min<size_t>(64, len - head);
+                fnv(bytes + len - tail, tail);
+            }
+        };
+        const size_t sample_shards[3] = {0, shards_.size() / 2, shards_.size() - 1};
+        for (size_t si = 0; si < 3; ++si) {
+            const size_t s = sample_shards[si];
+            if (si > 0 && s == sample_shards[si - 1]) continue;
+            const auto& sh = shards_[s];
+            const auto& lay = layouts[s];
+            fnv_u64(static_cast<uint64_t>(s));
+            sample(sh.packed_weight, lay.packed_bytes);
+            sample(sh.absmax, lay.absmax_bytes);
+            sample(sh.quant_map, lay.qmap_bytes);
+        }
+
+        wchar_t key_hex[17];
+        static const wchar_t* kHex = L"0123456789abcdef";
+        for (int i = 0; i < 16; ++i) {
+            key_hex[15 - i] = kHex[(fp >> (i * 4)) & 0xFULL];
+        }
+        key_hex[16] = L'\0';
+        const std::wstring arena_name = std::wstring(L"Local\\AilaPleArena_") + key_hex;
+        const std::wstring mutex_name = std::wstring(L"Local\\AilaPleInit_") + key_hex;
+        const size_t map_bytes = sizeof(PleShmHeader) + total_bytes;
+
+        struct MutexGuard {
+            HANDLE handle = nullptr;
+            bool owned = false;
+            ~MutexGuard() {
+                if (owned) ReleaseMutex(handle);
+                if (handle) CloseHandle(handle);
+            }
+        };
+        MutexGuard mtx;
+        mtx.handle = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
+        if (!mtx.handle) {
+            AILA_LOG_WARN("[Qwen4ExpPle] CreateMutexW failed (err=%lu); falling back to private host RAM", GetLastError());
+        } else {
+            const DWORD wait = WaitForSingleObject(mtx.handle, 120000);
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+                mtx.owned = true;
+            } else {
+                AILA_LOG_WARN("[Qwen4ExpPle] Timed out waiting for PLE shared arena init mutex (wait=%lu); falling back to private host RAM", wait);
+            }
+        }
+
+        if (mtx.owned) {
+            auto header_matches = [&](const PleShmHeader* hdr) -> bool {
+                return hdr->magic == kPleShmMagic &&
+                       hdr->version == kPleShmVersion &&
+                       hdr->payload_bytes == static_cast<uint64_t>(total_bytes) &&
+                       hdr->shard_count == static_cast<uint64_t>(shards_.size()) &&
+                       hdr->rows_per_shard == rows_per_shard_ &&
+                       hdr->row_packed_bytes == row_packed_bytes_ &&
+                       hdr->row_scales_count == row_scales_count_;
+            };
+            auto read_ready = [](const PleShmHeader* hdr) -> LONG {
+                MemoryBarrier();
+                const LONG ready = *reinterpret_cast<const volatile LONG*>(&hdr->ready);
+                MemoryBarrier();
+                return ready;
+            };
+            auto attach_view = [&](void* view, HANDLE hMap) -> bool {
+                point_shards_to(static_cast<uint8_t*>(view) + sizeof(PleShmHeader));
+                host_shard_arena_ = view;
+                host_shard_arena_bytes_ = map_bytes;
+                host_shard_shm_handle_ = hMap;
+                host_shard_is_shm_ = true;
+                resident_host_shards_ = true;
+                return true;
+            };
+
+            bool skip_shm = false;
+            bool need_recover = false;
+            HANDLE hMapRw = nullptr;
+
+            HANDLE existing_ro = OpenFileMappingW(FILE_MAP_READ, FALSE, arena_name.c_str());
+            if (existing_ro) {
+                void* ro_view = MapViewOfFile(existing_ro, FILE_MAP_READ, 0, 0, map_bytes);
+                if (ro_view) {
+                    const auto* hdr = static_cast<const PleShmHeader*>(ro_view);
+                    const LONG ready = read_ready(hdr);
+                    const bool matches = header_matches(hdr);
+                    if (matches && ready == 1) {
+                        attach_view(ro_view, existing_ro);
+                        ro_view = nullptr;
+                        existing_ro = nullptr;
+                        AILA_LOG_INFO("[Qwen4ExpPle] Attached shared host RAM N-gram arena (%.2f GiB, 0 B duplicated, key=%016llx)",
+                                      double(total_bytes) / double(1ULL << 30), static_cast<unsigned long long>(fp));
+                        return true;
+                    }
+                    if (!matches) {
+                        AILA_LOG_WARN("[Qwen4ExpPle] Existing PLE shared arena header mismatch (key=%016llx); falling back to private host RAM",
+                                      static_cast<unsigned long long>(fp));
+                        skip_shm = true;
+                    } else {
+                        AILA_LOG_WARN("[Qwen4ExpPle] Existing PLE shared arena incomplete (ready=%ld, key=%016llx); reinitializing",
+                                      static_cast<long>(ready), static_cast<unsigned long long>(fp));
+                        need_recover = true;
+                    }
+                    UnmapViewOfFile(ro_view);
+                } else {
+                    AILA_LOG_WARN("[Qwen4ExpPle] MapViewOfFile(FILE_MAP_READ) failed (err=%lu); falling back to private host RAM", GetLastError());
+                    skip_shm = true;
+                }
+                CloseHandle(existing_ro);
+                existing_ro = nullptr;
+            }
+
+            if (!skip_shm) {
+                if (need_recover) {
+                    hMapRw = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, arena_name.c_str());
+                    if (!hMapRw) {
+                        AILA_LOG_WARN("[Qwen4ExpPle] OpenFileMappingW(FILE_MAP_ALL_ACCESS) failed (err=%lu); falling back to private host RAM", GetLastError());
+                        skip_shm = true;
+                    }
+                } else {
+                    MEMORYSTATUSEX mem{};
+                    mem.dwLength = sizeof(mem);
+                    if (GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys < map_bytes + kMinHeadroomBytes) {
+                        AILA_LOG_WARN(
+                            "[Qwen4ExpPle] AILA_Q4E_PLE_HOST_RAM=1 needs %.2f GiB (+4.0 GiB headroom), "
+                            "only %.2f GiB physical RAM available; keeping file-backed mmap",
+                            double(map_bytes) / double(1ULL << 30),
+                            double(mem.ullAvailPhys) / double(1ULL << 30));
+                        return false;
+                    }
+                    const uint64_t map_bytes64 = static_cast<uint64_t>(map_bytes);
+                    SetLastError(0);
+                    hMapRw = CreateFileMappingW(
+                        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                        static_cast<DWORD>(map_bytes64 >> 32),
+                        static_cast<DWORD>(map_bytes64 & 0xFFFFFFFFULL),
+                        arena_name.c_str());
+                    if (!hMapRw) {
+                        AILA_LOG_WARN("[Qwen4ExpPle] CreateFileMappingW failed (err=%lu); falling back to private host RAM", GetLastError());
+                        skip_shm = true;
+                    } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                        CloseHandle(hMapRw);
+                        hMapRw = nullptr;
+                        HANDLE hRo = OpenFileMappingW(FILE_MAP_READ, FALSE, arena_name.c_str());
+                        bool attached = false;
+                        bool match = false;
+                        if (hRo) {
+                            void* v = MapViewOfFile(hRo, FILE_MAP_READ, 0, 0, map_bytes);
+                            if (v) {
+                                const auto* hdr = static_cast<const PleShmHeader*>(v);
+                                const LONG ready = read_ready(hdr);
+                                match = header_matches(hdr);
+                                if (match && ready == 1) {
+                                    attach_view(v, hRo);
+                                    hRo = nullptr;
+                                    v = nullptr;
+                                    attached = true;
+                                } else {
+                                    UnmapViewOfFile(v);
+                                }
+                            }
+                            if (!attached && hRo) CloseHandle(hRo);
+                        }
+                        if (attached) {
+                            AILA_LOG_INFO("[Qwen4ExpPle] Attached shared host RAM N-gram arena (%.2f GiB, 0 B duplicated, key=%016llx)",
+                                          double(total_bytes) / double(1ULL << 30), static_cast<unsigned long long>(fp));
+                            return true;
+                        }
+                        if (!match) {
+                            AILA_LOG_WARN("[Qwen4ExpPle] Existing PLE shared arena header mismatch on create race (key=%016llx); falling back to private host RAM",
+                                          static_cast<unsigned long long>(fp));
+                            skip_shm = true;
+                        } else {
+                            hMapRw = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, arena_name.c_str());
+                            if (!hMapRw) {
+                                AILA_LOG_WARN("[Qwen4ExpPle] OpenFileMappingW(FILE_MAP_ALL_ACCESS) failed after race (err=%lu); falling back to private host RAM", GetLastError());
+                                skip_shm = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!skip_shm && hMapRw) {
+                void* rw_view = MapViewOfFile(hMapRw, FILE_MAP_ALL_ACCESS, 0, 0, map_bytes);
+                if (!rw_view) {
+                    AILA_LOG_WARN("[Qwen4ExpPle] MapViewOfFile(FILE_MAP_ALL_ACCESS) failed (err=%lu); falling back to private host RAM", GetLastError());
+                    CloseHandle(hMapRw);
+                    hMapRw = nullptr;
+                } else {
+                    auto* hdr = static_cast<PleShmHeader*>(rw_view);
+                    std::memset(hdr, 0, sizeof(PleShmHeader));
+                    hdr->magic = kPleShmMagic;
+                    hdr->version = kPleShmVersion;
+                    hdr->payload_bytes = static_cast<uint64_t>(total_bytes);
+                    hdr->shard_count = static_cast<uint64_t>(shards_.size());
+                    hdr->rows_per_shard = rows_per_shard_;
+                    hdr->row_packed_bytes = row_packed_bytes_;
+                    hdr->row_scales_count = row_scales_count_;
+                    MemoryBarrier();
+                    InterlockedExchange(&hdr->ready, 0L);
+
+                    auto* payload = static_cast<uint8_t*>(rw_view) + sizeof(PleShmHeader);
+                    const auto elapsed = copy_shards(payload);
+                    MemoryBarrier();
+                    InterlockedExchange(&hdr->ready, 1L);
+
+                    UnmapViewOfFile(rw_view);
+                    rw_view = nullptr;
+                    void* ro_view = MapViewOfFile(hMapRw, FILE_MAP_READ, 0, 0, map_bytes);
+                    if (!ro_view) {
+                        AILA_LOG_WARN("[Qwen4ExpPle] Remap shared PLE arena read-only failed (err=%lu); falling back to private host RAM", GetLastError());
+                        CloseHandle(hMapRw);
+                        hMapRw = nullptr;
+                    } else {
+                        attach_view(ro_view, hMapRw);
+                        hMapRw = nullptr;
+                        const double sec = std::chrono::duration<double>(elapsed).count();
+                        AILA_LOG_INFO("[Qwen4ExpPle] Created shared host RAM N-gram arena (%zu shards, %.2f GiB in %.2f s, key=%016llx)",
+                                      shards_.size(), double(total_bytes) / double(1ULL << 30), sec,
+                                      static_cast<unsigned long long>(fp));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);
     if (GlobalMemoryStatusEx(&mem)) {
@@ -458,13 +779,10 @@ bool Qwen4ExpPle::maybe_offload_shards_to_host_ram() {
             return false;
         }
     }
-#endif
-
-    void* arena = nullptr;
-#ifdef _WIN32
-    arena = VirtualAlloc(nullptr, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* arena = VirtualAlloc(nullptr, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 #else
-    arena = std::malloc(total_bytes);
+    // Non-Windows keeps the existing private malloc arena (no shm_open path here).
+    void* arena = std::malloc(total_bytes);
 #endif
     if (!arena) {
         AILA_LOG_WARN("[Qwen4ExpPle] Failed to allocate %.2f GiB host RAM for N-gram table; keeping mmap",
@@ -472,60 +790,21 @@ bool Qwen4ExpPle::maybe_offload_shards_to_host_ram() {
         return false;
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto* base = static_cast<uint8_t*>(arena);
-    std::atomic<size_t> next_shard{0};
-    const int copy_threads = std::clamp(ops::cpu::PhysicalCoreCount() / 4, 1, 4);
-    auto copy_worker = [&]() {
-        while (true) {
-            const size_t s = next_shard.fetch_add(1, std::memory_order_relaxed);
-            if (s >= shards_.size()) break;
-            const auto& src = shards_[s];
-            const auto& lay = layouts[s];
-            if (lay.packed_bytes && src.packed_weight) {
-                std::memcpy(base + lay.packed_off, src.packed_weight, lay.packed_bytes);
-            }
-            if (lay.absmax_bytes && src.absmax) {
-                std::memcpy(base + lay.absmax_off, src.absmax, lay.absmax_bytes);
-            }
-            if (lay.qmap_bytes && src.quant_map) {
-                std::memcpy(base + lay.qmap_off, src.quant_map, lay.qmap_bytes);
-            }
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(static_cast<size_t>(std::max(0, copy_threads - 1)));
-    for (int t = 1; t < copy_threads; ++t) threads.emplace_back(copy_worker);
-    copy_worker();
-    for (auto& th : threads) th.join();
-
-    for (size_t s = 0; s < shards_.size(); ++s) {
-        const auto& lay = layouts[s];
-        if (lay.packed_bytes) shards_[s].packed_weight = base + lay.packed_off;
-        if (lay.absmax_bytes) shards_[s].absmax = reinterpret_cast<const float*>(base + lay.absmax_off);
-        if (lay.qmap_bytes) shards_[s].quant_map = reinterpret_cast<const float*>(base + lay.qmap_off);
-    }
+    const auto elapsed = copy_shards(static_cast<uint8_t*>(arena));
+    point_shards_to(static_cast<uint8_t*>(arena));
     host_shard_arena_ = arena;
     host_shard_arena_bytes_ = total_bytes;
+    host_shard_shm_handle_ = nullptr;
+    host_shard_is_shm_ = false;
     resident_host_shards_ = true;
-    const double sec = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - t0).count();
+    const double sec = std::chrono::duration<double>(elapsed).count();
     AILA_LOG_INFO("[Qwen4ExpPle] Offloaded %zu N-gram shards into host RAM (%.2f GiB in %.2f s)",
                   shards_.size(), double(total_bytes) / double(1ULL << 30), sec);
     return true;
 }
 
 void Qwen4ExpPle::set_shards(const std::vector<PleShardRef>& shards, int64_t rows_per_shard) {
-    if (host_shard_arena_) {
-#ifdef _WIN32
-        VirtualFree(host_shard_arena_, 0, MEM_RELEASE);
-#else
-        std::free(host_shard_arena_);
-#endif
-        host_shard_arena_ = nullptr;
-    }
-    host_shard_arena_bytes_ = 0;
-    resident_host_shards_ = false;
+    release_host_shard_arena();
     shards_ = shards;
     rows_per_shard_ = rows_per_shard;
 }

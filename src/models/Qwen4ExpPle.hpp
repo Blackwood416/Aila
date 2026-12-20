@@ -321,6 +321,7 @@ private:
         bool skip_h2d = false);
 
     void cleanup();
+    void release_host_shard_arena();
     void ensure_compute_capacity(Context& ctx, int rows);
     void prefetch_gather_pages(const int64_t* ids, int num_tokens) const;
     void dequant_to_staging(const int64_t* ids, int num_tokens, int slot);
@@ -349,6 +350,8 @@ private:
     int64_t rows_per_shard_ = 0;
     void* host_shard_arena_ = nullptr;
     size_t host_shard_arena_bytes_ = 0;
+    void* host_shard_shm_handle_ = nullptr;
+    bool host_shard_is_shm_ = false;
     bool resident_host_shards_ = false;
 
     Bnb4BitLinear key_proj_;
