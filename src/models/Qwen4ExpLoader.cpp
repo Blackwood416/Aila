@@ -2,6 +2,7 @@
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "../core/AurexBridge.hpp"
+#include "../core/GpuTopologyGuard.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
@@ -259,6 +260,21 @@ bool Qwen4ExpBnb4Backend::load(
                 pos = comma + 1;
             }
             if (pp_device_indices.size() >= 2) {
+                const auto all_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+                const auto all_profiles = Context::to_profiles(all_gpus);
+                const auto topo = aila::multigpu::ValidatePpTopology(
+                    pp_device_indices,
+                    all_profiles,
+                    aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false),
+                    aila::env::read_flag("AILA_ALLOW_IGPU", false),
+                    aila::env::read_flag("AILA_ALLOW_VIRTUAL_PP", false));
+                if (!topo.ok) {
+                    if (error_message) *error_message = topo.error;
+                    return false;
+                }
+                for (const auto& w : topo.warnings) {
+                    AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
+                }
                 const int stages = static_cast<int>(pp_device_indices.size());
                 const std::string pp_split_raw = aila::env::read_string("AILA_PP_SPLIT", "");
                 if (!pp_split_raw.empty()) {
@@ -274,36 +290,27 @@ bool Qwen4ExpBnb4Backend::load(
                     }
                 }
                 if (static_cast<int>(pp_layer_splits.size()) != stages) {
-                    // Auto-split aligned to 4-layer Hybrid blocks when possible.
-                    pp_layer_splits.assign(static_cast<size_t>(stages), 0);
-                    const int total_layers = cfg_.num_hidden_layers;
-                    const int blocks = total_layers / 4;
-                    if (total_layers % 4 == 0 && blocks >= stages) {
-                        const int base_blocks = blocks / stages;
-                        const int rem_blocks = blocks % stages;
-                        for (int s = 0; s < stages; ++s) {
-                            pp_layer_splits[static_cast<size_t>(s)] = (base_blocks + (s < rem_blocks ? 1 : 0)) * 4;
-                        }
-                        const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
-                        const bool auto_mtp = !auto_dflash2 &&
-                            (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
-                             aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
-                        if (stages == 2 && (auto_dflash2 || auto_mtp) && blocks >= 6 && rem_blocks == 0) {
-                            // Shift 1 four-layer Hybrid block from tail to head so tail GPU headroom
-                            // balances lm_head + speculative drafter (MTP/DFlash2) under PP Ping-Pong.
-                            pp_layer_splits[0] += 4;
-                            pp_layer_splits[1] -= 4;
-                            AILA_LOG_INFO("[Qwen4Exp PP] Auto speculative asymmetric split (%s on tail stage): [%d, %d]",
-                                          auto_dflash2 ? "DFlash2" : "MTP",
-                                          pp_layer_splits[0], pp_layer_splits[1]);
-                        }
-                    } else {
-                        const int base = total_layers / stages;
-                        const int rem = total_layers % stages;
-                        for (int s = 0; s < stages; ++s) {
-                            pp_layer_splits[static_cast<size_t>(s)] = base + (s < rem ? 1 : 0);
+                    std::vector<uint64_t> stage_vram(static_cast<size_t>(stages), 0);
+                    for (int s = 0; s < stages; ++s) {
+                        const int d = pp_device_indices[static_cast<size_t>(s)];
+                        if (d >= 0 && static_cast<size_t>(d) < all_profiles.size()) {
+                            stage_vram[static_cast<size_t>(s)] = all_profiles[static_cast<size_t>(d)].vram_bytes;
                         }
                     }
+                    const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+                    const bool auto_mtp = !auto_dflash2 &&
+                        (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                         aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+                    pp_layer_splits = aila::multigpu::ComputeVramWeightedPpSplit(
+                        cfg_.num_hidden_layers, stage_vram, auto_dflash2 || auto_mtp);
+                    std::string split_str;
+                    for (size_t s = 0; s < pp_layer_splits.size(); ++s) {
+                        if (s > 0) split_str += ", ";
+                        split_str += std::to_string(pp_layer_splits[s]);
+                    }
+                    AILA_LOG_INFO("[Qwen4Exp PP] Auto layer split (spec_tail=%s): [%s]",
+                                  auto_dflash2 ? "DFlash2" : (auto_mtp ? "MTP" : "none"),
+                                  split_str.c_str());
                 }
                 int sum_layers = 0;
                 for (int n : pp_layer_splits) {
@@ -1243,7 +1250,7 @@ bool Qwen4ExpBnb4Backend::load(
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
     // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
     if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
-        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/true);
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
         if (gpus.empty()) {
             if (error_message) *error_message = "Qwen4Exp PP: no Level Zero GPU devices found";
             return false;
@@ -1341,6 +1348,34 @@ bool Qwen4ExpBnb4Backend::load(
         AILA_LOG_INFO("[Qwen4Exp PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
                       1 + pp_peers_.size(), pp_transport_->Name(),
                       pp_transport_->UsesSharedContext(0) ? 1 : 0);
+        bool distinct_pp_devs = true;
+        for (size_t i = 0; i < pp_device_indices.size(); ++i) {
+            for (size_t j = i + 1; j < pp_device_indices.size(); ++j) {
+                if (pp_device_indices[i] == pp_device_indices[j]) distinct_pp_devs = false;
+            }
+        }
+        if (distinct_pp_devs && !aila::env::read_flag("AILA_SKIP_PCIE_PROBE", false)) {
+            std::vector<aila::multigpu::PcieBandwidthSample> samples;
+            samples.reserve(1 + pp_peers_.size());
+            auto record_stage = [&](int dev_idx, Context& stage_ctx) {
+                const auto& g = gpus[static_cast<size_t>(dev_idx)];
+                const auto bw = stage_ctx.measure_host_bandwidth_gbps();
+                AILA_LOG_INFO("[Qwen4Exp PP] PCIe probe GPU[%d] '%s' %s (%s) VRAM=%s H2D=%.2f GB/s D2H=%.2f GB/s",
+                              dev_idx, g.name.c_str(),
+                              aila::multigpu::FormatPciId(g.vendor_id, g.device_id).c_str(),
+                              aila::multigpu::GpuArchName(g.arch),
+                              aila::multigpu::FormatGiB(g.global_mem_bytes).c_str(),
+                              bw.first, bw.second);
+                samples.push_back({dev_idx, g.name, bw.first, bw.second});
+            };
+            record_stage(pp_device_indices[0], ctx);
+            for (auto& peer : pp_peers_) {
+                record_stage(peer.device_index, *peer.ctx);
+            }
+            for (const auto& w : aila::multigpu::EvaluatePcieAsymmetry(samples, "pp")) {
+                AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
+            }
+        }
     }
     return true;
 }

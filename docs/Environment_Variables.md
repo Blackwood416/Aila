@@ -537,3 +537,8 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_PD_SHM_POOL` | bool | `1` | Enable pre-faulted reusable SHM pool (default slot `256 MiB`, max `512 MiB` × 4 slots) on P-workers and persistent read-only LRU mapping cache (capped at 4 slots, stale generation eviction) on D-workers (`0` falls back to per-request SHM segments). |
 | `AILA_PD_PREWARM_DECODE_SESSIONS` | int | `1` | Number of empty idle sessions pre-created at startup on each PD D-worker (and 1 on each P-worker when `> 0`) to eliminate first-request `CreateSession` allocation latency (`0` disables prewarm). |
 | `AILA_PD_DRAFT_SYNC` | bool | `1` | Keep MTP / DFlash 2 drafters enabled on PD P-workers (forcing `AILA_DFLASH2_GPU_CODEBOOKS=0`) and append draft KV state to `PdTransferHeader` v1 transfers so D-workers keep speculative decoding active after handoff (`0` disables drafter loading on P-workers). |
+| `AILA_ALLOW_UNSUPPORTED_GPU` | bool | `0` | Override default rejection for unsupported GPU architectures (Xe2/Battlemage, other Intel dGPUs, non-Intel GPUs) and `< 7 GiB` DG2 cards in multi-GPU PP. Cross-architecture PP remains rejected. |
+| `AILA_ALLOW_IGPU` | bool | `0` | Override default rejection when an integrated GPU (iGPU) is explicitly selected. |
+| `AILA_ALLOW_VIRTUAL_PP` | bool | `0` | Allow duplicate GPU indices in `--pp-devices` / `AILA_PP_DEVICES` for single-card virtual multi-stage PP debugging. |
+| `AILA_ALLOW_DUPLICATE_DEVICES` | bool | `0` | Allow duplicate selectors in `--dp-devices` or overlapping P/D selectors in `--pd-prefill-devices` / `--pd-decode-devices` (testing only). |
+| `AILA_SKIP_PCIE_PROBE` | bool | `0` | Skip the lightweight startup `16 MiB` H2D/D2H host-pinned PCIe bandwidth probe in multi-GPU modes. |

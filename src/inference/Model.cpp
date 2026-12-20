@@ -67,6 +67,25 @@ struct DeviceState {
     std::unique_ptr<ExecutionTrace> trace = ExecutionTrace::FromEnvironment();
     // Device spans need the opt-in profiling queue; see MakeDeviceContext.
     Context context{MakeDeviceContext(trace.get())};
+    const bool gpu_profile_logged = [this]() {
+        const std::string mg_mode = aila::env::read_string("AILA_MULTIGPU_MODE", "");
+        if ((mg_mode == "dp" || mg_mode == "pd") &&
+            !aila::env::read_flag("AILA_SKIP_PCIE_PROBE", false)) {
+            const auto prof = context.device_profile();
+            const auto bw = context.measure_host_bandwidth_gbps();
+            AILA_LOG_INFO("[GpuTopology] mode=%s GPU[%d] '%s' %s (%s) VRAM=%s H2D=%.2f GB/s D2H=%.2f GB/s",
+                          mg_mode.c_str(), prof.l0_index, prof.name.c_str(),
+                          aila::multigpu::FormatPciId(prof.vendor_id, prof.device_id).c_str(),
+                          aila::multigpu::GpuArchName(prof.arch),
+                          aila::multigpu::FormatGiB(prof.vram_bytes).c_str(),
+                          bw.first, bw.second);
+            aila::multigpu::PcieBandwidthSample s{prof.l0_index, prof.name, bw.first, bw.second};
+            for (const auto& w : aila::multigpu::EvaluatePcieAsymmetry({s}, mg_mode)) {
+                AILA_LOG_WARN("[GpuTopology] %s", w.c_str());
+            }
+        }
+        return true;
+    }();
     mutable std::mutex mutex;
     mutable std::atomic<uint32_t> lifecycleWaiters{0};
     mutable std::mutex lifecycleGateMutex;

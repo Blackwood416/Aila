@@ -1,4 +1,5 @@
 #include "server/ServerConfig.hpp"
+#include "core/GpuTopologyGuard.hpp"
 #include "ipc/InferenceProtocol.hpp"
 
 #include "server/ChatCodec.hpp"
@@ -2535,6 +2536,23 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     options.pdPrefillDeviceSelectors = ParsePdDeviceSelectors(options.pdPrefillDevices, "--pd-prefill-devices");
     options.pdDecodeDeviceSelectors = ParsePdDeviceSelectors(options.pdDecodeDevices, "--pd-decode-devices");
+    {
+        bool allowDuplicateDevices = false;
+        if (const auto envDup = ReadProcessEnvUtf8("AILA_ALLOW_DUPLICATE_DEVICES"); envDup && !envDup->empty()) {
+            allowDuplicateDevices = (*envDup == "1" || *envDup == "true" || *envDup == "TRUE" || *envDup == "on");
+        }
+        const auto selCheck = aila::multigpu::ValidateServerMultiGpuSelectors(
+            options.dpDeviceSelectors,
+            options.pdPrefillDeviceSelectors,
+            options.pdDecodeDeviceSelectors,
+            allowDuplicateDevices);
+        if (!selCheck.ok) {
+            throw std::invalid_argument(selCheck.error);
+        }
+        for (const auto& w : selCheck.warnings) {
+            DefaultServerLog().Warn("server", w);
+        }
+    }
     if (options.IsPdMode()) {
         uint32_t pSessions = 1;
         if (const auto envPs = ReadProcessEnvUtf8("AILA_PD_PREFILL_SESSIONS"); envPs && !envPs->empty()) {

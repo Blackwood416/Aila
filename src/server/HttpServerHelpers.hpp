@@ -65,6 +65,34 @@ private:
     std::optional<std::string> saved_;
 };
 
+// Temporarily sets a single environment variable while launching a worker process.
+class ScopedProcessEnv {
+public:
+    ScopedProcessEnv(std::string name, std::string_view value)
+        : lock_(WorkerLaunchEnvMutex()), name_(std::move(name)) {
+        saved_ = ReadProcessEnvUtf8(name_.c_str());
+        if (!value.empty()) {
+            SetProcessEnvUtf8(name_.c_str(), std::string(value));
+        } else {
+            UnsetProcessEnvUtf8(name_.c_str());
+        }
+    }
+    ScopedProcessEnv(const ScopedProcessEnv&) = delete;
+    ScopedProcessEnv& operator=(const ScopedProcessEnv&) = delete;
+    ~ScopedProcessEnv() {
+        if (saved_.has_value()) {
+            SetProcessEnvUtf8(name_.c_str(), *saved_);
+        } else {
+            UnsetProcessEnvUtf8(name_.c_str());
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::string name_;
+    std::optional<std::string> saved_;
+};
+
 // The server publishes AILA_DFLASH2_MODEL (and its QUANT/GPU_CODEBOOKS
 // companions) into its own process environment for the LLM worker. Media
 // workers (ASR/align/TTS/YOLO) inherit that environment, and the legacy

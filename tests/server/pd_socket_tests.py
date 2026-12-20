@@ -155,7 +155,7 @@ def main():
         "--backend", "qwen3_nf4",
         "--model-id", "qwen3",
         "--pd-prefill-devices", "0",
-        "--pd-decode-devices", "0",
+        "--pd-decode-devices", "1",
         "--pd-min-prefill-tokens", "32",
         "--host", "127.0.0.1",
         "--port", str(port),

@@ -149,6 +149,32 @@ python tools/bench/multigpu_stress_bench.py `
 
 ---
 
+## 硬件支持矩阵与复杂拓扑指南
+
+### 统一设备编号规则
+
+`PP` / `DP` / `PD` **全链路统一使用 Level Zero 原始设备序号**（与 `sycl-ls`、`ONEAPI_DEVICE_SELECTOR=level_zero:<idx>`、`AilaMultiGpuProbe` 完全一致）。PP 不再静默跳过核显（iGPU），避免在带核显或混插主机上出现序号错位；若未设置 `ONEAPI_DEVICE_SELECTOR` 的普通单卡启动遇到核显或 Xe2 排在 `#0`，`Context` 会自动优先选择第一张受支持的 DG2 独显。
+
+### 拓扑准入与兜底矩阵
+
+| 拓扑类别 | 判定特征（基于 PCI ID / L0 属性） | 默认行为 | 说明与建议 |
+|---|---|---|---|
+| **双卡同构 A770 16 GB** | 2× DG2 (`0x56a0`)，显存差 `≤ 20%` | **官方支持** | 已完成 PP / DP / PD 全量压测验证 |
+| **3+ 卡 A770** | `≥ 3`× DG2 (`0x5690–0x56cf`) | **实验性放行 + 告警** | 架构支持 N-stage PP 与多 Worker DP/PD；仅双卡实测验证，3+ Worker 建议宿主机 RAM `≥ 48 GiB` |
+| **异构显存 DG2（如 A770 + A750）** | 全为 DG2，`max_vram / min_vram > 1.20` | **实验性放行 + 兜底** | PP 未显式指定 `--pp-split` 时自动按显存加权分配 4-layer block（如 40 层 `A770+A750` 自动切 `[28, 12]`，保留 tail stage 余量）；DP/PD 提醒木桶效应 |
+| **非对称 PCIe（如 CPU x16 + 芯片组 x4）** | 启动期 `16 MiB` 速测任一卡 `< 4.0 GB/s` 或卡间比 `> 2.5×` | **放行 + 告警与选型建议** | 因 Win WDDM / Linux `xe` 均不支持 `zeDevicePciGetPropertiesExt`，改用轻量实测带宽判定：非对称拓扑**优先选 DP**；PD 建议高速卡作 D-Worker；3+ 卡 PP 建议高速卡相邻 |
+| **小显存 DG2（如 A380 6 GB）** | DG2 且 `vram < 7.0 GiB` | **多卡 PP 默认拒绝** | 单卡放行并告警；多卡 PP 可用 `AILA_ALLOW_UNSUPPORTED_GPU=1` 强制调试 |
+| **Xe2 / Battlemage（B580 / B570）** | `0x8086:0xe200–0xe2ff` | **默认拒绝** | Dev-AOT / Release 仅含 DG2 机器码；报错附完整 L0 设备对照表与可用 DG2 替代命令。`AILA_ALLOW_UNSUPPORTED_GPU=1` 仅供 JIT 开发测试 |
+| **A/B 系列跨架构混插组 PP** | 所选设备包含多种 `GpuArch` | **始终拒绝** | 即便设置 `AILA_ALLOW_UNSUPPORTED_GPU=1` 也不允许跨架构组 PP |
+| **核显（UHD / Iris Xe / Arc iGPU）** | `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED != 0` | **默认拒绝** | 即使 L0 上报大容量共享内存（如 14–57 GiB）也会被拦截并标为 `SKIP (iGPU)`；逃生阀 `AILA_ALLOW_IGPU=1` |
+| **非 Intel GPU** | `vendorId != 0x8086` | **默认拒绝** | 逃生阀 `AILA_ALLOW_UNSUPPORTED_GPU=1` |
+| **重复 / P-D 重叠设备** | DP 内重复、P∩D 重叠、PP 同卡重复 | **默认拒绝** | 防止多 Worker 抢占同一张卡 OOM；测试逃生阀分别为 `AILA_ALLOW_DUPLICATE_DEVICES=1` 与 `AILA_ALLOW_VIRTUAL_PP=1` |
+
+> **启动期轻量 PCIe 带宽速测**：多卡模式（PP / DP / PD）在初始化完成时会自动对每张卡执行一次 `16 MiB` host-pinned H2D/D2H 测速（通常耗时数毫秒），打印设备型号、`vendor:device`、架构、显存与实测带宽，并在检测到慢链路或非对称拓扑时输出对应模式建议；如需跳过可设 `AILA_SKIP_PCIE_PROBE=1`。
+> **宿主机 RAM 检查**：DP / PD 启动 `≥ 2` 个 Worker 时，若宿主机总物理内存 `< 32 GiB`（2 Worker）或 `< 48 GiB`（3+ Worker），会输出 `[WARNING]` 提示换页/OOM 风险。
+
+---
+
 ## 注意事项与硬件探针
 
 - **跨卡草稿 KV 同步（`AILA_PD_DRAFT_SYNC`）**：默认 `1`，PD 模式下保留 P-Worker 的 MTP / DFlash 2 加载（强制 `AILA_DFLASH2_GPU_CODEBOOKS=0` 节省 `242.5 MB` 显存），并将草稿状态追加到 `PdTransferHeader` v1 尾部供 D-Worker 恢复投机解码；若草稿配置/窗口不匹配，D-Worker 会安全回退至 target decode。设为 `0` 可恢复旧行为（P-Worker 关闭投机解码以最大化 MoE 专家显存）。

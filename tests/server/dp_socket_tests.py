@@ -124,7 +124,7 @@ def main():
         "--context", "2048",
         "--sessions", "2",
         "--decode-batch-size", "1",
-        "--dp-devices", "0,0",
+        "--dp-devices", "0,1",
         "--reuse-sessions", "1",
         "--config", str(config_file),
         "--shutdown-file", str(shutdown_file),

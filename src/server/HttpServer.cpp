@@ -17,6 +17,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "server/HttpServer.hpp"
 #include "server/HttpMediaParsers.hpp"
 #include "server/HttpServerHelpers.hpp"
+#include "core/GpuTopologyGuard.hpp"
 #include "utils/Win32Utf8.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
@@ -4929,6 +4930,33 @@ int RunHttpServer(const ServerOptions& options,
                     }
                     const size_t numWorkers = plannedWorkers.size();
                     loadedWorkers.resize(numWorkers);
+                    if (numWorkers >= 2) {
+                        uint64_t totalRamBytes = 0;
+#ifdef _WIN32
+                        MEMORYSTATUSEX mem{};
+                        mem.dwLength = sizeof(mem);
+                        if (GlobalMemoryStatusEx(&mem)) {
+                            totalRamBytes = static_cast<uint64_t>(mem.ullTotalPhys);
+                        }
+#else
+                        std::ifstream meminfo("/proc/meminfo");
+                        std::string line;
+                        while (std::getline(meminfo, line)) {
+                            if (line.rfind("MemTotal:", 0) == 0) {
+                                std::istringstream iss(line.substr(9));
+                                uint64_t kb = 0;
+                                if (iss >> kb) totalRamBytes = kb * 1024ull;
+                                break;
+                            }
+                        }
+#endif
+                        const bool pleHostRam = aila::env::read_flag("AILA_Q4E_PLE_HOST_RAM", false);
+                        const char* mgModeName = options.IsPdMode() ? "pd" : "dp";
+                        for (const auto& w : aila::multigpu::EvaluateHostRamForMultiGpu(
+                                 totalRamBytes, numWorkers, pleHostRam, mgModeName)) {
+                            DefaultServerLog().Warn("server", w);
+                        }
+                    }
 
                     const auto loadStart = Clock::now();
                     std::vector<std::exception_ptr> workerErrors(numWorkers);
@@ -4960,6 +4988,12 @@ int RunHttpServer(const ServerOptions& options,
                             std::shared_ptr<host::InferenceClient> wClient;
                             {
                                 ScopedDeviceSelector selectorGuard(pw.selector);
+                                std::optional<ScopedProcessEnv> mgModeGuard;
+                                if (options.IsPdMode()) {
+                                    mgModeGuard.emplace("AILA_MULTIGPU_MODE", "pd");
+                                } else if (!options.dpDeviceSelectors.empty()) {
+                                    mgModeGuard.emplace("AILA_MULTIGPU_MODE", "dp");
+                                }
                                 std::optional<ScopedPdPrefillEnv> pdPrefillGuard;
                                 if (pw.role == Service::WorkerRole::Prefill) {
                                     pdPrefillGuard.emplace();
