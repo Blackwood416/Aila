@@ -2464,19 +2464,24 @@ html, body {
 .mon-role-pill.is-stage { background: var(--accent-soft); color: var(--text); }
 .mon-role-pill.is-unified { background: var(--surface); color: var(--text-muted); border-color: var(--border); }
 
+.mon-deck .mon-hardware .mon-kpi-card { gap: 2px; padding: 7px 0 2px; }
+.mon-deck .mon-hardware .mon-kpi-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mon-deck .mon-hardware .mon-sparkline { height: 20px; margin-top: 2px; }
 .mon-per-gpu {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 6px 0 4px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 10px;
+  margin: 3px 0 1px;
 }
 .mon-per-gpu-item {
   display: grid;
-  grid-template-columns: auto auto minmax(36px, 1fr);
+  grid-template-columns: auto auto minmax(18px, 1fr);
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  line-height: 1.2;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.15;
+  min-width: 0;
+  white-space: nowrap;
 }
 .mon-per-gpu-item strong { color: var(--text); font-weight: 600; }
 .mon-per-gpu-bar {

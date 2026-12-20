@@ -82,6 +82,8 @@ struct SystemTelemetrySampler::Impl {
         std::string luidText;
     };
     std::vector<MonitoredAdapter> monitored;
+    std::vector<std::optional<double>> lastGpuLoadPct;
+    int consecutiveEngineMisses = 0;
 
     // PDH (dynamically loaded)
     HMODULE pdhMod = nullptr;
@@ -207,6 +209,7 @@ struct SystemTelemetrySampler::Impl {
                 monitored.push_back(std::move(m));
             }
         }
+        lastGpuLoadPct.assign(monitored.size(), std::nullopt);
         for (auto& entry : adapters) {
             if (entry.ptr) entry.ptr->Release();
         }
@@ -305,75 +308,97 @@ struct SystemTelemetrySampler::Impl {
 
         // 4. PDH GPU Engine + Disk I/O
         if (pdhQuery && pdhPrimed && pCollect(pdhQuery) == ERROR_SUCCESS) {
-            if (hGpuEngine) {
+            auto readPdhArray = [&](PDH_HCOUNTER counter, DWORD format, DWORD& itemCountOut) -> PDH_FMT_COUNTERVALUE_ITEM_W* {
+                constexpr size_t kMaxScratch = 4u << 20;
+                constexpr size_t kHeadroom = 16384u;
                 DWORD bufSize = 0;
                 DWORD itemCount = 0;
-                const PDH_STATUS st = pGetArr(hGpuEngine, PDH_FMT_DOUBLE, &bufSize, &itemCount, nullptr);
-                if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && bufSize > 0 && bufSize < (4u << 20)) {
-                    if (pdhScratch.size() < bufSize) pdhScratch.resize(bufSize);
+                PDH_STATUS st = pGetArr(counter, format, &bufSize, &itemCount, nullptr);
+                for (int attempt = 0; attempt < 2 && st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && bufSize > 0 && bufSize < kMaxScratch; ++attempt) {
+                    const size_t allocSize = std::min<size_t>(kMaxScratch, static_cast<size_t>(bufSize) + kHeadroom);
+                    if (pdhScratch.size() < allocSize) pdhScratch.resize(allocSize);
+                    bufSize = static_cast<DWORD>(pdhScratch.size());
                     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhScratch.data());
-                    if (pGetArr(hGpuEngine, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS && !monitored.empty()) {
-                        const size_t n = monitored.size();
-                        std::vector<double> max3d(n, 0.0);
-                        std::vector<double> maxCompute(n, 0.0);
-                        std::vector<double> maxCopy(n, 0.0);
-                        std::vector<bool> anyMatched(n, false);
-                        for (DWORD i = 0; i < itemCount; ++i) {
-                            const wchar_t* name = items[i].szName;
-                            if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
-                            if (!IsComputeOr3DEngine(name)) continue;
-                            const wchar_t* p = wcsstr(name, L"luid_");
-                            if (!p) continue;
-                            const double v = items[i].FmtValue.doubleValue;
-                            if (!std::isfinite(v) || v < 0.0) continue;
-                            for (size_t k = 0; k < n; ++k) {
-                                if (!monitored[k].luidWide.empty() &&
-                                    _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
-                                    anyMatched[k] = true;
-                                    if (wcsstr(name, L"engtype_Compute") != nullptr) maxCompute[k] += v;
-                                    else if (wcsstr(name, L"engtype_3D") != nullptr) max3d[k] += v;
-                                    else if (wcsstr(name, L"engtype_Copy") != nullptr) maxCopy[k] += v;
-                                    break;
-                                }
+                    st = pGetArr(counter, format, &bufSize, &itemCount, items);
+                    if (st == ERROR_SUCCESS) {
+                        itemCountOut = itemCount;
+                        return items;
+                    }
+                }
+                return nullptr;
+            };
+            if (hGpuEngine && !monitored.empty()) {
+                bool engineSampled = false;
+                DWORD itemCount = 0;
+                if (auto* items = readPdhArray(hGpuEngine, PDH_FMT_DOUBLE, itemCount)) {
+                    const size_t n = monitored.size();
+                    std::vector<double> max3d(n, 0.0);
+                    std::vector<double> maxCompute(n, 0.0);
+                    std::vector<double> maxCopy(n, 0.0);
+                    std::vector<bool> anyMatched(n, false);
+                    for (DWORD i = 0; i < itemCount; ++i) {
+                        const wchar_t* name = items[i].szName;
+                        if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+                        if (!IsComputeOr3DEngine(name)) continue;
+                        const wchar_t* p = wcsstr(name, L"luid_");
+                        if (!p) continue;
+                        const double v = items[i].FmtValue.doubleValue;
+                        if (!std::isfinite(v) || v < 0.0) continue;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (!monitored[k].luidWide.empty() &&
+                                _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
+                                anyMatched[k] = true;
+                                if (wcsstr(name, L"engtype_Compute") != nullptr) maxCompute[k] += v;
+                                else if (wcsstr(name, L"engtype_3D") != nullptr) max3d[k] += v;
+                                else if (wcsstr(name, L"engtype_Copy") != nullptr) maxCopy[k] += v;
+                                break;
                             }
                         }
-                        for (size_t k = 0; k < n; ++k) {
-                            snap.gpus[k].loadPct = anyMatched[k]
-                                ? std::clamp(std::max({max3d[k], maxCompute[k], maxCopy[k]}), 0.0, 100.0)
-                                : 0.0;
+                    }
+                    for (size_t k = 0; k < n; ++k) {
+                        snap.gpus[k].loadPct = anyMatched[k]
+                            ? std::clamp(std::max({max3d[k], maxCompute[k], maxCopy[k]}), 0.0, 100.0)
+                            : 0.0;
+                        if (k < lastGpuLoadPct.size()) lastGpuLoadPct[k] = snap.gpus[k].loadPct;
+                    }
+                    engineSampled = true;
+                }
+                if (engineSampled) {
+                    consecutiveEngineMisses = 0;
+                } else {
+                    ++consecutiveEngineMisses;
+                    if (consecutiveEngineMisses <= 3) {
+                        for (size_t k = 0; k < monitored.size() && k < lastGpuLoadPct.size(); ++k) {
+                            snap.gpus[k].loadPct = lastGpuLoadPct[k];
                         }
+                    } else {
+                        for (auto& prev : lastGpuLoadPct) prev.reset();
                     }
                 }
             }
-            if (hGpuDedicatedMem) {
-                DWORD bufSize = 0;
+            if (hGpuDedicatedMem && !monitored.empty()) {
                 DWORD itemCount = 0;
-                const PDH_STATUS st = pGetArr(hGpuDedicatedMem, PDH_FMT_LARGE, &bufSize, &itemCount, nullptr);
-                if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && bufSize > 0 && bufSize < (4u << 20)) {
-                    if (pdhScratch.size() < bufSize) pdhScratch.resize(bufSize);
-                    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhScratch.data());
-                    if (pGetArr(hGpuDedicatedMem, PDH_FMT_LARGE, &bufSize, &itemCount, items) == ERROR_SUCCESS && !monitored.empty()) {
-                        const size_t n = monitored.size();
-                        std::vector<uint64_t> adapterDedicated(n, 0);
-                        std::vector<bool> matched(n, false);
-                        for (DWORD i = 0; i < itemCount; ++i) {
-                            const wchar_t* name = items[i].szName;
-                            if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
-                            const wchar_t* p = wcsstr(name, L"luid_");
-                            if (!p || items[i].FmtValue.largeValue < 0) continue;
-                            for (size_t k = 0; k < n; ++k) {
-                                if (!monitored[k].luidWide.empty() &&
-                                    _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
-                                    adapterDedicated[k] += static_cast<uint64_t>(items[i].FmtValue.largeValue);
-                                    matched[k] = true;
-                                    break;
-                                }
+                if (auto* items = readPdhArray(hGpuDedicatedMem, PDH_FMT_LARGE, itemCount)) {
+                    const size_t n = monitored.size();
+                    std::vector<uint64_t> adapterDedicated(n, 0);
+                    std::vector<bool> matched(n, false);
+                    for (DWORD i = 0; i < itemCount; ++i) {
+                        const wchar_t* name = items[i].szName;
+                        if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+                        const wchar_t* p = wcsstr(name, L"luid_");
+                        if (!p || items[i].FmtValue.largeValue < 0) continue;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (!monitored[k].luidWide.empty() &&
+                                _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
+                                adapterDedicated[k] += static_cast<uint64_t>(items[i].FmtValue.largeValue);
+                                matched[k] = true;
+                                break;
                             }
                         }
-                        for (size_t k = 0; k < n; ++k) {
-                            if (matched[k] && adapterDedicated[k] > snap.gpus[k].vramUsedBytes) {
-                                snap.gpus[k].vramUsedBytes = adapterDedicated[k];
-                            }
+                    }
+                    for (size_t k = 0; k < n; ++k) {
+                        if (matched[k] && adapterDedicated[k] > snap.gpus[k].vramUsedBytes) {
+                            snap.gpus[k].vramUsedBytes = adapterDedicated[k];
                         }
                     }
                 }
