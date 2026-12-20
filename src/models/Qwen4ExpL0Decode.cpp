@@ -2455,6 +2455,9 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             l0_barrier(cl);
 
             if (any_sparse) {
+                // append_qsa_score_and_select_blocks_ctrl_l0 reuses actx.scratch_buffer()
+                // for wg_hist and has no trailing barrier, so serialize per active row to
+                // prevent row r+1 scoring from overwriting wg_hist while row r selects top-k.
                 for (int r = 0; r < rows; ++r) {
                     if ((sparse_mask & (1u << r)) == 0) continue;
                     auto& r_cache = sessions[static_cast<size_t>(r)]->layerCaches_[L];
@@ -2465,8 +2468,8 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                         buf_.qsa_tile_block_scores.data_as<float>() + static_cast<size_t>(r) * score_stride,
                         buf_.qsa_tile_active_blocks.data_as<int32_t>() + static_cast<size_t>(r) * ab_stride,
                         &plan->d_ctrl[r], /*rows=*/1, score_stride, block_topk);
+                    l0_barrier(cl);
                 }
-                l0_barrier(cl);
             }
 
             if (any_kv_stream) {
@@ -2991,7 +2994,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
     for (int L = l_begin; L < l_end; ++L) {
         {
             const auto t_r0 = prof_clock::now();
-            l0_check(zeEventHostSynchronize(plan.ev_route(L), UINT64_MAX), "batch sync ev_route");
+            l0_check(zeEventHostSynchronize(plan.ev_route(L), UINT64_MAX),
+                     ("batch sync ev_route L=" + std::to_string(L) + " mono=" + std::to_string(plan.monolithic_enabled ? 1 : 0)).c_str());
             if (expert_executor_.cpu_overlap_enabled()) {
                 expert_executor_.MarkComputeQueueSyncedAfterRoute();
             }
