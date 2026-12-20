@@ -1286,6 +1286,20 @@ void TestTelemetryGpuSelection() {
     };
     Expect(SelectPreferredTelemetryGpuIndex(nonIntel) == std::optional<size_t>(2),
            "Non-Intel fallback must pick largest hardware VRAM and ignore software adapters");
+
+    // Multi-GPU selection returns all discrete GPUs in the top Intel tier
+    const std::vector<TelemetryGpuCandidate> dualA770WithIgpuAndWarp = {
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00000001"},
+        {0x8086u, 512ULL * (1ULL << 20), false, "Intel UHD Graphics", "luid_0x00000000_0x00000002"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00000003"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00000004"},
+    };
+    const auto multi = SelectMonitoredTelemetryGpuIndices(dualA770WithIgpuAndWarp);
+    Expect(multi.size() == 2 && multi[0] == 2 && multi[1] == 3,
+           "SelectMonitoredTelemetryGpuIndices must return both Intel discrete A770 GPUs");
+    const auto pinned = SelectMonitoredTelemetryGpuIndices(dualA770WithIgpuAndWarp, "0x00000004");
+    Expect(pinned.size() == 1 && pinned[0] == 3,
+           "Explicit LUID override must pin monitoring to a single GPU");
 }
 
 void TestProcessPriorityConfigAndPrecedence() {

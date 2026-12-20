@@ -1020,7 +1020,25 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
 
     // Hardware & Memory Matrix (6 rows)
     pushL(MakeSectionRuleRow("SYSTEM & HARDWARE MATRIX", "L0-USM", lw[0], kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
-    {
+    if (snap.gpus.size() > 1) {
+        const size_t maxShow = std::min<size_t>(snap.gpus.size(), bodyH >= 30 ? 4 : 2);
+        for (size_t gi = 0; gi < maxShow; ++gi) {
+            const auto& g = snap.gpus[gi];
+            const size_t rIdx = std::min(leftRows.size(), lw.size() - 1);
+            const int rowW = std::max(24, lw[rIdx] - 4);
+            const double gPct = g.hasLoad ? std::clamp(g.loadPct, 0.0, 100.0) : 0.0;
+            const Rgb fillC = (gPct >= 75.0) ? kColPureWhite : (gPct >= 40.0 ? kColSky : kColCobalt);
+            const uint64_t gTot = g.vramTotalBytes > 0 ? g.vramTotalBytes : g.vramBudgetBytes;
+            const std::string vramPair = FmtBytesGiB(g.vramUsedBytes, 1) + "/" + FmtBytesGiB(gTot, 1) + "G";
+            const std::string pctStr = g.hasLoad ? (FmtDouble(gPct, 0) + "%") : "N/A";
+            const int barW = std::clamp(rowW - 32, 6, 16);
+            pushL("   " + Fg(kColMuted, plain) + FitDisplayWidth("GPU" + std::to_string(g.index), 5, false) + " "
+                  + Fg(kColPureWhite, plain) + Bold(plain) + FitDisplayWidth(vramPair, 12, false)
+                  + Reset(plain) + Bg(kColObsidianBg, plain) + " "
+                  + RenderProgressBar(gPct, barW, fillC, kColBorder, kColObsidianBg, plain) + " "
+                  + Fg(fillC, plain) + Bold(plain) + FitDisplayWidth(pctStr, 4, false));
+        }
+    } else {
         const int barW = std::clamp(lw[1] - 34, 8, 20);
         const double gPct = snap.hasGpuLoad ? std::clamp(snap.gpuLoadPct, 0.0, 100.0) : 0.0;
         const Rgb fillC = (gPct >= 75.0) ? kColPureWhite : (gPct >= 40.0 ? kColSky : kColCobalt);
@@ -1033,7 +1051,7 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
               + " " + Fg(fillC, plain) + Bold(plain) + (snap.hasGpuLoad ? (FmtDouble(gPct, 0) + "%") : "N/A"));
     }
     {
-        const int barW = std::clamp(lw[2] - 34, 8, 20);
+        const int barW = std::clamp(lw[std::min(leftRows.size(), lw.size() - 1)] - 34, 8, 20);
         const double staticPart = std::min(vramUsed, static_cast<double>(snap.usmDeviceBytes) * 0.25);
         const double kvPart = std::min(std::max(0.0, vramUsed - staticPart), static_cast<double>(snap.usmDeviceBytes) * 0.15);
         const double expPart = std::max(0.0, vramUsed - staticPart - kvPart);
@@ -1048,7 +1066,7 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
               + Reset(plain) + Bg(kColObsidianBg, plain) + " " + bar + " " + Fg(kColText, plain) + Bold(plain) + FmtDouble(vramPct, 0) + "%");
     }
     {
-        const int barW = std::clamp(lw[3] - 34, 8, 20);
+        const int barW = std::clamp(lw[std::min(leftRows.size(), lw.size() - 1)] - 34, 8, 20);
         const Rgb cpuFill = (snap.cpuPct >= 75.0) ? kColPureWhite : kColCobalt;
         const std::string cpuInfo = FmtDouble(snap.cpuPct, 0) + "% ("
             + std::to_string(snap.cpuConfiguredThreads > 0 ? snap.cpuConfiguredThreads : snap.cpuLogicalCores) + "T)";
@@ -1701,7 +1719,18 @@ std::vector<std::string> RenderCompactHardwareBox(const TuiSnapshot& snap, int w
 
     std::vector<std::string> lines;
     const int barW = std::clamp(innerW - 30, 8, 22);
-    {
+    if (snap.gpus.size() > 1) {
+        std::string parts;
+        for (size_t gi = 0; gi < snap.gpus.size(); ++gi) {
+            const auto& g = snap.gpus[gi];
+            if (gi > 0) parts += (plain ? " | " : " · ");
+            parts += "G" + std::to_string(g.index) + " "
+                   + (g.hasLoad ? (FmtDouble(g.loadPct, 0) + "%") : "N/A") + " "
+                   + FmtBytesGiB(g.vramUsedBytes, 1) + "G";
+        }
+        lines.push_back(" " + Fg(kColMuted, plain) + "GPU  " + Fg(kColPureWhite, plain) + Bold(plain)
+                        + FitDisplayWidth(parts, std::max(10, innerW - 7), false));
+    } else {
         const double gPct = snap.hasGpuLoad ? std::clamp(snap.gpuLoadPct, 0.0, 100.0) : 0.0;
         const Rgb gCol = (gPct >= 75.0) ? kColPureWhite : kColSky;
         std::string gpuShort = snap.gpuName;
@@ -2110,6 +2139,21 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         out.diskReadMbS = out.hasDiskRead ? hw["disk_read_mb_s"].asDouble() : 0.0;
         out.hasDiskWrite = hw["disk_write_mb_s"].isNumeric();
         out.diskWriteMbS = out.hasDiskWrite ? hw["disk_write_mb_s"].asDouble() : 0.0;
+        out.gpus.clear();
+        if (const auto& ga = hw["gpus"]; ga.isArray()) {
+            for (const auto& item : ga) {
+                if (!item.isObject()) continue;
+                TuiGpuInfo gi;
+                gi.index = item.get("index", 0u).asUInt();
+                gi.name = SanitizeTuiText(item.get("name", "").asString());
+                gi.hasLoad = item["load_pct"].isNumeric();
+                gi.loadPct = gi.hasLoad ? item["load_pct"].asDouble() : 0.0;
+                gi.vramUsedBytes = item.get("vram_used_bytes", Json::UInt64(0)).asUInt64();
+                gi.vramBudgetBytes = item.get("vram_budget_bytes", Json::UInt64(0)).asUInt64();
+                gi.vramTotalBytes = item.get("vram_total_bytes", Json::UInt64(0)).asUInt64();
+                out.gpus.push_back(std::move(gi));
+            }
+        }
     }
 
     if (const auto& eng = root["engine"]; eng.isObject()) {

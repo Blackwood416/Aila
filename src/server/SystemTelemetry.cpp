@@ -74,12 +74,14 @@ struct SystemTelemetrySampler::Impl {
     // DXGI (dynamically loaded)
     HMODULE dxgiMod = nullptr;
     IDXGIFactory4* factory = nullptr;
-    IDXGIAdapter3* adapter = nullptr;
-    std::string gpuName;
-    uint64_t vramTotalBytes = 0;
-    LUID adapterLuid{};
-    bool hasAdapterLuid = false;
-    std::wstring luidFilter;
+    struct MonitoredAdapter {
+        IDXGIAdapter3* adapter = nullptr;
+        std::string name;
+        uint64_t vramTotalBytes = 0;
+        std::wstring luidWide;
+        std::string luidText;
+    };
+    std::vector<MonitoredAdapter> monitored;
 
     // PDH (dynamically loaded)
     HMODULE pdhMod = nullptr;
@@ -122,10 +124,13 @@ struct SystemTelemetrySampler::Impl {
             FreeLibrary(pdhMod);
             pdhMod = nullptr;
         }
-        if (adapter) {
-            adapter->Release();
-            adapter = nullptr;
+        for (auto& m : monitored) {
+            if (m.adapter) {
+                m.adapter->Release();
+                m.adapter = nullptr;
+            }
         }
+        monitored.clear();
         if (factory) {
             factory->Release();
             factory = nullptr;
@@ -187,15 +192,19 @@ struct SystemTelemetrySampler::Impl {
         };
         const std::string luidOverride = readEnvUtf8(L"AILA_TELEMETRY_GPU_LUID");
         const std::string nameOverride = readEnvUtf8(L"AILA_TELEMETRY_GPU_NAME");
-        const auto selectedIdx = SelectPreferredTelemetryGpuIndex(candidates, luidOverride, nameOverride);
-        if (selectedIdx && *selectedIdx < adapters.size()) {
-            const auto& chosen = adapters[*selectedIdx];
-            if (SUCCEEDED(chosen.ptr->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter)))) {
-                gpuName = candidates[*selectedIdx].name;
-                vramTotalBytes = static_cast<uint64_t>(chosen.desc.DedicatedVideoMemory);
-                adapterLuid = chosen.desc.AdapterLuid;
-                hasAdapterLuid = true;
-                luidFilter = chosen.luidWide;
+        const auto selectedIndices = SelectMonitoredTelemetryGpuIndices(candidates, luidOverride, nameOverride);
+        for (const size_t sel : selectedIndices) {
+            if (sel >= adapters.size()) continue;
+            const auto& chosen = adapters[sel];
+            IDXGIAdapter3* a3 = nullptr;
+            if (SUCCEEDED(chosen.ptr->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3))) && a3) {
+                MonitoredAdapter m;
+                m.adapter = a3;
+                m.name = candidates[sel].name;
+                m.vramTotalBytes = static_cast<uint64_t>(chosen.desc.DedicatedVideoMemory);
+                m.luidWide = chosen.luidWide;
+                m.luidText = candidates[sel].luidText;
+                monitored.push_back(std::move(m));
             }
         }
         for (auto& entry : adapters) {
@@ -237,8 +246,16 @@ struct SystemTelemetrySampler::Impl {
 
     HardwareSnapshot Sample() {
         HardwareSnapshot snap;
-        snap.gpuName = gpuName;
-        snap.vramTotalBytes = vramTotalBytes;
+        snap.gpus.clear();
+        snap.gpus.reserve(monitored.size());
+        for (size_t k = 0; k < monitored.size(); ++k) {
+            GpuDeviceSnapshot g;
+            g.index = static_cast<uint32_t>(k);
+            g.name = monitored[k].name;
+            g.luidText = monitored[k].luidText;
+            g.vramTotalBytes = monitored[k].vramTotalBytes;
+            snap.gpus.push_back(std::move(g));
+        }
         snap.cpuPhysicalCores = physicalCores;
         snap.cpuLogicalCores = logicalCores;
 
@@ -275,13 +292,14 @@ struct SystemTelemetrySampler::Impl {
                 ? (snap.ramTotalBytes - snap.ramAvailBytes) : 0;
         }
 
-        // 3. DXGI VRAM
-        if (adapter) {
+        // 3. DXGI VRAM (per monitored adapter)
+        for (size_t k = 0; k < monitored.size(); ++k) {
+            if (!monitored[k].adapter) continue;
             DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-            if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
-                snap.vramUsedBytes = static_cast<uint64_t>(info.CurrentUsage);
-                snap.vramBudgetBytes = static_cast<uint64_t>(info.Budget);
-                if (snap.vramTotalBytes == 0) snap.vramTotalBytes = snap.vramBudgetBytes;
+            if (SUCCEEDED(monitored[k].adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                snap.gpus[k].vramUsedBytes = static_cast<uint64_t>(info.CurrentUsage);
+                snap.gpus[k].vramBudgetBytes = static_cast<uint64_t>(info.Budget);
+                if (snap.gpus[k].vramTotalBytes == 0) snap.gpus[k].vramTotalBytes = snap.gpus[k].vramBudgetBytes;
             }
         }
 
@@ -294,34 +312,35 @@ struct SystemTelemetrySampler::Impl {
                 if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && bufSize > 0 && bufSize < (4u << 20)) {
                     if (pdhScratch.size() < bufSize) pdhScratch.resize(bufSize);
                     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhScratch.data());
-                    if (pGetArr(hGpuEngine, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                        double max3d = 0.0;
-                        double maxCompute = 0.0;
-                        double maxCopy = 0.0;
-                        bool anyMatched = false;
+                    if (pGetArr(hGpuEngine, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS && !monitored.empty()) {
+                        const size_t n = monitored.size();
+                        std::vector<double> max3d(n, 0.0);
+                        std::vector<double> maxCompute(n, 0.0);
+                        std::vector<double> maxCopy(n, 0.0);
+                        std::vector<bool> anyMatched(n, false);
                         for (DWORD i = 0; i < itemCount; ++i) {
                             const wchar_t* name = items[i].szName;
                             if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
-                            if (hasAdapterLuid && !luidFilter.empty()) {
-                                // Match adapter LUID case-insensitively (PDH uses lowercase hex)
-                                bool luidOk = false;
-                                if (const wchar_t* p = wcsstr(name, L"luid_")) {
-                                    luidOk = (_wcsnicmp(p, luidFilter.c_str(), luidFilter.size()) == 0);
-                                }
-                                if (!luidOk) continue;
-                            }
                             if (!IsComputeOr3DEngine(name)) continue;
+                            const wchar_t* p = wcsstr(name, L"luid_");
+                            if (!p) continue;
                             const double v = items[i].FmtValue.doubleValue;
                             if (!std::isfinite(v) || v < 0.0) continue;
-                            anyMatched = true;
-                            if (wcsstr(name, L"engtype_Compute") != nullptr) maxCompute += v;
-                            else if (wcsstr(name, L"engtype_3D") != nullptr) max3d += v;
-                            else if (wcsstr(name, L"engtype_Copy") != nullptr) maxCopy += v;
+                            for (size_t k = 0; k < n; ++k) {
+                                if (!monitored[k].luidWide.empty() &&
+                                    _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
+                                    anyMatched[k] = true;
+                                    if (wcsstr(name, L"engtype_Compute") != nullptr) maxCompute[k] += v;
+                                    else if (wcsstr(name, L"engtype_3D") != nullptr) max3d[k] += v;
+                                    else if (wcsstr(name, L"engtype_Copy") != nullptr) maxCopy[k] += v;
+                                    break;
+                                }
+                            }
                         }
-                        if (anyMatched) {
-                            snap.gpuLoadPct = std::clamp(std::max({max3d, maxCompute, maxCopy}), 0.0, 100.0);
-                        } else {
-                            snap.gpuLoadPct = 0.0;
+                        for (size_t k = 0; k < n; ++k) {
+                            snap.gpus[k].loadPct = anyMatched[k]
+                                ? std::clamp(std::max({max3d[k], maxCompute[k], maxCopy[k]}), 0.0, 100.0)
+                                : 0.0;
                         }
                     }
                 }
@@ -333,23 +352,28 @@ struct SystemTelemetrySampler::Impl {
                 if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && bufSize > 0 && bufSize < (4u << 20)) {
                     if (pdhScratch.size() < bufSize) pdhScratch.resize(bufSize);
                     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhScratch.data());
-                    if (pGetArr(hGpuDedicatedMem, PDH_FMT_LARGE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                        uint64_t adapterDedicated = 0;
-                        bool matched = false;
+                    if (pGetArr(hGpuDedicatedMem, PDH_FMT_LARGE, &bufSize, &itemCount, items) == ERROR_SUCCESS && !monitored.empty()) {
+                        const size_t n = monitored.size();
+                        std::vector<uint64_t> adapterDedicated(n, 0);
+                        std::vector<bool> matched(n, false);
                         for (DWORD i = 0; i < itemCount; ++i) {
                             const wchar_t* name = items[i].szName;
                             if (!name || items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
-                            if (hasAdapterLuid && !luidFilter.empty()) {
-                                const wchar_t* p = wcsstr(name, L"luid_");
-                                if (!p || _wcsnicmp(p, luidFilter.c_str(), luidFilter.size()) != 0) continue;
-                            }
-                            if (items[i].FmtValue.largeValue >= 0) {
-                                adapterDedicated += static_cast<uint64_t>(items[i].FmtValue.largeValue);
-                                matched = true;
+                            const wchar_t* p = wcsstr(name, L"luid_");
+                            if (!p || items[i].FmtValue.largeValue < 0) continue;
+                            for (size_t k = 0; k < n; ++k) {
+                                if (!monitored[k].luidWide.empty() &&
+                                    _wcsnicmp(p, monitored[k].luidWide.c_str(), monitored[k].luidWide.size()) == 0) {
+                                    adapterDedicated[k] += static_cast<uint64_t>(items[i].FmtValue.largeValue);
+                                    matched[k] = true;
+                                    break;
+                                }
                             }
                         }
-                        if (matched && adapterDedicated > snap.vramUsedBytes) {
-                            snap.vramUsedBytes = adapterDedicated;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (matched[k] && adapterDedicated[k] > snap.gpus[k].vramUsedBytes) {
+                                snap.gpus[k].vramUsedBytes = adapterDedicated[k];
+                            }
                         }
                     }
                 }
@@ -367,6 +391,36 @@ struct SystemTelemetrySampler::Impl {
                     val.CStatus == ERROR_SUCCESS && std::isfinite(val.doubleValue)) {
                     snap.diskWriteMbS = std::max(0.0, val.doubleValue / (1024.0 * 1024.0));
                 }
+            }
+        }
+
+        // Aggregate scalar fields from monitored GPUs (exact parity for 1 GPU)
+        if (snap.gpus.size() == 1) {
+            const auto& g = snap.gpus[0];
+            snap.gpuName = g.name;
+            snap.gpuLoadPct = g.loadPct;
+            snap.vramUsedBytes = g.vramUsedBytes;
+            snap.vramBudgetBytes = g.vramBudgetBytes;
+            snap.vramTotalBytes = g.vramTotalBytes;
+        } else if (snap.gpus.size() > 1) {
+            bool allSame = true;
+            double loadSum = 0.0;
+            size_t loadCount = 0;
+            for (const auto& g : snap.gpus) {
+                if (g.name != snap.gpus[0].name) allSame = false;
+                snap.vramUsedBytes += g.vramUsedBytes;
+                snap.vramBudgetBytes += g.vramBudgetBytes;
+                snap.vramTotalBytes += g.vramTotalBytes;
+                if (g.loadPct) {
+                    loadSum += *g.loadPct;
+                    ++loadCount;
+                }
+            }
+            snap.gpuName = allSame
+                ? (std::to_string(snap.gpus.size()) + "x " + snap.gpus[0].name)
+                : (snap.gpus[0].name + " (+" + std::to_string(snap.gpus.size() - 1) + ")");
+            if (loadCount > 0) {
+                snap.gpuLoadPct = std::clamp(loadSum / static_cast<double>(loadCount), 0.0, 100.0);
             }
         }
 
@@ -844,6 +898,17 @@ struct SystemTelemetrySampler::Impl {
             prevSectorsWritten = sectorsWritten;
             prevDiskTime = now;
             hasDiskPrev = true;
+        }
+        if (!snap.gpuName.empty() || snap.vramTotalBytes > 0) {
+            GpuDeviceSnapshot g;
+            g.index = 0;
+            g.name = snap.gpuName;
+            g.luidText = gpuPci;
+            g.loadPct = snap.gpuLoadPct;
+            g.vramUsedBytes = snap.vramUsedBytes;
+            g.vramBudgetBytes = snap.vramBudgetBytes;
+            g.vramTotalBytes = snap.vramTotalBytes;
+            snap.gpus.push_back(std::move(g));
         }
         return snap;
     }

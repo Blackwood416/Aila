@@ -269,6 +269,15 @@
     if (!card || !grid) return;
 
     const model = data.model || {};
+    const hwGpus = (data.hardware && Array.isArray(data.hardware.gpus)) ? data.hardware.gpus : [];
+    const parseDevIdx = (sel) => {
+      const m = String(sel || '').match(/(\d+)$/);
+      return m ? Number(m[1]) : -1;
+    };
+    const gpuByIndex = (sel) => {
+      const idx = parseDevIdx(sel);
+      return (idx >= 0 && hwGpus.length > 1) ? (hwGpus.find((g) => Number(g.index) === idx) || null) : null;
+    };
     const workers = Array.isArray(data.workers) ? data.workers : [];
     const isPd = Boolean(model.pd_mode);
     const isPp = Boolean(model.pp_mode && Number(model.pp_stages) > 1);
@@ -327,6 +336,15 @@
       const stOk = isHealthyStatus(primaryStatus);
       grid.innerHTML = devices.map((dev, idx) => {
         const layers = layerParts.length === devices.length ? layerParts[idx] : '';
+        const gpu = gpuByIndex(dev);
+        const gpuMetrics = [];
+        if (layers) gpuMetrics.push('<span>' + esc(t('monWorkerLayers')) + ': <strong class="mono">' + esc(layers) + '</strong></span>');
+        if (gpu && gpu.load_pct !== null && gpu.load_pct !== undefined && Number.isFinite(Number(gpu.load_pct))) {
+          gpuMetrics.push('<span>GPU: <strong class="mono">' + Number(gpu.load_pct).toFixed(0) + '%</strong></span>');
+        }
+        if (gpu && Number(gpu.vram_used_bytes) > 0) {
+          gpuMetrics.push('<span>VRAM: <strong class="mono">' + esc(fmtGb(gpu.vram_used_bytes) + ' GB') + '</strong></span>');
+        }
         return '<div class="mon-worker-tile' + (stOk ? '' : ' is-degraded') + '">' +
           '<div class="mon-worker-head">' +
             '<div class="mon-worker-title">' +
@@ -337,7 +355,7 @@
             '<span class="mon-worker-status mono">' + esc(primaryStatus) + '</span>' +
           '</div>' +
           '<div class="mon-worker-dev mono">' + esc(dev || '--') + '</div>' +
-          (layers ? '<div class="mon-worker-metrics"><span>' + esc(t('monWorkerLayers')) + ': <strong class="mono">' + esc(layers) + '</strong></span></div>' : '') +
+          (gpuMetrics.length ? '<div class="mon-worker-metrics">' + gpuMetrics.join('') + '</div>' : '') +
         '</div>';
       }).join('');
       return;
@@ -378,6 +396,7 @@
         '<div class="mon-worker-metrics">' +
           '<span>' + esc(t('monWorkerSlots')) + ': <strong class="mono">' + fmtInt(activeReq) + (maxSess > 0 ? '/' + fmtInt(maxSess) : '') + '</strong></span>' +
           (liveTps > 0 ? '<span><strong class="mono">' + liveTps.toFixed(1) + ' t/s</strong></span>' : '') +
+          (() => { const g = gpuByIndex(w && w.device_selector); return (g && g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct))) ? ('<span>GPU: <strong class="mono">' + Number(g.load_pct).toFixed(0) + '%</strong></span>') : ''; })() +
           '<span>' + esc(t('monWorkerVram')) + ': <strong class="mono">' + (usmBytes > 0 ? esc(fmtGb(usmBytes) + ' GB') : '—') + '</strong></span>' +
           '<span>' + esc(t('monWorkerServed')) + ': <strong class="mono">' + fmtInt(served) + (failed > 0 ? '/' + fmtInt(failed) + '!' : '') + '</strong></span>' +
           '<span>' + esc(t('monWorkerHits')) + ': <strong class="mono">' + fmtInt(hits) + '</strong></span>' +
@@ -697,6 +716,21 @@
     const hasGpuLoad = gpuLoad !== null && gpuLoad !== undefined && Number.isFinite(Number(gpuLoad)) && Number(gpuLoad) >= 0;
     if ($('mon-gpu-load')) $('mon-gpu-load').textContent = hasGpuLoad ? Number(gpuLoad).toFixed(0) : '—';
     if ($('mon-gpu-name')) $('mon-gpu-name').textContent = hw.gpu_name || t('monUnavailable');
+    const hwGpus = Array.isArray(hw.gpus) ? hw.gpus : [];
+    const gpuPerEl = $('mon-gpu-per-device');
+    if (gpuPerEl) {
+      if (hwGpus.length > 1) {
+        gpuPerEl.innerHTML = hwGpus.map((g) => {
+          const lp = (g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct)) && Number(g.load_pct) >= 0) ? clampPct(Number(g.load_pct)) : null;
+          const loadStr = lp === null ? '—' : (lp.toFixed(0) + '%');
+          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(loadStr) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + (lp === null ? 0 : lp).toFixed(1) + '%"></span></span></span>';
+        }).join('');
+        gpuPerEl.classList.remove('hidden');
+      } else {
+        gpuPerEl.innerHTML = '';
+        gpuPerEl.classList.add('hidden');
+      }
+    }
     renderSparkline($('mon-spark-gpu'), hist.gpu_load_pct, {
       fixedMax: 100,
     });
@@ -715,6 +749,22 @@
         budget: vramBudget > 0 ? (fmtGb(vramBudget) + ' GB') : '—',
         usm: usmDev > 0 ? (fmtGb(usmDev) + ' GB') : '—',
       });
+    }
+    const vramPerEl = $('mon-vram-per-device');
+    if (vramPerEl) {
+      if (hwGpus.length > 1) {
+        vramPerEl.innerHTML = hwGpus.map((g) => {
+          const u = Number(g.vram_used_bytes || 0);
+          const tot = Number(g.vram_total_bytes || g.vram_budget_bytes || 0);
+          const pct = tot > 0 ? clampPct((100 * u) / tot) : 0;
+          const txt = fmtGb(u) + (tot > 0 ? '/' + fmtGb(tot) + 'G' : 'G');
+          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(txt) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + pct.toFixed(1) + '%"></span></span></span>';
+        }).join('');
+        vramPerEl.classList.remove('hidden');
+      } else {
+        vramPerEl.innerHTML = '';
+        vramPerEl.classList.add('hidden');
+      }
     }
     renderSparkline($('mon-spark-vram'), hist.vram_used_gb, {
       fixedMax: vramTotalGb > 0 ? vramTotalGb : 0,
@@ -1002,6 +1052,8 @@
       hardware: {
         gpu_name: 'GPU',
         gpu_load_pct: null,
+        gpu_count: 0,
+        gpus: [],
         vram_used_bytes: Number(rm.device_bytes || mem.model_resident_device_bytes_at_load) || 0,
         vram_budget_bytes: Number(mem.max_device_bytes) || 0,
         vram_total_bytes: 0,

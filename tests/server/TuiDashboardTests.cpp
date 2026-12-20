@@ -635,6 +635,51 @@ void TestMultiGpuTelemetryAndRendering() {
         }
         CheckFrameExactGeometry(snap, state, 144, 40);
     }
+
+    // Multi-GPU hardware.gpus telemetry rendering (full + compact)
+    {
+        Json::Value root = makeBase();
+        root["model"]["pp_mode"] = true;
+        root["model"]["pp_stages"] = 2;
+        root["model"]["pp_devices"].append("0");
+        root["model"]["pp_devices"].append("1");
+        root["model"]["pp_stage_layers"] = "20,20";
+        root["hardware"]["gpu_name"] = "2x Intel(R) Arc(TM) A770 Graphics";
+        root["hardware"]["gpu_load_pct"] = 72.0;
+        root["hardware"]["vram_used_bytes"] = Json::UInt64(27ULL * 1024ULL * 1024ULL * 1024ULL);
+        root["hardware"]["vram_total_bytes"] = Json::UInt64(32ULL * 1024ULL * 1024ULL * 1024ULL);
+        for (int gi = 0; gi < 2; ++gi) {
+            Json::Value g(Json::objectValue);
+            g["index"] = gi;
+            g["name"] = "Intel(R) Arc(TM) A770 Graphics";
+            g["load_pct"] = (gi == 0) ? 80.0 : 64.0;
+            g["vram_used_bytes"] = Json::UInt64((gi == 0 ? 14ULL : 13ULL) * 1024ULL * 1024ULL * 1024ULL);
+            g["vram_total_bytes"] = Json::UInt64(16ULL * 1024ULL * 1024ULL * 1024ULL);
+            root["hardware"]["gpus"].append(g);
+        }
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(root, snap));
+        assert(snap.gpus.size() == 2 && snap.gpus[0].hasLoad && snap.gpus[1].hasLoad);
+        const std::string f144 = StripAnsi(RenderTuiFrame(snap, state, 144, 40));
+        assert(f144.find("GPU0") != std::string::npos);
+        assert(f144.find("GPU1") != std::string::npos);
+        assert(f144.find("27.0/32.0G") != std::string::npos);
+        for (const auto& line : SplitLines(f144)) {
+            if (line.find("GPU0") != std::string::npos ||
+                line.find("GPU1") != std::string::npos ||
+                line.find("27.0/32.0G") != std::string::npos) {
+                assert(line.find('~') == std::string::npos);
+            }
+        }
+        CheckFrameExactGeometry(snap, state, 144, 40);
+        CheckFrameExactGeometry(snap, state, 120, 36);
+        CheckFrameExactGeometry(snap, state, 90, 28);
+        TuiViewState cmpState = state;
+        cmpState.compactBanner = true;
+        const std::string fc = StripAnsi(RenderTuiFrame(snap, cmpState, 120, 32));
+        assert(fc.find("G0 80%") != std::string::npos && fc.find("G1 64%") != std::string::npos);
+        CheckFrameExactGeometry(snap, cmpState, 120, 32);
+    }
 }
 
 } // namespace

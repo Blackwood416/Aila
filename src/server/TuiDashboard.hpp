@@ -32,6 +32,16 @@ enum class TuiSeamMode {
     Triangle = 2,  // U+25E2 / U+25E4 geometric triangle (kitty)
 };
 
+struct TuiGpuInfo {
+    uint32_t index = 0;
+    std::string name;
+    bool hasLoad = false;
+    double loadPct = 0.0;
+    uint64_t vramUsedBytes = 0;
+    uint64_t vramBudgetBytes = 0;
+    uint64_t vramTotalBytes = 0;
+};
+
 struct TuiWorkerInfo {
     uint32_t index = 0;
     std::string role = "unified"; // "unified" | "prefill" | "decode"
@@ -223,6 +233,7 @@ struct TuiSnapshot {
     std::vector<double> histCpuPct;
     std::vector<double> histRamUsedGb;
 
+    std::vector<TuiGpuInfo> gpus;
     std::vector<TuiWorkerInfo> workers;
     std::vector<TuiSlotInfo> slots;
     std::vector<TuiRequestRecord> recentRequests;

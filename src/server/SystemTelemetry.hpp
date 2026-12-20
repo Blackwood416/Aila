@@ -87,6 +87,57 @@ inline std::optional<size_t> SelectPreferredTelemetryGpuIndex(
     return best;
 }
 
+inline std::vector<size_t> SelectMonitoredTelemetryGpuIndices(
+    const std::vector<TelemetryGpuCandidate>& candidates,
+    std::string_view luidOverride = {},
+    std::string_view nameOverride = {}) {
+    if (!luidOverride.empty() || !nameOverride.empty()) {
+        if (const auto idx = SelectPreferredTelemetryGpuIndex(candidates, luidOverride, nameOverride)) {
+            return {*idx};
+        }
+        return {};
+    }
+    int bestTier = -1;
+    for (const auto& cand : candidates) {
+        if (cand.isSoftware) continue;
+        bestTier = std::max(bestTier, TelemetryGpuVendorTier(cand));
+    }
+    std::vector<size_t> out;
+    if (bestTier > 0) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isSoftware) continue;
+            if (TelemetryGpuVendorTier(candidates[i]) == bestTier) {
+                out.push_back(i);
+            }
+        }
+        return out;
+    }
+    if (bestTier == 0) {
+        constexpr uint64_t kDiscreteThreshold = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isSoftware) continue;
+            if (candidates[i].dedicatedVramBytes >= kDiscreteThreshold) {
+                out.push_back(i);
+            }
+        }
+        if (!out.empty()) return out;
+        if (const auto idx = SelectPreferredTelemetryGpuIndex(candidates)) {
+            return {*idx};
+        }
+    }
+    return out;
+}
+
+struct GpuDeviceSnapshot {
+    uint32_t index = 0;
+    std::string name;
+    std::string luidText;
+    std::optional<double> loadPct;
+    uint64_t vramUsedBytes = 0;
+    uint64_t vramBudgetBytes = 0;
+    uint64_t vramTotalBytes = 0;
+};
+
 struct HardwareSnapshot {
     std::string gpuName;
     std::optional<double> gpuLoadPct;
@@ -104,6 +155,8 @@ struct HardwareSnapshot {
 
     std::optional<double> diskReadMbS;
     std::optional<double> diskWriteMbS;
+
+    std::vector<GpuDeviceSnapshot> gpus;
 };
 
 // Lightweight host-only Windows telemetry sampler (pure Win32/DXGI/PDH).

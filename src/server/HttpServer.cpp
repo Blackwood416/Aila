@@ -2315,6 +2315,20 @@ public:
         hw["ram_avail_bytes"] = Json::UInt64(latestHardware.ramAvailBytes);
         hw["disk_read_mb_s"] = latestHardware.diskReadMbS ? Json::Value(*latestHardware.diskReadMbS) : Json::Value();
         hw["disk_write_mb_s"] = latestHardware.diskWriteMbS ? Json::Value(*latestHardware.diskWriteMbS) : Json::Value();
+        hw["gpu_count"] = Json::UInt64(latestHardware.gpus.size());
+        Json::Value gpusArr(Json::arrayValue);
+        for (const auto& gpu : latestHardware.gpus) {
+            Json::Value gj(Json::objectValue);
+            gj["index"] = Json::UInt(gpu.index);
+            gj["name"] = gpu.name;
+            gj["luid"] = gpu.luidText;
+            gj["load_pct"] = gpu.loadPct ? Json::Value(*gpu.loadPct) : Json::Value();
+            gj["vram_used_bytes"] = Json::UInt64(gpu.vramUsedBytes);
+            gj["vram_budget_bytes"] = Json::UInt64(gpu.vramBudgetBytes);
+            gj["vram_total_bytes"] = Json::UInt64(gpu.vramTotalBytes);
+            gpusArr.append(std::move(gj));
+        }
+        hw["gpus"] = std::move(gpusArr);
 
         auto& eng = root["engine"];
         eng["is_moe"] = engineTelemetry.isMoe;

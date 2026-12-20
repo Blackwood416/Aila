@@ -2463,3 +2463,31 @@ html, body {
 .mon-role-pill.is-decode { background: var(--sem-ok-soft); color: var(--sem-ok); }
 .mon-role-pill.is-stage { background: var(--accent-soft); color: var(--text); }
 .mon-role-pill.is-unified { background: var(--surface); color: var(--text-muted); border-color: var(--border); }
+
+.mon-per-gpu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0 4px;
+}
+.mon-per-gpu-item {
+  display: grid;
+  grid-template-columns: auto auto minmax(36px, 1fr);
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+.mon-per-gpu-item strong { color: var(--text); font-weight: 600; }
+.mon-per-gpu-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.mon-per-gpu-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--text);
+}
