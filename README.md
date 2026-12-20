@@ -77,7 +77,7 @@
 
 | Engine | Backend | Model | Prefill | Decode |
 |--------|---------|-------|--------:|-------:|
-| **Aila v0.4.1** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
+| **Aila v0.4.2** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
 | Aila v0.1.3 | SYCL + oneDNN (legacy) | Qwen3.5-4B BNB NF4 (Vision) | 1,649 tok/s | 58.0 tok/s |
 | llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
 | llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
@@ -135,11 +135,11 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md)).
+2. Download and extract `Aila-v0.4.2-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
-Aila-v0.4.1-win64/
+Aila-v0.4.2-win64/
 ├── AilaServer.exe              # Pure MSVC C++17 HTTP/SSE server (zero oneAPI imports)
 ├── AilaShared.dll              # Legacy C ABI host proxy
 ├── AilaInference.dll           # Async C ABI host proxy

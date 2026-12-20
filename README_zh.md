@@ -77,7 +77,7 @@
 
 | 引擎 | 后端 | 模型 | Prefill | Decode |
 |------|------|------|--------:|-------:|
-| **Aila v0.4.1** | **Aurex ESIMD XMX + 原生 L0 解码图** | **Qwen3.5-4B BNB NF4（含视觉）** | **2,888 tok/s** | **66.7 tok/s** |
+| **Aila v0.4.2** | **Aurex ESIMD XMX + 原生 L0 解码图** | **Qwen3.5-4B BNB NF4（含视觉）** | **2,888 tok/s** | **66.7 tok/s** |
 | Aila v0.1.3 | SYCL + oneDNN（旧架构） | Qwen3.5-4B BNB NF4（含视觉） | 1,649 tok/s | 58.0 tok/s |
 | llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
 | llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
@@ -135,11 +135,11 @@
 ## 📥 安装与拆分运行时布局
 
 1. 安装最新 **Intel Arc 显卡驱动**。
-2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.1-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
+2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.2-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
 3. 将模型目录放入 `./models/`（或直接传入绝对路径）。
 
 ```text
-Aila-v0.4.1-win64/
+Aila-v0.4.2-win64/
 ├── AilaServer.exe              # 纯 MSVC C++17 HTTP/SSE 服务（无 oneAPI 导入）
 ├── AilaShared.dll              # 兼容层 C ABI 宿主代理
 ├── AilaInference.dll           # 异步 C ABI 宿主代理
