@@ -1,4 +1,4 @@
-# Troubleshooting Guide / 常见构建与运行排障
+# Troubleshooting Guide
 
 ## 1. Windows Build Issues
 

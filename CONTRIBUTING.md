@@ -58,5 +58,5 @@ python3 tests/server/socket_tests.py --server build-server/AilaServer --worker b
 
 1. **Zero Dead-Experiment Retention**: Remove experimental branches, temporary debug scripts, and superseded toggles before opening a PR.
 2. **Environment Variables**: Document any new public or operational `AILA_*` environment variable in [`docs/Environment_Variables.md`](docs/Environment_Variables.md) and prefer `aila::env::*` (`src/utils/EnvUtils.hpp`) over raw `std::getenv`.
-3. **Keep Both READMEs & Docs in Sync**: User-facing CLI flags, endpoints, or features should update both `README.md` and `README_zh.md` (and relevant files indexed in [`docs/README.md`](docs/README.md)).
+3. **Keep Docs in Sync**: Technical docs under `docs/` are maintained in English. User-facing CLI flags, endpoints, or features should update `README.md` (and `README_zh.md` when applicable) plus relevant docs indexed in [`docs/README.md`](docs/README.md).
 4. **Clean Commits & Focused Scope**: Keep PRs focused on one logical fix or feature; never commit local model paths, temporary files, or build directories.

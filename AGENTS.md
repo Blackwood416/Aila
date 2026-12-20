@@ -7,7 +7,7 @@ Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for 
 ## 1. Quick Start & Build
 
 ### Requirements
-- **OS**: Windows 10/11 x64 (primary release target) and Linux x64 (source build; see `docs/Linux-A770.md` & `docs/Linux-chat-server.md`)
+- **OS**: Windows 10/11 x64 (primary release target) and Linux x64 (source build; see `docs/Linux-A770.md`)
 - **Toolchains**:
   - Intel oneAPI Base Toolkit 2026.2+ (`icx-cl` on Windows / `icx` & `icpx` on Linux, oneTBB, SYCL / Level Zero SDK 1.33.1+)
   - Windows host: Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex); Linux host: GCC/Clang C++17 for `AilaServer`

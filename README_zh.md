@@ -100,6 +100,25 @@
 |------|------|----:|------|
 | **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | 原生 SG=16 BF16 GEMV（较基线 `8.08` 提速 9×，快于实时） |
 
+### 多卡基准测试（双卡 Intel Arc A770 16 GB，Windows 11，`Qwen4-35B-A3B BNB NF4`）
+
+实测环境：双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM，驱动 `32.0.101.9261`，oneAPI 2026.2，`--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`，Warmup ON）。特别感谢 **`大地女神`** 提供双卡 A770 实机。完整拓扑守卫与压测详情见 [docs/multi-gpu.md](docs/multi-gpu.md)（英文）。
+
+#### 模式对比（`PP=2` vs `DP=2` vs `PD 1P1D`）
+
+| 模式 | 最适用场景 | 吞吐亮点 | 混合突发 SLA（2 活跃流 + `4.3K`/`8.7K` 冷 prefill） | 启动 / 峰值 RAM（`SHM PLE`） |
+|------|------------|----------|---------------------------------------------------|------------------------------|
+| **PP=2**（`--pp-devices 0,1`） | 单流极速与 512K 显存池化 | `c=1` `--no-mtp` `86.0` / MTP **`112–124.6`** / DFlash 2 **`183.0 tok/s`**（`pp512`）；`c=4` Ping-Pong **`253.6 tok/s`**；`c=8` **`314.4 tok/s`** | TPOT P99 `268.2 ms`，均速 `23.5 tok/s` | `40.0 s` / `10.0 GiB` |
+| **DP=2**（`--dp-devices 0,1`） | 均衡高并发与 2× 前缀缓存 | `c=2` **`103.7`** / `c=4` **`138.8`** / `c=8` **`215.7 tok/s`**（纯解码 `263.9`）；MTP `c=2` **`142.1–143.7 tok/s`** | TPOT P99 `253.4 ms`，均速 `26.0 tok/s` | `53.6 s` / **`23.3 GiB`**（共享前 `46.4 GiB`） |
+| **PD 1P1D**（`--pd-prefill-devices 0 --pd-decode-devices 1`） | 长 prefill 突发 + 低延迟流式解码 | `104.7K` `1,895.1` pp / `49.5` tg_net；命中 D 卡缓存旁路 TTFT **`-80.8%` ~ `-94.3%`** | **TPOT P99 `63.7 ms`**（**4× 改善**），均速 **`52.5 tok/s`**；45K 重压突发 P99 **`47.6 ms`**（DP `3,047.7 ms`） | **`52.1 s`** / **`22.3 GiB`**（共享前 `56.0 GiB`，**`-60%`**） |
+
+#### 长上下文扩展（`PP=2`，512K QSA-V2，全 GPU 常驻 INT8 KV）
+
+| 上下文 | `--no-mtp` Prefill / Decode | `--dflash2-model` Prefill / Decode | 说明 |
+|--------|----------------------------:|-----------------------------------:|------|
+| **256K（`262,144`）** | `3,682.4` / `75.6 tok/s`（`71.2 s`） | `3,686.5` / `73.1 tok/s`（`71.1 s`） | `EAL=5.120`，零冷专家 |
+| **480K（`491,520`）** | `3,153.6` / `70.7 tok/s`（`155.9 s`） | `3,155.5` / **`98.5 tok/s`**（`155.8 s`） | 较 QSA-V2 前基线（`56.7 tok/s`）提升 **`+73.7%`** |
+
 ---
 
 ## 🔧 系统要求与 Aurex 兼容性说明
@@ -116,7 +135,7 @@
 ## 📥 安装与拆分运行时布局
 
 1. 安装最新 **Intel Arc 显卡驱动**。
-2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.1-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md) 与 [docs/Linux-chat-server.md](docs/Linux-chat-server.md)）。
+2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.1-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
 3. 将模型目录放入 `./models/`（或直接传入绝对路径）。
 
 ```text

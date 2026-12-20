@@ -100,6 +100,25 @@
 |--------|-------|----:|-------|
 | **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | Native SG=16 BF16 GEMV (9× faster than baseline `8.08`, faster than real-time) |
 
+### Multi-GPU Benchmarks (Dual Intel Arc A770 16 GB, Windows 11, `Qwen4-35B-A3B BNB NF4`)
+
+Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`大地女神`** for providing the dual-A770 test host. See [docs/multi-gpu.md](docs/multi-gpu.md) for full topology guards and stress-test details.
+
+#### Mode Comparison (`PP=2` vs `DP=2` vs `PD 1P1D`)
+
+| Mode | Best For | Throughput Highlights | Mixed Burst SLA (`2` active streams + `4.3K`/`8.7K` cold prefill) | Startup / Peak RAM (`SHM PLE`) |
+|------|----------|-----------------------|----------------------------------------------------------------------|----------------------------------|
+| **PP=2** (`--pp-devices 0,1`) | Single-stream speed & 512K VRAM pooling | `c=1` `--no-mtp` `86.0` / MTP **`112–124.6`** / DFlash 2 **`183.0 tok/s`** (`pp512`); `c=4` Ping-Pong **`253.6 tok/s`**; `c=8` **`314.4 tok/s`** | TPOT P99 `268.2 ms`, avg `23.5 tok/s` | `40.0 s` / `10.0 GiB` |
+| **DP=2** (`--dp-devices 0,1`) | Balanced concurrency & 2× prefix cache | `c=2` **`103.7`** / `c=4` **`138.8`** / `c=8` **`215.7 tok/s`** (`263.9` pure decode); MTP `c=2` **`142.1–143.7 tok/s`** | TPOT P99 `253.4 ms`, avg `26.0 tok/s` | `53.6 s` / **`23.3 GiB`** (`46.4 GiB` pre-SHM) |
+| **PD 1P1D** (`--pd-prefill-devices 0 --pd-decode-devices 1`) | Mixed long prefill + low-latency streaming | `104.7K` `1,895.1` pp / `49.5` tg_net; warm D-cache bypass **`-80.8%` to `-94.3%`** TTFT | **TPOT P99 `63.7 ms`** (`4×` better), avg **`52.5 tok/s`**; 45K heavy burst P99 **`47.6 ms`** (DP `3,047.7 ms`) | **`52.1 s`** / **`22.3 GiB`** (`56.0 GiB` pre-SHM, **`-60%`**) |
+
+#### Long-Context Scaling (`PP=2`, 512K QSA-V2, Full GPU-Resident INT8 KV)
+
+| Context | `--no-mtp` Prefill / Decode | `--dflash2-model` Prefill / Decode | Notes |
+|---------|----------------------------:|-----------------------------------:|-------|
+| **256K (`262,144`)** | `3,682.4` / `75.6 tok/s` (`71.2 s`) | `3,686.5` / `73.1 tok/s` (`71.1 s`) | `EAL=5.120`, zero cold experts |
+| **480K (`491,520`)** | `3,153.6` / `70.7 tok/s` (`155.9 s`) | `3,155.5` / **`98.5 tok/s`** (`155.8 s`) | `+73.7%` vs pre-QSA-V2 baseline (`56.7 tok/s`) |
+
 ---
 
 ## 🔧 Requirements & Aurex Compatibility
@@ -116,7 +135,7 @@
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md) & [docs/Linux-chat-server.md](docs/Linux-chat-server.md)).
+2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
@@ -181,9 +200,9 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 
 # ASR transcription / Forced alignment / YOLO26 detection / Zero-shot ICL TTS voice cloning
 .\aila_runtime\Aila.exe -m .\models\Qwen3-ASR-1.7B-BNB-NF4 --transcribe input.wav
-.\aila_runtime\Aila.exe -m .\models\Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
+.\aila_runtime\Aila.exe -m .\models\Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "Hello world" --align-audio input.wav --align-lang English
 .\aila_runtime\Aila.exe -m .\models\yolo26\aila\n --detect image.jpg --save-detect result.png
-.\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好，世界。" --ref ref.wav --ref-text "参考文本" --output-wav out.wav
+.\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "Hello, world." --ref ref.wav --ref-text "Reference transcript." --output-wav out.wav
 ```
 
 Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
