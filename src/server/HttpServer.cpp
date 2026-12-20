@@ -1217,13 +1217,14 @@ public:
         if (count) ++prefixHits;
     }
 
-    void ObserveRequestStart(const RequestRun* run, uint64_t promptTokens, uint64_t cachedTokens, uint64_t maxNewTokens) {
+    void ObserveRequestStart(const RequestRun* run, uint64_t promptTokens, uint64_t cachedTokens, uint64_t maxNewTokens,
+                             std::optional<Clock::time_point> submittedAtOverride = std::nullopt) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
         if (found == active.end()) return;
         auto& rec = found->second.record;
         rec.timestampMs = NowUnixMs();
-        rec.submittedAt = Clock::now();
+        rec.submittedAt = submittedAtOverride.value_or(Clock::now());
         rec.promptTokens = promptTokens;
         rec.cachedPromptTokens = cachedTokens;
         rec.maxNewTokens = maxNewTokens;
@@ -3425,6 +3426,7 @@ void RequestRun::Execute() noexcept {
         const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
         const bool isPdMode = service->options.IsPdMode();
         bool pdImportedOnDecode = false;
+        std::optional<Clock::time_point> pdSubmittedAt;
         const std::optional<Service::WorkerRole> decodeRoleFilter = isPdMode
             ? std::optional<Service::WorkerRole>(Service::WorkerRole::Decode)
             : std::nullopt;
@@ -3625,7 +3627,10 @@ void RequestRun::Execute() noexcept {
                                 cachedPromptTokens = pdPrefix.size();
                                 lcpTokens = pdPrefix.size();
                                 truncRestored = pdPrefix.size();
+                                // TTFT/prefill telemetry must span P-worker prefill + SHM
+                                // transfer, not just the D-worker first token after import.
                                 pdImportedOnDecode = true;
+                                pdSubmittedAt = pdStartAt;
                                 service->RecordPdRouted(xferBytes, static_cast<uint64_t>(std::max<int64_t>(0, xferUs)));
                                 DefaultServerLog().Info("http",
                                     "[PD] id=" + identity.id +
@@ -3881,13 +3886,16 @@ void RequestRun::Execute() noexcept {
             " cached_tokens=" + std::to_string(cachedPromptTokens) +
             " lcp=" + std::to_string(lcpTokens) +
             " trunc_restored=" + std::to_string(truncRestored));
+        // P-worker prefix hits (p_cached) remain internal to the P-worker; OpenAI usage
+        // cached_tokens continues to report only D-worker prefix cache reuse.
         const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens;
         prepared.cachedPromptTokens = reportedCachedTokens;
         output = std::make_unique<ChatOutput>(identity, prepared, configSnap.chat.maxOutputBytes);
         if (cachedPromptTokens) prepared.promptIds.erase(prepared.promptIds.begin(),
             prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
         service->ObserveCache(this, reportedCachedTokens);
-        service->ObserveRequestStart(this, totalPromptTokens, reportedCachedTokens, prepared.options.generation.maxNewTokens);
+        service->ObserveRequestStart(this, totalPromptTokens, reportedCachedTokens,
+            prepared.options.generation.maxNewTokens, pdSubmittedAt);
         const auto submitBudget = RemainingBudget();
         request = session->Submit(std::move(prepared.promptIds), prepared.options, submitBudget);
         TouchActivity();
