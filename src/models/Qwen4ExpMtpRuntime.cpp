@@ -5,7 +5,10 @@
 #include "profile/Profiling.hpp"
 #include <aurex/aurex.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <exception>
 #include <string>
 
@@ -2212,4 +2215,362 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::RunSpecStageTailAndDraft
         DraftForSpecPingPong(s, state, nextAnchor, nextMaxW, nextSampling, sctx);
     }
     return res;
+}
+
+namespace {
+
+struct PdMtpDraftHeader {
+    char magic[8];
+    uint32_t version;
+    int32_t length;
+    int32_t kv_tokens;
+    int32_t kv_is_int8;
+    int32_t hc_hidden;
+    int32_t num_compressed_blocks;
+    int32_t indexer_k_is_tail_only;
+    int32_t indexer_k_rows;
+    uint64_t payload_bytes;
+};
+static_assert(sizeof(PdMtpDraftHeader) == 48, "PdMtpDraftHeader layout must stay stable");
+constexpr char kPdMtpMagic[8] = {'A', 'I', 'L', 'A', 'M', 'T', 'P', '1'};
+constexpr uint32_t kPdMtpVersion = 1;
+
+size_t CheckedAddMtp(size_t a, size_t b) {
+    if (b > (std::numeric_limits<size_t>::max)() - a) {
+        throw std::overflow_error("PD MTP draft transfer byte size overflow");
+    }
+    return a + b;
+}
+
+} // namespace
+
+size_t Qwen4ExpMtpRuntime::EstimatePdDraftBytes(const State& state) const {
+    if (!draft || !state.valid || state.length <= 0 || state.gpuSuspended || !state.draft) {
+        return 0;
+    }
+    const auto& cache = state.draft->cache;
+    const int kv_tokens = std::max(0, state.length - 1);
+    const int comp_blocks = std::max(0, cache.num_compressed_blocks);
+    const bool tail_only = cache.indexer_k_tail_only;
+    const int idx_rows = tail_only ? (kv_tokens > 0 ? 8 : 0) : kv_tokens;
+    const size_t elem_bytes = state.draft->kv_host_int8 ? 1u : sizeof(bf16);
+    const size_t row_bytes = 256u * elem_bytes;
+
+    size_t total = sizeof(PdMtpDraftHeader);
+    total = CheckedAddMtp(total, static_cast<size_t>(hcHidden_) * sizeof(bf16));
+    if (comp_blocks > 0) {
+        total = CheckedAddMtp(total, static_cast<size_t>(comp_blocks) * 128u * sizeof(bf16));
+    }
+    if (idx_rows > 0) {
+        total = CheckedAddMtp(total, static_cast<size_t>(idx_rows) * 128u * sizeof(bf16));
+    }
+    if (kv_tokens > 0) {
+        total = CheckedAddMtp(total, 2u * 2u * static_cast<size_t>(kv_tokens) * row_bytes);
+        if (state.draft->kv_host_int8) {
+            total = CheckedAddMtp(total, 2u * 2u * static_cast<size_t>(kv_tokens) * sizeof(float));
+        }
+    }
+    return total;
+}
+
+size_t Qwen4ExpMtpRuntime::ExportPdDraftState(State& state, void* dst, size_t capacity) {
+    if (!draft || !state.valid || state.length <= 0 || state.gpuSuspended || !state.draft ||
+        !state.lastHidden.valid() || !dst) {
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    draft->FlushAsyncL0Kv();
+    draftCtx_->synchronize();
+
+    const size_t required = EstimatePdDraftBytes(state);
+    if (required == 0 || capacity < required) {
+        return 0;
+    }
+
+    const auto& cache = state.draft->cache;
+    const int kv_tokens = std::max(0, state.length - 1);
+    const int comp_blocks = std::max(0, cache.num_compressed_blocks);
+    const bool tail_only = cache.indexer_k_tail_only;
+    const int idx_rows = tail_only ? (kv_tokens > 0 ? 8 : 0) : kv_tokens;
+    const size_t elem_bytes = state.draft->kv_host_int8 ? 1u : sizeof(bf16);
+    const size_t row_bytes = 256u * elem_bytes;
+
+    PdMtpDraftHeader hdr{};
+    std::memcpy(hdr.magic, kPdMtpMagic, sizeof(kPdMtpMagic));
+    hdr.version = kPdMtpVersion;
+    hdr.length = state.length;
+    hdr.kv_tokens = kv_tokens;
+    hdr.kv_is_int8 = state.draft->kv_host_int8 ? 1 : 0;
+    hdr.hc_hidden = hcHidden_;
+    hdr.num_compressed_blocks = comp_blocks;
+    hdr.indexer_k_is_tail_only = tail_only ? 1 : 0;
+    hdr.indexer_k_rows = idx_rows;
+    hdr.payload_bytes = static_cast<uint64_t>(required);
+
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t pos = 0;
+    std::memcpy(out + pos, &hdr, sizeof(hdr));
+    pos += sizeof(hdr);
+
+    const size_t hiddenBytes = static_cast<size_t>(hcHidden_) * sizeof(bf16);
+    draftCtx_->memcpy_d2h(out + pos, state.lastHidden.data(), hiddenBytes);
+    pos += hiddenBytes;
+
+    if (comp_blocks > 0) {
+        const size_t compBytes = static_cast<size_t>(comp_blocks) * 128u * sizeof(bf16);
+        if (!cache.indexer_compressed_k.valid()) return 0;
+        draftCtx_->memcpy_d2h(out + pos, cache.indexer_compressed_k.data(), compBytes);
+        pos += compBytes;
+    }
+    if (idx_rows > 0) {
+        const size_t idxBytes = static_cast<size_t>(idx_rows) * 128u * sizeof(bf16);
+        if (!cache.indexer_k.valid()) return 0;
+        draftCtx_->memcpy_d2h(out + pos, cache.indexer_k.data(), idxBytes);
+        pos += idxBytes;
+    }
+    if (kv_tokens > 0) {
+        const size_t kvHeadBytes = static_cast<size_t>(kv_tokens) * row_bytes;
+        uint8_t* kOut = out + pos;
+        pos += 2u * kvHeadBytes;
+        uint8_t* vOut = out + pos;
+        pos += 2u * kvHeadBytes;
+        uint8_t* ksOut = nullptr;
+        uint8_t* vsOut = nullptr;
+        if (state.draft->kv_host_int8) {
+            const size_t scaleHeadBytes = static_cast<size_t>(kv_tokens) * sizeof(float);
+            ksOut = out + pos;
+            pos += 2u * scaleHeadBytes;
+            vsOut = out + pos;
+            pos += 2u * scaleHeadBytes;
+        }
+        if (cache.kv_stream_enabled) {
+            int copied = 0;
+            for (size_t s = 0; s < cache.host_k_segs.size() && copied < kv_tokens; ++s) {
+                const int seg_rows = static_cast<int>(cache.host_k_segs[s].shape(1));
+                const int take = std::min(seg_rows, kv_tokens - copied);
+                const size_t segHeadStride = static_cast<size_t>(seg_rows) * row_bytes;
+                const size_t copyBytes = static_cast<size_t>(take) * row_bytes;
+                const auto* kBase = static_cast<const uint8_t*>(cache.host_k_segs[s].data());
+                const auto* vBase = static_cast<const uint8_t*>(cache.host_v_segs[s].data());
+                for (int h = 0; h < 2; ++h) {
+                    std::memcpy(kOut + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes,
+                                kBase + size_t(h) * segHeadStride, copyBytes);
+                    std::memcpy(vOut + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes,
+                                vBase + size_t(h) * segHeadStride, copyBytes);
+                }
+                if (state.draft->kv_host_int8) {
+                    const auto* ksBase = cache.host_k_scale_segs[s].data_as<float>();
+                    const auto* vsBase = cache.host_v_scale_segs[s].data_as<float>();
+                    const size_t scaleCopyBytes = static_cast<size_t>(take) * sizeof(float);
+                    for (int h = 0; h < 2; ++h) {
+                        std::memcpy(ksOut + (size_t(h) * size_t(kv_tokens) + size_t(copied)) * sizeof(float),
+                                    ksBase + size_t(h) * size_t(seg_rows), scaleCopyBytes);
+                        std::memcpy(vsOut + (size_t(h) * size_t(kv_tokens) + size_t(copied)) * sizeof(float),
+                                    vsBase + size_t(h) * size_t(seg_rows), scaleCopyBytes);
+                    }
+                }
+                copied += take;
+            }
+            if (copied != kv_tokens) return 0;
+        } else {
+            const size_t head_stride_bytes = static_cast<size_t>(state.draft->capacity) * row_bytes;
+            for (int h = 0; h < 2; ++h) {
+                draftCtx_->memcpy_d2h(kOut + size_t(h) * kvHeadBytes,
+                                      static_cast<const uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                                      kvHeadBytes);
+                draftCtx_->memcpy_d2h(vOut + size_t(h) * kvHeadBytes,
+                                      static_cast<const uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                                      kvHeadBytes);
+            }
+        }
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] export_mtp len=%d kv=%d mb=%.2f ms=%.2f",
+                  state.length, kv_tokens, static_cast<double>(pos) / (1024.0 * 1024.0), ms);
+    return pos;
+}
+
+bool Qwen4ExpMtpRuntime::ImportPdDraftState(
+    State& state, const void* src, size_t size, int expectedTargetLength) {
+    if (!draft || !state.draft || state.gpuSuspended || !state.lastHidden.valid() ||
+        !src || size < sizeof(PdMtpDraftHeader)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingL0Capture();
+    WaitPendingL0Rollback();
+    draft->FlushAsyncL0Kv();
+    draftCtx_->synchronize();
+
+    PdMtpDraftHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kPdMtpMagic, sizeof(kPdMtpMagic)) != 0 ||
+        hdr.version != kPdMtpVersion) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: magic/version mismatch");
+        return false;
+    }
+    const int expectedKvTokens = std::max(0, expectedTargetLength - 1);
+    if (hdr.length != expectedTargetLength || hdr.length <= 0 || hdr.length > capacity ||
+        hdr.kv_tokens != expectedKvTokens || hdr.hc_hidden != hcHidden_ ||
+        hdr.num_compressed_blocks < 0 || hdr.indexer_k_rows < 0 ||
+        hdr.payload_bytes < sizeof(PdMtpDraftHeader) || hdr.payload_bytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: geometry mismatch (len=%d expected=%d kv=%d hc=%d payload=%llu size=%zu)",
+                      hdr.length, expectedTargetLength, hdr.kv_tokens, hdr.hc_hidden,
+                      static_cast<unsigned long long>(hdr.payload_bytes), size);
+        return false;
+    }
+    const bool dstInt8 = state.draft->kv_host_int8;
+    if ((hdr.kv_is_int8 != 0) != dstInt8) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: KV dtype mismatch (src_int8=%d dst_int8=%d)",
+                      hdr.kv_is_int8, dstInt8 ? 1 : 0);
+        return false;
+    }
+
+    auto& cache = state.draft->cache;
+    const size_t elem_bytes = dstInt8 ? 1u : sizeof(bf16);
+    const size_t row_bytes = 256u * elem_bytes;
+    const size_t hiddenBytes = static_cast<size_t>(hcHidden_) * sizeof(bf16);
+    const size_t compBytes = static_cast<size_t>(hdr.num_compressed_blocks) * 128u * sizeof(bf16);
+    const size_t idxBytes = static_cast<size_t>(hdr.indexer_k_rows) * 128u * sizeof(bf16);
+    const size_t kvHeadBytes = static_cast<size_t>(hdr.kv_tokens) * row_bytes;
+    const size_t scaleHeadBytes = dstInt8 ? (static_cast<size_t>(hdr.kv_tokens) * sizeof(float)) : 0u;
+
+    size_t expectedBytes = sizeof(PdMtpDraftHeader);
+    expectedBytes = CheckedAddMtp(expectedBytes, hiddenBytes);
+    expectedBytes = CheckedAddMtp(expectedBytes, compBytes);
+    expectedBytes = CheckedAddMtp(expectedBytes, idxBytes);
+    expectedBytes = CheckedAddMtp(expectedBytes, 4u * kvHeadBytes);
+    expectedBytes = CheckedAddMtp(expectedBytes, 4u * scaleHeadBytes);
+    if (expectedBytes > hdr.payload_bytes || expectedBytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: truncated payload (%zu > %zu)", expectedBytes, size);
+        return false;
+    }
+    if (hdr.num_compressed_blocks > std::max(1, state.draft->capacity / 4)) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: compressed blocks exceed capacity");
+        return false;
+    }
+
+    const uint8_t* in = static_cast<const uint8_t*>(src);
+    size_t pos = sizeof(PdMtpDraftHeader);
+    draftCtx_->memcpy_h2d(state.lastHidden.data(), in + pos, hiddenBytes);
+    pos += hiddenBytes;
+
+    cache.num_compressed_blocks = hdr.num_compressed_blocks;
+    if (compBytes > 0) {
+        if (!cache.indexer_compressed_k.valid()) return false;
+        draftCtx_->memcpy_h2d(cache.indexer_compressed_k.data(), in + pos, compBytes);
+        pos += compBytes;
+    }
+
+    const uint8_t* idxPtr = in + pos;
+    pos += idxBytes;
+    if (cache.indexer_k_tail_only) {
+        if (!cache.indexer_k.valid()) return false;
+        draftCtx_->queue().memset(cache.indexer_k.data(), 0, cache.indexer_k.size_bytes());
+        if (hdr.kv_tokens > 0) {
+            if (hdr.indexer_k_is_tail_only) {
+                const size_t copyBytes = std::min<size_t>(idxBytes, 8u * 128u * sizeof(bf16));
+                if (copyBytes > 0) {
+                    draftCtx_->memcpy_h2d(cache.indexer_k.data(), idxPtr, copyBytes);
+                }
+            } else {
+                const int lastPos = hdr.kv_tokens - 1;
+                const int idxBase = ((lastPos / 4) & ~1) * 4;
+                const int validTail = std::clamp(hdr.kv_tokens - idxBase, 0, 8);
+                if (validTail > 0 && idxBase + validTail <= hdr.indexer_k_rows) {
+                    draftCtx_->memcpy_h2d(cache.indexer_k.data(),
+                                          idxPtr + static_cast<size_t>(idxBase) * 128u * sizeof(bf16),
+                                          static_cast<size_t>(validTail) * 128u * sizeof(bf16));
+                }
+            }
+        }
+    } else if (hdr.kv_tokens > 0) {
+        if (hdr.indexer_k_is_tail_only || hdr.indexer_k_rows < hdr.kv_tokens || !cache.indexer_k.valid()) {
+            AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: non-tail dst requires full indexer_k");
+            return false;
+        }
+        draftCtx_->memcpy_h2d(cache.indexer_k.data(), idxPtr,
+                              static_cast<size_t>(hdr.kv_tokens) * 128u * sizeof(bf16));
+    }
+
+    if (hdr.kv_tokens > 0) {
+        const uint8_t* kIn = in + pos;
+        pos += 2u * kvHeadBytes;
+        const uint8_t* vIn = in + pos;
+        pos += 2u * kvHeadBytes;
+        const uint8_t* ksIn = nullptr;
+        const uint8_t* vsIn = nullptr;
+        if (dstInt8) {
+            ksIn = in + pos;
+            pos += 2u * scaleHeadBytes;
+            vsIn = in + pos;
+            pos += 2u * scaleHeadBytes;
+        }
+        if (cache.kv_stream_enabled) {
+            draft->EnsureKvHostCapacity(*state.draft, std::max(1, hdr.kv_tokens));
+            int copied = 0;
+            for (size_t s = 0; s < cache.host_k_segs.size() && copied < hdr.kv_tokens; ++s) {
+                const int seg_rows = static_cast<int>(cache.host_k_segs[s].shape(1));
+                const int take = std::min(seg_rows, hdr.kv_tokens - copied);
+                const size_t segHeadStride = static_cast<size_t>(seg_rows) * row_bytes;
+                const size_t copyBytes = static_cast<size_t>(take) * row_bytes;
+                auto* kBase = static_cast<uint8_t*>(cache.host_k_segs[s].data());
+                auto* vBase = static_cast<uint8_t*>(cache.host_v_segs[s].data());
+                for (int h = 0; h < 2; ++h) {
+                    std::memcpy(kBase + size_t(h) * segHeadStride,
+                                kIn + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes, copyBytes);
+                    std::memcpy(vBase + size_t(h) * segHeadStride,
+                                vIn + size_t(h) * kvHeadBytes + size_t(copied) * row_bytes, copyBytes);
+                }
+                if (dstInt8) {
+                    auto* ksBase = cache.host_k_scale_segs[s].data_as<float>();
+                    auto* vsBase = cache.host_v_scale_segs[s].data_as<float>();
+                    const size_t scaleCopyBytes = static_cast<size_t>(take) * sizeof(float);
+                    for (int h = 0; h < 2; ++h) {
+                        std::memcpy(ksBase + size_t(h) * size_t(seg_rows),
+                                    ksIn + (size_t(h) * size_t(hdr.kv_tokens) + size_t(copied)) * sizeof(float),
+                                    scaleCopyBytes);
+                        std::memcpy(vsBase + size_t(h) * size_t(seg_rows),
+                                    vsIn + (size_t(h) * size_t(hdr.kv_tokens) + size_t(copied)) * sizeof(float),
+                                    scaleCopyBytes);
+                    }
+                }
+                copied += take;
+            }
+            if (copied != hdr.kv_tokens) {
+                AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: destination host KV segments shorter than kv_tokens");
+                return false;
+            }
+            ops::qsa_kv_stream_reset(*draftCtx_, cache.kv_stream_map);
+        } else {
+            const size_t head_stride_bytes = static_cast<size_t>(state.draft->capacity) * row_bytes;
+            for (int h = 0; h < 2; ++h) {
+                draftCtx_->memcpy_h2d(static_cast<uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
+                                      kIn + size_t(h) * kvHeadBytes, kvHeadBytes);
+                draftCtx_->memcpy_h2d(static_cast<uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
+                                      vIn + size_t(h) * kvHeadBytes, kvHeadBytes);
+            }
+        }
+    }
+
+    state.length = hdr.length;
+    state.maxValidDraftLength = hdr.length;
+    state.valid = true;
+    state.syclQueueIdleAfterTail = false;
+    state.snapshots.clear();
+    for (auto& st : stages_) st->syclQueueIdle = false;
+    ++state.draft->buffer_gen;
+    draft->InvalidateState(state.draft->state_id);
+    draftCtx_->synchronize();
+    SaveSnapshot(state);
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] import_mtp len=%d kv=%d mb=%.2f ms=%.2f ok=1",
+                  hdr.length, hdr.kv_tokens, static_cast<double>(pos) / (1024.0 * 1024.0), ms);
+    return true;
 }

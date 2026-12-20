@@ -501,9 +501,16 @@ public:
     int Truncate(Session& session, int newLength);
     bool SuspendSession(Context& ctx, Session& session);
     void ResumeSession(Context& ctx, Session& session);
+    static constexpr uint32_t kPdFlagHasMtpDraft     = 1u << 0;
+    static constexpr uint32_t kPdFlagHasDFlash2Draft = 1u << 1;
+
+    static void PatchExportedStateHeader(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
     size_t EstimateStateTransferBytes(const Session& session) const;
     size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
-    void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size);
+    void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size,
+                            size_t* outBaseBytesConsumed = nullptr,
+                            uint32_t* outHeaderFlags = nullptr,
+                            uint64_t* outDraftBytes = nullptr);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
     void EnsureStageHidden4Capacity(Context& ctx, int count);

@@ -1,6 +1,7 @@
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
+#include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
@@ -1770,6 +1771,80 @@ void TestPdDevicesConfigAndPrecedence() {
     fs::remove_all(dir, ec);
 }
 
+
+void TestScopedPdPrefillEnv() {
+    auto getEnv = [](const char* k) -> std::optional<std::string> {
+        return aila::server::ReadProcessEnvUtf8(k);
+    };
+    auto setEnv = [](const char* k, const char* v) {
+        if (v) aila::server::SetProcessEnvUtf8(k, v);
+        else aila::server::UnsetProcessEnvUtf8(k);
+    };
+
+    const char* keys[] = {
+        "AILA_PD_DRAFT_SYNC",
+        "AILA_DFLASH2_MODEL",
+        "AILA_DFLASH2_QUANT",
+        "AILA_DFLASH2_GPU_CODEBOOKS",
+        "AILA_Q4E_SERVER_MTP",
+        "AILA_Q4E_MTP_DRAFT",
+    };
+    std::vector<std::pair<const char*, std::optional<std::string>>> backup;
+    for (const char* k : keys) backup.emplace_back(k, getEnv(k));
+    struct RestoreGuard {
+        decltype(backup)& b;
+        decltype(setEnv)& s;
+        ~RestoreGuard() {
+            for (const auto& [k, v] : b) s(k, v ? v->c_str() : nullptr);
+        }
+    } guard{backup, setEnv};
+
+    // Default (AILA_PD_DRAFT_SYNC unset => true): keep draft model/MTP, force host codebooks.
+    setEnv("AILA_PD_DRAFT_SYNC", nullptr);
+    setEnv("AILA_DFLASH2_MODEL", "D:/models/dflash2");
+    setEnv("AILA_DFLASH2_QUANT", "q2");
+    setEnv("AILA_DFLASH2_GPU_CODEBOOKS", "1");
+    setEnv("AILA_Q4E_SERVER_MTP", "1");
+    setEnv("AILA_Q4E_MTP_DRAFT", "1");
+    {
+        aila::server::detail::ScopedPdPrefillEnv scoped;
+        Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
+               "sync=default must preserve AILA_DFLASH2_MODEL");
+        Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
+               "sync=default must preserve AILA_DFLASH2_QUANT");
+        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
+               "sync=default must preserve AILA_Q4E_SERVER_MTP");
+        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
+               "sync=default must preserve AILA_Q4E_MTP_DRAFT");
+        Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("0"),
+               "sync=default must force AILA_DFLASH2_GPU_CODEBOOKS=0");
+    }
+    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+           "sync=default destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
+
+    // Disabled (AILA_PD_DRAFT_SYNC=0): scrub all draft settings, restore on exit.
+    setEnv("AILA_PD_DRAFT_SYNC", "0");
+    {
+        aila::server::detail::ScopedPdPrefillEnv scoped;
+        Expect(!getEnv("AILA_DFLASH2_MODEL").has_value(), "sync=0 must unset AILA_DFLASH2_MODEL");
+        Expect(!getEnv("AILA_DFLASH2_QUANT").has_value(), "sync=0 must unset AILA_DFLASH2_QUANT");
+        Expect(!getEnv("AILA_DFLASH2_GPU_CODEBOOKS").has_value(), "sync=0 must unset AILA_DFLASH2_GPU_CODEBOOKS");
+        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("0"),
+               "sync=0 must set AILA_Q4E_SERVER_MTP=0");
+        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("0"),
+               "sync=0 must set AILA_Q4E_MTP_DRAFT=0");
+    }
+    Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
+           "sync=0 destructor must restore AILA_DFLASH2_MODEL");
+    Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
+           "sync=0 destructor must restore AILA_DFLASH2_QUANT");
+    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
+    Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_Q4E_SERVER_MTP");
+    Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_Q4E_MTP_DRAFT");
+}
 } // namespace
 
 int main() {
@@ -1788,6 +1863,7 @@ int main() {
         TestMultimodalPrefixReuseHelpers();
         TestDpDevicesConfigAndPrecedence();
         TestPdDevicesConfigAndPrecedence();
+        TestScopedPdPrefillEnv();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

@@ -200,6 +200,9 @@ public:
     bool RestoreSnapshot(Context& ctx, State& state, int target_len, bool was_valid);
     void SuspendState(Context& ctx, State& state);
     void ResumeState(Context& ctx, State& state);
+    size_t EstimatePdDraftBytes(const State& state) const;
+    size_t ExportPdDraftState(Context& ctx, State& state, void* dst, size_t capacity);
+    bool ImportPdDraftState(Context& ctx, State& state, const void* src, size_t size, int expectedTargetLength);
 
 private:
     struct Nf4LinearWeight {

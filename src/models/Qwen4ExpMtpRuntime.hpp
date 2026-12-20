@@ -75,6 +75,9 @@ public:
     void ResumeState(State&);
     void SaveSnapshot(State&);
     bool RestoreSnapshot(State&, int length);
+    size_t EstimatePdDraftBytes(const State&) const;
+    size_t ExportPdDraftState(State&, void* dst, size_t capacity);
+    bool ImportPdDraftState(State&, const void* src, size_t size, int expectedTargetLength);
     void ConsumePipelinedPrefillChunk(State&, int baseStart, const int* allTokens, int totalCount,
                                       int chunkOffset, int chunkLen, bool isLastChunk);
     void AfterForward(State&, int start, const std::vector<int>& tokens);

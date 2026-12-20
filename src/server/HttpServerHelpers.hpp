@@ -111,6 +111,16 @@ class ScopedPdPrefillEnv {
 public:
     ScopedPdPrefillEnv()
         : lock_(WorkerLaunchEnvMutex()) {
+        const bool syncDraft = aila::env::read_flag("AILA_PD_DRAFT_SYNC", true);
+        if (syncDraft) {
+            // Keep MTP / DFlash2 enabled on P-workers so draft KV state can be
+            // exported across cards alongside target KV. Force DFlash2 selector
+            // codebooks onto host RAM because P-workers never run candidate selection.
+            static constexpr std::string_view key = "AILA_DFLASH2_GPU_CODEBOOKS";
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            SetProcessEnvUtf8(key, "0");
+            return;
+        }
         static constexpr std::string_view kUnsetKeys[] = {
             "AILA_DFLASH2_MODEL",
             "AILA_DFLASH2_QUANT",

@@ -573,7 +573,18 @@ public:
         } else {
             DeviceState::LifecycleLock lock(*model->device);
             model->device->CheckUsable();
-            return ModelBackend().EstimateStateTransferBytes(*cache);
+            size_t total = ModelBackend().EstimateStateTransferBytes(*cache);
+            const int curLen = cache->CurrentLength();
+            if (curLen > 0) {
+                if (model->dflash2 && dflash2State && dflash2Valid && dflash2State->prefix_len == curLen) {
+                    total = aila::memory::checked_memory_sum(
+                        total, model->dflash2->EstimatePdDraftBytes(*dflash2State));
+                } else if (model->mtp && mtpState && mtpState->valid && mtpState->length == curLen) {
+                    total = aila::memory::checked_memory_sum(
+                        total, model->mtp->EstimatePdDraftBytes(*mtpState));
+                }
+            }
+            return total;
         }
     }
 
@@ -588,7 +599,29 @@ public:
             SyncPendingAuxL0();
             try {
                 EnsureGpuResidentAndEvictIdlePeersLocked();
-                const size_t written = ModelBackend().ExportSessionState(device.context, *cache, dst, capacity);
+                size_t written = ModelBackend().ExportSessionState(device.context, *cache, dst, capacity);
+                const int curLen = cache->CurrentLength();
+                if (curLen > 0 && dst && written < capacity) {
+                    uint8_t* tailDst = static_cast<uint8_t*>(dst) + written;
+                    const size_t tailCap = capacity - written;
+                    if (model->dflash2 && dflash2State && dflash2Valid && dflash2State->prefix_len == curLen) {
+                        const size_t draftWritten = model->dflash2->ExportPdDraftState(
+                            device.context, *dflash2State, tailDst, tailCap);
+                        if (draftWritten > 0) {
+                            written += draftWritten;
+                            Qwen4ExpBnb4Backend::PatchExportedStateHeader(
+                                dst, written, Qwen4ExpBnb4Backend::kPdFlagHasDFlash2Draft, draftWritten);
+                        }
+                    } else if (model->mtp && mtpState && mtpState->valid && mtpState->length == curLen) {
+                        const size_t draftWritten = model->mtp->ExportPdDraftState(
+                            *mtpState, tailDst, tailCap);
+                        if (draftWritten > 0) {
+                            written += draftWritten;
+                            Qwen4ExpBnb4Backend::PatchExportedStateHeader(
+                                dst, written, Qwen4ExpBnb4Backend::kPdFlagHasMtpDraft, draftWritten);
+                        }
+                    }
+                }
                 device.context.synchronize();
                 device.CheckUsable();
                 return written;
@@ -621,17 +654,49 @@ public:
             SyncPendingAuxL0();
             try {
                 EnsureGpuResidentAndEvictIdlePeersLocked();
-                ModelBackend().ImportSessionState(device.context, *cache, src, size);
-                // Speculative draft states are not included in v1 state transfer;
-                // mark them invalid so IsSpecWindowValid() safely falls back to target decode.
+                size_t baseConsumed = 0;
+                uint32_t hdrFlags = 0;
+                uint64_t hdrDraftBytes = 0;
+                ModelBackend().ImportSessionState(
+                    device.context, *cache, src, size, &baseConsumed, &hdrFlags, &hdrDraftBytes);
+                const int importedLen = cache->CurrentLength();
+                const uint8_t* tailSrc = (src && baseConsumed < size)
+                    ? (static_cast<const uint8_t*>(src) + baseConsumed)
+                    : nullptr;
+                size_t tailAvail = (baseConsumed < size) ? (size - baseConsumed) : 0;
+                if (hdrDraftBytes > 0 && hdrDraftBytes <= tailAvail) {
+                    tailAvail = static_cast<size_t>(hdrDraftBytes);
+                }
+
                 if (model->mtp && mtpState) {
-                    model->mtp->RestoreSnapshot(*mtpState, 0);
-                    model->mtp->SyncDraftQueue();
+                    bool ok = false;
+                    if (importedLen > 0 && tailSrc && tailAvail > 0 &&
+                        (hdrFlags & Qwen4ExpBnb4Backend::kPdFlagHasMtpDraft) != 0) {
+                        ok = model->mtp->ImportPdDraftState(*mtpState, tailSrc, tailAvail, importedLen);
+                    }
+                    if (!ok) {
+                        model->mtp->RestoreSnapshot(*mtpState, 0);
+                        model->mtp->SyncDraftQueue();
+                        if (importedLen > 0) {
+                            mtpState->length = importedLen;
+                            mtpState->valid = false;
+                        }
+                    }
                 }
                 if (model->dflash2 && dflash2State) {
-                    model->dflash2->RestoreSnapshot(device.context, *dflash2State, 0, false);
-                    model->dflash2->SyncDraftQueue();
-                    dflash2Valid = false;
+                    bool ok = false;
+                    if (importedLen > 0 && tailSrc && tailAvail > 0 &&
+                        (hdrFlags & Qwen4ExpBnb4Backend::kPdFlagHasDFlash2Draft) != 0) {
+                        ok = model->dflash2->ImportPdDraftState(
+                            device.context, *dflash2State, tailSrc, tailAvail, importedLen);
+                    }
+                    if (ok) {
+                        dflash2Valid = true;
+                    } else {
+                        model->dflash2->RestoreSnapshot(device.context, *dflash2State, 0, false);
+                        model->dflash2->SyncDraftQueue();
+                        dflash2Valid = false;
+                    }
                 } else if (dflash2State) {
                     dflash2State->Reset();
                     dflash2Valid = false;

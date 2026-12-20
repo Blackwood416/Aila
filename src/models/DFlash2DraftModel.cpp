@@ -14,7 +14,9 @@
 #include "simdjson.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -627,6 +629,204 @@ sycl::event unpack_draft_kv_range_h2d(Context& ctx,
     return last_ev;
 }
 } // namespace
+
+
+namespace {
+
+struct PdDFlash2DraftHeader {
+    char magic[8];
+    uint32_t version;
+    int32_t prefix_len;
+    int32_t start_pos;
+    int32_t count;
+    int32_t num_layers;
+    int32_t num_kv_heads;
+    int32_t head_dim;
+    int32_t sliding_window;
+    uint64_t payload_bytes;
+};
+static_assert(sizeof(PdDFlash2DraftHeader) == 48, "PdDFlash2DraftHeader layout must stay stable");
+constexpr char kPdDFlash2Magic[8] = {'A', 'I', 'L', 'A', 'D', 'F', '2', '1'};
+constexpr uint32_t kPdDFlash2Version = 1;
+
+} // namespace
+
+size_t DFlash2DraftModel::EstimatePdDraftBytes(const State& state) const {
+    if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0) {
+        return 0;
+    }
+    const int keep = std::min(state.prefix_len, state.kv_capacity);
+    const size_t kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * static_cast<size_t>(cfg_.head_dim);
+    const size_t data_bytes = static_cast<size_t>(cfg_.num_hidden_layers) * 2u *
+                              static_cast<size_t>(keep) * kv_dim * sizeof(bf16);
+    if (data_bytes > (std::numeric_limits<size_t>::max)() - sizeof(PdDFlash2DraftHeader)) {
+        throw std::overflow_error("PD DFlash2 draft transfer byte size overflow");
+    }
+    return sizeof(PdDFlash2DraftHeader) + data_bytes;
+}
+
+size_t DFlash2DraftModel::ExportPdDraftState(
+    Context& ctx, State& state, void* dst, size_t capacity) {
+    if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0 || !dst) {
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const size_t required = EstimatePdDraftBytes(state);
+    if (required == 0 || capacity < required) {
+        return 0;
+    }
+    const int keep = std::min(state.prefix_len, state.kv_capacity);
+    const int start_pos = state.prefix_len - keep;
+
+    PdDFlash2DraftHeader hdr{};
+    std::memcpy(hdr.magic, kPdDFlash2Magic, sizeof(kPdDFlash2Magic));
+    hdr.version = kPdDFlash2Version;
+    hdr.prefix_len = state.prefix_len;
+    hdr.start_pos = start_pos;
+    hdr.count = keep;
+    hdr.num_layers = cfg_.num_hidden_layers;
+    hdr.num_kv_heads = cfg_.num_key_value_heads;
+    hdr.head_dim = cfg_.head_dim;
+    hdr.sliding_window = cfg_.sliding_window;
+    hdr.payload_bytes = static_cast<uint64_t>(required);
+
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    std::memcpy(out, &hdr, sizeof(hdr));
+    bf16* dataOut = reinterpret_cast<bf16*>(out + sizeof(hdr));
+
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(keep) * row_elems;
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(keep, cap - ring0);
+    const int second = keep - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& lk = state.layers[static_cast<size_t>(l)];
+        bf16* dst_k = dataOut + static_cast<size_t>(l) * layer_elems;
+        bf16* dst_v = dst_k + static_cast<size_t>(keep) * row_elems;
+        const bf16* src_k = lk.k.data_as<bf16>();
+        const bf16* src_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_d2h_async(dst_k, src_k + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_d2h_async(dst_v, src_v + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_d2h_async(dst_k + static_cast<size_t>(first) * row_elems, src_k,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_d2h_async(dst_v + static_cast<size_t>(first) * row_elems, src_v,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] export_dflash2 len=%d range=[%d,%d) mb=%.2f ms=%.2f",
+                  hdr.prefix_len, start_pos, hdr.prefix_len,
+                  static_cast<double>(required) / (1024.0 * 1024.0), ms);
+    return required;
+}
+
+bool DFlash2DraftModel::ImportPdDraftState(
+    Context& ctx, State& state, const void* src, size_t size, int expectedTargetLength) {
+    if (!loaded_ || state.gpu_suspended || state.layers.size() != layers_.size() ||
+        state.kv_capacity <= 0 || !src || size < sizeof(PdDFlash2DraftHeader)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    PdDFlash2DraftHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kPdDFlash2Magic, sizeof(kPdDFlash2Magic)) != 0 ||
+        hdr.version != kPdDFlash2Version) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: magic/version mismatch");
+        return false;
+    }
+    if (hdr.prefix_len != expectedTargetLength || hdr.prefix_len <= 0 ||
+        hdr.num_layers != cfg_.num_hidden_layers ||
+        hdr.num_kv_heads != cfg_.num_key_value_heads ||
+        hdr.head_dim != cfg_.head_dim ||
+        hdr.count < 0 || hdr.count > state.kv_capacity ||
+        hdr.start_pos < 0 || hdr.start_pos + hdr.count != hdr.prefix_len ||
+        hdr.payload_bytes < sizeof(PdDFlash2DraftHeader) || hdr.payload_bytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: geometry mismatch (len=%d expected=%d range=[%d,+%d) cap=%d)",
+                      hdr.prefix_len, expectedTargetLength, hdr.start_pos, hdr.count, state.kv_capacity);
+        return false;
+    }
+    if (hdr.count < hdr.prefix_len &&
+        !(cfg_.sliding_window > 0 && hdr.count >= cfg_.sliding_window)) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: incomplete prefix without sliding window (count=%d len=%d sw=%d)",
+                      hdr.count, hdr.prefix_len, cfg_.sliding_window);
+        return false;
+    }
+
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(hdr.count) * row_elems;
+    const size_t data_bytes = static_cast<size_t>(cfg_.num_hidden_layers) * layer_elems * sizeof(bf16);
+    if (sizeof(PdDFlash2DraftHeader) + data_bytes > hdr.payload_bytes ||
+        sizeof(PdDFlash2DraftHeader) + data_bytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: truncated payload");
+        return false;
+    }
+
+    const bf16* dataIn = reinterpret_cast<const bf16*>(static_cast<const uint8_t*>(src) + sizeof(PdDFlash2DraftHeader));
+    if (hdr.count > 0) {
+        const int cap = state.kv_capacity;
+        const int ring0 = hdr.start_pos % cap;
+        const int first = std::min(hdr.count, cap - ring0);
+        const int second = hdr.count - first;
+        sycl::event last_ev{};
+        bool have_ev = false;
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+            auto& lk = state.layers[static_cast<size_t>(l)];
+            const bf16* src_k = dataIn + static_cast<size_t>(l) * layer_elems;
+            const bf16* src_v = src_k + static_cast<size_t>(hdr.count) * row_elems;
+            bf16* dst_k = lk.k.data_as<bf16>();
+            bf16* dst_v = lk.v.data_as<bf16>();
+            last_ev = ctx.memcpy_h2d_async(dst_k + static_cast<size_t>(ring0) * row_elems, src_k,
+                                           static_cast<size_t>(first) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_h2d_async(dst_v + static_cast<size_t>(ring0) * row_elems, src_v,
+                                           static_cast<size_t>(first) * row_elems * sizeof(bf16));
+            have_ev = true;
+            if (second > 0) {
+                last_ev = ctx.memcpy_h2d_async(dst_k, src_k + static_cast<size_t>(first) * row_elems,
+                                               static_cast<size_t>(second) * row_elems * sizeof(bf16));
+                last_ev = ctx.memcpy_h2d_async(dst_v, src_v + static_cast<size_t>(first) * row_elems,
+                                               static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            }
+        }
+        if (have_ev) last_ev.wait_and_throw();
+    }
+
+    state.prefix_len = hdr.prefix_len;
+    state.snapshots.clear();
+    state.suspended_kv.clear();
+    state.suspended_start_pos = 0;
+    state.suspended_count = 0;
+    ++state.alloc_gen;
+    SaveSnapshot(ctx, state);
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] import_dflash2 len=%d range=[%d,%d) mb=%.2f ms=%.2f ok=1",
+                  hdr.prefix_len, hdr.start_pos, hdr.prefix_len,
+                  static_cast<double>(sizeof(PdDFlash2DraftHeader) + data_bytes) / (1024.0 * 1024.0), ms);
+    return true;
+}
 
 void DFlash2DraftModel::SaveSnapshot(Context& ctx, State& state) {
     if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||

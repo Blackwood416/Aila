@@ -774,7 +774,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 try {
                     self->RequireReady();
                     const size_t required = record->session->EstimateStateTransferBytes();
-                    constexpr size_t kDefaultPoolSlotBytes = 192ull << 20;
+                    constexpr size_t kDefaultPoolSlotBytes = 256ull << 20;
                     constexpr size_t kPoolGranularityBytes = 64ull << 20;
                     constexpr size_t kMaxPooledSlotBytes = 512ull << 20;
                     constexpr size_t kMaxPoolSlots = 4;

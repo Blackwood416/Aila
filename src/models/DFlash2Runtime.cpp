@@ -2491,6 +2491,23 @@ void DFlash2Runtime::ResumeState(Context& ctx, DFlash2DraftModel::State& state) 
     draft_.ResumeState(ctx_ ? *ctx_ : ctx, state);
 }
 
+size_t DFlash2Runtime::EstimatePdDraftBytes(const DFlash2DraftModel::State& state) const {
+    return draft_.EstimatePdDraftBytes(state);
+}
+
+size_t DFlash2Runtime::ExportPdDraftState(
+    Context& ctx, DFlash2DraftModel::State& state, void* dst, size_t capacity) {
+    SyncPendingL0();
+    return draft_.ExportPdDraftState(ctx_ ? *ctx_ : ctx, state, dst, capacity);
+}
+
+bool DFlash2Runtime::ImportPdDraftState(
+    Context& ctx, DFlash2DraftModel::State& state, const void* src, size_t size, int expectedTargetLength) {
+    SyncPendingL0();
+    for (auto& st : q4_stages_) st->sycl_queue_idle = false;
+    return draft_.ImportPdDraftState(ctx_ ? *ctx_ : ctx, state, src, size, expectedTargetLength);
+}
+
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
     SyncPendingL0();

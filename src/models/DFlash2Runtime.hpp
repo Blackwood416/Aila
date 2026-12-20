@@ -188,6 +188,9 @@ public:
     bool RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid);
     void SuspendState(Context& ctx, DFlash2DraftModel::State& state);
     void ResumeState(Context& ctx, DFlash2DraftModel::State& state);
+    size_t EstimatePdDraftBytes(const DFlash2DraftModel::State& state) const;
+    size_t ExportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, void* dst, size_t capacity);
+    bool ImportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, const void* src, size_t size, int expectedTargetLength);
 
     // --- Overlapped PP=2 Speculative Ping-Pong hooks (Qwen4Exp) ---
     void DraftQwen4ExpSpecPingPong(Qwen4ExpBnb4Backend& target,

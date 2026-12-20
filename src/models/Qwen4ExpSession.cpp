@@ -1399,8 +1399,28 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     return writer.Pos();
 }
 
+void Qwen4ExpBnb4Backend::PatchExportedStateHeader(
+    void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes) {
+    if (!dst || totalBytes < sizeof(PdTransferHeader)) {
+        throw std::invalid_argument("PD state header patch buffer is invalid");
+    }
+    PdTransferHeader hdr{};
+    std::memcpy(&hdr, dst, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kPdMagic, sizeof(kPdMagic)) != 0 || hdr.version != kPdVersion) {
+        throw std::runtime_error("PD state header patch: invalid magic or version");
+    }
+    hdr.flags |= extraFlags;
+    hdr.payload_bytes = static_cast<uint64_t>(totalBytes);
+    hdr.reserved[0] = draftBytes;
+    std::memcpy(dst, &hdr, sizeof(hdr));
+}
+
 void Qwen4ExpBnb4Backend::ImportSessionState(
-    Context& ctx, Session& session, const void* src, size_t size) {
+    Context& ctx, Session& session, const void* src, size_t size,
+    size_t* outBaseBytesConsumed, uint32_t* outHeaderFlags, uint64_t* outDraftBytes) {
+    if (outBaseBytesConsumed) *outBaseBytesConsumed = 0;
+    if (outHeaderFlags) *outHeaderFlags = 0;
+    if (outDraftBytes) *outDraftBytes = 0;
     ValidateSession(session);
     if (is_pipeline_stage()) {
         throw std::runtime_error("PD state import is not supported on pipeline-parallel sessions");
@@ -1421,6 +1441,8 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     if (std::memcmp(hdr.magic, kPdMagic, sizeof(kPdMagic)) != 0 || hdr.version != kPdVersion) {
         throw std::runtime_error("PD state import: invalid header magic or version");
     }
+    if (outHeaderFlags) *outHeaderFlags = hdr.flags;
+    if (outDraftBytes) *outDraftBytes = hdr.reserved[0];
     if (hdr.num_layers != static_cast<int32_t>(layers_.size()) ||
         hdr.full_kv_heads != 2 || hdr.full_head_dim != 256 || hdr.indexer_dim != 128 ||
         hdr.linear_value_heads != session.linear_value_heads_ ||
@@ -1454,6 +1476,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     const int valid_toks = hdr.current_length;
     if (valid_toks == 0) {
         Reset(session);
+        if (outBaseBytesConsumed) *outBaseBytesConsumed = reader.Pos();
         return;
     }
 
@@ -1749,6 +1772,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
         }
     }
 
+    if (outBaseBytesConsumed) *outBaseBytesConsumed = reader.Pos();
     ctx.synchronize();
     const double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();

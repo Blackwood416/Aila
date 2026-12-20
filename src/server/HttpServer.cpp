@@ -890,7 +890,14 @@ public:
                     if (workers[wi].activeSlots >= workers[wi].maxSessions) continue;
                     const auto& w = workers[wi];
                     const uint32_t cap = w.sessionCapacity;
-                    const bool needsEvict = (w.cachedSessions.size() + w.activeSlots >= cap);
+                    bool hasEmptyIdle = false;
+                    for (const auto& cs : w.cachedSessions) {
+                        if (!cs.locked && cs.tokens.empty() && cs.imageSpans.empty()) {
+                            hasEmptyIdle = true;
+                            break;
+                        }
+                    }
+                    const bool needsEvict = !hasEmptyIdle && (w.cachedSessions.size() + w.activeSlots >= cap);
                     bool hasUnlocked = false;
                     for (const auto& cs : w.cachedSessions) {
                         if (!cs.locked) { hasUnlocked = true; break; }
@@ -915,7 +922,21 @@ public:
 
                 auto& w = workers[chosenWorker];
                 if (options.reuseSessions && !w.cachedSessions.empty()) {
-                    if (forceEvict || w.cachedSessions.size() + w.activeSlots >= w.sessionCapacity) {
+                    // Prefer an empty prewarmed idle session before allocating a new one.
+                    // Such sessions hold zero prefix cache tokens, so reusing them avoids
+                    // both ~250 ms CreateSession allocation overhead and cache eviction.
+                    for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                        if (!w.cachedSessions[i].locked &&
+                            w.cachedSessions[i].tokens.empty() &&
+                            w.cachedSessions[i].imageSpans.empty()) {
+                            haveCachedCandidate = true;
+                            selectedSlot = i;
+                            bestLcp = 0;
+                            bestExact = true;
+                            break;
+                        }
+                    }
+                    if (!haveCachedCandidate && (forceEvict || w.cachedSessions.size() + w.activeSlots >= w.sessionCapacity)) {
                         for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
                             if (w.cachedSessions[i].locked) continue;
                             const size_t candLen = w.cachedSessions[i].tokens.size();
@@ -4943,6 +4964,36 @@ int RunHttpServer(const ServerOptions& options,
 
                             if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)
                                 throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
+                            if (options.IsPdMode() && options.reuseSessions) {
+                                const int prewarmDecode = std::max(0, aila::env::read_int("AILA_PD_PREWARM_DECODE_SESSIONS", 1));
+                                size_t prewarmCount = 0;
+                                if (pw.role == Service::WorkerRole::Decode) {
+                                    prewarmCount = std::min<size_t>(static_cast<size_t>(prewarmDecode), pw.sessionCapacity);
+                                } else if (pw.role == Service::WorkerRole::Prefill && prewarmDecode > 0 && pw.sessionCapacity > 0) {
+                                    prewarmCount = 1u;
+                                }
+                                if (prewarmCount > 0) {
+                                    const auto preT0 = Clock::now();
+                                    size_t created = 0;
+                                    try {
+                                        for (size_t si = 0; si < prewarmCount; ++si) {
+                                            auto preSess = wModel->CreateSession(30s);
+                                            Service::CachedSession idle{};
+                                            idle.session = std::move(preSess);
+                                            loadedWorkers[wi].cachedSessions.push_back(std::move(idle));
+                                            ++created;
+                                        }
+                                        const auto preMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - preT0).count();
+                                        DefaultServerLog().Info(pw.logSource,
+                                            "[PD] Pre-created " + std::to_string(created) + " idle session(s) in " +
+                                            std::to_string(preMs) + " ms");
+                                    } catch (const std::exception& preErr) {
+                                        DefaultServerLog().Warn(pw.logSource,
+                                            "[PD] Pre-create idle session stopped after " + std::to_string(created) +
+                                            "/" + std::to_string(prewarmCount) + ": " + preErr.what());
+                                    }
+                                }
+                            }
                             loadedWorkers[wi].model = std::move(wModel);
                         } catch (...) {
                             workerErrors[wi] = std::current_exception();
