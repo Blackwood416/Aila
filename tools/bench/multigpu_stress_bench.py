@@ -355,12 +355,12 @@ def main():
 
         # Phase 2: Multi-turn conversation + idle cache retention
         print(f"[{args.mode.upper()}] === Phase 2: Multi-turn + Idle {args.idle_sec}s ===", flush=True)
-        secret_code = f"ORBIT-{int(time.time()) % 10000:04d}"
+        secret_code = f"REL-{int(time.time()) % 10000:04d}"
         mt_p1 = make_filler_prompt(
             f"{tag}_MT",
             8192,
-            "Acknowledge reading the notes and state the secret code verbatim in one sentence.",
-            secret_fact=f"The secret verification code is {secret_code}.",
+            "Acknowledge reading the notes and state the project release tag verbatim in one sentence.",
+            secret_fact=f"The project release tag for {tag}_MT is {secret_code}.",
         )
         messages = [{"role": "user", "content": mt_p1}]
         r1 = chat_call(args.port, model_id, messages, max_tokens=96)
@@ -371,7 +371,7 @@ def main():
             print(f"  MT Sleeping {args.idle_sec}s to verify idle cache retention...", flush=True)
             time.sleep(args.idle_sec)
 
-        messages.append({"role": "user", "content": "Short follow-up: repeat ONLY the secret verification code from the notes above."})
+        messages.append({"role": "user", "content": "Short follow-up: repeat ONLY the project release tag from the first message above."})
         r2 = chat_call(args.port, model_id, messages, max_tokens=64)
         messages.append({"role": "assistant", "content": r2["full_reply"]})
         print(f"  MT Turn2 (short after idle): HTTP {r2['status']} wall={r2['wall_s']:.2f}s pt={r2['prompt_tokens']} cached={r2['cached_tokens']} code_ok={secret_code in r2['full_reply']} reply={r2['reply_preview']}", flush=True)
@@ -379,7 +379,7 @@ def main():
         med_followup = make_filler_prompt(
             f"{tag}_MT_T3",
             450,
-            "Repeat the secret verification code verbatim FIRST, then briefly summarize the follow-up note.",
+            "Repeat the project release tag from the very first message above verbatim FIRST, then briefly summarize this follow-up note.",
         )
         messages.append({"role": "user", "content": med_followup})
         r3 = chat_call(args.port, model_id, messages, max_tokens=192)
