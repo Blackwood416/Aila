@@ -90,6 +90,8 @@ def build_server_cmd(args, port, log_file):
     ]
     if args.ple_host_ram:
         cmd.append("--ple-host-ram")
+    else:
+        cmd.append("--no-ple-host-ram")
     if args.dflash2_model:
         cmd += ["--dflash2-model", os.path.abspath(args.dflash2_model)]
     if args.no_warmup:
@@ -163,9 +165,13 @@ def sample_telemetry(port):
                     "pd_routed_requests", "pd_bypassed_requests", "pd_fallback_requests",
                     "pd_last_transfer_bytes", "pd_last_transfer_us",
                     "prefix_cache_idle_sessions", "mtp_enabled", "mtp_accept_rate",
-                    "dflash2_enabled",
+                    "dflash2_enabled", "ple_host_ram", "vram_hit_rate",
                 )
             },
+            "max_history_disk_read_mbs": max(
+                (float(x) for x in ((tel.get("history") or {}).get("disk_read_mbs") or []) if x is not None),
+                default=0.0,
+            ),
         }
     except Exception:
         return None
@@ -180,6 +186,7 @@ class TelemetrySampler:
         self.samples = []
         self.peak_ram_mb = 0.0
         self.peak_vram_mb = 0.0
+        self.peak_disk_read_mbs = 0.0
         self.peak_gpu_vram_mb = {}
 
     def start(self):
@@ -198,6 +205,8 @@ class TelemetrySampler:
                     self.peak_ram_mb = max(self.peak_ram_mb, float(s["ram_used_mb"]))
                 if s.get("vram_used_mb") is not None:
                     self.peak_vram_mb = max(self.peak_vram_mb, float(s["vram_used_mb"]))
+                if s.get("max_history_disk_read_mbs") is not None:
+                    self.peak_disk_read_mbs = max(self.peak_disk_read_mbs, float(s["max_history_disk_read_mbs"]))
                 for idx, g in enumerate(s.get("gpus") or []):
                     v = g.get("vram_used_mb")
                     if v is not None:
@@ -205,6 +214,42 @@ class TelemetrySampler:
                             self.peak_gpu_vram_mb.get(str(idx), 0.0), float(v)
                         )
             self._stop.wait(self.interval)
+
+
+def fetch_recent_request_metrics(port, req_id):
+    if not req_id:
+        return {}
+    try:
+        st, tel = http_json(f"http://127.0.0.1:{port}/api/telemetry", timeout=5.0)
+        if st != 200:
+            return {}
+        for rec in tel.get("recent_requests") or []:
+            if rec.get("id") == req_id:
+                ttft_ms = rec.get("ttft_ms")
+                dur_ms = rec.get("duration_ms")
+                gen = rec.get("generated_tokens")
+                prefill_tps = rec.get("prefill_tok_per_s")
+                srv_decode_tps = rec.get("decode_tok_per_s")
+                decode_ms = None
+                net_decode_tps = None
+                if ttft_ms is not None and dur_ms is not None and float(dur_ms) > float(ttft_ms):
+                    decode_ms = float(dur_ms) - float(ttft_ms)
+                    if gen is not None and int(gen) >= 2 and decode_ms > 0.5:
+                        net_decode_tps = (int(gen) - 1) / (decode_ms / 1000.0)
+                return {
+                    "ttft_ms": round(float(ttft_ms), 1) if ttft_ms is not None else None,
+                    "duration_ms": int(dur_ms) if dur_ms is not None else None,
+                    "decode_ms": round(decode_ms, 1) if decode_ms is not None else None,
+                    "prefill_tok_per_s": round(float(prefill_tps), 1) if prefill_tps is not None else None,
+                    "decode_tok_per_s": round(float(srv_decode_tps), 2) if srv_decode_tps is not None else None,
+                    "decode_tok_per_s_net": round(float(net_decode_tps), 2) if net_decode_tps is not None else None,
+                    "vram_hit_rate": round(float(rec["vram_hit_rate"]), 4) if rec.get("vram_hit_rate") is not None else None,
+                    "worker_index": rec.get("worker_index"),
+                    "cached_prompt_tokens": rec.get("cached_prompt_tokens"),
+                }
+    except Exception:
+        pass
+    return {}
 
 
 def chat_call(port, model_id, messages, max_tokens=128, timeout=480.0):
@@ -217,16 +262,26 @@ def chat_call(port, model_id, messages, max_tokens=128, timeout=480.0):
     }
     st, resp = http_json(f"http://127.0.0.1:{port}/v1/chat/completions", body=body, timeout=timeout)
     dt = time.time() - t0
+    req_id = resp.get("id")
     usage = resp.get("usage") or {}
     msg = ((resp.get("choices") or [{}])[0].get("message") or {})
     content = (msg.get("content") or msg.get("reasoning_content") or "")
+    rm = fetch_recent_request_metrics(port, req_id)
     return {
+        "id": req_id,
         "status": st,
         "wall_s": round(dt, 3),
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
         "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         "end_to_end_tps": round((usage.get("completion_tokens") or 0) / max(dt, 1e-6), 2),
+        "ttft_ms": rm.get("ttft_ms"),
+        "decode_ms": rm.get("decode_ms"),
+        "prefill_tok_per_s": rm.get("prefill_tok_per_s"),
+        "decode_tok_per_s": rm.get("decode_tok_per_s"),
+        "decode_tok_per_s_net": rm.get("decode_tok_per_s_net"),
+        "vram_hit_rate": rm.get("vram_hit_rate"),
+        "worker_index": rm.get("worker_index"),
         "reply_preview": content.replace("\n", " ")[:180],
         "full_reply": content,
     }
@@ -240,6 +295,7 @@ def extract_log_stats(srv_log):
         "finished_lines": [],
         "warn_or_error_lines": [],
         "memory_lines": [],
+        "ple_lines": [],
     }
     if not Path(srv_log).exists():
         return stats
@@ -254,6 +310,8 @@ def extract_log_stats(srv_log):
             stats["finished_lines"].append(line)
         elif "Memory Admission" in line or "DXGI VRAM" in line:
             stats["memory_lines"].append(line)
+        elif "Qwen4ExpPle" in line or "Offloaded 128 N-gram" in line:
+            stats["ple_lines"].append(line)
         if (any(k in line for k in ("[ERROR]", "[WARNING]", "OutOfMemory", "OOM", "Falling back", "mismatch", "rejected"))
                 or ("fallback" in line and "expert_mmap_fallback=0" not in line)):
             stats["warn_or_error_lines"].append(line)
@@ -277,6 +335,7 @@ def main():
     parser.add_argument("--no-ple-host-ram", dest="ple_host_ram", action="store_false")
     parser.add_argument("--no-warmup", action="store_true")
     parser.add_argument("--levels", default="2048,8192,16384,32768,65536")
+    parser.add_argument("--ladder-max-tokens", type=int, default=128)
     parser.add_argument("--idle-sec", type=int, default=65)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--port", type=int, default=18190)
@@ -298,6 +357,8 @@ def main():
         "concurrency": args.concurrency,
         "mtp": args.mtp,
         "dflash2_model": args.dflash2_model or None,
+        "ple_host_ram": args.ple_host_ram,
+        "ladder_max_tokens": args.ladder_max_tokens,
         "ladder": [],
         "idle_cache_test": {},
         "concurrent_burst": [],
@@ -319,7 +380,9 @@ def main():
         model_id = health.get("model") or "qwen4"
         report["startup_s"] = round(time.time() - t_start, 2)
         report["model_id"] = model_id
-        print(f"[{args.mode.upper()}] READY in {report['startup_s']}s | model={model_id} | status={health.get('status')}", flush=True)
+        tel_ready = sample_telemetry(args.port)
+        report["engine_ple_host_ram"] = ((tel_ready or {}).get("engine") or {}).get("ple_host_ram")
+        print(f"[{args.mode.upper()}] READY in {report['startup_s']}s | model={model_id} | status={health.get('status')} | ple_host_ram={report['engine_ple_host_ram']}", flush=True)
         sampler.start()
 
         # Phase 1: Long-context cold prefill/decode ladder
@@ -330,16 +393,24 @@ def main():
                 lvl,
                 f"In one short sentence, name the context length target ({lvl}) and explain what a cache hit is.",
             )
-            res = chat_call(args.port, model_id, [{"role": "user", "content": prompt}], max_tokens=128)
+            res = chat_call(args.port, model_id, [{"role": "user", "content": prompt}], max_tokens=args.ladder_max_tokens)
             tel_now = sample_telemetry(args.port)
             entry = {
+                "id": res["id"],
                 "target_tokens": lvl,
                 "status": res["status"],
                 "wall_s": res["wall_s"],
+                "ttft_ms": res["ttft_ms"],
+                "decode_ms": res["decode_ms"],
                 "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
                 "cached_tokens": res["cached_tokens"],
+                "prefill_tok_per_s": res["prefill_tok_per_s"],
+                "decode_tok_per_s": res["decode_tok_per_s"],
+                "decode_tok_per_s_net": res["decode_tok_per_s_net"],
                 "end_to_end_tps": res["end_to_end_tps"],
+                "vram_hit_rate": res["vram_hit_rate"],
+                "worker_index": res["worker_index"],
                 "reply_preview": res["reply_preview"],
                 "ram_used_mb": (tel_now or {}).get("ram_used_mb"),
                 "vram_used_mb": (tel_now or {}).get("vram_used_mb"),
@@ -348,8 +419,9 @@ def main():
             report["ladder"].append(entry)
             print(
                 f"  LADDER {lvl:6d}: HTTP {res['status']} wall={res['wall_s']:6.2f}s "
-                f"pt={res['prompt_tokens']} ct={res['completion_tokens']} cached={res['cached_tokens']} "
-                f"e2e_tps={res['end_to_end_tps']:5.2f} vram={entry['vram_used_mb']}MB ram={entry['ram_used_mb']}MB",
+                f"ttft={res['ttft_ms']}ms pt={res['prompt_tokens']} ct={res['completion_tokens']} "
+                f"pp={res['prefill_tok_per_s']}t/s tg={res['decode_tok_per_s']}t/s(net={res['decode_tok_per_s_net']}) "
+                f"hit={res['vram_hit_rate']} vram={entry['vram_used_mb']}MB ram={entry['ram_used_mb']}MB",
                 flush=True,
             )
 
@@ -424,12 +496,20 @@ def main():
             jname, msgs, mt, expected_tag = job
             res = chat_call(args.port, model_id, msgs, max_tokens=mt, timeout=480.0)
             return {
+                "id": res["id"],
                 "job": jname,
                 "status": res["status"],
                 "wall_s": res["wall_s"],
+                "ttft_ms": res["ttft_ms"],
+                "decode_ms": res["decode_ms"],
                 "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
                 "cached_tokens": res["cached_tokens"],
+                "prefill_tok_per_s": res["prefill_tok_per_s"],
+                "decode_tok_per_s": res["decode_tok_per_s"],
+                "decode_tok_per_s_net": res["decode_tok_per_s_net"],
+                "vram_hit_rate": res["vram_hit_rate"],
+                "worker_index": res["worker_index"],
                 "tag_ok": (expected_tag in res["full_reply"]) if expected_tag else True,
                 "reply_preview": res["reply_preview"],
             }
@@ -441,7 +521,8 @@ def main():
                 report["concurrent_burst"].append(jr)
                 print(
                     f"  BURST {jr['job']:10s}: HTTP {jr['status']} wall={jr['wall_s']:6.2f}s "
-                    f"pt={jr['prompt_tokens']} ct={jr['completion_tokens']} cached={jr['cached_tokens']} tag_ok={jr['tag_ok']}",
+                    f"ttft={jr['ttft_ms']}ms pp={jr['prefill_tok_per_s']}t/s tg={jr['decode_tok_per_s']}t/s(net={jr['decode_tok_per_s_net']}) "
+                    f"pt={jr['prompt_tokens']} ct={jr['completion_tokens']} cached={jr['cached_tokens']} w={jr['worker_index']} tag_ok={jr['tag_ok']}",
                     flush=True,
                 )
 
@@ -468,6 +549,7 @@ def main():
             "peak_ram_mb": round(sampler.peak_ram_mb, 1),
             "peak_vram_mb": round(sampler.peak_vram_mb, 1),
             "peak_gpu_vram_mb": {k: round(v, 1) for k, v in sampler.peak_gpu_vram_mb.items()},
+            "peak_disk_read_mbs": round(sampler.peak_disk_read_mbs, 1),
             "samples": len(sampler.samples),
         }
         if proc and proc.poll() is None:
@@ -485,6 +567,7 @@ def main():
             "pd_sample": log_stats["pd_lines"][-10:],
             "pd_transfer_sample": log_stats["pd_transfer_lines"][-12:],
             "memory_lines": log_stats["memory_lines"],
+            "ple_lines": log_stats["ple_lines"],
             "warn_or_error_count": len(log_stats["warn_or_error_lines"]),
             "warn_or_error_sample": log_stats["warn_or_error_lines"][-20:],
             "finished_tail": log_stats["finished_lines"][-15:],
@@ -506,7 +589,7 @@ def main():
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"\n[{args.mode.upper()}] SUMMARY: passed={report['passed']} ladder_ok={all_ladder_ok} mt_ok={mt_ok} burst_ok={burst_ok} post_ok={post_ok}")
-    print(f"  PEAK: ram={report['peak_resources']['peak_ram_mb']}MB vram={report['peak_resources']['peak_vram_mb']}MB gpus={report['peak_resources']['peak_gpu_vram_mb']}")
+    print(f"  PEAK: ram={report['peak_resources']['peak_ram_mb']}MB vram={report['peak_resources']['peak_vram_mb']}MB disk_r={report['peak_resources']['peak_disk_read_mbs']}MB/s gpus={report['peak_resources']['peak_gpu_vram_mb']}")
     print(f"  WARNINGS/ERRORS: {report['log_summary']['warn_or_error_count']}")
     for line in report["log_summary"]["pd_sample"][-6:]:
         print("   ", line)
