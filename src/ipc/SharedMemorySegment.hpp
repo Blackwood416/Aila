@@ -22,7 +22,9 @@ public:
     static bool IsValidKey(std::string_view key) noexcept;
     static SharedMemorySegment Create(std::string key, size_t byteSize);
     static SharedMemorySegment OpenReadOnly(std::string key, size_t byteSize);
+    static SharedMemorySegment OpenReadOnlyFull(std::string key, size_t minByteSize);
 
+    void PrefaultPages() noexcept;
     void Unmap() noexcept;
     void Close() noexcept;
 

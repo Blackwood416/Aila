@@ -1439,6 +1439,18 @@ void TestStateTransferExtension() {
     Expect(std::memcmp(readerSeg.Data(), payload, sizeof(payload)) == 0, "SharedMemorySegment content mismatch");
     readerSeg.Close();
     writerSeg.Close();
+
+    // PrefaultPages + OpenReadOnlyFull (reusable SHM pool semantics)
+    const std::string poolKey = "aila_pd_pool_unit_seg";
+    auto poolWriter = aila::ipc::SharedMemorySegment::Create(poolKey, 65536);
+    poolWriter.PrefaultPages();
+    std::memcpy(poolWriter.Data(), payload, sizeof(payload));
+    auto poolReader = aila::ipc::SharedMemorySegment::OpenReadOnlyFull(poolKey, 256);
+    Expect(poolReader.Size() >= 65536, "OpenReadOnlyFull must expose full backing size");
+    Expect(std::memcmp(poolReader.Data(), payload, sizeof(payload)) == 0,
+           "OpenReadOnlyFull content mismatch");
+    poolReader.Close();
+    poolWriter.Close();
 }
 
 int main() {

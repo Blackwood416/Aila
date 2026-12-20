@@ -721,7 +721,7 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                             response.stateTransfer.session.modelId == item->command.modelId &&
                             response.stateTransfer.session.capacity == item->command.maxSequenceLength &&
                             response.stateTransfer.session.cacheBytes == item->command.maxSessionCacheBytes &&
-                            response.stateTransfer.transferKey == item->command.transferKey &&
+                            (response.stateTransfer.transferKey == item->command.transferKey || response.stateTransfer.transferKey.rfind("aila_pd_pool_", 0) == 0) &&
                             response.stateTransfer.transferBytes > 0,
                             "State export response identity or transfer metadata mismatch");
                 }

@@ -850,6 +850,7 @@ private:
     Qwen4ExpPle ple_;
     PleTicket ple_ticket_;
     PleTicket ple_next_ticket_;
+    Tensor pd_pinned_staging_;
     aila::Qwen4ExpExpertExecutor expert_executor_;
     aila::Qwen4ExpHostArena host_arena_;
     aila::Qwen4ExpAdaptiveCache adaptive_cache_;

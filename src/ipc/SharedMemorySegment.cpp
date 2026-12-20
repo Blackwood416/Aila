@@ -268,4 +268,79 @@ SharedMemorySegment SharedMemorySegment::OpenReadOnly(std::string key, size_t by
     return seg;
 }
 
+void SharedMemorySegment::PrefaultPages() noexcept {
+    if (!owner_ || !data_ || size_ == 0) return;
+    volatile uint8_t* ptr = static_cast<volatile uint8_t*>(data_);
+    constexpr size_t kPageBytes = 4096u;
+    for (size_t off = 0; off < size_; off += kPageBytes) {
+        ptr[off] = 0;
+    }
+    ptr[size_ - 1] = 0;
+}
+
+SharedMemorySegment SharedMemorySegment::OpenReadOnlyFull(std::string key, size_t minByteSize) {
+    if (!IsValidKey(key)) {
+        throw std::invalid_argument("Invalid shared memory key: " + key);
+    }
+    if (minByteSize == 0) {
+        throw std::invalid_argument("Shared memory minByteSize must be positive");
+    }
+
+    SharedMemorySegment seg;
+    seg.key_ = std::move(key);
+    seg.owner_ = false;
+
+#ifdef _WIN32
+    const std::wstring wname = Win32MappingName(seg.key_);
+    HANDLE h = ::OpenFileMappingW(FILE_MAP_READ, FALSE, wname.c_str());
+    if (!h) {
+        throw std::runtime_error(FormatWin32Error("OpenFileMappingW", seg.key_, ::GetLastError()));
+    }
+    seg.handle_ = h;
+    seg.valid_ = true;
+    void* ptr = ::MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    if (!ptr) {
+        const DWORD mapErr = ::GetLastError();
+        seg.Close();
+        throw std::runtime_error(FormatWin32Error("MapViewOfFile", seg.key_, mapErr));
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < minByteSize) {
+        ::UnmapViewOfFile(ptr);
+        seg.Close();
+        throw std::runtime_error("SharedMemorySegment::OpenReadOnlyFull: mapped region smaller than minByteSize");
+    }
+    seg.data_ = ptr;
+    seg.size_ = mbi.RegionSize;
+#else
+    const std::string posixName = PosixShmName(seg.key_);
+    int fd = ::shm_open(posixName.c_str(), O_RDONLY, 0);
+    if (fd < 0) {
+        throw std::runtime_error(FormatErrnoError("shm_open", seg.key_, errno));
+    }
+    seg.fd_ = fd;
+    seg.valid_ = true;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("fstat", seg.key_, err));
+    }
+    if (st.st_size < 0 || static_cast<size_t>(st.st_size) < minByteSize) {
+        seg.Close();
+        throw std::runtime_error("SharedMemorySegment::OpenReadOnlyFull: segment smaller than minByteSize");
+    }
+    const size_t fullSize = static_cast<size_t>(st.st_size);
+    void* ptr = ::mmap(nullptr, fullSize, PROT_READ, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        const int err = errno;
+        seg.Close();
+        throw std::runtime_error(FormatErrnoError("mmap", seg.key_, err));
+    }
+    seg.data_ = ptr;
+    seg.size_ = fullSize;
+#endif
+    return seg;
+}
+
 } // namespace aila::ipc
