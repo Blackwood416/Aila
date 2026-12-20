@@ -19,6 +19,7 @@ Language tags (`EN` / `ZH` / `EN+ZH`) indicate the primary language of each docu
 | Document | Lang | Summary |
 | :--- | :---: | :--- |
 | [inference-server.md](inference-server.md) | ZH | `AilaServer` HTTP/SSE endpoints, WebUI, TUI, auth/CORS, prefix cache, and socket tests |
+| [multi-gpu.md](multi-gpu.md) | Multi-GPU serving guide: PP (`--pp-devices`), DP (`--dp-devices`), and PD disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) on dual Intel Arc A770 |
 | [C_API.md](C_API.md) | EN | Stable C ABI (`AilaShared.dll`, `aila_api.h`), Windows runtime isolation, and bindings |
 | [async-c-api.md](async-c-api.md) | ZH | Asynchronous token-streaming C ABI (`AilaInference.dll`, `aila_inference.h`) |
 | [legacy-text-adapter.md](legacy-text-adapter.md) | ZH | Legacy text C ABI compatibility adapter over shared sessions |

@@ -312,4 +312,43 @@ private:
     bool stopping = false;
 };
 
+
+struct PpTopologyInfo {
+    std::vector<std::string> devices;
+    std::string stageLayers;
+    bool Enabled() const noexcept { return devices.size() >= 2; }
+};
+
+template <typename MapT>
+inline PpTopologyInfo ReadPpTopologyEnv(const MapT& envMap) {
+    PpTopologyInfo info;
+    std::optional<std::string> devs;
+    auto it = envMap.find("AILA_PP_DEVICES");
+    if (it != envMap.end() && !it->second.empty()) {
+        devs = it->second;
+    } else {
+        devs = ReadProcessEnvUtf8("AILA_PP_DEVICES");
+    }
+    if (devs && !devs->empty()) {
+        size_t start = 0;
+        while (start <= devs->size()) {
+            const size_t comma = devs->find(',', start);
+            const size_t end = (comma == std::string::npos) ? devs->size() : comma;
+            std::string_view part(devs->data() + start, end - start);
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) part.remove_prefix(1);
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.remove_suffix(1);
+            if (!part.empty()) info.devices.emplace_back(part);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
+    auto itLayers = envMap.find("AILA_PP_SPLIT");
+    if (itLayers != envMap.end() && !itLayers->second.empty()) {
+        info.stageLayers = itLayers->second;
+    } else if (auto procLayers = ReadProcessEnvUtf8("AILA_PP_SPLIT"); procLayers && !procLayers->empty()) {
+        info.stageLayers = *procLayers;
+    }
+    return info;
+}
+
 } // namespace aila::server::detail

@@ -24,6 +24,7 @@
 - **🌐 Unified Console WebUI 与黑白双极 TUI 监控（`AilaServer`）** — 跨平台隔离式 C++17 Drogon 服务（Windows 命名管道 / Linux POSIX 管道），支持 `/v1/chat/completions`（SSE 流式、思考预算、跨轮短 `tool_call_id` 复用、LCP 前缀复用与取消保留 N-1 快照、最高 **16 张** 视觉图片、连续批处理）、`/v1/audio/*` 与 `/v1/vision/detections`。内置改版 **Unified Console WebUI**（Chat 支持 `>10K` 增量尾部 Markdown 渲染与剔除 TTFT 的纯 Decode `tok/s`，Monitor 集成 `GET /api/telemetry` 1 Hz 遥测与 MoE 蜂窝驻留热力图，以及 Media Lab、Config、Logs）与交互式 **Obsidian Monochrome TUI**（`--tui` / `AilaServer top`，支持 `--tui-seam block|smooth|tri`）。
 - **🐧 原生 Linux Intel Arc 支持** — 支持 Linux x64 下运行 `Qwen4Exp`（`262K` INT8 KV、DFlash 2）与原生 `AilaServer` / `AilaWorker`，并提供 `process_madvise` 批量 PLE 页预取（`AILA_Q4E_PLE_PREFETCH=1`）。
 - **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
+- **🖥️ 多卡并行推理（`PP` / `DP` / `PD` 分离）** — `AilaServer` 提供三种无需 P2P 的双卡 Intel Arc A770 部署模式：流水线并行（`--pp-devices`）用于单流提速与 512K 显存池化、数据并行（`--dp-devices`）扩展并发吞吐、PD 分离（`--pd-prefill-devices` / `--pd-decode-devices`）经命名共享内存隔离长 prefill 与实时流式 decode 尾延迟 — 详见 [docs/multi-gpu.md](docs/multi-gpu.md)。
 - **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/C_API.md](docs/C_API.md)。
 
 ---
@@ -192,6 +193,21 @@ Aila-v0.4.1-win64/
 - `--ple-host-ram` / `--no-ple-host-ram`：将 128 个 PLE N-gram 分片（35B 约 `11.9 GiB`）拷入匿名主机内存（需保留至少 `4 GiB` 物理内存余量），消除 SSD 缺页抖动并自动解除 PLE SafeTensors 映射。
 - `--cpu-threads N`（`1..18`，默认 `clamp(cores/2, 1, 8)`）：限制冷专家 CPU 线程池占用。
 - `--tui`、`--tui-compact`、`--tui-plain`、`--tui-seam block|smooth|tri`、`--tui-refresh-ms N`、`top [URL]`、`--attach URL`：内置交互式黑白终端监控（`AilaServer --model ... --tui` 或 `AilaServer top http://127.0.0.1:8080`；按 `s` 可在 `block` `▟` 与 Powerline `smooth` `` 斜切拼缝间实时切换）。
+
+### 多卡并行推理（`PP` / `DP` / `PD` 分离）
+
+无需 P2P 直连即可在双卡 Intel Arc A770 上启动 `AilaServer`（完整参数与实测选型见 [docs/multi-gpu.md](docs/multi-gpu.md)）：
+
+```powershell
+# PP 流水线并行（单流高速 / 512K 显存池化，Qwen4Exp）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
+
+# DP 数据并行（扩展均衡多并发吞吐）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
+
+# PD 分离（长 prefill 突发 + 低尾延迟流式 decode 隔离）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
+```
 
 ---
 

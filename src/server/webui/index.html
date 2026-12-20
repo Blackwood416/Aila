@@ -282,6 +282,7 @@
                       <span id="mon-model-backend" class="badge mono">--</span>
                       <span id="mon-model-kv" class="badge mono">--</span>
                       <span id="mon-model-addr" class="badge mono">--</span>
+                      <span id="mon-model-topology" class="badge mono hidden">--</span>
                     </div>
                     <div class="mon-header-right">
                       <span id="mon-uptime" class="muted mono">--</span>
@@ -393,6 +394,14 @@
                     </div>
                     </div>
                   </section>
+                  <div class="mon-card mon-workers-card hidden" id="mon-workers-card">
+                    <div class="mon-card-head">
+                      <h3 data-i18n="monWorkersTitle">Multi-GPU topology</h3>
+                      <span id="mon-workers-summary" class="badge mono">--</span>
+                    </div>
+                    <div id="mon-pd-stats" class="mon-pd-stats hidden"></div>
+                    <div id="mon-workers-grid" class="mon-workers-grid"></div>
+                  </div>
                   <div class="mon-card mon-slots-card">
                     <div class="mon-card-head">
                       <h3 data-i18n="monSlotsTitle">Slots</h3>

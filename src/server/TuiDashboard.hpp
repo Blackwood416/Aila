@@ -32,8 +32,24 @@ enum class TuiSeamMode {
     Triangle = 2,  // U+25E2 / U+25E4 geometric triangle (kitty)
 };
 
+struct TuiWorkerInfo {
+    uint32_t index = 0;
+    std::string role = "unified"; // "unified" | "prefill" | "decode"
+    std::string deviceSelector;
+    std::string status = "unknown";
+    uint64_t activeRequests = 0;
+    uint32_t maxSessions = 0;
+    uint64_t cachedSessions = 0;
+    uint64_t prefixHits = 0;
+    uint64_t totalServed = 0;
+    uint64_t totalFailed = 0;
+    double liveDecodeTokPerS = 0.0;
+    uint64_t usmDeviceBytes = 0;
+};
+
 struct TuiSlotInfo {
     uint32_t slot = 0;
+    int32_t workerIndex = -1;
     std::string state = "idle";
     std::string requestId;
     std::string mode = "idle";
@@ -109,6 +125,21 @@ struct TuiSnapshot {
     std::string kvType = "auto";
     uint32_t contextTokens = 0;
     uint32_t maxSessions = 0;
+    uint32_t dpSize = 1;
+    bool ppMode = false;
+    uint32_t ppStages = 0;
+    std::vector<std::string> ppDevices;
+    std::string ppStageLayers;
+    bool pdMode = false;
+    uint32_t prefillWorkers = 0;
+    uint32_t decodeWorkers = 0;
+    uint32_t healthyPrefillWorkers = 0;
+    uint32_t healthyDecodeWorkers = 0;
+    uint64_t pdRoutedRequests = 0;
+    uint64_t pdBypassedRequests = 0;
+    uint64_t pdFallbackRequests = 0;
+    uint64_t pdLastTransferBytes = 0;
+    double pdLastTransferMs = 0.0;
     uint32_t maxDecodeBatchSize = 1;
     uint32_t prefillChunkSize = 512;
     std::string host = "127.0.0.1";
@@ -192,6 +223,7 @@ struct TuiSnapshot {
     std::vector<double> histCpuPct;
     std::vector<double> histRamUsedGb;
 
+    std::vector<TuiWorkerInfo> workers;
     std::vector<TuiSlotInfo> slots;
     std::vector<TuiRequestRecord> recentRequests;
     std::vector<TuiLogEntry> logs;

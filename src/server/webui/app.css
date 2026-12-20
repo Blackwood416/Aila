@@ -2384,3 +2384,82 @@ html, body {
   .modal-header .modal-actions { gap: 5px; }
   .modal-actions .btn { white-space: normal; }
 }
+
+/* Multi-GPU topology panel (PP / DP / PD) */
+.mon-workers-card { display: flex; flex-direction: column; gap: 10px; }
+.mon-pd-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 11.5px;
+}
+.mon-pd-stat { display: inline-flex; align-items: baseline; gap: 5px; }
+.mon-pd-stat strong.is-warn { color: var(--sem-warn); }
+.mon-workers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.mon-worker-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  min-width: 0;
+}
+.mon-worker-tile.is-degraded { border-color: var(--attention-edge); }
+.mon-worker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mon-worker-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mon-worker-status {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+.mon-worker-dev {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mon-worker-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.mon-worker-metrics strong { color: var(--text); font-weight: 600; }
+.mon-role-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--surface);
+  color: var(--text);
+}
+.mon-role-pill.is-prefill { background: var(--sem-info-soft); color: var(--sem-info); }
+.mon-role-pill.is-decode { background: var(--sem-ok-soft); color: var(--sem-ok); }
+.mon-role-pill.is-stage { background: var(--accent-soft); color: var(--text); }
+.mon-role-pill.is-unified { background: var(--surface); color: var(--text-muted); border-color: var(--border); }

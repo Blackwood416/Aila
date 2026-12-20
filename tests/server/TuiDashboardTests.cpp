@@ -497,6 +497,127 @@ void TestHttpWireProtocolEdgeCases() {
     closeFd(listenFd);
 }
 
+void TestMultiGpuTelemetryAndRendering() {
+    auto makeBase = []() {
+        Json::Value root(Json::objectValue);
+        root["timestamp_ms"] = Json::Int64(1765280001000LL);
+        root["uptime_s"] = Json::Int64(120);
+        root["model"]["id"] = "Qwen4-35B-A3B-BNB-NF4";
+        root["model"]["backend"] = "qwen4exp_nf4";
+        root["model"]["kv_type"] = "int8";
+        root["model"]["context_tokens"] = 262144;
+        root["model"]["max_sessions"] = 4;
+        root["model"]["host"] = "127.0.0.1";
+        root["model"]["port"] = 8080;
+        root["state"]["model_state"] = "generating";
+        root["state"]["active_requests"] = 1;
+        root["speed"]["decode_tok_per_s"] = 52.5;
+        root["hardware"]["gpu_name"] = "Intel(R) Arc(TM) A770 Graphics";
+        root["hardware"]["vram_used_bytes"] = Json::UInt64(14ULL * 1024ULL * 1024ULL * 1024ULL);
+        root["hardware"]["vram_total_bytes"] = Json::UInt64(16ULL * 1024ULL * 1024ULL * 1024ULL);
+        Json::Value slot(Json::objectValue);
+        slot["slot"] = 1;
+        slot["worker_index"] = 1;
+        slot["state"] = "generating";
+        slot["context_used"] = 4096;
+        slot["context_capacity"] = 262144;
+        root["slots"].append(slot);
+        return root;
+    };
+
+    TuiViewState state;
+    // Single GPU: no MULTI-GPU TOPOLOGY section
+    {
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(makeBase(), snap));
+        const std::string plain = StripAnsi(RenderTuiFrame(snap, state, 120, 36));
+        assert(plain.find("MULTI-GPU TOPOLOGY") == std::string::npos);
+        CheckFrameExactGeometry(snap, state, 120, 36);
+    }
+
+    // PP mode
+    {
+        Json::Value root = makeBase();
+        root["model"]["pp_mode"] = true;
+        root["model"]["pp_stages"] = 2;
+        root["model"]["pp_devices"].append("0");
+        root["model"]["pp_devices"].append("1");
+        root["model"]["pp_stage_layers"] = "20,20";
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(root, snap));
+        assert(snap.ppMode && snap.ppStages == 2 && snap.ppDevices.size() == 2);
+        const std::string plain = StripAnsi(RenderTuiFrame(snap, state, 120, 36));
+        assert(plain.find("PP x2") != std::string::npos);
+        assert(plain.find("MULTI-GPU TOPOLOGY") != std::string::npos);
+        CheckFrameExactGeometry(snap, state, 120, 36);
+        CheckFrameExactGeometry(snap, state, 160, 44);
+        CheckFrameExactGeometry(snap, state, 90, 28);
+    }
+
+    // DP mode
+    {
+        Json::Value root = makeBase();
+        root["model"]["dp_size"] = 2;
+        for (int i = 0; i < 2; ++i) {
+            Json::Value w(Json::objectValue);
+            w["index"] = i;
+            w["role"] = "unified";
+            w["device_selector"] = "level_zero:" + std::to_string(i);
+            w["status"] = "ready";
+            w["active_requests"] = i;
+            w["max_sessions"] = 2;
+            w["usm_device_bytes"] = Json::UInt64(13ULL * 1024ULL * 1024ULL * 1024ULL);
+            root["workers"].append(w);
+        }
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(root, snap));
+        assert(snap.dpSize == 2 && snap.workers.size() == 2);
+        const std::string plain = StripAnsi(RenderTuiFrame(snap, state, 120, 36));
+        assert(plain.find("DP x2") != std::string::npos);
+        assert(plain.find("MULTI-GPU TOPOLOGY") != std::string::npos);
+        CheckFrameExactGeometry(snap, state, 120, 36);
+        state.plainMode = true;
+        CheckFrameExactGeometry(snap, state, 120, 36);
+        state.plainMode = false;
+    }
+
+    // PD mode
+    {
+        Json::Value root = makeBase();
+        root["model"]["dp_size"] = 2;
+        root["model"]["pd_mode"] = true;
+        root["model"]["prefill_workers"] = 1;
+        root["model"]["decode_workers"] = 1;
+        root["model"]["healthy_prefill_workers"] = 1;
+        root["model"]["healthy_decode_workers"] = 1;
+        root["model"]["pd_routed_requests"] = 5;
+        root["model"]["pd_bypassed_requests"] = 2;
+        root["model"]["pd_fallback_requests"] = 0;
+        root["model"]["pd_last_transfer_bytes"] = Json::UInt64(154ULL * 1024ULL * 1024ULL);
+        root["model"]["pd_last_transfer_ms"] = 100.5;
+        Json::Value w0(Json::objectValue);
+        w0["index"] = 0; w0["role"] = "prefill"; w0["device_selector"] = "level_zero:0";
+        w0["status"] = "ready"; w0["active_requests"] = 0; w0["max_sessions"] = 1;
+        Json::Value w1(Json::objectValue);
+        w1["index"] = 1; w1["role"] = "decode"; w1["device_selector"] = "level_zero:1";
+        w1["status"] = "ready"; w1["active_requests"] = 1; w1["max_sessions"] = 4;
+        w1["live_decode_tok_per_s"] = 52.5;
+        root["workers"].append(w0);
+        root["workers"].append(w1);
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(root, snap));
+        assert(snap.pdMode && snap.pdRoutedRequests == 5 && snap.slots[0].workerIndex == 1);
+        const std::string plain = StripAnsi(RenderTuiFrame(snap, state, 120, 38));
+        assert(plain.find("PD 1P1D") != std::string::npos);
+        assert(plain.find("PREFILL") != std::string::npos);
+        assert(plain.find("DECODE") != std::string::npos);
+        assert(plain.find("MULTI-GPU TOPOLOGY") != std::string::npos);
+        CheckFrameExactGeometry(snap, state, 120, 38);
+        CheckFrameExactGeometry(snap, state, 160, 44);
+        CheckFrameExactGeometry(snap, state, 90, 28);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -507,6 +628,7 @@ int main() {
     TestUrlParsingAndAttachHelpers();
     TestLiveLoopbackHttpPoller();
     TestHttpWireProtocolEdgeCases();
+    TestMultiGpuTelemetryAndRendering();
     std::cout << "AilaTuiDashboardTests: ALL PASS\n";
     return 0;
 }

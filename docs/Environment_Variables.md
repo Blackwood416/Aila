@@ -512,3 +512,25 @@ an inherited path. See [execution-tracing.md](execution-tracing.md).
 | `AILA_NO_MROPE` | bool | `false` | Disable multimodal rotary position IDs for embedded media inputs. Debug/compatibility use only |
 | `AILA_YOLO_DUMP_DIR` | directory path | empty | Directory to dump YOLO detector debug visualizations and intermediate predictions |
 
+---
+
+## Multi-GPU (PP / DP / PD)
+
+See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_PP_DEVICES` | string | unset | Comma-separated GPU indices for pipeline parallelism on `Qwen4Exp` (e.g. `0,1`); CLI equivalent `--pp-devices`. |
+| `AILA_PP_SPLIT` | string | auto (even) | Comma-separated per-stage layer counts for PP (e.g. `20,20`); CLI equivalent `--pp-split`. |
+| `AILA_PP_PREFILL_MICRO_CHUNK` | int | `-1` (auto) | Prefill micro-chunk size for PP double-buffered pipelining (`0` disables); CLI equivalent `--pp-prefill-micro-chunk`. |
+| `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |
+| `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
+| `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
+| `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
+| `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
+| `AILA_DP_PARALLEL_LOAD` | bool | `0` | Set to `1` to launch/load DP workers in parallel instead of sequentially. |
+| `AILA_PD_PREFILL_DEVICES` | string | unset | Prefill-worker GPU list for PD disaggregation (must pair with `AILA_PD_DECODE_DEVICES`); CLI equivalent `--pd-prefill-devices`. |
+| `AILA_PD_DECODE_DEVICES` | string | unset | Decode-worker GPU list for PD disaggregation (must pair with `AILA_PD_PREFILL_DEVICES`); CLI equivalent `--pd-decode-devices`. |
+| `AILA_PD_MIN_PREFILL_TOKENS` | int | `256` | Smart hybrid routing threshold for PD: uncached prompt tokens `< N` stay on D-worker; CLI equivalent `--pd-min-prefill-tokens`. |
+| `AILA_PD_PREFILL_SESSIONS` | int | `1` | Per P-worker concurrent session cap (`1..4`, clamped to `--sessions`). |
+| `AILA_PD_QUEUE_TIMEOUT_MS` | int | `120000` | P-worker queue wait timeout in milliseconds before falling back to D-worker. |

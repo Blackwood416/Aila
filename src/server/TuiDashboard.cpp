@@ -811,6 +811,28 @@ std::string FormatLogEntryLine(const TuiLogEntry& e, int maxWidth, const Rgb& bg
 // Global Full-Screen Diagonal Bipolar Mode (cols >= 114, rows >= 26, !compact)
 // Splits Banner, Body Panels & Footer seamlessly along `riftX(r) = topRiftX - r`.
 // ---------------------------------------------------------------------------
+std::string FormatTopologyBadge(const TuiSnapshot& snap) {
+    if (snap.pdMode) {
+        return "PD " + std::to_string(snap.prefillWorkers) + "P" + std::to_string(snap.decodeWorkers) + "D";
+    }
+    if (snap.ppMode && snap.ppStages > 1) {
+        return "PP x" + std::to_string(snap.ppStages);
+    }
+    if (snap.dpSize > 1) {
+        return "DP x" + std::to_string(snap.dpSize);
+    }
+    return "";
+}
+
+std::string UpperAscii(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const unsigned char ch : text) {
+        out.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    return out;
+}
+
 std::vector<std::string> BuildBannerLeftRows(const TuiSnapshot& snap,
                                              const TuiViewState& state,
                                              const std::vector<int>& lw,
@@ -861,7 +883,14 @@ std::vector<std::string> BuildBannerLeftRows(const TuiSnapshot& snap,
                 const std::string conciseSpec = (avail < static_cast<int>(specStr.size()) && specStr.find(" (") != std::string::npos)
                     ? specStr.substr(0, specStr.find(" ("))
                     : specStr;
-                l += Fg(kColPureWhite, plain) + conciseSpec + Fg(kColMuted, plain) + " · " + snap.kvType + " · " + ctxK;
+                const std::string topo = FormatTopologyBadge(snap);
+                std::string meta = conciseSpec + " · " + snap.kvType + " · " + ctxK;
+                if (!topo.empty() && static_cast<int>(meta.size() + topo.size() + 3) <= std::max(avail, 48)) {
+                    l += Fg(kColPureWhite, plain) + conciseSpec + Fg(kColMuted, plain) + " · " + snap.kvType + " · " + ctxK
+                       + " · " + Fg(kColPureWhite, plain) + topo;
+                } else {
+                    l += Fg(kColPureWhite, plain) + conciseSpec + Fg(kColMuted, plain) + " · " + snap.kvType + " · " + ctxK;
+                }
             }
         } else if (ir == 4) {
             l += Fg(Rgb{140, 152, 170}, plain) + "AN INFERENCE ENGINE LEVERAGING ARC GRAPHICS";
@@ -1095,6 +1124,55 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
                   + Fg(numCol, plain) + FitDisplayWidth(ctxNum, 10, false) + " "
                   + Fg(s.cacheHitPct > 0.0 ? numCol : kColDim, plain) + FitDisplayWidth(hitStr, 5, false) + " "
                   + Fg(numCol, plain) + FitDisplayWidth(rateStr, 9, false));
+        }
+    }
+
+    const bool showMultiGpu = snap.pdMode || (snap.ppMode && snap.ppStages > 1) || snap.dpSize > 1 || snap.workers.size() > 1;
+    if (showMultiGpu && static_cast<int>(leftRows.size()) + 5 < bodyH) {
+        const std::string topo = FormatTopologyBadge(snap);
+        const int rNow = static_cast<int>(leftRows.size());
+        const int contentMaxW = std::max(20, lw[static_cast<size_t>(rNow)] - 4);
+        pushL("");
+        const int rRule = static_cast<int>(leftRows.size());
+        pushL(MakeSectionRuleRow("MULTI-GPU TOPOLOGY", topo.empty() ? "MULTI-GPU" : topo,
+                                 lw[static_cast<size_t>(rRule)], kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
+        if (snap.ppMode && snap.ppStages > 1) {
+            std::string chain;
+            for (size_t i = 0; i < snap.ppDevices.size(); ++i) {
+                if (i > 0) chain += (plain ? " -> " : " → ");
+                chain += "S" + std::to_string(i) + ":" + snap.ppDevices[i];
+            }
+            if (chain.empty()) chain = std::to_string(snap.ppStages) + " stages";
+            if (!snap.ppStageLayers.empty()) chain += " · layers " + snap.ppStageLayers;
+            pushL("   " + Fg(kColPureWhite, plain) + "STAGES " + Fg(kColText, plain) + FitDisplayWidth(chain, std::max(8, contentMaxW - 7), false));
+        } else {
+            const int maxWorkersShow = std::min(4, static_cast<int>(snap.workers.size()));
+            const int availWorkerRows = std::max(0, bodyH - static_cast<int>(leftRows.size()) - (snap.pdMode ? 4 : 3));
+            const int showCount = std::min(maxWorkersShow, availWorkerRows);
+            for (int wi = 0; wi < showCount; ++wi) {
+                const auto& w = snap.workers[static_cast<size_t>(wi)];
+                const std::string roleTag = FitDisplayWidth(UpperAscii(w.role.empty() ? "unified" : w.role), 7, false);
+                const std::string devTag = FitDisplayWidth(w.deviceSelector.empty() ? "-" : w.deviceSelector, 12, false);
+                const std::string stTag = FitDisplayWidth(w.status.empty() ? "?" : w.status, 5, false);
+                const std::string slotTag = std::to_string(w.activeRequests) + "/" + std::to_string(w.maxSessions);
+                const double usmG = static_cast<double>(w.usmDeviceBytes) / (1024.0 * 1024.0 * 1024.0);
+                const std::string tail = (w.liveDecodeTokPerS > 0.0)
+                    ? (FmtDouble(w.liveDecodeTokPerS, 1) + "t/s")
+                    : (w.usmDeviceBytes > 0 ? (FmtDouble(usmG, 1) + "G") : "-");
+                std::string rowText = "W" + std::to_string(w.index) + " " + roleTag + " " + devTag + " " + stTag + " " + slotTag + " " + tail;
+                const bool ready = (w.status == "ready" || w.status == "Ready");
+                pushL("   " + Fg(ready ? kColPureWhite : kColMuted, plain) + FitDisplayWidth(rowText, contentMaxW, false));
+            }
+            if (snap.pdMode && static_cast<int>(leftRows.size()) + 3 < bodyH) {
+                const std::string shmStr = (snap.pdLastTransferBytes > 0 || snap.pdLastTransferMs > 0.0)
+                    ? (FmtDouble(static_cast<double>(snap.pdLastTransferBytes) / (1024.0 * 1024.0), 1) + "M/" + FmtDouble(snap.pdLastTransferMs, 1) + "ms")
+                    : "-";
+                std::string pdLine = "PD routed " + std::to_string(snap.pdRoutedRequests)
+                                   + " · bypass " + std::to_string(snap.pdBypassedRequests)
+                                   + " · fb " + std::to_string(snap.pdFallbackRequests)
+                                   + " · SHM " + shmStr;
+                pushL("   " + Fg(kColMuted, plain) + FitDisplayWidth(pdLine, contentMaxW, false));
+            }
         }
     }
 
@@ -1586,8 +1664,10 @@ std::vector<std::string> RenderCompactHeader(const TuiSnapshot& snap, const TuiV
                    + (plain ? " * " : (snap.modelState == "idle" ? " ○ " : " ● ")) + compactTag
                    + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " │ " + FmtUptime(snap.uptimeS);
 
+    const std::string compactTopo = FormatTopologyBadge(snap);
     std::string l1 = Bg(kColPureBlack, plain) + Fg(kColPureWhite, plain) + Bold(plain) + " " + snap.modelId
                    + Reset(plain) + Bg(kColPureBlack, plain) + Fg(kColMuted, plain) + " · " + snap.backend
+                   + (!compactTopo.empty() ? (Fg(kColPureWhite, plain) + " · " + compactTopo) : "")
                    + (state.paused ? (Fg(kColPureWhite, plain) + " [PAUSED]") : "");
     std::string r1 = Bg(kColPureWhite, plain) + Bold(plain) + Fg(kColPureBlack, plain)
                    + " " + FmtDouble(activeTps, 1) + " t/s"
@@ -1955,6 +2035,26 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         out.kvType = SanitizeTuiText(m.get("kv_type", out.kvType).asString());
         out.contextTokens = m.get("context_tokens", out.contextTokens).asUInt();
         out.maxSessions = m.get("max_sessions", out.maxSessions).asUInt();
+        out.dpSize = m.get("dp_size", out.dpSize).asUInt();
+        out.ppMode = m.get("pp_mode", false).asBool();
+        out.ppStages = m.get("pp_stages", 0u).asUInt();
+        out.ppDevices.clear();
+        if (const auto& ppd = m["pp_devices"]; ppd.isArray()) {
+            for (const auto& item : ppd) {
+                if (item.isString()) out.ppDevices.push_back(SanitizeTuiText(item.asString()));
+            }
+        }
+        out.ppStageLayers = SanitizeTuiText(m.get("pp_stage_layers", "").asString());
+        out.pdMode = m.get("pd_mode", false).asBool();
+        out.prefillWorkers = m.get("prefill_workers", 0u).asUInt();
+        out.decodeWorkers = m.get("decode_workers", 0u).asUInt();
+        out.healthyPrefillWorkers = m.get("healthy_prefill_workers", 0u).asUInt();
+        out.healthyDecodeWorkers = m.get("healthy_decode_workers", 0u).asUInt();
+        out.pdRoutedRequests = m.get("pd_routed_requests", Json::UInt64(0)).asUInt64();
+        out.pdBypassedRequests = m.get("pd_bypassed_requests", Json::UInt64(0)).asUInt64();
+        out.pdFallbackRequests = m.get("pd_fallback_requests", Json::UInt64(0)).asUInt64();
+        out.pdLastTransferBytes = m.get("pd_last_transfer_bytes", Json::UInt64(0)).asUInt64();
+        out.pdLastTransferMs = m.get("pd_last_transfer_ms", 0.0).asDouble();
         out.maxDecodeBatchSize = m.get("max_decode_batch_size", out.maxDecodeBatchSize).asUInt();
         out.prefillChunkSize = m.get("prefill_chunk_size", out.prefillChunkSize).asUInt();
         out.host = SanitizeTuiText(m.get("host", out.host).asString());
@@ -2055,12 +2155,36 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
         readDoubleArr(hist["ram_used_gb"], out.histRamUsedGb);
     }
 
+    out.workers.clear();
+    if (const auto& workers = root["workers"]; workers.isArray()) {
+        for (const auto& w : workers) {
+            if (!w.isObject()) continue;
+            TuiWorkerInfo wi;
+            wi.index = w.get("index", 0u).asUInt();
+            wi.role = SanitizeTuiText(w.get("role", "unified").asString());
+            wi.deviceSelector = SanitizeTuiText(w.get("device_selector", "").asString());
+            wi.status = SanitizeTuiText(w.get("status", "unknown").asString());
+            wi.activeRequests = w.get("active_requests", Json::UInt64(0)).asUInt64();
+            wi.maxSessions = w.get("max_sessions", 0u).asUInt();
+            wi.cachedSessions = w.get("cached_sessions", Json::UInt64(0)).asUInt64();
+            wi.prefixHits = w.get("prefix_hits", Json::UInt64(0)).asUInt64();
+            wi.totalServed = w.get("total_served", Json::UInt64(0)).asUInt64();
+            wi.totalFailed = w.get("total_failed", Json::UInt64(0)).asUInt64();
+            wi.liveDecodeTokPerS = w.get("live_decode_tok_per_s", 0.0).asDouble();
+            wi.usmDeviceBytes = w.get("usm_device_bytes", Json::UInt64(0)).asUInt64();
+            out.workers.push_back(std::move(wi));
+        }
+    }
+
     out.slots.clear();
     if (const auto& slots = root["slots"]; slots.isArray()) {
         for (const auto& s : slots) {
             if (!s.isObject()) continue;
             TuiSlotInfo info;
             info.slot = s.get("slot", 0u).asUInt();
+            if (s.isMember("worker_index") && s["worker_index"].isNumeric()) {
+                info.workerIndex = s["worker_index"].asInt();
+            }
             info.state = SanitizeTuiText(s.get("state", "idle").asString());
             info.requestId = SanitizeTuiText(s.get("request_id", "").asString());
             info.mode = SanitizeTuiText(s.get("mode", "idle").asString());

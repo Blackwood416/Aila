@@ -253,6 +253,16 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 本服务当前用于本机或受控局域网 HTTP/1.1 文本与多模态推理（已支持 CORS 跨域、`--api-key` Bearer 鉴权以及文本、ASR 语音识别、TTS 语音合成、YOLO 目标检测接口）；TLS、HTTP/2、代理环境、持久连接、远程 URL 媒体拉取、完整内存准入和长期压力/性能分布仍需后续实现或验收。新增 decode 合批先完成独立数值与功能边界检查，再安排集中压力测试。
 
+## 多卡并行部署（PP / DP / PD）
+
+`AilaServer` 支持三种互斥的多卡模式（完整选型矩阵、启动示例与实测数据见 [multi-gpu.md](multi-gpu.md)）：
+
+- **PP 流水线并行**：`--pp-devices 0,1`（可选 `--pp-split 20,20`、`--pp-prefill-micro-chunk N`），当前面向 `qwen4exp_nf4`，将双卡显存池化以驻留全部 MoE 专家与超长 KV。
+- **DP 数据并行**：`--dp-devices 0,1`（对应 `AILA_DP_DEVICES`），启动多个独立 Worker 并按 LCP 前缀缓存与负载路由。
+- **PD 分离**：`--pd-prefill-devices 0 --pd-decode-devices 1`（可选 `--pd-min-prefill-tokens 256`），P-Worker 专责重 prefill 并通过命名共享内存在 `L-1` 边界将状态移交给 D-Worker，低于阈值或命中 D-Worker 缓存的请求直接绕过；全部 P-Worker 不可用时 `/health` 返回 HTTP `200`（`degraded`）并自动回退至 D-Worker。
+
+`/health` 与 `/api/telemetry` 同步暴露 `dp_size`、`pp_mode`/`pp_stages`/`pp_devices`/`pp_stage_layers`、`pd_mode`/`prefill_workers`/`decode_workers`/`pd_routed_requests`/`pd_bypassed_requests`/`pd_fallback_requests`/`pd_last_transfer_bytes`/`pd_last_transfer_ms` 以及逐 Worker 的 `workers[]` 明细，供 WebUI Monitor 与 Obsidian TUI 展示。
+
 ## Socket 验收
 
 本轮新增 `tests/server/batching_socket_tests.py`，最终 CPU Fake Worker HTTP 复核已通过默认、显式 1、2、4 配置、健康报告、独立请求语义及非法参数检查。最终主 CPU 组 20 项（含旧 ABI）、Server CPU 组 4 项、trace 38 项、policy trace 6 项及 MSVC SDK 检查均通过。Fake 后端不具备原生合批执行器，该脚本验证配置与回退边界。既有 socket runner 新增 `--decode-batch-size`，可在限定用例中验证合批开启时的服务行为。

@@ -1898,8 +1898,17 @@ public:
         value["modality_models"]["yolo"] = snapYolo ? snapYolo->ModelDirectory().u8string() : "";
         value["max_sessions"] = options.TotalMaxSessions();
         value["per_worker_sessions"] = options.maxSessions;
+        const auto ppInfo = detail::ReadPpTopologyEnv(options.env);
         value["dp_size"] = Json::UInt64(hasLlmClients ? snapWorkers.size() : options.WorkerCount());
         value["healthy_workers"] = Json::UInt64(hasLlmClients ? healthyLlmWorkers : (snapDiffusion && snapDiffusion->IsHealthy() ? 1 : 0));
+        if (ppInfo.Enabled()) {
+            value["pp_mode"] = true;
+            value["pp_stages"] = Json::UInt64(ppInfo.devices.size());
+            Json::Value ppArr(Json::arrayValue);
+            for (const auto& dev : ppInfo.devices) ppArr.append(dev);
+            value["pp_devices"] = std::move(ppArr);
+            if (!ppInfo.stageLayers.empty()) value["pp_stage_layers"] = ppInfo.stageLayers;
+        }
         if (pdMode) {
             value["pd_mode"] = true;
             value["prefill_workers"] = Json::UInt64(options.pdPrefillDeviceSelectors.size());
@@ -2089,14 +2098,35 @@ public:
         mdl["context_tokens"] = chat.maxContextTokens;
         mdl["max_sessions"] = options.TotalMaxSessions();
         mdl["per_worker_sessions"] = options.maxSessions;
+        const auto ppInfo = detail::ReadPpTopologyEnv(options.env);
         mdl["dp_size"] = Json::UInt64(workers.empty() ? options.WorkerCount() : workers.size());
+        mdl["pp_mode"] = ppInfo.Enabled();
+        if (ppInfo.Enabled()) {
+            mdl["pp_stages"] = Json::UInt64(ppInfo.devices.size());
+            Json::Value ppArr(Json::arrayValue);
+            for (const auto& dev : ppInfo.devices) ppArr.append(dev);
+            mdl["pp_devices"] = std::move(ppArr);
+            if (!ppInfo.stageLayers.empty()) mdl["pp_stage_layers"] = ppInfo.stageLayers;
+        }
         mdl["pd_mode"] = options.IsPdMode();
         if (options.IsPdMode()) {
+            size_t healthyPrefill = 0;
+            size_t healthyDecode = 0;
+            for (size_t wi = 0; wi < workers.size(); ++wi) {
+                if (wi < workerIpcSnaps.size() && workerIpcSnaps[wi].status == wire::DomainStatus::Ready) {
+                    if (workers[wi].role == WorkerRole::Prefill) ++healthyPrefill;
+                    if (workers[wi].role == WorkerRole::Decode) ++healthyDecode;
+                }
+            }
             mdl["prefill_workers"] = Json::UInt64(options.pdPrefillDeviceSelectors.size());
             mdl["decode_workers"] = Json::UInt64(options.pdDecodeDeviceSelectors.size());
+            mdl["healthy_prefill_workers"] = Json::UInt64(healthyPrefill);
+            mdl["healthy_decode_workers"] = Json::UInt64(healthyDecode);
+            mdl["pd_min_prefill_tokens"] = Json::UInt64(options.pdMinPrefillTokens);
             mdl["pd_routed_requests"] = Json::UInt64(pdRoutedRequests.load());
             mdl["pd_bypassed_requests"] = Json::UInt64(pdBypassedRequests.load());
             mdl["pd_fallback_requests"] = Json::UInt64(pdFallbackRequests.load());
+            mdl["pd_last_transfer_bytes"] = Json::UInt64(pdLastTransferBytes.load());
             mdl["pd_last_transfer_ms"] = static_cast<double>(pdLastTransferUs.load()) / 1000.0;
         }
         mdl["max_decode_batch_size"] = options.maxDecodeBatchSize;
