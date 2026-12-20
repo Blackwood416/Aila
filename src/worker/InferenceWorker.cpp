@@ -969,10 +969,21 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                                 }
                             }
                             if (!srcData) {
+                                const size_t genPos = transferKey.rfind("_g");
+                                if (genPos != std::string::npos) {
+                                    const std::string slotPrefix = transferKey.substr(0, genPos + 2);
+                                    for (auto it = self->importedShmCache.begin(); it != self->importedShmCache.end(); ) {
+                                        if (it->Key().rfind(slotPrefix, 0) == 0 && it->Key() != transferKey) {
+                                            it = self->importedShmCache.erase(it);
+                                        } else {
+                                            ++it;
+                                        }
+                                    }
+                                }
                                 auto fresh = ipc::SharedMemorySegment::OpenReadOnlyFull(
                                     transferKey, static_cast<size_t>(transferBytes));
                                 self->importedShmCache.push_front(std::move(fresh));
-                                while (self->importedShmCache.size() > 8) {
+                                while (self->importedShmCache.size() > 4) {
                                     self->importedShmCache.pop_back();
                                 }
                                 srcData = self->importedShmCache.front().Data();

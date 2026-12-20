@@ -156,6 +156,36 @@ private:
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
 
+
+inline bool ShouldOffloadToPdPrefill(size_t promptTokens,
+                                     size_t bestDecodeLcp,
+                                     size_t bestPrefillLcp,
+                                     size_t pdMinPrefillTokens) noexcept {
+    if (promptTokens < 2 || bestDecodeLcp >= promptTokens) return false;
+    const size_t uncachedForDecode = promptTokens - bestDecodeLcp;
+    if (uncachedForDecode < pdMinPrefillTokens) return false;
+    // If D-worker already holds a longer prefix cache than P-worker, avoid
+    // discarding D-worker's warm cache to recompute from scratch on P-worker
+    // unless the uncached suffix is at least as large as D-worker's cached prefix.
+    if (bestDecodeLcp > 0 && bestPrefillLcp < bestDecodeLcp &&
+        uncachedForDecode < bestDecodeLcp) {
+        return false;
+    }
+    return true;
+}
+
+inline bool IsStrongPrefixCacheMatch(size_t lcp, size_t cachedLen,
+                                     uint64_t minPercent = 90,
+                                     size_t longPrefixMinTokens = 512,
+                                     uint64_t longPrefixMinPercent = 50) noexcept {
+    if (cachedLen == 0 || lcp == 0) return false;
+    if (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(cachedLen) * minPercent) {
+        return true;
+    }
+    return lcp >= longPrefixMinTokens &&
+           static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(cachedLen) * longPrefixMinPercent;
+}
+
 inline bool prefix_diag_enabled() {
     static const bool enabled = [] {
         return aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);

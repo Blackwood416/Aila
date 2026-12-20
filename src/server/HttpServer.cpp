@@ -287,6 +287,7 @@ public:
         std::vector<int32_t> tokens;
         std::vector<VisionTokenSpan> imageSpans;
         bool locked = false;
+        uint64_t lastUsedSeq = 0;
     };
     enum class WorkerRole { Unified, Prefill, Decode };
     static const char* WorkerRoleName(WorkerRole role) noexcept {
@@ -844,7 +845,7 @@ public:
                         allLcps[wi][si] = lcp;
                         const bool exact = (lcp == tokens.size());
                         const bool strong = !tokens.empty() &&
-                            (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(tokens.size()) * kSessionReuseMinPercent);
+                            aila::server::detail::IsStrongPrefixCacheMatch(lcp, tokens.size(), kSessionReuseMinPercent);
                         if (strong) {
                             const bool better = !hasStrong ||
                                 lcp > strongBestLcp ||
@@ -954,11 +955,21 @@ public:
                         if (!haveCachedCandidate) {
                             for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
                                 if (w.cachedSessions[i].locked) continue;
+                                const bool candEmpty = w.cachedSessions[i].tokens.empty() && w.cachedSessions[i].imageSpans.empty();
                                 const size_t candLen = w.cachedSessions[i].tokens.size();
+                                const uint64_t candSeq = w.cachedSessions[i].lastUsedSeq;
                                 const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
-                                if (!haveCachedCandidate ||
-                                    candLen < w.cachedSessions[selectedSlot].tokens.size() ||
-                                    (candLen == w.cachedSessions[selectedSlot].tokens.size() && candLcp < bestLcp)) {
+                                bool betterVictim = !haveCachedCandidate;
+                                if (!betterVictim) {
+                                    const bool curEmpty = w.cachedSessions[selectedSlot].tokens.empty() && w.cachedSessions[selectedSlot].imageSpans.empty();
+                                    const uint64_t curSeq = w.cachedSessions[selectedSlot].lastUsedSeq;
+                                    const size_t curLen = w.cachedSessions[selectedSlot].tokens.size();
+                                    betterVictim = (candEmpty && !curEmpty) ||
+                                        (candEmpty == curEmpty && candSeq < curSeq) ||
+                                        (candEmpty == curEmpty && candSeq == curSeq && candLen < curLen) ||
+                                        (candEmpty == curEmpty && candSeq == curSeq && candLen == curLen && candLcp < bestLcp);
+                                }
+                                if (betterVictim) {
                                     haveCachedCandidate = true;
                                     selectedSlot = i;
                                     bestLcp = candLcp;
@@ -1128,11 +1139,25 @@ public:
             if (keep) {
                 auto& csList = workers[workerIndex].cachedSessions;
                 const uint32_t workerCap = workers[workerIndex].sessionCapacity;
+                if (!value.tokens.empty() || !value.imageSpans.empty()) {
+                    value.lastUsedSeq = ++cacheLruSeq;
+                } else {
+                    value.lastUsedSeq = 0;
+                }
                 while (csList.size() >= workerCap) {
                     std::optional<size_t> victim;
                     for (size_t i = 0; i < csList.size(); ++i) {
                         if (csList[i].locked) continue;
-                        if (!victim || csList[i].tokens.size() < csList[*victim].tokens.size()) {
+                        if (!victim) {
+                            victim = i;
+                            continue;
+                        }
+                        const bool candEmpty = csList[i].tokens.empty() && csList[i].imageSpans.empty();
+                        const bool curEmpty = csList[*victim].tokens.empty() && csList[*victim].imageSpans.empty();
+                        if ((candEmpty && !curEmpty) ||
+                            (candEmpty == curEmpty && csList[i].lastUsedSeq < csList[*victim].lastUsedSeq) ||
+                            (candEmpty == curEmpty && csList[i].lastUsedSeq == csList[*victim].lastUsedSeq &&
+                             csList[i].tokens.size() < csList[*victim].tokens.size())) {
                             victim = i;
                         }
                     }
@@ -2657,6 +2682,7 @@ private:
     std::map<const RequestRun*, Active> active;
     std::deque<Record> recent;
     size_t rrCursor = 0;
+    uint64_t cacheLruSeq = 0;
     std::atomic<uint64_t> pdTransferSeq{0};
     std::atomic<uint64_t> pdRoutedRequests{0};
     std::atomic<uint64_t> pdBypassedRequests{0};
@@ -3410,10 +3436,13 @@ void RequestRun::Execute() noexcept {
         if (isPdMode && !hasVisionRequest && prepared.promptIds.size() >= 2) {
             const size_t bestDecodeLcp = service->EstimateBestPrefixLcp(
                 Service::WorkerRole::Decode, prepared.promptIds, {});
-            const size_t uncachedForDecode = prepared.promptIds.size() - bestDecodeLcp;
+            const size_t bestPrefillLcp = service->EstimateBestPrefixLcp(
+                Service::WorkerRole::Prefill, prepared.promptIds, {});
             const bool shouldOffloadToPrefill =
-                uncachedForDecode >= service->options.pdMinPrefillTokens &&
-                service->HasHealthyWorkersWithRole(Service::WorkerRole::Prefill);
+                service->HasHealthyWorkersWithRole(Service::WorkerRole::Prefill) &&
+                aila::server::detail::ShouldOffloadToPdPrefill(
+                    prepared.promptIds.size(), bestDecodeLcp, bestPrefillLcp,
+                    service->options.pdMinPrefillTokens);
             if (!shouldOffloadToPrefill) {
                 service->RecordPdBypassed();
             } else {

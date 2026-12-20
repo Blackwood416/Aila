@@ -1845,6 +1845,40 @@ void TestScopedPdPrefillEnv() {
     Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
            "sync=0 destructor must restore AILA_Q4E_MTP_DRAFT");
 }
+
+void TestMultiGpuCacheRetentionHelpers() {
+    using aila::server::detail::IsStrongPrefixCacheMatch;
+    using aila::server::detail::ShouldOffloadToPdPrefill;
+
+    // Cold long prompt offloads to P-worker.
+    Expect(ShouldOffloadToPdPrefill(4096, 0, 0, 256),
+           "cold long prompt must offload to P-worker");
+    // Short prompt bypasses P-worker.
+    Expect(!ShouldOffloadToPdPrefill(200, 0, 0, 256),
+           "short prompt below threshold must bypass P-worker");
+    // Warm D-worker cache (8K) + 512-token followup, P-worker cold -> stay on D-worker.
+    Expect(!ShouldOffloadToPdPrefill(8704, 8192, 0, 256),
+           "followup hitting warm D-worker cache must stay on D-worker when P-worker is cold");
+    // Warm D-worker cache (8K) + 512-token followup, P-worker also warm (>=8K) -> offload to P-worker.
+    Expect(ShouldOffloadToPdPrefill(8704, 8192, 8192, 256),
+           "followup may offload to P-worker when P-worker matches D-worker warm cache");
+    // Small D-worker cache (1K) + huge new suffix (4K) -> offload to P-worker.
+    Expect(ShouldOffloadToPdPrefill(5120, 1024, 0, 256),
+           "large uncached suffix exceeding D-worker cache should offload to P-worker");
+    // Exact full cache hit -> never offload.
+    Expect(!ShouldOffloadToPdPrefill(2048, 2048, 2048, 256),
+           "full prefix cache hit must not offload");
+
+    // Prefix cache strong-match helper.
+    Expect(IsStrongPrefixCacheMatch(90, 100), "short prefix at 90% must match");
+    Expect(!IsStrongPrefixCacheMatch(89, 100), "short prefix below 90% must not match");
+    Expect(IsStrongPrefixCacheMatch(512, 1024), "long prefix >=512 and >=50% must match");
+    Expect(IsStrongPrefixCacheMatch(4096, 6000), "long prefix after thinking strip must match");
+    Expect(!IsStrongPrefixCacheMatch(400, 1000), "long prefix <512 and <90% must not match");
+    Expect(!IsStrongPrefixCacheMatch(512, 1200), "long prefix <50% must not match");
+    Expect(!IsStrongPrefixCacheMatch(0, 100), "zero lcp must not match");
+    Expect(!IsStrongPrefixCacheMatch(100, 0), "zero cached len must not match");
+}
 } // namespace
 
 int main() {
@@ -1864,6 +1898,7 @@ int main() {
         TestDpDevicesConfigAndPrecedence();
         TestPdDevicesConfigAndPrecedence();
         TestScopedPdPrefillEnv();
+        TestMultiGpuCacheRetentionHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {
