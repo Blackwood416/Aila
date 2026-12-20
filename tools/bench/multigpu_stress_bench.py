@@ -143,16 +143,17 @@ def sample_telemetry(port):
             return None
         hw = tel.get("hardware") or {}
         gpus = hw.get("gpus") or []
+        to_mb = lambda b: round(float(b) / (1024.0 * 1024.0), 1) if b is not None else None
         return {
-            "ram_used_mb": hw.get("ram_used_mb"),
-            "ram_total_mb": hw.get("ram_total_mb"),
-            "vram_used_mb": hw.get("vram_used_mb"),
+            "ram_used_mb": to_mb(hw.get("ram_used_bytes")),
+            "ram_total_mb": to_mb(hw.get("ram_total_bytes")),
+            "vram_used_mb": to_mb(hw.get("vram_used_bytes")),
             "gpu_count": hw.get("gpu_count"),
             "gpus": [
                 {
                     "name": g.get("name"),
                     "load_pct": g.get("load_pct"),
-                    "vram_used_mb": g.get("vram_used_mb"),
+                    "vram_used_mb": to_mb(g.get("vram_used_bytes")),
                 }
                 for g in gpus
             ],
@@ -253,7 +254,8 @@ def extract_log_stats(srv_log):
             stats["finished_lines"].append(line)
         elif "Memory Admission" in line or "DXGI VRAM" in line:
             stats["memory_lines"].append(line)
-        if any(k in line for k in ("[ERROR]", "[WARNING]", "OutOfMemory", "OOM", "fallback", "Falling back", "mismatch", "rejected")):
+        if (any(k in line for k in ("[ERROR]", "[WARNING]", "OutOfMemory", "OOM", "Falling back", "mismatch", "rejected"))
+                or ("fallback" in line and "expert_mmap_fallback=0" not in line)):
             stats["warn_or_error_lines"].append(line)
     return stats
 
@@ -377,10 +379,10 @@ def main():
         med_followup = make_filler_prompt(
             f"{tag}_MT_T3",
             450,
-            "Now summarize the follow-up note AND repeat the secret verification code from the earlier notes.",
+            "Repeat the secret verification code verbatim FIRST, then briefly summarize the follow-up note.",
         )
         messages.append({"role": "user", "content": med_followup})
-        r3 = chat_call(args.port, model_id, messages, max_tokens=128)
+        r3 = chat_call(args.port, model_id, messages, max_tokens=192)
         print(f"  MT Turn3 (medium ~450t): HTTP {r3['status']} wall={r3['wall_s']:.2f}s pt={r3['prompt_tokens']} cached={r3['cached_tokens']} code_ok={secret_code in r3['full_reply']} reply={r3['reply_preview']}", flush=True)
 
         report["idle_cache_test"] = {
