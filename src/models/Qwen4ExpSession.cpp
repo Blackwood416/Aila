@@ -1044,8 +1044,11 @@ size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) c
     if (valid_toks == 0) return total;
 
     total = CheckedAdd(total, sizeof(PdPleHeader));
+    const int32_t pleConvChannels = (ple_.hc_hidden_size() > 0)
+        ? ple_.hc_hidden_size()
+        : Qwen4ExpPleState::CONV_CHANNELS;
     const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
-                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+                             static_cast<size_t>(pleConvChannels);
     total = CheckedAdd(total, pleFloats * sizeof(float));
 
     const size_t elem_bytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
@@ -1163,8 +1166,11 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     hdr.full_kv_heads = 2;
     hdr.full_head_dim = 256;
     hdr.indexer_dim = 128;
+    const int32_t pleConvChannels = (ple_.hc_hidden_size() > 0)
+        ? ple_.hc_hidden_size()
+        : Qwen4ExpPleState::CONV_CHANNELS;
     hdr.ple_conv_state_len = Qwen4ExpPleState::CONV_STATE_LEN;
-    hdr.ple_conv_channels = Qwen4ExpPleState::CONV_CHANNELS;
+    hdr.ple_conv_channels = pleConvChannels;
     hdr.payload_bytes = static_cast<uint64_t>(required);
 
     BinaryWriter writer(dst, capacity);
@@ -1174,7 +1180,7 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     }
 
     const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
-                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+                             static_cast<size_t>(pleConvChannels);
     uint8_t* pleHdrPtr = writer.Reserve(sizeof(PdPleHeader));
     uint8_t* pleDataPtr = writer.Reserve(pleFloats * sizeof(float));
 
@@ -1443,12 +1449,15 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     }
     if (outHeaderFlags) *outHeaderFlags = hdr.flags;
     if (outDraftBytes) *outDraftBytes = hdr.reserved[0];
+    const int32_t pleConvChannels = (ple_.hc_hidden_size() > 0)
+        ? ple_.hc_hidden_size()
+        : Qwen4ExpPleState::CONV_CHANNELS;
     if (hdr.num_layers != static_cast<int32_t>(layers_.size()) ||
         hdr.full_kv_heads != 2 || hdr.full_head_dim != 256 || hdr.indexer_dim != 128 ||
         hdr.linear_value_heads != session.linear_value_heads_ ||
         hdr.linear_conv_channels != session.linear_conv_channels_ ||
         hdr.ple_conv_state_len != Qwen4ExpPleState::CONV_STATE_LEN ||
-        hdr.ple_conv_channels != Qwen4ExpPleState::CONV_CHANNELS) {
+        hdr.ple_conv_channels != pleConvChannels) {
         throw std::runtime_error("PD state import: model geometry mismatch");
     }
     if (hdr.current_length < 0 || hdr.current_length > session.capacity_) {
@@ -1481,7 +1490,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     }
 
     const size_t pleFloats = static_cast<size_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
-                             static_cast<size_t>(Qwen4ExpPleState::CONV_CHANNELS);
+                             static_cast<size_t>(pleConvChannels);
     PdPleHeader pleHdr{};
     reader.ReadPod(pleHdr);
     Qwen4ExpPleSnapshot pleSnap;
@@ -1489,6 +1498,9 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     pleSnap.conv_head = pleHdr.conv_head;
     pleSnap.conv_state.resize(pleFloats);
     reader.Read(pleSnap.conv_state.data(), pleFloats * sizeof(float));
+    if (pleHdr.has_conv_state == 0) {
+        std::fill(pleSnap.conv_state.begin(), pleSnap.conv_state.end(), 0.0f);
+    }
 
     session.EnsureKvHostCapacity(ctx, valid_toks);
 
