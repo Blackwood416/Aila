@@ -534,3 +534,4 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_PD_MIN_PREFILL_TOKENS` | int | `256` | Smart hybrid routing threshold for PD: uncached prompt tokens `< N` stay on D-worker; CLI equivalent `--pd-min-prefill-tokens`. |
 | `AILA_PD_PREFILL_SESSIONS` | int | `1` | Per P-worker concurrent session cap (`1..4`, clamped to `--sessions`). |
 | `AILA_PD_QUEUE_TIMEOUT_MS` | int | `120000` | P-worker queue wait timeout in milliseconds before falling back to D-worker. |
+| `AILA_PD_SHM_POOL` | bool | `1` | Enable pre-faulted reusable SHM pool on P-workers and persistent read-only LRU mapping cache on D-workers (`0` falls back to per-request SHM segments). |

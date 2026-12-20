@@ -51,6 +51,7 @@ Aila `feat/multi-gpu` 提供三种面向 Intel Arc 多卡主机的 `AilaServer` 
 | `--pd-min-prefill-tokens N` | `AILA_PD_MIN_PREFILL_TOKENS` | `256` | 智能混合路由阈值：D-Worker 前缀缓存未命中 token `< N` 的请求直接走 D-Worker |
 | — | `AILA_PD_PREFILL_SESSIONS` | `1` | 每个 P-Worker 并发会话槽上限（`1..4`，且不超过 `--sessions`） |
 | — | `AILA_PD_QUEUE_TIMEOUT_MS` | `120000` | P-Worker 队列等待超时（毫秒），防止突发排队过早回退到 D-Worker |
+| — | `AILA_PD_SHM_POOL` | `1` | 启用 P-Worker 预热复用 SHM 池与 D-Worker 只读映射 LRU 缓存（配合 USM pinned staging、异步 DMA 重叠与 4 线程并行 KV 拷贝，暖池下 6.4K–13K 状态移交：export `19–26 ms` / `6.5–7.5 GB/s`，import `32–41 ms` / `4.0–4.8 GB/s`；设 `0` 可回退一次性 SHM） |
 
 ---
 
