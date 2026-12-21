@@ -1112,6 +1112,17 @@ void RunPdParallel(size_t count, size_t maxThreads, Fn&& fn) {
     if (firstErr) std::rethrow_exception(firstErr);
 }
 
+inline size_t PdWorkerCores() {
+    const auto partition = ops::cpu::CpuCorePartitionInfo();
+    const int cores = partition.partitioned ? partition.count : ops::cpu::PhysicalCoreCount();
+    return static_cast<size_t>(std::max(1, cores));
+}
+
+inline size_t PdCopyThreads(size_t bytes, size_t max_threads = 6) {
+    if (bytes < (16ull << 20)) return 1;
+    return std::max<size_t>(1, std::min<size_t>(max_threads, PdWorkerCores()));
+}
+
 inline size_t AlignUp64(size_t v) noexcept {
     return (v + 63u) & ~size_t(63u);
 }
@@ -1296,7 +1307,7 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     // Pass 3: overlap parallel CPU KV + clean linear host copies while GPU Copy Engine DMAs.
     if (!kvStreamJobs.empty()) {
         const size_t totalKvBytes = kvStreamJobs.size() * 4u * static_cast<size_t>(valid_toks) * row_bytes;
-        const size_t kvThreads = (totalKvBytes >= (16ull << 20)) ? 4u : 1u;
+        const size_t kvThreads = PdCopyThreads(totalKvBytes);
         RunPdParallel(kvStreamJobs.size(), kvThreads, [&](size_t j) {
             const auto& job = kvStreamJobs[j];
             const auto& cache = session.layerCaches_[job.layerIdx];
@@ -1334,36 +1345,13 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
         });
     }
     if (!hostLinCopyOps.empty()) {
-        RunPdParallel(hostLinCopyOps.size(), 4u, [&](size_t j) {
+        const size_t hostLinThreads = std::min<size_t>(4u, PdWorkerCores());
+        RunPdParallel(hostLinCopyOps.size(), hostLinThreads, [&](size_t j) {
             const auto& op = hostLinCopyOps[j];
             std::memcpy(op.shmDst, op.hostSrc, op.bytes);
         });
     }
-    for (const auto& job : kvDevJobs) {
-        const auto& cache = session.layerCaches_[job.layerIdx];
-        const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
-        const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
-        for (int h = 0; h < 2; ++h) {
-            ctx.memcpy_d2h(job.kOut + size_t(h) * kvHeadBytes,
-                           static_cast<const uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
-                           kvHeadBytes);
-            ctx.memcpy_d2h(job.vOut + size_t(h) * kvHeadBytes,
-                           static_cast<const uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
-                           kvHeadBytes);
-        }
-        if (session.kv_host_int8_) {
-            const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
-            for (int h = 0; h < 2; ++h) {
-                ctx.memcpy_d2h(job.ksOut + size_t(h) * scaleBytes,
-                               cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
-                               scaleBytes);
-                ctx.memcpy_d2h(job.vsOut + size_t(h) * scaleBytes,
-                               cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
-                               scaleBytes);
-            }
-        }
-    }
-    const double kvMs = std::chrono::duration<double, std::milli>(
+    double kvMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_kv0).count();
 
     // Pass 4: wait for batched D2H and parallel-copy pinned staging -> SHM.
@@ -1386,7 +1374,7 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     }
 
     if (!devCopyOps.empty()) {
-        const size_t copyThreads = (stagingBytes >= (16ull << 20)) ? 4u : 1u;
+        const size_t copyThreads = PdCopyThreads(stagingBytes);
         RunPdParallel(devCopyOps.size(), copyThreads, [&](size_t j) {
             const auto& op = devCopyOps[j];
             std::memcpy(op.shmDst, stagingBase + op.stagingOff, op.bytes);
@@ -1394,6 +1382,94 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     }
     const double shmCopyMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_shm0).count();
+
+    if (!kvDevJobs.empty()) {
+        constexpr size_t kKvDevChunkBytes = 64ull << 20;
+        struct KvDevOp { const void* devSrc = nullptr; uint8_t* shmDst = nullptr; size_t bytes = 0; };
+        std::vector<KvDevOp> ops;
+        ops.reserve(kvDevJobs.size() * (session.kv_host_int8_ ? 8u : 4u));
+        const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+        const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+        const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
+        for (const auto& job : kvDevJobs) {
+            const auto& cache = session.layerCaches_[job.layerIdx];
+            const auto* kBase = static_cast<const uint8_t*>(cache.k.data());
+            const auto* vBase = static_cast<const uint8_t*>(cache.v.data());
+            for (int h = 0; h < 2; ++h) {
+                ops.push_back({kBase + size_t(h) * head_stride_bytes,
+                               job.kOut + size_t(h) * kvHeadBytes, kvHeadBytes});
+                ops.push_back({vBase + size_t(h) * head_stride_bytes,
+                               job.vOut + size_t(h) * kvHeadBytes, kvHeadBytes});
+            }
+            if (session.kv_host_int8_) {
+                const auto* ksBase = cache.k_scale.data_as<float>();
+                const auto* vsBase = cache.v_scale.data_as<float>();
+                for (int h = 0; h < 2; ++h) {
+                    ops.push_back({ksBase + size_t(h) * size_t(session.capacity_),
+                                   job.ksOut + size_t(h) * scaleBytes, scaleBytes});
+                    ops.push_back({vsBase + size_t(h) * size_t(session.capacity_),
+                                   job.vsOut + size_t(h) * scaleBytes, scaleBytes});
+                }
+            }
+        }
+        struct Piece { const uint8_t* src = nullptr; uint8_t* dst = nullptr; size_t bytes = 0; };
+        std::vector<Piece> pieces;
+        pieces.reserve(ops.size());
+        for (const auto& op : ops) {
+            const auto* src = static_cast<const uint8_t*>(op.devSrc);
+            size_t off = 0;
+            while (off < op.bytes) {
+                const size_t n = std::min(kKvDevChunkBytes, op.bytes - off);
+                pieces.push_back({src + off, op.shmDst + off, n});
+                off += n;
+            }
+        }
+        std::vector<std::vector<size_t>> chunks;
+        std::vector<size_t> chunkBytes;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (chunks.empty() || chunkBytes.back() + pieces[i].bytes > kKvDevChunkBytes) {
+                chunks.emplace_back();
+                chunkBytes.push_back(0);
+            }
+            chunks.back().push_back(i);
+            chunkBytes.back() += pieces[i].bytes;
+        }
+        uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
+        const auto t_kvdev0 = std::chrono::steady_clock::now();
+        std::vector<sycl::event> dmaEvents(chunks.size());
+        auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
+        auto enqueue_dma = [&](size_t c) {
+            uint8_t* dst = slot(c);
+            size_t off = 0;
+            sycl::event ev{};
+            for (size_t pi : chunks[c]) {
+                const auto& p = pieces[pi];
+                ev = ctx.memcpy_d2h_async(dst + off, p.src, p.bytes);
+                off += p.bytes;
+            }
+            dmaEvents[c] = ev;
+        };
+        auto copy_chunk = [&](size_t c) {
+            uint8_t* src = slot(c);
+            const auto& idxs = chunks[c];
+            std::vector<size_t> offs(idxs.size(), 0);
+            size_t off = 0;
+            for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
+            const size_t threads = PdCopyThreads(chunkBytes[c]);
+            RunPdParallel(idxs.size(), threads, [&](size_t k) {
+                const auto& p = pieces[idxs[k]];
+                std::memcpy(p.dst, src + offs[k], p.bytes);
+            });
+        };
+        enqueue_dma(0);
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            if (c + 1 < chunks.size()) enqueue_dma(c + 1);
+            dmaEvents[c].wait_and_throw();
+            copy_chunk(c);
+        }
+        kvMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_kvdev0).count();
+    }
 
     const double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
@@ -1650,7 +1726,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     const auto t_stage0 = std::chrono::steady_clock::now();
     uint8_t* stagingBase = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, stagingBytes);
     if (!devOps.empty()) {
-        const size_t copyThreads = (stagingBytes >= (16ull << 20)) ? 4u : 1u;
+        const size_t copyThreads = PdCopyThreads(stagingBytes);
         RunPdParallel(devOps.size(), copyThreads, [&](size_t j) {
             const auto& op = devOps[j];
             std::memcpy(stagingBase + op.stagingOff, op.shmSrc, op.bytes);
@@ -1671,7 +1747,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     const auto t_kv0 = std::chrono::steady_clock::now();
     if (!kvStreamJobs.empty()) {
         const size_t totalKvBytes = kvStreamJobs.size() * 4u * static_cast<size_t>(valid_toks) * row_bytes;
-        const size_t kvThreads = (totalKvBytes >= (16ull << 20)) ? 4u : 1u;
+        const size_t kvThreads = PdCopyThreads(totalKvBytes);
         RunPdParallel(kvStreamJobs.size(), kvThreads, [&](size_t j) {
             const auto& job = kvStreamJobs[j];
             auto& cache = session.layerCaches_[job.layerIdx];
@@ -1714,7 +1790,8 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
         }
     }
     if (!linHostJobs.empty()) {
-        RunPdParallel(linHostJobs.size(), 4u, [&](size_t j) {
+        const size_t hostLinThreads = std::min<size_t>(4u, PdWorkerCores());
+        RunPdParallel(linHostJobs.size(), hostLinThreads, [&](size_t j) {
             const auto& job = linHostJobs[j];
             auto& cache = session.layerCaches_[job.layerIdx];
             if (job.stateBytes > 0) {
@@ -1725,27 +1802,7 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
             }
         });
     }
-    for (const auto& job : kvDevJobs) {
-        auto& cache = session.layerCaches_[job.layerIdx];
-        const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
-        const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
-        for (int h = 0; h < 2; ++h) {
-            ctx.memcpy_h2d(static_cast<uint8_t*>(cache.k.data()) + size_t(h) * head_stride_bytes,
-                           job.kIn + size_t(h) * kvHeadBytes, kvHeadBytes);
-            ctx.memcpy_h2d(static_cast<uint8_t*>(cache.v.data()) + size_t(h) * head_stride_bytes,
-                           job.vIn + size_t(h) * kvHeadBytes, kvHeadBytes);
-        }
-        if (session.kv_host_int8_) {
-            const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
-            for (int h = 0; h < 2; ++h) {
-                ctx.memcpy_h2d(cache.k_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
-                               job.ksIn + size_t(h) * scaleBytes, scaleBytes);
-                ctx.memcpy_h2d(cache.v_scale.data_as<float>() + size_t(h) * size_t(session.capacity_),
-                               job.vsIn + size_t(h) * scaleBytes, scaleBytes);
-            }
-        }
-    }
-    const double kvMs = std::chrono::duration<double, std::milli>(
+    double kvMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_kv0).count();
 
     // Pass 5: wait for H2D DMA and publish device heads / PLE / snapshot 0.
@@ -1753,6 +1810,97 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     if (have_h2d) last_h2d.wait_and_throw();
     const double h2dWaitMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_wait0).count();
+
+    if (!kvDevJobs.empty()) {
+        constexpr size_t kKvDevChunkBytes = 64ull << 20;
+        struct KvDevOp { const uint8_t* shmSrc = nullptr; void* devDst = nullptr; size_t bytes = 0; };
+        std::vector<KvDevOp> ops;
+        ops.reserve(kvDevJobs.size() * (session.kv_host_int8_ ? 8u : 4u));
+        const size_t kvHeadBytes = static_cast<size_t>(valid_toks) * row_bytes;
+        const size_t head_stride_bytes = static_cast<size_t>(session.capacity_) * row_bytes;
+        const size_t scaleBytes = static_cast<size_t>(valid_toks) * sizeof(float);
+        for (const auto& job : kvDevJobs) {
+            auto& cache = session.layerCaches_[job.layerIdx];
+            auto* kBase = static_cast<uint8_t*>(cache.k.data());
+            auto* vBase = static_cast<uint8_t*>(cache.v.data());
+            for (int h = 0; h < 2; ++h) {
+                ops.push_back({job.kIn + size_t(h) * kvHeadBytes,
+                               kBase + size_t(h) * head_stride_bytes, kvHeadBytes});
+                ops.push_back({job.vIn + size_t(h) * kvHeadBytes,
+                               vBase + size_t(h) * head_stride_bytes, kvHeadBytes});
+            }
+            if (session.kv_host_int8_) {
+                auto* ksBase = cache.k_scale.data_as<float>();
+                auto* vsBase = cache.v_scale.data_as<float>();
+                for (int h = 0; h < 2; ++h) {
+                    ops.push_back({job.ksIn + size_t(h) * scaleBytes,
+                                   ksBase + size_t(h) * size_t(session.capacity_), scaleBytes});
+                    ops.push_back({job.vsIn + size_t(h) * scaleBytes,
+                                   vsBase + size_t(h) * size_t(session.capacity_), scaleBytes});
+                }
+            }
+        }
+        struct Piece { const uint8_t* src = nullptr; uint8_t* dst = nullptr; size_t bytes = 0; };
+        std::vector<Piece> pieces;
+        pieces.reserve(ops.size());
+        for (const auto& op : ops) {
+            auto* dst = static_cast<uint8_t*>(op.devDst);
+            size_t off = 0;
+            while (off < op.bytes) {
+                const size_t n = std::min(kKvDevChunkBytes, op.bytes - off);
+                pieces.push_back({op.shmSrc + off, dst + off, n});
+                off += n;
+            }
+        }
+        std::vector<std::vector<size_t>> chunks;
+        std::vector<size_t> chunkBytes;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (chunks.empty() || chunkBytes.back() + pieces[i].bytes > kKvDevChunkBytes) {
+                chunks.emplace_back();
+                chunkBytes.push_back(0);
+            }
+            chunks.back().push_back(i);
+            chunkBytes.back() += pieces[i].bytes;
+        }
+        uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
+        const auto t_kvdev0 = std::chrono::steady_clock::now();
+        std::vector<sycl::event> dmaEvents(chunks.size());
+        auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
+        auto copy_to_slot = [&](size_t c) {
+            uint8_t* dst = slot(c);
+            const auto& idxs = chunks[c];
+            std::vector<size_t> offs(idxs.size(), 0);
+            size_t off = 0;
+            for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
+            const size_t threads = PdCopyThreads(chunkBytes[c]);
+            RunPdParallel(idxs.size(), threads, [&](size_t k) {
+                const auto& p = pieces[idxs[k]];
+                std::memcpy(dst + offs[k], p.src, p.bytes);
+            });
+        };
+        auto enqueue_h2d = [&](size_t c) {
+            uint8_t* src = slot(c);
+            size_t off = 0;
+            sycl::event ev{};
+            for (size_t pi : chunks[c]) {
+                const auto& p = pieces[pi];
+                ev = ctx.memcpy_h2d_async(p.dst, src + off, p.bytes);
+                off += p.bytes;
+            }
+            dmaEvents[c] = ev;
+        };
+        copy_to_slot(0);
+        enqueue_h2d(0);
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            if (c + 1 < chunks.size()) {
+                copy_to_slot(c + 1);
+                enqueue_h2d(c + 1);
+            }
+            dmaEvents[c].wait_and_throw();
+        }
+        kvMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_kvdev0).count();
+    }
 
     PublishGdnHostHeadsToDevice(ctx, session);
     if (stage_cfg_.is_first_stage()) {
@@ -1821,6 +1969,12 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
                     stage_layer_begin(), stage_layer_end()));
     if (stage_cfg_.is_first_stage()) {
         ple_.init_state(ctx, session->ple_state_);
+    }
+    if (!pd_pinned_staging_.valid() &&
+        aila::env::read_string("AILA_MULTIGPU_MODE", "") == "pd" &&
+        aila::env::read_int_raw("AILA_PD_PREWARM_DECODE_SESSIONS", 1) > 0) {
+        (void)EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 128ull << 20);
+        AILA_LOG_INFO("[Q4E PDTransfer] prewarmed pinned staging buffer (128 MiB)");
     }
     // Exact device payload of the tensors this Session owns, matching
     // qwen4exp_session_memory's device reservation. Model weights, expert

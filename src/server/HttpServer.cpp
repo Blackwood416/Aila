@@ -1047,6 +1047,15 @@ public:
         }
     }
 
+    size_t ActiveInferenceCount() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t count = 0;
+        for (const auto& entry : active) {
+            if (entry.second.run && entry.second.run->UsesInferenceSlot()) ++count;
+        }
+        return count;
+    }
+
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const {
         std::lock_guard<std::mutex> lock(mutex);
         if (workerIndex) {
@@ -3441,11 +3450,20 @@ void RequestRun::Execute() noexcept {
                 Service::WorkerRole::Decode, prepared.promptIds, {});
             const size_t bestPrefillLcp = service->EstimateBestPrefixLcp(
                 Service::WorkerRole::Prefill, prepared.promptIds, {});
+            // A short prompt normally prefills locally on the Decode worker. Under
+            // concurrent load that local prefill (cold expert staging ~0.5 s) would
+            // interrupt active decode streams, so offload it to the Prefill worker
+            // when the Decode side already has another in-flight request and no
+            // Decode prefix cache to preserve.
+            const bool concurrentShortOffload =
+                prepared.promptIds.size() < service->options.pdMinPrefillTokens &&
+                bestDecodeLcp == 0 &&
+                service->ActiveInferenceCount() > 1;
             const bool shouldOffloadToPrefill =
                 service->HasHealthyWorkersWithRole(Service::WorkerRole::Prefill) &&
-                aila::server::detail::ShouldOffloadToPdPrefill(
+                (aila::server::detail::ShouldOffloadToPdPrefill(
                     prepared.promptIds.size(), bestDecodeLcp, bestPrefillLcp,
-                    service->options.pdMinPrefillTokens);
+                    service->options.pdMinPrefillTokens) || concurrentShortOffload);
             if (!shouldOffloadToPrefill) {
                 service->RecordPdBypassed();
             } else {
@@ -5064,7 +5082,8 @@ int RunHttpServer(const ServerOptions& options,
                             if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)
                                 throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
                             if (options.IsPdMode() && options.reuseSessions) {
-                                const int prewarmDecode = std::max(0, aila::env::read_int("AILA_PD_PREWARM_DECODE_SESSIONS", 1));
+                                const int defaultPrewarmDecode = std::min<int>(4, std::max<int>(1, static_cast<int>(pw.sessionCapacity)));
+                                const int prewarmDecode = std::max(0, aila::env::read_int("AILA_PD_PREWARM_DECODE_SESSIONS", defaultPrewarmDecode));
                                 size_t prewarmCount = 0;
                                 if (pw.role == Service::WorkerRole::Decode) {
                                     prewarmCount = std::min<size_t>(static_cast<size_t>(prewarmDecode), pw.sessionCapacity);
