@@ -1692,7 +1692,7 @@ add_library(AilaInferenceProtocol STATIC
 target_compile_definitions(AilaInferenceProtocol PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceProtocol PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_include_directories(AilaInferenceProtocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaInferenceProtocol PUBLIC simdjson)
+target_link_libraries(AilaInferenceProtocol PUBLIC simdjson Threads::Threads)
 if(UNIX AND NOT APPLE)
     target_link_libraries(AilaInferenceProtocol PUBLIC rt)
 endif()

@@ -12,6 +12,7 @@
 #include "ipc/InferenceProtocol.hpp"
 #include "profile/Profiling.hpp"
 #include "simdjson.h"
+#include "utils/EnvUtils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -602,6 +603,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         (record->memory && !(record->memory->limits == *options.allocationLimits))) {
                         throw core::Error(core::ErrorCode::RuntimeFault, "Model factory did not enforce allocation limits");
                     }
+                    self->PrewarmPdShmPoolIfRequested();
                 } catch (...) {
                     failure = std::current_exception();
                     record->model.reset();
@@ -745,6 +747,68 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     }
 
 
+    static bool PdShmPoolEnabled() {
+        static const bool enabled = aila::env::read_flag("AILA_PD_SHM_POOL", true);
+        return enabled;
+    }
+
+    static size_t PdShmPoolMaxBytes() {
+        static const size_t bytes = []() -> size_t {
+            const int mb = std::clamp(aila::env::read_int_raw("AILA_PD_SHM_POOL_MAX_MB", 1024), 64, 4096);
+            return static_cast<size_t>(mb) << 20;
+        }();
+        return bytes;
+    }
+
+    static long CurrentPid() noexcept {
+#ifdef _WIN32
+        return static_cast<long>(::_getpid());
+#else
+        return static_cast<long>(::getpid());
+#endif
+    }
+
+    void PrewarmPdShmPoolIfRequested() noexcept {
+        try {
+            if (!PdShmPoolEnabled() || stopping.load() || abort.load()) return;
+            if (!aila::env::read_flag("AILA_PD_PREWARM_SHM_POOL", false)) return;
+            if (aila::env::read_int_raw("AILA_PD_PREWARM_DECODE_SESSIONS", 1) <= 0) return;
+            constexpr size_t kDefaultPoolSlotBytes = 256ull << 20;
+            const size_t slotBytes = std::min(kDefaultPoolSlotBytes, PdShmPoolMaxBytes());
+            if (slotBytes < (16ull << 20)) return;
+            {
+                std::lock_guard<std::mutex> lock(exportedTransfersMutex);
+                for (const auto& slot : shmPool) {
+                    if (slot.segment.Valid() && slot.segment.IsMapped()) return;
+                }
+            }
+            const std::string key = "aila_pd_pool_" + std::to_string(CurrentPid()) + "_0_g1";
+            const auto t0 = Clock::now();
+            auto segment = ipc::SharedMemorySegment::Create(key, slotBytes);
+            const auto t1 = Clock::now();
+            segment.PrefaultPages();
+            const auto t2 = Clock::now();
+            {
+                std::lock_guard<std::mutex> lock(exportedTransfersMutex);
+                if (!shmPool.empty() && shmPool[0].segment.Valid() && shmPool[0].segment.IsMapped()) return;
+                if (shmPool.empty()) shmPool.emplace_back();
+                shmPool[0].segment = std::move(segment);
+                shmPool[0].generation = 1;
+                shmPool[0].inUse = false;
+            }
+            const double createMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double prefaultMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            Log(1, "[PDTransfer] prewarmed SHM pool slot " + std::to_string(slotBytes >> 20) +
+                   " MiB in " + std::to_string(static_cast<int>(createMs + prefaultMs + 0.5)) +
+                   " ms (create=" + std::to_string(static_cast<int>(createMs + 0.5)) +
+                   " prefault=" + std::to_string(static_cast<int>(prefaultMs + 0.5)) + ")");
+        } catch (const std::exception& error) {
+            Log(2, std::string("[PDTransfer] SHM pool prewarm skipped: ") + error.what());
+        } catch (...) {
+            Log(2, "[PDTransfer] SHM pool prewarm skipped");
+        }
+    }
+
     void ExportState(const std::shared_ptr<Input>& input, wire::Command command) {
         RequireReady();
         auto record = Session(command.sessionId);
@@ -776,71 +840,88 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     const size_t required = record->session->EstimateStateTransferBytes();
                     constexpr size_t kDefaultPoolSlotBytes = 256ull << 20;
                     constexpr size_t kPoolGranularityBytes = 64ull << 20;
-                    constexpr size_t kMaxPooledSlotBytes = 512ull << 20;
+                    constexpr size_t kOversizedSlotThresholdBytes = 512ull << 20;
                     constexpr size_t kMaxPoolSlots = 4;
+                    const size_t maxPooledSlotBytes = PdShmPoolMaxBytes();
                     auto alignUp = [](size_t v, size_t g) { return ((v + g - 1) / g) * g; };
 
-                    static const bool s_shmPoolEnabled = []() {
-                        const char* env = std::getenv("AILA_PD_SHM_POOL");
-                        if (!env || !*env) return true;
-                        std::string_view sv(env);
-                        return !(sv == "0" || sv == "false" || sv == "FALSE" || sv == "off" || sv == "OFF");
-                    }();
-
-                    if (s_shmPoolEnabled && required > 0 && required <= kMaxPooledSlotBytes) {
+                    if (PdShmPoolEnabled() && required > 0 && required <= maxPooledSlotBytes) {
                         bool needCreate = false;
                         size_t allocCap = 0;
                         uint64_t newGen = 0;
+                        const bool requestOversized = required > kOversizedSlotThresholdBytes;
                         {
                             std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
                             size_t bestFit = kMaxPoolSlots;
                             size_t firstFree = kMaxPoolSlots;
+                            size_t oversizedSlot = kMaxPoolSlots;
                             for (size_t i = 0; i < self->shmPool.size(); ++i) {
-                                if (self->shmPool[i].inUse) continue;
+                                auto& slot = self->shmPool[i];
+                                const bool mapped = slot.segment.Valid() && slot.segment.IsMapped();
+                                if (mapped && slot.segment.Size() > kOversizedSlotThresholdBytes) {
+                                    if (oversizedSlot == kMaxPoolSlots) oversizedSlot = i;
+                                }
+                                if (slot.inUse) continue;
                                 if (firstFree == kMaxPoolSlots) firstFree = i;
-                                if (self->shmPool[i].segment.Valid() &&
-                                    self->shmPool[i].segment.IsMapped() &&
-                                    self->shmPool[i].segment.Size() >= required) {
-                                    bestFit = i;
-                                    break;
+                                if (mapped && slot.segment.Size() >= required) {
+                                    if (bestFit == kMaxPoolSlots ||
+                                        slot.segment.Size() < self->shmPool[bestFit].segment.Size()) {
+                                        bestFit = i;
+                                    }
                                 }
                             }
+                            auto setCreate = [&](size_t idx) {
+                                poolIdx = idx;
+                                self->shmPool[poolIdx].inUse = true;
+                                needCreate = true;
+                                newGen = ++self->shmPool[poolIdx].generation;
+                                allocCap = std::min(maxPooledSlotBytes,
+                                                    alignUp(std::max(required, kDefaultPoolSlotBytes),
+                                                            kPoolGranularityBytes));
+                                usedPool = true;
+                            };
                             if (bestFit < kMaxPoolSlots) {
                                 poolIdx = bestFit;
                                 self->shmPool[poolIdx].inUse = true;
                                 usedPool = true;
+                            } else if (requestOversized && oversizedSlot < kMaxPoolSlots &&
+                                       self->shmPool[oversizedSlot].inUse) {
+                                // Keep at most one oversized (>512 MiB) pooled slot; a concurrent
+                                // oversized transfer falls back to a one-shot segment.
+                            } else if (requestOversized && oversizedSlot < kMaxPoolSlots) {
+                                setCreate(oversizedSlot);
                             } else if (firstFree < kMaxPoolSlots) {
-                                poolIdx = firstFree;
-                                self->shmPool[poolIdx].inUse = true;
-                                needCreate = true;
-                                newGen = ++self->shmPool[poolIdx].generation;
-                                allocCap = std::min(kMaxPooledSlotBytes,
-                                                    alignUp(std::max(required, kDefaultPoolSlotBytes), kPoolGranularityBytes));
-                                usedPool = true;
+                                setCreate(firstFree);
                             } else if (self->shmPool.size() < kMaxPoolSlots) {
                                 poolIdx = self->shmPool.size();
                                 self->shmPool.emplace_back();
-                                self->shmPool[poolIdx].inUse = true;
-                                needCreate = true;
-                                newGen = ++self->shmPool[poolIdx].generation;
-                                allocCap = std::min(kMaxPooledSlotBytes,
-                                                    alignUp(std::max(required, kDefaultPoolSlotBytes), kPoolGranularityBytes));
-                                usedPool = true;
+                                setCreate(poolIdx);
                             }
                         }
                         if (usedPool) {
                             if (needCreate) {
-#ifdef _WIN32
-                                const long pid = static_cast<long>(::_getpid());
-#else
-                                const long pid = static_cast<long>(::getpid());
-#endif
-                                std::string newKey = "aila_pd_pool_" + std::to_string(pid) + "_" +
+                                std::string newKey = "aila_pd_pool_" + std::to_string(CurrentPid()) + "_" +
                                                      std::to_string(poolIdx) + "_g" + std::to_string(newGen);
+                                const auto tPool0 = Clock::now();
                                 auto freshSeg = ipc::SharedMemorySegment::Create(std::move(newKey), allocCap);
-                                freshSeg.PrefaultPages();
-                                std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
-                                self->shmPool[poolIdx].segment = std::move(freshSeg);
+                                const auto tPool1 = Clock::now();
+                                // Prefault normal pool slots so the first export avoids page-fault
+                                // storms; oversized (>512 MiB) slots are touched on first export
+                                // instead, avoiding a multi-hundred-ms eager zeroing stall.
+                                if (allocCap <= kOversizedSlotThresholdBytes) {
+                                    freshSeg.PrefaultPages();
+                                }
+                                const auto tPool2 = Clock::now();
+                                {
+                                    std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
+                                    self->shmPool[poolIdx].segment = std::move(freshSeg);
+                                }
+                                const double createMs = std::chrono::duration<double, std::milli>(tPool1 - tPool0).count();
+                                const double prefaultMs = std::chrono::duration<double, std::milli>(tPool2 - tPool1).count();
+                                self->Log(1, "[PDTransfer] SHM pool create slot=" + std::to_string(poolIdx) +
+                                             " mb=" + std::to_string(allocCap >> 20) +
+                                             " create_ms=" + std::to_string(static_cast<int>(createMs + 0.5)) +
+                                             " prefault_ms=" + std::to_string(static_cast<int>(prefaultMs + 0.5)));
                             }
                             void* dstPtr = nullptr;
                             size_t dstSize = 0;
@@ -951,13 +1032,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 uint32_t contextLength = 0;
                 try {
                     self->RequireReady();
-                    static const bool s_shmPoolImport = []() {
-                        const char* env = std::getenv("AILA_PD_SHM_POOL");
-                        if (!env || !*env) return true;
-                        std::string_view sv(env);
-                        return !(sv == "0" || sv == "false" || sv == "FALSE" || sv == "off" || sv == "OFF");
-                    }();
-                    if (s_shmPoolImport && transferKey.rfind("aila_pd_pool_", 0) == 0) {
+                    if (self->PdShmPoolEnabled() && transferKey.rfind("aila_pd_pool_", 0) == 0) {
                         const void* srcData = nullptr;
                         {
                             std::lock_guard<std::mutex> lock(self->importedShmCacheMutex);
@@ -980,13 +1055,19 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                                         }
                                     }
                                 }
+                                const auto tMap0 = Clock::now();
                                 auto fresh = ipc::SharedMemorySegment::OpenReadOnlyFull(
                                     transferKey, static_cast<size_t>(transferBytes));
+                                const auto tMap1 = Clock::now();
+                                const double mapMs = std::chrono::duration<double, std::milli>(tMap1 - tMap0).count();
                                 self->importedShmCache.push_front(std::move(fresh));
                                 while (self->importedShmCache.size() > 4) {
                                     self->importedShmCache.pop_back();
                                 }
                                 srcData = self->importedShmCache.front().Data();
+                                self->Log(1, "[PDTransfer] D mapped SHM key=" + transferKey +
+                                             " mb=" + std::to_string(static_cast<double>(transferBytes) / (1024.0 * 1024.0)) +
+                                             " map_ms=" + std::to_string(static_cast<int>(mapMs + 0.5)));
                             }
                         }
                         record->session->ImportState(srcData, static_cast<size_t>(transferBytes));

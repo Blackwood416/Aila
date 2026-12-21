@@ -1,9 +1,12 @@
 #include "ipc/SharedMemorySegment.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,6 +24,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+#include "ops/CpuTilePool.hpp"
 
 namespace aila::ipc {
 
@@ -272,8 +277,49 @@ void SharedMemorySegment::PrefaultPages() noexcept {
     if (!owner_ || !data_ || size_ == 0) return;
     volatile uint8_t* ptr = static_cast<volatile uint8_t*>(data_);
     constexpr size_t kPageBytes = 4096u;
-    for (size_t off = 0; off < size_; off += kPageBytes) {
-        ptr[off] = 0;
+    constexpr size_t kParallelThresholdBytes = 16ull << 20;
+    auto touch_range = [ptr](size_t page_begin, size_t page_end) {
+        for (size_t p = page_begin; p < page_end; ++p) {
+            ptr[p * 4096u] = 0;
+        }
+    };
+    const size_t page_count = (size_ + kPageBytes - 1) / kPageBytes;
+    size_t thread_count = 1;
+    if (size_ >= kParallelThresholdBytes) {
+        const auto plan = ops::cpu::CpuCorePartitionInfo();
+        const int partition_cores = plan.partitioned ? plan.count : plan.total;
+        thread_count = static_cast<size_t>(std::max(1, std::min(6, partition_cores)));
+        thread_count = std::min(thread_count, std::max<size_t>(1, page_count));
+    }
+    if (thread_count <= 1) {
+        touch_range(0, page_count);
+        ptr[size_ - 1] = 0;
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(thread_count);
+    const size_t pages_per_worker = (page_count + thread_count - 1) / thread_count;
+    try {
+        for (size_t t = 0; t < thread_count; ++t) {
+            const size_t begin = t * pages_per_worker;
+            if (begin >= page_count) break;
+            const size_t end = std::min(page_count, begin + pages_per_worker);
+            workers.emplace_back([&touch_range, begin, end] { touch_range(begin, end); });
+        }
+    } catch (...) {
+        for (auto& worker : workers) {
+            if (worker.joinable()) {
+                try { worker.join(); } catch (...) {}
+            }
+        }
+        touch_range(0, page_count);
+        ptr[size_ - 1] = 0;
+        return;
+    }
+    for (auto& worker : workers) {
+        if (worker.joinable()) {
+            try { worker.join(); } catch (...) {}
+        }
     }
     ptr[size_ - 1] = 0;
 }

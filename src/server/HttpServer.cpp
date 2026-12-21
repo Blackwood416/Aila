@@ -5026,6 +5026,17 @@ int RunHttpServer(const ServerOptions& options,
                                 wClientOpts.environmentOverrides.emplace_back(
                                     "AILA_Q4E_CPU_CORE_COUNT", std::to_string(workerCpuSlices[wi]->second));
                             }
+                            if (options.IsPdMode() && pw.role == Service::WorkerRole::Prefill) {
+                                const int defaultPrewarmDecode = options.reuseSessions
+                                    ? std::min<int>(4, std::max<int>(1, static_cast<int>(pw.sessionCapacity)))
+                                    : 0;
+                                const int prewarmDecode = std::max(0, aila::env::read_int(
+                                    "AILA_PD_PREWARM_DECODE_SESSIONS", defaultPrewarmDecode));
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_PD_PREWARM_SHM_POOL", prewarmDecode > 0 ? "1" : "0");
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_PD_PREWARM_DECODE_SESSIONS", std::to_string(prewarmDecode));
+                            }
 
                             host::InferenceModelOptions wModelOpts;
                             wModelOpts.maxSequenceLength = options.contextTokens;

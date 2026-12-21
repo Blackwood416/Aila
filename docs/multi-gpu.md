@@ -48,8 +48,9 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 | `--pd-min-prefill-tokens N` | `AILA_PD_MIN_PREFILL_TOKENS` | `256` | Smart hybrid routing threshold; requests with uncached tokens `< N` bypass P-Worker and run directly on D-Worker |
 | — | `AILA_PD_PREFILL_SESSIONS` | `1` | Max concurrent slots per P-Worker (`1..4`, capped by `--sessions`) |
 | — | `AILA_PD_QUEUE_TIMEOUT_MS` | `120000` | P-Worker queue wait timeout (ms) before falling back to D-Worker |
-| — | `AILA_PD_SHM_POOL` | `1` | Enable reusable pre-faulted SHM pool (default `256 MiB`) and overlapped DMA transfer |
-| — | `AILA_PD_PREWARM_DECODE_SESSIONS` | `1` | Pre-allocate idle sessions on startup to avoid cold `CreateSession` spikes |
+| — | `AILA_PD_SHM_POOL` | `1` | Enable reusable pre-faulted SHM pool (default `256 MiB`, P-worker startup prewarm) and overlapped DMA transfer |
+| — | `AILA_PD_SHM_POOL_MAX_MB` | `1024` | Maximum pooled SHM slot size in MiB (64–4096; at most one `> 512 MiB` slot retained) |
+| — | `AILA_PD_PREWARM_DECODE_SESSIONS` | `1` (up to `min(4, sessions)`) | Pre-allocate idle sessions on startup to avoid cold `CreateSession` spikes; also prewarms P-worker SHM pool when `> 0` |
 | — | `AILA_PD_DRAFT_SYNC` | `1` | Retain P-Worker MTP/DFlash 2 (`AILA_DFLASH2_GPU_CODEBOOKS=0`) and append draft state to `PdTransferHeader` v1 for D-Worker resumption (`0` frees draft VRAM on P-Worker) |
 
 ### Shared-Memory PLE Deduplication (Windows)
