@@ -1186,7 +1186,8 @@ void Qwen4ExpPle::execute_prepare_slot_batch(
 }
 
 void Qwen4ExpPle::worker_loop() {
-    if (ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
+    if (ops::cpu::TilePoolPinningEnabled() &&
+        (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         ops::cpu::PinCurrentThreadToNonWorkerCores();
     }
     while (true) {

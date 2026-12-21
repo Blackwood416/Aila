@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aila::runtime {
@@ -64,6 +65,8 @@ struct InferenceClientOptions {
     std::chrono::milliseconds handshakeTimeout{2000};
     std::chrono::milliseconds commandTimeout{30000};
     std::chrono::milliseconds shutdownTimeout{10000};
+    // Per-child environment overrides applied when launching the isolated Worker.
+    std::vector<std::pair<std::string, std::string>> environmentOverrides;
 };
 
 struct InferenceModelOptions {

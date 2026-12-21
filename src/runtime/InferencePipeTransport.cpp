@@ -4,6 +4,7 @@
 #include "ipc/Win32Pipe.hpp"
 #include "runtime/ChildEnvironment.hpp"
 #include "runtime/RuntimeDirectory.hpp"
+#include "utils/Win32Utf8.hpp"
 
 #include <Windows.h>
 #include <algorithm>
@@ -352,13 +353,18 @@ private:
 
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
-    const std::string& buildId, ExpectedInferenceIdentity& expected) {
+    const std::string& buildId, ExpectedInferenceIdentity& expected,
+    const std::vector<std::pair<std::string, std::string>>& environmentOverrides) {
     // RuntimeDirectory supplies the conventional Worker path when requested;
     // validate_paths additionally enforces the v1 handle/path isolation rules.
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
     auto validated = validate_paths(runtimeDirectory, selectedWorker);
     const auto systemRoot = system_root_directory();
-    auto environment = build_isolated_environment(current_environment(), validated.runtime, systemRoot);
+    auto inherited_env = current_environment();
+    for (const auto& [name, value] : environmentOverrides) {
+        inherited_env[aila::win32::utf8_to_wide(name, true)] = aila::win32::utf8_to_wide(value, true);
+    }
+    auto environment = build_isolated_environment(inherited_env, validated.runtime, systemRoot);
     auto transport = std::make_shared<PipeTransport>();
     Handle commandRead, responseWrite, eventWrite;
     pipe(commandRead, transport->commandWrite);
@@ -753,11 +759,19 @@ public:
 
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
-    const std::string& buildId, ExpectedInferenceIdentity& expected) {
+    const std::string& buildId, ExpectedInferenceIdentity& expected,
+    const std::vector<std::pair<std::string, std::string>>& environmentOverrides) {
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
     const auto validated = validate_paths(runtimeDirectory, selectedWorker);
     std::string path;
-    const std::vector<std::string> environment = isolated_environment(path);
+    std::vector<std::string> environment = isolated_environment(path);
+    for (const auto& [name, value] : environmentOverrides) {
+        const std::string prefix = name + "=";
+        environment.erase(std::remove_if(environment.begin(), environment.end(),
+            [&](const std::string& entry) { return entry.compare(0, prefix.size(), prefix) == 0; }),
+            environment.end());
+        environment.push_back(prefix + value);
+    }
     std::vector<char*> envp;
     envp.reserve(environment.size() + 1);
     for (const auto& entry : environment) envp.push_back(const_cast<char*>(entry.c_str()));

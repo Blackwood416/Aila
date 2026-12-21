@@ -4938,6 +4938,28 @@ int RunHttpServer(const ServerOptions& options,
                     }
                     const size_t numWorkers = plannedWorkers.size();
                     loadedWorkers.resize(numWorkers);
+                    std::vector<std::optional<std::pair<int, int>>> workerCpuSlices(numWorkers);
+                    const bool multiGpuCpuPartitionCandidate =
+                        numWorkers > 1 && (options.IsPdMode() || !options.dpDeviceSelectors.empty());
+                    if (multiGpuCpuPartitionCandidate) {
+                        const bool cpuPartitionExplicit =
+                            options.env.find("AILA_Q4E_CPU_CORE_BASE") != options.env.end() ||
+                            options.env.find("AILA_Q4E_CPU_CORE_COUNT") != options.env.end() ||
+                            ReadProcessEnvUtf8("AILA_Q4E_CPU_CORE_BASE").has_value() ||
+                            ReadProcessEnvUtf8("AILA_Q4E_CPU_CORE_COUNT").has_value();
+                        if (!cpuPartitionExplicit) {
+                            const int physCores = QueryHostPhysicalCoreCount();
+                            if (physCores >= static_cast<int>(numWorkers) * 4) {
+                                for (size_t wi = 0; wi < numWorkers; ++wi) {
+                                    const int base = static_cast<int>((wi * static_cast<size_t>(physCores)) / numWorkers);
+                                    const int end = static_cast<int>(((wi + 1) * static_cast<size_t>(physCores)) / numWorkers);
+                                    if (end - base >= 4) {
+                                        workerCpuSlices[wi] = std::make_pair(base, end - base);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (numWorkers >= 2) {
                         uint64_t totalRamBytes = 0;
 #ifdef _WIN32
@@ -4979,6 +5001,12 @@ int RunHttpServer(const ServerOptions& options,
                                 wClientOpts.limits.maxOutstandingTokens,
                                 uint64_t(pw.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
                             wClientOpts.maxDecodeBatchSize = pw.maxDecodeBatchSize;
+                            if (workerCpuSlices[wi]) {
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_Q4E_CPU_CORE_BASE", std::to_string(workerCpuSlices[wi]->first));
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_Q4E_CPU_CORE_COUNT", std::to_string(workerCpuSlices[wi]->second));
+                            }
 
                             host::InferenceModelOptions wModelOpts;
                             wModelOpts.maxSequenceLength = options.contextTokens;

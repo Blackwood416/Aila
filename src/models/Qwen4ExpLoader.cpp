@@ -1790,11 +1790,17 @@ void Qwen4ExpBnb4Backend::TrimDecodeRuntimeBuffers(Context& ctx) {
         throw std::invalid_argument("AILA_Q4E_DECODE_TRIM_CAP requires 0 or a capacity of at least 64");
     int trim_cap = explicit_trim_cap;
     const char* trim_reason = "explicit";
+    std::array<uint8_t, 8> dev_luid{};
+    const bool has_dev_luid = ctx.query_device_luid(dev_luid);
+    const auto query_dxgi = [&]() {
+        return has_dev_luid ? aila::QueryDxgiLocalVramByLuid(dev_luid.data())
+                            : aila::QueryDxgiLocalVram();
+    };
     aila::DxgiLocalVramInfo dxgi_before{};
     if (trim_cap == 0) {
         static const bool s_auto_trim = aila::env::read_flag("AILA_Q4E_AUTO_DECODE_TRIM", true);
         if (!s_auto_trim || runtime_seq_capacity_ <= 256) return;
-        dxgi_before = aila::QueryDxgiLocalVram();
+        dxgi_before = query_dxgi();
         const uint64_t trigger_bytes =
             static_cast<uint64_t>(std::max(128, aila::env::read_int("AILA_Q4E_DECODE_TRIM_TRIGGER_MB", 2048))) << 20;
         const uint64_t eff_trigger = (runtime_seq_capacity_ <= 1024)
@@ -1814,13 +1820,13 @@ void Qwen4ExpBnb4Backend::TrimDecodeRuntimeBuffers(Context& ctx) {
     // scratch and its host mirrors. The next large prefill grows normally.
     expert_executor_.AbortResidentCold();
     ctx.synchronize();
-    if (!dxgi_before.valid) dxgi_before = aila::QueryDxgiLocalVram();
+    if (!dxgi_before.valid) dxgi_before = query_dxgi();
     const int old_cap = runtime_seq_capacity_;
     const uint64_t bytes_before = ctx.current_allocated_bytes();
     runtime_seq_capacity_ = 0;
     ensure_runtime_buffers(ctx, trim_cap);
     const uint64_t bytes_after = ctx.current_allocated_bytes();
-    const auto dxgi_after = aila::QueryDxgiLocalVram();
+    const auto dxgi_after = query_dxgi();
     AILA_LOG_INFO("[Q4E DecodeTrim] reason=%s cap=%d->%d usm_mb=%.1f->%.1f freed_mb=%.1f dxgi_used_mb=%.0f->%.0f/%.0f dxgi_avail_mb=%.0f->%.0f",
         trim_reason, old_cap, runtime_seq_capacity_,
         bytes_before / (1024.0 * 1024.0), bytes_after / (1024.0 * 1024.0),

@@ -927,7 +927,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     auto stage_t = prof_clock::now();
     const bool is_prefill = !options.decode_verification && (options.prefill_remaining >= 0 || count > 1);
     if (!is_prefill && expert_executor_.cpu_overlap_enabled() &&
-        ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
+        ops::cpu::TilePoolPinningEnabled() &&
+        (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
             ops::cpu::PinCurrentThreadToNonWorkerCores();

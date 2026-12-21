@@ -1200,7 +1200,8 @@ private:
 // tests have no SYCL dependencies or GPU runtime imports.
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const std::filesystem::path&, const std::filesystem::path&,
-    const std::string&, ExpectedInferenceIdentity&);
+    const std::string&, ExpectedInferenceIdentity&,
+    const std::vector<std::pair<std::string, std::string>>& environmentOverrides);
 
 InferenceClient::InferenceClient(std::shared_ptr<detail::InferenceConnection> connection)
     : connection_(std::move(connection)) { connection_->AddOwner(); }
@@ -1213,7 +1214,8 @@ std::shared_ptr<InferenceClient> InferenceClient::Start(
     if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, options.limits, error))
         throw InferenceClientError(ClientErrorCode::RemoteError, error.message, wire::ErrorCode::InvalidArgument);
     ExpectedInferenceIdentity expected;
-    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected);
+    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected,
+                                                 options.environmentOverrides);
     return Connect(std::move(transport), std::move(expected), std::move(options));
 }
 

@@ -176,4 +176,7 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// Host physical core count (Windows RelationProcessorCore / Linux sysfs topology).
+int QueryHostPhysicalCoreCount();
+
 } // namespace aila::server

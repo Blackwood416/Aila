@@ -1,6 +1,7 @@
 #pragma once
 
 #include "utils/EnvUtils.hpp"
+#include "profile/Profiling.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -350,8 +351,83 @@ inline int PhysicalCoreCount() { return int(PhysicalCoreIds().size()); }
 
 inline int PerformanceCoreCount() { return PhysicalCoreLayoutInfo().performance_core_count; }
 
+struct CpuCorePartition {
+    int base = 0;
+    int count = 0;
+    int end = 0;
+    int total = 0;
+    bool partitioned = false;
+};
+
+namespace detail {
+
+inline CpuCorePartition ResolveCpuCorePartition(int total, int requested_base, int requested_count) {
+    CpuCorePartition plan;
+    plan.total = std::max(0, total);
+    if (plan.total <= 0) return plan;
+    const int req_base = std::max(0, requested_base);
+    const int req_count = std::max(0, requested_count);
+    if (req_base == 0 && req_count == 0) return plan;
+    const int base = std::min(req_base, plan.total);
+    int count = req_count > 0 ? req_count : (plan.total - base);
+    count = std::min(count, plan.total - base);
+    if (base >= plan.total || count < 4) return plan;
+    plan.base = base;
+    plan.count = count;
+    plan.end = base + count;
+    plan.partitioned = true;
+    return plan;
+}
+
+inline int CpuWorkerCoreForPlan(const CpuCorePartition& plan, int total) {
+    if (plan.partitioned) return plan.base + (plan.count >= 6 ? 2 : 1);
+    return total >= 4 ? 2 : -1;
+}
+
+inline int TilePoolWorkerCoreForPlan(const CpuCorePartition& plan, int worker_index,
+                                     int first_core, int total) {
+    if (worker_index < 0) return -1;
+    if (plan.partitioned) {
+        const int begin = CpuWorkerCoreForPlan(plan, total) + 1;
+        const int span = plan.end - begin;
+        if (span <= 0) return -1;
+        return begin + (worker_index % span);
+    }
+    if (total < 6) return -1;
+    const int begin = std::clamp(first_core, 2, total - 1);
+    return begin + (worker_index % (total - begin));
+}
+
+inline int DefaultTilePoolThreadsForPlan(const CpuCorePartition& plan, int total) {
+    if (plan.partitioned) {
+        return std::clamp(plan.count - (plan.count >= 6 ? 2 : 1), 1, 8);
+    }
+    return std::clamp(total / 2, 1, 8);
+}
+
+} // namespace detail
+
+inline CpuCorePartition CpuCorePartitionInfo() {
+    static const CpuCorePartition plan = [] {
+        const int total = PhysicalCoreCount();
+        return detail::ResolveCpuCorePartition(
+            total,
+            aila::env::read_int_raw("AILA_Q4E_CPU_CORE_BASE", 0),
+            aila::env::read_int_raw("AILA_Q4E_CPU_CORE_COUNT", 0));
+    }();
+    return plan;
+}
+
+inline int CpuWorkerCore() {
+    return detail::CpuWorkerCoreForPlan(CpuCorePartitionInfo(), PhysicalCoreCount());
+}
+
 inline void PinCurrentThreadToCore(int core_index) {
     if (core_index < 0) return;
+    const auto partition = CpuCorePartitionInfo();
+    if (partition.partitioned) {
+        core_index = std::clamp(core_index, partition.base, partition.end - 1);
+    }
 #if defined(_WIN32)
     const auto& ids = PhysicalCoreIds();
     const int logical_cpu = (core_index < int(ids.size())) ? ids[size_t(core_index)] : core_index;
@@ -376,16 +452,12 @@ inline void PinCurrentThreadToCore(int core_index) {
 }
 
 inline int TilePoolWorkerCore(int worker_index, int first_core) {
-    if (worker_index < 0) return -1;
-    const int total = PhysicalCoreCount();
-    if (total < 6) return -1;
-    const int begin = std::clamp(first_core, 2, total - 1);
-    return begin + (worker_index % (total - begin));
+    return detail::TilePoolWorkerCoreForPlan(
+        CpuCorePartitionInfo(), worker_index, first_core, PhysicalCoreCount());
 }
 
 inline int DefaultTilePoolThreads() {
-    const int total = PhysicalCoreCount();
-    return std::clamp(total / 2, 1, 8);
+    return detail::DefaultTilePoolThreadsForPlan(CpuCorePartitionInfo(), PhysicalCoreCount());
 }
 
 // Single source for the worker count: the pool, the executor job width, and the
@@ -399,9 +471,26 @@ inline int ConfiguredTilePoolThreads() {
 }
 
 inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserved_count = -1) {
+    const auto partition = CpuCorePartitionInfo();
 #if defined(_WIN32)
     const auto& ids = PhysicalCoreIds();
     const int total = int(ids.size());
+    if (partition.partitioned) {
+        const int non_worker_end = CpuWorkerCore();
+        if (non_worker_end <= partition.base) return;
+        GROUP_AFFINITY target{};
+        target.Group = WORD(unsigned(ids[size_t(partition.base)]) / 64u);
+        for (int i = partition.base; i < non_worker_end; ++i) {
+            const int logical_cpu = ids[size_t(i)];
+            if (WORD(unsigned(logical_cpu) / 64u) == target.Group) {
+                target.Mask |= (KAFFINITY(1) << (unsigned(logical_cpu) & 63u));
+            }
+        }
+        if (target.Mask != 0 && SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr)) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        return;
+    }
     if (total < 6) return;
     const int workers = reserved_count > 0 ? reserved_count : ConfiguredTilePoolThreads();
     const int end = std::clamp(reserved_begin + workers, reserved_begin, total);
@@ -420,6 +509,24 @@ inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserve
 #elif defined(__linux__)
     const auto& ids = PhysicalCoreIds();
     const int total = int(ids.size());
+    if (partition.partitioned) {
+        const int non_worker_end = CpuWorkerCore();
+        if (non_worker_end <= partition.base) return;
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        int count = 0;
+        for (int i = partition.base; i < non_worker_end; ++i) {
+            const int logical_cpu = ids[size_t(i)];
+            if (logical_cpu >= 0 && logical_cpu < CPU_SETSIZE) {
+                CPU_SET(logical_cpu, &mask);
+                ++count;
+            }
+        }
+        if (count > 0) {
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+        }
+        return;
+    }
     if (total < 6) return;
     const int workers = reserved_count > 0 ? reserved_count : ConfiguredTilePoolThreads();
     const int end = std::clamp(reserved_begin + workers, reserved_begin, total);
@@ -448,6 +555,7 @@ inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserve
         (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
     }
 #else
+    (void)partition;
     (void)reserved_begin;
     (void)reserved_count;
 #endif
@@ -456,6 +564,19 @@ inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserve
 inline bool TilePoolPinningEnabled() {
     static const bool enabled = aila::env::read_flag("AILA_Q4E_CPU_POOL_PIN", true);
     return enabled;
+}
+
+inline void LogCpuCorePartitionOnce() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const auto plan = CpuCorePartitionInfo();
+        const int total = PhysicalCoreCount();
+        const int base = plan.partitioned ? plan.base : 0;
+        const int end = plan.partitioned ? plan.end : total;
+        AILA_LOG_INFO("[Q4E CpuPool] partition=[%d,%d)/%d worker_core=%d tile_threads=%d pin=%d",
+                      base, end, total, CpuWorkerCore(), ConfiguredTilePoolThreads(),
+                      TilePoolPinningEnabled() ? 1 : 0);
+    });
 }
 
 inline int TilePoolSpinMicroseconds() {
@@ -472,6 +593,7 @@ public:
     explicit CpuTilePool(int threads, int first_core = 3) {
         if (threads < 1 || threads > 18) throw std::invalid_argument(
             "CPU tile pool requires 1..18 threads");
+        LogCpuCorePartitionOnce();
         const bool pin = TilePoolPinningEnabled();
         try {
             workers_.reserve(threads - 1);

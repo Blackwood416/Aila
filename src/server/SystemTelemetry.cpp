@@ -460,6 +460,8 @@ HardwareSnapshot SystemTelemetrySampler::Sample() {
     return impl_ ? impl_->Sample() : HardwareSnapshot{};
 }
 
+int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
+
 } // namespace aila::server
 #else // Linux
 
@@ -945,6 +947,8 @@ SystemTelemetrySampler::~SystemTelemetrySampler() { delete impl_; }
 HardwareSnapshot SystemTelemetrySampler::Sample() {
     return impl_ ? impl_->Sample() : HardwareSnapshot{};
 }
+
+int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
 
 } // namespace aila::server
 

@@ -1452,6 +1452,65 @@ void test_cpu_tile_pool_topology_and_pinning() {
         expect(rpl_layout.core_ids[size_t(i)] >= 16, "13700K E-cores ordered after P-cores");
     }
 
+    // 8. Multi-worker exclusive CPU core partition planning
+    {
+        using ops::cpu::detail::ResolveCpuCorePartition;
+        using ops::cpu::detail::CpuWorkerCoreForPlan;
+        using ops::cpu::detail::TilePoolWorkerCoreForPlan;
+        using ops::cpu::detail::DefaultTilePoolThreadsForPlan;
+        const auto unpart = ResolveCpuCorePartition(16, 0, 0);
+        expect(!unpart.partitioned, "partition disabled by default");
+        expect(CpuWorkerCoreForPlan(unpart, 16) == 2, "unpartitioned worker core == 2");
+        expect(TilePoolWorkerCoreForPlan(unpart, 0, 3, 16) == 3 &&
+               TilePoolWorkerCoreForPlan(unpart, 12, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(unpart, 13, 3, 16) == 3,
+               "unpartitioned tile cores start at 3 and wrap");
+        expect(DefaultTilePoolThreadsForPlan(unpart, 16) == 8,
+               "unpartitioned default tile threads == clamp(total/2,1,8)");
+        const auto p0 = ResolveCpuCorePartition(16, 0, 8);
+        const auto p1 = ResolveCpuCorePartition(16, 8, 8);
+        expect(p0.partitioned && p0.base == 0 && p0.end == 8 && p0.count == 8,
+               "partition 0=[0,8)");
+        expect(p1.partitioned && p1.base == 8 && p1.end == 16 && p1.count == 8,
+               "partition 1=[8,16)");
+        expect(CpuWorkerCoreForPlan(p0, 16) == 2 && CpuWorkerCoreForPlan(p1, 16) == 10,
+               "partition worker cores are base+2 for count>=6");
+        expect(TilePoolWorkerCoreForPlan(p0, 0, 3, 16) == 3 &&
+               TilePoolWorkerCoreForPlan(p0, 4, 3, 16) == 7 &&
+               TilePoolWorkerCoreForPlan(p0, 5, 3, 16) == 3,
+               "tile cores stay inside [worker+1,end) and wrap");
+        expect(TilePoolWorkerCoreForPlan(p1, 0, 3, 16) == 11 &&
+               TilePoolWorkerCoreForPlan(p1, 4, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(p1, 5, 3, 16) == 11,
+               "second partition tile cores stay inside [11,16)");
+        expect(DefaultTilePoolThreadsForPlan(p0, 16) == 6 &&
+               DefaultTilePoolThreadsForPlan(p1, 16) == 6,
+               "partitioned tile threads == count-2 clamped");
+        const auto p4 = ResolveCpuCorePartition(16, 12, 8);
+        expect(p4.partitioned && p4.base == 12 && p4.count == 4 && p4.end == 16,
+               "partition count clamps to total");
+        expect(CpuWorkerCoreForPlan(p4, 16) == 13 &&
+               TilePoolWorkerCoreForPlan(p4, 0, 3, 16) == 14 &&
+               TilePoolWorkerCoreForPlan(p4, 1, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(p4, 2, 3, 16) == 14 &&
+               DefaultTilePoolThreadsForPlan(p4, 16) == 3,
+               "count=4 partition uses base+1 worker core and 3 tile threads");
+        const auto p6 = ResolveCpuCorePartition(16, 8, 6);
+        expect(p6.partitioned && CpuWorkerCoreForPlan(p6, 16) == 10 &&
+               TilePoolWorkerCoreForPlan(p6, 0, 3, 16) == 11 &&
+               TilePoolWorkerCoreForPlan(p6, 2, 3, 16) == 13 &&
+               TilePoolWorkerCoreForPlan(p6, 3, 3, 16) == 11 &&
+               DefaultTilePoolThreadsForPlan(p6, 16) == 4,
+               "count=6 partition uses base+2 worker core and 4 tile threads");
+        expect(!ResolveCpuCorePartition(16, 0, 3).partitioned &&
+               !ResolveCpuCorePartition(16, 14, 8).partitioned &&
+               !ResolveCpuCorePartition(16, 16, 4).partitioned,
+               "invalid or too-small partitions fall back to unpartitioned");
+        const auto base_only = ResolveCpuCorePartition(16, 8, 0);
+        expect(base_only.partitioned && base_only.base == 8 && base_only.count == 8 && base_only.end == 16,
+               "base-only partition extends to total");
+    }
+
 #ifdef __linux__
     const auto& live_ids = ops::cpu::PhysicalCoreIds();
     const int live_total = ops::cpu::PhysicalCoreCount();

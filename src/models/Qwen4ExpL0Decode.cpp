@@ -1236,7 +1236,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     double prof_head_ms = 0.0;
 
     if (expert_executor_.cpu_overlap_enabled() &&
-        ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
+        ops::cpu::TilePoolPinningEnabled() &&
+        (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
             ops::cpu::PinCurrentThreadToNonWorkerCores();
@@ -2820,7 +2821,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
     double prof_head_ms = 0.0;
 
     if (expert_executor_.cpu_overlap_enabled() &&
-        ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
+        ops::cpu::TilePoolPinningEnabled() &&
+        (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
             ops::cpu::PinCurrentThreadToNonWorkerCores();
