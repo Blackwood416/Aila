@@ -696,13 +696,13 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
         if (micro_chunk < 0) {
             // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
-            //   <=1024: single chunk (avoids small-tile XMX underutilization)
-            //   <=3072: 1024 (2-3 chunks)
-            //   <=6144: 2048 (2-3 chunks)
-            //   > 6144: 4096 (keeps >=128 tok/expert for LargeTile XMX while overlapping stages)
-            if (count <= 1024) micro_chunk = 0;
-            else if (count <= 3072) micro_chunk = 1024;
-            else if (count <= 6144) micro_chunk = 2048;
+            //   <=3072: single chunk (pipelining overhead outweighs overlap at small pp)
+            //   <=4096: 2048 (2 chunks, best at pp=4096)
+            //   <=12288: 3072 (3-4 chunks, best at pp=6144/8192/12288)
+            //   >12288: 4096 (keeps >=128 tok/expert for LargeTile XMX at 16K+)
+            if (count <= 3072) micro_chunk = 0;
+            else if (count <= 4096) micro_chunk = 2048;
+            else if (count <= 12288) micro_chunk = 3072;
             else micro_chunk = 4096;
         }
         if (micro_chunk > 0 && count > micro_chunk) {
