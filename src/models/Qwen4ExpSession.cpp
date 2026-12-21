@@ -1434,41 +1434,48 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
             chunks.back().push_back(i);
             chunkBytes.back() += pieces[i].bytes;
         }
-        uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
-        const auto t_kvdev0 = std::chrono::steady_clock::now();
-        std::vector<sycl::event> dmaEvents(chunks.size());
-        auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
-        auto enqueue_dma = [&](size_t c) {
-            uint8_t* dst = slot(c);
-            size_t off = 0;
-            sycl::event ev{};
-            for (size_t pi : chunks[c]) {
-                const auto& p = pieces[pi];
-                ev = ctx.memcpy_d2h_async(dst + off, p.src, p.bytes);
-                off += p.bytes;
+        if (!chunks.empty()) {
+            uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
+            const auto t_kvdev0 = std::chrono::steady_clock::now();
+            std::vector<sycl::event> dmaEvents(chunks.size());
+            auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
+            auto enqueue_dma = [&](size_t c) {
+                uint8_t* dst = slot(c);
+                size_t off = 0;
+                sycl::event ev{};
+                for (size_t pi : chunks[c]) {
+                    const auto& p = pieces[pi];
+                    ev = ctx.memcpy_d2h_async(dst + off, p.src, p.bytes);
+                    off += p.bytes;
+                }
+                dmaEvents[c] = ev;
+            };
+            auto copy_chunk = [&](size_t c) {
+                uint8_t* src = slot(c);
+                const auto& idxs = chunks[c];
+                std::vector<size_t> offs(idxs.size(), 0);
+                size_t off = 0;
+                for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
+                const size_t threads = PdCopyThreads(chunkBytes[c]);
+                RunPdParallel(idxs.size(), threads, [&](size_t k) {
+                    const auto& p = pieces[idxs[k]];
+                    std::memcpy(p.dst, src + offs[k], p.bytes);
+                });
+            };
+            try {
+                enqueue_dma(0);
+                for (size_t c = 0; c < chunks.size(); ++c) {
+                    if (c + 1 < chunks.size()) enqueue_dma(c + 1);
+                    dmaEvents[c].wait_and_throw();
+                    copy_chunk(c);
+                }
+            } catch (...) {
+                try { ctx.synchronize(); } catch (...) {}
+                throw;
             }
-            dmaEvents[c] = ev;
-        };
-        auto copy_chunk = [&](size_t c) {
-            uint8_t* src = slot(c);
-            const auto& idxs = chunks[c];
-            std::vector<size_t> offs(idxs.size(), 0);
-            size_t off = 0;
-            for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
-            const size_t threads = PdCopyThreads(chunkBytes[c]);
-            RunPdParallel(idxs.size(), threads, [&](size_t k) {
-                const auto& p = pieces[idxs[k]];
-                std::memcpy(p.dst, src + offs[k], p.bytes);
-            });
-        };
-        enqueue_dma(0);
-        for (size_t c = 0; c < chunks.size(); ++c) {
-            if (c + 1 < chunks.size()) enqueue_dma(c + 1);
-            dmaEvents[c].wait_and_throw();
-            copy_chunk(c);
+            kvMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_kvdev0).count();
         }
-        kvMs += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_kvdev0).count();
     }
 
     const double ms = std::chrono::duration<double, std::milli>(
@@ -1862,44 +1869,51 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
             chunks.back().push_back(i);
             chunkBytes.back() += pieces[i].bytes;
         }
-        uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
-        const auto t_kvdev0 = std::chrono::steady_clock::now();
-        std::vector<sycl::event> dmaEvents(chunks.size());
-        auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
-        auto copy_to_slot = [&](size_t c) {
-            uint8_t* dst = slot(c);
-            const auto& idxs = chunks[c];
-            std::vector<size_t> offs(idxs.size(), 0);
-            size_t off = 0;
-            for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
-            const size_t threads = PdCopyThreads(chunkBytes[c]);
-            RunPdParallel(idxs.size(), threads, [&](size_t k) {
-                const auto& p = pieces[idxs[k]];
-                std::memcpy(dst + offs[k], p.src, p.bytes);
-            });
-        };
-        auto enqueue_h2d = [&](size_t c) {
-            uint8_t* src = slot(c);
-            size_t off = 0;
-            sycl::event ev{};
-            for (size_t pi : chunks[c]) {
-                const auto& p = pieces[pi];
-                ev = ctx.memcpy_h2d_async(p.dst, src + off, p.bytes);
-                off += p.bytes;
+        if (!chunks.empty()) {
+            uint8_t* kvStaging = EnsurePdPinnedStagingBuffer(ctx, pd_pinned_staging_, 2 * kKvDevChunkBytes);
+            const auto t_kvdev0 = std::chrono::steady_clock::now();
+            std::vector<sycl::event> dmaEvents(chunks.size());
+            auto slot = [&](size_t c) -> uint8_t* { return kvStaging + (c % 2) * kKvDevChunkBytes; };
+            auto copy_to_slot = [&](size_t c) {
+                uint8_t* dst = slot(c);
+                const auto& idxs = chunks[c];
+                std::vector<size_t> offs(idxs.size(), 0);
+                size_t off = 0;
+                for (size_t k = 0; k < idxs.size(); ++k) { offs[k] = off; off += pieces[idxs[k]].bytes; }
+                const size_t threads = PdCopyThreads(chunkBytes[c]);
+                RunPdParallel(idxs.size(), threads, [&](size_t k) {
+                    const auto& p = pieces[idxs[k]];
+                    std::memcpy(dst + offs[k], p.src, p.bytes);
+                });
+            };
+            auto enqueue_h2d = [&](size_t c) {
+                uint8_t* src = slot(c);
+                size_t off = 0;
+                sycl::event ev{};
+                for (size_t pi : chunks[c]) {
+                    const auto& p = pieces[pi];
+                    ev = ctx.memcpy_h2d_async(p.dst, src + off, p.bytes);
+                    off += p.bytes;
+                }
+                dmaEvents[c] = ev;
+            };
+            try {
+                copy_to_slot(0);
+                enqueue_h2d(0);
+                for (size_t c = 0; c < chunks.size(); ++c) {
+                    if (c + 1 < chunks.size()) {
+                        copy_to_slot(c + 1);
+                        enqueue_h2d(c + 1);
+                    }
+                    dmaEvents[c].wait_and_throw();
+                }
+            } catch (...) {
+                try { ctx.synchronize(); } catch (...) {}
+                throw;
             }
-            dmaEvents[c] = ev;
-        };
-        copy_to_slot(0);
-        enqueue_h2d(0);
-        for (size_t c = 0; c < chunks.size(); ++c) {
-            if (c + 1 < chunks.size()) {
-                copy_to_slot(c + 1);
-                enqueue_h2d(c + 1);
-            }
-            dmaEvents[c].wait_and_throw();
+            kvMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_kvdev0).count();
         }
-        kvMs += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_kvdev0).count();
     }
 
     PublishGdnHostHeadsToDevice(ctx, session);

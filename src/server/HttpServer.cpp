@@ -3456,6 +3456,7 @@ void RequestRun::Execute() noexcept {
             // when the Decode side already has another in-flight request and no
             // Decode prefix cache to preserve.
             const bool concurrentShortOffload =
+                prepared.promptIds.size() >= 2 &&
                 prepared.promptIds.size() < service->options.pdMinPrefillTokens &&
                 bestDecodeLcp == 0 &&
                 service->ActiveInferenceCount() > 1;
