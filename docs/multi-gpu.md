@@ -10,9 +10,9 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 | Mode | Flags | Strengths | Best For | Dual-A770 Reference |
 |---|---|---|---|---|
-| **PP (Pipeline Parallelism)** | `--pp-devices 0,1` | Pools VRAM across GPUs (100% MoE experts resident in VRAM), unlocks 512K GPU-resident KV | Single-stream speed & long-context VRAM pooling | `qwen4exp_nf4`: `c=1` MTP `112–124.6 tok/s`, DFlash 2 `183.0 tok/s` (`pp512`); `c=4` Ping-Pong `253.6 tok/s`; `c=8` `314.4 tok/s` |
-| **DP (Data Parallelism)** | `--dp-devices 0,1` | Launches `W` independent Workers with LCP prefix-aware routing and per-GPU fault isolation | Balanced concurrent throughput without frequent huge cold prefills | `c=2` `103.7`, `c=4` `138.8`, `c=8` `215.7 tok/s` (`263.9` pure decode); MTP `c=2` `142.1–143.7 tok/s` |
-| **PD (Prefill-Decode Disaggregation)** | `--pd-prefill-devices 0 --pd-decode-devices 1` | P-Worker handles heavy prefill, D-Worker handles continuous decode; `L-1` state handoff over OS named shared memory with smart hybrid routing | Mixed long prefill bursts + low-latency streaming decode | 4-way mixed (2 active streams + `4.3K`/`8.7K` cold prefill): TPOT P99 **`63.7 ms`** (DP `253.4` / PP `268.2 ms`), avg **`52.5 tok/s`** (DP `26.0` / PP `23.5`); 45K heavy burst: P99 **`47.6 ms`** (DP `3,047.7 ms`), `3.62×` stream speed |
+| **PP (Pipeline Parallelism)** | `--pp-devices 0,1` | Pools VRAM across GPUs (100% MoE experts resident in VRAM), unlocks 512K GPU-resident KV | Single-stream speed & long-context VRAM pooling | `qwen4exp_nf4`: `c=1` MTP `112–124.6 tok/s`, DFlash 2 `183.0 tok/s` (`pp512`); `c=4` Ping-Pong `253.6 tok/s`; `c=8` `314.4 tok/s`; retuned auto micro-chunk cuts `2K`/`3K` prefill by `-14.7%`/`-18.5%` |
+| **DP (Data Parallelism)** | `--dp-devices 0,1` | Launches `W` independent Workers with disjoint CPU core partitions, LCP prefix-aware routing, and per-GPU fault isolation | Balanced concurrent throughput without frequent huge cold prefills | `256 tok/req` (CPU-partitioned): `c=2` **`110.8`** (`+23.9%`), `c=4` **`153.6`** (`+25.4%`), `c=8` **`200.4 tok/s`** (`+17.8%`); `128 tok/req` `c=8` `215.7 tok/s` (`263.9` pure decode); MTP `c=2` `142.1–143.7 tok/s` |
+| **PD (Prefill-Decode Disaggregation)** | `--pd-prefill-devices 0 --pd-decode-devices 1` | P-Worker handles heavy prefill, D-Worker handles continuous decode; `L-1` state handoff over warm SHM pool with smart hybrid routing & concurrent short-prompt offload | Mixed long prefill bursts + low-latency streaming decode | 4-way mixed (2 active streams + `4.3K`/`8.7K` cold prefill): TPOT P99 **`47.5 ms`** (DP `253.4` / PP `268.2 ms`), Max **`78.95 ms`** (`0` stalls `>250 ms`), avg **`61.1 tok/s`**; 45K heavy burst: P99 **`47.6 ms`** (DP `3,047.7 ms`), `3.62×` stream speed |
 
 ---
 
@@ -26,7 +26,7 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 |---|---|---|---|
 | `--pp-devices IDS` | `AILA_PP_DEVICES` | off | Comma-separated raw Level Zero GPU indices (at least 2, e.g., `0,1`) |
 | `--pp-split LAYERS` | `AILA_PP_SPLIT` | equal (or VRAM-weighted on heterogeneous DG2) | Per-stage layer counts (e.g., `20,20`) summing to model layers. When omitted on heterogeneous DG2, splits in 4-layer blocks weighted by VRAM (e.g., 40L `A770+A750` -> `[28, 12]`) |
-| `--pp-prefill-micro-chunk N` | `AILA_PP_PREFILL_MICRO_CHUNK` | `auto` (`-1`) | Double-buffered prefill micro-chunk size (`0` disables) |
+| `--pp-prefill-micro-chunk N` | `AILA_PP_PREFILL_MICRO_CHUNK` | `auto` (`-1`) | Double-buffered prefill micro-chunk size (`0` disables). Auto schedule: `<=3072 -> 0`, `<=4096 -> 2048`, `<=12288 -> 3072`, `>12288 -> 4096` |
 | — | `AILA_PP_PINGPONG` | `1` | Enable PP ping-pong decode scheduling |
 | — | `AILA_PP_SPEC_PINGPONG` | `1` | Enable speculative PP ping-pong (`MTP` / `DFlash 2`) |
 | — | `AILA_PP_SHARED_CTX` | platform default | Share Level Zero context across stages |
@@ -48,17 +48,19 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 | `--pd-min-prefill-tokens N` | `AILA_PD_MIN_PREFILL_TOKENS` | `256` | Smart hybrid routing threshold; requests with uncached tokens `< N` bypass P-Worker and run directly on D-Worker |
 | — | `AILA_PD_PREFILL_SESSIONS` | `1` | Max concurrent slots per P-Worker (`1..4`, capped by `--sessions`) |
 | — | `AILA_PD_QUEUE_TIMEOUT_MS` | `120000` | P-Worker queue wait timeout (ms) before falling back to D-Worker |
-| — | `AILA_PD_SHM_POOL` | `1` | Enable reusable pre-faulted SHM pool (default `256 MiB`, P-worker startup prewarm) and overlapped DMA transfer |
+| — | `AILA_PD_SHM_POOL` | `1` | Enable reusable pre-faulted SHM pool (default `256 MiB`, startup prewarm, parallel prefault, `2×64 MiB` chunked async `kvDevJobs` DMA, and background async `ReleaseTransfer`) |
 | — | `AILA_PD_SHM_POOL_MAX_MB` | `1024` | Maximum pooled SHM slot size in MiB (64–4096; at most one `> 512 MiB` slot retained) |
-| — | `AILA_PD_PREWARM_DECODE_SESSIONS` | `1` (up to `min(4, sessions)`) | Pre-allocate idle sessions on startup to avoid cold `CreateSession` spikes; also prewarms P-worker SHM pool when `> 0` |
+| — | `AILA_PD_PREWARM_DECODE_SESSIONS` | `min(4, max(1, sessions))` | Pre-allocate idle sessions on startup on D-workers (and 1 on P-workers when `> 0`) to avoid cold `CreateSession` spikes; also prewarms P-worker SHM pool when `> 0` |
 | — | `AILA_PD_DRAFT_SYNC` | `1` | Retain P-Worker MTP/DFlash 2 (`AILA_DFLASH2_GPU_CODEBOOKS=0`) and append draft state to `PdTransferHeader` v1 for D-Worker resumption (`0` frees draft VRAM on P-Worker) |
 
-### Shared-Memory PLE Deduplication (Windows)
+### Shared-Memory PLE Deduplication (Windows) & Per-Worker CPU Partitioning
 
 | Env Var | Default | Description |
 |---|---|---|
 | `AILA_Q4E_PLE_SHM` | `1` | Windows only: share the read-only `11.92 GiB` `--ple-host-ram` N-gram arena across DP/PD workers via `Local\AilaPleArena_<hash>` (`0` forces private `VirtualAlloc` per worker) |
 | `AILA_Q4E_PLE_SHM_KEY` | empty | Optional custom key mixed into the SHM fingerprint to isolate independent server instances |
+| `AILA_Q4E_CPU_CORE_BASE` | auto (`0` single-worker) | Starting physical core index for a worker's CPU cold-expert pool. Automatically partitioned into disjoint slices per worker in DP/PD mode when host physical cores `>= numWorkers * 4` |
+| `AILA_Q4E_CPU_CORE_COUNT` | auto (all cores) | Number of contiguous physical cores assigned to a worker (e.g., `[0,8)` and `[8,16)` on a 16-core dual-A770 host; prevents cross-worker `HIGHEST`-priority thread contention) |
 
 ---
 
@@ -83,7 +85,7 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 
 ## Runtime Semantics & Observability
 
-- **PD `L-1` handoff & smart hybrid routing**: For cold requests with uncached tokens `>= --pd-min-prefill-tokens`, P-Worker prefills `prompt[0..L-2]` and exports full state (PLE, 30 GDN layers, 10 QSA KV layers) over named shared memory (Windows `Local\<key>` / Linux POSIX `shm_open`). With `kv_stream=1`, KV copies directly between pinned host memory and SHM (**zero GPU KV copy**). D-Worker imports state, runs native forward/sampling on `prompt[L-1]`, and registers the prefix cache so follow-up turns bypass P-Worker (`-80.8%` TTFT at 5.6K, `-94.3%` at 14.4K).
+- **PD `L-1` handoff & smart hybrid routing**: For cold requests with uncached tokens `>= --pd-min-prefill-tokens` (as well as concurrent short cold prompts with `>= 2` tokens and zero D-Worker prefix hit while D-Worker already has an active decode stream), P-Worker prefills `prompt[0..L-2]` and exports full state (PLE, 30 GDN layers, 10 QSA KV layers) over named shared memory (Windows `Local\<key>` / Linux POSIX `shm_open`). With `kv_stream=1`, KV copies directly between pinned host memory and SHM (**zero GPU KV copy**); device-resident `kvDevJobs` use `2×64 MiB` double-buffered async DMA overlapped with parallel SHM copies, and successful `ReleaseTransfer` RPCs drain asynchronously off the TTFT critical path. D-Worker imports state, runs native forward/sampling on `prompt[L-1]`, and registers the prefix cache so follow-up turns bypass P-Worker (`-80.8%` TTFT at 5.6K, `-94.3%` at 14.4K).
 - **Fault isolation**: If all P-Workers exit unexpectedly, `/health` remains HTTP `200` with `"status": "degraded"` and new requests transparently fall back to D-Workers. In DP mode, a dead worker degrades capacity and triggers automatic failover before headers are sent.
 - **Telemetry**: `GET /health` and `GET /api/telemetry` expose `dp_size`, `pp_*`, `pd_*` (`pd_routed_requests`, `pd_bypassed_requests`, `pd_fallback_requests`, `pd_last_transfer_bytes`, `pd_last_transfer_ms`), and per-worker `workers[]`. Both the **WebUI Monitor** and **Obsidian TUI** automatically render topology badges and per-worker cards when running in multi-GPU mode.
 
@@ -109,20 +111,23 @@ All numbers below use `Qwen4-35B-A3B-BNB-NF4` on dual **Intel Arc A770 16 GB** (
 
 ### Multi-Stage Stress Bench (`tools/bench/multigpu_stress_bench.py`)
 
-Runs a cold ladder (`3.2K` -> `104.7K` tokens), `65s` idle multi-turn cache retention, 4-way mixed burst (2 warm 4K + 2 cold long), and post-stress health regression (`--mtp=off`):
+Runs a cold ladder (`3.2K` -> `104.7K` tokens), `65s` idle multi-turn cache retention, 4-way mixed burst (2 warm 4K + 2 cold long), and post-stress health regression (with `AILA_Q4E_PLE_SHM=1`, per-worker CPU partitioning, warm SHM pool + async release):
 
-| Mode | Startup | `3.2K` / `12.6K` / `25.8K` / `51.8K` / `104.7K` (s) | 65s Idle Turn 2 / Turn 3 | 4-Way Burst (warm / cold) | Result |
+| Mode | Startup / Peak RAM | `3.2K` / `12.6K` / `25.8K` / `51.8K` / `104.7K` (s) | 65s Idle Turn 2 / Turn 3 | 4-Way Burst (warm / cold) | Result |
 |---|---:|---|---|---|---|
-| **PP** | `49.1 s` | `2.85` / `6.34` / `10.96` / `21.15` / `43.10` | `0.38 s` (`11,095/11,122`) / `2.36 s` (`11,129/11,779`) | `13.70–13.73 s` / `13.76 s` | **PASS** |
-| **DP** | `77.9 s` | `3.15` / `7.58` / `14.46` / `27.58` / `55.78` | `5.07 s` (`11,097/11,124`) / `8.15 s` (`11,131/11,781`) | `8.18–10.36 s` / `8.38–11.11 s` | **PASS** |
-| **PD** | `89.9 s` | `3.22` / `7.75` / `14.72` / `27.78` / `55.91` | `0.57 s` (`11,098/11,125`) / `1.72 s` (`11,132/11,782`) | **`1.94–2.39 s`** / `7.44–16.40 s` | **PASS** |
+| **PP Base** | `37.0 s` / `11.7 GiB` | `2.71` / `6.18` / `11.06` / `21.30` / `43.72` | `0.39 s` (`11,123/11,151`) / `2.76 s` (`11,157/11,813`) | `13.82–13.87 s` / `13.87–13.89 s` | **PASS** |
+| **DP Base** | `105.5 s` / `36.2 GiB` | `6.95` / `7.99` / `14.85` / `27.94` / `55.80` | `0.64 s` (`11,124/11,152`) / `6.76 s` (`11,158/11,814`) | `8.55–11.58 s` / `8.67–11.63 s` | **PASS** |
+| **PD Base** | `91.5 s` / `24.0 GiB` | `2.98` / `7.41` / `14.31` / `27.36` / `55.77` | `0.58 s` (`11,115/11,143`) / `3.06 s` (`11,149/11,805`) | **`2.56 s`** / `7.45–16.43 s` | **PASS** |
+| **PD + DFlash 2** | `59.7 s` / `25.3 GiB` | `3.28` / `7.59` / `14.50` / `27.59` / `55.93` | `0.60 s` (`11,125/11,153`) / `3.17 s` (`11,159/11,815`) | **`3.04–3.07 s`** / `7.42–16.42 s` | **PASS** |
 
-- **PD SHM transfers (256 MiB warm pool)**: `5.9K` / `11.3K` / `17.4K` (`125.4` / `182.1` / `246.1 MB`) hand off in `79.0–94.7` / `95.2` / `127.3 ms` (`6.53–7.93 GB/s` export); `104.7K` (`1,165.1 MB`) transfers in `1,469.9 ms`.
+- **PD SHM transfers (prewarmed pool + parallel prefault + chunked async DMA + async release)**:
+  - Dedicated transfer benchmarks: `16K` first handoff `95.2 ms`, steady-state **`78.6–79.9 ms`** (`-80.9%` / `5.2×` vs initial `412 ms`); `64K` steady-state **`175.3 ms`** (`-84.7%` / `6.5×` vs initial `1,142 ms`, peak RAM `20.2 GiB`).
+  - Full stress ladder: `3.2K` / `12.6K` (`96.5` / `196.2 MB`) hand off in **`79.4` / `79.0 ms`**; `104.7K` (`1,165.1 MB`, one-shot above `AILA_PD_SHM_POOL_MAX_MB=1024`) drops from `1,469.9 ms` to **`1,073.7 ms`** (`PD + DFlash 2`: `1,175.2 MB` in **`1,194.5 ms`**, all `import_dflash2` `ok=1` in `10.8–11.5 ms`, `104.7K` decode `60.0 tok/s`).
 - **Windows shared-memory `--ple-host-ram` deduplication (`AILA_Q4E_PLE_SHM=1`)**:
-  - **DP**: startup `82.4 s -> 53.6 s`, peak RAM `46.4 GiB` (`57.8 GiB` on 65s-idle run) `-> 23.3 GiB`; `25.8K` / `104.7K` at `1,930.3 / 51.1` and `1,919.6 / 38.1 tok/s` (`pp / tg_net`).
-  - **PD**: startup `132.7 s -> 52.1 s` (**2.5×**), peak RAM `56.0 GiB -> 22.3 GiB` (**`-60%`**); `25.8K` / `104.7K` at `1,893.6 / 63.4` and `1,895.1 / 49.5 tok/s` (`pp / tg_net`).
+  - **DP**: warm startup `82.4 s -> 53.6 s`, peak RAM `57.8 GiB` (pre-SHM) `-> 23.3–36.2 GiB` (`0 B` duplicated on worker 1); `25.8K` / `104.7K` at `1,894–1,930` pp.
+  - **PD**: warm startup `132.7 s -> 52.1 s` (**2.5×**), peak RAM `56.0 GiB -> 22.3–24.0 GiB` (**`-57%` to `-60%`**); `25.8K` / `104.7K` at `1,922.6 / 62.2` and `1,916.2 / 48.6 tok/s` (`pp / tg_net`).
 - **`--no-ple-host-ram` (mmap)**: PP / DP / PD all pass `3.2K -> 104.7K` + 65s idle + 4-way burst with peak RAM `11.3 / 35.8 / 23.6 GiB` and startup `21.7 / 41.5 / 84.1 s` (cold page cache may show `~507 MB/s` disk read bursts).
-- **Verified fixes**: serialized per-row QSA block selection in batch L0 decode to prevent `wg_hist` races (`L=3` `ZE_RESULT_ERROR_DEVICE_LOST`); preserved PD request start timestamp for accurate `/api/telemetry` `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s`; fixed PLE `conv_state` channel size in PD transfer (10/10 state hashes bitwise identical at `pos=8946`).
+- **Verified fixes & tuning**: per-adapter LUID-based `QueryDxgiLocalVramByLuid()` for secondary-GPU VRAM telemetry and auto-`DecodeTrim`; automatic per-worker physical CPU core partitioning in DP/PD; serialized per-row QSA block selection in batch L0 decode to prevent `wg_hist` races (`L=3` `ZE_RESULT_ERROR_DEVICE_LOST`); preserved PD request start timestamp for accurate `/api/telemetry` `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s`; fixed PLE `conv_state` channel size in PD transfer (10/10 state hashes bitwise identical at `pos=8946`).
 
 ```powershell
 python tools/bench/multigpu_stress_bench.py `
@@ -163,5 +168,4 @@ Host RAM warnings fire automatically when launching `>= 2` DP/PD workers with `<
 
 - **Linux `--ple-host-ram`**: Cross-process SHM deduplication is currently Windows-only (`Local\AilaPleArena_<hash>`). On Linux, multi-worker runs allocate private `malloc` copies per worker (`2× 11.92 GiB`); on memory-constrained hosts, disable `--ple-host-ram` and use mmap + `AILA_Q4E_PLE_PREFETCH=1`.
 - **PD `cached_tokens` accounting**: P-Worker internal `p_cached` hits are not exported in OpenAI `usage.prompt_tokens_details.cached_tokens` (which reports D-Worker reuse only). `/api/telemetry` `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s` include P-Worker prefill + SHM handoff + D-Worker first token.
-- **Windows multi-GPU `QueryDxgiLocalVram()`**: Secondary workers (e.g., `worker:llm:1`) currently read DXGI adapter 0 in logs (affects telemetry and auto-`DecodeTrim` triggering only, not correctness).
 - **Hardware probe**: Run [`AilaMultiGpuProbe`](../tools/diagnostics/MULTIGPU_PROBE_README.md) to measure topology, PCIe bandwidth, and P2P/copy behavior before deployment. *Xe2 support in the probe is diagnostic-only and does not imply official Aila inference support.*
