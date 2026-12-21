@@ -420,6 +420,7 @@ public:
         }
     }
     ~Service() {
+        StopPdReleaseThread();
         DefaultServerLog().SetObserver(nullptr);
         StopTelemetrySampling();
         StopMemorySampling();
@@ -568,6 +569,82 @@ public:
         const uint64_t seq = ++pdTransferSeq;
         return "aila_pd_" + std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) +
                "_" + std::to_string(seq);
+    }
+
+    struct PdReleaseJob {
+        size_t workerIndex = 0;
+        std::shared_ptr<host::InferenceClient> client;
+        std::string key;
+    };
+
+    bool EnqueuePdRelease(size_t workerIndex,
+                          std::shared_ptr<host::InferenceClient> client,
+                          std::string key) noexcept {
+        if (!client || key.empty()) return false;
+        try {
+            std::lock_guard<std::mutex> lock(pdReleaseMutex);
+            if (pdReleaseStop) return false;
+            if (!pdReleaseThread.joinable()) {
+                pdReleaseThread = std::thread([this] { PdReleaseLoop(); });
+            }
+            pdReleaseQueue.push_back(PdReleaseJob{workerIndex, std::move(client), std::move(key)});
+            try {
+                ++pdPendingReleaseByWorker[workerIndex];
+            } catch (...) {
+                pdReleaseQueue.pop_back();
+                throw;
+            }
+        } catch (...) {
+            return false;
+        }
+        pdReleaseCv.notify_one();
+        return true;
+    }
+
+    void WaitForPendingPdRelease(size_t workerIndex, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(pdReleaseMutex);
+        pdReleaseCv.wait_for(lock, timeout, [&] {
+            auto it = pdPendingReleaseByWorker.find(workerIndex);
+            return it == pdPendingReleaseByWorker.end() || it->second == 0;
+        });
+    }
+
+    void StopPdReleaseThread() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(pdReleaseMutex);
+            pdReleaseStop = true;
+        }
+        pdReleaseCv.notify_all();
+        if (pdReleaseThread.joinable()) {
+            try { pdReleaseThread.join(); } catch (...) {}
+        }
+    }
+
+    void PdReleaseLoop() noexcept {
+        for (;;) {
+            PdReleaseJob job;
+            {
+                std::unique_lock<std::mutex> lock(pdReleaseMutex);
+                pdReleaseCv.wait(lock, [&] { return !pdReleaseQueue.empty() || pdReleaseStop; });
+                if (pdReleaseQueue.empty()) {
+                    if (pdReleaseStop) return;
+                    continue;
+                }
+                job = std::move(pdReleaseQueue.front());
+                pdReleaseQueue.pop_front();
+            }
+            try {
+                if (job.client) job.client->ReleaseTransfer(std::move(job.key), 5s);
+            } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lock(pdReleaseMutex);
+                auto it = pdPendingReleaseByWorker.find(job.workerIndex);
+                if (it != pdPendingReleaseByWorker.end() && it->second > 0) {
+                    if (--it->second == 0) pdPendingReleaseByWorker.erase(it);
+                }
+            }
+            pdReleaseCv.notify_all();
+        }
     }
 
     std::shared_ptr<host::InferenceClient> WorkerClientAt(size_t workerIndex) const {
@@ -1778,6 +1855,7 @@ public:
     }
 
     bool FinishShutdown() {
+        StopPdReleaseThread();
         DefaultServerLog().SetObserver(nullptr);
         StopTelemetrySampling();
         StopMemorySampling();
@@ -2700,6 +2778,12 @@ private:
     std::atomic<uint64_t> pdFallbackRequests{0};
     std::atomic<uint64_t> pdLastTransferBytes{0};
     std::atomic<uint64_t> pdLastTransferUs{0};
+    std::mutex pdReleaseMutex;
+    std::condition_variable pdReleaseCv;
+    std::deque<PdReleaseJob> pdReleaseQueue;
+    std::unordered_map<size_t, size_t> pdPendingReleaseByWorker;
+    std::thread pdReleaseThread;
+    bool pdReleaseStop = false;
     std::unordered_map<std::string, uint32_t> visionTokenCountCache;
     std::deque<std::string> visionTokenCountOrder;
     uint64_t prefixHits = 0, cachedPromptTokens = 0;
@@ -3586,6 +3670,7 @@ void RequestRun::Execute() noexcept {
                             }
                         }
 
+                        service->WaitForPendingPdRelease(usedPrefillWorker, 5s);
                         const auto xferStartAt = Clock::now();
                         const std::string xferKey = service->NextPdTransferKey();
                         const auto expInfo = pSession->ExportState(xferKey, RemainingBudget());
@@ -3638,9 +3723,16 @@ void RequestRun::Execute() noexcept {
                                         "PD state import length mismatch on Decode worker");
                                 }
                                 const uint64_t xferBytes = exportedBytes;
-                                releaseExportedTransfer();
+                                const auto xferDoneAt = Clock::now();
                                 const auto xferUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                                    Clock::now() - xferStartAt).count();
+                                    xferDoneAt - xferStartAt).count();
+                                if (service->EnqueuePdRelease(usedPrefillWorker, exportOwnerClient, exportedKey)) {
+                                    exportedKey.clear();
+                                    exportedBytes = 0;
+                                    exportOwnerClient.reset();
+                                } else {
+                                    releaseExportedTransfer();
+                                }
                                 const auto totalPdMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     Clock::now() - pdStartAt).count();
                                 cachedPromptTokens = pdPrefix.size();
