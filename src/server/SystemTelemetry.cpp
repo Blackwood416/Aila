@@ -594,10 +594,7 @@ std::string LookupPciName(const std::string& pciAddress) {
     return vendor.empty() ? std::string{} : "PCI " + vendor + ":" + product;
 }
 
-struct EngineCounters {
-    uint64_t cycles = 0;
-    uint64_t totalCycles = 0;
-};
+
 
 } // namespace
 
@@ -622,8 +619,9 @@ struct SystemTelemetrySampler::Impl {
     std::string gpuPci;
     std::string gpuName;
     uint64_t vramTotalBytes = 0;
-    // Per DRM client (pid:client-id) and engine class: last cycle counters.
-    std::map<std::string, std::map<std::string, EngineCounters>> prevEngines;
+    // Per DRM client (client-id or pid:fd) and engine class: last fdinfo counters.
+    DrmClientEngineMap prevEngines;
+    SteadyClock::time_point prevEngineTime{};
     bool hasEnginePrev = false;
 
     Impl() {
@@ -640,9 +638,10 @@ struct SystemTelemetrySampler::Impl {
             hasDiskPrev = true;
         }
         InitGpu();
-        std::map<std::string, std::map<std::string, EngineCounters>> engines;
+        DrmClientEngineMap engines;
         if (!gpuPci.empty() && ReadEngines(engines)) {
             prevEngines = std::move(engines);
+            prevEngineTime = SteadyClock::now();
             hasEnginePrev = true;
         }
     }
@@ -787,7 +786,7 @@ struct SystemTelemetrySampler::Impl {
     // Sum DRM fdinfo engine counters for every readable client of the
     // selected GPU. Processes of other users are not visible without
     // privileges, so the load covers this user's GPU clients.
-    bool ReadEngines(std::map<std::string, std::map<std::string, EngineCounters>>& engines) const {
+    bool ReadEngines(DrmClientEngineMap& engines) const {
         DIR* proc = opendir("/proc");
         if (!proc) return false;
         while (const dirent* process = readdir(proc)) {
@@ -806,26 +805,14 @@ struct SystemTelemetrySampler::Impl {
                 if (fstatat(dirfd(fds), fd->d_name, &st, 0) != 0 ||
                     !IsTelemetryDrmDevice(st)) continue;
                 std::ifstream in(fdinfoDir + fd->d_name);
-                std::string line, pdev, clientId;
-                std::map<std::string, EngineCounters> counters;
-                bool isDrm = false;
+                std::string line;
+                DrmFdinfoSample sample;
                 while (std::getline(in, line)) {
-                    const auto colon = line.find(':');
-                    if (colon == std::string::npos) continue;
-                    const std::string key = line.substr(0, colon);
-                    size_t start = line.find_first_not_of(" \t", colon + 1);
-                    const std::string value = start == std::string::npos ? std::string{} : line.substr(start);
-                    if (key == "drm-driver") isDrm = true;
-                    else if (key == "drm-pdev") pdev = value;
-                    else if (key == "drm-client-id") clientId = value;
-                    else if (key.rfind("drm-total-cycles-", 0) == 0)
-                        counters[key.substr(17)].totalCycles = std::strtoull(value.c_str(), nullptr, 10);
-                    else if (key.rfind("drm-cycles-", 0) == 0)
-                        counters[key.substr(11)].cycles = std::strtoull(value.c_str(), nullptr, 10);
+                    ParseDrmFdinfoLine(line, sample);
                 }
-                if (!isDrm || pdev != gpuPci || counters.empty()) continue;
+                if (!sample.isDrm || sample.pdev != gpuPci || sample.counters.empty()) continue;
                 // A client can be open through several fds; key by client id.
-                engines[clientId.empty() ? std::string(pid) + ":" + fd->d_name : clientId] = std::move(counters);
+                engines[sample.clientId.empty() ? std::string(pid) + ":" + fd->d_name : sample.clientId] = std::move(sample.counters);
             }
             closedir(fds);
         }
@@ -886,32 +873,16 @@ struct SystemTelemetrySampler::Impl {
         }
 
         if (!gpuPci.empty()) {
-            std::map<std::string, std::map<std::string, EngineCounters>> engines;
+            DrmClientEngineMap engines;
             if (ReadEngines(engines)) {
+                const auto now = SteadyClock::now();
                 if (hasEnginePrev) {
-                    // Per engine class: busy cycles across clients over the
-                    // elapsed GPU timestamp cycles; report the busiest class.
-                    std::map<std::string, std::pair<uint64_t, uint64_t>> perClass;
-                    for (const auto& [client, counters] : engines) {
-                        const auto previous = prevEngines.find(client);
-                        if (previous == prevEngines.end()) continue;
-                        for (const auto& [engine, now] : counters) {
-                            const auto before = previous->second.find(engine);
-                            if (before == previous->second.end()) continue;
-                            if (now.cycles < before->second.cycles || now.totalCycles <= before->second.totalCycles) continue;
-                            auto& slot = perClass[engine];
-                            slot.first += now.cycles - before->second.cycles;
-                            slot.second = std::max(slot.second, now.totalCycles - before->second.totalCycles);
-                        }
-                    }
-                    double load = 0.0;
-                    for (const auto& [engine, value] : perClass) {
-                        if (value.second == 0) continue;
-                        load = std::max(load, 100.0 * static_cast<double>(value.first) / static_cast<double>(value.second));
-                    }
-                    snap.gpuLoadPct = std::clamp(load, 0.0, 100.0);
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - prevEngineTime).count();
+                    const uint64_t elapsedNs = elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0ULL;
+                    snap.gpuLoadPct = ComputeDrmEngineLoadPct(prevEngines, engines, elapsedNs);
                 }
                 prevEngines = std::move(engines);
+                prevEngineTime = now;
                 hasEnginePrev = true;
             }
         }
