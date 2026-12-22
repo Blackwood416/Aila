@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,11 +55,7 @@ public:
         special_tokens_[name] = id;
         added_token_ids_.insert(id);
         true_special_token_ids_.insert(id);
-        special_token_order_.push_back(name);
-        std::sort(special_token_order_.begin(), special_token_order_.end(),
-                  [](const std::string& a, const std::string& b) {
-                      return a.size() > b.size();
-                  });
+        rebuild_special_token_index();
     }
 
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
@@ -106,14 +104,32 @@ private:
     // tokens verbatim).
     std::unordered_map<std::string, int> special_tokens_;
     std::vector<std::string> special_token_order_;
+    std::array<bool, 256> special_first_byte_{};
     std::unordered_set<int> added_token_ids_;
     std::unordered_set<int> true_special_token_ids_;
+
+    void rebuild_special_token_index() {
+        special_token_order_.clear();
+        special_token_order_.reserve(special_tokens_.size());
+        special_first_byte_.fill(false);
+        for (const auto& [token, _] : special_tokens_) {
+            if (token.empty()) continue;
+            special_token_order_.push_back(token);
+            special_first_byte_[static_cast<unsigned char>(token[0])] = true;
+        }
+        std::sort(special_token_order_.begin(), special_token_order_.end(),
+                  [](const std::string& a, const std::string& b) {
+                      if (a.size() != b.size()) return a.size() > b.size();
+                      return a < b;
+                  });
+    }
 
     // BPE 编码核心: 将 byte 序列进行 BPE 合并
     std::vector<std::string> bpe_encode(const std::vector<std::string>& tokens) const;
 
     // 将 UTF-8 文本拆分为初始 token (byte-level BPE 的初始化)
     std::vector<std::string> pretokenize(const std::string& text) const;
+    void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
 
     // 将单个 word 拆分为字符级别 token
     std::vector<std::string> split_to_chars(const std::string& word) const;

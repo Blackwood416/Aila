@@ -20,7 +20,7 @@ struct Utf8Char {
     size_t bytes = 1;
 };
 
-Utf8Char decode_utf8_char(const std::string& text, size_t offset) {
+Utf8Char decode_utf8_char(std::string_view text, size_t offset) {
     Utf8Char out{};
     if (offset >= text.size()) {
         return out;
@@ -127,7 +127,7 @@ bool is_letter_or_mark_cp(uint32_t cp) {
     return is_letter_cp(cp) || is_mark_cp(cp);
 }
 
-bool is_ascii_case_insensitive_match(const std::string& text,
+bool is_ascii_case_insensitive_match(std::string_view text,
                                      size_t offset,
                                      const char* literal) {
     for (size_t i = 0; literal[i] != '\0'; ++i) {
@@ -215,6 +215,7 @@ bool Tokenizer::load(const std::string& model_dir) {
     merge_rank_.clear();
     special_tokens_.clear();
     special_token_order_.clear();
+    special_first_byte_.fill(false);
     added_token_ids_.clear();
     true_special_token_ids_.clear();
     chat_template_.clear();
@@ -618,15 +619,7 @@ bool Tokenizer::load(const std::string& model_dir) {
     load_special_tokens_from_tokenizer_json();
     load_added_tokens_from_tokenizer_config_json();
 
-    special_token_order_.reserve(special_tokens_.size());
-    for (const auto& [token, _] : special_tokens_) {
-        special_token_order_.push_back(token);
-    }
-    std::sort(special_token_order_.begin(), special_token_order_.end(),
-              [](const std::string& a, const std::string& b) {
-                  if (a.size() != b.size()) return a.size() > b.size();
-                  return a < b;
-              });
+    rebuild_special_token_index();
 
     auto find_special = [&](const std::string& token) -> int {
         auto it = special_tokens_.find(token);
@@ -661,26 +654,47 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
     std::vector<std::string> result;
     if (text.empty()) return result;
 
-    auto try_match_special = [&](size_t offset, std::string& matched) -> bool {
-        for (const auto& token : special_token_order_) {
-            if (offset + token.size() <= text.size() &&
-                text.compare(offset, token.size(), token) == 0) {
-                matched = token;
-                return true;
+    // Split on added/special tokens before regex pretokenization (matching
+    // HuggingFace tokenizers AddedVocabulary semantics). This guarantees no
+    // regex branch (space+punct, whitespace backtracking, letters, etc.) can
+    // consume across a special-token boundary or see the start of a special
+    // token as trailing non-whitespace for `\s+(?!\S)`.
+    const std::string_view full(text);
+    size_t plain_begin = 0;
+    size_t pos = 0;
+    while (pos < full.size()) {
+        const std::string* matched = nullptr;
+        if (special_first_byte_[static_cast<unsigned char>(full[pos])]) {
+            for (const auto& token : special_token_order_) {
+                if (pos + token.size() <= full.size() &&
+                    full.compare(pos, token.size(), token) == 0) {
+                    matched = &token;
+                    break;
+                }
             }
         }
-        return false;
-    };
+        if (matched) {
+            if (pos > plain_begin) {
+                pretokenize_plain_segment(full.substr(plain_begin, pos - plain_begin), result);
+            }
+            result.push_back(*matched);
+            pos += matched->size();
+            plain_begin = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (plain_begin < full.size()) {
+        pretokenize_plain_segment(full.substr(plain_begin), result);
+    }
 
+    return result;
+}
+
+void Tokenizer::pretokenize_plain_segment(std::string_view text,
+                                          std::vector<std::string>& result) const {
     size_t i = 0;
     while (i < text.size()) {
-        std::string special;
-        if (try_match_special(i, special)) {
-            result.push_back(special);
-            i += special.size();
-            continue;
-        }
-
         const size_t start = i;
         const Utf8Char cur = decode_utf8_char(text, i);
 
@@ -691,9 +705,8 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
             for (const char* suffix : contractions) {
                 if (is_ascii_case_insensitive_match(text, i + cur.bytes, suffix)) {
                     size_t len = cur.bytes + std::strlen(suffix);
-                    result.push_back(text.substr(i, len));
+                    result.emplace_back(text.substr(i, len));
                     i += len;
-                    special.clear();
                     break;
                 }
             }
@@ -701,7 +714,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                 continue;
             }
             if (is_ascii_case_insensitive_match(text, i + cur.bytes, "d")) {
-                result.push_back(text.substr(i, cur.bytes + 1));
+                result.emplace_back(text.substr(i, cur.bytes + 1));
                 i += cur.bytes + 1;
                 continue;
             }
@@ -719,7 +732,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                         }
                         j += cp.bytes;
                     }
-                    result.push_back(text.substr(start, j - start));
+                    result.emplace_back(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -735,13 +748,13 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                 }
                 j += cp.bytes;
             }
-            result.push_back(text.substr(start, j - start));
+            result.emplace_back(text.substr(start, j - start));
             i = j;
             continue;
         }
 
         if (is_digit_cp(cur.cp)) {
-            result.push_back(text.substr(i, cur.bytes));
+            result.emplace_back(text.substr(i, cur.bytes));
             i += cur.bytes;
             continue;
         }
@@ -768,7 +781,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                         }
                         j += cp.bytes;
                     }
-                    result.push_back(text.substr(start, j - start));
+                    result.emplace_back(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -780,12 +793,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
             !is_digit_cp(cur.cp) &&
             !is_whitespace_cp(cur.cp)) {
             size_t j = i + cur.bytes;
-            std::string dummy;
             while (j < text.size()) {
-                // Stop merging if a special token (like <|im_end|>) starts here
-                if (try_match_special(j, dummy)) {
-                    break;
-                }
                 Utf8Char cp = decode_utf8_char(text, j);
                 if (is_whitespace_cp(cp.cp) || is_letter_or_mark_cp(cp.cp) || is_digit_cp(cp.cp)) {
                     break;
@@ -799,7 +807,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                 }
                 j += cp.bytes;
             }
-            result.push_back(text.substr(start, j - start));
+            result.emplace_back(text.substr(start, j - start));
             i = j;
             continue;
         }
@@ -825,7 +833,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                         }
                         j += nl.bytes;
                     }
-                    result.push_back(text.substr(start, j - start));
+                    result.emplace_back(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -834,7 +842,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                 // (`[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`,
                 // ` ?[^\s\p{L}\p{M}\p{N}]+` or standalone `\s+`).
                 if (last_ws > start) {
-                    result.push_back(text.substr(start, last_ws - start));
+                    result.emplace_back(text.substr(start, last_ws - start));
                     i = last_ws;
                     continue;
                 }
@@ -849,16 +857,14 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
                 }
                 j += cp.bytes;
             }
-            result.push_back(text.substr(start, j - start));
+            result.emplace_back(text.substr(start, j - start));
             i = j;
             continue;
         }
 
-        result.push_back(text.substr(i, cur.bytes));
+        result.emplace_back(text.substr(i, cur.bytes));
         i += cur.bytes;
     }
-
-    return result;
 }
 
 std::vector<std::string> Tokenizer::pretokenize_sentencepiece(
@@ -883,11 +889,13 @@ std::vector<std::string> Tokenizer::pretokenize_sentencepiece(
 
     while (i < text.size()) {
         const std::string* match = nullptr;
-        for (const auto& token : special_token_order_) {
-            if (i + token.size() <= text.size() &&
-                text.compare(i, token.size(), token) == 0) {
-                match = &token;
-                break;
+        if (special_first_byte_[static_cast<unsigned char>(text[i])]) {
+            for (const auto& token : special_token_order_) {
+                if (i + token.size() <= text.size() &&
+                    text.compare(i, token.size(), token) == 0) {
+                    match = &token;
+                    break;
+                }
             }
         }
         if (match) {

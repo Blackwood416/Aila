@@ -23,7 +23,7 @@ namespace {
 
 int current_pid() {
 #ifdef _WIN32
-    return current_pid();
+    return ::_getpid();
 #else
     return static_cast<int>(::getpid());
 #endif
@@ -182,6 +182,90 @@ int main() {
         check("encode special:false added tokens remain atomic",
               encoded_added == std::vector<int>{5, 0, 6},
               ids_to_string(encoded_added));
+
+        std::filesystem::remove_all(dir);
+        dir.clear();
+
+        // Issue #47: special tokens immediately following trailing spaces or
+        // space+punctuation must remain atomic instead of being consumed by
+        // the ` ?[^\s\p{L}\p{M}\p{N}]+` branch or split by `\s+(?!\S)`.
+        dir = std::filesystem::temp_directory_path() /
+              ("aila-tokenizer-issue47-" + std::to_string(current_pid()));
+        std::filesystem::create_directories(dir);
+        write_file(dir / "vocab.json",
+                   "{\"Hello\":0,\"user\":1,\"\u010a\":2,\"\u0120\":3,"
+                   "\"\u0120\u0120\":4,\"!\":5,\"\u0120!\":6,\".\":7,"
+                   "\"\u0120.\":8,\"?\":9,\"\u0120?\":10,\"'\":11,"
+                   "\"<\":12,\"|\":13,\"i\":14,\"m\":15,\"_\":16,\"e\":17,"
+                   "\"n\":18,\"d\":19,\">\":20,"
+                   "\"H\":25,\"l\":26,\"o\":27,\"u\":28,\"s\":29,\"r\":30,"
+                   "\"He\":31,\"Hel\":32,\"Hell\":33,\"us\":34,\"use\":35}");
+        write_file(dir / "merges.txt",
+                   "#version: 0.2\n"
+                   "H e\n"
+                   "He l\n"
+                   "Hel l\n"
+                   "Hell o\n"
+                   "u s\n"
+                   "us e\n"
+                   "use r\n"
+                   "\u0120 \u0120\n"
+                   "\u0120 !\n"
+                   "\u0120 .\n"
+                   "\u0120 ?\n");
+        write_file(dir / "tokenizer.json",
+                   "{\"added_tokens\":["
+                   "{\"id\":21,\"content\":\"<|im_start|>\",\"special\":true},"
+                   "{\"id\":22,\"content\":\"<|im_end|>\",\"special\":true},"
+                   "{\"id\":23,\"content\":\"<|fim_prefix|>\",\"special\":false}"
+                   "]}");
+        Tokenizer boundary_tok;
+        if (!boundary_tok.load(dir.string())) {
+            std::printf("FAIL boundary_tok load\n");
+            std::filesystem::remove_all(dir);
+            return 1;
+        }
+        const auto trailing_space = boundary_tok.encode("<|im_start|>user\nHello <|im_end|>\n");
+        check("Issue #47: trailing space preserves <|im_end|>",
+              trailing_space == std::vector<int>{21, 1, 2, 0, 3, 22, 2},
+              ids_to_string(trailing_space));
+        const auto trailing_double_space = boundary_tok.encode("<|im_start|>user\nHello  <|im_end|>\n");
+        check("Issue #47: trailing double space stays one token before <|im_end|>",
+              trailing_double_space == std::vector<int>{21, 1, 2, 0, 4, 22, 2},
+              ids_to_string(trailing_double_space));
+        const auto space_bang = boundary_tok.encode("<|im_start|>user\nHello !<|im_end|>\n");
+        check("Issue #47: space + '!' preserves <|im_end|>",
+              space_bang == std::vector<int>{21, 1, 2, 0, 6, 22, 2},
+              ids_to_string(space_bang));
+        const auto space_dot = boundary_tok.encode("<|im_start|>user\nHello .<|im_end|>\n");
+        check("Issue #47: space + '.' preserves <|im_end|>",
+              space_dot == std::vector<int>{21, 1, 2, 0, 8, 22, 2},
+              ids_to_string(space_dot));
+        const auto space_qbang = boundary_tok.encode("<|im_start|>user\nHello ?!<|im_end|>\n");
+        check("Issue #47: space + '?!' preserves <|im_end|>",
+              space_qbang == std::vector<int>{21, 1, 2, 0, 10, 5, 22, 2},
+              ids_to_string(space_qbang));
+        const auto no_space_bang = boundary_tok.encode("<|im_start|>user\nHello!<|im_end|>\n");
+        check("Issue #47: '!' without space preserves <|im_end|>",
+              no_space_bang == std::vector<int>{21, 1, 2, 0, 5, 22, 2},
+              ids_to_string(no_space_bang));
+        const auto apostrophe = boundary_tok.encode("Hello'<|im_end|>");
+        check("Issue #47: apostrophe before <|im_end|> preserves <|im_end|>",
+              apostrophe == std::vector<int>{0, 11, 22},
+              ids_to_string(apostrophe));
+        const auto adjacent = boundary_tok.encode("Hello <|im_end|><|im_start|>");
+        check("Issue #47: adjacent special tokens after space remain atomic",
+              adjacent == std::vector<int>{0, 3, 22, 21},
+              ids_to_string(adjacent));
+        const auto non_special_added = boundary_tok.encode("Hello !<|fim_prefix|>");
+        check("Issue #47: space+punct before special:false added token",
+              non_special_added == std::vector<int>{0, 6, 23},
+              ids_to_string(non_special_added));
+        boundary_tok.register_special_token("<custom_end>", 24);
+        const auto dynamic_special = boundary_tok.encode("Hello <custom_end>");
+        check("Issue #47: register_special_token updates first-byte index",
+              dynamic_special == std::vector<int>{0, 3, 24},
+              ids_to_string(dynamic_special));
 
         std::filesystem::remove_all(dir);
         dir.clear();

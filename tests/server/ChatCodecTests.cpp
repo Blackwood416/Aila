@@ -3326,6 +3326,18 @@ int main() {
                 badRoleBody["messages"].append(badUser);
                 ExpectError([&] { PrepareChat(Serialize(badRoleBody), fixture.tokenizer, fixture.settings); },
                             400, "invalid_parameter", "messages[0].reasoning");
+            }},
+            {"Issue #47 trailing space and punctuation before im_end", [&] {
+                const int imEndId = fixture.hybrid.im_end_id();
+                Expect(imEndId == 248046, "Hybrid fixture im_end_id mismatch");
+                const auto settings = HybridSettings(fixture);
+                for (const std::string& content : {"Hello ", "Hello  ", "Hello !", "Hello .", "Hello ?!"}) {
+                    auto body = Request();
+                    body["messages"][0]["content"] = content;
+                    const auto prepared = PrepareChat(Serialize(body), fixture.hybrid, settings);
+                    const bool hasImEnd = std::find(prepared.promptIds.begin(), prepared.promptIds.end(), imEndId) != prepared.promptIds.end();
+                    Expect(hasImEnd, "User message '" + content + "' lost <|im_end|> special token ID");
+                }
             }}
         };
         size_t failed = 0;
