@@ -8,7 +8,19 @@
 #include <string_view>
 #include <vector>
 
+#ifdef __linux__
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#endif
+
 namespace aila::server {
+
+#ifdef __linux__
+inline bool IsTelemetryDrmDevice(const struct stat& st) noexcept {
+    constexpr unsigned kDrmMajor = 226;
+    return S_ISCHR(st.st_mode) && major(st.st_rdev) == kDrmMajor;
+}
+#endif
 
 struct TelemetryGpuCandidate {
     uint32_t vendorId = 0;

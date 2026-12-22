@@ -1245,6 +1245,24 @@ void TestDFlash2RelativePathResolution() {
     }, "Missing --dflash2-model directory must fail fast");
 }
 
+#ifdef __linux__
+void TestTelemetryDrmDevice() {
+    using aila::server::IsTelemetryDrmDevice;
+    // Exercise the prefilter without requiring an installed GPU or privileges.
+    struct stat st{};
+    st.st_mode = S_IFCHR | 0660;
+    st.st_rdev = makedev(226, 0);
+    Expect(IsTelemetryDrmDevice(st), "DRM primary node should be sampled");
+    st.st_rdev = makedev(226, 128);
+    Expect(IsTelemetryDrmDevice(st), "DRM render node should be sampled");
+    st.st_mode = S_IFREG | 0644;
+    Expect(!IsTelemetryDrmDevice(st), "Only character devices should be sampled");
+    st.st_mode = S_IFCHR;
+    st.st_rdev = makedev(1, 3);
+    Expect(!IsTelemetryDrmDevice(st), "Non-DRM character devices should be skipped");
+}
+#endif
+
 void TestTelemetryGpuSelection() {
     using namespace aila::server;
     const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
@@ -2103,6 +2121,9 @@ int main() {
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
         TestDFlash2RelativePathResolution();
+#ifdef __linux__
+        TestTelemetryDrmDevice();
+#endif
         TestTelemetryGpuSelection();
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
