@@ -214,6 +214,38 @@ inline bool IsStrongPrefixCacheMatch(size_t lcp, size_t cachedLen,
            static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(cachedLen) * longPrefixMinPercent;
 }
 
+struct PrefixCacheVictimCandidate {
+    bool empty = false;
+    bool hasImages = false;
+    size_t tokenLen = 0;
+    uint64_t lastUsedSeq = 0;
+    size_t lcp = 0;
+};
+
+// Tiered-LRU eviction comparator (strict weak ordering via tuple key):
+//   Tier 0: empty slot (evict first)
+//   Tier 1: short text side request (< longPrefixProtectTokens)
+//   Tier 2: long or multimodal prefix (>= longPrefixProtectTokens or hasImages)
+// Within the same tier, evict the least-recently-used slot (smallest lastUsedSeq),
+// breaking ties by shorter cached length and smaller LCP with the incoming prompt.
+inline int PrefixCacheRetentionTier(const PrefixCacheVictimCandidate& cand,
+                                    size_t longPrefixProtectTokens = 128) noexcept {
+    if (cand.empty) return 0;
+    if (cand.hasImages || cand.tokenLen >= longPrefixProtectTokens) return 2;
+    return 1;
+}
+
+inline bool IsBetterPrefixCacheVictim(const PrefixCacheVictimCandidate& cand,
+                                      const PrefixCacheVictimCandidate& cur,
+                                      size_t longPrefixProtectTokens = 128) noexcept {
+    const int candTier = PrefixCacheRetentionTier(cand, longPrefixProtectTokens);
+    const int curTier = PrefixCacheRetentionTier(cur, longPrefixProtectTokens);
+    if (candTier != curTier) return candTier < curTier;
+    if (cand.lastUsedSeq != cur.lastUsedSeq) return cand.lastUsedSeq < cur.lastUsedSeq;
+    if (cand.tokenLen != cur.tokenLen) return cand.tokenLen < cur.tokenLen;
+    return cand.lcp < cur.lcp;
+}
+
 inline bool prefix_diag_enabled() {
     static const bool enabled = [] {
         return aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);

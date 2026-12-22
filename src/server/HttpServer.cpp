@@ -1033,19 +1033,25 @@ public:
                         if (!haveCachedCandidate) {
                             for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
                                 if (w.cachedSessions[i].locked) continue;
-                                const bool candEmpty = w.cachedSessions[i].tokens.empty() && w.cachedSessions[i].imageSpans.empty();
                                 const size_t candLen = w.cachedSessions[i].tokens.size();
-                                const uint64_t candSeq = w.cachedSessions[i].lastUsedSeq;
                                 const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                                const aila::server::detail::PrefixCacheVictimCandidate cand{
+                                    w.cachedSessions[i].tokens.empty() && w.cachedSessions[i].imageSpans.empty(),
+                                    !w.cachedSessions[i].imageSpans.empty(),
+                                    candLen,
+                                    w.cachedSessions[i].lastUsedSeq,
+                                    candLcp,
+                                };
                                 bool betterVictim = !haveCachedCandidate;
                                 if (!betterVictim) {
-                                    const bool curEmpty = w.cachedSessions[selectedSlot].tokens.empty() && w.cachedSessions[selectedSlot].imageSpans.empty();
-                                    const uint64_t curSeq = w.cachedSessions[selectedSlot].lastUsedSeq;
-                                    const size_t curLen = w.cachedSessions[selectedSlot].tokens.size();
-                                    betterVictim = (candEmpty && !curEmpty) ||
-                                        (candEmpty == curEmpty && candSeq < curSeq) ||
-                                        (candEmpty == curEmpty && candSeq == curSeq && candLen < curLen) ||
-                                        (candEmpty == curEmpty && candSeq == curSeq && candLen == curLen && candLcp < bestLcp);
+                                    const aila::server::detail::PrefixCacheVictimCandidate cur{
+                                        w.cachedSessions[selectedSlot].tokens.empty() && w.cachedSessions[selectedSlot].imageSpans.empty(),
+                                        !w.cachedSessions[selectedSlot].imageSpans.empty(),
+                                        w.cachedSessions[selectedSlot].tokens.size(),
+                                        w.cachedSessions[selectedSlot].lastUsedSeq,
+                                        bestLcp,
+                                    };
+                                    betterVictim = aila::server::detail::IsBetterPrefixCacheVictim(cand, cur);
                                 }
                                 if (betterVictim) {
                                     haveCachedCandidate = true;
@@ -1239,12 +1245,21 @@ public:
                             victim = i;
                             continue;
                         }
-                        const bool candEmpty = csList[i].tokens.empty() && csList[i].imageSpans.empty();
-                        const bool curEmpty = csList[*victim].tokens.empty() && csList[*victim].imageSpans.empty();
-                        if ((candEmpty && !curEmpty) ||
-                            (candEmpty == curEmpty && csList[i].lastUsedSeq < csList[*victim].lastUsedSeq) ||
-                            (candEmpty == curEmpty && csList[i].lastUsedSeq == csList[*victim].lastUsedSeq &&
-                             csList[i].tokens.size() < csList[*victim].tokens.size())) {
+                        const aila::server::detail::PrefixCacheVictimCandidate cand{
+                            csList[i].tokens.empty() && csList[i].imageSpans.empty(),
+                            !csList[i].imageSpans.empty(),
+                            csList[i].tokens.size(),
+                            csList[i].lastUsedSeq,
+                            0,
+                        };
+                        const aila::server::detail::PrefixCacheVictimCandidate cur{
+                            csList[*victim].tokens.empty() && csList[*victim].imageSpans.empty(),
+                            !csList[*victim].imageSpans.empty(),
+                            csList[*victim].tokens.size(),
+                            csList[*victim].lastUsedSeq,
+                            0,
+                        };
+                        if (aila::server::detail::IsBetterPrefixCacheVictim(cand, cur)) {
                             victim = i;
                         }
                     }

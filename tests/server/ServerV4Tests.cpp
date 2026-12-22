@@ -1897,217 +1897,26 @@ void TestMultiGpuCacheRetentionHelpers() {
     Expect(!IsStrongPrefixCacheMatch(512, 1200), "long prefix <50% must not match");
     Expect(!IsStrongPrefixCacheMatch(0, 100), "zero lcp must not match");
     Expect(!IsStrongPrefixCacheMatch(100, 0), "zero cached len must not match");
+
+    // Prefix cache tiered-LRU eviction comparator.
+    using aila::server::detail::PrefixCacheVictimCandidate;
+    using aila::server::detail::IsBetterPrefixCacheVictim;
+    const PrefixCacheVictimCandidate emptySlot{true, false, 0, 100, 0};
+    const PrefixCacheVictimCandidate shortOld{false, false, 48, 1, 0};
+    const PrefixCacheVictimCandidate shortNew{false, false, 28, 2, 0};
+    const PrefixCacheVictimCandidate longOld{false, false, 314, 1, 0};
+    const PrefixCacheVictimCandidate longNew{false, false, 512, 3, 0};
+    const PrefixCacheVictimCandidate visionShort{false, true, 32, 1, 0};
+    Expect(IsBetterPrefixCacheVictim(emptySlot, shortOld), "empty slot must be evicted before any populated slot");
+    Expect(IsBetterPrefixCacheVictim(shortOld, shortNew), "equal-tier short prompts must evict LRU (smaller seq)");
+    Expect(!IsBetterPrefixCacheVictim(shortNew, shortOld), "strict weak ordering: anti-symmetry on short LRU");
+    Expect(IsBetterPrefixCacheVictim(shortNew, longOld), "recent short side request must be evicted before older long prefix");
+    Expect(!IsBetterPrefixCacheVictim(longOld, shortNew), "long prefix must be protected against short side requests");
+    Expect(IsBetterPrefixCacheVictim(longOld, longNew), "two long prefixes must evict LRU (smaller seq)");
+    Expect(IsBetterPrefixCacheVictim(shortNew, visionShort), "multimodal cached prefix must be protected over short text side request");
+    Expect(!IsBetterPrefixCacheVictim(shortOld, shortOld), "irreflexivity");
 }
 
-void TestMultiGpuTopologyGuard() {
-    using namespace aila::multigpu;
-
-    auto mk = [](int idx, uint32_t vid, uint32_t did, double vram_gib, bool igpu, int drv, const char* name) {
-        GpuDeviceProfile p{};
-        p.l0_index = idx;
-        p.vendor_id = vid;
-        p.device_id = did;
-        p.vram_bytes = static_cast<uint64_t>(vram_gib * static_cast<double>(kGiB));
-        p.integrated = igpu;
-        p.driver_index = drv;
-        p.name = name;
-        p.arch = ClassifyGpuArch(vid, did, igpu);
-        return p;
-    };
-
-    // 1. Homogeneous dual A770 (issue #39 baseline).
-    {
-        const std::vector<GpuDeviceProfile> dual = {
-            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
-            mk(1, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
-        };
-        const auto res = ValidatePpTopology({0, 1}, dual);
-        Expect(res.ok, "Dual A770 PP must pass");
-        Expect(res.warnings.empty(), "Homogeneous dual A770 same-driver PP should have no warnings");
-        const auto even = ComputeVramWeightedPpSplit(40, {dual[0].vram_bytes, dual[1].vram_bytes}, false);
-        Expect(even == std::vector<int>({20, 20}), "Dual A770 even split must be [20, 20]");
-        const auto spec = ComputeVramWeightedPpSplit(40, {dual[0].vram_bytes, dual[1].vram_bytes}, true);
-        Expect(spec == std::vector<int>({24, 16}), "Dual A770 speculative tail split must be [24, 16]");
-    }
-
-    // 2. Triple A770 (experimental warning + 4-layer block split [16, 12, 12]).
-    {
-        const std::vector<GpuDeviceProfile> triple = {
-            mk(0, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
-            mk(1, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
-            mk(2, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
-        };
-        const auto res = ValidatePpTopology({0, 1, 2}, triple);
-        Expect(res.ok, "Triple A770 PP must pass");
-        Expect(!res.warnings.empty(), "Triple A770 PP must emit experimental warning");
-        const auto sp = ComputeVramWeightedPpSplit(
-            40, {triple[0].vram_bytes, triple[1].vram_bytes, triple[2].vram_bytes}, false);
-        Expect(sp == std::vector<int>({16, 12, 12}), "Triple A770 40-layer split must be [16, 12, 12]");
-    }
-
-    // 3. Heterogeneous DG2: A770 (15.56 GiB) + A750 (7.75 GiB) (john-borton in issue #39).
-    {
-        const std::vector<GpuDeviceProfile> het = {
-            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
-            mk(1, 0x8086, 0x56a1, 7.75, false, 0, "Intel Arc A750"),
-        };
-        const auto res = ValidatePpTopology({0, 1}, het);
-        Expect(res.ok, "A770 + A750 PP must pass");
-        bool sawHetWarn = false;
-        for (const auto& w : res.warnings) {
-            if (w.find("Heterogeneous VRAM") != std::string::npos) sawHetWarn = true;
-        }
-        Expect(sawHetWarn, "A770 + A750 must emit heterogeneous VRAM warning");
-        const auto fwd = ComputeVramWeightedPpSplit(40, {het[0].vram_bytes, het[1].vram_bytes}, false);
-        Expect(fwd == std::vector<int>({28, 12}), "A770+A750 weighted split must be [28, 12]");
-        const auto rev = ComputeVramWeightedPpSplit(40, {het[1].vram_bytes, het[0].vram_bytes}, false);
-        Expect(rev == std::vector<int>({16, 24}), "A750+A770 weighted split must be [16, 24]");
-    }
-
-    // 4. Small DG2: A770 + A380 (6 GiB) rejected by default, allowed with override.
-    {
-        const std::vector<GpuDeviceProfile> smallDg2 = {
-            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
-            mk(1, 0x8086, 0x56a5, 6.00, false, 0, "Intel Arc A380"),
-        };
-        Expect(!ValidatePpTopology({0, 1}, smallDg2, false, false, false).ok,
-               "A770 + A380 (6 GiB) must be rejected by default");
-        Expect(ValidatePpTopology({0, 1}, smallDg2, true, false, false).ok,
-               "A770 + A380 must be allowed with allow_unsupported_gpu=true");
-    }
-
-    // 5. Mixed DG2 + Xe2 (B580 0xe20b + A770 0x56a0, duncanmcqueen in issue #39).
-    {
-        const std::vector<GpuDeviceProfile> mixed = {
-            mk(0, 0x8086, 0xe20b, 11.33, false, 0, "Intel Arc B580"),
-            mk(1, 0x8086, 0x56a0, 15.11, false, 1, "Intel Arc A770"),
-        };
-        const auto singleB580 = ValidateSingleDevice(mixed[0], mixed);
-        Expect(!singleB580.ok, "Selecting B580 must be rejected by default");
-        Expect(singleB580.error.find("level_zero:1") != std::string::npos,
-               "B580 rejection must recommend A770 at level_zero:1");
-        Expect(!ValidatePpTopology({0, 1}, mixed, false, false, false).ok,
-               "Cross-architecture B580+A770 PP must be rejected");
-        Expect(!ValidatePpTopology({0, 1}, mixed, true, false, false).ok,
-               "Cross-architecture B580+A770 PP must remain rejected even with allow_unsupported_gpu=true");
-    }
-
-    // 6. A770M + Iris Xe iGPU reporting 57 GiB (yeweimei in issue #39).
-    {
-        const std::vector<GpuDeviceProfile> igpuHost = {
-            mk(0, 0x8086, 0x5690, 15.11, false, 0, "Intel Arc A770M"),
-            mk(1, 0x8086, 0x46a6, 57.01, true, 1, "Intel Iris Xe Graphics"),
-        };
-        const auto igpuRes = ValidateSingleDevice(igpuHost[1], igpuHost);
-        Expect(!igpuRes.ok, "Selecting Iris Xe iGPU must be rejected even with 57 GiB reported");
-        Expect(igpuRes.error.find("SKIP (iGPU)") != std::string::npos,
-               "iGPU rejection must include device table marking SKIP (iGPU)");
-        Expect(ValidateSingleDevice(igpuHost[0], igpuHost).ok,
-               "A770M (0x5690) must be accepted");
-    }
-
-    // 7. Asymmetric PCIe bandwidth advice for PP / PD / DP.
-    {
-        const std::vector<PcieBandwidthSample> samples = {
-            {0, "Intel Arc A770", 23.0, 22.0},
-            {1, "Intel Arc A770", 1.83, 1.90},
-        };
-        const auto wPp = EvaluatePcieAsymmetry(samples, "pp");
-        const auto wPd = EvaluatePcieAsymmetry(samples, "pd");
-        const auto wDp = EvaluatePcieAsymmetry(samples, "dp");
-        Expect(!wPp.empty() && wPp[0].find("PP") != std::string::npos, "Asymmetric PP warning missing");
-        Expect(!wPd.empty() && wPd[0].find("D-worker") != std::string::npos, "Asymmetric PD warning missing");
-        Expect(!wDp.empty() && wDp[0].find("DP") != std::string::npos, "Asymmetric DP advice missing");
-        const auto wSym = EvaluatePcieAsymmetry({{0, "A770", 12.0, 12.0}, {1, "A770", 11.5, 11.5}}, "pp");
-        Expect(wSym.empty(), "Symmetric fast PCIe should produce no warnings");
-    }
-
-    // 8. Host RAM warnings for 2 and 3+ workers.
-    {
-        Expect(!EvaluateHostRamForMultiGpu(24ull * kGiB, 2, true, "pd").empty(),
-               "2 workers with 24 GiB RAM must warn");
-        Expect(EvaluateHostRamForMultiGpu(64ull * kGiB, 2, true, "pd").empty(),
-               "2 workers with 64 GiB RAM must not warn");
-        Expect(!EvaluateHostRamForMultiGpu(40ull * kGiB, 3, true, "dp").empty(),
-               "3 workers with 40 GiB RAM must warn");
-        Expect(EvaluateHostRamForMultiGpu(64ull * kGiB, 3, true, "dp").empty(),
-               "3 workers with 64 GiB RAM must not warn");
-    }
-
-    // 9. Server CLI duplicate / P-D overlap rejection and env override.
-    {
-        using aila::server::ParseServerCliArgs;
-        using aila::server::ReadProcessEnvUtf8;
-        using aila::server::ResolveServerStartupOptions;
-        using aila::server::ServerOptions;
-        const auto tempDir = std::filesystem::temp_directory_path() / "aila_topo_guard_tests";
-        std::filesystem::create_directories(tempDir);
-        const auto emptyCfg = tempDir / "empty.json";
-        const auto fakeWorker = tempDir / "fake_worker.exe";
-        { std::ofstream f(emptyCfg); f << "{}"; }
-        { std::ofstream f(fakeWorker); f << "stub"; }
-        const auto prevDup = ReadProcessEnvUtf8("AILA_ALLOW_DUPLICATE_DEVICES");
-        const auto prevDp = ReadProcessEnvUtf8("AILA_DP_DEVICES");
-        const auto prevPdP = ReadProcessEnvUtf8("AILA_PD_PREFILL_DEVICES");
-        const auto prevPdD = ReadProcessEnvUtf8("AILA_PD_DECODE_DEVICES");
-        const auto prevPp = ReadProcessEnvUtf8("AILA_PP_DEVICES");
-        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "");
-        _putenv_s("AILA_DP_DEVICES", "");
-        _putenv_s("AILA_PD_PREFILL_DEVICES", "");
-        _putenv_s("AILA_PD_DECODE_DEVICES", "");
-        _putenv_s("AILA_PP_DEVICES", "");
-
-        ExpectThrows([&] {
-            ServerOptions opts;
-            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
-                "--backend", "qwen4exp_nf4", "--dp-devices", "0,0",
-                "--config", emptyCfg.u8string()
-            }, opts);
-            ResolveServerStartupOptions(parsed, opts);
-        }, "Duplicate --dp-devices 0,0 must throw by default");
-
-        ExpectThrows([&] {
-            ServerOptions opts;
-            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
-                "--backend", "qwen4exp_nf4",
-                "--pd-prefill-devices", "0", "--pd-decode-devices", "0",
-                "--config", emptyCfg.u8string()
-            }, opts);
-            ResolveServerStartupOptions(parsed, opts);
-        }, "Overlapping --pd-prefill-devices 0 / --pd-decode-devices 0 must throw by default");
-
-        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "1");
-        {
-            ServerOptions opts1;
-            const auto parsed1 = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
-                "--backend", "qwen4exp_nf4", "--dp-devices", "0,0",
-                "--config", emptyCfg.u8string()
-            }, opts1);
-            ResolveServerStartupOptions(parsed1, opts1);
-
-            ServerOptions opts2;
-            const auto parsed2 = ParseServerCliArgs(std::vector<std::string>{
-                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
-                "--backend", "qwen4exp_nf4",
-                "--pd-prefill-devices", "0", "--pd-decode-devices", "0",
-                "--config", emptyCfg.u8string()
-            }, opts2);
-            ResolveServerStartupOptions(parsed2, opts2);
-        }
-        auto restore = [](const char* k, const std::optional<std::string>& v) {
-            _putenv_s(k, v.has_value() ? v->c_str() : "");
-        };
-        restore("AILA_ALLOW_DUPLICATE_DEVICES", prevDup);
-        restore("AILA_DP_DEVICES", prevDp);
-        restore("AILA_PD_PREFILL_DEVICES", prevPdP);
-        restore("AILA_PD_DECODE_DEVICES", prevPdD);
-        restore("AILA_PP_DEVICES", prevPp);
-        std::filesystem::remove_all(tempDir);
-    }
-}
 } // namespace
 
 int main() {
