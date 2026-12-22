@@ -301,8 +301,10 @@ bool Qwen4ExpBnb4Backend::load(
                     const bool auto_mtp = !auto_dflash2 &&
                         (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
                          aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+                    const bool heavy_spec_tail = auto_dflash2 ||
+                        (auto_mtp && cfg_.num_experts <= 256);
                     pp_layer_splits = aila::multigpu::ComputeVramWeightedPpSplit(
-                        cfg_.num_hidden_layers, stage_vram, auto_dflash2 || auto_mtp);
+                        cfg_.num_hidden_layers, stage_vram, heavy_spec_tail);
                     std::string split_str;
                     for (size_t s = 0; s < pp_layer_splits.size(); ++s) {
                         if (s > 0) split_str += ", ";
@@ -911,7 +913,13 @@ bool Qwen4ExpBnb4Backend::load(
             size_t(full_q_heads_) * size_t(ws_decode_tiles) * size_t(full_head_dim_ == 256 ? 272 : 144) * sizeof(float) +
             ws_xmx_scratch_bytes + ws_linear_scratch_bytes + ws_ple_staging_bytes +
             (static_cast<size_t>(160) << 20); // qsa_tile_* + indexer_* + expert_*_dev + L0 runtime headroom (Aurex native XMX eliminated oneDNN JIT scratch)
-        const size_t workspace_reserve = ws_phase_peak + ws_persistent_bufs;
+        size_t workspace_reserve = ws_phase_peak + ws_persistent_bufs;
+        if (stage_cfg_.is_pipeline() && cfg_.num_experts >= 512) {
+            // Probe D showed 512-expert PP prefill needs ~674 MiB beyond the
+            // single-stage workspace estimate (sessions=1 or snapshot=0 at pp=4096).
+            constexpr size_t kPpLargeMoePrefillHeadroom = static_cast<size_t>(768) << 20;
+            workspace_reserve += kPpLargeMoePrefillHeadroom;
+        }
 
         size_t effective_vram_ceiling = vram > max_reserve ? (vram - max_reserve) : 0;
         if (dxgi_info.valid && ctx.device_allocation_limit() == 0) {
@@ -1034,14 +1042,17 @@ bool Qwen4ExpBnb4Backend::load(
     // guard) decides residency; the slot count still clamps to
     // expert_cache_bytes/slot_bytes minus the staging banks below.
     const int total_model_experts = cfg_.num_hidden_layers * cfg_.num_experts;
-    const int default_max_gpu_slots = (cfg_.num_hidden_layers == 48 && cfg_.num_experts == 512)
-        ? (mtp_enabled ? 3072 : (lmHeadQ8Enabled_ ? 3456 : 3360))
-        : total_model_experts;
+    const int stage_experts = std::max(1, stage_l_end - stage_l_begin) * cfg_.num_experts;
+    const int default_max_gpu_slots = stage_cfg_.is_pipeline()
+        ? stage_experts
+        : ((cfg_.num_hidden_layers == 48 && cfg_.num_experts == 512)
+            ? (mtp_enabled ? 3072 : (lmHeadQ8Enabled_ ? 3456 : 3360))
+            : total_model_experts);
     const int max_gpu_slots = aila::env::read_int("AILA_Q4E_MAX_GPU_SLOTS", default_max_gpu_slots);
     // Reserve the staging banks by their configured depth (2 buffers).
     const int staging_reserve_slots = 2 * cache_cfg.staging_slots_per_buffer;
     cache_cfg.num_gpu_slots=std::min(
-        total_model_experts,
+        stage_experts,
         std::min(max_gpu_slots, int(expert_cache_bytes/slot_bytes)-staging_reserve_slots));
     if (cache_cfg.num_gpu_slots<=0) {
         if (error_message) *error_message="Qwen4Exp resident cache exceeds the admitted VRAM budget";
@@ -1081,12 +1092,15 @@ bool Qwen4ExpBnb4Backend::load(
                 if (error_message) *error_message=e.what();
                 return false;
             }
-            const size_t resident_rank_count=std::min<size_t>(
-                static_cast<size_t>(cache_cfg.num_gpu_slots),policy.ranking.size());
-            initial_ranked_profile.reserve(resident_rank_count);
-            for (size_t i=0;i<resident_rank_count;++i) {
-                const int key=policy.ranking[i];
-                initial_ranked_profile.emplace_back(key/cfg_.num_experts,key%cfg_.num_experts);
+            const size_t resident_rank_count=static_cast<size_t>(
+                std::max(0, cache_cfg.num_gpu_slots));
+            initial_ranked_profile.reserve(std::min(resident_rank_count, policy.ranking.size()));
+            for (const int key : policy.ranking) {
+                if (initial_ranked_profile.size() >= resident_rank_count) break;
+                if (key < 0) continue;
+                const int layer = key / cfg_.num_experts;
+                if (layer < stage_l_begin || layer >= stage_l_end) continue;
+                initial_ranked_profile.emplace_back(layer, key % cfg_.num_experts);
             }
             AILA_LOG_INFO("[Q4E Adaptive Residency] profile=%s identity=%s profile_total_keys=%zu "
                           "ranked_keys=%zu admitted_slots=%d kv_element_bytes=%zu",
@@ -1208,8 +1222,21 @@ bool Qwen4ExpBnb4Backend::load(
     resident_down_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, hidden_size_}, aila::DType::f32);
     resident_weights_ = Tensor::allocate(ctx, {cfg_.num_experts_per_tok}, aila::DType::f32);
     AILA_LOG_DEBUG("[Q4E ResidentDecode] mode=%d adaptive_pipeline=1", resident_decode_mode_);
-    expert_executor_.init(ctx,1,cfg_.num_experts_per_tok,hidden_size_,cfg_.moe_intermediate_size);
+    const auto stage_cpu_partition = stage_cfg_.is_pipeline()
+        ? ops::cpu::ResolvePpStageCorePartition(stage_cfg_.stage_id, stage_cfg_.stage_count)
+        : ops::cpu::CpuCorePartitionInfo();
+    expert_executor_.init(ctx,1,cfg_.num_experts_per_tok,hidden_size_,cfg_.moe_intermediate_size,
+                          stage_cpu_partition);
     expert_executor_.set_copy_queue(copy_q_.get());
+    if (stage_cfg_.is_pipeline() && stage_cpu_partition.partitioned) {
+        const int total_cores = ops::cpu::PhysicalCoreCount();
+        AILA_LOG_INFO("[Q4E CpuPool] stage=%d/%d partition=[%d,%d)/%d worker_core=%d tile_threads=%d pin=%d",
+                      stage_cfg_.stage_id, stage_cfg_.stage_count,
+                      stage_cpu_partition.base, stage_cpu_partition.end, total_cores,
+                      ops::cpu::detail::CpuWorkerCoreForPlan(stage_cpu_partition, total_cores),
+                      ops::cpu::ConfiguredTilePoolThreadsForPlan(stage_cpu_partition),
+                      ops::cpu::TilePoolPinningEnabled() ? 1 : 0);
+    }
 
     // With K-only indexer projection (A2) the engine's 2-token warmup completes no QSA block, so
     // it launches no QsaIndexerOps kernel. The first request would then pay that module's JIT
@@ -1319,6 +1346,19 @@ bool Qwen4ExpBnb4Backend::load(
             if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
                 pp_peers_.clear();
                 return false;
+            }
+            if (ops::cpu::TilePoolPinningEnabled()) {
+                const auto peer_cpu_partition =
+                    peer.backend->expert_executor_.cpu_core_partition();
+                peer.worker->Submit([peer_cpu_partition] {
+                    ops::cpu::PinCurrentThreadToNonWorkerCoresForPlan(peer_cpu_partition);
+                });
+                if (auto pin_error = peer.worker->Wait()) {
+                    (void)pin_error;
+                    if (error_message) *error_message =
+                        "Qwen4Exp PP: failed to pin follower stage worker thread";
+                    return false;
+                }
             }
             pp_peers_.push_back(std::move(peer));
         }

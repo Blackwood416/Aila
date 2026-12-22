@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Context.hpp"
+#include "ops/CpuTilePool.hpp"
 #include "ops/MoeExpertOps.hpp"
 #include "ops/Qwen4ExpCpuExpertOps.hpp"
 
@@ -85,7 +86,12 @@ public:
     Qwen4ExpExpertExecutor& operator=(const Qwen4ExpExpertExecutor&) = delete;
 
     void init(Context& ctx, int max_seq_len, int top_k = 10,
-              int hidden_size = 2560, int intermediate_size = 640);
+              int hidden_size = 2560, int intermediate_size = 640,
+              ops::cpu::CpuCorePartition cpu_partition = {});
+
+    const ops::cpu::CpuCorePartition& cpu_core_partition() const {
+        return cpu_core_partition_;
+    }
 
     void set_copy_queue(sycl::queue* copy_q) { copy_q_override_ = copy_q; }
 
@@ -185,6 +191,7 @@ private:
     int top_k_ = 10;
     int hidden_size_ = 2560;
     int intermediate_size_ = 640;
+    ops::cpu::CpuCorePartition cpu_core_partition_{};
     bool initialized_ = false;
 
     int max_cpu_credits_ = 2;

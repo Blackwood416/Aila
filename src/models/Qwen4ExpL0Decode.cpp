@@ -1240,7 +1240,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
-            ops::cpu::PinCurrentThreadToNonWorkerCores();
+            ops::cpu::PinCurrentThreadToNonWorkerCoresForPlan(
+                expert_executor_.cpu_core_partition());
             s_host_pinned = true;
         }
     }
@@ -1442,7 +1443,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
 
         // 3a. Classify misses across all rows via adaptive cache (resident hits are already running on GPU).
         std::array<int, 4> row_miss_count{};
-        std::array<std::array<int, 16>, 4> row_miss_experts{}, row_miss_ranks{};
+        std::array<std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK>, 4> row_miss_experts{}, row_miss_ranks{};
         int total_misses = 0;
         for (int r = 0; r < count; ++r) {
             const int* r_ids = router_host_ids_ + r * top_k;
@@ -1474,7 +1475,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         std::array<int, 4> row_cpu_count{0, 0, 0, 0};
         bool direct_stage_for_row = direct_arena_stage_;
         int gpu_cold_count = 0;
-        std::array<int, 32> gpu_cold_experts{}, gpu_cold_ranks{}, gpu_cold_tokens{};
+        std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK> gpu_cold_experts{}, gpu_cold_ranks{}, gpu_cold_tokens{};
 
         if (count == 1) {
             const int miss_count = row_miss_count[0];
@@ -1504,7 +1505,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
             }
         } else {
             if (expert_executor_.cpu_overlap_enabled() && total_misses > 0) {
-                std::array<int, 32> flat_experts{}, flat_ranks{};
+                std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK> flat_experts{}, flat_ranks{};
                 int flat_n = 0;
                 const int per_row_cap = std::max(0, expert_executor_.max_cpu_credits());
                 for (int r = 0; r < count; ++r) {
@@ -2825,7 +2826,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
-            ops::cpu::PinCurrentThreadToNonWorkerCores();
+            ops::cpu::PinCurrentThreadToNonWorkerCoresForPlan(
+                expert_executor_.cpu_core_partition());
             s_host_pinned = true;
         }
     }
@@ -3007,7 +3009,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         const auto t_exp0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
 
         std::array<int, 4> row_miss_count{};
-        std::array<std::array<int, 16>, 4> row_miss_experts{}, row_miss_ranks{};
+        std::array<std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK>, 4> row_miss_experts{}, row_miss_ranks{};
         int total_misses = 0;
         for (int r = 0; r < count; ++r) {
             const int* r_ids = router_host_ids_ + r * top_k;
@@ -3033,10 +3035,10 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         std::array<int, 4> row_cpu_begin{0, 0, 0, 0};
         std::array<int, 4> row_cpu_count{0, 0, 0, 0};
         int gpu_cold_count = 0;
-        std::array<int, 32> gpu_cold_experts{}, gpu_cold_ranks{}, gpu_cold_tokens{};
+        std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK> gpu_cold_experts{}, gpu_cold_ranks{}, gpu_cold_tokens{};
 
         if (expert_executor_.cpu_overlap_enabled() && total_misses > 0) {
-            std::array<int, 32> flat_experts{}, flat_ranks{};
+            std::array<int, Qwen4ExpL0DecodePlan::kMaxTopK> flat_experts{}, flat_ranks{};
             int flat_n = 0;
             const int per_row_cap = std::max(0, expert_executor_.max_cpu_credits());
             for (int r = 0; r < count; ++r) {

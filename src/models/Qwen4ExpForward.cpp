@@ -695,15 +695,29 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         checkpoint_after == 0 && !options.capture_snapshot) {
         int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
         if (micro_chunk < 0) {
-            // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
-            //   <=3072: single chunk (pipelining overhead outweighs overlap at small pp)
-            //   <=4096: 2048 (2 chunks, best at pp=4096)
-            //   <=12288: 3072 (3-4 chunks, best at pp=6144/8192/12288)
-            //   >12288: 4096 (keeps >=128 tok/expert for LargeTile XMX at 16K+)
-            if (count <= 3072) micro_chunk = 0;
-            else if (count <= 4096) micro_chunk = 2048;
-            else if (count <= 12288) micro_chunk = 3072;
-            else micro_chunk = 4096;
+            bool has_cold_experts = host_arena_.ResidentExperts() > 0;
+            for (const auto& peer : pp_peers_) {
+                if (peer.backend && peer.backend->host_arena().ResidentExperts() > 0) {
+                    has_cold_experts = true;
+                    break;
+                }
+            }
+            if (has_cold_experts) {
+                // Splitting a host-cold-expert model re-stages cold experts on
+                // every chunk (Probe D: +5%..+52% TTFT on Qwen3.8), so keep one
+                // chunk even when the resident-only Wave 3A table would split.
+                micro_chunk = 0;
+            } else {
+                // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
+                //   <=3072: single chunk (pipelining overhead outweighs overlap at small pp)
+                //   <=4096: 2048 (2 chunks, best at pp=4096)
+                //   <=12288: 3072 (3-4 chunks, best at pp=6144/8192/12288)
+                //   >12288: 4096 (keeps >=128 tok/expert for LargeTile XMX at 16K+)
+                if (count <= 3072) micro_chunk = 0;
+                else if (count <= 4096) micro_chunk = 2048;
+                else if (count <= 12288) micro_chunk = 3072;
+                else micro_chunk = 4096;
+            }
         }
         if (micro_chunk > 0 && count > micro_chunk) {
             return ForwardPrefillPipelined(ctx, session, tokenIdsDevice, count, options, micro_chunk);
@@ -931,7 +945,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         (ops::cpu::CpuCorePartitionInfo().partitioned || ops::cpu::PhysicalCoreCount() >= 6)) {
         static thread_local bool s_host_pinned = false;
         if (!s_host_pinned) {
-            ops::cpu::PinCurrentThreadToNonWorkerCores();
+            ops::cpu::PinCurrentThreadToNonWorkerCoresForPlan(
+                expert_executor_.cpu_core_partition());
             s_host_pinned = true;
             AILA_LOG_DEBUG("[Q4E HostThreadPin] pinned_non_worker_cores=1 worker_threads=%d physical_cores=%d p_cores=%d",
                           ops::cpu::ConfiguredTilePoolThreads(), ops::cpu::PhysicalCoreCount(),

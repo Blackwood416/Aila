@@ -109,6 +109,21 @@ All numbers below use `Qwen4-35B-A3B-BNB-NF4` on dual **Intel Arc A770 16 GB** (
 | PD + MTP | `1.84 MB` (`2K`) / `5.59 MB` (`6K`) | `1.60` / `2.01 ms` | `2.81` / `4.40 ms` | `56.14` / `41.09 tok/s` (`~86 tok/s` pure decode) |
 | PD + DFlash 2 | `7.34 MB` (`[0,1503)`) / `10.04 MB` (`[3238,5294)`) | `2.51` / `3.30 ms` | `8.63` / `11.29 ms` | `62.36` (`256t`) / `27.76 tok/s` (`147t`) |
 
+### Qwen3.8-Flash-Next (48L / 512 Experts / 94.5 GiB) Dual-A770 PP=2
+
+Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, Xeon E5-2698 v3 16C/32T, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2) with `Qwen3.8-Flash-Next-BNB-NF4-v2` (`59.24 GiB` routed experts + `29.82 GiB` PLE), `--kv-type int8 --context 32768`, Warmup ON, **without `--ple-host-ram`** (recommended on 64 GB RAM hosts so `~40 GiB` HostArena + OS working set stay comfortably inside physical RAM):
+
+- **Per-stage PP CPU partitioning (`AILA_PP_CPU_PARTITION=1`)**: Splits 16 physical cores into disjoint `[0,8)` (Stage 0: coord `0`, worker `1`, 6 pool workers `2..7`) and `[8,16)` (Stage 1: coord `8`, worker `9`, 6 pool workers `10..15`), dropping Ping-Pong `cpu_join / cpu_compute` wait inflation from `1.91x–1.99x` down to **`1.01x–1.02x`**.
+- **PP VRAM budgeting & balanced MTP split**: Removes single-GPU `3072/3360/3456` slot caps in PP while reserving `768 MiB` prefill headroom for `>= 512`-expert models (Stage 0/1 slots `3834/3735` Base, `3808/3383` MTP; HostArena `40.18 / 41.07 GiB`), keeps `[24, 24]` auto split for lightweight 1-layer MTP on 512-expert models, keeps `micro_chunk=0` when host cold experts are present (avoiding `+5%..+52%` cold-expert re-staging overhead), and raises L0 decode `kMaxTopK` to `40` (`4 rows x top_k=10`).
+
+| Workload (`pp=64, tg=128` pure decode / `pp=2048..4096`) | Before (Colliding Pool / Old Cap) | After (Wave 1 Defaults) | Delta / Notes |
+|---|---:|---:|---|
+| **PP=2 Base `c=1`** (`pp=64, tg=128`) | `30.24 tok/s` | **`30.53 tok/s`** | `+1.0%` (`join/compute 1.009x`) |
+| **PP=2 Base `c=2` Ping-Pong** (`pp=64, tg=128`) | `28.57 tok/s` (`join/compute 1.989x`) | **`36.90 tok/s`** (`18.45/18.46`) | **`+29.2%`** (`join/compute 1.020x`) |
+| **PP=2 Base `c=4` Ping-Pong** (`pp=64, tg=128`) | `35.78 tok/s` (`join/compute 1.912x`) | **`40.48 tok/s`** (`10.12–10.20`) | **`+13.1%`** (`join/compute 1.009x`) |
+| **PP=2 + MTP `c=2` Spec-Ping-Pong** (`pp=64, tg=128`) | `27.64 tok/s` (`join/compute 1.541x`) | **`34.49 tok/s`** | **`+24.8%`** (`join/compute 1.008x`) |
+| **PP=2 Base `sessions=1` `pp=2048 / 4096`** (`snapshot=0`) | OOM (`MAX_GPU_SLOTS=4500`) | **PASS** (`31.19 / 30.25 tok/s` dec) | `0 OOM`, `0 TDR`, auto `micro_chunk=0` |
+
 ### Multi-Stage Stress Bench (`tools/bench/multigpu_stress_bench.py`)
 
 Runs a cold ladder (`3.2K` -> `104.7K` tokens), `65s` idle multi-turn cache retention, 4-way mixed burst (2 warm 4K + 2 cold long), and post-stress health regression (with `AILA_Q4E_PLE_SHM=1`, per-worker CPU partitioning, warm SHM pool + async release):

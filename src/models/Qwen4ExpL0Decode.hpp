@@ -10,7 +10,7 @@
 struct Qwen4ExpL0DecodePlan {
     static constexpr int kMaxLayers = 48;
     static constexpr int kMaxFullLayers = 16;
-    static constexpr int kMaxTopK = 32;
+    static constexpr int kMaxTopK = 40;
 
     aurex::Context* actx = nullptr;
     uint64_t session_id = 0;

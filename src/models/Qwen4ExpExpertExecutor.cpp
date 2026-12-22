@@ -137,6 +137,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     int active_job_idx = 0;
     Result result;
     tbb::task_arena arena;
+    ops::cpu::CpuCorePartition partition;
     std::unique_ptr<ops::cpu::CpuTilePool> tilePool;
     bool batched;
     bool mmap_prefetch;
@@ -167,7 +168,8 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     uint64_t scale_cache_job = 0;
     std::thread thread;
 
-    explicit CpuWorker(int threads) : arena(threads), batched(aila::env::read_flag("AILA_Q4E_CPU_BATCH", false)),
+    explicit CpuWorker(int threads, const ops::cpu::CpuCorePartition& cpu_partition)
+        : arena(threads), partition(cpu_partition), batched(aila::env::read_flag("AILA_Q4E_CPU_BATCH", false)),
         mmap_prefetch(aila::env::read_flag("AILA_Q4E_CPU_MMAP_PREFETCH", false)),
         mmap_touch(aila::env::read_flag("AILA_Q4E_CPU_MMAP_TOUCH", false)),
         diagnostic(aila::env::read_flag("AILA_Q4E_CPU_DIAGNOSTIC", false)),
@@ -179,17 +181,22 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                           !aila::env::read_flag("AILA_Q4E_CPU_Q8_ACTIVATION64", true)))
             throw std::invalid_argument("CPU A64 verification requires the NF4Q8 Activation64 primary backend");
         init_scale_cache();
-        ops::cpu::LogCpuCorePartitionOnce();
+        if (!(partition.partitioned && partition.reserved_coordinator_cores > 0)) {
+            ops::cpu::LogCpuCorePartitionOnce();
+        }
+        const int total_cores = ops::cpu::PhysicalCoreCount();
+        const int worker_core = ops::cpu::detail::CpuWorkerCoreForPlan(partition, total_cores);
         if (aila::env::read_flag("AILA_Q4E_CPU_TILE_POOL", true)) {
-            tilePool = std::make_unique<ops::cpu::CpuTilePool>(threads);
+            tilePool = std::make_unique<ops::cpu::CpuTilePool>(
+                threads, 3, partition.partitioned ? &partition : nullptr);
             AILA_LOG_DEBUG("[Q4E CpuTilePool] threads=%d caller_participates=1 claim_tiles=%d bounded_spin_us=%d "
                           "pin=%d coordinator_core=%d worker_core_begin=%d physical_cores=%d p_cores=%d",
                 threads, std::clamp(aila::env::read_int_raw("AILA_Q4E_CPU_POOL_CLAIM", 1), 1, 16),
                 ops::cpu::TilePoolSpinMicroseconds(),
                 ops::cpu::TilePoolPinningEnabled() ? 1 : 0,
-                ops::cpu::CpuWorkerCore(),
-                ops::cpu::CpuWorkerCore() + 1,
-                ops::cpu::PhysicalCoreCount(),
+                partition.partitioned ? partition.base : worker_core,
+                worker_core + 1,
+                total_cores,
                 ops::cpu::PerformanceCoreCount());
         }
         if (spinUs) AILA_LOG_DEBUG("[Q4E CpuHandoffSpin] spin_us=%d mutex_publication=1 bounded_idle=1", spinUs);
@@ -553,7 +560,9 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     }
     void run() {
         if (ops::cpu::TilePoolPinningEnabled()) {
-            ops::cpu::PinCurrentThreadToCore(ops::cpu::CpuWorkerCore());
+            const int total = ops::cpu::PhysicalCoreCount();
+            ops::cpu::PinCurrentThreadToCoreForPlan(
+                ops::cpu::detail::CpuWorkerCoreForPlan(partition, total), partition);
         }
         for (;;) {
             Job* current_ptr = nullptr;
@@ -690,9 +699,12 @@ void Qwen4ExpExpertExecutor::init(
     int max_seq_len,
     int top_k,
     int hidden_size,
-    int intermediate_size) {
+    int intermediate_size,
+    ops::cpu::CpuCorePartition cpu_partition) {
     cleanup();
 
+    cpu_core_partition_ = cpu_partition.partitioned
+        ? cpu_partition : ops::cpu::CpuCorePartitionInfo();
     ctx_ = &ctx;
     max_seq_len_ = std::max(1, max_seq_len);
     top_k_ = std::max(1, top_k);
@@ -726,8 +738,8 @@ void Qwen4ExpExpertExecutor::init(
     straggler_penalty_active_ = false;
     cpu_retry_countdown_ = 0;
     if (aila::env::read_flag("AILA_Q4E_CPU_OVERLAP", true) || aila::env::read_int("AILA_Q4E_COLD_MODE",0)>0) {
-        const int threads = ops::cpu::ConfiguredTilePoolThreads();
-        cpu_worker_ = std::make_unique<CpuWorker>(threads);
+        const int threads = ops::cpu::ConfiguredTilePoolThreadsForPlan(cpu_core_partition_);
+        cpu_worker_ = std::make_unique<CpuWorker>(threads, cpu_core_partition_);
     }
     initialized_ = true;
 }

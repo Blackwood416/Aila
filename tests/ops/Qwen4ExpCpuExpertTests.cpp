@@ -1511,6 +1511,59 @@ void test_cpu_tile_pool_topology_and_pinning() {
                "base-only partition extends to total");
     }
 
+    // 9. PP per-stage exclusive core partitions (Wave 1)
+    {
+        using ops::cpu::detail::ResolvePpStageCorePartitionRange;
+        using ops::cpu::detail::CpuWorkerCoreForPlan;
+        using ops::cpu::detail::TilePoolWorkerCoreForPlan;
+        using ops::cpu::detail::DefaultTilePoolThreadsForPlan;
+        using ops::cpu::detail::ReservedCoordinatorCoresForPlan;
+        const auto pp0 = ResolvePpStageCorePartitionRange(0, 2, 0, 16, 16);
+        const auto pp1 = ResolvePpStageCorePartitionRange(1, 2, 0, 16, 16);
+        expect(pp0.partitioned && pp0.base == 0 && pp0.end == 8 && pp0.count == 8 &&
+               pp0.reserved_coordinator_cores == 1,
+               "PP stage 0 partition [0,8) reserves 1 coordinator core");
+        expect(pp1.partitioned && pp1.base == 8 && pp1.end == 16 && pp1.count == 8 &&
+               pp1.reserved_coordinator_cores == 1,
+               "PP stage 1 partition [8,16) reserves 1 coordinator core");
+        expect(ReservedCoordinatorCoresForPlan(pp0) == 1 &&
+               CpuWorkerCoreForPlan(pp0, 16) == 1 &&
+               CpuWorkerCoreForPlan(pp1, 16) == 9,
+               "PP worker cores are base+1 (1 and 9)");
+        expect(DefaultTilePoolThreadsForPlan(pp0, 16) == 7 &&
+               DefaultTilePoolThreadsForPlan(pp1, 16) == 7,
+               "PP tile pool threads == count-reserve (7)");
+        expect(TilePoolWorkerCoreForPlan(pp0, 0, 3, 16) == 2 &&
+               TilePoolWorkerCoreForPlan(pp0, 5, 3, 16) == 7 &&
+               TilePoolWorkerCoreForPlan(pp1, 0, 3, 16) == 10 &&
+               TilePoolWorkerCoreForPlan(pp1, 5, 3, 16) == 15,
+               "PP tile cores cover 2..7 and 10..15 exactly");
+        expect(CpuWorkerCoreForPlan(pp0, 16) < TilePoolWorkerCoreForPlan(pp0, 0, 3, 16) &&
+               TilePoolWorkerCoreForPlan(pp0, 5, 3, 16) < pp1.base &&
+               CpuWorkerCoreForPlan(pp1, 16) < TilePoolWorkerCoreForPlan(pp1, 0, 3, 16),
+               "PP stage core ranges are disjoint");
+        expect(!ResolvePpStageCorePartitionRange(0, 5, 0, 16, 16).partitioned &&
+               !ResolvePpStageCorePartitionRange(0, 2, 0, 7, 7).partitioned &&
+               !ResolvePpStageCorePartitionRange(0, 2, 16, 16, 16).partitioned,
+               "PP stage fallback when fewer than 4 cores/stage are available");
+        const int live_total = ops::cpu::PhysicalCoreCount();
+        const auto live_process = ops::cpu::CpuCorePartitionInfo();
+        if (live_total == 16 && !live_process.partitioned) {
+            const auto pub0 = ops::cpu::ResolvePpStageCorePartition(0, 2);
+            const auto pub1 = ops::cpu::ResolvePpStageCorePartition(1, 2);
+            expect(pub0.partitioned && pub0.base == 0 && pub0.end == 8 &&
+                   pub0.count == 8 && pub0.reserved_coordinator_cores == 1 &&
+                   pub1.partitioned && pub1.base == 8 && pub1.end == 16 &&
+                   pub1.count == 8 && pub1.reserved_coordinator_cores == 1,
+                   "ResolvePpStageCorePartition splits 16 cores into [0,8) and [8,16)");
+        }
+        const auto fb = ops::cpu::ResolvePpStageCorePartition(0, 1);
+        expect(fb.partitioned == live_process.partitioned &&
+               fb.base == live_process.base && fb.count == live_process.count &&
+               fb.end == live_process.end,
+               "ResolvePpStageCorePartition falls back to process partition");
+    }
+
 #ifdef __linux__
     const auto& live_ids = ops::cpu::PhysicalCoreIds();
     const int live_total = ops::cpu::PhysicalCoreCount();
