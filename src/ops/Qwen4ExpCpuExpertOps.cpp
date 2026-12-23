@@ -2046,6 +2046,174 @@ void cpu_expert_forward_tbb_avx2(
 }
 
 // =========================================================================
+// MLX Affine 4-bit (group_size=64, BF16 scales/biases) CPU Cold Expert Path
+// =========================================================================
+
+namespace {
+
+inline float mlx4_dot_row_f32(
+    const uint8_t* packed_row,
+    const bf16* scales_row,
+    const bf16* biases_row,
+    const float* x_f32,
+    const float* x_group_sum,
+    int k_dim) {
+    const int num_groups = k_dim / 64;
+#if defined(__AVX2__)
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    float total = 0.0f;
+    for (int g = 0; g < num_groups; ++g) {
+        const uint8_t* gp = packed_row + static_cast<size_t>(g) * 32;
+        const float* gx = x_f32 + static_cast<size_t>(g) * 64;
+        const float sc = static_cast<float>(scales_row[g]);
+        const float bi = static_cast<float>(biases_row[g]);
+
+        // Unpack 32 bytes -> 64 LSB-first unsigned nibbles [0..15] in two 16-byte halves.
+        const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp));
+        const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 16));
+
+        const __m128i lo0 = _mm_and_si128(raw0, mask0f);
+        const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(raw0, 4), mask0f);
+        const __m128i n0 = _mm_unpacklo_epi8(lo0, hi0);
+        const __m128i n1 = _mm_unpackhi_epi8(lo0, hi0);
+
+        const __m128i lo1 = _mm_and_si128(raw1, mask0f);
+        const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(raw1, 4), mask0f);
+        const __m128i n2 = _mm_unpacklo_epi8(lo1, hi1);
+        const __m128i n3 = _mm_unpackhi_epi8(lo1, hi1);
+
+        __m256 vacc = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(n0)), _mm256_loadu_ps(gx + 0));
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(n0, 8))), _mm256_loadu_ps(gx + 8), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(n1)), _mm256_loadu_ps(gx + 16), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(n1, 8))), _mm256_loadu_ps(gx + 24), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(n2)), _mm256_loadu_ps(gx + 32), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(n2, 8))), _mm256_loadu_ps(gx + 40), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(n3)), _mm256_loadu_ps(gx + 48), vacc);
+        vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(n3, 8))), _mm256_loadu_ps(gx + 56), vacc);
+
+        total += hsum256_ps(vacc) * sc + x_group_sum[g] * bi;
+    }
+    return total;
+#else
+    float total = 0.0f;
+    for (int g = 0; g < num_groups; ++g) {
+        const uint8_t* gp = packed_row + static_cast<size_t>(g) * 32;
+        const float* gx = x_f32 + static_cast<size_t>(g) * 64;
+        const float sc = static_cast<float>(scales_row[g]);
+        const float bi = static_cast<float>(biases_row[g]);
+        float dot = 0.0f;
+        for (int b = 0; b < 32; ++b) {
+            const uint8_t byte = gp[b];
+            dot += static_cast<float>(byte & 0x0Fu) * gx[2 * b] +
+                   static_cast<float>(byte >> 4) * gx[2 * b + 1];
+        }
+        total += dot * sc + x_group_sum[g] * bi;
+    }
+    return total;
+#endif
+}
+
+void compute_group_sums_64(const float* x, float* sums, int num_groups) {
+    for (int g = 0; g < num_groups; ++g) {
+        const float* gx = x + static_cast<size_t>(g) * 64;
+#if defined(__AVX2__)
+        __m256 s = _mm256_loadu_ps(gx);
+        for (int i = 8; i < 64; i += 8) s = _mm256_add_ps(s, _mm256_loadu_ps(gx + i));
+        sums[g] = hsum256_ps(s);
+#else
+        float s = 0.0f;
+        for (int i = 0; i < 64; ++i) s += gx[i];
+        sums[g] = s;
+#endif
+    }
+}
+
+void mlx4_cpu_batch_forward(
+    const CpuExpertTask* tasks, int count,
+    const bf16* x, int tokens, bf16* h, float* out,
+    int hidden_dim, int intermediate_dim) {
+    alignas(64) float x_f32[4 * kHiddenDim];
+    alignas(64) float x_gsum[4 * (kHiddenDim / 64)];
+    alignas(64) float h_f32[kMaxExpertBatchTasks * kIntermediateDim];
+    alignas(64) float h_gsum[kMaxExpertBatchTasks * (kIntermediateDim / 64)];
+
+    const int x_groups = hidden_dim / 64;
+    const int h_groups = intermediate_dim / 64;
+    const int gu_half_k = hidden_dim / 2;
+    const int dn_half_k = intermediate_dim / 2;
+
+    convert_bf16_to_f32(x, x_f32, tokens * hidden_dim);
+    for (int t = 0; t < tokens; ++t) {
+        compute_group_sums_64(x_f32 + static_cast<size_t>(t) * hidden_dim,
+                              x_gsum + static_cast<size_t>(t) * x_groups, x_groups);
+    }
+
+    constexpr int gate_tile = 16;
+    const int gate_tiles_per_exp = intermediate_dim / gate_tile;
+    nf4_q8_parallel_tiles(count * gate_tiles_per_exp, [&](const tbb::blocked_range<int>& range) {
+        for (int tile = range.begin(); tile < range.end(); ++tile) {
+            const int c = tile / gate_tiles_per_exp;
+            const int row0 = (tile % gate_tiles_per_exp) * gate_tile;
+            const auto& slot = tasks[c].slot;
+            const int tok = tasks[c].token;
+            const float* xv = x_f32 + static_cast<size_t>(tok) * hidden_dim;
+            const float* xs = x_gsum + static_cast<size_t>(tok) * x_groups;
+            bf16* h_dst = h + static_cast<size_t>(c) * intermediate_dim;
+            float* hf_dst = h_f32 + static_cast<size_t>(c) * intermediate_dim;
+            const bf16* gu_s = slot.mlx4_gu_scales();
+            const bf16* gu_b = slot.mlx4_gu_biases();
+
+            for (int r = row0; r < row0 + gate_tile; ++r) {
+                const float g = mlx4_dot_row_f32(
+                    slot.gate_up_packed + static_cast<size_t>(r) * gu_half_k,
+                    gu_s + static_cast<size_t>(r) * x_groups,
+                    gu_b + static_cast<size_t>(r) * x_groups,
+                    xv, xs, hidden_dim);
+                const float u = mlx4_dot_row_f32(
+                    slot.gate_up_packed + static_cast<size_t>(r + intermediate_dim) * gu_half_k,
+                    gu_s + static_cast<size_t>(r + intermediate_dim) * x_groups,
+                    gu_b + static_cast<size_t>(r + intermediate_dim) * x_groups,
+                    xv, xs, hidden_dim);
+                const float sw = (g / (1.0f + std::exp(-g))) * u;
+                const bf16 sw_b = bf16(sw);
+                h_dst[r] = sw_b;
+                hf_dst[r] = static_cast<float>(sw_b);
+            }
+        }
+    });
+
+    for (int c = 0; c < count; ++c) {
+        compute_group_sums_64(h_f32 + static_cast<size_t>(c) * intermediate_dim,
+                              h_gsum + static_cast<size_t>(c) * h_groups, h_groups);
+    }
+
+    constexpr int down_tile = 32;
+    const int down_tiles_per_exp = hidden_dim / down_tile;
+    nf4_q8_parallel_tiles(count * down_tiles_per_exp, [&](const tbb::blocked_range<int>& range) {
+        for (int tile = range.begin(); tile < range.end(); ++tile) {
+            const int c = tile / down_tiles_per_exp;
+            const int row0 = (tile % down_tiles_per_exp) * down_tile;
+            const auto& slot = tasks[c].slot;
+            const float* hv = h_f32 + static_cast<size_t>(c) * intermediate_dim;
+            const float* hs = h_gsum + static_cast<size_t>(c) * h_groups;
+            float* o_dst = out + static_cast<size_t>(c) * hidden_dim;
+            const bf16* dn_s = slot.mlx4_dn_scales();
+            const bf16* dn_b = slot.mlx4_dn_biases();
+
+            for (int r = row0; r < row0 + down_tile; ++r) {
+                o_dst[r] = mlx4_dot_row_f32(
+                    slot.down_packed + static_cast<size_t>(r) * dn_half_k,
+                    dn_s + static_cast<size_t>(r) * h_groups,
+                    dn_b + static_cast<size_t>(r) * h_groups,
+                    hv, hs, intermediate_dim);
+            }
+        }
+    });
+}
+
+} // namespace
+
+// =========================================================================
 // General Dispatch Entry Points
 // =========================================================================
 
@@ -2065,6 +2233,10 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
     for (int c = 0; c < count; ++c)
         if (tasks[c].token < 0 || tasks[c].token >= tokens || !tasks[c].slot.gate_up_packed || !tasks[c].slot.down_packed)
             throw std::invalid_argument("Invalid CPU expert batch task");
+    if (tasks[0].slot.is_mlx4()) {
+        mlx4_cpu_batch_forward(tasks, count, x, tokens, h, out, hidden_dim, intermediate_dim);
+        return;
+    }
 #if defined(__AVX2__)
     if (backend == CpuKernelBackend::Nf4Q8Activation64Avx2 || backend == CpuKernelBackend::Nf4Q8Avx2 || backend == CpuKernelBackend::Nf4Q8Row4Avx2 ||
         backend == CpuKernelBackend::Nf4Q8Block64Avx2) {
@@ -2175,6 +2347,10 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     }
     if (covered != pair_count)
         throw std::invalid_argument("Grouped CPU expert members must cover each pair exactly once");
+    if (tasks[0].slot.is_mlx4()) {
+        mlx4_cpu_batch_forward(tasks, pair_count, x, tokens, h, out, hidden_dim, intermediate_dim);
+        return;
+    }
 #if defined(__AVX2__)
     const bool nf4_q8_family = backend == CpuKernelBackend::Nf4Q8Avx2 ||
         backend == CpuKernelBackend::Nf4Q8Row4Avx2 ||

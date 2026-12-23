@@ -60,6 +60,8 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
     ngram_heads_offsets_ = other.ngram_heads_offsets_;
 
     shards_ = std::move(other.shards_);
+    mlx_tables_ = std::move(other.mlx_tables_);
+    is_mlx_ = other.is_mlx_;
     rows_per_shard_ = other.rows_per_shard_;
     host_shard_arena_ = other.host_shard_arena_;
     host_shard_arena_bytes_ = other.host_shard_arena_bytes_;
@@ -173,6 +175,8 @@ void Qwen4ExpPle::cleanup() {
     conv1d_w_ptr_ = nullptr;
     staging_embed_bytes_ = 0;
     shards_.clear();
+    mlx_tables_.clear();
+    is_mlx_ = false;
     rows_per_shard_ = 0;
     release_host_shard_arena();
     dev_embed_ = Tensor();
@@ -259,7 +263,14 @@ bool Qwen4ExpPle::init(Context& ctx,
     row_packed_bytes_ = head_dim_ / 2;
     row_scales_count_ = head_dim_ / 32;
 
-    const std::string prefix = "model.language_model.layers." + std::to_string(ple_layer_id_) + ".ple.";
+    const std::string mlx_prefix = "model.layers." + std::to_string(ple_layer_id_) + ".ple.";
+    const std::string hf_prefix = "model.language_model.layers." + std::to_string(ple_layer_id_) + ".ple.";
+    const std::string prefix = (weights.has_host(mlx_prefix + "key_proj.weight") ||
+                                weights.has_host(mlx_prefix + "ple_embedding.ngram_embedding.0.weight"))
+        ? mlx_prefix : hf_prefix;
+    is_mlx_ = weights.has_host(prefix + "ple_embedding.ngram_embedding.0.weight") &&
+              weights.has_host(prefix + "ple_embedding.ngram_embedding.0.scales") &&
+              weights.has_host(prefix + "ple_embedding.ngram_embedding.0.biases");
 
     // 1. Layer multipliers
     std::string mult_key = prefix + "ple_embedding.layer_multipliers";
@@ -272,55 +283,78 @@ bool Qwen4ExpPle::init(Context& ctx,
         layer_multipliers_ = {23703573157769LL, 20109073645365LL, 8052911324071LL};
     }
 
-    // 2. Ngram heads vocab sizes
-    std::string vocab_key = prefix + "ple_embedding.ngram_heads_vocab_sizes";
-    if (weights.has_host(vocab_key)) {
-        auto view = weights.host_view(vocab_key);
-        std::memcpy(ngram_heads_vocab_sizes_.data(), view.ptr, 16 * sizeof(int64_t));
-    } else if (weights.has(vocab_key)) {
-        ctx.memcpy_d2h(ngram_heads_vocab_sizes_.data(), weights.get(vocab_key).data(), 16 * sizeof(int64_t));
-    } else {
-        ngram_heads_vocab_sizes_ = {
-            20000003LL, 20000023LL, 20000033LL, 20000047LL, 20000059LL, 20000063LL, 20000069LL, 20000077LL,
-            20000081LL, 20000093LL, 20000107LL, 20000147LL, 20000153LL, 20000159LL, 20000161LL, 20000171LL
-        };
-    }
-
-    // 3. Ngram heads offsets
-    std::string offset_key = prefix + "ple_embedding.ngram_heads_offsets";
-    if (weights.has_host(offset_key)) {
-        auto view = weights.host_view(offset_key);
-        std::memcpy(ngram_heads_offsets_.data(), view.ptr, 16 * sizeof(int64_t));
-    } else if (weights.has(offset_key)) {
-        ctx.memcpy_d2h(ngram_heads_offsets_.data(), weights.get(offset_key).data(), 16 * sizeof(int64_t));
-    } else {
-        int64_t cur = 0;
-        for (int h = 0; h < 16; ++h) {
-            ngram_heads_offsets_[h] = cur;
-            cur += ngram_heads_vocab_sizes_[h];
-        }
-    }
-
-    // 4. Index 128 embedding shards from host_view
     shards_.clear();
-    shards_.reserve(NUM_SHARDS);
-    for (int s = 0; s < NUM_SHARDS; ++s) {
-        std::string shard_w = prefix + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
-        if (!weights.has_host(shard_w)) break;
+    mlx_tables_.clear();
+    if (is_mlx_) {
+        mlx_tables_.resize(NUM_HEADS);
+        for (int h = 0; h < NUM_HEADS; ++h) {
+            const std::string base = prefix + "ple_embedding.ngram_embedding." + std::to_string(h);
+            auto w_view = weights.host_view(base + ".weight");
+            auto s_view = weights.host_view(base + ".scales");
+            auto b_view = weights.host_view(base + ".biases");
+            if (!w_view.valid() || !s_view.valid() || !b_view.valid() || w_view.shape.size() != 2) {
+                if (error_message) *error_message = "Qwen4ExpPle: invalid MLX ngram_embedding table " + base;
+                return false;
+            }
+            PleMlxTableRef ref{};
+            ref.packed_weight = reinterpret_cast<const uint32_t*>(w_view.ptr);
+            ref.scales = reinterpret_cast<const bf16*>(s_view.ptr);
+            ref.biases = reinterpret_cast<const bf16*>(b_view.ptr);
+            ref.rows = w_view.shape[0];
+            mlx_tables_[static_cast<size_t>(h)] = ref;
+            ngram_heads_vocab_sizes_[static_cast<size_t>(h)] = ref.rows;
+            ngram_heads_offsets_[static_cast<size_t>(h)] = 0; // direct per-table row index
+        }
+    } else {
+        // 2. Ngram heads vocab sizes
+        std::string vocab_key = prefix + "ple_embedding.ngram_heads_vocab_sizes";
+        if (weights.has_host(vocab_key)) {
+            auto view = weights.host_view(vocab_key);
+            std::memcpy(ngram_heads_vocab_sizes_.data(), view.ptr, 16 * sizeof(int64_t));
+        } else if (weights.has(vocab_key)) {
+            ctx.memcpy_d2h(ngram_heads_vocab_sizes_.data(), weights.get(vocab_key).data(), 16 * sizeof(int64_t));
+        } else {
+            ngram_heads_vocab_sizes_ = {
+                20000003LL, 20000023LL, 20000033LL, 20000047LL, 20000059LL, 20000063LL, 20000069LL, 20000077LL,
+                20000081LL, 20000093LL, 20000107LL, 20000147LL, 20000153LL, 20000159LL, 20000161LL, 20000171LL
+            };
+        }
 
-        auto w_view = weights.host_view(shard_w);
-        auto a_view = weights.host_view(shard_w + ".absmax");
-        auto q_view = weights.host_view(shard_w + ".quant_map");
+        // 3. Ngram heads offsets
+        std::string offset_key = prefix + "ple_embedding.ngram_heads_offsets";
+        if (weights.has_host(offset_key)) {
+            auto view = weights.host_view(offset_key);
+            std::memcpy(ngram_heads_offsets_.data(), view.ptr, 16 * sizeof(int64_t));
+        } else if (weights.has(offset_key)) {
+            ctx.memcpy_d2h(ngram_heads_offsets_.data(), weights.get(offset_key).data(), 16 * sizeof(int64_t));
+        } else {
+            int64_t cur = 0;
+            for (int h = 0; h < 16; ++h) {
+                ngram_heads_offsets_[h] = cur;
+                cur += ngram_heads_vocab_sizes_[h];
+            }
+        }
 
-        PleShardRef ref;
-        ref.packed_weight = w_view.ptr;
-        ref.absmax = reinterpret_cast<const float*>(a_view.ptr);
-        ref.quant_map = reinterpret_cast<const float*>(q_view.ptr);
-        ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / row_packed_bytes_) : 0;
-        shards_.push_back(ref);
-    }
-    if (!shards_.empty()) {
-        rows_per_shard_ = shards_[0].rows;
+        // 4. Index 128 embedding shards from host_view
+        shards_.reserve(NUM_SHARDS);
+        for (int s = 0; s < NUM_SHARDS; ++s) {
+            std::string shard_w = prefix + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
+            if (!weights.has_host(shard_w)) break;
+
+            auto w_view = weights.host_view(shard_w);
+            auto a_view = weights.host_view(shard_w + ".absmax");
+            auto q_view = weights.host_view(shard_w + ".quant_map");
+
+            PleShardRef ref;
+            ref.packed_weight = w_view.ptr;
+            ref.absmax = reinterpret_cast<const float*>(a_view.ptr);
+            ref.quant_map = reinterpret_cast<const float*>(q_view.ptr);
+            ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / row_packed_bytes_) : 0;
+            shards_.push_back(ref);
+        }
+        if (!shards_.empty()) {
+            rows_per_shard_ = shards_[0].rows;
+        }
     }
 
     if (!defer_host_ram_offload) {
@@ -336,37 +370,31 @@ bool Qwen4ExpPle::init(Context& ctx,
         aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
     std::string key_name = prefix + "key_proj.weight";
     std::string val_name = prefix + "value_proj.weight";
+    auto init_ple_proj = [&](const std::string& w_name, Projection& proj) -> bool {
+        if (is_mlx_) {
+            MlxAffineWeightRef ref;
+            if (!LoadMlxAffineWeightRef(ctx, weights, w_name, ref, 4, 64, error_message)) {
+                return false;
+            }
+            return proj.InitMlxAffine(ctx, ref, error_message);
+        }
+        Bnb4BitWeightRef ref;
+        if (!upload_and_load_bnb(ctx, weights, w_name, ref, error_message, embed_dim_)) {
+            return false;
+        }
+        if (!proj.InitNf4(ctx, ref, error_message)) {
+            return false;
+        }
+        if (s_q4e_async_dequant) proj.SetAllowAsyncDequant(true);
+        proj.SetDirectPrefillIo(s_direct_prefill_io);
+        if (s_q4e_prefill_xmx) proj.SetAllowDenseXmx(true);
+        return true;
+    };
     if (weights.has_host(key_name) || weights.has(key_name)) {
-        Bnb4BitWeightRef key_ref;
-        if (!upload_and_load_bnb(ctx, weights, key_name, key_ref, error_message, embed_dim_)) {
-            return false;
-        }
-        if (!key_proj_.init(ctx, key_ref, error_message)) {
-            return false;
-        }
-        if (s_q4e_async_dequant) {
-            key_proj_.set_allow_async_dequant(true);
-        }
-        key_proj_.set_direct_prefill_io(s_direct_prefill_io);
-        if (s_q4e_prefill_xmx) {
-            key_proj_.set_allow_dense_xmx(true);
-        }
+        if (!init_ple_proj(key_name, key_proj_)) return false;
     }
     if (weights.has_host(val_name) || weights.has(val_name)) {
-        Bnb4BitWeightRef val_ref;
-        if (!upload_and_load_bnb(ctx, weights, val_name, val_ref, error_message, embed_dim_)) {
-            return false;
-        }
-        if (!value_proj_.init(ctx, val_ref, error_message)) {
-            return false;
-        }
-        if (s_q4e_async_dequant) {
-            value_proj_.set_allow_async_dequant(true);
-        }
-        value_proj_.set_direct_prefill_io(s_direct_prefill_io);
-        if (s_q4e_prefill_xmx) {
-            value_proj_.set_allow_dense_xmx(true);
-        }
+        if (!init_ple_proj(val_name, value_proj_)) return false;
     }
 
     // 6. Layer norms
@@ -931,6 +959,40 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
 
     bf16* staging = static_cast<bf16*>(pinned_staging_embed_slots_[slot]);
 
+    if (is_mlx_) {
+        const int words_per_row = head_dim_ / 8;
+        const int groups_per_row = head_dim_ / 64;
+        for (int t = 0; t < num_tokens; ++t) {
+            bf16* tok_embed = staging + static_cast<size_t>(t) * embed_dim_;
+            const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+            for (int h = 0; h < NUM_HEADS; ++h) {
+                bf16* h_out = tok_embed + static_cast<size_t>(h) * head_dim_;
+                const auto& tbl = mlx_tables_[static_cast<size_t>(h)];
+                const int64_t row = head_ids[h];
+                if (!tbl.packed_weight || row < 0 || row >= tbl.rows) {
+                    std::fill(h_out, h_out + head_dim_, bf16(0.0f));
+                    continue;
+                }
+                const uint32_t* w_row = tbl.packed_weight + static_cast<size_t>(row) * words_per_row;
+                const bf16* s_row = tbl.scales + static_cast<size_t>(row) * groups_per_row;
+                const bf16* b_row = tbl.biases + static_cast<size_t>(row) * groups_per_row;
+                for (int g = 0; g < groups_per_row; ++g) {
+                    const float sc = static_cast<float>(s_row[g]);
+                    const float bi = static_cast<float>(b_row[g]);
+                    for (int w = 0; w < 8; ++w) {
+                        const uint32_t word = w_row[g * 8 + w];
+                        const int base = g * 64 + w * 8;
+                        for (int j = 0; j < 8; ++j) {
+                            const uint32_t q = (word >> (4 * j)) & 0xFu;
+                            h_out[base + j] = bf16(static_cast<float>(q) * sc + bi);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (int t = 0; t < num_tokens; ++t) {
         bf16* tok_embed = staging + t * embed_dim_;
         const int64_t* head_ids = ids + t * NUM_HEADS;
@@ -988,26 +1050,43 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
     // per-token demand-fault stalls during decode.
     static const int s_min_tokens =
         std::max(1, aila::env::read_int_raw("AILA_Q4E_PLE_PREFETCH_MIN", 1));
-    if (!s_enabled || num_tokens < s_min_tokens || shards_.empty() || rows_per_shard_ <= 0) return;
+    if (!s_enabled || num_tokens < s_min_tokens || (!is_mlx_ && (shards_.empty() || rows_per_shard_ <= 0)) ||
+        (is_mlx_ && mlx_tables_.empty())) return;
 #endif
 #ifdef _WIN32
     std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-    ranges.reserve(static_cast<size_t>(num_tokens) * NUM_HEADS * 2);
-    for (int t = 0; t < num_tokens; ++t) {
-        const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
-        for (int h = 0; h < NUM_HEADS; ++h) {
-            if (head_ids[h] < 0) continue;
-            int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
-            const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
-            if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
-                shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
-            const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
-            if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
-            ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * row_packed_bytes_,
-                              static_cast<SIZE_T>(row_packed_bytes_)});
-            if (shard.absmax && row_scales_count_ > 0)
-                ranges.push_back({const_cast<float*>(shard.absmax) + row_in_shard * row_scales_count_,
-                                  static_cast<SIZE_T>(row_scales_count_) * sizeof(float)});
+    ranges.reserve(static_cast<size_t>(num_tokens) * NUM_HEADS * (is_mlx_ ? 3 : 2));
+    if (is_mlx_) {
+        const size_t w_row_bytes = static_cast<size_t>(head_dim_ / 2);
+        const size_t sb_row_bytes = static_cast<size_t>(head_dim_ / 64) * sizeof(bf16);
+        for (int t = 0; t < num_tokens; ++t) {
+            const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+            for (int h = 0; h < NUM_HEADS; ++h) {
+                const int64_t row = head_ids[h];
+                const auto& tbl = mlx_tables_[static_cast<size_t>(h)];
+                if (!tbl.packed_weight || row < 0 || row >= tbl.rows) continue;
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.packed_weight)) + static_cast<size_t>(row) * w_row_bytes, w_row_bytes});
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.scales)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.biases)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
+            }
+        }
+    } else {
+        for (int t = 0; t < num_tokens; ++t) {
+            const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+            for (int h = 0; h < NUM_HEADS; ++h) {
+                if (head_ids[h] < 0) continue;
+                int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
+                const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
+                if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
+                    shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
+                const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
+                if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
+                ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * row_packed_bytes_,
+                                  static_cast<SIZE_T>(row_packed_bytes_)});
+                if (shard.absmax && row_scales_count_ > 0)
+                    ranges.push_back({const_cast<float*>(shard.absmax) + row_in_shard * row_scales_count_,
+                                      static_cast<SIZE_T>(row_scales_count_) * sizeof(float)});
+            }
         }
     }
     const HANDLE process = GetCurrentProcess();
@@ -1236,10 +1315,12 @@ void Qwen4ExpPle::ensure_compute_capacity(Context& ctx, int rows) {
     query_normed_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
     gv_buf_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
     gv_normed_ = Tensor::allocate(ctx, {rows, hc_hidden_size_}, aila::DType::bf16);
-    static const bool s_direct_prefill_io =
-        aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-    scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, hc_hidden_size_, false);
-    scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, embed_dim_, false);
+    if (!is_mlx_) {
+        static const bool s_direct_prefill_io =
+            aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
+        scratch_key_.bnb4.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, hc_hidden_size_, false);
+        scratch_val_.bnb4.ensure(ctx, s_direct_prefill_io ? 0 : rows, embed_dim_, embed_dim_, false);
+    }
     compute_capacity_ = rows;
 }
 
@@ -1517,11 +1598,11 @@ void Qwen4ExpPle::consume(
                          (external_scratch_bytes >= need_ext_bytes);
     if (!use_ext) {
         ensure_compute_capacity(ctx, num_tokens);
-    } else {
+    } else if (!is_mlx_) {
         static const bool s_direct_prefill_io =
             aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-        scratch_key_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, hc_hidden_size_, false);
-        scratch_val_.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, embed_dim_, false);
+        scratch_key_.bnb4.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, hc_hidden_size_, false);
+        scratch_val_.bnb4.ensure(ctx, s_direct_prefill_io ? 0 : num_tokens, embed_dim_, embed_dim_, false);
     }
     uint8_t* ext_base = static_cast<uint8_t*>(external_scratch);
     Tensor key_buf = use_ext
@@ -1549,20 +1630,21 @@ void Qwen4ExpPle::consume(
         key_proj_.ForwardDecodeRows(ctx, scratch_key_, dev_embed, key_buf, num_tokens);
         value_proj_.ForwardDecodeRows(ctx, scratch_val_, dev_embed, value_buf, num_tokens);
     } else {
-        key_proj_.forward(ctx, scratch_key_, dev_embed, key_buf, num_tokens);
-        value_proj_.forward(ctx, scratch_val_, dev_embed, value_buf, num_tokens);
+        key_proj_.Forward(ctx, scratch_key_, dev_embed, key_buf, num_tokens);
+        value_proj_.Forward(ctx, scratch_val_, dev_embed, value_buf, num_tokens);
     }
 
     // 4. Grouped RMSNorm
+    const bool plus_one = !is_mlx_;
     ops::grouped_rms_norm(ctx, static_cast<const bf16*>(key_buf.data()),
                           static_cast<const float*>(norm_key_w_.data()), eps_,
                           static_cast<bf16*>(key_normed.data()),
-                          num_tokens, HC_COUNT, embed_dim_, true);
+                          num_tokens, HC_COUNT, embed_dim_, plus_one);
 
     ops::grouped_rms_norm(ctx, hidden_states,
                           static_cast<const float*>(norm_query_w_.data()), eps_,
                           static_cast<bf16*>(query_normed.data()),
-                          num_tokens, HC_COUNT, embed_dim_, true);
+                          num_tokens, HC_COUNT, embed_dim_, plus_one);
 
     // 5. PLE gate-value computation
     ops::ple_gate_value(ctx, static_cast<const bf16*>(key_normed.data()),
@@ -1575,7 +1657,7 @@ void Qwen4ExpPle::consume(
     ops::grouped_rms_norm(ctx, static_cast<const bf16*>(gv_buf.data()),
                           static_cast<const float*>(norm_conv_w_.data()), eps_,
                           static_cast<bf16*>(gv_normed.data()),
-                          num_tokens, HC_COUNT, embed_dim_, true);
+                          num_tokens, HC_COUNT, embed_dim_, plus_one);
 
     // 7. Dilated Conv1D + SiLU + Residual Add
     if (checkpoint_after > 0) {
@@ -1616,9 +1698,13 @@ Qwen4ExpPleGraphView Qwen4ExpPle::create_graph_view(
         throw std::invalid_argument("Qwen4ExpPle: graph view requires hidden_states");
     if (!state.conv_state.valid())
         throw std::invalid_argument("Qwen4ExpPle: graph view requires initialized conv_state");
-    if (!key_proj_.supports_decode_graph() || !value_proj_.supports_decode_graph()) {
+    const bool key_graph_ok = (key_proj_.IsNf4() && key_proj_.AsNf4()->supports_decode_graph()) ||
+                              key_proj_.IsMlxAffine();
+    const bool val_graph_ok = (value_proj_.IsNf4() && value_proj_.AsNf4()->supports_decode_graph()) ||
+                              value_proj_.IsMlxAffine();
+    if (!key_graph_ok || !val_graph_ok) {
         throw std::invalid_argument(
-            "Qwen4ExpPle: graph view requires packed NF4 decode without LoRA");
+            "Qwen4ExpPle: graph view requires packed NF4 or MLX decode without LoRA");
     }
 
     // Workspace growth and head initialization are host-side preparation and
@@ -1697,14 +1783,15 @@ void Qwen4ExpPle::consume_graph(Context& ctx, const Qwen4ExpPleGraphView& view) 
     key_proj_.ForwardDecodeRows(ctx, scratch_key_, dev_embed, key_buf, 1);
     value_proj_.ForwardDecodeRows(ctx, scratch_val_, dev_embed, value_buf, 1);
 
+    const bool plus_one = !is_mlx_;
     ops::grouped_rms_norm(ctx, view.key_buf, view.norm_key_weight, eps_,
-                          view.key_normed, 1, HC_COUNT, embed_dim_, true);
+                          view.key_normed, 1, HC_COUNT, embed_dim_, plus_one);
     ops::grouped_rms_norm(ctx, view.hidden_states, view.norm_query_weight, eps_,
-                          view.query_normed, 1, HC_COUNT, embed_dim_, true);
+                          view.query_normed, 1, HC_COUNT, embed_dim_, plus_one);
     ops::ple_gate_value(ctx, view.key_normed, view.query_normed, view.value_buf,
                         view.gv_buf, 1, HC_COUNT, embed_dim_);
     ops::grouped_rms_norm(ctx, view.gv_buf, view.norm_conv_weight, eps_,
-                          view.gv_normed, 1, HC_COUNT, embed_dim_, true);
+                          view.gv_normed, 1, HC_COUNT, embed_dim_, plus_one);
     ops::ple_dilated_conv_silu_add_device_head(
         ctx, view.gv_normed, view.gv_buf, view.conv_state, view.conv_head_dev,
         view.conv_weight, view.out, 1, hc_hidden_size_, CONV_KERNEL_SIZE,

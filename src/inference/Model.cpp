@@ -2435,7 +2435,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     const auto& spec = loaded->spec;
     const bool supportedQuant =
         (spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
-        ((family == ModelFamily::Qwen3Dense || family == ModelFamily::Qwen35Hybrid) &&
+        ((family == ModelFamily::Qwen3Dense || family == ModelFamily::Qwen35Hybrid ||
+          family == ModelFamily::Qwen4Exp) &&
          spec.is_mlx_affine());
     if (spec.family != family || (denseWeights ? spec.is_quantized() : !supportedQuant)) {
         throw Error(ErrorCode::UnsupportedModel,
@@ -2698,14 +2699,15 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         }
         if (qwen4exp && loaded->weights) {
             const auto& q4e = static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend);
+            const std::string& w_prefix = q4e.WeightPrefix();
             std::vector<std::string> keep_prefixes;
             if (!q4e.HasResidentPleShards()) {
                 keep_prefixes.emplace_back(
-                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
             }
             if (enableMtp) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e.HasResidentEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
             }
             const size_t released_shards = loaded->weights->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {

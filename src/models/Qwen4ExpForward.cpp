@@ -201,6 +201,48 @@ void dump_hidden_row(Context& ctx, const std::string& path, const Tensor& hidden
 // Forward Implementation
 // ============================================================================
 
+void Qwen4ExpBnb4Backend::GatherEmbedRowsToPinned(int count) const {
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+    if (embed_mlx_host_.valid()) {
+        const int64_t vocab_rows = embed_mlx_host_.vocab;
+        const int words_per_row = hidden_size_ / 8;
+        const int groups_per_row = hidden_size_ / 64;
+        auto* dst_all = reinterpret_cast<bf16*>(embed_host_rows_);
+        for (int t = 0; t < count; ++t) {
+            const int id = embed_host_ids_[t];
+            if (id < 0 || id >= vocab_rows) {
+                throw std::runtime_error("Qwen4ExpBnb4Backend: token id " + std::to_string(id) + " outside the MLX embedding table");
+            }
+            const uint32_t* w_row = embed_mlx_host_.weight + static_cast<size_t>(id) * words_per_row;
+            const bf16* s_row = embed_mlx_host_.scales + static_cast<size_t>(id) * groups_per_row;
+            const bf16* b_row = embed_mlx_host_.biases + static_cast<size_t>(id) * groups_per_row;
+            bf16* dst = dst_all + static_cast<size_t>(t) * hidden_size_;
+            for (int g = 0; g < groups_per_row; ++g) {
+                const float sc = static_cast<float>(s_row[g]);
+                const float bi = static_cast<float>(b_row[g]);
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = w_row[g * 8 + w];
+                    const int base = g * 64 + w * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t q = (word >> (4 * j)) & 0xFu;
+                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    const int64_t rows = embed_host_.shape[0];
+    for (int t = 0; t < count; ++t) {
+        const int id = embed_host_ids_[t];
+        if (id < 0 || id >= rows) {
+            throw std::runtime_error("Qwen4ExpBnb4Backend: token id " + std::to_string(id) + " outside the embedding table");
+        }
+        std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
+                    embed_host_.ptr + static_cast<size_t>(id) * row_bytes, row_bytes);
+    }
+}
+
 void Qwen4ExpBnb4Backend::EmbedTokens(
     Context& ctx, const int* tokenIdsDevice, int count,
     const int* tokenIdsHost, const Session* session, int start_pos) {
@@ -210,7 +252,7 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
         session->embeddingOverrideHiddenSize_ == hidden_size_;
     const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
 
-    if (!embed_host_.valid()) {
+    if (!embed_host_.valid() && !embed_mlx_host_.valid()) {
         if (tokenIdsHost) {
             // The resident lookup kernel still reads packed device ids, so a
             // host-id caller gets its ids uploaded asynchronously instead of
@@ -263,15 +305,7 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
             embed_host_ids_, tokenIdsDevice,
             static_cast<size_t>(count) * sizeof(int));
     }
-    const int64_t rows = embed_host_.shape[0];
-    for (int t = 0; t < count; ++t) {
-        const int id = embed_host_ids_[t];
-        if (id < 0 || id >= rows) {
-            throw std::runtime_error("Qwen4ExpBnb4Backend: token id " + std::to_string(id) + " outside the embedding table");
-        }
-        std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
-                    embed_host_.ptr + static_cast<size_t>(id) * row_bytes, row_bytes);
-    }
+    GatherEmbedRowsToPinned(count);
     if (has_overrides) {
         const auto& positions = session->embeddingOverridePositions_;
         const auto& values = session->embeddingOverrideValues_;
@@ -290,6 +324,16 @@ void Qwen4ExpBnb4Backend::EmbedTokens(
 
 sycl::event Qwen4ExpBnb4Backend::ForwardLmHead(
     Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lmHeadMlxEnabled_) {
+        if (rows <= 4) {
+            lm_head_mlx_.ForwardDecodeRows(ctx, input, output, rows);
+        } else {
+            lm_head_mlx_.forward(ctx, input, output, rows);
+        }
+        ++lmHeadQ8ForwardCount_;
+        lmHeadQ8RowCount_ += static_cast<uint64_t>(rows);
+        return sycl::event{};
+    }
     if (lmHeadNf4Enabled_) {
         const auto w_v = aurex::TensorView::make_2d(
             lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
@@ -415,11 +459,11 @@ void Qwen4ExpBnb4Backend::DecodePendingMlpResidual::ConsumeNorm(
     const float* normWeight, float eps, bf16* normalized) {
     if (!pending) throw std::logic_error("No pending MLP residual to normalize");
     if (!ops::try_hc_decode_inject_add_and_grouped_rms_norm(ctx, hidden, y, inject,
-        normWeight, eps, normalized, hiddenSize, true, rows)) {
+        normWeight, eps, normalized, hiddenSize, plusOne, rows)) {
         // Clear residual ownership after its submit, before the norm submit can
         // throw. The non-vec path keeps both original kernels unchanged.
         Materialize();
-        ops::grouped_rms_norm(ctx, hidden, normWeight, eps, normalized, rows, 4, hiddenSize, true);
+        ops::grouped_rms_norm(ctx, hidden, normWeight, eps, normalized, rows, 4, hiddenSize, plusOne);
         return;
     }
     // Clear immediately after norm submission, before subsequent HC submissions
@@ -452,10 +496,13 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
     static const bool s_hc_up_streams = aila::env::read_flag("AILA_Q4E_HC_DECODE_UP_STREAMS", false);
     const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
     const bool hc_up_streams = !decodeHcReferenceForTest_ && s_hc_up_streams;
-    const bool hc_weights_ready = hc.w8a16
-        ? (hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
-           hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid())
-        : (hc.mix_down_w != nullptr && hc.mix_up_w != nullptr);
+    const bool hc_plus_one = !is_mlx_;
+    const bool hc_weights_ready = hc.mlx4
+        ? (hc.mix_down_mlx.packed_weight_tensor() != nullptr && hc.mix_up_mlx.packed_weight_tensor() != nullptr)
+        : (hc.w8a16
+            ? (hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
+               hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid())
+            : (hc.mix_down_w != nullptr && hc.mix_up_w != nullptr));
     const bool decode_hc_shape_ok =
         (count == 1 || ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
         s_fused_hc && hc_weights_ready && (!with_inject || hc.inject_w);
@@ -469,18 +516,39 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
             aurex::hc_inject_add_grouped_rms_norm_bf16(
                 ctx.aurex(), pending_mlp->hidden, pending_mlp->y, pending_mlp->inject,
                 hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
-                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+                cfg_.rms_norm_eps, count, 4, hidden_size_, hc_plus_one);
             pending_mlp->MarkConsumed();
         } else if (pending_y && pending_inj) {
             aurex::hc_inject_add_grouped_rms_norm_bf16(
                 ctx.aurex(), static_cast<bf16*>(buf_.hidden4.data()), pending_y, pending_inj,
                 hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
-                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+                cfg_.rms_norm_eps, count, 4, hidden_size_, hc_plus_one);
         } else {
             aurex::hc_inject_add_grouped_rms_norm_bf16(
                 ctx.aurex(), static_cast<bf16*>(buf_.hidden4.data()), nullptr, nullptr,
                 hc.hc_norm_weight->data_as<float>(), buf_.hc_N.data_as<bf16>(),
-                cfg_.rms_norm_eps, count, 4, hidden_size_, true);
+                cfg_.rms_norm_eps, count, 4, hidden_size_, hc_plus_one);
+        }
+        if (hc.mlx4) {
+            aurex::hc_decode_down_inject_mlx4_bf16(
+                ctx.aurex(), static_cast<const bf16*>(buf_.hc_N.data()),
+                hc.mix_down_mlx.packed_weight_tensor()->data(),
+                hc.mix_down_mlx.scales_tensor()->data_as<bf16>(),
+                hc.mix_down_mlx.biases_tensor()->data_as<bf16>(),
+                with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+                static_cast<bf16*>(buf_.hc_mix_down.data()),
+                with_inject ? static_cast<float*>(buf_.hc_inject_f32.data()) : nullptr,
+                lowrank, hidden_size_, 4, count);
+            auto hc_up_ev = aurex::hc_decode_up_mix_mlx4_bf16(
+                ctx.aurex(), static_cast<const bf16*>(buf_.hc_mix_down.data()),
+                hc.mix_up_mlx.packed_weight_tensor()->data(),
+                hc.mix_up_mlx.scales_tensor()->data_as<bf16>(),
+                hc.mix_up_mlx.biases_tensor()->data_as<bf16>(),
+                static_cast<const bf16*>(buf_.hc_N.data()),
+                static_cast<bf16*>(buf_.x.data()),
+                lowrank, hidden_size_, 4, count);
+            if (count == 1) return hc_up_ev;
+            return std::nullopt;
         }
         if (hc.w8a16) {
             const aurex::DType sd_dt = (hc.mix_down_q8_s.dtype() == aila::DType::bf16)
@@ -534,21 +602,21 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                 pending_y, pending_inj,
                 static_cast<const float*>(hc.hc_norm_weight->data()),
                 cfg_.rms_norm_eps, static_cast<bf16*>(buf_.hc_N.data()),
-                hidden_size_, true, count);
+                hidden_size_, hc_plus_one, count);
         if (!vec_done) {
             ops::hc_inject_add_and_grouped_rms_norm(
                 ctx, static_cast<bf16*>(buf_.hidden4.data()),
                 pending_y, pending_inj,
                 static_cast<const float*>(hc.hc_norm_weight->data()),
                 cfg_.rms_norm_eps, static_cast<bf16*>(buf_.hc_N.data()),
-                count, 4, hidden_size_, true);
+                count, 4, hidden_size_, hc_plus_one);
         }
     } else {
         ops::grouped_rms_norm(
             ctx, static_cast<const bf16*>(buf_.hidden4.data()),
             static_cast<const float*>(hc.hc_norm_weight->data()),
             cfg_.rms_norm_eps, static_cast<bf16*>(buf_.hc_N.data()),
-            count, 4, hidden_size_, true);
+            count, 4, hidden_size_, hc_plus_one);
     }
 
     if ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && s_fused_hc &&
@@ -581,7 +649,19 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         return hc_up_event;
     }
 
-    if (hc.w8a16) {
+    if (hc.mlx4) {
+        if (count <= 4) {
+            hc.mix_down_mlx.ForwardDecodeRows(ctx, buf_.hc_N, buf_.hc_mix_down, count);
+        } else {
+            hc.mix_down_mlx.forward(ctx, buf_.hc_N, buf_.hc_mix_down, count);
+        }
+        apply_silu_div4(ctx, buf_.hc_mix_down, static_cast<size_t>(count) * lowrank);
+        if (count <= 4) {
+            hc.mix_up_mlx.ForwardDecodeRows(ctx, buf_.hc_mix_down, buf_.hc_mix_up, count);
+        } else {
+            hc.mix_up_mlx.forward(ctx, buf_.hc_mix_down, buf_.hc_mix_up, count);
+        }
+    } else if (hc.w8a16) {
         const auto n_v = aurex::TensorView::make_2d(buf_.hc_N.data(), count, hc_dim, aurex::DType::BF16);
         const auto md_v = aurex::TensorView::make_2d(buf_.hc_mix_down.data(), count, lowrank, aurex::DType::BF16);
         const auto mu_v = aurex::TensorView::make_2d(buf_.hc_mix_up.data(), count, hc_dim, aurex::DType::BF16);
@@ -762,7 +842,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
     // P0: Early PLE prepare pipeline (pure prepare + async DMA to double-buffered staging)
     ple_ids_ptr = embed_host_ids_;
-    if (!embed_host_.valid()) {
+    if (!embed_host_.valid() && !embed_mlx_host_.valid()) {
         // The host ids were already copied into the pinned block by EmbedTokens;
         // only a device-id caller has to read them back.
         if (options.host_token_ids) {
@@ -893,9 +973,9 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             self.ple_.set_rows_decode(prev);
         }
     } verifyRowsAlignScope{*this, verify_rows_alignment, verify_decode_kernels};
-    auto project_prefill = [&](Bnb4BitLinear& projection, Tensor& input, Tensor& output) {
+    auto project_prefill = [&](Projection& projection, Tensor& input, Tensor& output) {
         if (small_rows_decode) projection.ForwardDecodeRows(ctx, linear_scratch_, input, output, count);
-        else projection.forward(ctx, linear_scratch_, input, output, count);
+        else projection.Forward(ctx, linear_scratch_, input, output, count);
     };
     // Verify-path alignment: a raw-weight BF16 GEMV per row so router/shared
     // gate projections in a 2..4 row window match sequential B1 decode. Inert
@@ -960,7 +1040,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         (count == 1 || (options.decode_verification && count >= 2 && count <= 4)) &&
         !is_prefill && !interior;
     DecodePendingMlpResidual pending_mlp(ctx, buf_.hidden4.data_as<bf16>(),
-        buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(), hidden_size_, count);
+        buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(), hidden_size_, count, !is_mlx_);
     static const bool s_moe_front_fused = aila::env::read_flag("AILA_Q4E_MOE_FRONT_FUSED", true);
     static const bool s_front_native_gemv = aila::env::read_flag("AILA_Q4E_DENSE_GEMV", true);
     // D1 layer-boundary decode pipeline defaults.
@@ -1361,8 +1441,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             dense_rows(layer.shared_expert_gate, layer.shared_expert_gate_w, buf_.x, buf_.shared_gate_buf,
                        1, hidden_size_);
         if (count == 1 || ((verify_decode_kernels_ || verify_rows_alignment_) && count >= 2 && count <= 4)) {
-            bool fused_ok = Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
-                ctx, layer.shared_gate_up_proj, buf_.x, buf_.shared_inter_buf, cfg_.shared_expert_intermediate_size, count);
+            bool fused_ok = layer.shared_gate_up_proj.TryForwardSwiGLU(
+                ctx, buf_.x, buf_.shared_inter_buf, cfg_.shared_expert_intermediate_size, count);
             if (!fused_ok) {
                 layer.shared_gate_up_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.x, buf_.shared_gate_up_buf, count);
                 ops::moe_silu_gate_up_mul_flat(ctx, static_cast<const bf16*>(buf_.shared_gate_up_buf.data()),
@@ -1377,8 +1457,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                 auto si_row = Tensor::view(ctx, buf_.shared_inter_buf.data_as<bf16>() + size_t(r) * cfg_.shared_expert_intermediate_size,
                                            {1, cfg_.shared_expert_intermediate_size});
                 auto so_row = Tensor::view(ctx, buf_.shared_out_buf.data_as<bf16>() + size_t(r) * hidden_size_, {1, hidden_size_});
-                bool fused_ok = Bnb4BitLinear::try_forward_decode_gate_up_swiglu(
-                    ctx, layer.shared_gate_up_proj, x_row, si_row, cfg_.shared_expert_intermediate_size);
+                bool fused_ok = layer.shared_gate_up_proj.TryForwardSwiGLU(
+                    ctx, x_row, si_row, cfg_.shared_expert_intermediate_size, 1);
                 if (!fused_ok) {
                     layer.shared_gate_up_proj.ForwardDecodeRows(ctx, linear_scratch_, x_row, gu_row, 1);
                     ops::moe_silu_gate_up_mul_flat(ctx, static_cast<const bf16*>(gu_row.data()),

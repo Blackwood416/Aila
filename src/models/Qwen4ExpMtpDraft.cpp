@@ -171,12 +171,12 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         Hc("mtp.layers.0.attn_hyper_connection.", layer_.attn_hc, true);
         Hc("mtp.layers.0.mlp_hyper_connection.", layer_.mlp_hc, true);
         Hc("mtp.hyper_connection_mixer.", mixer_, false);
-        Bnb4BitLinear q, k, v, g, u;
+        Projection q, k, v, g, u;
         Quant("mtp.layers.0.self_attn.q_proj.weight", q);
         Quant("mtp.layers.0.self_attn.k_proj.weight", k);
         Quant("mtp.layers.0.self_attn.v_proj.weight", v);
         std::string error;
-        Require(layer_.qkv_proj.init_fused_rows(ctx_, q, k, v, &error), error);
+        Require(layer_.qkv_proj.InitNf4FusedRows(ctx_, q, k, v, &error), error);
         for (const auto* name : {"q_proj", "k_proj", "v_proj"})
             EraseFusedSource(std::string("mtp.layers.0.self_attn.") + name + ".weight");
         Quant("mtp.layers.0.self_attn.o_proj.weight", layer_.o_proj);
@@ -192,7 +192,7 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         layer_.shared_expert_gate_w = &weights_.upload("mtp.layers.0.mlp.shared_expert_gate.weight", ctx_);
         Quant("mtp.layers.0.mlp.shared_expert.gate_proj.weight", g);
         Quant("mtp.layers.0.mlp.shared_expert.up_proj.weight", u);
-        Require(layer_.shared_gate_up_proj.init_fused_rows(ctx_, g, u, &error), error);
+        Require(layer_.shared_gate_up_proj.InitNf4FusedRows(ctx_, g, u, &error), error);
         EraseFusedSource("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
         EraseFusedSource("mtp.layers.0.mlp.shared_expert.up_proj.weight");
         Quant("mtp.layers.0.mlp.shared_expert.down_proj.weight", layer_.shared_down_proj);
@@ -293,6 +293,16 @@ void Qwen4ExpMtpDraft::Quant(const std::string& name, Bnb4BitLinear& projection)
     std::string error;
     Require(LoadBnb4BitWeightRef(ctx_, weights_, name, ref, &error), error);
     Require(projection.init(ctx_, ref, &error), error);
+}
+
+void Qwen4ExpMtpDraft::Quant(const std::string& name, Projection& projection) {
+    for (const auto* suffix :
+         {"", ".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".quant_state.bitsandbytes__nf4"})
+        if (weights_.has_host(name + suffix)) weights_.upload(name + suffix, ctx_);
+    Bnb4BitWeightRef ref;
+    std::string error;
+    Require(LoadBnb4BitWeightRef(ctx_, weights_, name, ref, &error), error);
+    Require(projection.InitNf4(ctx_, ref, &error), error);
 }
 
 void Qwen4ExpMtpDraft::EraseFusedSource(const std::string& name) {
@@ -920,10 +930,10 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                           embedNorm_.data_as<bf16>(), 1, 1, hidden_, true);
     if ((ringSlot & 15u) == 15u)
         hostEmbedEvents_[ringSlot] = ctx_.queue().ext_oneapi_submit_barrier();
-    fcEmbedding_.ForwardDecodeRows(ctx_, scratch, embedNorm_, embedFc_, 1);
+    fcEmbedding_.ForwardDecodeRows(ctx_, scratch.bnb4, embedNorm_, embedFc_, 1);
     ops::grouped_rms_norm(ctx_, hidden, normHidden_->data_as<float>(), eps_,
                           hiddenNorm_.data_as<bf16>(), 1, 1, hc_hidden_, true);
-    fcHidden_.ForwardDecodeRows(ctx_, scratch, hiddenNorm_, b.hidden4, 4);
+    fcHidden_.ForwardDecodeRows(ctx_, scratch.bnb4, hiddenNorm_, b.hidden4, 4);
     auto* h = b.hidden4.data_as<bf16>();
     auto* e = embedFc_.data_as<bf16>();
     const int h_dim = hidden_;
@@ -1045,8 +1055,8 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                  ctx_, b.router_scores.data_as<bf16>(), nullptr,
                  target_.router_host_ids_, target_.router_host_weights_, 1, num_experts_, top_k_, true));
     try { (void)route.get_info<sycl::info::event::command_execution_status>(); } catch (...) {}
-    if (!Bnb4BitLinear::try_forward_decode_gate_up_swiglu(ctx_, layer_.shared_gate_up_proj, b.x,
-                                                          b.shared_inter_buf, shared_inter_)) {
+    if (!layer_.shared_gate_up_proj.TryForwardSwiGLU(ctx_, b.x,
+                                                     b.shared_inter_buf, shared_inter_, 1)) {
         layer_.shared_gate_up_proj.ForwardDecodeRows(ctx_, scratch, b.x, b.shared_gate_up_buf, 1);
         ops::moe_silu_gate_up_mul_flat(ctx_, b.shared_gate_up_buf.data_as<bf16>(),
                                        b.shared_inter_buf.data_as<bf16>(), 1, shared_inter_);
@@ -1294,13 +1304,13 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                               b.y.data_as<bf16>(), n, 1, hidden_, true);
         auto fcEmbIn = Tensor::view(ctx_, b.y.data_as<bf16>(), {n, hidden_});
         auto fcEmbOut = Tensor::view(ctx_, b.attn_out.data_as<bf16>(), {n, hidden_});
-        fcEmbedding_.forward(ctx_, scratch, fcEmbIn, fcEmbOut, n);
+        fcEmbedding_.forward(ctx_, scratch.bnb4, fcEmbIn, fcEmbOut, n);
 
         auto hidNormOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {4 * n, hidden_});
         ops::grouped_rms_norm(ctx_, hidden + size_t(offset) * hc_stride, normHidden_->data_as<float>(), eps_,
                               hidNormOut.data_as<bf16>(), n, 4, hidden_, true);
         auto hidFcOut = Tensor::view(ctx_, b.hidden4.data_as<bf16>(), {4 * n, hidden_});
-        fcHidden_.forward(ctx_, scratch, hidNormOut, hidFcOut, 4 * n);
+        fcHidden_.forward(ctx_, scratch.bnb4, hidNormOut, hidFcOut, 4 * n);
 
         auto* h = b.hidden4.data_as<bf16>();
         const auto* e = b.attn_out.data_as<bf16>();
@@ -1316,7 +1326,7 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
 
         auto xIn = Tensor::view(ctx_, b.x.data_as<bf16>(), {n, hidden_});
         auto qkvOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {n, fused_qkv_dim_});
-        layer_.qkv_proj.forward(ctx_, scratch, xIn, qkvOut, n);
+        layer_.qkv_proj.Forward(ctx_, scratch, xIn, qkvOut, n);
 
         auto qView = Tensor::view(ctx_, b.q.data_as<bf16>(), {n, q_dim_});
         auto zView = Tensor::view(ctx_, b.z.data_as<bf16>(), {n, q_dim_});
@@ -1425,6 +1435,10 @@ bool draft_bnb4_l0_eligible(const Bnb4BitLinear& lin) {
     return true;
 }
 
+bool draft_bnb4_l0_eligible(const Projection& proj) {
+    return proj.IsNf4() && draft_bnb4_l0_eligible(*proj.AsNf4());
+}
+
 bool draft_hc_l0_ready(const Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
     if (!hc.hc_norm_weight) return false;
     if (with_inject && !hc.inject_w) return false;
@@ -1460,6 +1474,11 @@ void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl
     }
 }
 
+void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                               const Projection& proj, void* x_ptr, void* y_ptr, int rows = 1) {
+    draft_append_bnb4_gemv_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, rows);
+}
+
 void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                                          const Bnb4BitLinear& lin, void* x_ptr, void* y_ptr,
                                          int ff_dim) {
@@ -1480,6 +1499,12 @@ void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_h
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
         aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
     }
+}
+
+void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                                         const Projection& proj, void* x_ptr, void* y_ptr,
+                                         int ff_dim) {
+    draft_append_bnb4_gate_up_swiglu_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, ff_dim);
 }
 
 void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,

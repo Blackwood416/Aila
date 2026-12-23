@@ -47,6 +47,21 @@ bool bnb4_l0_eligible(const Bnb4BitLinear& lin) {
     return true;
 }
 
+bool quant_l0_eligible(const Projection& proj) {
+    if (proj.IsNf4()) return bnb4_l0_eligible(*proj.AsNf4());
+    if (proj.IsMlxAffine()) {
+        const auto* lin = proj.AsMlxAffine();
+        return lin && lin->valid() &&
+               (lin->bits() == 4 || lin->bits() == 8) &&
+               lin->group_size() == 64 &&
+               lin->in_features() > 0 && (lin->in_features() % 64) == 0 &&
+               lin->packed_weight_tensor() && lin->packed_weight_tensor()->valid() &&
+               lin->scales_tensor() && lin->scales_tensor()->valid() &&
+               lin->biases_tensor() && lin->biases_tensor()->valid();
+    }
+    return false;
+}
+
 void append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                          const Bnb4BitLinear& lin, void* x_ptr, void* y_ptr, int rows = 1) {
     const int N = lin.out_features();
@@ -69,6 +84,39 @@ void append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         const auto q_v = aurex::TensorView::make_1d(
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
         aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+    }
+}
+
+void append_mlx_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                        const MlxAffineLinear& lin, void* x_ptr, void* y_ptr, int rows = 1) {
+    const int N = lin.out_features();
+    const int K = lin.in_features();
+    const int gs = lin.group_size();
+    const int bits = lin.bits();
+    const int k_words = K / (32 / bits);
+    const auto s_dt = (lin.scales_tensor()->dtype() == aila::DType::bf16)
+        ? aurex::DType::BF16 : aurex::DType::F32;
+    const auto w_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.packed_weight_tensor()->data()), N, k_words, aurex::DType::U32);
+    const auto s_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.scales_tensor()->data()), N, K / gs, s_dt);
+    const auto b_v = aurex::TensorView::make_2d(
+        const_cast<void*>(lin.biases_tensor()->data()), N, K / gs, s_dt);
+    const auto x_v = (rows == 1)
+        ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+    const auto y_v = (rows == 1)
+        ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
+        : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
+    aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+}
+
+void append_quant_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                          const Projection& proj, void* x_ptr, void* y_ptr, int rows = 1) {
+    if (proj.IsMlxAffine()) {
+        append_mlx_gemv_l0(actx, cl, *proj.AsMlxAffine(), x_ptr, y_ptr, rows);
+    } else {
+        append_bnb4_gemv_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, rows);
     }
 }
 
@@ -98,19 +146,73 @@ void append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_
     }
 }
 
+void append_quant_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                                    const Projection& proj, void* x_ptr, void* y_ptr,
+                                    int ff_dim, int rows = 1) {
+    if (proj.IsMlxAffine()) {
+        const auto& lin = *proj.AsMlxAffine();
+        const int N = lin.out_features();
+        const int K = lin.in_features();
+        const int gs = lin.group_size();
+        const int bits = lin.bits();
+        const int k_words = K / (32 / bits);
+        const auto s_dt = (lin.scales_tensor()->dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.packed_weight_tensor()->data()), N, k_words, aurex::DType::U32);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.scales_tensor()->data()), N, K / gs, s_dt);
+        const auto b_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.biases_tensor()->data()), N, K / gs, s_dt);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(y_ptr, rows, ff_dim, aurex::DType::BF16);
+        aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+        return;
+    }
+    append_bnb4_gate_up_swiglu_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, ff_dim, rows);
+}
+
 void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                   const Qwen4ExpHyperConnectionLayer& hc,
                   Qwen4ExpBuffers& buf,
                   const bf16* pending_y, const float* pending_inj,
-                  bool with_inject, float eps, int hidden_size, int lowrank, int rows = 1) {
+                  bool with_inject, float eps, int hidden_size, int lowrank,
+                  int rows = 1, bool plus_one = true) {
     aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
         actx, cl,
         buf.hidden4.data_as<bf16>(),
         pending_y, pending_inj,
         hc.hc_norm_weight->data_as<float>(),
         buf.hc_N.data_as<bf16>(),
-        eps, rows, 4, hidden_size, /*plus_one=*/true);
+        eps, rows, 4, hidden_size, plus_one);
     l0_barrier(cl);
+    if (hc.mlx4) {
+        aurex::detail::append_hc_decode_down_inject_mlx4_bf16_l0(
+            actx, cl,
+            buf.hc_N.data_as<bf16>(),
+            hc.mix_down_mlx.packed_weight_tensor()->data(),
+            hc.mix_down_mlx.scales_tensor()->data_as<bf16>(),
+            hc.mix_down_mlx.biases_tensor()->data_as<bf16>(),
+            with_inject ? hc.inject_w->data_as<bf16>() : nullptr,
+            buf.hc_mix_down.data_as<bf16>(),
+            with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
+            lowrank, hidden_size, 4, rows);
+        l0_barrier(cl);
+        aurex::detail::append_hc_decode_up_mix_mlx4_bf16_l0(
+            actx, cl,
+            buf.hc_mix_down.data_as<bf16>(),
+            hc.mix_up_mlx.packed_weight_tensor()->data(),
+            hc.mix_up_mlx.scales_tensor()->data_as<bf16>(),
+            hc.mix_up_mlx.biases_tensor()->data_as<bf16>(),
+            buf.hc_N.data_as<bf16>(),
+            buf.x.data_as<bf16>(),
+            lowrank, hidden_size, 4, rows);
+        return;
+    }
     if (hc.w8a16) {
         const aurex::DType sd_dt = (hc.mix_down_q8_s.dtype() == aila::DType::bf16)
             ? aurex::DType::BF16 : aurex::DType::F32;
@@ -157,6 +259,13 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
 bool hc_l0_ready(const Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
     if (!hc.hc_norm_weight) return false;
     if (with_inject && !hc.inject_w) return false;
+    if (hc.mlx4) {
+        return hc.mix_down_mlx.valid() && hc.mix_up_mlx.valid() &&
+               hc.mix_down_mlx.bits() == 4 && hc.mix_down_mlx.group_size() == 64 &&
+               hc.mix_up_mlx.bits() == 4 && hc.mix_up_mlx.group_size() == 64 &&
+               hc.mix_down_mlx.scales_tensor()->dtype() == aila::DType::bf16 &&
+               hc.mix_up_mlx.scales_tensor()->dtype() == aila::DType::bf16;
+    }
     if (hc.w8a16) {
         return hc.mix_down_q8_w.valid() && hc.mix_down_q8_s.valid() &&
                hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid();
@@ -213,7 +322,9 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     const bool is_last = stage_cfg_.is_last_stage();
     const bool head_l0_ok = !is_last ||
         (lmHeadNf4Enabled_ && lm_head_nf4_weight_.valid() && lm_head_nf4_absmax_.valid()) ||
-        (lmHeadQ8Enabled_ && lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid());
+        (lmHeadQ8Enabled_ && lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid()) ||
+        (lmHeadMlxEnabled_ && lm_head_mlx_.valid());
+    const bool embed_ready = is_mlx_ ? embed_mlx_host_.valid() : embed_host_.valid();
     if (cfg_.num_hidden_layers <= 0 ||
         cfg_.num_hidden_layers > Qwen4ExpL0DecodePlan::kMaxLayers ||
         !dims_ok || !sdpa_hpk_ok || full_head_dim_ != 256 ||
@@ -223,7 +334,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         cfg_.num_experts_per_tok * rows > Qwen4ExpL0DecodePlan::kMaxTopK || !head_l0_ok ||
         !adaptive_cache_.IsAllocated() || !adaptive_cache_.DeviceSlotTable() ||
         adaptive_cache_.NumGpuSlots() <= 0 ||
-        (is_first && (!embed_host_.valid() || !embed_host_rows_)) || !router_host_ids_ ||
+        (is_first && (!embed_ready || !embed_host_rows_)) || !router_host_ids_ ||
         !router_host_weights_ || !esimd_moe_slots_host_ || !esimd_moe_ranks_host_ ||
         !esimd_moe_tokens_host_ || !esimd_moe_r2r_host_ || !esimd_moe_weights_host_) {
         return false;
@@ -257,15 +368,15 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         const auto& nested_meta = host_arena_.GetLayerNestedMetadata(L);
         if (!hc_l0_ready(layer.attn_hc, true) || !hc_l0_ready(layer.mlp_hc, true) ||
             !layer.router_w || !layer.shared_expert_gate_w ||
-            !bnb4_l0_eligible(layer.shared_gate_up_proj) ||
-            !bnb4_l0_eligible(layer.shared_down_proj) ||
-            !nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
-            !nested_meta.dn_nested_quant_map_dev) {
+            !quant_l0_eligible(layer.shared_gate_up_proj) ||
+            !quant_l0_eligible(layer.shared_down_proj) ||
+            (!is_mlx_ && (!nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
+                          !nested_meta.dn_nested_quant_map_dev))) {
             return false;
         }
         if (layer.is_linear) {
-            if (!bnb4_l0_eligible(layer.linear_all_proj) ||
-                !bnb4_l0_eligible(layer.linear_o_proj) ||
+            if (!quant_l0_eligible(layer.linear_all_proj) ||
+                !quant_l0_eligible(layer.linear_o_proj) ||
                 !layer.linear_conv1d_weight || !layer.linear_norm_weight ||
                 !layer.linear_A_log || !layer.linear_dt_bias ||
                 !ops::supports_default_grouped_linear_delta_fastpath(
@@ -280,7 +391,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             const bool is_bf16 = (cache.k.dtype() == aila::DType::bf16);
             if ((!is_bf16 && !is_i8) || cache.v.dtype() != cache.k.dtype()) return false;
             if (is_i8 && (!cache.k_scale.valid() || !cache.v_scale.valid())) return false;
-            if (!bnb4_l0_eligible(layer.qkv_proj) || !bnb4_l0_eligible(layer.o_proj) ||
+            if (!quant_l0_eligible(layer.qkv_proj) || !quant_l0_eligible(layer.o_proj) ||
                 !layer.q_norm_weight || !layer.k_norm_weight ||
                 !layer.index_k_weight.valid() || !layer.index_k_norm_weight ||
                 !cache.indexer_k.valid() || !cache.indexer_compressed_k.valid()) {
@@ -329,6 +440,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->sdpa_split = 64;
     plan->lm_head_q8 = lmHeadQ8Enabled_;
     plan->lm_head_nf4 = lmHeadNf4Enabled_;
+    plan->lm_head_mlx = lmHeadMlxEnabled_;
+    plan->is_mlx4 = is_mlx_;
     static const bool s_head_argmax = aila::env::read_flag("AILA_Q4E_L0_HEAD_ARGMAX", true);
     static const bool s_monolithic = aila::env::read_flag("AILA_Q4E_L0_MONOLITHIC", true);
     plan->head_argmax_enabled = s_head_argmax && is_last;
@@ -336,8 +449,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         ple_.embed_dim() == hidden_size_ &&
         ple_.hc_hidden_size() == 4 * hidden_size_ &&
         ple_.pinned_staging_embed_slot0() != nullptr &&
-        bnb4_l0_eligible(ple_.key_proj()) &&
-        bnb4_l0_eligible(ple_.value_proj()) &&
+        quant_l0_eligible(ple_.key_proj()) &&
+        quant_l0_eligible(ple_.value_proj()) &&
         ple_.norm_key_weight().valid() &&
         ple_.norm_query_weight().valid() &&
         ple_.norm_conv_weight().valid() &&
@@ -354,6 +467,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         rows * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
         cold_split_num_ == 0 &&
         (rows == 1 || expert_executor_.CanExecuteArenaColdRows(rows));
+    if (is_mlx_ && !plan->monolithic_enabled) return false;
     plan->ple_conv_state_ptr = ple_l0_ok ? session.ple_state_.conv_state.data() : nullptr;
     plan->ple_workspace_gen = ple_l0_ok ? ple_.workspace_generation() : 0;
     plan->sparse_phase = sparse_phase;
@@ -394,8 +508,9 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     const size_t ctrl_bytes = static_cast<size_t>(rows) * sizeof(aurex::GraphControl);
     const size_t conv_bytes = static_cast<size_t>(rows) * 48u * sizeof(int);
-    const size_t resident_slots_bytes =
-        static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeNf4NestedSlotDesc);
+    const size_t resident_slots_bytes = is_mlx_
+        ? (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeMlx4SlotDesc))
+        : (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeNf4NestedSlotDesc));
     ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
     ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
 
@@ -413,8 +528,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(ctrl_bytes, "zeMemAllocDevice(d_ctrl)"));
     plan->d_conv_heads = static_cast<int*>(alloc_dev(conv_bytes, "zeMemAllocDevice(d_conv_heads)"));
     plan->d_ple_conv_head = static_cast<int*>(alloc_dev(64, "zeMemAllocDevice(d_ple_conv_head)"));
-    plan->d_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
-        alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_slots)"));
+    if (is_mlx_) {
+        plan->d_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
+            alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_mlx4_slots)"));
+    } else {
+        plan->d_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
+            alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_slots)"));
+    }
     if (plan->head_argmax_enabled) {
         plan->d_argmax_scratch = static_cast<int32_t*>(
             alloc_dev(static_cast<size_t>(rows) * 320u * sizeof(int32_t), "zeMemAllocDevice(d_argmax_scratch)"));
@@ -426,8 +546,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(ctrl_bytes, "zeMemAllocHost(h_ctrl)"));
     plan->h_conv_heads = static_cast<int*>(alloc_host(conv_bytes, "zeMemAllocHost(h_conv_heads)"));
     plan->h_ple_conv_head = static_cast<int*>(alloc_host(64, "zeMemAllocHost(h_ple_conv_head)"));
-    plan->h_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
-        alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_slots)"));
+    if (is_mlx_) {
+        plan->h_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
+            alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_mlx4_slots)"));
+    } else {
+        plan->h_resident_slots = static_cast<aurex::MoeNf4NestedSlotDesc*>(
+            alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_slots)"));
+    }
 
     const size_t need_sdpa_partials =
         static_cast<size_t>(rows) * static_cast<size_t>(full_q_heads_) *
@@ -479,7 +604,12 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         ze_command_list_handle_t cl = create_regular_cl(actx);
         plan->sync_slots_cl = cl;
         l0_check(zeCommandListAppendMemoryCopy(
-                     cl, plan->d_resident_slots, plan->h_resident_slots, resident_slots_bytes,
+                     cl,
+                     is_mlx_ ? static_cast<void*>(plan->d_resident_mlx4_slots)
+                             : static_cast<void*>(plan->d_resident_slots),
+                     is_mlx_ ? static_cast<const void*>(plan->h_resident_mlx4_slots)
+                             : static_cast<const void*>(plan->h_resident_slots),
+                     resident_slots_bytes,
                      nullptr, 0, nullptr),
                  "sync_slots_cl copy d_resident_slots");
         l0_barrier(cl);
@@ -542,19 +672,19 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             buf_.hc_inject_f32.data_as<float>(), aurex::DType::F32,
             rows, hidden_size_, 4);
         l0_barrier(pcl);
-        append_bnb4_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
-        append_bnb4_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
+        append_quant_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
+        append_quant_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
         aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), nullptr, nullptr,
             ple_.norm_query_weight().data_as<float>(), ple_.query_normed_ptr(),
-            ple_.eps(), rows, 4, hidden_size_, true);
+            ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
         aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             ple_.key_buf_ptr(), nullptr, nullptr,
             ple_.norm_key_weight().data_as<float>(), ple_.key_normed_ptr(),
-            ple_.eps(), rows, 4, hidden_size_, true);
+            ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
         aurex::detail::append_ple_gate_value_bf16_l0(
             actx, pcl,
@@ -565,7 +695,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             actx, pcl,
             ple_.gv_buf_ptr(), nullptr, nullptr,
             ple_.norm_conv_weight().data_as<float>(), ple_.gv_normed_ptr(),
-            ple_.eps(), rows, 4, hidden_size_, true);
+            ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
         aurex::detail::append_ple_dilated_conv_silu_add_bf16_l0(
             actx, pcl,
@@ -606,7 +736,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
         append_hc_l0(actx, cl, layer.mlp_hc, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
+                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
         l0_barrier(cl);
         aurex::detail::append_moe_front_fused_bf16_l0(
             actx, cl,
@@ -634,27 +764,43 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_barrier(cl, plan->ev_route(L));
 
         // Overlap shared expert + device-routed resident MoE hot experts in the same static CL.
-        append_bnb4_gate_up_swiglu_l0(
+        append_quant_gate_up_swiglu_l0(
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
-        aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-            actx, cl,
-            plan->d_resident_slots, layer_slot_map, router_host_ids_,
-            nested_meta.gu_nested_quant_map_dev,
-            buf_.x.data_as<bf16>(), buf_.moe_h.data_as<bf16>(),
-            rows, top_k, hidden_size_, intermediate);
+        if (is_mlx_) {
+            aurex::detail::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
+                actx, cl,
+                plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
+                buf_.x.data_as<bf16>(), buf_.moe_h.data_as<bf16>(),
+                rows, top_k, hidden_size_, intermediate);
+        } else {
+            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                actx, cl,
+                plan->d_resident_slots, layer_slot_map, router_host_ids_,
+                nested_meta.gu_nested_quant_map_dev,
+                buf_.x.data_as<bf16>(), buf_.moe_h.data_as<bf16>(),
+                rows, top_k, hidden_size_, intermediate);
+        }
         l0_barrier(cl);
 
-        append_bnb4_gemv_l0(
+        append_quant_gemv_l0(
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
-        aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-            actx, cl,
-            plan->d_resident_slots, layer_slot_map, router_host_ids_,
-            nested_meta.dn_nested_quant_map_dev,
-            buf_.moe_h.data_as<bf16>(), down_base,
-            rows, top_k, intermediate, hidden_size_);
+        if (is_mlx_) {
+            aurex::detail::append_moe_mlx4_down_to_rank_routed_f32_l0(
+                actx, cl,
+                plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
+                buf_.moe_h.data_as<bf16>(), down_base,
+                rows, top_k, intermediate, hidden_size_);
+        } else {
+            aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                actx, cl,
+                plan->d_resident_slots, layer_slot_map, router_host_ids_,
+                nested_meta.dn_nested_quant_map_dev,
+                buf_.moe_h.data_as<bf16>(), down_base,
+                rows, top_k, intermediate, hidden_size_);
+        }
         l0_barrier(cl);
     };
 
@@ -677,7 +823,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         if (!plan->monolithic_enabled) plan->layer_cl[L] = cl;
         append_hc_l0(actx, cl, layer.attn_hc, buf_,
                      pending_y, pending_inj,
-                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
+                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
         l0_barrier(cl);
         if (rows > 1 && dflash2_capture_.aux_hidden_concat_dev != nullptr &&
             dflash2_capture_.capture_layer_indices != nullptr &&
@@ -704,7 +850,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         }
 
         if (layer.is_linear) {
-            append_bnb4_gemv_l0(actx, cl, layer.linear_all_proj, buf_.x.data(), buf_.linear_all.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.linear_all_proj, buf_.x.data(), buf_.linear_all.data(), rows);
             l0_barrier(cl);
             if (rows > 1 && verification_linear_inputs_for_test_ != nullptr) {
                 bf16* dst_lin = verification_linear_inputs_for_test_ +
@@ -831,7 +977,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     l0_barrier(cl);
                 }
             }
-            append_bnb4_gemv_l0(actx, cl, layer.linear_o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.linear_o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
         } else {
             const int fidx = plan->full_layer_of[L];
             const int kv_stride = static_cast<int>(cache.k.shape(1));
@@ -859,7 +1005,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     : aurex::TensorView::make_2d(buf_.indexer_qk.data(), rows, idx_qk_dim, aurex::DType::BF16);
                 aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
             }
-            append_bnb4_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
             l0_barrier(cl);
 
             // QSA Indexer Q prepare + raw K write + automatic 4-token block compression,
@@ -929,7 +1075,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 rows, full_q_heads_, full_kv_heads_, kv_stride, plan->sdpa_split,
                 block_topk, sdpa_ab, sdpa_ab_stride, full_sdpa_scale);
             l0_barrier(cl);
-            append_bnb4_gemv_l0(actx, cl, layer.o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
         }
         l0_barrier(cl);
         record_post_attn(cl, L);
@@ -1003,9 +1149,11 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         } else {
         append_hc_l0(actx, cl, mixer_, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
+                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
         l0_barrier(cl);
-        if (lmHeadNf4Enabled_) {
+        if (lmHeadMlxEnabled_) {
+            append_mlx_gemv_l0(actx, cl, lm_head_mlx_, buf_.x.data(), buf_.logits.data(), rows);
+        } else if (lmHeadNf4Enabled_) {
             const auto w_v = aurex::TensorView::make_2d(
                 lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
             const auto s_v = aurex::TensorView::make_2d(
@@ -1092,8 +1240,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         !session.CanReplayTextSuffix() ||
         session.graph_gdn_state_enabled_ || !adaptive_cache_.IsAllocated() ||
         host_arena_.NumLayers() <= 0 ||
-        (stage_cfg_.is_last_stage() && !lmHeadQ8Enabled_ && !lmHeadNf4Enabled_) ||
-        (stage_cfg_.is_first_stage() && !embed_host_.valid())) {
+        (stage_cfg_.is_last_stage() && !lmHeadQ8Enabled_ && !lmHeadNf4Enabled_ && !lmHeadMlxEnabled_) ||
+        (stage_cfg_.is_first_stage() && (is_mlx_ ? !embed_mlx_host_.valid() : !embed_host_.valid()))) {
         return false;
     }
     const int l_begin = stage_layer_begin();
@@ -1169,6 +1317,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->session_capacity == session.Capacity() &&
         plan_slot->lm_head_q8 == lmHeadQ8Enabled_ &&
         plan_slot->lm_head_nf4 == lmHeadNf4Enabled_ &&
+        plan_slot->lm_head_mlx == lmHeadMlxEnabled_ &&
+        plan_slot->is_mlx4 == is_mlx_ &&
         (!plan_slot->ple_l0_enabled || (plan_slot->ple_conv_state_ptr == session.ple_state_.conv_state.data() &&
                                         plan_slot->ple_workspace_gen == ple_.workspace_generation() &&
                                         !session.ple_state_.conv_head_dev.valid())) &&
@@ -1287,39 +1437,41 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     bool need_sync_slots = false;
     const uint64_t cur_desc_gen = adaptive_cache_.DescriptorGeneration();
     if (plan.resident_desc_gen != cur_desc_gen) {
-        static_assert(sizeof(aurex::MoeNf4NestedSlotDesc) == sizeof(ops::MoeExpertSlotDev),
-                      "MoeNf4NestedSlotDesc layout mismatch");
-        for (int s = 0; s < plan.num_resident_slots; ++s) {
-            const auto entry = adaptive_cache_.GetResidentEntry(s);
-            if (entry.layer >= 0 && entry.expert_id >= 0) {
-                const auto& meta = host_arena_.GetLayerNestedMetadata(entry.layer);
-                const auto dev = adaptive_cache_.GetResidentSlotDev(s, &meta);
-                std::memcpy(&plan.h_resident_slots[s], &dev, sizeof(dev));
-            } else {
-                plan.h_resident_slots[s] = aurex::MoeNf4NestedSlotDesc{};
+        if (plan.is_mlx4) {
+            for (int s = 0; s < plan.num_resident_slots; ++s) {
+                const auto entry = adaptive_cache_.GetResidentEntry(s);
+                if (entry.layer >= 0 && entry.expert_id >= 0) {
+                    plan.h_resident_mlx4_slots[s] = adaptive_cache_.GetResidentMlx4SlotDesc(s);
+                } else {
+                    plan.h_resident_mlx4_slots[s] = aurex::MoeMlx4SlotDesc{};
+                }
+            }
+        } else {
+            static_assert(sizeof(aurex::MoeNf4NestedSlotDesc) == sizeof(ops::MoeExpertSlotDev),
+                          "MoeNf4NestedSlotDesc layout mismatch");
+            for (int s = 0; s < plan.num_resident_slots; ++s) {
+                const auto entry = adaptive_cache_.GetResidentEntry(s);
+                if (entry.layer >= 0 && entry.expert_id >= 0) {
+                    const auto& meta = host_arena_.GetLayerNestedMetadata(entry.layer);
+                    const auto dev = adaptive_cache_.GetResidentSlotDev(s, &meta);
+                    std::memcpy(&plan.h_resident_slots[s], &dev, sizeof(dev));
+                } else {
+                    plan.h_resident_slots[s] = aurex::MoeNf4NestedSlotDesc{};
+                }
             }
         }
         plan.resident_desc_gen = cur_desc_gen;
         need_sync_slots = true;
     }
 
-    // 1. Obtain token ID(s) and gather embedding row(s) from mmap into pinned embed_host_rows_.
+    // 1. Obtain token ID(s) and gather embedding row(s) from mmap/RAM into pinned embed_host_rows_.
     if (is_first) {
     if (options.host_token_ids) {
         for (int r = 0; r < count; ++r) embed_host_ids_[r] = options.host_token_ids[r];
     } else {
         ctx.memcpy_d2h(embed_host_ids_, tokenIdsDevice, static_cast<size_t>(count) * sizeof(int));
     }
-    const int64_t vocab_rows = embed_host_.shape[0];
-    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
-    for (int r = 0; r < count; ++r) {
-        const int token_id = embed_host_ids_[r];
-        if (token_id < 0 || token_id >= vocab_rows) {
-            throw std::runtime_error("Qwen4ExpBnb4Backend: token id " + std::to_string(token_id) + " outside the embedding table");
-        }
-        std::memcpy(embed_host_rows_ + static_cast<size_t>(r) * row_bytes,
-                    embed_host_.ptr + static_cast<size_t>(token_id) * row_bytes, row_bytes);
-    }
+    GatherEmbedRowsToPinned(count);
 
     if (plan.ple_l0_enabled) {
         ple_ticket_ = ple_.prepare_host_fixed_slot(ctx, session.ple_state_, embed_host_ids_, count,
@@ -1856,6 +2008,7 @@ void Qwen4ExpBnb4Backend::InvalidateBatchL0PlansForSession(uint64_t session_id) 
 bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     Context& ctx, const std::vector<Session*>& sessions,
     uint32_t sparse_mask, size_t slot_idx) {
+    if (is_mlx_) return false;
     const int rows = static_cast<int>(sessions.size());
     if (rows < 2 || rows > 4 || slot_idx >= kMaxBatchL0Plans) return false;
     const bool any_sparse = (sparse_mask != 0);
@@ -1875,7 +2028,9 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     const bool is_last = stage_cfg_.is_last_stage();
     const bool head_l0_ok = !is_last ||
         (lmHeadNf4Enabled_ && lm_head_nf4_weight_.valid() && lm_head_nf4_absmax_.valid()) ||
-        (lmHeadQ8Enabled_ && lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid());
+        (lmHeadQ8Enabled_ && lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid()) ||
+        (lmHeadMlxEnabled_ && lm_head_mlx_.valid());
+    const bool embed_ready = is_mlx_ ? embed_mlx_host_.valid() : embed_host_.valid();
     if (cfg_.num_hidden_layers <= 0 ||
         cfg_.num_hidden_layers > Qwen4ExpL0DecodePlan::kMaxLayers ||
         !dims_ok || !sdpa_hpk_ok || full_head_dim_ != 256 ||
@@ -1885,7 +2040,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         cfg_.num_experts_per_tok * rows > Qwen4ExpL0DecodePlan::kMaxTopK || !head_l0_ok ||
         !adaptive_cache_.IsAllocated() || !adaptive_cache_.DeviceSlotTable() ||
         adaptive_cache_.NumGpuSlots() <= 0 ||
-        (is_first && (!embed_host_.valid() || !embed_host_rows_)) || !router_host_ids_ ||
+        (is_first && (!embed_ready || !embed_host_rows_)) || !router_host_ids_ ||
         !router_host_weights_ || !esimd_moe_slots_host_ || !esimd_moe_ranks_host_ ||
         !esimd_moe_tokens_host_ || !esimd_moe_r2r_host_ || !esimd_moe_weights_host_) {
         return false;
@@ -1923,16 +2078,16 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         const auto& nested_meta = host_arena_.GetLayerNestedMetadata(L);
         if (!hc_l0_ready(layer.attn_hc, true) || !hc_l0_ready(layer.mlp_hc, true) ||
             !layer.router_w || !layer.shared_expert_gate_w ||
-            !bnb4_l0_eligible(layer.shared_gate_up_proj) ||
-            !bnb4_l0_eligible(layer.shared_down_proj) ||
+            !quant_l0_eligible(layer.shared_gate_up_proj) ||
+            !quant_l0_eligible(layer.shared_down_proj) ||
             !nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
             !nested_meta.dn_nested_quant_map_dev) {
             return false;
         }
         if (layer.is_linear) {
             if (first_lin_L < 0) first_lin_L = L;
-            if (!bnb4_l0_eligible(layer.linear_all_proj) ||
-                !bnb4_l0_eligible(layer.linear_o_proj) ||
+            if (!quant_l0_eligible(layer.linear_all_proj) ||
+                !quant_l0_eligible(layer.linear_o_proj) ||
                 !layer.linear_conv1d_weight || !layer.linear_norm_weight ||
                 !layer.linear_A_log || !layer.linear_dt_bias ||
                 !ops::supports_default_grouped_linear_delta_fastpath(
@@ -1943,7 +2098,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             }
         } else {
             if (num_full >= Qwen4ExpL0DecodePlan::kMaxFullLayers) return false;
-            if (!bnb4_l0_eligible(layer.qkv_proj) || !bnb4_l0_eligible(layer.o_proj) ||
+            if (!quant_l0_eligible(layer.qkv_proj) || !quant_l0_eligible(layer.o_proj) ||
                 !layer.q_norm_weight || !layer.k_norm_weight ||
                 !layer.index_k_weight.valid() || !layer.index_k_norm_weight) {
                 return false;
@@ -1990,8 +2145,8 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             ple_.hc_hidden_size() == 4 * hidden_size_ &&
             ple_.pinned_staging_embed_slot0() != nullptr &&
             ple_.dev_embed_slot0() != nullptr &&
-            bnb4_l0_eligible(ple_.key_proj()) &&
-            bnb4_l0_eligible(ple_.value_proj()) &&
+            quant_l0_eligible(ple_.key_proj()) &&
+            quant_l0_eligible(ple_.value_proj()) &&
             ple_.norm_key_weight().valid() &&
             ple_.norm_query_weight().valid() &&
             ple_.norm_conv_weight().valid() &&
@@ -2226,8 +2381,8 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             buf_.hc_inject_f32.data_as<float>(), aurex::DType::F32,
             rows, hidden_size_, 4);
         l0_barrier(pcl);
-        append_bnb4_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
-        append_bnb4_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
+        append_quant_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
+        append_quant_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
         aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), nullptr, nullptr,
@@ -2324,7 +2479,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         }
         l0_barrier(cl, plan->ev_route(L));
 
-        append_bnb4_gate_up_swiglu_l0(
+        append_quant_gate_up_swiglu_l0(
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
@@ -2336,7 +2491,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             rows, top_k, hidden_size_, intermediate);
         l0_barrier(cl);
 
-        append_bnb4_gemv_l0(
+        append_quant_gemv_l0(
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
         aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
@@ -2369,7 +2524,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         l0_barrier(cl);
 
         if (layer.is_linear) {
-            append_bnb4_gemv_l0(actx, cl, layer.linear_all_proj, buf_.x.data(), buf_.linear_all.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.linear_all_proj, buf_.x.data(), buf_.linear_all.data(), rows);
             l0_barrier(cl);
             const int gdn_v_dim = layer.geom.v_heads * layer.geom.head_v_dim;
             // All B sessions have independent GDN states: launch concurrently with ZERO inter-row barriers!
@@ -2401,7 +2556,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                     0, &plan->d_conv_heads[r * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads, /*steps=*/1);
             }
-            append_bnb4_gemv_l0(actx, cl, layer.linear_o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.linear_o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
         } else {
             const int fidx = plan->full_layer_of[L];
             const aurex::DType kv_dtype = any_kv_int8 ? aurex::DType::I8 : aurex::DType::BF16;
@@ -2419,7 +2574,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                     buf_.indexer_qk.data(), rows, idx_qk_dim, aurex::DType::BF16);
                 aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
             }
-            append_bnb4_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
             l0_barrier(cl);
 
             // Per-session QSA indexer prepare + Q/K RoPE & KV write (ZERO inter-row barriers!)
@@ -2519,7 +2674,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                     block_topk, r_sdpa_ab, r_sdpa_ab_stride, full_sdpa_scale);
             }
             l0_barrier(cl);
-            append_bnb4_gemv_l0(actx, cl, layer.o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
+            append_quant_gemv_l0(actx, cl, layer.o_proj, buf_.attn_out.data(), buf_.y.data(), rows);
         }
         l0_barrier(cl);
         record_post_attn(cl, L);
@@ -2586,9 +2741,11 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         } else {
         append_hc_l0(actx, cl, mixer_, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
+                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
         l0_barrier(cl);
-        if (lmHeadNf4Enabled_) {
+        if (lmHeadMlxEnabled_) {
+            append_mlx_gemv_l0(actx, cl, lm_head_mlx_, buf_.x.data(), buf_.logits.data(), rows);
+        } else if (lmHeadNf4Enabled_) {
             const auto w_v = aurex::TensorView::make_2d(
                 lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
             const auto s_v = aurex::TensorView::make_2d(
@@ -2656,8 +2813,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         decodeHcReferenceForTest_ || gpuNf4Q8ReferenceForTest_ ||
         component_profile_active_for_test_ || resident_probe_ != nullptr ||
         !adaptive_cache_.IsAllocated() || host_arena_.NumLayers() <= 0 ||
-        (stage_cfg_.is_last_stage() && !lmHeadQ8Enabled_ && !lmHeadNf4Enabled_) ||
-        (stage_cfg_.is_first_stage() && !embed_host_.valid())) {
+        (stage_cfg_.is_last_stage() && !lmHeadQ8Enabled_ && !lmHeadNf4Enabled_ && !lmHeadMlxEnabled_) ||
+        (stage_cfg_.is_first_stage() && (is_mlx_ ? !embed_mlx_host_.valid() : !embed_host_.valid()))) {
         return false;
     }
     const int l_begin = stage_layer_begin();

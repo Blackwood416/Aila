@@ -313,7 +313,13 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                 }
                 return std::string("qwen4exp_nf4");
             }
-            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 weights";
+            if (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_4bit";
+                }
+                return std::string("qwen4exp_nf4");
+            }
+            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 or MLX 4-bit weights";
             return std::nullopt;
         case ModelFamily::DiffusionGemma:
             if (spec.is_bitsandbytes_4bit()) {

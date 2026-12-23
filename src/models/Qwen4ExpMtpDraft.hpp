@@ -120,6 +120,7 @@ private:
                     aila::DType type = aila::DType::bf16);
     Tensor* Norm(const std::string& name, bool addOneBf16 = false);
     void Quant(const std::string& name, Bnb4BitLinear& projection);
+    void Quant(const std::string& name, Projection& projection);
     void EraseFusedSource(const std::string& name);
     void Hc(const std::string& prefix, Qwen4ExpHyperConnectionLayer& hc, bool inject);
 

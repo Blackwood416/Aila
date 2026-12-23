@@ -24,6 +24,8 @@ struct Qwen4ExpL0DecodePlan {
     int sdpa_split = 64;
     bool lm_head_q8 = false;
     bool lm_head_nf4 = false;
+    bool lm_head_mlx = false;
+    bool is_mlx4 = false;
     bool ple_l0_enabled = false;
     bool sparse_phase = false;
     bool kv_stream_enabled = false;
@@ -102,6 +104,7 @@ struct Qwen4ExpL0DecodePlan {
     int* d_conv_heads = nullptr; // [rows * 48] s32
     int* d_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* d_resident_slots = nullptr; // [num_resident_slots]
+    aurex::MoeMlx4SlotDesc* d_resident_mlx4_slots = nullptr; // [num_resident_slots] (MLX4 only)
     int32_t* d_argmax_scratch = nullptr;                     // [rows * 320] s32
     aurex::ArgmaxMarginResult* d_argmax_out = nullptr;       // [rows]
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
@@ -113,6 +116,7 @@ struct Qwen4ExpL0DecodePlan {
     int* h_conv_heads = nullptr; // [rows * 48] s32
     int* h_ple_conv_head = nullptr; // [1] s32
     aurex::MoeNf4NestedSlotDesc* h_resident_slots = nullptr;
+    aurex::MoeMlx4SlotDesc* h_resident_mlx4_slots = nullptr;
     aurex::ArgmaxMarginResult* h_argmax_out = nullptr;       // [rows] pinned D2H mirror
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
 
@@ -166,6 +170,7 @@ struct Qwen4ExpL0DecodePlan {
             free_mem(d_conv_heads);
             free_mem(d_ple_conv_head);
             free_mem(d_resident_slots);
+            free_mem(d_resident_mlx4_slots);
             free_mem(d_argmax_scratch);
             free_mem(d_argmax_out);
             free_mem(d_kv_segs);
@@ -175,6 +180,7 @@ struct Qwen4ExpL0DecodePlan {
             free_mem(h_conv_heads);
             free_mem(h_ple_conv_head);
             free_mem(h_resident_slots);
+            free_mem(h_resident_mlx4_slots);
             free_mem(h_argmax_out);
             free_mem(h_kv_segs);
         }

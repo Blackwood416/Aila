@@ -24,25 +24,26 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
     const bool small_rows_decode =
         (s_small_rows_decode || verify_rows_alignment_ || verify_decode_kernels_) &&
         count >= 2 && count <= 4;
-    auto project_prefill = [&](Bnb4BitLinear& projection, Tensor& x, Tensor& y) {
+    auto project_prefill = [&](Projection& projection, Tensor& x, Tensor& y) {
         if (small_rows_decode) projection.ForwardDecodeRows(ctx, linear_scratch_, x, y, count);
-        else projection.forward(ctx, linear_scratch_, x, y, count);
+        else projection.Forward(ctx, linear_scratch_, x, y, count);
     };
     const bool attention_q8 = allowQ8 && count == 1 && !interior && attentionNf4Q8Enabled_ &&
         !gpuNf4Q8ReferenceForTest_ && !decodeHcReferenceForTest_;
-    auto project_decode = [&](Bnb4BitLinear& projection, Tensor& x, Tensor& y, int kind) {
-        const int features = projection.in_features();
-        if (attention_q8 && projection.SupportsDecodeQ8() && features > 0 && features % 64 == 0 &&
+    auto project_decode = [&](Projection& projection, Tensor& x, Tensor& y, int kind) {
+        const int features = projection.InFeatures();
+        if (attention_q8 && projection.IsNf4() && projection.AsNf4()->SupportsDecodeQ8() &&
+            features > 0 && features % 64 == 0 &&
             buf_.attn_xq.valid() && buf_.attn_xs.valid() &&
             buf_.attn_xq.numel() >= features && buf_.attn_xs.numel() >= features / 64) {
             ops::quantize_moe_input_q8_64(ctx, x.data_as<bf16>(), buf_.attn_xq.data_as<int8_t>(),
                 buf_.attn_xs.data_as<float>(), features);
-            if (projection.TryForwardDecodeQ8(ctx, buf_.attn_xq.data_as<int8_t>(),
+            if (projection.AsNf4()->TryForwardDecodeQ8(ctx, buf_.attn_xq.data_as<int8_t>(),
                 buf_.attn_xs.data_as<float>(), y.data_as<bf16>())) {
                 ++attentionNf4Q8ProjectionCounts_[kind];
                 if (!attentionNf4Q8Logged_) {
                     AILA_LOG_DEBUG("[Q4E Attention NF4Q8] actual_enabled=1 layer=%d projection=%d input=%d output=%d activation_block=64",
-                        L, kind, features, projection.out_features());
+                        L, kind, features, projection.OutFeatures());
                     attentionNf4Q8Logged_ = true;
                 }
                 return;
@@ -116,8 +117,9 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
                                                  static_cast<bf16*>(buf_.attn_out.data()), defer_history);
             }
 
-            if (defer_history && layer.linear_o_proj.TryForwardDecodeCommitHistory(ctx, buf_.attn_out, output,
-                qkv_ptr, d_state.conv_state, layer.geom.qkv_dim, history_row)) {
+            if (defer_history && layer.linear_o_proj.IsNf4() &&
+                layer.linear_o_proj.AsNf4()->TryForwardDecodeCommitHistory(ctx, buf_.attn_out, output,
+                    qkv_ptr, d_state.conv_state, layer.geom.qkv_dim, history_row)) {
                 if (gdnHistoryFusionCount_++ == 0)
                     AILA_LOG_DEBUG("[Q4E GDN History Fused] actual_enabled=1 layer=%d channels=%d original_projection_math=1", L, layer.geom.qkv_dim);
             } else {
@@ -217,7 +219,8 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             }
             component_end(1,component_start);
             component_start = component_begin();
-            if (defer_verify_history && layer.linear_o_proj.TryForwardDecodeCommitHistory(
+            if (defer_verify_history && layer.linear_o_proj.IsNf4() &&
+                layer.linear_o_proj.AsNf4()->TryForwardDecodeCommitHistory(
                     ctx, buf_.attn_out, output, buf_.linear_all.data_as<bf16>(), d_state.conv_state,
                     layer.geom.qkv_dim, initial_conv_head, count, linear_all_dim_,
                     layer.geom.conv_rows, save_linear_row0,

@@ -238,6 +238,10 @@ bool Qwen4ExpBnb4Backend::load(
     gdn_chunk_mode_ = std::clamp(aila::env::read_int("AILA_Q4E_GDN_CHUNK_MODE", 1), 0, 1);
     spec_ = spec;
     cfg_ = spec.qwen4exp_text;
+    is_mlx_ = spec.is_mlx_affine();
+    weight_prefix_ = (weights.has_host("model.embed_tokens.weight") ||
+                      weights.has_host("model.layers.0.mlp.gate.weight"))
+        ? "model." : "model.language_model.";
     hidden_size_ = cfg_.hidden_size;
     max_seq_len_ = max_seq_len;
 
@@ -391,32 +395,86 @@ bool Qwen4ExpBnb4Backend::load(
         if (weights.has(weight_name + ".quant_state.bitsandbytes__nf4")) weights.erase(weight_name + ".quant_state.bitsandbytes__nf4");
     };
 
+    auto erase_quant = [&](const std::string& weight_name) {
+        if (is_mlx_) {
+            const std::string base = (weight_name.size() > 7 && weight_name.compare(weight_name.size() - 7, 7, ".weight") == 0)
+                ? weight_name.substr(0, weight_name.size() - 7) : weight_name;
+            if (weights.has(base + ".weight")) weights.erase(base + ".weight");
+            if (weights.has(base + ".scales")) weights.erase(base + ".scales");
+            if (weights.has(base + ".biases")) weights.erase(base + ".biases");
+        } else {
+            erase_bnb(weight_name);
+        }
+    };
+
     static const bool s_q4e_async_dequant = aila::env::read_flag("AILA_Q4E_ASYNC_DEQUANT", true);
-    auto init_quant_linear = [&](const std::string& name, Bnb4BitLinear& linear) -> bool {
+    auto init_quant_linear = [&](const std::string& name, Projection& proj) -> bool {
+        std::string local_error;
+        if (is_mlx_) {
+            MlxAffineWeightRef ref;
+            if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
+                                        spec_.quantization.bits > 0 ? spec_.quantization.bits : 4,
+                                        spec_.quantization.group_size > 0 ? spec_.quantization.group_size : 64,
+                                        &local_error)) {
+                if (error_message) *error_message = local_error;
+                return false;
+            }
+            if (!proj.InitMlxAffine(ctx, ref, &local_error)) {
+                if (error_message) *error_message = local_error;
+                return false;
+            }
+            return true;
+        }
         upload_bnb(name);
         Bnb4BitWeightRef ref;
-        std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
         }
-        if (!linear.init(ctx, ref, &local_error)) {
+        if (!proj.InitNf4(ctx, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
         }
         if (s_q4e_async_dequant) {
-            linear.set_allow_async_dequant(true);
+            proj.SetAllowAsyncDequant(true);
         }
         static const bool s_q4e_prefill_xmx =
             aila::env::read_flag("AILA_Q4E_PREFILL_XMX", true) ||
             aila::env::read_flag("AILA_Q4E_FUSED_PREFILL", false);
         static const bool s_direct_prefill_io =
             aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-        linear.set_direct_prefill_io(s_direct_prefill_io);
+        proj.SetDirectPrefillIo(s_direct_prefill_io);
         if (s_q4e_prefill_xmx) {
-            linear.set_allow_dense_xmx(true);
+            proj.SetAllowDenseXmx(true);
         }
         return true;
+    };
+
+    auto dequant_mlx_to_bf16 = [&](const std::string& name) -> Tensor {
+        MlxAffineWeightRef ref;
+        std::string err;
+        if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
+                                    spec_.quantization.bits > 0 ? spec_.quantization.bits : 4,
+                                    spec_.quantization.group_size > 0 ? spec_.quantization.group_size : 64,
+                                    &err)) {
+            throw std::runtime_error("Failed to load MLX weight for dequant: " + err);
+        }
+        Tensor out = Tensor::allocate(ctx, {ref.out_features, ref.in_features}, aila::DType::bf16);
+        const auto w_v = aurex::TensorView::make_2d(
+            ref.packed_weight->data(), ref.out_features, ref.packed_weight->shape(1),
+            ref.packed_weight->dtype() == aila::DType::u32 ? aurex::DType::U32 : aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            ref.scales->data(), ref.out_features, ref.scales->shape(1),
+            ref.scales->dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto b_v = aurex::TensorView::make_2d(
+            ref.biases->data(), ref.out_features, ref.biases->shape(1),
+            ref.biases->dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto o_v = aurex::TensorView::make_2d(
+            out.data(), ref.out_features, ref.in_features, aurex::DType::BF16);
+        aurex::dequant_mlx_affine_bf16(ctx.aurex(), w_v, s_v, b_v, o_v, ref.bits, ref.group_size, false);
+        ctx.synchronize();
+        erase_quant(name);
+        return out;
     };
 
     auto ensure_f32 = [&](const std::string& name) -> Tensor* {
@@ -458,15 +516,40 @@ bool Qwen4ExpBnb4Backend::load(
         return &weights.get(name);
     };
 
+    auto load_norm_bf16 = [&](const std::string& name) -> Tensor* {
+        if (is_mlx_) {
+            if (!weights.has(name)) weights.upload(name, ctx);
+            return &weights.get(name);
+        }
+        return plus_one_norm(name);
+    };
+
     if (stage_cfg_.is_first_stage()) {
         AILA_LOG_INFO("[Qwen4Exp] Stage %d: loading embed_tokens...", stage_cfg_.stage_id);
-        const std::string embed_name = "model.language_model.embed_tokens.weight";
-        static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
-        embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
-        if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
-              embed_host_.shape[1] == hidden_size_)) {
-            embed_host_ = {};
-            embed_weight_ = &weights.upload(embed_name, ctx);
+        const std::string embed_base = weight_prefix_ + "embed_tokens";
+        const std::string embed_name = embed_base + ".weight";
+        if (is_mlx_ && weights.has_host(embed_base + ".scales") && weights.has_host(embed_base + ".biases")) {
+            auto wv = weights.host_view(embed_name);
+            auto sv = weights.host_view(embed_base + ".scales");
+            auto bv = weights.host_view(embed_base + ".biases");
+            if (!wv.valid() || !sv.valid() || !bv.valid() || wv.shape.size() != 2 ||
+                wv.shape[1] != hidden_size_ / 8 || sv.shape[1] != hidden_size_ / 64) {
+                if (error_message) *error_message = "Invalid MLX embed_tokens tensor layout";
+                return false;
+            }
+            embed_mlx_host_.weight = reinterpret_cast<const uint32_t*>(wv.ptr);
+            embed_mlx_host_.scales = reinterpret_cast<const bf16*>(sv.ptr);
+            embed_mlx_host_.biases = reinterpret_cast<const bf16*>(bv.ptr);
+            embed_mlx_host_.vocab = wv.shape[0];
+            embed_mlx_host_.total_bytes = wv.bytes + sv.bytes + bv.bytes;
+        } else {
+            static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
+            embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
+            if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
+                  embed_host_.shape[1] == hidden_size_)) {
+                embed_host_ = {};
+                embed_weight_ = &weights.upload(embed_name, ctx);
+            }
         }
     }
 
@@ -475,6 +558,19 @@ bool Qwen4ExpBnb4Backend::load(
     static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
     static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
     if (stage_cfg_.is_last_stage()) {
+    if (is_mlx_ && weights.has_host("lm_head.scales") && weights.has_host("lm_head.biases")) {
+        MlxAffineWeightRef ref;
+        std::string err;
+        if (!LoadMlxAffineWeightRef(ctx, weights, "lm_head.weight", ref, 4, 64, &err) ||
+            !lm_head_mlx_.init(ctx, ref, &err)) {
+            if (error_message) *error_message = "Failed to load MLX lm_head: " + err;
+            return false;
+        }
+        lmHeadMlxEnabled_ = true;
+        AILA_LOG_INFO("[Q4E LM Head MLX4 Load] enabled=1 hidden=%d vocab=%d group=64 weight_mb=%.1f",
+                      hidden_size_, cfg_.vocab_size,
+                      (ref.packed_weight->size_bytes() + ref.scales->size_bytes() + ref.biases->size_bytes()) / (1024.0 * 1024.0));
+    } else {
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
     const bool use_nf4_head = s_lm_head_nf4 && (hidden_size_ % 256) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
@@ -538,6 +634,7 @@ bool Qwen4ExpBnb4Backend::load(
         weights.erase("lm_head.weight");
         lm_head_.init(ctx, lm_head_weight_transposed_, hidden_size_, cfg_.vocab_size, /*preprocessed=*/true, /*prepare_gemv=*/false);
     }
+    } // end non-MLX lm_head
     }
 
     // Hyper-Connection Mixer
@@ -545,7 +642,7 @@ bool Qwen4ExpBnb4Backend::load(
     const int hc_hidden = 4 * hidden_size_;
     const int hc_lowrank = cfg_.hc_lowrank > 0 ? cfg_.hc_lowrank : (hidden_size_ / 8);
     static const bool s_hc_w8a16 = aila::env::read_flag("AILA_Q4E_HC_W8A16", true);
-    const bool use_hc_w8a16 = s_hc_w8a16 && (hc_hidden % 256) == 0 &&
+    const bool use_hc_w8a16 = !is_mlx_ && s_hc_w8a16 && (hc_hidden % 256) == 0 &&
         (hc_lowrank == 256 || hc_lowrank == 320) &&
         ops::bf16_q8_head_supported(ctx, hc_hidden, hc_lowrank) &&
         ops::bf16_q8_head_supported(ctx, hc_lowrank, hc_hidden);
@@ -571,6 +668,85 @@ bool Qwen4ExpBnb4Backend::load(
     auto load_hc = [&](const std::string& hc_prefix, Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
         weights.upload(hc_prefix + "hc_norm.weight", ctx);
         hc.hc_norm_weight = ensure_f32(hc_prefix + "hc_norm.weight");
+        if (is_mlx_) {
+            const std::string down_base = hc_prefix + "input_mix_weight_down";
+            const std::string up_base = hc_prefix + "input_mix_weight_up";
+            auto dw_v = weights.host_view(down_base + ".weight");
+            auto ds_v = weights.host_view(down_base + ".scales");
+            auto db_v = weights.host_view(down_base + ".biases");
+            if (!dw_v.valid() || !ds_v.valid() || !db_v.valid() || dw_v.shape.size() != 2) {
+                throw std::runtime_error("Missing MLX HC down weight: " + down_base);
+            }
+            const int64_t total_down_rows = dw_v.shape[0];
+            const int64_t w_cols = dw_v.shape[1];
+            const int64_t s_cols = ds_v.shape[1];
+            const bool fused_inject = with_inject && (total_down_rows == hc_lowrank + 4);
+            if (total_down_rows != hc_lowrank && !fused_inject) {
+                throw std::runtime_error("Unexpected MLX HC down rows for " + down_base);
+            }
+            // Slice [0..hc_lowrank) directly into device tensors for mix_down_mlx
+            Tensor d_w = Tensor::allocate(ctx, {hc_lowrank, w_cols}, aila::DType::u32);
+            Tensor d_s = Tensor::allocate(ctx, {hc_lowrank, s_cols}, aila::DType::bf16);
+            Tensor d_b = Tensor::allocate(ctx, {hc_lowrank, s_cols}, aila::DType::bf16);
+            const size_t down_w_bytes = static_cast<size_t>(hc_lowrank) * static_cast<size_t>(w_cols) * sizeof(uint32_t);
+            const size_t down_s_bytes = static_cast<size_t>(hc_lowrank) * static_cast<size_t>(s_cols) * sizeof(bf16);
+            ctx.memcpy_h2d(d_w.data(), dw_v.ptr, down_w_bytes);
+            ctx.memcpy_h2d(d_s.data(), ds_v.ptr, down_s_bytes);
+            ctx.memcpy_h2d(d_b.data(), db_v.ptr, down_s_bytes);
+            // Store into weights map under unique keys so MlxAffineLinear owns stable pointers
+            const std::string k_dw = down_base + ".__slice_w";
+            const std::string k_ds = down_base + ".__slice_s";
+            const std::string k_db = down_base + ".__slice_b";
+            weights.replace(k_dw, std::move(d_w));
+            weights.replace(k_ds, std::move(d_s));
+            weights.replace(k_db, std::move(d_b));
+            MlxAffineWeightRef down_ref{};
+            down_ref.packed_weight = &weights.get(k_dw);
+            down_ref.scales = &weights.get(k_ds);
+            down_ref.biases = &weights.get(k_db);
+            down_ref.out_features = hc_lowrank;
+            down_ref.in_features = hc_hidden;
+            down_ref.bits = 4;
+            down_ref.group_size = 64;
+            std::string err;
+            if (!hc.mix_down_mlx.init(ctx, down_ref, &err)) {
+                throw std::runtime_error("Failed to init MLX HC down: " + err);
+            }
+            if (with_inject) {
+                if (fused_inject) {
+                    Tensor iw = Tensor::allocate(ctx, {4, w_cols}, aila::DType::u32);
+                    Tensor is = Tensor::allocate(ctx, {4, s_cols}, aila::DType::bf16);
+                    Tensor ib = Tensor::allocate(ctx, {4, s_cols}, aila::DType::bf16);
+                    ctx.memcpy_h2d(iw.data(), dw_v.ptr + down_w_bytes, 4u * static_cast<size_t>(w_cols) * sizeof(uint32_t));
+                    ctx.memcpy_h2d(is.data(), ds_v.ptr + down_s_bytes, 4u * static_cast<size_t>(s_cols) * sizeof(bf16));
+                    ctx.memcpy_h2d(ib.data(), db_v.ptr + down_s_bytes, 4u * static_cast<size_t>(s_cols) * sizeof(bf16));
+                    hc.owned_inject_w = Tensor::allocate(ctx, {4, hc_hidden}, aila::DType::bf16);
+                    aurex::dequant_mlx_affine_bf16(
+                        ctx.aurex(),
+                        aurex::TensorView::make_2d(iw.data(), 4, w_cols, aurex::DType::U32),
+                        aurex::TensorView::make_2d(is.data(), 4, s_cols, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(ib.data(), 4, s_cols, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(hc.owned_inject_w.data(), 4, hc_hidden, aurex::DType::BF16),
+                        4, 64, false);
+                    ctx.synchronize();
+                    hc.inject_w = &hc.owned_inject_w;
+                } else {
+                    hc.owned_inject_w = dequant_mlx_to_bf16(hc_prefix + "block_inject_weight.weight");
+                    hc.inject_w = &hc.owned_inject_w;
+                }
+                hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
+            }
+            MlxAffineWeightRef up_ref;
+            if (!LoadMlxAffineWeightRef(ctx, weights, up_base + ".weight", up_ref, 4, 64, &err) ||
+                !hc.mix_up_mlx.init(ctx, up_ref, &err)) {
+                throw std::runtime_error("Failed to init MLX HC up: " + err);
+            }
+            hc.mlx4 = true;
+            hc.w8a16 = false;
+            hc.mix_down_w = nullptr;
+            hc.mix_up_w = nullptr;
+            return;
+        }
         if (use_hc_w8a16) {
             quantize_hc_proj(hc_prefix + "input_mix_weight_down.weight", hc_lowrank, hc_hidden,
                              hc.mix_down_q8_w, hc.mix_down_q8_s);
@@ -592,7 +768,7 @@ bool Qwen4ExpBnb4Backend::load(
         }
     };
     if (stage_cfg_.is_last_stage()) {
-        load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
+        load_hc(weight_prefix_ + "hyper_connection_mixer.", mixer_, false);
     }
 
     // Layers
@@ -601,7 +777,7 @@ bool Qwen4ExpBnb4Backend::load(
     layers_.resize(cfg_.num_hidden_layers);
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
-        std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
+        std::string prefix = weight_prefix_ + "layers." + std::to_string(i) + ".";
 
         bool is_linear = true;
         if (i < static_cast<int>(cfg_.layer_types.size())) {
@@ -625,7 +801,7 @@ bool Qwen4ExpBnb4Backend::load(
                 return false;
             }
 
-            Bnb4BitLinear linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj;
+            Projection linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj;
             if (!init_quant_linear(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj) ||
                 !init_quant_linear(prefix + "linear_attn.in_proj_z.weight", linear_z_proj) ||
                 !init_quant_linear(prefix + "linear_attn.in_proj_a.weight", linear_a_proj) ||
@@ -633,18 +809,21 @@ bool Qwen4ExpBnb4Backend::load(
                 return false;
             }
             std::string fused_error;
-            if (!layer.linear_all_proj.init_fused_rows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error)) {
+            const bool fused_ok = is_mlx_
+                ? layer.linear_all_proj.InitMlxAffineFusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error)
+                : layer.linear_all_proj.InitNf4FusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error);
+            if (!fused_ok) {
                 if (error_message) *error_message = fused_error;
                 return false;
             }
-            if (s_bf16_absmax && !s_attn_nf4_q8_load) {
-                layer.linear_o_proj.compact_absmax_to_bf16(ctx);
-                layer.linear_all_proj.compact_absmax_to_bf16(ctx);
+            if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
+                layer.linear_o_proj.CompactAbsmaxToBf16(ctx);
+                layer.linear_all_proj.CompactAbsmaxToBf16(ctx);
             }
-            erase_bnb(prefix + "linear_attn.in_proj_qkv.weight");
-            erase_bnb(prefix + "linear_attn.in_proj_z.weight");
-            erase_bnb(prefix + "linear_attn.in_proj_a.weight");
-            erase_bnb(prefix + "linear_attn.in_proj_b.weight");
+            erase_quant(prefix + "linear_attn.in_proj_qkv.weight");
+            erase_quant(prefix + "linear_attn.in_proj_z.weight");
+            erase_quant(prefix + "linear_attn.in_proj_a.weight");
+            erase_quant(prefix + "linear_attn.in_proj_b.weight");
 
             weights.upload(prefix + "linear_attn.norm.weight", ctx);
             layer.linear_norm_weight = ensure_f32(prefix + "linear_attn.norm.weight");
@@ -656,35 +835,41 @@ bool Qwen4ExpBnb4Backend::load(
             if (!init_quant_linear(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
                 return false;
             }
-            Bnb4BitLinear q_proj, k_proj, v_proj;
+            Projection q_proj, k_proj, v_proj;
             if (!init_quant_linear(prefix + "self_attn.q_proj.weight", q_proj) ||
                 !init_quant_linear(prefix + "self_attn.k_proj.weight", k_proj) ||
                 !init_quant_linear(prefix + "self_attn.v_proj.weight", v_proj)) {
                 return false;
             }
             std::string fused_error;
-            if (!layer.qkv_proj.init_fused_rows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
+            const bool fused_ok = is_mlx_
+                ? layer.qkv_proj.InitMlxAffineFusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)
+                : layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_error);
+            if (!fused_ok) {
                 if (error_message) *error_message = fused_error;
                 return false;
             }
-            if (s_bf16_absmax && !s_attn_nf4_q8_load) {
-                layer.o_proj.compact_absmax_to_bf16(ctx);
-                layer.qkv_proj.compact_absmax_to_bf16(ctx);
+            if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
+                layer.o_proj.CompactAbsmaxToBf16(ctx);
+                layer.qkv_proj.CompactAbsmaxToBf16(ctx);
             }
-            erase_bnb(prefix + "self_attn.q_proj.weight");
-            erase_bnb(prefix + "self_attn.k_proj.weight");
-            erase_bnb(prefix + "self_attn.v_proj.weight");
+            erase_quant(prefix + "self_attn.q_proj.weight");
+            erase_quant(prefix + "self_attn.k_proj.weight");
+            erase_quant(prefix + "self_attn.v_proj.weight");
 
-            weights.upload(prefix + "self_attn.q_norm.weight", ctx);
-            layer.q_norm_weight = plus_one_norm(prefix + "self_attn.q_norm.weight");
-            weights.upload(prefix + "self_attn.k_norm.weight", ctx);
-            layer.k_norm_weight = plus_one_norm(prefix + "self_attn.k_norm.weight");
+            layer.q_norm_weight = load_norm_bf16(prefix + "self_attn.q_norm.weight");
+            layer.k_norm_weight = load_norm_bf16(prefix + "self_attn.k_norm.weight");
 
             // QSA Indexer (M2 & W2)
             const std::string index_qk_name = prefix + "self_attn.indexer.index_qk_proj.weight";
             if (weights.has_host(index_qk_name) || weights.has(index_qk_name)) {
                 const int indexer_out_dim = (cfg_.indexer_n_heads + cfg_.indexer_kv_heads) * cfg_.indexer_head_dim;
-                layer.index_qk_weight = &weights.upload(index_qk_name, ctx);
+                if (is_mlx_ && weights.has_host(prefix + "self_attn.indexer.index_qk_proj.scales")) {
+                    layer.owned_index_qk_weight = dequant_mlx_to_bf16(index_qk_name);
+                    layer.index_qk_weight = &layer.owned_index_qk_weight;
+                } else {
+                    layer.index_qk_weight = &weights.upload(index_qk_name, ctx);
+                }
                 layer.index_qk_proj.init(ctx, *layer.index_qk_weight, hidden_size_, indexer_out_dim, false);
                 const int indexer_k_dim = cfg_.indexer_kv_heads * cfg_.indexer_head_dim;
                 const size_t k_offset = static_cast<size_t>(cfg_.indexer_n_heads * cfg_.indexer_head_dim) * hidden_size_;
@@ -692,8 +877,8 @@ bool Qwen4ExpBnb4Backend::load(
                     ctx, layer.index_qk_weight->data_as<bf16>() + k_offset,
                     {indexer_k_dim, hidden_size_});
                 layer.index_k_proj.init(ctx, layer.index_k_weight, hidden_size_, indexer_k_dim, false);
-                layer.index_q_norm_weight = plus_one_norm(prefix + "self_attn.indexer.q_layernorm.weight");
-                layer.index_k_norm_weight = plus_one_norm(prefix + "self_attn.indexer.k_layernorm.weight");
+                layer.index_q_norm_weight = load_norm_bf16(prefix + "self_attn.indexer.q_layernorm.weight");
+                layer.index_k_norm_weight = load_norm_bf16(prefix + "self_attn.indexer.k_layernorm.weight");
             }
         }
 
@@ -701,26 +886,34 @@ bool Qwen4ExpBnb4Backend::load(
         layer.router_w = &weights.upload(prefix + "mlp.gate.weight", ctx);
         layer.router_gate.init(ctx, *layer.router_w, hidden_size_, cfg_.num_experts, false);
 
-        layer.shared_expert_gate_w = &weights.upload(prefix + "mlp.shared_expert_gate.weight", ctx);
+        if (is_mlx_ && weights.has_host(prefix + "mlp.shared_expert_gate.scales")) {
+            layer.owned_shared_expert_gate_w = dequant_mlx_to_bf16(prefix + "mlp.shared_expert_gate.weight");
+            layer.shared_expert_gate_w = &layer.owned_shared_expert_gate_w;
+        } else {
+            layer.shared_expert_gate_w = &weights.upload(prefix + "mlp.shared_expert_gate.weight", ctx);
+        }
         layer.shared_expert_gate.init(ctx, *layer.shared_expert_gate_w, hidden_size_, 1, false);
 
-        Bnb4BitLinear shared_gate_proj, shared_up_proj;
+        Projection shared_gate_proj, shared_up_proj;
         if (!init_quant_linear(prefix + "mlp.shared_expert.gate_proj.weight", shared_gate_proj) ||
             !init_quant_linear(prefix + "mlp.shared_expert.up_proj.weight", shared_up_proj) ||
             !init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
             return false;
         }
         std::string fused_gate_up_error;
-        if (!layer.shared_gate_up_proj.init_fused_rows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error)) {
+        const bool sh_fused_ok = is_mlx_
+            ? layer.shared_gate_up_proj.InitMlxAffineFusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error)
+            : layer.shared_gate_up_proj.InitNf4FusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error);
+        if (!sh_fused_ok) {
             if (error_message) *error_message = fused_gate_up_error;
             return false;
         }
-        if (s_bf16_absmax) {
-            layer.shared_down_proj.compact_absmax_to_bf16(ctx);
-            layer.shared_gate_up_proj.compact_absmax_to_bf16(ctx);
+        if (!is_mlx_ && s_bf16_absmax) {
+            layer.shared_down_proj.CompactAbsmaxToBf16(ctx);
+            layer.shared_gate_up_proj.CompactAbsmaxToBf16(ctx);
         }
-        erase_bnb(prefix + "mlp.shared_expert.gate_proj.weight");
-        erase_bnb(prefix + "mlp.shared_expert.up_proj.weight");
+        erase_quant(prefix + "mlp.shared_expert.gate_proj.weight");
+        erase_quant(prefix + "mlp.shared_expert.up_proj.weight");
     }
 
     // PLE (Layer 1): staging slots hold one forward slice (up to prefill chunk),
@@ -1013,7 +1206,26 @@ bool Qwen4ExpBnb4Backend::load(
     // GPU experts and native RAM experts are complementary owners. Keep
     // embed_tokens in pageable host memory by default (large-page lock is opt-in)
     // so 1.18 GiB does not stay pinned against PLE's mmap working set.
-    if (embed_host_.valid()) {
+    if (embed_mlx_host_.valid()) {
+        const size_t w_bytes = static_cast<size_t>(embed_mlx_host_.vocab) * static_cast<size_t>(hidden_size_ / 2);
+        const size_t s_bytes = static_cast<size_t>(embed_mlx_host_.vocab) * static_cast<size_t>(hidden_size_ / 64) * sizeof(bf16);
+        const size_t total = w_bytes + 2u * s_bytes;
+#ifdef _WIN32
+        resident_embedding_ = VirtualAlloc(nullptr, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!resident_embedding_) throw std::bad_alloc();
+#else
+        resident_embedding_ = std::malloc(total);
+        if (!resident_embedding_) throw std::bad_alloc();
+#endif
+        resident_embedding_large_pages_ = false;
+        auto* base = static_cast<uint8_t*>(resident_embedding_);
+        std::memcpy(base, embed_mlx_host_.weight, w_bytes);
+        std::memcpy(base + w_bytes, embed_mlx_host_.scales, s_bytes);
+        std::memcpy(base + w_bytes + s_bytes, embed_mlx_host_.biases, s_bytes);
+        embed_mlx_host_.weight = reinterpret_cast<const uint32_t*>(base);
+        embed_mlx_host_.scales = reinterpret_cast<const bf16*>(base + w_bytes);
+        embed_mlx_host_.biases = reinterpret_cast<const bf16*>(base + w_bytes + s_bytes);
+    } else if (embed_host_.valid()) {
         static const bool s_embed_large_pages =
             aila::env::read_flag("AILA_Q4E_EMBED_LARGE_PAGES", false);
         if (s_embed_large_pages) {
@@ -1039,10 +1251,14 @@ bool Qwen4ExpBnb4Backend::load(
     cache_cfg.num_experts_per_layer=cfg_.num_experts;
     cache_cfg.hidden_size=hidden_size_;
     cache_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
+    cache_cfg.is_mlx_affine = is_mlx_;
+    cache_cfg.compact_nested = !is_mlx_;
     int staging_slots=aila::env::read_int_raw("AILA_Q4E_STAGING_SLOTS", 16);
     cache_cfg.staging_slots_per_buffer=std::clamp(
         staging_slots, 1, aila::AdaptiveCacheConfig::kMaxStagingSlots);
-    const size_t slot_bytes=size_t(3)*hidden_size_*cfg_.moe_intermediate_size*33/64;
+    const size_t slot_bytes = is_mlx_
+        ? (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 9 / 16)
+        : (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 33 / 64);
     // The 32K session and prefill projections reserve more VRAM than the CLI's
     // 4K smoke. Fit the cache after those reservations, including both banks.
     // The hard cap only guards against pathological budgets; raise it when a
@@ -1185,6 +1401,8 @@ bool Qwen4ExpBnb4Backend::load(
     arena_cfg.num_layers=cfg_.num_hidden_layers; arena_cfg.num_experts_per_layer=cfg_.num_experts;
     arena_cfg.layer_begin = stage_l_begin; arena_cfg.layer_end = stage_l_end;
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
+    arena_cfg.is_mlx_affine = is_mlx_;
+    arena_cfg.compact_nested = !is_mlx_;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
     AILA_LOG_INFO("[Qwen4Exp] Loading native RAM complement: %zu experts, %.2f GiB; GPU-only experts=%d (stage=%d)",
@@ -1278,9 +1496,12 @@ bool Qwen4ExpBnb4Backend::load(
                   s_direct_io ? "enabled" : "disabled");
     AILA_LOG_INFO("[Qwen4Exp] Backend successfully loaded (%d layers, hidden=%d, experts=%d, top_k=%d, max_seq_len=%d)",
                   cfg_.num_hidden_layers, hidden_size_, cfg_.num_experts, cfg_.num_experts_per_tok, max_seq_len_);
+    const size_t resident_embed_bytes = !resident_embedding_ ? 0u
+        : (is_mlx_ ? embed_mlx_host_.total_bytes
+                   : (embed_host_.bytes ? aila::memory::LargePageAllocationSize(embed_host_.bytes) : 0u));
     AILA_LOG_DEBUG("[Q4E ExecutionConfig] chunk=%d native_ram_mib=%.1f slots=%d dense_xmx=%d direct_io=%d phase_scratch=%d staging_experts=%d checkpoint=%s attn_tile=%d compact_acts=%d",
         aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192),
-        (host_arena_.TotalAllocatedBytes() + (resident_embedding_ ? aila::memory::LargePageAllocationSize(embed_host_.bytes) : 0)) / double(1ULL<<20), adaptive_cache_.NumGpuSlots(),
+        (host_arena_.TotalAllocatedBytes() + resident_embed_bytes) / double(1ULL<<20), adaptive_cache_.NumGpuSlots(),
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
@@ -1698,7 +1919,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     esimd_moe_r2r_host_ = static_cast<int*>(ctx.alloc_host(n_layers * 4 * 16 * sizeof(int)));
     esimd_moe_weights_host_ = static_cast<float*>(ctx.alloc_host(n_layers * 4 * 16 * sizeof(float)));
     embed_host_ids_ = static_cast<int*>(ctx.alloc_host(static_cast<size_t>(cap) * sizeof(int)));
-    if (embed_host_.valid()) {
+    if (embed_host_.valid() || embed_mlx_host_.valid()) {
         embed_host_rows_ = static_cast<uint8_t*>(ctx.alloc_host(static_cast<size_t>(cap) * hidden_size_ * sizeof(bf16)));
     }
     const bool s_moe_rows = aila::env::read_flag("AILA_Q4E_PREFILL_MOE_ROWS", false);
@@ -1911,29 +2132,29 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
             if (layers_[l].is_linear && first_linear < 0) first_linear = l;
             if (!layers_[l].is_linear && first_full < 0) first_full = l;
         }
-        Bnb4BitLinear* projections[5] = {
+        Projection* projections[5] = {
             first_linear >= 0 ? &layers_[first_linear].linear_all_proj : nullptr,
             first_linear >= 0 ? &layers_[first_linear].linear_o_proj : nullptr,
             first_linear >= 0 ? &layers_[first_linear].shared_gate_up_proj : nullptr,
             first_linear >= 0 ? &layers_[first_linear].shared_down_proj : nullptr,
             first_full >= 0 ? &layers_[first_full].qkv_proj : nullptr
         };
-        for (Bnb4BitLinear* projection : projections) {
-            if (!projection || projection->in_features() <= 0 || projection->out_features() <= 0) continue;
+        for (Projection* projection : projections) {
+            if (!projection || projection->InFeatures() <= 0 || projection->OutFeatures() <= 0) continue;
             const size_t in_bytes =
-                size_t(kWarmSeq) * size_t(projection->in_features()) * sizeof(bf16);
+                size_t(kWarmSeq) * size_t(projection->InFeatures()) * sizeof(bf16);
             const size_t out_bytes =
-                size_t(kWarmSeq) * size_t(projection->out_features()) * sizeof(bf16);
+                size_t(kWarmSeq) * size_t(projection->OutFeatures()) * sizeof(bf16);
             const size_t out_off = (in_bytes + 255u) & ~size_t(255u);
             if (out_off + out_bytes > scratch_bytes) continue;
             ctx.queue().memset(scratch, 0, out_off + out_bytes);
             Tensor warm_input = Tensor::view(ctx, scratch,
-                {int64_t(kWarmSeq), int64_t(projection->in_features())},
+                {int64_t(kWarmSeq), int64_t(projection->InFeatures())},
                 aila::DType::bf16);
             Tensor warm_output = Tensor::view(ctx, scratch + out_off,
-                {int64_t(kWarmSeq), int64_t(projection->out_features())},
+                {int64_t(kWarmSeq), int64_t(projection->OutFeatures())},
                 aila::DType::bf16);
-            projection->forward(ctx, linear_scratch_, warm_input, warm_output, kWarmSeq);
+            projection->Forward(ctx, linear_scratch_, warm_input, warm_output, kWarmSeq);
             ++dense_warmed;
         }
 
@@ -1991,6 +2212,7 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
                     reinterpret_cast<const int*>(xmx_plan_dev_[0] + xmx_ranks_off_);
                 chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(
                     xmx_plan_dev_[0] + xmx_slots_off_);
+                chunk.is_mlx4 = is_mlx_;
                 bf16* warm_x = reinterpret_cast<bf16*>(scratch);
                 float* warm_down = reinterpret_cast<float*>(scratch + down_off);
                 ctx.queue().memset(warm_x, 0, x_bytes);
@@ -2011,7 +2233,7 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
         AILA_LOG_DEBUG("[Warmup] Q4E prefill kernels warmed (stage=%d/%d): dense_onednn=%d (M=%d weight_scratch=%zu B) "
                       "expert_xmx=%d phase_scratch=%zu B",
                       stage_cfg_.stage_id, stage_cfg_.stage_count,
-                      dense_warmed, kWarmSeq, size_t(linear_scratch_.weight_bf16.size_bytes()),
+                      dense_warmed, kWarmSeq, size_t(linear_scratch_.bnb4.weight_bf16.size_bytes()),
                       xmx_warmed, scratch_bytes);
     } catch (const std::exception& error) {
         AILA_LOG_WARN("[Warmup] Q4E prefill kernel warmup skipped: %s", error.what());

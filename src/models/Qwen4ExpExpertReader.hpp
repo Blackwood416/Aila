@@ -19,15 +19,20 @@ struct ExpertSlotGeometry {
     size_t gu_packed_bytes = 0;
     size_t gu_absmax_count = 0;
     size_t gu_absmax_bytes = 0;
+    size_t gu_biases_bytes = 0;
     size_t dn_packed_bytes = 0;
     size_t dn_absmax_count = 0;
     size_t dn_absmax_bytes = 0;
+    size_t dn_biases_bytes = 0;
     size_t gu_packed_offset = 0;
     size_t gu_absmax_offset = 0;
+    size_t gu_biases_offset = 0;
     size_t dn_packed_offset = 0;
     size_t dn_absmax_offset = 0;
+    size_t dn_biases_offset = 0;
     size_t slot_bytes = 0;
     bool compact_nested = false;
+    bool is_mlx_affine = false;
 };
 
 struct ExpertLayerSource {

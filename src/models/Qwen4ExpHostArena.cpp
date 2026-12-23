@@ -128,20 +128,40 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
     try {
         config_=cfg;
         if (cfg.num_layers<=0 || cfg.num_experts_per_layer<=0 || cfg.hidden_size<=0 ||
-            cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || !cfg.compact_nested ||
+            cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || (!cfg.compact_nested && !cfg.is_mlx_affine) ||
             cfg.hidden_size%64 || cfg.moe_intermediate_size%64)
-            throw std::invalid_argument("Qwen4Exp arena requires block-64 compact NF4 geometry");
+            throw std::invalid_argument("Qwen4Exp arena requires block-64 compact NF4 or MLX4 geometry");
         geom_.gu_packed_bytes=size_t(2*cfg.moe_intermediate_size)*cfg.hidden_size/2;
         geom_.gu_absmax_count=size_t(2*cfg.moe_intermediate_size)*cfg.hidden_size/64;
-        geom_.gu_absmax_bytes=geom_.gu_absmax_count;
         geom_.dn_packed_bytes=size_t(cfg.hidden_size)*cfg.moe_intermediate_size/2;
         geom_.dn_absmax_count=size_t(cfg.hidden_size)*cfg.moe_intermediate_size/64;
-        geom_.dn_absmax_bytes=geom_.dn_absmax_count;
-        geom_.compact_nested=true;
-        geom_.gu_packed_offset=0; geom_.gu_absmax_offset=geom_.gu_packed_bytes;
-        geom_.dn_packed_offset=geom_.gu_absmax_offset+geom_.gu_absmax_bytes;
-        geom_.dn_absmax_offset=geom_.dn_packed_offset+geom_.dn_packed_bytes;
-        geom_.slot_bytes=geom_.dn_absmax_offset+geom_.dn_absmax_bytes;
+        geom_.is_mlx_affine=cfg.is_mlx_affine;
+        if (cfg.is_mlx_affine) {
+            geom_.compact_nested=false;
+            geom_.gu_absmax_bytes=geom_.gu_absmax_count*sizeof(bf16);
+            geom_.gu_biases_bytes=geom_.gu_absmax_count*sizeof(bf16);
+            geom_.dn_absmax_bytes=geom_.dn_absmax_count*sizeof(bf16);
+            geom_.dn_biases_bytes=geom_.dn_absmax_count*sizeof(bf16);
+            geom_.gu_packed_offset=0;
+            geom_.gu_absmax_offset=geom_.gu_packed_offset+geom_.gu_packed_bytes;
+            geom_.gu_biases_offset=geom_.gu_absmax_offset+geom_.gu_absmax_bytes;
+            geom_.dn_packed_offset=geom_.gu_biases_offset+geom_.gu_biases_bytes;
+            geom_.dn_absmax_offset=geom_.dn_packed_offset+geom_.dn_packed_bytes;
+            geom_.dn_biases_offset=geom_.dn_absmax_offset+geom_.dn_absmax_bytes;
+            geom_.slot_bytes=geom_.dn_biases_offset+geom_.dn_biases_bytes;
+        } else {
+            geom_.gu_absmax_bytes=geom_.gu_absmax_count;
+            geom_.gu_biases_bytes=0;
+            geom_.dn_absmax_bytes=geom_.dn_absmax_count;
+            geom_.dn_biases_bytes=0;
+            geom_.compact_nested=true;
+            geom_.gu_packed_offset=0; geom_.gu_absmax_offset=geom_.gu_packed_bytes;
+            geom_.gu_biases_offset=geom_.gu_absmax_offset+geom_.gu_absmax_bytes;
+            geom_.dn_packed_offset=geom_.gu_absmax_offset+geom_.gu_absmax_bytes;
+            geom_.dn_absmax_offset=geom_.dn_packed_offset+geom_.dn_packed_bytes;
+            geom_.dn_biases_offset=geom_.dn_absmax_offset+geom_.dn_absmax_bytes;
+            geom_.slot_bytes=geom_.dn_absmax_offset+geom_.dn_absmax_bytes;
+        }
         total_experts_=size_t(cfg.num_layers)*cfg.num_experts_per_layer;
         if (!gpu_owners.empty() && gpu_owners.size()!=total_experts_)
             throw std::invalid_argument("Qwen4Exp arena GPU ownership table size mismatch");
@@ -482,6 +502,111 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
 
 bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::string* error) {
     try {
+        if (config_.is_mlx_affine) {
+            const int eff_begin = config_.eff_layer_begin();
+            const int eff_end = config_.eff_layer_end();
+            const size_t experts = static_cast<size_t>(config_.num_experts_per_layer);
+            const size_t gate_packed_bytes = geom_.gu_packed_bytes / 2;
+            const size_t gate_scale_bytes = geom_.gu_absmax_bytes / 2;
+            const size_t gate_bias_bytes = geom_.gu_biases_bytes / 2;
+            const std::string base_prefix = weights.has_host("model.layers.0.mlp.switch_mlp.gate_proj.weight")
+                ? "model." : "model.language_model.";
+            static const bool s_mlx_prefetch = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PREFETCH", true);
+            static const size_t s_mlx_pf_chunk = static_cast<size_t>(std::clamp(
+                aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_CHUNK_KB", 1024), 64, 16384)) * 1024;
+            static const int s_fill_threads = std::clamp(
+                aila::env::read_int("AILA_Q4E_ARENA_FILL_THREADS", 4), 1, 16);
+#ifdef _WIN32
+            static const bool s_working_set_trim =
+                aila::env::read_flag("AILA_Q4E_ARENA_WORKING_SET_TRIM", true);
+#endif
+            for (int layer = eff_begin; layer < eff_end; ++layer) {
+                const std::string p = base_prefix + "layers." + std::to_string(layer) + ".mlp.switch_mlp.";
+                auto req = [&](const std::string& k, size_t expected_bytes) -> HostTensorView {
+                    HostTensorView v = weights.host_view(k);
+                    if (!v.valid() || v.bytes != expected_bytes) {
+                        throw std::runtime_error("Invalid MLX switch_mlp tensor: " + k +
+                            " (expected " + std::to_string(expected_bytes) + " B, got " +
+                            std::to_string(v.bytes) + " B)");
+                    }
+                    return v;
+                };
+                const auto gw = req(p + "gate_proj.weight", experts * gate_packed_bytes);
+                const auto gs = req(p + "gate_proj.scales", experts * gate_scale_bytes);
+                const auto gb = req(p + "gate_proj.biases", experts * gate_bias_bytes);
+                const auto uw = req(p + "up_proj.weight",   experts * gate_packed_bytes);
+                const auto us = req(p + "up_proj.scales",   experts * gate_scale_bytes);
+                const auto ub = req(p + "up_proj.biases",   experts * gate_bias_bytes);
+                const auto dw = req(p + "down_proj.weight", experts * geom_.dn_packed_bytes);
+                const auto ds = req(p + "down_proj.scales", experts * geom_.dn_absmax_bytes);
+                const auto db = req(p + "down_proj.biases", experts * geom_.dn_biases_bytes);
+
+                if (s_mlx_prefetch) {
+                    prefetch_source_range(gw.ptr, gw.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(gs.ptr, gs.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(gb.ptr, gb.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(uw.ptr, uw.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(us.ptr, us.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(ub.ptr, ub.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(dw.ptr, dw.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(ds.ptr, ds.bytes, s_mlx_pf_chunk);
+                    prefetch_source_range(db.ptr, db.bytes, s_mlx_pf_chunk);
+                }
+
+                auto copy_expert = [&](uint8_t* dst, size_t e) {
+                    std::memcpy(dst + geom_.gu_packed_offset,                     gw.ptr + e * gate_packed_bytes, gate_packed_bytes);
+                    std::memcpy(dst + geom_.gu_packed_offset + gate_packed_bytes, uw.ptr + e * gate_packed_bytes, gate_packed_bytes);
+                    std::memcpy(dst + geom_.gu_absmax_offset,                     gs.ptr + e * gate_scale_bytes,  gate_scale_bytes);
+                    std::memcpy(dst + geom_.gu_absmax_offset + gate_scale_bytes,  us.ptr + e * gate_scale_bytes,  gate_scale_bytes);
+                    std::memcpy(dst + geom_.gu_biases_offset,                     gb.ptr + e * gate_bias_bytes,   gate_bias_bytes);
+                    std::memcpy(dst + geom_.gu_biases_offset + gate_bias_bytes,   ub.ptr + e * gate_bias_bytes,   gate_bias_bytes);
+                    std::memcpy(dst + geom_.dn_packed_offset,                     dw.ptr + e * geom_.dn_packed_bytes, geom_.dn_packed_bytes);
+                    std::memcpy(dst + geom_.dn_absmax_offset,                     ds.ptr + e * geom_.dn_absmax_bytes, geom_.dn_absmax_bytes);
+                    std::memcpy(dst + geom_.dn_biases_offset,                     db.ptr + e * geom_.dn_biases_bytes, geom_.dn_biases_bytes);
+                };
+
+                auto fill_ram = [&](size_t begin, size_t end) {
+                    for (size_t e = begin; e < end; ++e) {
+                        if (auto* dst = GetExpertPointer(layer, static_cast<int>(e))) {
+                            copy_expert(dst, e);
+                        }
+                    }
+                };
+                if (s_fill_threads > 1) {
+                    std::vector<std::thread> pool;
+                    pool.reserve(static_cast<size_t>(s_fill_threads));
+                    const size_t per = (experts + static_cast<size_t>(s_fill_threads) - 1) / static_cast<size_t>(s_fill_threads);
+                    for (int t = 0; t < s_fill_threads; ++t) {
+                        const size_t b = static_cast<size_t>(t) * per;
+                        const size_t e = std::min(experts, b + per);
+                        if (b < e) pool.emplace_back(fill_ram, b, e);
+                    }
+                    for (auto& th : pool) th.join();
+                } else {
+                    fill_ram(0, experts);
+                }
+
+                for (size_t e = 0; e < experts; ++e) {
+                    if (GetExpertPointer(layer, static_cast<int>(e))) continue;
+                    if (initial_gpu_owners_.empty()) throw std::logic_error("Missing Qwen4Exp MLX expert owner");
+                    uint8_t* gpu = initial_gpu_owners_[static_cast<size_t>(layer) * experts + e];
+                    if (!gpu) throw std::logic_error("Missing Qwen4Exp MLX initial GPU owner");
+                    if (load_copy_pending_) load_copy_event_.wait_and_throw();
+                    copy_expert(load_staging_, e);
+                    load_copy_event_ = Queue().memcpy(gpu, load_staging_, geom_.slot_bytes);
+                    load_copy_pending_ = true;
+                }
+                Queue().wait_and_throw();
+                layer_nested_[layer].valid = true; // marks layer loaded (no nested buffers used for MLX)
+#ifdef _WIN32
+                if (s_working_set_trim) {
+                    SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+                }
+#endif
+            }
+            initial_gpu_owners_.clear();
+            return true;
+        }
         const bool load_timing = aila::env::read_flag("AILA_Q4E_LOAD_TIMING", false);
         // C7 deep dive: reading the layer through mmap page faults is capped at
         // ~0.66 GB/s on Windows (parallel faults on one file mapping serialize).
@@ -830,6 +955,17 @@ ops::MoeExpertSlotHost Qwen4ExpHostArena::GetExpertSlotHost(int layer,int expert
     ops::MoeExpertSlotHost s{};
     const auto* p=GetExpertPointer(layer,expert);
     if (!p) return s;
+    if (geom_.is_mlx_affine) {
+        s.gate_up_packed = p + geom_.gu_packed_offset;
+        s.down_packed = p + geom_.dn_packed_offset;
+        s.gate_up_nested.codes = p + geom_.gu_absmax_offset;
+        s.gate_up_nested.nested_absmax = reinterpret_cast<const float*>(p + geom_.gu_biases_offset);
+        s.gate_up_nested.blocksize = ops::kMoeMlx4SentinelBlocksize;
+        s.down_nested.codes = p + geom_.dn_absmax_offset;
+        s.down_nested.nested_absmax = reinterpret_cast<const float*>(p + geom_.dn_biases_offset);
+        s.down_nested.blocksize = ops::kMoeMlx4SentinelBlocksize;
+        return s;
+    }
     const auto& m=layer_nested_[layer];
     if (!m.valid) return s;
     s.gate_up_packed=p+geom_.gu_packed_offset; s.down_packed=p+geom_.dn_packed_offset;

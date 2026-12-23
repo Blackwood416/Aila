@@ -109,8 +109,23 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                     }
                     return true;
                 }
+                if (spec.family == ModelFamily::Qwen4Exp) {
+                    if (quant.bits != 4 || quant.group_size != 64) {
+                        if (error_message) {
+                            *error_message = "Qwen4Exp MLX affine currently supports only 4-bit group_size=64 weights";
+                        }
+                        return false;
+                    }
+                    if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+                        if (error_message) {
+                            *error_message = "Qwen4Exp MLX affine currently supports only the exact supported hybrid specs";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
                 if (error_message) {
-                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense and Qwen3.5 hybrid models";
+                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, and Qwen4Exp models";
                 }
                 return false;
             }
@@ -552,7 +567,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (requested_engine_mtp && !dflash2_dir.empty()) {
             AILA_LOG_WARN("[DFlash2] Both --dflash2-model and --mtp were requested; prioritizing DFlash 2 and disabling built-in MTP");
         }
-        const bool enable_engine_mtp = requested_engine_mtp && dflash2_dir.empty();
+        const bool has_mtp_weights = weights_ && (weights_->has_host("mtp.fc_embedding.weight") ||
+                                                  weights_->has_host("mtp.layers.0.self_attn.q_proj.weight"));
+        if (requested_engine_mtp && !has_mtp_weights) {
+            AILA_LOG_WARN("[MTP] Checkpoint does not contain mtp.* weights; disabling built-in MTP");
+        }
+        const bool enable_engine_mtp = requested_engine_mtp && has_mtp_weights && dflash2_dir.empty();
         if (enable_engine_mtp) {
             const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(backend_->max_seq_len());
             if (mtp_cap >= 2 && mtp_cap <= backend_->max_seq_len()) {
@@ -588,13 +608,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
         if (q4e_warmup_backend && weights_) {
             std::vector<std::string> keep_prefixes;
+            const std::string& w_prefix = q4e_warmup_backend->WeightPrefix();
             if (!q4e_warmup_backend->HasResidentPleShards()) {
                 keep_prefixes.emplace_back(
-                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
             }
             if (mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e_warmup_backend->HasResidentEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
             }
             const size_t released_shards = weights_->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {

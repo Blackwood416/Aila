@@ -84,6 +84,49 @@ sycl::event submit_dequant(Context& ctx, const MoeExpertXmxScratch& s,
     const bool have_ready = ready != nullptr && *ready != sycl::event{};
     const sycl::event ready_event = have_ready ? *ready : sycl::event{};
     constexpr size_t kWg = 256;
+    if (chunk.is_mlx4 && !w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
+        const size_t gu_qwords = gu_words / 4;
+        const size_t per_expert_q = per_expert / 4;
+        const size_t per_expert_q_padded = ((per_expert_q + kWg - 1) / kWg) * kWg;
+        return ctx.queue().submit([&](sycl::handler& cgh) {
+            if (have_ready) cgh.depends_on(ready_event);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(size_t(experts), per_expert_q_padded),
+                                  sycl::range<2>(1, kWg)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const int expert = static_cast<int>(item.get_global_id(0));
+                    size_t qword = item.get_global_id(1);
+                    if (qword >= per_expert_q) return;
+                    const bool gate_up = qword < gu_qwords;
+                    if (!gate_up) qword -= gu_qwords;
+                    const size_t word_base = qword * 4;
+                    const MoeExpertSlotDev& slot = slots[expert];
+                    const uint8_t* packed = (gate_up ? slot.gate_up_packed : slot.down_packed) + word_base * 4;
+                    const bf16* scales = gate_up ? slot.mlx4_gu_scales() : slot.mlx4_dn_scales();
+                    const bf16* biases = gate_up ? slot.mlx4_gu_biases() : slot.mlx4_dn_biases();
+                    const size_t grp = qword >> 1; // 32 elems/qword, 64 elems/group
+                    const float sc = static_cast<float>(scales[grp]);
+                    const float bi = static_cast<float>(biases[grp]);
+                    const sycl::vec<uint32_t, 4> codes4 =
+                        *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(packed);
+                    w_t* out = (gate_up ? wgu + size_t(expert) * gu_elems
+                                        : wdn + size_t(expert) * dn_elems) + word_base * 8;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t codes = codes4[w];
+                        sycl::vec<w_t, 8> decoded;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (codes >> (8 * b)) & 0xFFu;
+                            // MLX 4-bit is LSB-first: low nibble = even index, high nibble = odd index.
+                            decoded[2 * b] = w_t(static_cast<float>(byte & 15u) * sc + bi);
+                            decoded[2 * b + 1] = w_t(static_cast<float>(byte >> 4) * sc + bi);
+                        }
+                        *reinterpret_cast<sycl::vec<w_t, 8>*>(out + size_t(w) * 8) = decoded;
+                    }
+                });
+        });
+    }
     if (!w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
         const size_t gu_qwords = gu_words / 4;
         const size_t per_expert_q = per_expert / 4;

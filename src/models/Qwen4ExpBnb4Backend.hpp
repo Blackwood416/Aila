@@ -2,6 +2,8 @@
 
 #include "IModelBackend.hpp"
 #include "../ops/Bnb4BitLinear.hpp"
+#include "../ops/MlxAffineLinear.hpp"
+#include "../ops/Projection.hpp"
 #include "../ops/GatedDeltaNetOps.hpp"
 #include "../ops/GdnChunkOps.hpp"
 #include "../ops/HyperConnectionOps.hpp"
@@ -19,6 +21,7 @@
 #include "Qwen4ExpHotsetPolicy.hpp"
 #include "engine/Types.hpp"
 #include <aurex/ops_hc_moe.hpp>
+#include <aurex/ops_mlx_quant.hpp>
 
 #include <cstddef>
 #include <array>
@@ -52,6 +55,11 @@ struct Qwen4ExpHyperConnectionLayer {
     Tensor mix_up_q8_w;
     Tensor mix_up_q8_s;
     bool w8a16 = false;
+    // MLX affine 4-bit (group-64, BF16 scales/biases) quantized HC projections.
+    MlxAffineLinear mix_down_mlx;
+    MlxAffineLinear mix_up_mlx;
+    Tensor owned_inject_w; // BF16 [4, hc_hidden] sliced & dequantized from MLX [260, hc_hidden]
+    bool mlx4 = false;
 };
 
 struct Qwen4ExpLayer {
@@ -62,36 +70,38 @@ struct Qwen4ExpLayer {
     Qwen4ExpHyperConnectionLayer mlp_hc;
 
     // Attention
-    // Linear Attention (36 layers):
-    Bnb4BitLinear linear_all_proj; // in_proj_qkv (10240), in_proj_z (6144), a (48), b (48) -> 16480
-    Bnb4BitLinear linear_o_proj;   // 2560 rows, in_features = 6144
+    // Linear Attention (36/30 layers):
+    Projection linear_all_proj; // in_proj_qkv, in_proj_z, a, b
+    Projection linear_o_proj;   // hidden_size rows, in_features = linear_kv_dim
     Tensor* linear_norm_weight = nullptr; // [128] f32
-    Tensor* linear_A_log = nullptr;       // [48] f32
-    Tensor* linear_dt_bias = nullptr;     // [48] bf16
-    Tensor* linear_conv1d_weight = nullptr; // [10240, 4] bf16
+    Tensor* linear_A_log = nullptr;       // [48/32] f32
+    Tensor* linear_dt_bias = nullptr;     // [48/32] bf16
+    Tensor* linear_conv1d_weight = nullptr; // [10240/8192, 4] bf16
     ops::DeltaNetGeometry geom;
 
-    // Full Attention (12 layers):
-    Bnb4BitLinear qkv_proj;        // q (12288 = 2*24*256), k (512), v (512) -> 13312
-    Bnb4BitLinear o_proj;          // 2560 rows, in_features = 6144
+    // Full Attention (12/10 layers):
+    Projection qkv_proj;        // q (2*q_dim), k (kv_dim), v (kv_dim)
+    Projection o_proj;          // hidden_size rows, in_features = q_dim
     Tensor* q_norm_weight = nullptr; // [256] bf16 (1+w)
     Tensor* k_norm_weight = nullptr; // [256] bf16 (1+w)
 
     // QSA Indexer (M2 & W2)
-    Linear index_qk_proj;          // (2560, 640) bf16
-    Linear index_k_proj;           // (2560, 128) bf16 (A2: K-only projection for <= 2051)
-    Tensor* index_qk_weight = nullptr; // raw [640, 2560]
-    Tensor index_k_weight;         // view [128, 2560] pointing to K rows of index_qk_weight
+    Linear index_qk_proj;          // (hidden, 640) bf16
+    Linear index_k_proj;           // (hidden, 128) bf16 (A2: K-only projection for <= 2051)
+    Tensor owned_index_qk_weight;  // BF16 [640, hidden] dequantized at load for MLX
+    Tensor* index_qk_weight = nullptr; // raw [640, hidden]
+    Tensor index_k_weight;         // view [128, hidden] pointing to K rows of index_qk_weight
     Tensor* index_q_norm_weight = nullptr; // [128] bf16 (1+w)
     Tensor* index_k_norm_weight = nullptr; // [128] bf16 (1+w)
 
     // MoE
-    Linear router_gate;            // (2560, 512) bf16
-    Linear shared_expert_gate;     // (2560, 1) bf16
-    Tensor* router_w = nullptr;          // raw [512, 2560]
-    Tensor* shared_expert_gate_w = nullptr; // raw [1, 2560]
-    Bnb4BitLinear shared_gate_up_proj; // (1280, 2560)
-    Bnb4BitLinear shared_down_proj;    // (2560, 640)
+    Linear router_gate;            // (hidden, num_experts) bf16
+    Linear shared_expert_gate;     // (hidden, 1) bf16
+    Tensor owned_shared_expert_gate_w; // BF16 [1, hidden] dequantized at load for MLX
+    Tensor* router_w = nullptr;          // raw [num_experts, hidden]
+    Tensor* shared_expert_gate_w = nullptr; // raw [1, hidden]
+    Projection shared_gate_up_proj; // (2*shared_inter, hidden)
+    Projection shared_down_proj;    // (hidden, shared_inter)
 };
 
 struct Qwen4ExpLayerCache {
@@ -601,34 +611,34 @@ public:
         ++topology_generation_;
         for (auto& layer : layers_) {
             if (layer.is_linear) {
-                layer.linear_o_proj.set_allow_dense_xmx(enabled);
-                layer.linear_all_proj.set_allow_dense_xmx(enabled);
+                layer.linear_o_proj.SetAllowDenseXmx(enabled);
+                layer.linear_all_proj.SetAllowDenseXmx(enabled);
             } else {
-                layer.o_proj.set_allow_dense_xmx(enabled);
-                layer.qkv_proj.set_allow_dense_xmx(enabled);
+                layer.o_proj.SetAllowDenseXmx(enabled);
+                layer.qkv_proj.SetAllowDenseXmx(enabled);
             }
-            layer.shared_gate_up_proj.set_allow_dense_xmx(enabled);
-            layer.shared_down_proj.set_allow_dense_xmx(enabled);
+            layer.shared_gate_up_proj.SetAllowDenseXmx(enabled);
+            layer.shared_down_proj.SetAllowDenseXmx(enabled);
         }
-        ple_.key_proj().set_allow_dense_xmx(enabled);
-        ple_.value_proj().set_allow_dense_xmx(enabled);
+        ple_.key_proj().SetAllowDenseXmx(enabled);
+        ple_.value_proj().SetAllowDenseXmx(enabled);
     }
 
     void set_direct_prefill_io(bool enabled) {
         ++topology_generation_;
         for (auto& layer : layers_) {
             if (layer.is_linear) {
-                layer.linear_o_proj.set_direct_prefill_io(enabled);
-                layer.linear_all_proj.set_direct_prefill_io(enabled);
+                layer.linear_o_proj.SetDirectPrefillIo(enabled);
+                layer.linear_all_proj.SetDirectPrefillIo(enabled);
             } else {
-                layer.o_proj.set_direct_prefill_io(enabled);
-                layer.qkv_proj.set_direct_prefill_io(enabled);
+                layer.o_proj.SetDirectPrefillIo(enabled);
+                layer.qkv_proj.SetDirectPrefillIo(enabled);
             }
-            layer.shared_gate_up_proj.set_direct_prefill_io(enabled);
-            layer.shared_down_proj.set_direct_prefill_io(enabled);
+            layer.shared_gate_up_proj.SetDirectPrefillIo(enabled);
+            layer.shared_down_proj.SetDirectPrefillIo(enabled);
         }
-        ple_.key_proj().set_direct_prefill_io(enabled);
-        ple_.value_proj().set_direct_prefill_io(enabled);
+        ple_.key_proj().SetDirectPrefillIo(enabled);
+        ple_.value_proj().SetDirectPrefillIo(enabled);
     }
 
     const aila::HeteroExecutionStats& hetero_stats() const { return expert_executor_.stats(); }
@@ -659,8 +669,10 @@ public:
     aila::Qwen4ExpHostArena& host_arena() noexcept { return host_arena_; }
     const aila::Qwen4ExpAdaptiveCache& adaptive_cache() const noexcept { return adaptive_cache_; }
     aila::Qwen4ExpAdaptiveCache& adaptive_cache() noexcept { return adaptive_cache_; }
-    bool HasResidentEmbedding() const noexcept { return embed_host_.valid() && resident_embedding_ != nullptr; }
+    bool HasResidentEmbedding() const noexcept { return (embed_host_.valid() || embed_mlx_host_.valid()) && resident_embedding_ != nullptr; }
     bool HasResidentPleShards() const noexcept { return ple_.has_resident_host_shards(); }
+    bool IsMlxAffine() const noexcept { return is_mlx_; }
+    const std::string& WeightPrefix() const noexcept { return weight_prefix_; }
 
 private:
     bool decodeHcReferenceForTest_ = false;
@@ -683,13 +695,16 @@ private:
         const float* inject;
         int hiddenSize;
         int rows = 1;
+        bool plusOne = true;
         bool pending = false;
         uint64_t deferred = 0;
         uint64_t consumedNorm = 0;
         uint64_t materialized = 0;
         DecodePendingMlpResidual(Context& context, sycl::ext::oneapi::bfloat16* hiddenPtr,
-            const sycl::ext::oneapi::bfloat16* yPtr, const float* injectPtr, int dim, int rowCount = 1)
-            : ctx(context), hidden(hiddenPtr), y(yPtr), inject(injectPtr), hiddenSize(dim), rows(rowCount) {}
+            const sycl::ext::oneapi::bfloat16* yPtr, const float* injectPtr, int dim,
+            int rowCount = 1, bool normPlusOne = true)
+            : ctx(context), hidden(hiddenPtr), y(yPtr), inject(injectPtr), hiddenSize(dim),
+              rows(rowCount), plusOne(normPlusOne) {}
         DecodePendingMlpResidual(const DecodePendingMlpResidual&) = delete;
         DecodePendingMlpResidual& operator=(const DecodePendingMlpResidual&) = delete;
         ~DecodePendingMlpResidual() noexcept;
@@ -773,6 +788,7 @@ private:
         sycl::event* staging_consumer_out = nullptr);
     // Writes count embedding rows into buf_.x, from VRAM or gathered from the host mmap,
     // applying any vision embedding overrides falling in [start_pos, start_pos + count).
+    void GatherEmbedRowsToPinned(int count) const;
     void EmbedTokens(
         Context& ctx, const int* tokenIdsDevice, int count,
         const int* tokenIdsHost = nullptr,
@@ -796,6 +812,8 @@ private:
 
     ModelSpec spec_;
     Qwen4ExpTextConfig cfg_;
+    bool is_mlx_ = false;
+    std::string weight_prefix_ = "model.language_model.";
     // P3: opt-in routing collector for offline hotset profile export
     // (AILA_Q4E_HOTSET_EXPORT). Populated on the adaptive pipeline and written
     // as a full 24576-key profile at teardown.
@@ -992,6 +1010,14 @@ private:
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the
     // 1.3 GB table left in VRAM would displace ~460 expert slots.
     HostTensorView embed_host_{};
+    struct MlxHostEmbedTable {
+        const uint32_t* weight = nullptr; // [vocab, hidden / 8]
+        const bf16* scales = nullptr;     // [vocab, hidden / 64]
+        const bf16* biases = nullptr;     // [vocab, hidden / 64]
+        int64_t vocab = 0;
+        size_t total_bytes = 0;
+        bool valid() const noexcept { return weight != nullptr && scales != nullptr && biases != nullptr && vocab > 0; }
+    } embed_mlx_host_{};
     int* embed_host_ids_ = nullptr;      // pinned [runtime_seq_capacity_]
     uint8_t* embed_host_rows_ = nullptr; // pinned [runtime_seq_capacity_, hidden] bf16
     // Async H2D that reads embed_host_ids_ / embed_host_rows_. Their pinned
@@ -1006,6 +1032,8 @@ private:
     Tensor lm_head_nf4_weight_;
     Tensor lm_head_nf4_absmax_;
     bool lmHeadNf4Enabled_ = false;
+    MlxAffineLinear lm_head_mlx_;
+    bool lmHeadMlxEnabled_ = false;
     uint64_t lmHeadQ8ForwardCount_ = 0, lmHeadQ8RowCount_ = 0;
     Tensor lastTokenLogits_;
     Tensor unusedLogits_; // Invalid output for forwards that only advance cached state.
@@ -1091,7 +1119,7 @@ private:
 
     // AILA_Q4E_PREDICT_STATS diagnostic counters (no buffers are owned here).
     uint64_t pred_total_ = 0, pred_overlap_ = 0, pred_miss_total_ = 0, pred_miss_hit_ = 0;
-    Bnb4BitLinearScratch linear_scratch_;
+    ProjectionScratch linear_scratch_;
     int runtime_seq_capacity_ = 0;
     uint64_t runtime_generation_ = 0;
     uint64_t topology_generation_ = 0;
