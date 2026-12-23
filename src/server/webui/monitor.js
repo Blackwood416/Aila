@@ -274,7 +274,12 @@
       const m = String(sel || '').match(/(\d+)$/);
       return m ? Number(m[1]) : -1;
     };
-    const gpuByIndex = (sel) => {
+    const gpuByLuidOrIndex = (luid, sel) => {
+      const target = String(luid || '').trim().toLowerCase();
+      if (target) {
+        const hit = hwGpus.find((g) => String((g && g.luid) || '').trim().toLowerCase() === target);
+        if (hit) return hit;
+      }
       const idx = parseDevIdx(sel);
       return (idx >= 0 && hwGpus.length > 1) ? (hwGpus.find((g) => Number(g.index) === idx) || null) : null;
     };
@@ -331,12 +336,13 @@
 
     if (isPp) {
       const devices = Array.isArray(model.pp_devices) ? model.pp_devices : [];
+      const deviceLuids = Array.isArray(model.pp_device_luids) ? model.pp_device_luids : [];
       const layerParts = String(model.pp_stage_layers || '').split(',').map((s) => s.trim()).filter(Boolean);
       const primaryStatus = workers.length > 0 ? String(workers[0].status || 'ready') : 'ready';
       const stOk = isHealthyStatus(primaryStatus);
       grid.innerHTML = devices.map((dev, idx) => {
         const layers = layerParts.length === devices.length ? layerParts[idx] : '';
-        const gpu = gpuByIndex(dev);
+        const gpu = gpuByLuidOrIndex(deviceLuids[idx], dev);
         const gpuMetrics = [];
         if (layers) gpuMetrics.push('<span>' + esc(t('monWorkerLayers')) + ': <strong class="mono">' + esc(layers) + '</strong></span>');
         if (gpu && gpu.load_pct !== null && gpu.load_pct !== undefined && Number.isFinite(Number(gpu.load_pct))) {
@@ -396,7 +402,7 @@
         '<div class="mon-worker-metrics">' +
           '<span>' + esc(t('monWorkerSlots')) + ': <strong class="mono">' + fmtInt(activeReq) + (maxSess > 0 ? '/' + fmtInt(maxSess) : '') + '</strong></span>' +
           (liveTps > 0 ? '<span><strong class="mono">' + liveTps.toFixed(1) + ' t/s</strong></span>' : '') +
-          (() => { const g = gpuByIndex(w && w.device_selector); return (g && g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct))) ? ('<span>GPU: <strong class="mono">' + Number(g.load_pct).toFixed(0) + '%</strong></span>') : ''; })() +
+          (() => { const g = gpuByLuidOrIndex(w && w.device_luid, w && w.device_selector); return (g && g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct))) ? ('<span>GPU: <strong class="mono">' + Number(g.load_pct).toFixed(0) + '%</strong></span>') : ''; })() +
           '<span>' + esc(t('monWorkerVram')) + ': <strong class="mono">' + (usmBytes > 0 ? esc(fmtGb(usmBytes) + ' GB') : '—') + '</strong></span>' +
           '<span>' + esc(t('monWorkerServed')) + ': <strong class="mono">' + fmtInt(served) + (failed > 0 ? '/' + fmtInt(failed) + '!' : '') + '</strong></span>' +
           '<span>' + esc(t('monWorkerHits')) + ': <strong class="mono">' + fmtInt(hits) + '</strong></span>' +
@@ -1010,6 +1016,7 @@
         pp_mode: Boolean(h.pp_mode),
         pp_stages: Number(h.pp_stages) || 0,
         pp_devices: Array.isArray(h.pp_devices) ? h.pp_devices : [],
+        pp_device_luids: Array.isArray(h.pp_device_luids) ? h.pp_device_luids : [],
         pp_stage_layers: h.pp_stage_layers || '',
         pd_mode: Boolean(h.pd_mode),
         prefill_workers: Number(h.prefill_workers) || 0,

@@ -342,6 +342,15 @@ bool Qwen4ExpBnb4Backend::load(
                 AILA_LOG_INFO("[Qwen4Exp PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
                               stages, stage_cfg_.layer_begin, stage_cfg_.layer_end,
                               pp_device_indices[0], stage_cfg_.vram_share_divisor);
+                for (int s = 0; s < stages; ++s) {
+                    const int dev_idx = pp_device_indices[static_cast<size_t>(s)];
+                    if (dev_idx >= 0 && static_cast<size_t>(dev_idx) < all_gpus.size() &&
+                        all_gpus[static_cast<size_t>(dev_idx)].has_luid) {
+                        AILA_LOG_INFO("[GpuTelemetry] pp_stage stage=%d l0_index=%d luid=%s",
+                                      s, dev_idx,
+                                      Context::format_luid_text(all_gpus[static_cast<size_t>(dev_idx)].luid).c_str());
+                    }
+                }
             }
         }
     }
@@ -1178,8 +1187,8 @@ bool Qwen4ExpBnb4Backend::load(
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
-    AILA_LOG_INFO("[Qwen4Exp] Loading native RAM complement: %zu experts, %.2f GiB; GPU-only experts=%d",
-        host_arena_.ResidentExperts(),host_arena_.TotalAllocatedBytes()/double(1ULL<<30),adaptive_cache_.NumGpuSlots());
+    AILA_LOG_INFO("[Qwen4Exp] Loading native RAM complement: %zu experts, %.2f GiB; GPU-only experts=%d (stage=%d)",
+        host_arena_.ResidentExperts(),host_arena_.TotalAllocatedBytes()/double(1ULL<<30),adaptive_cache_.NumGpuSlots(), stage_cfg_.stage_id);
     if (!host_arena_.LoadFromModelWeights(weights,error_message)) return false;
     load_mark("host_arena.LoadFromModelWeights");
     if (stage_cfg_.is_first_stage() && ple_.maybe_offload_shards_to_host_ram()) {

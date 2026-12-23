@@ -246,6 +246,49 @@ inline bool IsBetterPrefixCacheVictim(const PrefixCacheVictimCandidate& cand,
     return cand.lcp < cur.lcp;
 }
 
+struct StageExpertCounts {
+    int64_t vram = 0;
+    int64_t ram = 0;
+    double ramGib = 0.0;
+};
+
+struct AggregatedExpertCounts {
+    bool valid = false;
+    int64_t vram = 0;
+    int64_t ram = 0;
+    int64_t total = 0;
+    double ramGib = 0.0;
+};
+
+// Aggregate MoE expert residency across pipeline stages within a single logical
+// model replica (so PP stages sum together, while independent DP/PD worker
+// replicas do not double-count the same model).
+inline AggregatedExpertCounts AggregateWorkerStageExperts(
+    const std::map<std::string, std::map<int, StageExpertCounts>>& byWorker,
+    std::string_view preferredSource = "worker:llm") {
+    AggregatedExpertCounts out;
+    if (byWorker.empty()) return out;
+    auto it = byWorker.find(std::string(preferredSource));
+    if (it == byWorker.end() || it->second.empty()) {
+        for (auto cand = byWorker.begin(); cand != byWorker.end(); ++cand) {
+            if (!cand->second.empty()) {
+                it = cand;
+                break;
+            }
+        }
+    }
+    if (it == byWorker.end() || it->second.empty()) return out;
+    out.valid = true;
+    for (const auto& [stageId, sc] : it->second) {
+        (void)stageId;
+        out.vram += sc.vram;
+        out.ram += sc.ram;
+        out.ramGib += sc.ramGib;
+    }
+    out.total = out.vram + out.ram;
+    return out;
+}
+
 inline bool prefix_diag_enabled() {
     static const bool enabled = [] {
         return aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);

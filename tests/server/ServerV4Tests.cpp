@@ -1978,6 +1978,66 @@ void TestTelemetryDrmFdinfoParsingAndLoad() {
     Expect(xeLoad > 59.9 && xeLoad < 60.1, "xe cycle load should be 60%");
 }
 
+void TestIssue48MultiGpuTelemetryAndStageExperts() {
+    using namespace aila::server;
+    const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+
+    // Issue #48 Bug 1 & Bug 2: DXGI reports [A750, A770, Ghost A750] while Level Zero
+    // reports [0: A770, 1: A750]. FilterAndOrderHardwareGpus must drop the virtual
+    // display ghost adapter, reorder to Level Zero order, and recompute totals.
+    HardwareSnapshot raw;
+    raw.gpus.push_back(GpuDeviceSnapshot{0, "Intel(R) Arc(TM) A750 Graphics", "luid_0x00000000_0x000107D5", 12.0, 300ULL << 20, 7ULL * GiB, 8ULL * GiB});
+    raw.gpus.push_back(GpuDeviceSnapshot{1, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00011870", 88.0, 12500ULL << 20, 15ULL * GiB, 16ULL * GiB});
+    raw.gpus.push_back(GpuDeviceSnapshot{2, "Intel(R) Arc(TM) A750 Graphics", "luid_0x00000000_0x0001C0A2", 0.0, 0, 7ULL * GiB, 8ULL * GiB});
+    raw.vramTotalBytes = 32ULL * GiB;
+    raw.vramUsedBytes = (300ULL + 12500ULL) << 20;
+
+    const std::vector<std::string> l0Order{
+        "luid_0x00000000_0x00011870", // L0[0] = A770
+        "luid_0x00000000_0x000107d5", // L0[1] = A750 (case-insensitive match)
+    };
+    const HardwareSnapshot filtered = FilterAndOrderHardwareGpus(raw, l0Order, false);
+    Expect(filtered.gpus.size() == 2, "Virtual display duplicate adapter must be filtered out");
+    Expect(filtered.gpus[0].index == 0 && filtered.gpus[0].luidText == "luid_0x00000000_0x00011870",
+           "L0[0] (A770) must be ordered first");
+    Expect(filtered.gpus[0].vramUsedBytes == (12500ULL << 20), "L0[0] must carry A770 VRAM");
+    Expect(filtered.gpus[1].index == 1 && filtered.gpus[1].luidText == "luid_0x00000000_0x000107D5",
+           "L0[1] (A750) must be ordered second");
+    Expect(filtered.gpus[1].vramUsedBytes == (300ULL << 20), "L0[1] must carry A750 VRAM");
+    Expect(filtered.vramTotalBytes == 24ULL * GiB, "Aggregate VRAM total must exclude ghost adapter (24 GiB, not 32 GiB)");
+    Expect(filtered.gpuLoadPct && *filtered.gpuLoadPct > 49.9 && *filtered.gpuLoadPct < 50.1,
+           "Aggregate GPU load must average only real L0 adapters (50%)");
+
+    // User override must bypass L0 filtering.
+    const HardwareSnapshot overridden = FilterAndOrderHardwareGpus(raw, l0Order, true);
+    Expect(overridden.gpus.size() == 3, "Explicit user telemetry GPU override must bypass L0 filter");
+
+    // Fail-open when no LUID matches (e.g., Linux PCI address vs empty/unrelated LUID).
+    const HardwareSnapshot noMatch = FilterAndOrderHardwareGpus(raw, {"luid_0x00000000_0xDEADBEEF"}, false);
+    Expect(noMatch.gpus.size() == 3, "Filter must fail open when no adapter matches");
+
+    // Issue #48 Bug 3: MoE experts must sum across PP stages within a worker,
+    // without double-counting independent DP worker replicas.
+    using aila::server::detail::StageExpertCounts;
+    using aila::server::detail::AggregateWorkerStageExperts;
+    std::map<std::string, std::map<int, StageExpertCounts>> ppExperts;
+    ppExperts["worker:llm"][0] = StageExpertCounts{7409, 783, 1.85};
+    ppExperts["worker:llm"][1] = StageExpertCounts{2048, 0, 0.0};
+    const auto ppAgg = AggregateWorkerStageExperts(ppExperts);
+    Expect(ppAgg.valid, "PP expert aggregation must be valid");
+    Expect(ppAgg.vram == 9457, "PP experts_vram must sum Stage 0 + Stage 1 (7409 + 2048)");
+    Expect(ppAgg.ram == 783, "PP experts_ram must sum Stage 0 + Stage 1 (783 + 0)");
+    Expect(ppAgg.total == 10240, "PP experts_total must be 10240");
+    Expect(ppAgg.ramGib > 1.84 && ppAgg.ramGib < 1.86, "PP experts_ram_gib must sum across stages");
+
+    std::map<std::string, std::map<int, StageExpertCounts>> dpExperts;
+    dpExperts["worker:llm:0"][0] = StageExpertCounts{9457, 783, 1.85};
+    dpExperts["worker:llm:1"][0] = StageExpertCounts{9457, 783, 1.85};
+    const auto dpAgg = AggregateWorkerStageExperts(dpExperts);
+    Expect(dpAgg.valid && dpAgg.vram == 9457 && dpAgg.ram == 783 && dpAgg.total == 10240,
+           "DP worker replicas must not double-count MoE experts");
+}
+
 void TestMultiGpuTopologyGuard() {
     using namespace aila::multigpu;
 
@@ -2211,6 +2271,7 @@ int main() {
         TestScopedPdPrefillEnv();
         TestMultiGpuCacheRetentionHelpers();
         TestTelemetryDrmFdinfoParsingAndLoad();
+        TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;

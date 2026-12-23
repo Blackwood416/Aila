@@ -67,6 +67,24 @@ struct DeviceState {
     std::unique_ptr<ExecutionTrace> trace = ExecutionTrace::FromEnvironment();
     // Device spans need the opt-in profiling queue; see MakeDeviceContext.
     Context context{MakeDeviceContext(trace.get())};
+    const bool gpu_telemetry_logged = [this]() {
+        std::array<uint8_t, 8> cur_luid{};
+        if (context.query_device_luid(cur_luid)) {
+            AILA_LOG_INFO("[GpuTelemetry] worker_device luid=%s",
+                          Context::format_luid_text(cur_luid).c_str());
+        }
+        const bool scoped =
+            !aila::env::read_string("ONEAPI_DEVICE_SELECTOR", "").empty() ||
+            !aila::env::read_string("ZE_AFFINITY_MASK", "").empty();
+        for (const auto& g : Context::enumerate_gpu_devices(/*discrete_only=*/false)) {
+            if (g.has_luid) {
+                AILA_LOG_INFO("[GpuTelemetry] l0_device index=%d luid=%s scoped=%d",
+                              g.index, Context::format_luid_text(g.luid).c_str(),
+                              scoped ? 1 : 0);
+            }
+        }
+        return true;
+    }();
     const bool gpu_profile_logged = [this]() {
         const std::string mg_mode = aila::env::read_string("AILA_MULTIGPU_MODE", "");
         if ((mg_mode == "dp" || mg_mode == "pd") &&

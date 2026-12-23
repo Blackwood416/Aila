@@ -176,9 +176,16 @@ struct SystemTelemetrySampler::Impl {
                 tc.isSoftware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
                 tc.name = WideToUtf8(desc.Description);
                 tc.luidText = WideToUtf8(luidBuf);
-                adapters.push_back(EnumeratedAdapter{cand, desc, luidBuf});
-                candidates.push_back(std::move(tc));
-                cand = nullptr;
+                const std::string luidKey = LowerAsciiCopy(tc.luidText);
+                const bool dupLuid = std::any_of(candidates.begin(), candidates.end(),
+                    [&](const TelemetryGpuCandidate& prev) {
+                        return !luidKey.empty() && LowerAsciiCopy(prev.luidText) == luidKey;
+                    });
+                if (!dupLuid) {
+                    adapters.push_back(EnumeratedAdapter{cand, desc, luidBuf});
+                    candidates.push_back(std::move(tc));
+                    cand = nullptr;
+                }
             }
             if (cand) cand->Release();
         }

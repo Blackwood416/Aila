@@ -337,6 +337,77 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// Filter DXGI/hardware GPUs to adapters matching known Level Zero device LUIDs
+// (dropping virtual display / ghost adapters) and order them in Level Zero order,
+// recomputing aggregate scalar fields consistently. Fails open if no LUID matches
+// or if the user explicitly configured a telemetry GPU override.
+inline HardwareSnapshot FilterAndOrderHardwareGpus(
+    const HardwareSnapshot& raw,
+    const std::vector<std::string>& knownL0LuidsInOrder,
+    bool hasUserGpuOverride = false) {
+    if (hasUserGpuOverride || knownL0LuidsInOrder.empty() || raw.gpus.empty()) {
+        return raw;
+    }
+    std::vector<GpuDeviceSnapshot> filtered;
+    filtered.reserve(std::min(raw.gpus.size(), knownL0LuidsInOrder.size()));
+    std::vector<bool> used(raw.gpus.size(), false);
+
+    for (const auto& targetLuid : knownL0LuidsInOrder) {
+        if (targetLuid.empty()) continue;
+        const std::string targetLower = LowerAsciiCopy(targetLuid);
+        for (size_t i = 0; i < raw.gpus.size(); ++i) {
+            if (used[i] || raw.gpus[i].luidText.empty()) continue;
+            if (LowerAsciiCopy(raw.gpus[i].luidText) == targetLower) {
+                GpuDeviceSnapshot g = raw.gpus[i];
+                g.index = static_cast<uint32_t>(filtered.size());
+                filtered.push_back(std::move(g));
+                used[i] = true;
+                break;
+            }
+        }
+    }
+    if (filtered.empty()) {
+        return raw;
+    }
+
+    HardwareSnapshot out = raw;
+    out.gpus = std::move(filtered);
+    out.gpuName.clear();
+    out.gpuLoadPct.reset();
+    out.vramUsedBytes = 0;
+    out.vramBudgetBytes = 0;
+    out.vramTotalBytes = 0;
+    if (out.gpus.size() == 1) {
+        const auto& g = out.gpus[0];
+        out.gpuName = g.name;
+        out.gpuLoadPct = g.loadPct;
+        out.vramUsedBytes = g.vramUsedBytes;
+        out.vramBudgetBytes = g.vramBudgetBytes;
+        out.vramTotalBytes = g.vramTotalBytes;
+    } else {
+        bool allSame = true;
+        double loadSum = 0.0;
+        size_t loadCount = 0;
+        for (const auto& g : out.gpus) {
+            if (g.name != out.gpus[0].name) allSame = false;
+            out.vramUsedBytes += g.vramUsedBytes;
+            out.vramBudgetBytes += g.vramBudgetBytes;
+            out.vramTotalBytes += g.vramTotalBytes;
+            if (g.loadPct) {
+                loadSum += *g.loadPct;
+                ++loadCount;
+            }
+        }
+        out.gpuName = allSame
+            ? (std::to_string(out.gpus.size()) + "x " + out.gpus[0].name)
+            : (out.gpus[0].name + " (+" + std::to_string(out.gpus.size() - 1) + ")");
+        if (loadCount > 0) {
+            out.gpuLoadPct = std::clamp(loadSum / static_cast<double>(loadCount), 0.0, 100.0);
+        }
+    }
+    return out;
+}
+
 // Host physical core count (Windows RelationProcessorCore / Linux sysfs topology).
 int QueryHostPhysicalCoreCount();
 

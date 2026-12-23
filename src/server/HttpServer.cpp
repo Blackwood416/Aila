@@ -268,6 +268,12 @@ struct EngineTelemetryState {
     double dflash2SessionKvMb = 0.0;
     int layers = 0;
     int linearLayers = 0;
+    std::map<std::string, std::map<int, detail::StageExpertCounts>> workerStageExperts;
+    std::map<std::string, int> workerUnlabeledStageSeq;
+    std::map<int, std::string> l0IndexToLuid;
+    std::map<int, std::string> ppStageLuids;
+    std::map<std::string, std::string> workerSourceToLuid;
+    std::vector<std::string> knownL0Luids;
 };
 
 struct TelemetryHistoryPoint {
@@ -1386,21 +1392,75 @@ public:
         if (!isLlmWorkerLog && entry.source != "aila") return;
         const std::string_view msg = entry.message;
         std::lock_guard<std::mutex> lock(mutex);
+        if (msg.find("[GpuTelemetry]") != std::string_view::npos) {
+            auto recordKnownLuid = [&](const std::string& luid) {
+                if (luid.empty()) return;
+                const std::string key = LowerAsciiCopy(luid);
+                const bool exists = std::any_of(
+                    engineTelemetry.knownL0Luids.begin(),
+                    engineTelemetry.knownL0Luids.end(),
+                    [&](const std::string& cur) { return LowerAsciiCopy(cur) == key; });
+                if (!exists) engineTelemetry.knownL0Luids.push_back(luid);
+            };
+            std::string luid;
+            if (ParseStringAfterToken(msg, "luid=", luid) && !luid.empty()) {
+                recordKnownLuid(luid);
+                if (msg.find("pp_stage ") != std::string_view::npos) {
+                    int64_t stageId = -1, l0Idx = -1;
+                    if (ParseIntAfterToken(msg, "stage=", stageId) && stageId >= 0) {
+                        engineTelemetry.ppStageLuids[static_cast<int>(stageId)] = luid;
+                    }
+                    if (ParseIntAfterToken(msg, "l0_index=", l0Idx) && l0Idx >= 0 &&
+                        engineTelemetry.l0IndexToLuid.find(static_cast<int>(l0Idx)) == engineTelemetry.l0IndexToLuid.end()) {
+                        engineTelemetry.l0IndexToLuid[static_cast<int>(l0Idx)] = luid;
+                    }
+                } else if (msg.find("l0_device ") != std::string_view::npos) {
+                    int64_t l0Idx = -1, scoped = 1;
+                    ParseIntAfterToken(msg, "scoped=", scoped);
+                    if (scoped == 0 && ParseIntAfterToken(msg, "index=", l0Idx) && l0Idx >= 0) {
+                        engineTelemetry.l0IndexToLuid[static_cast<int>(l0Idx)] = luid;
+                    }
+                } else if (msg.find("worker_device ") != std::string_view::npos) {
+                    engineTelemetry.workerSourceToLuid[entry.source] = luid;
+                }
+            }
+        }
         if (msg.find("Loading native RAM complement:") != std::string_view::npos) {
             int64_t ramExp = 0, gpuExp = 0;
             double ramGib = 0.0;
-            if (ParseIntAfterToken(msg, "Loading native RAM complement: ", ramExp)) {
-                engineTelemetry.expertsRam = ramExp;
-                engineTelemetry.isMoe = true;
+            const bool hasRam = ParseIntAfterToken(msg, "Loading native RAM complement: ", ramExp);
+            const bool hasRamGib = ParseAfterToken(msg, "experts, ", ramGib);
+            const bool hasGpu = ParseIntAfterToken(msg, "GPU-only experts=", gpuExp);
+            if (hasRam || hasGpu) {
+                int stageId = 0;
+                int64_t parsedStage = -1;
+                if (ParseIntAfterToken(msg, "stage=", parsedStage) && parsedStage >= 0) {
+                    stageId = static_cast<int>(parsedStage);
+                } else {
+                    const auto ppInfo = detail::ReadPpTopologyEnv(options.env);
+                    if (ppInfo.Enabled() && ppInfo.devices.size() > 1) {
+                        int& seq = engineTelemetry.workerUnlabeledStageSeq[entry.source];
+                        stageId = seq % static_cast<int>(ppInfo.devices.size());
+                        ++seq;
+                    }
+                }
+                auto& stageMap = engineTelemetry.workerStageExperts[entry.source];
+                if (stageId == 0) {
+                    stageMap.clear();
+                }
+                auto& sc = stageMap[stageId];
+                if (hasRam) sc.ram = ramExp;
+                if (hasRamGib) sc.ramGib = ramGib;
+                if (hasGpu) sc.vram = gpuExp;
+                const auto agg = detail::AggregateWorkerStageExperts(engineTelemetry.workerStageExperts);
+                if (agg.valid) {
+                    engineTelemetry.isMoe = true;
+                    engineTelemetry.expertsVram = agg.vram;
+                    engineTelemetry.expertsRam = agg.ram;
+                    engineTelemetry.expertsTotal = agg.total;
+                    engineTelemetry.expertsRamGib = agg.ramGib;
+                }
             }
-            if (ParseAfterToken(msg, "experts, ", ramGib)) {
-                engineTelemetry.expertsRamGib = ramGib;
-            }
-            if (ParseIntAfterToken(msg, "GPU-only experts=", gpuExp)) {
-                engineTelemetry.expertsVram = gpuExp;
-                engineTelemetry.isMoe = true;
-            }
-            engineTelemetry.expertsTotal = engineTelemetry.expertsRam + engineTelemetry.expertsVram;
         }
         if (msg.find("[Qwen4ExpPle] Offloaded ") != std::string_view::npos) {
             engineTelemetry.pleHostRam = true;
@@ -1459,6 +1519,65 @@ public:
         }
     }
 
+    std::vector<std::string> BuildEffectiveL0LuidOrderLocked() const {
+        std::vector<std::string> ordered;
+        auto appendUnique = [&](const std::string& luid) {
+            if (luid.empty()) return;
+            const std::string key = LowerAsciiCopy(luid);
+            const bool exists = std::any_of(ordered.begin(), ordered.end(),
+                [&](const std::string& cur) { return LowerAsciiCopy(cur) == key; });
+            if (!exists) ordered.push_back(luid);
+        };
+        if (!engineTelemetry.l0IndexToLuid.empty()) {
+            for (const auto& [idx, luid] : engineTelemetry.l0IndexToLuid) {
+                (void)idx;
+                appendUnique(luid);
+            }
+        } else if (!workers.empty()) {
+            for (const auto& w : workers) {
+                const auto it = engineTelemetry.workerSourceToLuid.find(w.logSource);
+                if (it != engineTelemetry.workerSourceToLuid.end()) appendUnique(it->second);
+            }
+        }
+        for (const auto& luid : engineTelemetry.knownL0Luids) {
+            appendUnique(luid);
+        }
+        return ordered;
+    }
+
+    static bool HasUserTelemetryGpuOverride() {
+        return !aila::env::read_string("AILA_TELEMETRY_GPU_LUID", "").empty() ||
+               !aila::env::read_string("AILA_TELEMETRY_GPU_NAME", "").empty();
+    }
+
+    std::string ResolveLuidForSelectorLocked(std::string_view selector) const {
+        if (selector.empty()) return {};
+        size_t pos = selector.size();
+        while (pos > 0 && selector[pos - 1] >= '0' && selector[pos - 1] <= '9') --pos;
+        if (pos == selector.size()) return {};
+        try {
+            const int idx = std::stoi(std::string(selector.substr(pos)));
+            const auto it = engineTelemetry.l0IndexToLuid.find(idx);
+            if (it != engineTelemetry.l0IndexToLuid.end()) return it->second;
+        } catch (...) {}
+        return {};
+    }
+
+    Json::Value BuildPpDeviceLuidsLocked(const std::vector<std::string>& ppDevices) const {
+        Json::Value arr(Json::arrayValue);
+        for (size_t s = 0; s < ppDevices.size(); ++s) {
+            std::string luid;
+            const auto it = engineTelemetry.ppStageLuids.find(static_cast<int>(s));
+            if (it != engineTelemetry.ppStageLuids.end()) {
+                luid = it->second;
+            } else {
+                luid = ResolveLuidForSelectorLocked(ppDevices[s]);
+            }
+            arr.append(luid);
+        }
+        return arr;
+    }
+
     void StartTelemetrySampling() {
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1480,7 +1599,9 @@ public:
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     if (telemetryStopRequested) break;
-                    latestHardware = hw;
+                    const HardwareSnapshot effectiveHw = FilterAndOrderHardwareGpus(
+                        hw, BuildEffectiveL0LuidOrderLocked(), HasUserTelemetryGpuOverride());
+                    latestHardware = effectiveHw;
                     if (configuredCpuThreads <= 0 && hw.cpuPhysicalCores > 0) {
                         configuredCpuThreads = std::clamp(hw.cpuPhysicalCores / 2, 1, 8);
                     }
@@ -1497,16 +1618,16 @@ public:
                     pt.decodeTps = liveDecode;
                     pt.prefillTps = pendingPrefillPeakTps;
                     pendingPrefillPeakTps = 0.0;
-                    pt.gpuLoadPct = hw.gpuLoadPct;
-                    uint64_t vramBytes = hw.vramUsedBytes;
+                    pt.gpuLoadPct = effectiveHw.gpuLoadPct;
+                    uint64_t vramBytes = effectiveHw.vramUsedBytes;
                     if (vramBytes == 0 && memoryInfo && memoryInfo->usage) {
                         vramBytes = memoryInfo->usage->deviceBytes;
                     }
                     pt.vramUsedGb = static_cast<double>(vramBytes) / double(1ULL << 30);
-                    pt.cpuPct = hw.cpuPct;
-                    pt.ramUsedGb = static_cast<double>(hw.ramUsedBytes) / double(1ULL << 30);
-                    pt.diskReadMbs = hw.diskReadMbS;
-                    pt.diskWriteMbs = hw.diskWriteMbS;
+                    pt.cpuPct = effectiveHw.cpuPct;
+                    pt.ramUsedGb = static_cast<double>(effectiveHw.ramUsedBytes) / double(1ULL << 30);
+                    pt.diskReadMbs = effectiveHw.diskReadMbS;
+                    pt.diskWriteMbs = effectiveHw.diskWriteMbS;
                     if (telemetryHistory.size() >= kMaxHistory) telemetryHistory.pop_front();
                     telemetryHistory.push_back(pt);
                     if (telemetryChanged.wait_for(lock, 1000ms, [&] { return telemetryStopRequested; })) break;
@@ -2057,6 +2178,7 @@ public:
             Json::Value ppArr(Json::arrayValue);
             for (const auto& dev : ppInfo.devices) ppArr.append(dev);
             value["pp_devices"] = std::move(ppArr);
+            value["pp_device_luids"] = BuildPpDeviceLuidsLocked(ppInfo.devices);
             if (!ppInfo.stageLayers.empty()) value["pp_stage_layers"] = ppInfo.stageLayers;
         }
         if (pdMode) {
@@ -2256,6 +2378,7 @@ public:
             Json::Value ppArr(Json::arrayValue);
             for (const auto& dev : ppInfo.devices) ppArr.append(dev);
             mdl["pp_devices"] = std::move(ppArr);
+            mdl["pp_device_luids"] = BuildPpDeviceLuidsLocked(ppInfo.devices);
             if (!ppInfo.stageLayers.empty()) mdl["pp_stage_layers"] = ppInfo.stageLayers;
         }
         mdl["pd_mode"] = options.IsPdMode();
@@ -2439,9 +2562,11 @@ public:
         spd["total_requests_served"] = Json::UInt64(completed + failed);
         spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated);
 
+        const HardwareSnapshot effectiveHardware = FilterAndOrderHardwareGpus(
+            latestHardware, BuildEffectiveL0LuidOrderLocked(), HasUserTelemetryGpuOverride());
         auto& hw = root["hardware"];
-        hw["gpu_name"] = latestHardware.gpuName;
-        hw["gpu_load_pct"] = latestHardware.gpuLoadPct ? Json::Value(*latestHardware.gpuLoadPct) : Json::Value();
+        hw["gpu_name"] = effectiveHardware.gpuName;
+        hw["gpu_load_pct"] = effectiveHardware.gpuLoadPct ? Json::Value(*effectiveHardware.gpuLoadPct) : Json::Value();
         uint64_t usmDevice = 0;
         if (memoryInfo && memoryInfo->usage) {
             usmDevice = memoryInfo->usage->deviceBytes;
@@ -2452,22 +2577,22 @@ public:
                 }
             }
         }
-        hw["vram_used_bytes"] = Json::UInt64(latestHardware.vramUsedBytes > 0 ? latestHardware.vramUsedBytes : usmDevice);
-        hw["vram_budget_bytes"] = Json::UInt64(latestHardware.vramBudgetBytes);
-        hw["vram_total_bytes"] = Json::UInt64(latestHardware.vramTotalBytes);
+        hw["vram_used_bytes"] = Json::UInt64(effectiveHardware.vramUsedBytes > 0 ? effectiveHardware.vramUsedBytes : usmDevice);
+        hw["vram_budget_bytes"] = Json::UInt64(effectiveHardware.vramBudgetBytes);
+        hw["vram_total_bytes"] = Json::UInt64(effectiveHardware.vramTotalBytes);
         hw["usm_device_bytes"] = Json::UInt64(usmDevice);
-        hw["cpu_pct"] = latestHardware.cpuPct;
-        hw["cpu_physical_cores"] = latestHardware.cpuPhysicalCores;
-        hw["cpu_logical_cores"] = latestHardware.cpuLogicalCores;
+        hw["cpu_pct"] = effectiveHardware.cpuPct;
+        hw["cpu_physical_cores"] = effectiveHardware.cpuPhysicalCores;
+        hw["cpu_logical_cores"] = effectiveHardware.cpuLogicalCores;
         hw["cpu_configured_threads"] = configuredCpuThreads;
-        hw["ram_used_bytes"] = Json::UInt64(latestHardware.ramUsedBytes);
-        hw["ram_total_bytes"] = Json::UInt64(latestHardware.ramTotalBytes);
-        hw["ram_avail_bytes"] = Json::UInt64(latestHardware.ramAvailBytes);
-        hw["disk_read_mb_s"] = latestHardware.diskReadMbS ? Json::Value(*latestHardware.diskReadMbS) : Json::Value();
-        hw["disk_write_mb_s"] = latestHardware.diskWriteMbS ? Json::Value(*latestHardware.diskWriteMbS) : Json::Value();
-        hw["gpu_count"] = Json::UInt64(latestHardware.gpus.size());
+        hw["ram_used_bytes"] = Json::UInt64(effectiveHardware.ramUsedBytes);
+        hw["ram_total_bytes"] = Json::UInt64(effectiveHardware.ramTotalBytes);
+        hw["ram_avail_bytes"] = Json::UInt64(effectiveHardware.ramAvailBytes);
+        hw["disk_read_mb_s"] = effectiveHardware.diskReadMbS ? Json::Value(*effectiveHardware.diskReadMbS) : Json::Value();
+        hw["disk_write_mb_s"] = effectiveHardware.diskWriteMbS ? Json::Value(*effectiveHardware.diskWriteMbS) : Json::Value();
+        hw["gpu_count"] = Json::UInt64(effectiveHardware.gpus.size());
         Json::Value gpusArr(Json::arrayValue);
-        for (const auto& gpu : latestHardware.gpus) {
+        for (const auto& gpu : effectiveHardware.gpus) {
             Json::Value gj(Json::objectValue);
             gj["index"] = Json::UInt(gpu.index);
             gj["name"] = gpu.name;
@@ -2535,6 +2660,14 @@ public:
             wj["index"] = Json::UInt64(wi);
             wj["role"] = WorkerRoleName(w.role);
             wj["device_selector"] = w.deviceSelector;
+            std::string wLuid;
+            const auto wLuidIt = engineTelemetry.workerSourceToLuid.find(w.logSource);
+            if (wLuidIt != engineTelemetry.workerSourceToLuid.end()) {
+                wLuid = wLuidIt->second;
+            } else {
+                wLuid = ResolveLuidForSelectorLocked(w.deviceSelector);
+            }
+            if (!wLuid.empty()) wj["device_luid"] = wLuid;
             wj["status"] = wi < workerIpcSnaps.size()
                 ? std::string(wire::to_string(workerIpcSnaps[wi].status))
                 : std::string("unknown");

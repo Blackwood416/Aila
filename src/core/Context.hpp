@@ -151,6 +151,20 @@ public:
         return query_device_luid(q_.get_device(), out_luid);
     }
 
+    // Format an 8-byte Windows LUID (LowPart @ [0..3], HighPart @ [4..7]) to
+    // match DXGI / PDH / SystemTelemetry luidText: "luid_0xHHHHHHHH_0xLLLLLLLL".
+    static std::string format_luid_text(const std::array<uint8_t, 8>& luid) {
+        uint32_t low = 0;
+        uint32_t high = 0;
+        std::memcpy(&low, luid.data(), 4);
+        std::memcpy(&high, luid.data() + 4, 4);
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "luid_0x%08lX_0x%08lX",
+                      static_cast<unsigned long>(high),
+                      static_cast<unsigned long>(low));
+        return std::string(buf);
+    }
+
     static bool is_integrated_gpu(const sycl::device& dev) noexcept {
 #if defined(AILA_HAS_LEVEL_ZERO)
         try {
