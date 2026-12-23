@@ -24,6 +24,13 @@ struct HostArenaConfig {
     size_t chunk_bytes = 256ULL * 1024 * 1024;
 };
 
+// First layer to hint on the async prefetch thread: the stage's own begin+1
+// (stage 0 starts at layer 0 and pre-hints layer 1; stage 1 starts at 24 and
+// pre-hints layer 25 instead of the old hard-coded layer 1).
+inline int Qwen4ExpArenaInitialPrefetchTarget(int eff_layer_begin) noexcept {
+    return eff_layer_begin + 1;
+}
+
 struct LayerNestedMetadata {
     std::vector<float> gu_nested_absmax, dn_nested_absmax;
     std::vector<float> gu_nested_quant_map, dn_nested_quant_map;
@@ -34,6 +41,26 @@ struct LayerNestedMetadata {
     const float* dn_nested_absmax_dev = nullptr;
     const float* gu_nested_quant_map_dev = nullptr;
     const float* dn_nested_quant_map_dev = nullptr;
+};
+
+// Per-LoadFromModelWeights timing accumulator (AILA_Q4E_LOAD_TIMING only).
+// Kept local to one call so pipeline stages do not share static counters.
+struct HostArenaLayerTiming {
+    int layer_begin = 0, layer_end = 0;
+    double ram_copy_ms = 0.0;
+    std::vector<double> fill_ms_by_layer;
+    std::vector<int> fill_layers;
+    double read_ms = 0.0;
+    double pfv_ms = 0.0;
+    double prefetch_ms = 0.0;
+    double stage_wait_ms = 0.0, stage_memcpy_ms = 0.0, stage_enqueue_ms = 0.0;
+    double nested_ms = 0.0, drain_ms = 0.0, trim_ms = 0.0;
+    size_t stage_experts = 0, layers = 0;
+#ifdef _WIN32
+    double ws_before_mib = 0.0, ws_after_mib = 0.0;
+    double ws_drop_min_mib = 1e18, ws_drop_max_mib = 0.0;
+    double private_after_mib = 0.0, layer_faults = 0.0;
+#endif
 };
 
 // Native large-page RAM complement of the GPU cache. Native pointers are CPU
@@ -78,7 +105,8 @@ public:
         auto* p=GetExpertPointer(l,e); return p ? p+geom_.dn_absmax_offset : nullptr;
     }
     sycl::event DmaTransferToGpu(sycl::queue& q, void* dst, int layer, int expert) const;
-    void LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& gu, const Bnb4BitHostWeightRef& dn);
+    void LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& gu, const Bnb4BitHostWeightRef& dn,
+                         HostArenaLayerTiming* timing = nullptr);
     bool LoadFromModelWeights(const ModelWeights& weights, std::string* error = nullptr);
     ops::MoeExpertSlotHost GetExpertSlotHost(int layer, int expert) const noexcept;
     const LayerNestedMetadata& GetLayerNestedMetadata(int layer) const noexcept { return layer_nested_[layer]; }

@@ -3283,9 +3283,10 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         const double submitted_ms_now = prof_ms(prof_t0, prof_clock::now());
         AILA_LOG_INFO("[Q4E AdaptiveWork] pos=%d count=%d cross_batch=1 "
             "submitted_ms=%.3f router_wait_ms=%.3f ple_host_ms=%.3f experts_host_ms=%.3f head_host_ms=%.3f "
-            "cpu_compute_ms=%.3f cpu_join_ms=%.3f cpu_tasks=%llu hits=%llu misses=%llu l0_replay=%d",
+            "swap_ms=%.3f cpu_compute_ms=%.3f cpu_join_ms=%.3f cpu_tasks=%llu hits=%llu misses=%llu l0_replay=%d",
             sessions[0]->currentLength_ - 1, count, submitted_ms_now, prof_router_sync_ms,
             prof_ple_ms, prof_experts_ms, prof_head_ms,
+            (a.swap_host_ns - adaptive_stats0.swap_host_ns) * 1e-6,
             (c.cpu_compute_ns - cold_stats0.cpu_compute_ns) * 1e-6,
             (c.cpu_join_wait_ns - cold_stats0.cpu_join_wait_ns) * 1e-6,
             (unsigned long long)(c.cpu_tasks_completed - cold_stats0.cpu_tasks_completed),

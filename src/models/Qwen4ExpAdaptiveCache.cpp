@@ -400,6 +400,17 @@ std::vector<uint8_t*> Qwen4ExpAdaptiveCache::InitializeResidency(
             const float rank_prior = static_cast<float>(kDefaultHotExpertsPerLayer - r) * 0.001f;
             for (int l=0;l<48;++l) add(l,kQwen4ExpDefaultHotExperts[l][r],false,rank_prior);
         }
+        // PP stages have room beyond the 72/layer default table. Admit the
+        // calibrated global overflow keys next (rank_prior 0.0009..0.0001,
+        // strictly below the default table) until this stage's slots are full;
+        // single-GPU residency normally fills during the default pass above.
+        for (int idx=0; idx<kDefaultHotExperts512OverflowCount && slot<num_slots_; ++idx) {
+            const uint16_t key = kQwen4Exp512OverflowHotKeys[idx];
+            const float rank_prior = 0.0009f -
+                0.0008f * (static_cast<float>(idx) /
+                           static_cast<float>(std::max(1, kDefaultHotExperts512OverflowCount - 1)));
+            add(key / 512, key % 512, false, rank_prior);
+        }
     } else if (config_.num_layers==40 && config_.num_experts_per_layer==256) {
         for (int idx=0;idx<kDefaultHotExperts35BGlobalCount && slot<num_slots_;++idx) {
             const uint16_t key = kQwen4Exp35BDefaultHotKeys[idx];

@@ -256,7 +256,8 @@ sycl::event Qwen4ExpHostArena::DmaTransferToGpu(sycl::queue& q, void* dst, int l
 }
 
 void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& gu,
-                                        const Bnb4BitHostWeightRef& dn) {
+                                        const Bnb4BitHostWeightRef& dn,
+                                        HostArenaLayerTiming* timing) {
     if (!IsAllocated() || layer<0 || layer>=config_.num_layers)
         throw std::invalid_argument("Qwen4Exp arena layer is not allocated");
     // R1 round 3 (see docs/plans/qwen38-r1-startup-arena-2026-10-15.md section
@@ -315,30 +316,29 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
         fill_range(0,experts);
     }
     const auto ram_copy_done = std::chrono::steady_clock::now();
-    if (aila::env::read_flag("AILA_Q4E_LOAD_TIMING", false)) {
-        // The layer loop is serial (fill threads have joined above), so plain
-        // statics are enough for this opt-in diagnostic.
-        static double s_ram_copy_ms = 0.0;
-        static std::vector<double> s_fill_ms_by_layer;
-        static int s_layers = 0;
+    if (timing && aila::env::read_flag("AILA_Q4E_LOAD_TIMING", false)) {
+        // Per-call accumulator passed in by LoadFromModelWeights; never shared
+        // across pipeline stages (each stage has its own layer range).
         const double fill_ms =
             std::chrono::duration<double, std::milli>(ram_copy_done - copy_t0).count();
-        s_ram_copy_ms += fill_ms;
-        s_fill_ms_by_layer.push_back(fill_ms);
-        ++s_layers;
-        if (s_layers == config_.num_layers) {
-            AILA_LOG_WARN("[Q4E LoadTiming] arena RAM copies: %.1f s total (%.1f ms/layer)",
-                          s_ram_copy_ms / 1000.0,
-                          s_ram_copy_ms / std::max(1, s_layers));
+        timing->ram_copy_ms += fill_ms;
+        timing->fill_ms_by_layer.push_back(fill_ms);
+        timing->fill_layers.push_back(layer);
+        ++timing->layers;
+        if (layer + 1 == timing->layer_end) {
+            AILA_LOG_WARN("[Q4E LoadTiming] arena RAM copies layers=[%d,%d): %.1f s total (%.1f ms/layer)",
+                          timing->layer_begin, timing->layer_end,
+                          timing->ram_copy_ms / 1000.0,
+                          timing->ram_copy_ms / std::max<size_t>(1, timing->layers));
             // R1 round 3: compact per-layer fill list so the trim audit can
             // pair "trim at layer L" with "fill of layer L+1" (the fill right
             // after that layer's trim) without extra log lines. %zu=layer.
             std::string per_layer;
             per_layer.reserve(size_t(config_.num_layers) * 12);
-            for (size_t i = 0; i < s_fill_ms_by_layer.size(); ++i) {
+            for (size_t i = 0; i < timing->fill_ms_by_layer.size(); ++i) {
                 char cell[32];
-                std::snprintf(cell, sizeof(cell), "%s%zu=%.0f", i ? " " : "", i,
-                              s_fill_ms_by_layer[i]);
+                std::snprintf(cell, sizeof(cell), "%s%d=%.0f", i ? " " : "",
+                              timing->fill_layers[i], timing->fill_ms_by_layer[i]);
                 per_layer += cell;
             }
             AILA_LOG_WARN("[Q4E LoadTiming] fill ms/layer: %s", per_layer.c_str());
@@ -427,54 +427,50 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
         trim_after = sample_process_memory();
     }
 #endif
-    if (s_residual_timing) {
-        // Same print-once trigger as the RAM-copy timer above.
-        static double s_stage_wait_ms = 0.0, s_stage_memcpy_ms = 0.0, s_stage_enqueue_ms = 0.0;
-        static double s_nested_ms = 0.0, s_drain_ms = 0.0, s_trim_ms = 0.0;
-        static size_t s_stage_experts = 0, s_timing_layers = 0;
+    if (s_residual_timing && timing) {
+        // Same print-once trigger as the RAM-copy timer above; all counters are
+        // local to this LoadFromModelWeights call.
+        timing->stage_wait_ms += stage_wait_ms;
+        timing->stage_memcpy_ms += stage_memcpy_ms;
+        timing->stage_enqueue_ms += stage_enqueue_ms;
+        timing->nested_ms += nested_ms;
+        timing->drain_ms += drain_ms;
+        timing->trim_ms += trim_ms;
+        timing->stage_experts += stage_experts;
 #ifdef _WIN32
-        static double s_ws_before_mib = 0.0, s_ws_after_mib = 0.0;
-        static double s_ws_drop_min_mib = 1e18, s_ws_drop_max_mib = 0.0;
-        static double s_private_after_mib = 0.0, s_layer_faults = 0.0;
-#endif
-        s_stage_wait_ms += stage_wait_ms;
-        s_stage_memcpy_ms += stage_memcpy_ms;
-        s_stage_enqueue_ms += stage_enqueue_ms;
-        s_nested_ms += nested_ms;
-        s_drain_ms += drain_ms;
-        s_trim_ms += trim_ms;
-        s_stage_experts += stage_experts;
-#ifdef _WIN32
-        s_ws_before_mib += trim_before.working_set_mib;
-        s_ws_after_mib += trim_after.working_set_mib;
-        s_private_after_mib += trim_after.private_mib;
+        timing->ws_before_mib += trim_before.working_set_mib;
+        timing->ws_after_mib += trim_after.working_set_mib;
+        timing->private_after_mib += trim_after.private_mib;
         const double ws_drop_mib = trim_before.working_set_mib - trim_after.working_set_mib;
-        s_ws_drop_min_mib = std::min(s_ws_drop_min_mib, ws_drop_mib);
-        s_ws_drop_max_mib = std::max(s_ws_drop_max_mib, ws_drop_mib);
+        timing->ws_drop_min_mib = std::min(timing->ws_drop_min_mib, ws_drop_mib);
+        timing->ws_drop_max_mib = std::max(timing->ws_drop_max_mib, ws_drop_mib);
         // Page faults paid across this layer's fill + staging window (entry
         // sample to the trim point), not just the trim syscall itself.
-        s_layer_faults += double(trim_after.page_faults - layer_entry_sample.page_faults);
+        timing->layer_faults += double(trim_after.page_faults - layer_entry_sample.page_faults);
 #endif
-        ++s_timing_layers;
-        if (s_timing_layers == static_cast<size_t>(config_.num_layers)) {
-            AILA_LOG_WARN("[Q4E LoadTiming] arena residual split: stage memcpy %.1f s, stage wait %.1f s, stage enqueue %.1f s (%zu experts), nested+device %.1f s, device drain %.1f s, working-set trim %.1f s",
-                          s_stage_memcpy_ms / 1000.0, s_stage_wait_ms / 1000.0,
-                          s_stage_enqueue_ms / 1000.0, s_stage_experts,
-                          s_nested_ms / 1000.0, s_drain_ms / 1000.0, s_trim_ms / 1000.0);
+        if (layer + 1 == timing->layer_end) {
+            const size_t timing_layers = std::max<size_t>(1, timing->layers);
+            AILA_LOG_WARN("[Q4E LoadTiming] arena residual split layers=[%d,%d): stage memcpy %.1f s, stage wait %.1f s, stage enqueue %.1f s (%zu experts), nested+device %.1f s, device drain %.1f s, working-set trim %.1f s",
+                          timing->layer_begin, timing->layer_end,
+                          timing->stage_memcpy_ms / 1000.0, timing->stage_wait_ms / 1000.0,
+                          timing->stage_enqueue_ms / 1000.0, timing->stage_experts,
+                          timing->nested_ms / 1000.0, timing->drain_ms / 1000.0,
+                          timing->trim_ms / 1000.0);
 #ifdef _WIN32
             // R1 round 3 trim audit: what the per-layer trim reclaimed (ws_drop
             // = before - after), the residual process working set and private
             // commit after it, and the page-fault rate this layer paid. With
             // AILA_Q4E_ARENA_WORKING_SET_TRIM=0 the same samples are printed,
             // so the two arms can be compared field by field.
-            AILA_LOG_WARN("[Q4E LoadTiming] trim audit: trim_on=%d layers=%zu ws_before_avg=%.0f MiB ws_after_avg=%.0f MiB ws_drop_avg=%.0f MiB drop_min=%.0f MiB drop_max=%.0f MiB private_after_avg=%.0f MiB faults_avg=%.0f",
-                          s_working_set_trim ? 1 : 0, s_timing_layers,
-                          s_ws_before_mib / double(s_timing_layers),
-                          s_ws_after_mib / double(s_timing_layers),
-                          (s_ws_before_mib - s_ws_after_mib) / double(s_timing_layers),
-                          s_ws_drop_min_mib, s_ws_drop_max_mib,
-                          s_private_after_mib / double(s_timing_layers),
-                          s_layer_faults / double(s_timing_layers));
+            AILA_LOG_WARN("[Q4E LoadTiming] trim audit layers=[%d,%d): trim_on=%d layers=%zu ws_before_avg=%.0f MiB ws_after_avg=%.0f MiB ws_drop_avg=%.0f MiB drop_min=%.0f MiB drop_max=%.0f MiB private_after_avg=%.0f MiB faults_avg=%.0f",
+                          timing->layer_begin, timing->layer_end,
+                          s_working_set_trim ? 1 : 0, timing_layers,
+                          timing->ws_before_mib / double(timing_layers),
+                          timing->ws_after_mib / double(timing_layers),
+                          (timing->ws_before_mib - timing->ws_after_mib) / double(timing_layers),
+                          timing->ws_drop_min_mib, timing->ws_drop_max_mib,
+                          timing->private_after_mib / double(timing_layers),
+                          timing->layer_faults / double(timing_layers));
 #endif
         }
     }
@@ -570,10 +566,15 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
         // Two hint slots exist so the opt-in lookahead=2 window can keep two
         // layers in flight; with the default lookahead=1 only pf_thread is
         // ever used and the call sequence matches 58f7874 exactly.
+        const int eff_begin = config_.eff_layer_begin();
+        const int eff_end = config_.eff_layer_end();
+        HostArenaLayerTiming load_timing_state{};
+        load_timing_state.layer_begin = eff_begin;
+        load_timing_state.layer_end = eff_end;
         std::thread pf_thread, pf_thread2;
         Bnb4BitHostWeightRef pf_gu{}, pf_dn{};
         int pf_target = -1, pf_target2 = -1; // layer each slot is reading
-        int pf_next_target = 1;              // next layer needing a hint
+        int pf_next_target = Qwen4ExpArenaInitialPrefetchTarget(eff_begin); // next layer needing a hint
         // Exception-safe: a joinable helper must never reach ~thread.
         struct PfThreadGuard {
             std::thread& thread;
@@ -614,8 +615,6 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                                    std::chrono::steady_clock::now() - issue_t0).count();
             }
         };
-        const int eff_begin = config_.eff_layer_begin();
-        const int eff_end = config_.eff_layer_end();
         for (int layer = eff_begin; layer < eff_end; ++layer) {
             const auto layer_t0 = std::chrono::steady_clock::now();
             Bnb4BitHostWeightRef gu,dn;
@@ -668,12 +667,12 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 } else {
                     mmap_sources = false;
                     if (load_timing) {
-                        static double s_read_ms = 0.0;
-                        s_read_ms += std::chrono::duration<double, std::milli>(
+                        load_timing_state.read_ms += std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - ref_done).count();
                         if (layer + 1 == eff_end) {
-                            AILA_LOG_WARN("[Q4E LoadTiming] explicit reads: %.1f s total",
-                                          s_read_ms / 1000.0);
+                            AILA_LOG_WARN("[Q4E LoadTiming] explicit reads layers=[%d,%d): %.1f s total",
+                                          eff_begin, eff_end,
+                                          load_timing_state.read_ms / 1000.0);
                         }
                     }
                 }
@@ -694,19 +693,19 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 prefetch_source_range(dn_src.absmax.ptr, dn_src.absmax.bytes,
                                       s_prefetch_chunk_bytes);
                 if (load_timing) {
-                    static double s_pfv_ms = 0.0;
-                    s_pfv_ms += std::chrono::duration<double, std::milli>(
+                    load_timing_state.pfv_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - pfv_t0).count();
                     if (layer + 1 == eff_end) {
-                        AILA_LOG_WARN("[Q4E LoadTiming] host arena prefetch (PFV): %.1f s total",
-                                      s_pfv_ms / 1000.0);
+                        AILA_LOG_WARN("[Q4E LoadTiming] host arena prefetch (PFV) layers=[%d,%d): %.1f s total",
+                                      eff_begin, eff_end,
+                                      load_timing_state.pfv_ms / 1000.0);
                     }
                 }
             }
             if (async_prefetch) {
                 // Layer 0 has no lookahead queued yet: hint it inline, the one
                 // serialized enqueue the sync path makes on every layer.
-                if (layer == 0 && mmap_sources) {
+                if (layer == eff_begin && mmap_sources) {
                     const auto pfv_t0 = std::chrono::steady_clock::now();
                     prefetch_source_range(gu_src.packed_weight.ptr, gu_src.packed_weight.bytes,
                                           s_prefetch_chunk_bytes);
@@ -783,15 +782,15 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 for (auto& th : warm) th.join();
             }
             if (load_timing && s_prefetch_threads > 0) {
-                static double s_prefetch_ms = 0.0;
-                s_prefetch_ms += std::chrono::duration<double, std::milli>(
+                load_timing_state.prefetch_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - prefetch_t0).count();
                 if (layer + 1 == eff_end) {
-                    AILA_LOG_WARN("[Q4E LoadTiming] source prefetch (%d threads): %.1f s total",
-                                  s_prefetch_threads, s_prefetch_ms / 1000.0);
+                    AILA_LOG_WARN("[Q4E LoadTiming] source prefetch (%d threads) layers=[%d,%d): %.1f s total",
+                                  s_prefetch_threads, eff_begin, eff_end,
+                                  load_timing_state.prefetch_ms / 1000.0);
                 }
             }
-            LoadLayerDirect(layer,gu_src,dn_src);
+            LoadLayerDirect(layer, gu_src, dn_src, load_timing ? &load_timing_state : nullptr);
             // Per-layer lines go through the IPC log pipe; keep them sparse so
             // the diagnostic itself does not distort the timing.
             if (load_timing && (layer % 8 == 0 || layer + 1 == eff_end)) {
@@ -807,10 +806,10 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
         pf_join_thread(pf_thread);
         pf_join_thread(pf_thread2);
         if (load_timing && async_prefetch) {
-            AILA_LOG_WARN("[Q4E LoadTiming] host arena prefetch (PFV async chunk %zu KiB): inline %.1f s, issue %.1f s, join %.1f s total, lookahead %d",
-                          s_prefetch_chunk_bytes / 1024, pf_inline_ms / 1000.0,
-                          pf_issue_ms / 1000.0, pf_join_ms / 1000.0,
-                          s_prefetch_lookahead);
+            AILA_LOG_WARN("[Q4E LoadTiming] host arena prefetch (PFV async chunk %zu KiB) layers=[%d,%d): inline %.1f s, issue %.1f s, join %.1f s total, lookahead %d",
+                          s_prefetch_chunk_bytes / 1024, eff_begin, eff_end,
+                          pf_inline_ms / 1000.0, pf_issue_ms / 1000.0,
+                          pf_join_ms / 1000.0, s_prefetch_lookahead);
         }
         Queue().wait_and_throw();
         initial_gpu_owners_.clear(); // no runtime file-reader or mmap fallback

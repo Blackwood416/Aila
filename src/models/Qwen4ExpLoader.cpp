@@ -70,6 +70,24 @@ Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
     if (export_enabled_ && !export_path_.empty()) {
         // P3 calibration: write the collected decode/prefill counts as a full
         // 24576-key profile in the legacy format before the caches go away.
+        // In PP every follower observes only its own layer slice; merge those
+        // counts into the head and disable the follower writers so Stage 1's
+        // destructor cannot overwrite the combined file with only its layers.
+        if (!pp_peers_.empty()) {
+            bool merged_any = false;
+            for (auto& peer : pp_peers_) {
+                if (!peer.backend || !peer.backend->export_enabled_) continue;
+                if (export_policy_.MergeFrom(peer.backend->export_policy_)) {
+                    merged_any = true;
+                } else {
+                    AILA_LOG_WARN("[Q4E Hotset] adaptive export merge skipped for mismatched peer dimensions");
+                }
+                peer.backend->export_enabled_ = false;
+            }
+            if (merged_any) {
+                AILA_LOG_INFO("[Q4E Hotset] merged PP follower export counts into head");
+            }
+        }
         try {
             export_policy_.Save(export_path_, export_identity_);
             AILA_LOG_INFO("[Q4E Hotset] adaptive export written: %s",

@@ -114,15 +114,26 @@ All numbers below use `Qwen4-35B-A3B-BNB-NF4` on dual **Intel Arc A770 16 GB** (
 Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, Xeon E5-2698 v3 16C/32T, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2) with `Qwen3.8-Flash-Next-BNB-NF4-v2` (`59.24 GiB` routed experts + `29.82 GiB` PLE), `--kv-type int8 --context 32768`, Warmup ON, **without `--ple-host-ram`** (recommended on 64 GB RAM hosts so `~40 GiB` HostArena + OS working set stay comfortably inside physical RAM):
 
 - **Per-stage PP CPU partitioning (`AILA_PP_CPU_PARTITION=1`)**: Splits 16 physical cores into disjoint `[0,8)` (Stage 0: coord `0`, worker `1`, 6 pool workers `2..7`) and `[8,16)` (Stage 1: coord `8`, worker `9`, 6 pool workers `10..15`), dropping Ping-Pong `cpu_join / cpu_compute` wait inflation from `1.91x–1.99x` down to **`1.01x–1.02x`**.
-- **PP VRAM budgeting & balanced MTP split**: Removes single-GPU `3072/3360/3456` slot caps in PP while reserving `768 MiB` prefill headroom for `>= 512`-expert models (Stage 0/1 slots `3834/3735` Base, `3808/3383` MTP; HostArena `40.18 / 41.07 GiB`), keeps `[24, 24]` auto split for lightweight 1-layer MTP on 512-expert models, keeps `micro_chunk=0` when host cold experts are present (avoiding `+5%..+52%` cold-expert re-staging overhead), and raises L0 decode `kMaxTopK` to `40` (`4 rows x top_k=10`).
+- **PP VRAM budgeting & balanced MTP split**: Removes single-GPU `3072/3360/3456` slot caps in PP while reserving `768 MiB` prefill headroom for `>= 512`-expert models (Stage 0/1 slots `3834/3735` Base, `3808/3382` MTP; HostArena `40.18 / 41.07 GiB`), keeps `[24, 24]` auto split for lightweight 1-layer MTP on 512-expert models, keeps `micro_chunk=0` when host cold experts are present (avoiding `+5%..+52%` cold-expert re-staging overhead), and raises L0 decode `kMaxTopK` to `40` (`4 rows x top_k=10`).
 
-| Workload (`pp=64, tg=128` pure decode / `pp=2048..4096`) | Before (Colliding Pool / Old Cap) | After (Wave 1 Defaults) | Delta / Notes |
-|---|---:|---:|---|
-| **PP=2 Base `c=1`** (`pp=64, tg=128`) | `30.24 tok/s` | **`30.53 tok/s`** | `+1.0%` (`join/compute 1.009x`) |
-| **PP=2 Base `c=2` Ping-Pong** (`pp=64, tg=128`) | `28.57 tok/s` (`join/compute 1.989x`) | **`36.90 tok/s`** (`18.45/18.46`) | **`+29.2%`** (`join/compute 1.020x`) |
-| **PP=2 Base `c=4` Ping-Pong** (`pp=64, tg=128`) | `35.78 tok/s` (`join/compute 1.912x`) | **`40.48 tok/s`** (`10.12–10.20`) | **`+13.1%`** (`join/compute 1.009x`) |
-| **PP=2 + MTP `c=2` Spec-Ping-Pong** (`pp=64, tg=128`) | `27.64 tok/s` (`join/compute 1.541x`) | **`34.49 tok/s`** | **`+24.8%`** (`join/compute 1.008x`) |
-| **PP=2 Base `sessions=1` `pp=2048 / 4096`** (`snapshot=0`) | OOM (`MAX_GPU_SLOTS=4500`) | **PASS** (`31.19 / 30.25 tok/s` dec) | `0 OOM`, `0 TDR`, auto `micro_chunk=0` |
+**Wave 2 optimizations (default config, no tuning env)**:
+- **Stage 1 HostArena prefetch fix**: The async prefetch start now uses `eff_begin + 1` and the inline first-layer hint uses `layer == eff_begin`; `AILA_Q4E_LOAD_TIMING` counters are per-call and log `layers=[begin,end)`. Stage 1 `host_arena.LoadFromModelWeights` dropped from `120.3 s` to **`71.5 s`** (`-40.6%`, final LOAD_TIMING run; `61.0 s` in the calibration run), and Base PP=2 startup dropped from `228.2 s` to **`172.0 s`** (`-24.6%`; `186.9 s` with `LOAD_TIMING`, Stage 0/1 `66.0/71.5 s`).
+- **Fused global overflow hotset (`kQwen4Exp512OverflowHotKeys`)**: Keeps the original `48 x 72` per-layer table (`3,456` experts) first for zero single-GPU regression, then adds `8,832` globally ranked overflow keys from the 24-prompt calibration run (`1,486,080` decode observations) to cover `12,288` experts (`50%` of `48 x 512`) before the low-ID fallback. PP stages now admit calibrated overflow keys (`rank_prior 0.0009..0.0001`) after the default table instead of blind low-ID fill.
+- **PP hotset export merge fix**: `AILA_Q4E_HOTSET_EXPORT` now merges every follower stage's counts into the head via `Qwen4ExpHotsetPolicy::MergeFrom()` before one `Save()` and disables follower exports, preventing Stage 1 teardown from overwriting Stage 0's layers. Verified on a PP=2 calibration export with all 48 layers nonzero.
+- **Optional `AILA_Q4E_MTP_DRAFT_SLOTS=512` tradeoff**: Setting `512` on 512-expert PP models enables `TryStepL0()` and cuts `draft_ms` from `4.12` to `2.78 ms` (`-33%`), with A/B steady gains of `+5.2%` (MTP `c=1`) and `+4.2%` (MTP `c=2`) median. However, it reduces Stage 1 expert slots from `3382` to `2934` (`-448`), drops Stage 1 hit rate by `1.6-1.9 pp`, and increases `verify_ms` by `10.5-15.6%`; the default stays **`64`** and `512` remains opt-in.
+
+| Workload (Phase 1 steady log-decode protocol, `pp=64, tg=128, temperature=0`) | Wave 1 | Wave 2 | Delta | Stage 0 / Stage 1 hit rate (Wave 1 -> Wave 2) |
+|---|---:|---:|---:|---|
+| **PP=2 Base `c=1`** | `29.6 tok/s` | **`30.77 tok/s`** | **`+3.9%`** | `64.97 / 68.02%` -> **`72.33 / 74.95%`** |
+| **PP=2 Base `c=2` Ping-Pong** | `52.7 tok/s` (`beat 19.0 ms`) | **`59.56 tok/s`** (`beat 16.79 ms`) | **`+13.0%`** | `70.23 / 74.65%` -> **`76.82 / 80.17%`** |
+| **PP=2 Base `c=4` Ping-Pong** | `84.5 tok/s` (`beat 23.7 ms`) | **`99.53 tok/s`** (`beat 20.09 ms`) | **`+17.8%`** | `75.63 / 80.06%` -> **`81.88 / 84.71%`** |
+| **PP=2 + MTP `c=1`** | `31.65 tok/s` (`draft 5.05 / verify 49.09 ms`) | **`35.03 tok/s`** (`draft 4.93 / verify 43.68 ms`) | **`+10.7%`** | `64.62 / 66.26%` -> **`72.19 / 71.46%`** |
+| **PP=2 + MTP `c=2` Spec-Ping-Pong** | `51.1 tok/s` (`beat 34.1 ms`) | **`56.61 tok/s`** (`beat 29.72 ms`) | **`+10.8%`** | `68.41 / 70.83%` -> **`74.85 / 74.97%`** |
+| **Base `sessions=1`, `snapshot=0`, `pp=2048 / 4096`** | PASS (`31.19 / 30.25 tok/s`) | **PASS** (`29.82 / 30.52 tok/s` net, TTFT `5.63 / 7.35 s`) | `0 OOM`, `0 TDR`, `0 [PP-Prof]` | auto `micro_chunk=0` |
+
+- On the independent held-out Probe B 4-prompt set (not in calibration), the fused table raised `c=1` total hit rate from `58.5%` to `69.9%` and steady decode from `24.28` to `29.62 tok/s` (`+22.0%`) in the Phase 2 probe; the final built-in table measured `28.58 tok/s` and `~69%` hit on the same prompt set without a profile env.
+- MTP `c=1` acceptance stayed `75.0%` (`54/72` windows, `1.75` emitted tokens/window); `c=2` averaged `1.68` emitted tokens/beat (`68.2%` accepted/window) with `verify` stage wall `23.15/24.07 ms` (steady spec-pingpong windows do not emit per-window `MtpWindow` logs; a startup window measured `draft 4.17 ms`).
+- Qwen4-35B-A3B PP=2 regression: startup `47.6 s`, auto split `[20,20]`, all `5,120` experts/stage GPU-resident (`HostArena 0 experts`, `100%` hit), `c=1/c=2` steady log decode `79.4/155.6 tok/s`, HTTP 200, `0` warnings/errors.
 
 ### Multi-Stage Stress Bench (`tools/bench/multigpu_stress_bench.py`)
 
