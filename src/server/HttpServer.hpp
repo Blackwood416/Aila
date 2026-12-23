@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -71,6 +73,14 @@ struct ServerOptions {
     }
     bool IsPdMode() const noexcept {
         return !pdPrefillDeviceSelectors.empty() && !pdDecodeDeviceSelectors.empty();
+    }
+    bool IsPipelineMode() const noexcept {
+        if (const auto it = env.find("AILA_PP_DEVICES");
+            it != env.end() && it->second.find(',') != std::string::npos) {
+            return true;
+        }
+        const char* value = std::getenv("AILA_PP_DEVICES");
+        return value != nullptr && std::strchr(value, ',') != nullptr;
     }
     size_t WorkerCount() const noexcept {
         if (IsPdMode()) return pdPrefillDeviceSelectors.size() + pdDecodeDeviceSelectors.size();

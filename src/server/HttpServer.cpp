@@ -5363,6 +5363,37 @@ int RunHttpServer(const ServerOptions& options,
                                             "/" + std::to_string(prewarmCount) + ": " + preErr.what());
                                     }
                                 }
+                            } else if (options.IsPipelineMode() && options.reuseSessions) {
+                                const int defaultPrewarm = std::min<int>(4, static_cast<int>(pw.sessionCapacity));
+                                const int prewarmSessions = std::max(0, aila::env::read_int_raw(
+                                    "AILA_PP_PREWARM_SESSIONS", defaultPrewarm));
+                                size_t prewarmCount = 0;
+                                if (pw.sessionCapacity > 0) {
+                                    prewarmCount = std::min<size_t>(
+                                        static_cast<size_t>(prewarmSessions), pw.sessionCapacity);
+                                }
+                                if (prewarmCount > 0) {
+                                    const auto preT0 = Clock::now();
+                                    size_t created = 0;
+                                    try {
+                                        for (size_t si = 0; si < prewarmCount; ++si) {
+                                            auto preSess = wModel->CreateSession(30s);
+                                            Service::CachedSession idle{};
+                                            idle.session = std::move(preSess);
+                                            loadedWorkers[wi].cachedSessions.push_back(std::move(idle));
+                                            ++created;
+                                        }
+                                        const auto preMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            Clock::now() - preT0).count();
+                                        DefaultServerLog().Info(pw.logSource,
+                                            "[PP] Pre-created " + std::to_string(created) +
+                                            " idle session(s) in " + std::to_string(preMs) + " ms");
+                                    } catch (const std::exception& preErr) {
+                                        DefaultServerLog().Warn(pw.logSource,
+                                            "[PP] Pre-create idle session stopped after " + std::to_string(created) +
+                                            "/" + std::to_string(prewarmCount) + ": " + preErr.what());
+                                    }
+                                }
                             }
                             loadedWorkers[wi].model = std::move(wModel);
                         } catch (...) {

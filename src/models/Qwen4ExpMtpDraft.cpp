@@ -13,6 +13,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <memoryapi.h>
@@ -48,6 +51,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
         bool lm_head_nf4 = false;
         bool lm_head_q8 = false;
         bool with_argmax = false;
+        bool partial_slots = false;
         ze_command_list_handle_t cl = nullptr;
         aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
     };
@@ -70,6 +74,11 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     std::array<aurex::detail::KvStreamWriteDesc*, 3> h_kv_segs_kv{};
     int32_t* d_router_ids = nullptr;
     float* d_router_weights = nullptr;
+    // Partial-slot hybrid path host buffers (only allocated when num_slots_ < num_experts_).
+    bf16* h_x = nullptr;
+    int32_t* h_router_ids = nullptr;
+    float* h_cpu_out = nullptr;
+    int32_t* h_cpu_rank_to_row = nullptr;
     aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;
     aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
     float* d_sdpa_partials = nullptr;
@@ -117,6 +126,10 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
             for (auto& p : h_kv_segs_kv) free_m(p);
             free_m(d_router_ids);
             free_m(d_router_weights);
+            free_m(h_x);
+            free_m(h_router_ids);
+            free_m(h_cpu_out);
+            free_m(h_cpu_rank_to_row);
             free_m(d_kv_segs);
             free_m(h_kv_segs);
             free_m(d_sdpa_partials);
@@ -470,23 +483,30 @@ void Qwen4ExpMtpDraft::InitExpertCache() {
         slot_pool_[size_t(s)].last_used = ++tick_;
     }
 
-    if (num_slots_ == num_experts_) {
+    if (num_slots_ > 0 && num_slots_ <= num_experts_) {
         static_assert(sizeof(aurex::MoeNf4NestedSlotDesc) == sizeof(ops::MoeExpertSlotDev),
                       "MoeNf4NestedSlotDesc layout mismatch");
-        std::vector<aurex::MoeNf4NestedSlotDesc> h_descs(static_cast<size_t>(num_experts_));
-        std::vector<int32_t> h_map(static_cast<size_t>(num_experts_));
-        for (int e = 0; e < num_experts_; ++e) {
+        // Full-resident path: slot s holds expert s and map[e] == e.
+        // Partial-slot path: slots hold the initial experts 0..num_slots_-1;
+        // map[e] is the resident slot or -1 for a CPU-cold expert.
+        h_draft_slots_.assign(static_cast<size_t>(num_slots_), {});
+        h_draft_slot_map_.assign(static_cast<size_t>(num_experts_), -1);
+        for (int s = 0; s < num_slots_; ++s) {
+            const int e = slot_pool_[size_t(s)].expert;
             ops::MoeExpertSlotDev dev{};
-            BuildSlotDev(e, e, dev);
-            std::memcpy(&h_descs[size_t(e)], &dev, sizeof(dev));
-            h_map[size_t(e)] = e;
+            BuildSlotDev(s, e, dev);
+            std::memcpy(&h_draft_slots_[size_t(s)], &dev, sizeof(dev));
+            if (e >= 0 && e < num_experts_) h_draft_slot_map_[size_t(e)] = s;
         }
         d_draft_slots_ = static_cast<aurex::MoeNf4NestedSlotDesc*>(
-            ctx_.alloc_device(h_descs.size() * sizeof(aurex::MoeNf4NestedSlotDesc)));
+            ctx_.alloc_device(h_draft_slots_.size() * sizeof(aurex::MoeNf4NestedSlotDesc)));
         d_draft_slot_map_ = static_cast<int32_t*>(
-            ctx_.alloc_device(h_map.size() * sizeof(int32_t)));
-        ctx_.memcpy_h2d(d_draft_slots_, h_descs.data(), h_descs.size() * sizeof(aurex::MoeNf4NestedSlotDesc));
-        ctx_.memcpy_h2d(d_draft_slot_map_, h_map.data(), h_map.size() * sizeof(int32_t));
+            ctx_.alloc_device(h_draft_slot_map_.size() * sizeof(int32_t)));
+        ctx_.memcpy_h2d(d_draft_slots_, h_draft_slots_.data(),
+                        h_draft_slots_.size() * sizeof(aurex::MoeNf4NestedSlotDesc));
+        ctx_.memcpy_h2d(d_draft_slot_map_, h_draft_slot_map_.data(),
+                        h_draft_slot_map_.size() * sizeof(int32_t));
+        draft_slot_map_dirty_ = false;
     }
 }
 
@@ -496,15 +516,101 @@ void Qwen4ExpMtpDraft::CompletePendingDraftSwaps() {
         pendingSwapEvent_.wait_and_throw();
         pendingSwapEvent_ = sycl::event{};
     }
+    bool mirrors_changed = false;
     for (int i = 0; i < pendingSwapCount_; ++i) {
         const int s = pendingSwapSlots_[size_t(i)];
         const int e = pendingSwapExperts_[size_t(i)];
         if (s >= 0 && s < num_slots_ && e >= 0 && e < num_experts_) {
+            if (!h_draft_slot_map_.empty() &&
+                h_draft_slots_.size() == static_cast<size_t>(num_slots_)) {
+                // The victim mapping is still the pre-swap expert in the host
+                // mirror; clear it, publish the new owner, and refresh the
+                // descriptor (slot base + new expert nested scale pointer).
+                for (int old = 0; old < num_experts_; ++old) {
+                    if (h_draft_slot_map_[size_t(old)] == s) {
+                        h_draft_slot_map_[size_t(old)] = -1;
+                        break;
+                    }
+                }
+                h_draft_slot_map_[size_t(e)] = s;
+                ops::MoeExpertSlotDev dev{};
+                BuildSlotDev(s, e, dev);
+                std::memcpy(&h_draft_slots_[size_t(s)], &dev, sizeof(dev));
+                mirrors_changed = true;
+            }
             slot_pool_[size_t(s)].expert = e;
             slot_pool_[size_t(s)].last_used = ++tick_;
         }
     }
     pendingSwapCount_ = 0;
+    if (mirrors_changed) draft_slot_map_dirty_ = true;
+    if (draft_slot_map_dirty_ && l0_cache_ && d_draft_slots_ && d_draft_slot_map_) {
+        // Publish the tiny descriptor/map delta before the next draft_cl is
+        // submitted; blocking h2d guarantees visibility and never races an
+        // in-flight draft command list (the previous step synced ev_done).
+        ctx_.memcpy_h2d(d_draft_slots_, h_draft_slots_.data(),
+                        h_draft_slots_.size() * sizeof(aurex::MoeNf4NestedSlotDesc));
+        ctx_.memcpy_h2d(d_draft_slot_map_, h_draft_slot_map_.data(),
+                        h_draft_slot_map_.size() * sizeof(int32_t));
+        draft_slot_map_dirty_ = false;
+    }
+}
+
+void Qwen4ExpMtpDraft::ScheduleDraftSwaps(
+    const std::vector<bool>& used_slot,
+    const std::array<bool, kMaxMtpExperts>& resident_expert_in) {
+    if (!(target_.cold_epoch_enabled_ && copy_q_ && slot_staging_host_ &&
+          num_experts_ > num_slots_)) {
+        return;
+    }
+    ++draftStepCount_;
+    const bool should_swap = (draftStepCount_ <= 32u) ? ((draftStepCount_ & 1u) == 0u)
+                                                      : ((draftStepCount_ & 3u) == 0u);
+    if (!should_swap) return;
+    auto resident_expert = resident_expert_in;
+    int planned = 0;
+    std::vector<bool> victim_taken = used_slot;
+    for (int sw = 0; sw < kMaxDraftPendingSwaps; ++sw) {
+        int best_cold = -1;
+        float best_cold_score = 0.0f;
+        for (int e = 0; e < num_experts_; ++e) {
+            if (resident_expert[size_t(e)]) continue;
+            if (routeScore_[size_t(e)] > best_cold_score) {
+                best_cold_score = routeScore_[size_t(e)];
+                best_cold = e;
+            }
+        }
+        if (best_cold < 0 || best_cold_score < 1.5f) break;
+        int victim = -1;
+        float worst_hot_score = 1e30f;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (int s = 0; s < num_slots_; ++s) {
+            if (victim_taken[size_t(s)]) continue;
+            const int he = slot_pool_[size_t(s)].expert;
+            const float hs = (he >= 0 && he < num_experts_) ? routeScore_[size_t(he)] : -1.0f;
+            if (hs < worst_hot_score ||
+                (hs == worst_hot_score && slot_pool_[size_t(s)].last_used < oldest_tick)) {
+                worst_hot_score = hs;
+                oldest_tick = slot_pool_[size_t(s)].last_used;
+                victim = s;
+            }
+        }
+        if (victim < 0 || best_cold_score <= worst_hot_score * 1.15f + 0.5f) break;
+        victim_taken[size_t(victim)] = true;
+        resident_expert[size_t(best_cold)] = true;
+        slot_pool_[size_t(victim)].expert = -1;
+        uint8_t* staged = slot_staging_host_ + size_t(planned) * layout_.slot_bytes;
+        StageExpert(staged, best_cold);
+        pendingSwapEvent_ = copy_q_->memcpy(
+            slot_pool_dev_ + size_t(victim) * layout_.slot_bytes, staged, layout_.slot_bytes);
+        pendingSwapSlots_[size_t(planned)] = victim;
+        pendingSwapExperts_[size_t(planned)] = best_cold;
+        ++planned;
+    }
+    pendingSwapCount_ = planned;
+    if ((draftStepCount_ & 15u) == 0u) {
+        for (int e = 0; e < num_experts_; ++e) routeScore_[size_t(e)] *= 0.85f;
+    }
 }
 
 void Qwen4ExpMtpDraft::ReleaseExpertCache() noexcept {
@@ -514,6 +620,9 @@ void Qwen4ExpMtpDraft::ReleaseExpertCache() noexcept {
     pendingSwapCount_ = 0;
     pendingSwapEvent_ = sycl::event{};
     for (auto& s : slot_pool_) s = SlotEntry{};
+    h_draft_slots_.clear();
+    h_draft_slot_map_.clear();
+    draft_slot_map_dirty_ = false;
     if (d_draft_slots_) {
         try { ctx_.free_device(d_draft_slots_); } catch (...) {}
         d_draft_slots_ = nullptr;
@@ -1054,7 +1163,6 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
     layer_.shared_down_proj.ForwardDecodeRows(ctx_, scratch, b.shared_inter_buf, b.shared_out_buf, 1);
     route.wait_and_throw();
     CompletePendingDraftSwaps();
-    bool plan_draft_swap = false;
     std::vector<bool> used_slot(static_cast<size_t>(num_slots_), false);
     std::array<bool, kMaxMtpExperts> resident_expert{};
     if (use_cpu_cold) {
@@ -1124,8 +1232,6 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
             }
             gpu_live = true;
         }
-        plan_draft_swap = target_.cold_epoch_enabled_ && copy_q_ && slot_staging_host_ &&
-                          num_experts_ > num_slots_;
         if (cpu_count > 0) {
             if (onBeforeCpuCold) {
                 onBeforeCpuCold(onBeforeCpuColdCtx);
@@ -1181,56 +1287,7 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
     // Async hot-expert promotion on copy_q_ for slots NOT read by this step.
     // Executed after ForwardLmHead is enqueued so host StageExpert overlaps GPU tail work,
     // and the async copy_q_ H2D overlaps the upcoming 40-layer target verify window.
-    if (plan_draft_swap) {
-        ++draftStepCount_;
-        const bool should_swap = (draftStepCount_ <= 32u) ? ((draftStepCount_ & 1u) == 0u)
-                                                          : ((draftStepCount_ & 3u) == 0u);
-        if (should_swap) {
-            int planned = 0;
-            std::vector<bool> victim_taken = used_slot;
-            for (int sw = 0; sw < kMaxDraftPendingSwaps; ++sw) {
-                int best_cold = -1;
-                float best_cold_score = 0.0f;
-                for (int e = 0; e < num_experts_; ++e) {
-                    if (resident_expert[size_t(e)]) continue;
-                    if (routeScore_[size_t(e)] > best_cold_score) {
-                        best_cold_score = routeScore_[size_t(e)];
-                        best_cold = e;
-                    }
-                }
-                if (best_cold < 0 || best_cold_score < 1.5f) break;
-                int victim = -1;
-                float worst_hot_score = 1e30f;
-                uint64_t oldest_tick = UINT64_MAX;
-                for (int s = 0; s < num_slots_; ++s) {
-                    if (victim_taken[size_t(s)]) continue;
-                    const int he = slot_pool_[size_t(s)].expert;
-                    const float hs = (he >= 0 && he < num_experts_) ? routeScore_[size_t(he)] : -1.0f;
-                    if (hs < worst_hot_score ||
-                        (hs == worst_hot_score && slot_pool_[size_t(s)].last_used < oldest_tick)) {
-                        worst_hot_score = hs;
-                        oldest_tick = slot_pool_[size_t(s)].last_used;
-                        victim = s;
-                    }
-                }
-                if (victim < 0 || best_cold_score <= worst_hot_score * 1.15f + 0.5f) break;
-                victim_taken[size_t(victim)] = true;
-                resident_expert[size_t(best_cold)] = true;
-                slot_pool_[size_t(victim)].expert = -1;
-                uint8_t* staged = slot_staging_host_ + size_t(planned) * layout_.slot_bytes;
-                StageExpert(staged, best_cold);
-                pendingSwapEvent_ = copy_q_->memcpy(
-                    slot_pool_dev_ + size_t(victim) * layout_.slot_bytes, staged, layout_.slot_bytes);
-                pendingSwapSlots_[size_t(planned)] = victim;
-                pendingSwapExperts_[size_t(planned)] = best_cold;
-                ++planned;
-            }
-            pendingSwapCount_ = planned;
-            if ((draftStepCount_ & 15u) == 0u) {
-                for (int e = 0; e < num_experts_; ++e) routeScore_[size_t(e)] *= 0.85f;
-            }
-        }
-    }
+    ScheduleDraftSwaps(used_slot, resident_expert);
 }
 
 void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
@@ -1638,11 +1695,17 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     int* greedyOutToken, float* greedyOutMargin,
     bool syclQueueIdle, int asyncKvSlot) {
     static const bool s_l0_draft = aila::env::read_flag("AILA_Q4E_MTP_L0_DRAFT", true);
+    const bool partial_slots = (num_slots_ < num_experts_);
     // Keep legacy SYCL overlapped kvOnly (asyncKvSlot < 0) on ctx_.queue(); use native L0 for
-    // full draft steps and async L0 kvOnly tail slots (0..2).
+    // full draft steps and async L0 kvOnly tail slots (0..2). Partial-slot full steps need the
+    // target executor's CPU cold path and host x mirror; kvOnly never touches MoE.
     if ((kvOnly && (asyncKvSlot < 0 || asyncKvSlot >= 3)) ||
         (!kvOnly && asyncKvSlot >= 0) ||
-        !s_l0_draft || !d_draft_slots_ || !d_draft_slot_map_ || num_slots_ != num_experts_) {
+        !s_l0_draft || !d_draft_slots_ || !d_draft_slot_map_ ||
+        num_slots_ <= 0 || num_slots_ > num_experts_ ||
+        (!kvOnly && partial_slots &&
+         (!target_.expert_executor_.cpu_overlap_enabled() ||
+          target_.expert_executor_.x_host_ptr() == nullptr))) {
         return false;
     }
     const bool dims_ok =
@@ -1719,6 +1782,14 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         l0_cache_->d_argmax_scratch = static_cast<int32_t*>(alloc_d(320 * sizeof(int32_t)));
         l0_cache_->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_d(sizeof(aurex::ArgmaxMarginResult)));
         l0_cache_->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_h(sizeof(aurex::ArgmaxMarginResult)));
+        if (partial_slots) {
+            l0_cache_->h_x = static_cast<bf16*>(alloc_h(static_cast<size_t>(hidden_) * sizeof(bf16)));
+            l0_cache_->h_router_ids = static_cast<int32_t*>(alloc_h(static_cast<size_t>(top_k_) * sizeof(int32_t)));
+            l0_cache_->h_cpu_out = static_cast<float*>(alloc_h(
+                static_cast<size_t>(top_k_) * static_cast<size_t>(hidden_) * sizeof(float)));
+            l0_cache_->h_cpu_rank_to_row = static_cast<int32_t*>(
+                alloc_h(static_cast<size_t>(top_k_) * sizeof(int32_t)));
+        }
     }
 
     auto& dc = *l0_cache_;
@@ -1774,7 +1845,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             e.sparse_phase == sparse_phase && e.kv_stream == kv_stream &&
             e.kv_int8 == kv_int8 && e.tail_only == tail_only &&
             e.lm_head_nf4 == target_.lmHeadNf4Enabled_ && e.lm_head_q8 == target_.lmHeadQ8Enabled_ &&
-            e.with_argmax == with_argmax) {
+            e.with_argmax == with_argmax && e.partial_slots == partial_slots) {
             found = &e;
             break;
         }
@@ -1840,6 +1911,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         entry.lm_head_nf4 = target_.lmHeadNf4Enabled_;
         entry.lm_head_q8 = target_.lmHeadQ8Enabled_;
         entry.with_argmax = with_argmax;
+        entry.partial_slots = partial_slots;
 
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
         draft_l0_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &entry.cl), "draft cl create");
@@ -1992,7 +2064,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                 b.x.data_as<bf16>(),
                 b.router_scores.data_as<bf16>(),
                 b.shared_gate_buf.data_as<bf16>(),
-                nullptr, hidden_, num_experts_, 1);
+                partial_slots ? dc.h_x : nullptr, hidden_, num_experts_, 1);
             draft_l0_barrier(cl);
 
             if (num_experts_ == 512) {
@@ -2005,6 +2077,13 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                     dc.d_router_ids, dc.d_router_weights, 1, top_k_, true);
             }
             draft_l0_barrier(cl);
+            if (partial_slots) {
+                draft_l0_check(zeCommandListAppendMemoryCopy(
+                                   cl, dc.h_router_ids, dc.d_router_ids,
+                                   static_cast<size_t>(top_k_) * sizeof(int32_t), nullptr, 0, nullptr),
+                               "draft copy router ids");
+                draft_l0_barrier(cl, dc.events->event(5));
+            }
 
             draft_append_bnb4_gate_up_swiglu_l0(
                 actx, cl, layer_.shared_gate_up_proj, b.x.data(), b.shared_inter_buf.data(), shared_inter_);
@@ -2022,10 +2101,20 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                 1, top_k_, intermediate_, hidden_);
             draft_l0_barrier(cl);
 
-            aurex::detail::append_moe_ordered_accumulate_bf16_l0(
-                actx, cl, draftDown_.data_as<float>(), nullptr, nullptr,
-                dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
-                b.y.data_as<bf16>(), top_k_, hidden_);
+            if (partial_slots) {
+                ze_event_handle_t ev_cpu_done = dc.events->event(6);
+                draft_l0_check(zeCommandListAppendWaitOnEvents(cl, 1, &ev_cpu_done),
+                               "draft wait ev_cpu_done");
+                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                    actx, cl, draftDown_.data_as<float>(), dc.h_cpu_out, dc.h_cpu_rank_to_row,
+                    dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
+                    b.y.data_as<bf16>(), top_k_, hidden_);
+            } else {
+                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                    actx, cl, draftDown_.data_as<float>(), nullptr, nullptr,
+                    dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
+                    b.y.data_as<bf16>(), top_k_, hidden_);
+            }
             draft_l0_barrier(cl);
 
             // 5. Final Mixer HC + LM Head (NF4 or Q8).
@@ -2097,6 +2186,121 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         dst.segment_tokens = segs.segment_tokens;
         dst.last_segment_tokens = segs.last_segment_tokens;
         dst.num_segments = segs.num_segments;
+    }
+
+    if (!kvOnly && partial_slots) {
+        CompletePendingDraftSwaps();
+        dc.events->reset(5);  // ev_route
+        dc.events->reset(6);  // ev_cpu_done
+        dc.events->reset(0);  // ev_done
+        draft_l0_check(
+            zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &found->cl, nullptr),
+            "exec draft_cl (partial)");
+        struct PartialL0Guard {
+            ze_event_handle_t ev_cpu_done = nullptr;
+            ze_event_handle_t ev_done = nullptr;
+            bool cpu_signal_pending = false;
+            bool done_sync_pending = false;
+            void release_gpu() noexcept {
+                if (cpu_signal_pending && ev_cpu_done) {
+                    (void)zeEventHostSignal(ev_cpu_done);
+                    cpu_signal_pending = false;
+                }
+                if (done_sync_pending && ev_done) {
+                    (void)zeEventHostSynchronize(ev_done, 5000000000ULL);
+                    done_sync_pending = false;
+                }
+            }
+            ~PartialL0Guard() noexcept { release_gpu(); }
+        } guard{dc.events->event(6), dc.events->event(0)};
+        guard.cpu_signal_pending = true;
+        guard.done_sync_pending = true;
+
+        if (onBeforeCpuCold) {
+            onBeforeCpuCold(onBeforeCpuColdCtx);
+            onBeforeCpuCold = nullptr;
+        }
+        draft_l0_check(zeEventHostSynchronize(dc.events->event(5), UINT64_MAX),
+                       "sync draft ev_route");
+
+        std::vector<bool> used_slot(static_cast<size_t>(num_slots_), false);
+        std::array<bool, kMaxMtpExperts> resident_expert{};
+        for (int s = 0; s < num_slots_; ++s) {
+            const int re = slot_pool_[size_t(s)].expert;
+            if (re >= 0 && re < num_experts_) resident_expert[size_t(re)] = true;
+        }
+        std::array<ops::MoeExpertSlotHost, kMaxMtpExpertsPerStep> cpu_sources{};
+        std::array<int, kMaxMtpExpertsPerStep> cpu_ids{}, cpu_ranks{};
+        int cpu_count = 0;
+        std::fill_n(dc.h_cpu_rank_to_row, top_k_, -1);
+        for (int r = 0; r < top_k_; ++r) {
+            const int e = dc.h_router_ids[r];
+            Require(e >= 0 && e < num_experts_, "MTP draft routed expert id out of range");
+            if (target_.cold_epoch_enabled_) routeScore_[size_t(e)] += 1.0f;
+            const int hit_slot = h_draft_slot_map_[size_t(e)];
+            if (hit_slot >= 0 && hit_slot < num_slots_ &&
+                slot_pool_[size_t(hit_slot)].expert == e) {
+                slot_pool_[size_t(hit_slot)].last_used = ++tick_;
+                used_slot[size_t(hit_slot)] = true;
+            } else {
+                Require(cpu_count < kMaxMtpExpertsPerStep, "MTP draft CPU cold count overflow");
+                cpu_sources[size_t(cpu_count)] = host_slots_[size_t(e)];
+                cpu_ids[size_t(cpu_count)] = e;
+                cpu_ranks[size_t(cpu_count)] = r;
+                ++cpu_count;
+            }
+        }
+        if (cpu_count > 0) {
+            target_.expert_executor_.MarkComputeQueueSyncedAfterRoute();
+            std::memcpy(target_.expert_executor_.x_host_ptr(), dc.h_x,
+                        static_cast<size_t>(hidden_) * sizeof(bf16));
+            try {
+                const auto* cpu_rows = target_.expert_executor_.ExecuteDraftCold(
+                    cpu_sources.data(), cpu_ids.data(), cpu_ranks.data(), cpu_count);
+                Require(cpu_rows && cpu_rows->values && cpu_rows->rows == cpu_count,
+                        "MTP draft CPU cold result mismatch");
+                std::memcpy(dc.h_cpu_out, cpu_rows->values,
+                            static_cast<size_t>(cpu_count) * static_cast<size_t>(hidden_) * sizeof(float));
+                for (int r = 0; r < top_k_; ++r) {
+                    const int local = cpu_rows->rank_to_row[static_cast<size_t>(r)];
+                    if (local >= 0 && local < cpu_count) dc.h_cpu_rank_to_row[r] = local;
+                }
+            } catch (...) {
+                guard.release_gpu();
+                try { target_.expert_executor_.AbortResidentCold(); } catch (...) {}
+                throw;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
+        draft_l0_check(zeEventHostSignal(dc.events->event(6)), "signal draft ev_cpu_done");
+        guard.cpu_signal_pending = false;
+        draft_l0_check(zeEventHostSynchronize(dc.events->event(0), UINT64_MAX),
+                       "sync draft_cl (partial)");
+        guard.done_sync_pending = false;
+        dc.last_async_ev = -1;
+        if (with_argmax) {
+            const auto& res = dc.h_argmax_out[0];
+            if (res.nonfinite) {
+                *greedyOutToken = -1;
+            } else {
+                *greedyOutToken = static_cast<int>(res.index);
+                if (greedyOutMargin != nullptr) {
+                    const float m = res.top1 - res.top2;
+                    *greedyOutMargin = std::isfinite(m) ? std::max(0.0f, m) : 0.0f;
+                }
+            }
+        }
+        if ((position + 1) % 4 == 0) {
+            cache.num_compressed_blocks = (position + 1) / 4;
+        }
+        ++target_.lmHeadQ8ForwardCount_;
+        target_.lmHeadQ8RowCount_ += 1;
+        ScheduleDraftSwaps(used_slot, resident_expert);
+        dc.last_step_was_l0 = true;
+        return true;
     }
 
     dc.events->reset(sig_ev_idx);
