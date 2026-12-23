@@ -220,11 +220,77 @@ void test_lazy_loading_real_qwen4exp_if_present(TestResults& results) {
 
 } // namespace
 
+void test_mlx_affine_synthetic(TestResults& results) {
+    fs::path temp_dir = fs::temp_directory_path() / "aila_safetensors_mlx_test";
+    fs::remove_all(temp_dir);
+    fs::create_directories(temp_dir);
+
+    // 4-bit MLX affine: N=4, K=128, group_size=64 -> weight U32 [4,16] (256B), scales/biases BF16 [4,2] (16B each)
+    size_t offset = 0;
+    size_t w_start = offset; offset += 4 * 16 * 4; size_t w_end = offset;
+    size_t s_start = offset; offset += 4 * 2 * 2;  size_t s_end = offset;
+    size_t b_start = offset; offset += 4 * 2 * 2;  size_t b_end = offset;
+
+    std::string header = "{"
+        "\"model.layers.0.mlp.down_proj.weight\":{\"dtype\":\"U32\",\"shape\":[4,16],\"data_offsets\":[" + std::to_string(w_start) + "," + std::to_string(w_end) + "]},"
+        "\"model.layers.0.mlp.down_proj.scales\":{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[" + std::to_string(s_start) + "," + std::to_string(s_end) + "]},"
+        "\"model.layers.0.mlp.down_proj.biases\":{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[" + std::to_string(b_start) + "," + std::to_string(b_end) + "]}"
+    "}";
+    size_t unpadded_len = header.size();
+    size_t padded_len = ((unpadded_len + 7) / 8) * 8;
+    header.append(padded_len - unpadded_len, ' ');
+
+    uint64_t header_len = header.size();
+    std::vector<uint8_t> payload(offset, 0);
+    auto* w_u32 = reinterpret_cast<uint32_t*>(payload.data() + w_start);
+    for (int i = 0; i < 4 * 16; ++i) {
+        w_u32[i] = 0x76543210u ^ static_cast<uint32_t>(i);
+    }
+
+    fs::path safetensors_path = temp_dir / "model.safetensors";
+    {
+        std::ofstream out(safetensors_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&header_len), 8);
+        out.write(header.data(), header.size());
+        out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+    }
+
+    try {
+        Context ctx;
+        {
+            ModelWeights weights = LoadModelWeightsLazy(temp_dir.string(), &ctx);
+            AILA_EXPECT_EQ_SIZE(results, weights.host_size(), 3);
+            AILA_EXPECT_TRUE(results, weights.has_host("model.layers.0.mlp.down_proj.weight"));
+            AILA_EXPECT_TRUE(results, weights.host_view("model.layers.0.mlp.down_proj.weight").dtype == DT_U32);
+
+            MlxAffineWeightRef ref;
+            std::string err;
+            bool ok = LoadMlxAffineWeightRef(
+                ctx, weights, "model.layers.0.mlp.down_proj.weight", ref,
+                /*default_bits=*/4, /*default_group_size=*/64, &err);
+            AILA_EXPECT_TRUE(results, ok);
+            AILA_EXPECT_TRUE(results, ref.valid());
+            AILA_EXPECT_EQ_SIZE(results, ref.bits, 4);
+            AILA_EXPECT_EQ_SIZE(results, ref.group_size, 64);
+            AILA_EXPECT_EQ_SIZE(results, ref.out_features, 4);
+            AILA_EXPECT_EQ_SIZE(results, ref.in_features, 128);
+            AILA_EXPECT_TRUE(results, ref.packed_weight->dtype() == aila::DType::u32);
+            AILA_EXPECT_TRUE(results, ref.scales->dtype() == aila::DType::bf16);
+            AILA_EXPECT_TRUE(results, ref.biases->dtype() == aila::DType::bf16);
+        }
+    } catch (const std::exception& e) {
+        std::cout << "[SafeTensorsTests] Note: MLX GPU upload test skipped: " << e.what() << "\n";
+    }
+
+    fs::remove_all(temp_dir);
+}
+
 int main() {
     TestResults results;
     erase_with_prefix_removes_only_matching_weights(results);
     erase_with_prefix_ignores_empty_prefix(results);
     test_lazy_loading_synthetic(results);
+    test_mlx_affine_synthetic(results);
     test_lazy_loading_real_qwen4exp_if_present(results);
 
     std::cout << "AilaSafeTensorsTests: " << results.passed

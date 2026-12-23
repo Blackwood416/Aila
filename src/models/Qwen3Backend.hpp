@@ -136,6 +136,7 @@ private:
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_scores(Context& ctx, int seq_len);
     void ensure_incr_prefill_scores(Context& ctx, int seq_len, int total_len);
+    void EmbedTokens(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
 
     Qwen3Config cfg_{};
     int hidden_size_ = 0;
@@ -146,6 +147,7 @@ private:
     int kv_dim_ = 0;
     int fused_qkv_dim_ = 0;  // q_dim_ + 2 * kv_dim_
     bool is_nf4_ = false;
+    bool is_mlx_ = false;
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
@@ -158,8 +160,9 @@ private:
     ProjectionScratch linear_scratch_;
 
     Tensor* embed_weight_ = nullptr;
+    MlxAffineLinear embed_mlx_;
     Tensor* final_norm_weight_ = nullptr;
-    Linear lm_head_;
+    Projection lm_head_;
 
     struct Buffers {
         Tensor hidden, normed, qkv;

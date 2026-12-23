@@ -474,13 +474,31 @@ struct QuantizationConfig {
     std::string bnb_4bit_compute_dtype;
     std::string bnb_4bit_quant_storage;
     bool bnb_4bit_use_double_quant = false;
+    int bits = 0;
+    int group_size = 0;
+    std::string mode;
 
     bool enabled() const {
-        return !quant_method.empty() || load_in_4bit || load_in_8bit;
+        return !quant_method.empty() || load_in_4bit || load_in_8bit || bits > 0;
     }
 
     bool is_bitsandbytes_4bit() const {
         return quant_method == "bitsandbytes" && load_in_4bit;
+    }
+
+    bool is_mlx_affine() const {
+        return quant_method == "mlx_affine" &&
+               mode == "affine" &&
+               (bits == 4 || bits == 8) &&
+               group_size > 0;
+    }
+
+    bool is_mlx_4bit() const {
+        return is_mlx_affine() && bits == 4;
+    }
+
+    bool is_mlx_8bit() const {
+        return is_mlx_affine() && bits == 8;
     }
 };
 
@@ -536,6 +554,7 @@ struct ModelSpec {
     bool has_audio() const { return audio.d_model > 0; }
     bool is_quantized() const { return quantization.enabled(); }
     bool is_bitsandbytes_4bit() const { return quantization.is_bitsandbytes_4bit(); }
+    bool is_mlx_affine() const { return quantization.is_mlx_affine(); }
 };
 
 enum class EngineErrorCode {

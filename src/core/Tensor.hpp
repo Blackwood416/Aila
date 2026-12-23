@@ -19,6 +19,7 @@ enum class DType : uint8_t {
     f8_e4m3,
     f8_e5m2,
     s32,
+    u32,
     f64
 };
 }
@@ -136,7 +137,8 @@ public:
             case aila::DType::u8:
             case aila::DType::f8_e4m3:
             case aila::DType::f8_e5m2: return 1;
-            case aila::DType::s32: return 4;
+            case aila::DType::s32:
+            case aila::DType::u32: return 4;
             case aila::DType::f64: return 8;
             default: return 0;
         }

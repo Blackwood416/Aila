@@ -66,6 +66,7 @@ inline aurex::DType to_aurex_dtype(aila::DType dt) {
         case aila::DType::s8: return aurex::DType::I8;
         case aila::DType::u8: return aurex::DType::U8;
         case aila::DType::s32: return aurex::DType::I32;
+        case aila::DType::u32: return aurex::DType::U32;
         default:
             throw std::invalid_argument(
                 "aila::aurex_bridge: unsupported aila::DType: " +

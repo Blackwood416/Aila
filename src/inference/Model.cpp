@@ -2433,14 +2433,17 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::InvalidArgument, error);
     }
     const auto& spec = loaded->spec;
-    if (spec.family != family || (denseWeights ? spec.is_quantized() :
-        (!spec.is_bitsandbytes_4bit() || spec.quantization.bnb_4bit_quant_type != "nf4"))) {
+    const bool supportedQuant =
+        (spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
+        ((family == ModelFamily::Qwen3Dense || family == ModelFamily::Qwen35Hybrid) &&
+         spec.is_mlx_affine());
+    if (spec.family != family || (denseWeights ? spec.is_quantized() : !supportedQuant)) {
         throw Error(ErrorCode::UnsupportedModel,
                     denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
                                            : "This shared-model loader requires unquantized Qwen3 BF16")
-                    : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4"
+                    : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
                     : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4"
-                           : "This shared-model loader requires Qwen3 NF4");
+                           : "This shared-model loader requires Qwen3 NF4 or MLX affine");
     }
     aila::memory::SessionMemoryReservation reservation;
     try {

@@ -353,7 +353,7 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         if (error_message) *error_message = "Qwen3Backend: invalid model family";
         return false;
     }
-    if (spec.is_quantized() && !spec.is_bitsandbytes_4bit()) {
+    if (spec.is_quantized() && !spec.is_bitsandbytes_4bit() && !spec.is_mlx_affine()) {
         if (error_message) *error_message = "Qwen3Backend: unsupported quantization format";
         return false;
     }
@@ -376,7 +376,8 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     layers_.clear();
     fused_weights_.clear();
     linear_scratch_ = ProjectionScratch();
-    lm_head_ = Linear();
+    lm_head_ = Projection();
+    embed_mlx_ = MlxAffineLinear();
     decodeBatchLogitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
@@ -386,6 +387,7 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     embed_weight_ = nullptr;
     final_norm_weight_ = nullptr;
     is_nf4_ = spec.is_bitsandbytes_4bit();
+    is_mlx_ = spec.is_mlx_affine();
     context_ = &ctx;
     if (!has_explicit_policy_) {
         policy_ = aila::ExecutionPolicy::Resolve();
@@ -436,6 +438,32 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         }
         return true;
     };
+    auto erase_mlx_weight = [&](const std::string& name) {
+        std::string prefix = name;
+        const std::string suffix = ".weight";
+        if (prefix.size() > suffix.size() &&
+            prefix.compare(prefix.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            prefix.resize(prefix.size() - suffix.size());
+        }
+        erase_weight(prefix + ".weight");
+        erase_weight(prefix + ".scales");
+        erase_weight(prefix + ".biases");
+    };
+    auto init_mlx_proj = [&](const std::string& name, Projection& proj) -> bool {
+        MlxAffineWeightRef ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        if (!proj.InitMlxAffine(ctx, ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        return true;
+    };
 
     auto fuse_two_cols = [&](Tensor& a, Tensor& b) {
         const int64_t rows = a.shape(0);
@@ -468,8 +496,24 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     };
 
     // --- Embedding ---
-    embed_weight_ = &weights.get("model.embed_tokens.weight");
-    AILA_LOG_INFO("[Qwen3] embed_tokens loaded (%s)", is_nf4_ ? "nf4" : "bf16");
+    const bool embed_is_mlx = is_mlx_ && weights.has("model.embed_tokens.scales");
+    if (embed_is_mlx) {
+        MlxAffineWeightRef embed_ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, "model.embed_tokens.weight", embed_ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error) ||
+            !embed_mlx_.init(ctx, embed_ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        embed_weight_ = nullptr;
+        AILA_LOG_INFO("[Qwen3] embed_tokens loaded (mlx_%dbit, gs=%d)",
+                      embed_mlx_.bits(), embed_mlx_.group_size());
+    } else {
+        embed_weight_ = &weights.get("model.embed_tokens.weight");
+        AILA_LOG_INFO("[Qwen3] embed_tokens loaded (%s)", is_nf4_ ? "nf4" : "bf16");
+    }
 
     // --- Layers ---
     layers_.resize(cfg_.num_hidden_layers);
@@ -525,6 +569,44 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
                     erase_bnb_weight(name);
                 }
             }
+        } else if (is_mlx_) {
+            if (!init_mlx_proj(prefix + "self_attn.o_proj.weight", layer.o_proj)) return false;
+
+            Projection q_proj, k_proj, v_proj;
+            if (!init_mlx_proj(prefix + "self_attn.q_proj.weight", q_proj) ||
+                !init_mlx_proj(prefix + "self_attn.k_proj.weight", k_proj) ||
+                !init_mlx_proj(prefix + "self_attn.v_proj.weight", v_proj)) {
+                return false;
+            }
+            std::string fused_qkv_error;
+            if (!layer.qkv_proj.InitMlxAffineFusedRows(ctx, q_proj, k_proj, v_proj, &fused_qkv_error)) {
+                if (error_message) *error_message = fused_qkv_error;
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+            weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+
+            Projection gate_proj, up_proj;
+            if (!init_mlx_proj(prefix + "mlp.gate_proj.weight", gate_proj) ||
+                !init_mlx_proj(prefix + "mlp.up_proj.weight", up_proj) ||
+                !init_mlx_proj(prefix + "mlp.down_proj.weight", layer.down_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            if (!layer.gate_up_proj.InitMlxAffineFusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
+
+            if (!weights_to_erase.empty()) {
+                ctx.synchronize();
+                for (const auto& name : weights_to_erase) {
+                    erase_mlx_weight(name);
+                }
+            }
         } else {
             Tensor* qw = transpose_weight(prefix + "self_attn.q_proj.weight");
             Tensor* kw = transpose_weight(prefix + "self_attn.k_proj.weight");
@@ -574,19 +656,36 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
             }
         }
     }
+    const char* weight_tag = is_mlx_ ? "mlx_affine" : (is_nf4_ ? "nf4" : "bf16");
     AILA_LOG_INFO("[Qwen3] %d transformer layers loaded (%s)",
-                  cfg_.num_hidden_layers, is_nf4_ ? "nf4" : "bf16");
+                  cfg_.num_hidden_layers, weight_tag);
 
     // --- Final norm ---
     final_norm_weight_ = &weights.get("model.norm.weight");
 
-    // --- LM Head (always dense, even in quantized mode) ---
-    if (weights.has("lm_head.weight") &&
-        !weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
-        weights.get("lm_head.weight").dtype() != aila::DType::u8) {
+    // --- LM Head ---
+    if (is_mlx_ && weights.has("lm_head.weight") && weights.has("lm_head.scales")) {
+        if (!init_mlx_proj("lm_head.weight", lm_head_)) {
+            return false;
+        }
+        AILA_LOG_INFO("[Qwen3] lm_head loaded (standalone mlx_%dbit)",
+                      lm_head_.AsMlxAffine()->bits());
+    } else if (weights.has("lm_head.weight") &&
+               !weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") &&
+               weights.get("lm_head.weight").dtype() != aila::DType::u8 &&
+               weights.get("lm_head.weight").dtype() != aila::DType::u32) {
         Tensor* lm_w = transpose_weight("lm_head.weight");
-        lm_head_.init(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true);
+        if (!lm_head_.InitBf16(ctx, *lm_w, hidden_size_, cfg_.vocab_size, true)) {
+            if (error_message) *error_message = "Qwen3Backend: failed to initialize standalone BF16 lm_head";
+            return false;
+        }
         AILA_LOG_INFO("[Qwen3] lm_head loaded (standalone dense)");
+    } else if (embed_mlx_.valid()) {
+        if (!init_mlx_proj("model.embed_tokens.weight", lm_head_)) {
+            return false;
+        }
+        AILA_LOG_INFO("[Qwen3] lm_head (tied, zero-copy mlx_%dbit)",
+                      lm_head_.AsMlxAffine()->bits());
     } else {
         // Tied: transpose copy of embed_weight_
         Tensor& src = *embed_weight_;
@@ -594,7 +693,11 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         ops::transpose(ctx, src, dst);
         ctx.synchronize();
         weights.put("lm_head.weight_preprocessed", std::move(dst));
-        lm_head_.init(ctx, weights.get("lm_head.weight_preprocessed"), hidden_size_, cfg_.vocab_size, true);
+        if (!lm_head_.InitBf16(ctx, weights.get("lm_head.weight_preprocessed"),
+                               hidden_size_, cfg_.vocab_size, true)) {
+            if (error_message) *error_message = "Qwen3Backend: failed to initialize tied BF16 lm_head";
+            return false;
+        }
         AILA_LOG_INFO("[Qwen3] lm_head (tied, preprocessed copy)");
     }
 
@@ -642,10 +745,19 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         layer.gate_up_proj.ApplyPolicy(policy_);
         layer.down_proj.ApplyPolicy(policy_);
     }
-    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    lm_head_.ApplyPolicy(policy_);
     sessionOwner_ = std::make_shared<const SessionOwner>();
-    AILA_LOG_INFO("[Qwen3] Model fully loaded and initialized (%s)", is_nf4_ ? "nf4" : "bf16");
+    AILA_LOG_INFO("[Qwen3] Model fully loaded and initialized (%s)", weight_tag);
     return true;
+}
+
+void Qwen3Backend::EmbedTokens(Context& ctx, const int* token_ids_device,
+                               int count, Tensor& dst) {
+    if (embed_mlx_.valid()) {
+        embed_mlx_.embedding_lookup(ctx, token_ids_device, count, dst);
+    } else {
+        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
+    }
 }
 
 void Qwen3Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
@@ -657,7 +769,7 @@ void Qwen3Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
         layer.gate_up_proj.ApplyPolicy(policy_);
         layer.down_proj.ApplyPolicy(policy_);
     }
-    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    lm_head_.ApplyPolicy(policy_);
     if (defaultSession_) {
         defaultSession_->InvalidateDecodeGraph();
     }
@@ -670,12 +782,16 @@ bool Qwen3Backend::CanUseDecodeGraph(const Session& session) const {
     if (aila::env::read_int("AILA_ATTN_DECODE_WINDOW", 0) > 0) {
         return false;
     }
-    if (!decoderPlan_ || !embed_weight_ || !embed_weight_->valid() ||
-        embed_weight_->dtype() != aila::DType::bf16) {
+    const bool has_embed = embed_mlx_.valid() ||
+        (embed_weight_ && embed_weight_->valid() && embed_weight_->dtype() == aila::DType::bf16);
+    if (!decoderPlan_ || !has_embed) {
         return false;
     }
-    if (!buf_.logits.valid() || !buf_.rope_freq.valid() ||
-        !lm_head_.gemv_weight().valid() || !lm_head_.enable_bf16_gemv()) {
+    const bool lm_ok = lm_head_.IsMlxAffine()
+        ? lm_head_.AsMlxAffine()->supports_decode_graph()
+        : (lm_head_.IsBf16() && lm_head_.AsBf16()->gemv_weight().valid() &&
+           lm_head_.AsBf16()->enable_bf16_gemv());
+    if (!buf_.logits.valid() || !buf_.rope_freq.valid() || !lm_ok) {
         return false;
     }
     if (layers_.empty() || session.cache_.quantized()) {
@@ -699,6 +815,10 @@ bool Qwen3Backend::CanUseDecodeGraph(const Session& session) const {
                    nf4->absmax_f32_tensor().valid() &&
                    nf4->quant_map_tensor() && nf4->quant_map_tensor()->valid() &&
                    nf4->blocksize() > 0;
+        }
+        if (proj.IsMlxAffine()) {
+            const MlxAffineLinear* mlx = proj.AsMlxAffine();
+            return mlx && mlx->supports_decode_graph();
         }
         return false;
     };
@@ -739,20 +859,29 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
 
         auto tTokenId = gb.bind_external(
             aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
-        auto tEmbed = gb.bind_external(
-            aurex::TensorView::make_2d(embed_weight_->data(), cfg_.vocab_size, H, aurex::DType::BF16));
         auto tRopeFreq = gb.bind_external(
             aurex::TensorView::make_1d(buf_.rope_freq.data(), cfg_.head_dim / 2, aurex::DType::F32));
         auto tInitNorm = gb.bind_external(
             aurex::TensorView::make_1d(decoderPlan_->initialNormWeight->data(), H, aurex::DType::BF16));
 
-        auto record_proj = [&](const Projection& proj, aurex::TensorId x) -> aurex::TensorId {
+        auto record_proj = [&](const Projection& proj, aurex::TensorId x,
+                               aurex::TensorId out = {}) -> aurex::TensorId {
             if (proj.IsBf16()) {
                 const Linear* lin = proj.AsBf16();
                 auto tW = gb.bind_external(aurex::TensorView::make_2d(
                     const_cast<void*>(lin->gemv_weight().data()),
                     proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16));
-                return gb.gemv_bf16(tW, x);
+                return gb.gemv_bf16(tW, x, out);
+            }
+            if (proj.IsMlxAffine()) {
+                const MlxAffineLinear* mlx = proj.AsMlxAffine();
+                auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->scales_tensor())));
+                auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->biases_tensor())));
+                return gb.gemv_mlx_affine_bf16(tW, tS, tB, x, mlx->bits(), mlx->group_size(), out);
             }
             const Bnb4BitLinear* nf4 = proj.AsNf4();
             const int bs = nf4->blocksize();
@@ -764,10 +893,24 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
                 proj.OutFeatures(), proj.InFeatures() / bs, aurex::DType::F32));
             auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
                 const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
-            return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap);
+            return gb.gemv_nf4_bf16(tWp, tAbs, x, bs, tQmap, out);
         };
 
-        auto tHidden = gb.embedding_lookup_bf16(tEmbed, tTokenId);
+        aurex::TensorId tHidden;
+        if (embed_mlx_.valid()) {
+            auto tEW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.packed_weight_tensor())));
+            auto tES = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.scales_tensor())));
+            auto tEB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.biases_tensor())));
+            tHidden = gb.embedding_lookup_mlx_affine_bf16(
+                tEW, tES, tEB, tTokenId, embed_mlx_.bits(), embed_mlx_.group_size());
+        } else {
+            auto tEmbed = gb.bind_external(
+                aurex::TensorView::make_2d(embed_weight_->data(), cfg_.vocab_size, H, aurex::DType::BF16));
+            tHidden = gb.embedding_lookup_bf16(tEmbed, tTokenId);
+        }
         auto tNormed = gb.rmsnorm_bf16(tHidden, tInitNorm, cfg_.rms_norm_eps);
 
         for (const auto& plan : decoderPlan_->layers) {
@@ -815,6 +958,16 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
                 auto tQmap = gb.bind_external(aurex::TensorView::make_1d(
                     const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
                 tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+            } else if (layer.gate_up_proj.IsMlxAffine()) {
+                const MlxAffineLinear* mlx = layer.gate_up_proj.AsMlxAffine();
+                auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->scales_tensor())));
+                auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->biases_tensor())));
+                tAct = gb.gemv_mlx_affine_gate_up_swiglu_bf16(
+                    tW, tS, tB, tNormed, mlx->bits(), mlx->group_size());
             } else {
                 auto tGateUp = record_proj(layer.gate_up_proj, tNormed);
                 tAct = gb.fused_gate_up_swiglu_bf16(tGateUp);
@@ -824,17 +977,14 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
                 tHidden, tDown, tPostMlpNorm, cfg_.rms_norm_eps, tHidden);
         }
 
-        auto tLmW = gb.bind_external(aurex::TensorView::make_2d(
-            const_cast<void*>(lm_head_.gemv_weight().data()),
-            cfg_.vocab_size, H, aurex::DType::BF16));
         auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
             buf_.logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
-        gb.gemv_bf16(tLmW, tNormed, tLogits);
+        record_proj(lm_head_, tNormed, tLogits);
 
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
         const auto& st = exec.stats();
         AILA_LOG_INFO("[Qwen3] Compiled Aurex decode graph (%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
-                      is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
+                      is_mlx_ ? "mlx_affine" : (is_nf4_ ? "nf4" : "bf16"), st.recorded_ops, st.lowered_kernels,
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
         session.graphAurexCtx_ = std::move(aurex_ctx);
@@ -1084,7 +1234,7 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
                                             output, batchSize, hidden_size_);
     };
 
-    ops::embedding_lookup(ctx, *embed_weight_, deviceTokenIds, batchSize, buf_.hidden, hidden_size_);
+    EmbedTokens(ctx, deviceTokenIds, batchSize, buf_.hidden);
     normalize_rows(buf_.hidden, *decoderPlan_->initialNormWeight, buf_.normed);
 
     for (const auto& plan : decoderPlan_->layers) {
@@ -1179,7 +1329,7 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
 
     // Batched LM head reads the vocabulary matrix once across all sequences
     // while keeping every row's single-row GEMV reduction order.
-    lm_head_.ForwardDecodeRows(ctx, buf_.normed, buf_.decode_batch_logits, batchSize);
+    lm_head_.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed, buf_.decode_batch_logits, batchSize);
     // Publish logical lengths only after every row's complete forward has
     // been submitted. The caller drains/handles asynchronous device failures.
     for (auto* session : sessions) session->cache_.advance(1);
@@ -1247,7 +1397,7 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
 
     time_stage(ProfileStage::EmbedNorm, [&] {
         // 1. Embedding lookup
-        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, seq_len, buf_.hidden, H);
+        EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden);
 
         // 2. Initial norm for the first layer
         ops::rms_norm(ctx, buf_.hidden, *decoderPlan_->initialNormWeight,
@@ -1270,9 +1420,9 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
         if (seq_len > 1) {
             bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + (seq_len - 1) * H;
             Tensor last_hidden = Tensor::view(ctx, last_token_ptr, {1, (int64_t)H});
-            lm_head_.forward(ctx, last_hidden, buf_.logits, 1);
+            lm_head_.Forward(ctx, linear_scratch_, last_hidden, buf_.logits, 1);
         } else {
-            lm_head_.forward(ctx, buf_.normed, buf_.logits, 1);
+            lm_head_.Forward(ctx, linear_scratch_, buf_.normed, buf_.logits, 1);
         }
     });
 

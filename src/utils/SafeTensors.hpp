@@ -25,7 +25,7 @@ struct TensorShape {
 };
 
 enum DataType {
-    DT_F16, DT_BF16, DT_F32, DT_F64, DT_U8, DT_S8, DT_I32, DT_I64, DT_UNKNOWN
+    DT_F16, DT_BF16, DT_F32, DT_F64, DT_U8, DT_S8, DT_I32, DT_U32, DT_I64, DT_UNKNOWN
 };
 
 struct TensorMeta {
@@ -158,6 +158,23 @@ struct Bnb4BitWeightRef {
     }
 };
 
+struct MlxAffineWeightRef {
+    std::string name;
+    Tensor* packed_weight = nullptr; // [out_features, in_features / (32 / bits)] U32
+    Tensor* scales = nullptr;        // [out_features, in_features / group_size] BF16 or F32
+    Tensor* biases = nullptr;        // [out_features, in_features / group_size] BF16 or F32
+    int bits = 0;                    // 4 or 8
+    int group_size = 0;              // 32, 64, or 128
+    int64_t out_features = 0;
+    int64_t in_features = 0;
+
+    bool valid() const {
+        return packed_weight != nullptr && scales != nullptr && biases != nullptr &&
+               (bits == 4 || bits == 8) && group_size > 0 &&
+               out_features > 0 && in_features > 0;
+    }
+};
+
 // ============================================================
 // ModelWeights: 封装模型所有权重 (name -> Tensor GPU 映射)
 // ============================================================
@@ -264,6 +281,16 @@ bool LoadBnb4BitWeightRef(Context& ctx,
                           Bnb4BitWeightRef& out,
                           std::string* error_message = nullptr,
                           int64_t in_features_hint = 0);
+
+// 从 MLX affine 4-bit / 8-bit checkpoint 条目组装运行时视图
+// name 可以是 "<prefix>.weight" 或 "<prefix>"
+bool LoadMlxAffineWeightRef(Context& ctx,
+                            ModelWeights& weights,
+                            const std::string& name,
+                            MlxAffineWeightRef& out,
+                            int bits_hint = 0,
+                            int group_size_hint = 0,
+                            std::string* error_message = nullptr);
 
 // 内部工具函数
 std::vector<std::string> ParseHeader(const std::string& header,

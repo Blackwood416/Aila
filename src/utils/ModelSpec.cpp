@@ -97,7 +97,11 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
     spec.quantization = {};
 
     simdjson::dom::element quant_elem;
-    if (root.at_key("quantization_config").get(quant_elem) != simdjson::SUCCESS) {
+    bool has_quant = (root.at_key("quantization_config").get(quant_elem) == simdjson::SUCCESS);
+    if (!has_quant) {
+        has_quant = (root.at_key("quantization").get(quant_elem) == simdjson::SUCCESS);
+    }
+    if (!has_quant) {
         return;
     }
 
@@ -113,6 +117,23 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
     quant.bnb_4bit_compute_dtype = read_string(quant_elem, "bnb_4bit_compute_dtype");
     quant.bnb_4bit_quant_storage = read_string(quant_elem, "bnb_4bit_quant_storage");
     read_bool(quant_elem, "bnb_4bit_use_double_quant", quant.bnb_4bit_use_double_quant);
+
+    read_int64(quant_elem, "bits", quant.bits);
+    read_int64(quant_elem, "group_size", quant.group_size);
+    quant.mode = read_string(quant_elem, "mode");
+
+    // MLX checkpoints often omit quant_method and encode {bits, group_size, mode: "affine"}
+    // under quantization / quantization_config.
+    if (quant.quant_method.empty() && quant.bits > 0 && quant.group_size > 0) {
+        if (quant.mode.empty()) {
+            quant.mode = "affine";
+        }
+        if (quant.mode == "affine" && (quant.bits == 4 || quant.bits == 8)) {
+            quant.quant_method = "mlx_affine";
+            quant.load_in_4bit = (quant.bits == 4);
+            quant.load_in_8bit = (quant.bits == 8);
+        }
+    }
 }
 
 void parse_qwen3_dense(simdjson::dom::element root, ModelSpec& spec) {

@@ -78,9 +78,45 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             const auto& quant = spec.quantization;
+            if (spec.is_mlx_affine()) {
+                if (quant.bits != 4 && quant.bits != 8) {
+                    if (error_message) {
+                        *error_message = "MLX affine quantization supports only 4-bit and 8-bit weights";
+                    }
+                    return false;
+                }
+                if (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) {
+                    if (error_message) {
+                        *error_message = "MLX affine quantization supports only group_size 32, 64, or 128";
+                    }
+                    return false;
+                }
+                if (spec.family == ModelFamily::Qwen3Dense) {
+                    return true;
+                }
+                if (spec.family == ModelFamily::Qwen35Hybrid) {
+                    if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+                        if (error_message) {
+                            *error_message = "Qwen3.5 MLX affine currently supports only the exact supported hybrid specs";
+                        }
+                        return false;
+                    }
+                    if (!aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true)) {
+                        if (error_message) {
+                            *error_message = "Qwen3.5 MLX affine requires AILA_Q35_LINEAR_DELTA=1";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+                if (error_message) {
+                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense and Qwen3.5 hybrid models";
+                }
+                return false;
+            }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
-                    *error_message = "Only bitsandbytes 4-bit checkpoints are supported in the quantized path";
+                    *error_message = "Only bitsandbytes 4-bit and MLX affine 4/8-bit checkpoints are supported in the quantized path";
                 }
                 return false;
             }
@@ -254,13 +290,20 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
 
             if (model_spec_.is_quantized()) {
-                AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
-                              model_spec_.quantization.quant_method.c_str(),
-                              model_spec_.quantization.load_in_4bit ? "true" : "false",
-                              model_spec_.quantization.bnb_4bit_quant_type.c_str(),
-                              model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
-                              model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
-                              model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
+                if (model_spec_.is_mlx_affine()) {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s",
+                                  model_spec_.quantization.bits,
+                                  model_spec_.quantization.group_size,
+                                  model_spec_.quantization.mode.c_str());
+                } else {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
+                                  model_spec_.quantization.quant_method.c_str(),
+                                  model_spec_.quantization.load_in_4bit ? "true" : "false",
+                                  model_spec_.quantization.bnb_4bit_quant_type.c_str(),
+                                  model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
+                                  model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
+                                  model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
+                }
                 std::string quant_error;
                 if (!validate_quantization(model_spec_, &quant_error)) {
                     AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
@@ -281,7 +324,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         const bool skip_q4e_vision = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
         const bool q35_use_lazy =
             model_spec_.family == ModelFamily::Qwen35Hybrid &&
-            (model_spec_.is_bitsandbytes_4bit() || lora_dir_.empty());
+            (model_spec_.is_bitsandbytes_4bit() || model_spec_.is_mlx_affine() || lora_dir_.empty());
         if (model_spec_.family == ModelFamily::Qwen4Exp) {
             const bool include_visual = model_spec_.vision.enabled && !skip_q4e_vision;
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));

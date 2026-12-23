@@ -98,7 +98,8 @@ std::unique_ptr<LegacyTextSession> LegacyTextSession::TryCreate(
     const bool hybrid = spec.family == ModelFamily::Qwen35Hybrid;
     if ((!hybrid && spec.family != ModelFamily::Qwen3Dense) || spec.vision.enabled || spec.audio_token_id >= 0)
         return {};
-    const bool nf4 = spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4";
+    const bool nf4 = (spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
+                     spec.is_mlx_affine();
     if ((!nf4 && spec.is_quantized()) ||
         (hybrid && !Flag(L"AILA_Q35_LINEAR_DELTA", true))) return {};
     const auto scopedKv = Environment(L"AILA_VLM_KV_QUANT");

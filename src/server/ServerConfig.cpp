@@ -266,6 +266,13 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                 if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
                 return std::string("qwen3_nf4");
             }
+            if (spec.is_mlx_affine()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                              std::to_string(spec.quantization.bits) + "bit";
+                }
+                return std::string("qwen3_nf4");
+            }
             if (!spec.is_quantized()) {
                 if (detail) *detail = "model_type=" + spec.model_type + ", bf16";
                 return std::string("qwen3_bf16");
@@ -276,6 +283,14 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             if (spec.is_bitsandbytes_4bit()) {
                 if (detail) {
                     *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision" : "");
+                }
+                return std::string("qwen35_nf4");
+            }
+            if (spec.is_mlx_affine()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                              std::to_string(spec.quantization.bits) + "bit" +
                               (spec.has_vision() ? ", vision" : "");
                 }
                 return std::string("qwen35_nf4");

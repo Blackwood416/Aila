@@ -286,6 +286,7 @@ set(CORE_OPS_SOURCES
     src/lora/LoraLoader.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
+    src/ops/MlxAffineLinear.cpp
     src/ops/Projection.cpp
     src/ops/NormOps.cpp
     src/ops/AttentionOps.cpp
