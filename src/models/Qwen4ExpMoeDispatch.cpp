@@ -122,7 +122,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                 adaptive_cache_.RecordResidentConsumer(last);
             }
             const auto cpu_ready = expert_executor_.JoinArenaVerifyRows(verify_down);
-            if (cpu_ready != sycl::event{}) last = cpu_ready;
+            if (cpu_ready.has_value()) last = *cpu_ready;
             last = ops::moe_ordered_accumulate_down_rows(ctx, verify_down, verify_weights_.data_as<float>(),
                 y_base, count, top_k, hidden_size_, sh_out_base, sh_gate_base, &last);
             if (resident_probe_) resident_probe_(resident_probe_data_, *this, layer);
@@ -611,7 +611,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
             // of waiting in the host batch behind row 0's CPU join. When
             // deferring with zero GPU device work, skip an empty barrier flush.
             if (s_join_release && (batch_any_device_live || !defer_cpu_join_batch_now)) {
-                if (last == sycl::event{}) {
+                if (!batch_any_device_live) {
                     last = ctx.queue().ext_oneapi_submit_barrier();
                 }
                 try { (void)last.get_info<sycl::info::event::command_execution_status>(); }
@@ -699,6 +699,8 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
         ++prefill_expert_uses_[e];
     }
     xmx_plan_cursor_ = 0;
+    xmx_plan_copy_ev_[0].reset();
+    xmx_plan_copy_ev_[1].reset();
     xmx_route_bucketed_ = false;
     static const bool s_bucket_route = aila::env::read_flag("AILA_Q4E_XMX_BUCKET_ROUTE", true);
     static const int s_prefill_xmx_gate_rows_top =
@@ -780,14 +782,14 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
     for (int c=0;c<num_chunks;++c) {
         const auto& batch=staged_window[c%aila::AdaptiveCacheConfig::kMaxStagingBanks];
         const auto t_gemm0 = std::chrono::steady_clock::now();
-        sycl::event staging_consumer{};
+        std::optional<sycl::event> staging_consumer;
         last=RunGroupedExperts(ctx,layer,count,chunk_begin(c),chunk_count(c),act_start,tile_start,min_rows,batch.ready_event,
                                0,0,nullptr,nullptr,nullptr,nullptr,&staging_consumer);
         const double gemm_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_gemm0).count();
         adaptive_cache_.RecordStagingConsumer(
             batch.ping_pong_index,
-            (s_stage_dequant_fence && staging_consumer != sycl::event{}) ? staging_consumer : last);
+            (s_stage_dequant_fence && staging_consumer.has_value()) ? *staging_consumer : last);
         const int next_chunk=c+lookahead;
         double stage_ms = 0.0;
         if (next_chunk<num_chunks) {
@@ -814,7 +816,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExperts(
     int& actStart, int& tileStart, int minRows, const sycl::event& ready,
     int route_base, int token_base, const int* use_counts,
     const bf16* x_base, bf16* moe_h_base, float* down_acc_base,
-    sycl::event* staging_consumer_out) {
+    std::optional<sycl::event>* staging_consumer_out) {
     const int top_k = cfg_.num_experts_per_tok;
     const int* uses = use_counts ? use_counts : prefill_expert_uses_.data();
     const bf16* x_dev = x_base ? x_base : buf_.x.data_as<bf16>();
@@ -947,7 +949,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExperts(
 
 sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, int count,
     int firstUnique, int numUnique, int& actStart, const sycl::event& ready,
-    sycl::event* staging_consumer_out) {
+    std::optional<sycl::event>* staging_consumer_out) {
     (void)layer;
     const int top_k = cfg_.num_experts_per_tok;
     const int hidden = hidden_size_;
@@ -996,6 +998,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
 
     sycl::event last = ready;
     sycl::event last_dequant = ready;
+    bool has_dequant_event = false;
     // Pre-warmed oneDNN primitives exist only for M in {64, 128, 192, 256}, so a
     // large prefill rounds every band up to a 64-row multiple instead of
     // JIT-compiling a new matmul per encountered M mid-prefill.
@@ -1055,6 +1058,18 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         const bool use_compact_pinned = s_single_plan_copy && xmx_plan_pinned_[0] != nullptr &&
             (size_t(xmx_plan_cursor_) + c_total_bytes <= size_t(xmx_plan_bytes_));
 
+        if (!use_compact_pinned) {
+            // Drain any in-flight H2D copy reading the fallback host bank before CPU overwrites it.
+            if (xmx_plan_copy_ev_[bank].has_value()) {
+                xmx_plan_copy_ev_[bank]->wait_and_throw();
+                xmx_plan_copy_ev_[bank].reset();
+            }
+            if (bank == 0 && xmx_plan_cursor_ > 0) {
+                // Earlier chunks in this layer packed descriptors into xmx_plan_pinned_[0]/xmx_plan_dev_[0].
+                ctx.queue().wait_and_throw();
+                xmx_plan_cursor_ = 0;
+            }
+        }
         unsigned char* host_base = use_compact_pinned
             ? (xmx_plan_pinned_[0] + xmx_plan_cursor_)
             : (xmx_plan_pinned_[bank] ? xmx_plan_pinned_[bank] : xmx_plan_host_[bank].data());
@@ -1113,7 +1128,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
             ctx.queue().memcpy(dev_base, bases, size_t(b_count + 1) * sizeof(int));
             ctx.queue().memcpy(dev_base + tok_off, tokens, size_t(packed) * sizeof(int));
             ctx.queue().memcpy(dev_base + rnk_off, ranks, size_t(packed) * sizeof(int));
-            ctx.queue().memcpy(dev_base + slt_off, slots,
+            xmx_plan_copy_ev_[bank] = ctx.queue().memcpy(dev_base + slt_off, slots,
                                size_t(b_count) * sizeof(ops::MoeExpertSlotDev));
         }
 
@@ -1128,9 +1143,10 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(dev_base + slt_off);
         last = ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, bank, x_dev, down_dev,
                                                  hidden, intermediate, 64, &ready, &last_dequant);
+        has_dequant_event = true;
         xmx_bank_ ^= 1;
     }
-    if (staging_consumer_out != nullptr) *staging_consumer_out = last_dequant;
+    if (staging_consumer_out != nullptr && has_dequant_event) *staging_consumer_out = last_dequant;
     actStart += total_rows;
     return last;
 }

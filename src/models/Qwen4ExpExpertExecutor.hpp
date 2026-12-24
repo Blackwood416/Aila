@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace aila {
@@ -120,8 +121,8 @@ public:
                             const sycl::event* producer = nullptr);
     bf16* x_host_ptr() const { return x_host_; }
     void MarkComputeQueueSyncedAfterRoute() noexcept {
-        resident_input_event_ = sycl::event{};
-        cpu_output_reader_event_ = sycl::event{};
+        resident_input_event_.reset();
+        cpu_output_reader_event_.reset();
     }
     sycl::event JoinResidentCold(float* rank_output, const sycl::event* order_dep = nullptr);
     const void* ResidentCpuResultPacket() const { return cpu_result_packet_active_ ? cpu_result_packet_dev_ : nullptr; }
@@ -167,7 +168,7 @@ public:
     bool CanExecuteArenaVerifyRows(const Qwen4ExpHostArena& arena, int rows, int top_k) const;
     int StartArenaVerifyRows(const Qwen4ExpHostArena& arena, int layer, int rows,
                              const int* ids, const sycl::event& route_event);
-    sycl::event JoinArenaVerifyRows(float* rank_output);
+    std::optional<sycl::event> JoinArenaVerifyRows(float* rank_output);
 
     int max_cpu_credits() const { return max_cpu_credits_; }
     void set_max_cpu_credits(int credits) { max_cpu_credits_ = std::clamp(credits, 0, ops::cpu::kMaxExpertBatchTasks); }
@@ -213,9 +214,9 @@ private:
     bf16* scratch_h_ = nullptr;
 
     sycl::queue* copy_q_override_ = nullptr;
-    sycl::event prev_cpu_h2d_ev_{};
-    sycl::event cpu_output_reader_event_{};
-    sycl::event resident_input_event_{};
+    std::optional<sycl::event> prev_cpu_h2d_ev_;
+    std::optional<sycl::event> cpu_output_reader_event_;
+    std::optional<sycl::event> resident_input_event_;
 
     std::array<int, ops::cpu::kMaxExpertBatchTasks> cold_ranks_{}, cold_ids_{};
     std::array<ops::MoeExpertSlotHost, ops::cpu::kMaxExpertBatchTasks> cold_source_slots_{};

@@ -118,7 +118,8 @@ void resolve_launch(
                             int expected = -1;
                             if (global_atomic<int32_t>(mm.page_table[b])
                                     .compare_exchange_strong(expected, -2)) {
-                                mm.miss_block[s_nmiss.fetch_add(1)] = b;
+                                const int miss_idx = s_nmiss.fetch_add(1);
+                                if (miss_idx < mm.n_slots) mm.miss_block[miss_idx] = b;
                             }
                         }
                     }
@@ -133,7 +134,8 @@ void resolve_launch(
                             int expected = -1;
                             if (global_atomic<int32_t>(mm.page_table[b_tail])
                                     .compare_exchange_strong(expected, -2)) {
-                                mm.miss_block[s_nmiss.fetch_add(1)] = b_tail;
+                                const int miss_idx = s_nmiss.fetch_add(1);
+                                if (miss_idx < mm.n_slots) mm.miss_block[miss_idx] = b_tail;
                             }
                         }
                     }
@@ -141,8 +143,9 @@ void resolve_launch(
                 s_lookups.fetch_add(lookups);
                 sycl::group_barrier(grp);
 
-                const int need = sh[0];
+                const int raw_need = sh[0];
                 const int n = mm.n_slots;
+                const int need = (raw_need < n) ? raw_need : n;
                 int hand = mm.ctl[1];
                 int got = 0;
                 for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
@@ -195,10 +198,12 @@ void resolve_launch(
                     int32_t* row_out = resolved_blocks_out + static_cast<size_t>(r) * stride;
                     for (int i = tid; i < n_act; i += RT) {
                         const int b = row_logical ? row_logical[i] : i;
-                        row_out[i] = mm.page_table[b];
+                        const int sl = mm.page_table[b];
+                        row_out[i] = (sl >= 0) ? sl : 0;
                     }
                     if (tail_len > 0 && tid < tail_len) {
-                        const int tail_sl = mm.page_table[num_comp];
+                        const int raw_tail_sl = mm.page_table[num_comp];
+                        const int tail_sl = (raw_tail_sl >= 0) ? raw_tail_sl : 0;
                         const int phys_tok = tail_sl * compress_ratio + tid;
                         if (n_act > 0) {
                             row_out[n_act + tid] = phys_tok;
@@ -213,7 +218,7 @@ void resolve_launch(
                     mm.ctl[0] = epoch;
                     mm.ctl[1] = hand;
                     mm.ctl[2] = placed;
-                    if (placed < need) mm.ctl[3] = 1;
+                    if (placed < raw_need) mm.ctl[3] = 1;
                     auto* counters = reinterpret_cast<unsigned long long*>(mm.ctl + 4);
                     counters[0] += static_cast<unsigned long long>(placed);
                     counters[1] += static_cast<unsigned long long>(sh[1]);

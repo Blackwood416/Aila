@@ -17,6 +17,7 @@
 #include <aurex/ops_hc_moe.hpp>
 
 #include <array>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -125,7 +126,7 @@ private:
 
     void InitExpertCache();
     void ReleaseExpertCache() noexcept;
-    sycl::event AcquireExperts(const int* expert_ids, int count, int* out_slots);
+    std::optional<sycl::event> AcquireExperts(const int* expert_ids, int count, int* out_slots);
     void StageExpert(uint8_t* dst, int expert) const;
     void BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev& out) const;
     void RecordSlotReaders(const int* slots, int count, const sycl::event& consumer);

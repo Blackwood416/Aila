@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <random>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <functional>
 #include <thread>
@@ -16,6 +18,24 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 namespace ops {
 
 namespace {
+
+// Barrier against -ffast-math / -ffinite-math-only folding float finite checks away.
+inline bool is_finite_f32(float v) {
+    volatile float vf = v;
+    float copy = vf;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &copy, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+inline bool bf16_to_finite_f32(bf16 b, float& out) {
+    uint16_t raw = 0;
+    std::memcpy(&raw, &b, sizeof(raw));
+    if ((raw & 0x7F80u) == 0x7F80u) return false;
+    uint32_t fbits = static_cast<uint32_t>(raw) << 16;
+    std::memcpy(&out, &fbits, sizeof(out));
+    return true;
+}
 
 std::mt19937& sampling_rng() {
     static thread_local std::mt19937 rng(42);
@@ -82,6 +102,7 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
         }
 
         auto insert_sorted = [&](float logit, int id) {
+            if (!is_finite_f32(logit)) return;
             if (logit <= sorted_logits[k - 1]) return;
             int pos = k - 1;
             while (pos > 0 && logit > sorted_logits[pos - 1]) {
@@ -97,6 +118,13 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
             insert_sorted(get_logit(i), i);
         }
 
+        if (sorted_ids[0] < 0) {
+            return -1;
+        }
+        int valid_k = 0;
+        while (valid_k < k && sorted_ids[valid_k] >= 0) ++valid_k;
+        k = valid_k;
+
         float max_val = sorted_logits[0];
         float sum = 0.0f;
         for (int i = 0; i < k; ++i) {
@@ -104,7 +132,7 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
             probs[i] = p;
             sum += p;
         }
-        if (sum <= 0.0f || !std::isfinite(sum)) {
+        if (sum <= 0.0f || !is_finite_f32(sum)) {
             return sorted_ids[0];
         }
         for (int i = 0; i < k; ++i) {
@@ -160,6 +188,7 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
 
     for (int i = 0; i < vocab_size; ++i) {
         float v = get_logit(i);
+        if (!is_finite_f32(v)) continue;
         if (static_cast<int>(heap.size()) < k) {
             heap.push_back({v, i});
             if (static_cast<int>(heap.size()) == k) {
@@ -177,7 +206,7 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
         std::make_heap(heap.begin(), heap.end(), cmp);
         heap_ready = true;
     }
-    if (heap.empty()) return 0;
+    if (heap.empty()) return -1;
 
     sorted = heap;
     std::sort(sorted.begin(), sorted.end(),
@@ -193,7 +222,7 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
         probs[i] = p;
         sum += p;
     }
-    if (sum <= 0.0f || !std::isfinite(sum)) {
+    if (sum <= 0.0f || !is_finite_f32(sum)) {
         return sorted[0].id;
     }
     for (float& p : probs) {
@@ -390,11 +419,12 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
     }
 
     if (!gen_config.do_sample) {
-        int best_id = 0;
-        float best_val = -1.0e35f;
+        int best_id = -1;
+        float best_val = 0.0f;
         for (int i = 0; i < vocab_size; ++i) {
-            const float v = static_cast<float>(host_logits_bf16[i]);
-            if (v > best_val) {
+            float v = 0.0f;
+            if (!bf16_to_finite_f32(host_logits_bf16[i], v)) continue;
+            if (best_id < 0 || v > best_val) {
                 best_val = v;
                 best_id = i;
             }
@@ -404,7 +434,16 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
 
     if (!gen_config.has_penalties()) {
         return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
-            [&](int i) { return static_cast<float>(host_logits_bf16[i]) * inv_temperature; }, rng);
+            [&](int i) {
+                float v = 0.0f;
+                if (!bf16_to_finite_f32(host_logits_bf16[i], v)) {
+                    uint32_t qnan_bits = 0x7FC00000u;
+                    float qnan = 0.0f;
+                    std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
+                    return qnan;
+                }
+                return v * inv_temperature;
+            }, rng);
     }
 
     // Generic path: penalties on CPU float logits

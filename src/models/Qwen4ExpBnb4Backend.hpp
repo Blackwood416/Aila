@@ -764,13 +764,13 @@ private:
         const sycl::ext::oneapi::bfloat16* x_base = nullptr,
         sycl::ext::oneapi::bfloat16* moe_h_base = nullptr,
         float* down_acc_base = nullptr,
-        sycl::event* staging_consumer_out = nullptr);
+        std::optional<sycl::event>* staging_consumer_out = nullptr);
     // R1 expert-XMX consumer (AILA_Q4E_PREFILL_EXPERT_XMX=1): usage-sorted
     // chunks of <=16 experts, dequantize-once bf16 weights, oneDNN batched
     // GEMMs. Replaces the ALU bucketing consumer for this segment only.
     sycl::event RunGroupedExpertsXmx(Context& ctx, int layer, int count,
         int firstUnique, int numUnique, int& actStart, const sycl::event& ready,
-        sycl::event* staging_consumer_out = nullptr);
+        std::optional<sycl::event>* staging_consumer_out = nullptr);
     // Writes count embedding rows into buf_.x, from VRAM or gathered from the host mmap,
     // applying any vision embedding overrides falling in [start_pos, start_pos + count).
     void EmbedTokens(
@@ -1056,6 +1056,7 @@ private:
     unsigned char* xmx_plan_dev_[2] = {nullptr, nullptr};
     int xmx_plan_bytes_ = 0;
     int xmx_plan_cursor_ = 0;
+    std::optional<sycl::event> xmx_plan_copy_ev_[2];
     bool xmx_route_bucketed_ = false;
     int xmx_tokens_off_ = 0;
     int xmx_ranks_off_ = 0;

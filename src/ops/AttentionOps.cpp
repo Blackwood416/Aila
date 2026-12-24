@@ -3034,7 +3034,7 @@ void attention_prefill_cached_impl(Context& ctx,
               item.barrier(sycl::access::fence_space::local_space);
             }
 
-            const float inv_l = 1.0f / merge_state[1];
+            const float inv_l = (merge_state[1] > 0.0f) ? (1.0f / merge_state[1]) : 0.0f;
             bf16 *o_row = o_ptr + qi * q_total + h * exact_head_dim;
             const bf16 *g_row = gate_ptr ? gate_ptr + qi * q_total + h * exact_head_dim : nullptr;
             float val = static_cast<float>(bf16(acc_local[lid] * inv_l));
@@ -3158,7 +3158,7 @@ void attention_prefill_cached_impl(Context& ctx,
               item.barrier(sycl::access::fence_space::local_space);
             }
 
-            const float inv_l = 1.0f / merge_state[1];
+            const float inv_l = (merge_state[1] > 0.0f) ? (1.0f / merge_state[1]) : 0.0f;
             bf16 *o_row = o_ptr + qi * q_total + h * exact_head_dim;
             const bf16 *g_row = gate_ptr ? gate_ptr + qi * q_total + h * exact_head_dim : nullptr;
             for (int d = lid; d < exact_head_dim; d += wg_size) {

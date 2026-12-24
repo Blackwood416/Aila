@@ -739,6 +739,9 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
             ctx.aurex(), last_logits->data_as<bf16>(), V,
             sampling->inv_temperature, eff_k, sampling->top_p, u0,
             sample_ids_host_).wait_and_throw();
+        if (sample_ids_host_[0] < 0 || sample_ids_host_[0] >= V) {
+            throw std::runtime_error("DFlash2 Qwen35 first-token sampling returned nonfinite or invalid logits");
+        }
         return sample_ids_host_[0];
     }
     std::vector<int32_t> first_tok;
@@ -829,6 +832,11 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
             ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
             sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+        for (int r = 0; r < B; ++r) {
+            if (sample_ids_host_[r] < 0 || sample_ids_host_[r] >= V) {
+                throw std::runtime_error("DFlash2 Qwen35 verify sampling returned nonfinite or invalid logits");
+            }
+        }
         const auto t5_s = Clock::now();
         res.emitted_tokens.clear();
         res.emitted_tokens.reserve(static_cast<size_t>(std::min(B, max_emit_tokens)));
@@ -1925,6 +1933,9 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
             dctx.aurex(), last_logits->data_as<bf16>(), V,
             sampling->inv_temperature, eff_k, sampling->top_p, u0,
             sample_ids_host_).wait_and_throw();
+        if (sample_ids_host_[0] < 0 || sample_ids_host_[0] >= V) {
+            throw std::runtime_error("DFlash2 Qwen4Exp first-token sampling returned nonfinite or invalid logits");
+        }
         return sample_ids_host_[0];
     }
     std::vector<int32_t> first_tok;
@@ -2266,6 +2277,11 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                 dctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
                 sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
                 sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+            for (int r = 0; r < chunk; ++r) {
+                if (sample_ids_host_[r] < 0 || sample_ids_host_[r] >= V) {
+                    throw std::runtime_error("DFlash2 Qwen4Exp verify sampling returned nonfinite or invalid logits");
+                }
+            }
             const auto tv1 = Clock::now();
             step_verify_ms += elapsed_ms(tv0, tv1);
 
@@ -3058,6 +3074,11 @@ DFlash2StepResult DFlash2Runtime::RunQwen4ExpSpecStageTailAndDraft(
             dctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
             sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+        for (int r = 0; r < chunk; ++r) {
+            if (sample_ids_host_[r] < 0 || sample_ids_host_[r] >= V) {
+                throw std::runtime_error("DFlash2 Qwen4Exp PP verify sampling returned nonfinite or invalid logits");
+            }
+        }
 
         const int K = sctx.draft_dist.top_k;
         for (int i = 0; i < chunk; ++i) {

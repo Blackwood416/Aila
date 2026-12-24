@@ -1848,7 +1848,16 @@ public:
                         tailCtx.memcpy_d2h(sampledIds.data(), model->tailSampledId.data(), batchCount * sizeof(int));
                         queueDrained = true;
                         for (size_t i = 0; i < batchCount; ++i) {
-                            if (deviceSampled[i]) tailResults[i].tokenId = sampledIds[i];
+                            if (deviceSampled[i]) {
+                                if (sampledIds[i] < 0 || sampledIds[i] >= VocabSize()) {
+                                    Tensor rowLogits = Tensor::view(tailCtx,
+                                        tailLogits.data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                                        {1, static_cast<int64_t>(VocabSize())}, tailLogits.dtype());
+                                    ThrowNonfiniteSampledLogits(tailCtx, rowLogits, VocabSize(), -1,
+                                                                "pp_tail_device_sample", sampledIds[i]);
+                                }
+                                tailResults[i].tokenId = sampledIds[i];
+                            }
                         }
                     }
                     for (size_t i = 0; i < batchCount; ++i) {
@@ -1862,6 +1871,10 @@ public:
                                 tailCtx, rowLogits, VocabSize(),
                                 tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
                                 tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
+                            if (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= VocabSize()) {
+                                ThrowNonfiniteSampledLogits(tailCtx, rowLogits, VocabSize(), -1,
+                                                            "pp_tail_host_sample", tailResults[i].tokenId);
+                            }
                             queueDrained = true;
                         }
                         if (tailRows[i].captureLogits) {
@@ -2075,7 +2088,17 @@ public:
                         context.memcpy_d2h(sampledIds.data(), slot.sampledId.data(), batchCount * sizeof(int));
                         queueDrained = true;
                         for (size_t i = 0; i < batchCount; ++i) {
-                            if (deviceSampled[i]) results[i].tokenId = sampledIds[i];
+                            if (deviceSampled[i]) {
+                                if (sampledIds[i] < 0 || sampledIds[i] >= VocabSize()) {
+                                    Tensor rowLogits = Tensor::view(context,
+                                        logits->template data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
+                                        {1, static_cast<int64_t>(VocabSize())}, logits->dtype());
+                                    ThrowNonfiniteSampledLogits(context, rowLogits, VocabSize(),
+                                        members[i]->cache ? members[i]->cache->CurrentLength() : -1,
+                                        "batched_device_sample", sampledIds[i]);
+                                }
+                                results[i].tokenId = sampledIds[i];
+                            }
                         }
                     }
                     for (size_t i = 0; i < batchCount; ++i) {
@@ -2129,6 +2152,62 @@ public:
 private:
     ExecutionFields TraceFields() const noexcept { return {model->traceModelId, traceSessionId}; }
     Backend& ModelBackend() const { return static_cast<Backend&>(*model->backend); }
+
+    static void ThrowNonfiniteSampledLogits(Context& ctx, const Tensor& logits,
+                                            int vocabSize, int pos,
+                                            const char* mode, int tokenId) {
+        std::vector<uint16_t> rawBits(static_cast<size_t>(std::max(0, vocabSize)), 0);
+        bool d2hOk = !rawBits.empty() && logits.valid();
+        if (d2hOk) {
+            try {
+                ctx.memcpy_d2h(rawBits.data(), logits.data(), rawBits.size() * sizeof(uint16_t));
+            } catch (...) {
+                d2hOk = false;
+            }
+        }
+        char diag[512];
+        if (!d2hOk) {
+            std::snprintf(diag, sizeof(diag),
+                "Model returned nonfinite or invalid sampled logits "
+                "(mode=%s idx=%d pos=%d vocab=%d d2h_failed=1)",
+                mode ? mode : "unknown", tokenId, pos, vocabSize);
+        } else {
+            size_t nanCount = 0, posInfCount = 0, negInfCount = 0, finiteCount = 0;
+            float minFinite = std::numeric_limits<float>::max();
+            float maxFinite = std::numeric_limits<float>::lowest();
+            std::string firstBad;
+            for (size_t i = 0; i < rawBits.size(); ++i) {
+                const uint16_t b = rawBits[i];
+                if ((b & 0x7f80u) == 0x7f80u) {
+                    if ((b & 0x007fu) != 0u) ++nanCount;
+                    else if (b & 0x8000u) ++negInfCount;
+                    else ++posInfCount;
+                    if (nanCount + posInfCount + negInfCount <= 4) {
+                        char buf[48];
+                        std::snprintf(buf, sizeof(buf), "%s%zu:0x%04x",
+                                      firstBad.empty() ? "" : ",", i, static_cast<unsigned>(b));
+                        firstBad += buf;
+                    }
+                } else {
+                    ++finiteCount;
+                    const uint32_t fbits = static_cast<uint32_t>(b) << 16;
+                    float v = 0.0f;
+                    std::memcpy(&v, &fbits, sizeof(v));
+                    if (v < minFinite) minFinite = v;
+                    if (v > maxFinite) maxFinite = v;
+                }
+            }
+            std::snprintf(diag, sizeof(diag),
+                "Model returned nonfinite or invalid sampled logits "
+                "(mode=%s idx=%d pos=%d vocab=%d nan=%zu +inf=%zu -inf=%zu finite=%zu min=%g max=%g bad=[%s])",
+                mode ? mode : "unknown", tokenId, pos, vocabSize,
+                nanCount, posInfCount, negInfCount, finiteCount,
+                finiteCount ? minFinite : 0.0f, finiteCount ? maxFinite : 0.0f,
+                firstBad.c_str());
+        }
+        AILA_LOG_ERROR("[Q4E NonfiniteLogits] %s", diag);
+        throw std::runtime_error(diag);
+    }
 
     ExecutionResult ReadOutput(Tensor& logits, const SamplingInput* sampling,
                                bool captureLogits, ExecutionFields fields = {}) {
@@ -2226,10 +2305,20 @@ private:
                 ops::sample_with_config_device(context, logits, VocabSize(), sampling->config,
                                                uniform(sampling->rng), slot.sampledId.data_as<int>());
                 context.memcpy_d2h(&result.tokenId, slot.sampledId.data(), sizeof(int));
+                if (result.tokenId < 0 || result.tokenId >= VocabSize()) {
+                    ThrowNonfiniteSampledLogits(context, logits, VocabSize(),
+                                                cache ? cache->CurrentLength() : -1,
+                                                "device_sample", result.tokenId);
+                }
             } else {
                 result.tokenId = ops::sample_with_config(context, logits, VocabSize(),
                     sampling->config, sampling->generatedIds, sampling->rng,
                     sampling->bannedTokenIds);
+                if (result.tokenId < 0 || result.tokenId >= VocabSize()) {
+                    ThrowNonfiniteSampledLogits(context, logits, VocabSize(),
+                                                cache ? cache->CurrentLength() : -1,
+                                                "host_sample", result.tokenId);
+                }
             }
             sampled.Complete();
         }

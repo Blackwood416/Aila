@@ -1596,6 +1596,11 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         } catch (...) {}
         run_all_pending_swaps();
         verifySampleEv.wait_and_throw();
+        for (int r = 0; r < width; ++r) {
+            if (sampleIdsHost_[r] < 0 || sampleIdsHost_[r] >= vocab) {
+                throw std::runtime_error("MTP target verification returned nonfinite or invalid logits");
+            }
+        }
 
         // Exact lossless speculative rejection sampling (Leviathan et al. 2023).
         for (int d = 1; d < width; ++d) {
@@ -2059,6 +2064,11 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::RunSpecStageTailAndDraft
             draftCtx_->aurex(), draftTarget_->buf_.logits.data_as<bf16>(), width, vocab,
             inv_temp, eff_k, top_p, u_target.data(),
             sampleIdsHost_, targetTopkIdsHost_, targetTopkProbsHost_).wait_and_throw();
+        for (int r = 0; r < width; ++r) {
+            if (sampleIdsHost_[r] < 0 || sampleIdsHost_[r] >= vocab) {
+                throw std::runtime_error("MTP PP target verification returned nonfinite or invalid logits");
+            }
+        }
 
         for (int d = 1; d < width; ++d) {
             const int r = d - 1;

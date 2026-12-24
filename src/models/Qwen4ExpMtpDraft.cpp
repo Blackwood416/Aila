@@ -696,7 +696,7 @@ void Qwen4ExpMtpDraft::BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev&
     out.down_nested.blocksize = kMtpNestedBlocksize;
 }
 
-sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, int* out_slots) {
+std::optional<sycl::event> Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, int* out_slots) {
     Require(expert_ids != nullptr && out_slots != nullptr && count > 0 && count <= top_k_,
             "MTP expert acquire bounds");
     Require(copy_q_ && slot_pool_dev_ && slot_staging_host_, "MTP expert cache is not initialized");
@@ -763,7 +763,8 @@ sycl::event Qwen4ExpMtpDraft::AcquireExperts(const int* expert_ids, int count, i
     }
 
     for (int i = 0; i < count; ++i) BuildSlotDev(out_slots[i], requested[i], slots_[i]);
-    return copied ? last : sycl::event{};
+    if (!copied) return std::nullopt;
+    return last;
 }
 
 void Qwen4ExpMtpDraft::RecordSlotReaders(const int* slots, int count, const sycl::event& consumer) {
@@ -1269,8 +1270,12 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                 gpu_live ? &last_gpu : nullptr);
         }
     } else {
-        slot_ready_ = AcquireExperts(target_.router_host_ids_, top_k_, slotIds_.data());
-        slot_ready_valid_ = (slot_ready_ != sycl::event{});
+        if (auto ev = AcquireExperts(target_.router_host_ids_, top_k_, slotIds_.data())) {
+            slot_ready_ = *ev;
+            slot_ready_valid_ = true;
+        } else {
+            slot_ready_valid_ = false;
+        }
         ops::moe_decode_gate_up_swiglu_grouped(ctx_, slots_.data(), nullptr, b.x.data_as<bf16>(),
                                                b.moe_h.data_as<bf16>(), top_k_, hidden_, intermediate_, 64,
                                                slot_ready_valid_ ? &slot_ready_ : nullptr);
