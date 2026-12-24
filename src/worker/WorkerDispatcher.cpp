@@ -416,6 +416,13 @@ bool parse_tts_text_request(simdjson::dom::object object, AudioRequest& audio) {
     if (object["voiceCloneMode"].get_int64().get(mode_val) == simdjson::SUCCESS) {
         audio.voice_clone_mode = static_cast<int>(mode_val);
     }
+    simdjson::dom::element seed_el;
+    if (object["seed"].get(seed_el) == simdjson::SUCCESS) {
+        uint64_t seed_val = 0;
+        if (seed_el.get_uint64().get(seed_val) != simdjson::SUCCESS) return false;
+        audio.has_sampling_seed = true;
+        audio.sampling_seed = seed_val;
+    }
     audio.text.assign(text.data(), text.size());
     return true;
 }

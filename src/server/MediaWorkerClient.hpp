@@ -72,6 +72,8 @@ struct TtsRequestParams {
     std::optional<int> topK;
     std::optional<double> repetitionPenalty;
     std::optional<int> maxTokens;
+    uint64_t samplingSeed = 0;
+    bool useFixedSeed = false;
 };
 
 struct TtsResult {

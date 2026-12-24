@@ -292,6 +292,15 @@ TtsRequestParams ParseTtsHttpRequest(const drogon::HttpRequestPtr& request) {
         if (!std::isfinite(dv) || dv <= 0.0 || dv > 10.0) throw ApiError(400, "invalid_parameter", "repetition_penalty must be > 0", "repetition_penalty");
         params.repetitionPenalty = dv;
     }
+    simdjson::dom::element seedEl;
+    if (obj["seed"].get(seedEl) == simdjson::SUCCESS) {
+        uint64_t seed = 0;
+        if (seedEl.get_uint64().get(seed) != simdjson::SUCCESS) {
+            throw ApiError(400, "invalid_parameter", "seed must be a non-negative integer", "seed");
+        }
+        params.samplingSeed = seed;
+        params.useFixedSeed = true;
+    }
     return params;
 }
 

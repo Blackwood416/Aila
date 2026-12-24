@@ -611,6 +611,7 @@ int rc = aila_synthesize_ex(engine, "Hello!", ref_wav, NULL, NULL, "english",
 
 - `AILA_VOICE_CLONE_ICL` requires both `reference_audio_path` and non-empty `options->reference_text`.
 - `aila_synthesize_stream_ex` accepts the same `const AilaTTSOptions* options` parameter alongside `callback` and `user_data`.
+- Set `options->use_fixed_seed = 1` and `options->sampling_seed = <uint64>` to reproduce the TTS sampling stream; leave `use_fixed_seed = 0` for the engine default.
 
 #### Low-Level APIs
 

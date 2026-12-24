@@ -976,9 +976,12 @@ AILA_API AilaTTSOptions aila_tts_options_default(void) {
     return opts;
 }
 
-static bool parse_tts_options(const AilaTTSOptions* in, std::string& out_ref_text, VoiceCloneMode& out_mode) {
+static bool parse_tts_options(const AilaTTSOptions* in, std::string& out_ref_text, VoiceCloneMode& out_mode,
+                              uint64_t& out_sampling_seed, bool& out_use_fixed_seed) {
     out_ref_text.clear();
     out_mode = VoiceCloneMode::Auto;
+    out_sampling_seed = 0;
+    out_use_fixed_seed = false;
     if (!in) {
         return true;
     }
@@ -999,8 +1002,17 @@ static bool parse_tts_options(const AilaTTSOptions* in, std::string& out_ref_tex
             case AILA_VOICE_CLONE_AUTO: default: out_mode = VoiceCloneMode::Auto; break;
         }
     }
+    if (sz >= offsetof(AilaTTSOptions, sampling_seed) + sizeof(in->sampling_seed)) {
+        out_sampling_seed = in->sampling_seed;
+    }
+    if (sz >= offsetof(AilaTTSOptions, use_fixed_seed) + sizeof(in->use_fixed_seed)) {
+        if (in->use_fixed_seed != 0 && in->use_fixed_seed != 1) {
+            return false;
+        }
+        out_use_fixed_seed = in->use_fixed_seed != 0;
+    }
     if (sz >= sizeof(AilaTTSOptions)) {
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 3; ++i) {
             if (in->reserved[i] != 0) {
                 return false;
             }
@@ -1025,11 +1037,15 @@ AILA_API int aila_synthesize_ex(
     }
     std::string ref_text;
     VoiceCloneMode mode = VoiceCloneMode::Auto;
-    if (!parse_tts_options(options, ref_text, mode)) {
+    uint64_t sampling_seed = 0;
+    bool use_fixed_seed = false;
+    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed)) {
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
         GenerationConfig cpp_cfg = to_cpp_config(config);
+        cpp_cfg.use_fixed_seed = use_fixed_seed;
+        cpp_cfg.sampling_seed = sampling_seed;
 
         std::vector<float> samples;
         bool ok = engine->engine.synthesizeSpeech(
@@ -1104,13 +1120,17 @@ AILA_API AilaTTSStream* aila_synthesize_stream_ex(
     if (!engine || !text || !callback) return nullptr;
     std::string ref_text;
     VoiceCloneMode mode = VoiceCloneMode::Auto;
-    if (!parse_tts_options(options, ref_text, mode)) {
+    uint64_t sampling_seed = 0;
+    bool use_fixed_seed = false;
+    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed)) {
         engine->engine.set_error(EngineErrorCode::InvalidArgument, "Invalid AilaTTSOptions");
         return nullptr;
     }
     auto* stream = new AilaTTSStream();
 
     GenerationConfig cpp_cfg = to_cpp_config(config);
+    cpp_cfg.use_fixed_seed = use_fixed_seed;
+    cpp_cfg.sampling_seed = sampling_seed;
 
     stream->worker = engine->engine.synthesizeSpeechStream(
         std::string(text),

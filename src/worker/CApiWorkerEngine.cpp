@@ -281,6 +281,8 @@ bool CApiWorkerEngine::process_audio(
             AilaTTSOptions options = aila_tts_options_default();
             options.reference_text = request.has_reference_text ? request.reference_text.c_str() : nullptr;
             options.voice_clone_mode = static_cast<AilaVoiceCloneMode>(request.voice_clone_mode);
+            options.sampling_seed = request.has_sampling_seed ? request.sampling_seed : 0;
+            options.use_fixed_seed = request.has_sampling_seed ? 1 : 0;
             return aila_synthesize_ex(
                 engine_, request.text.c_str(),
                 request.has_reference_audio_path ? request.reference_audio_path.c_str() : nullptr,
@@ -340,6 +342,8 @@ int CApiWorkerEngine::synthesize_stream(
     AilaTTSOptions options = aila_tts_options_default();
     options.reference_text = request.has_reference_text ? request.reference_text.c_str() : nullptr;
     options.voice_clone_mode = static_cast<AilaVoiceCloneMode>(request.voice_clone_mode);
+    options.sampling_seed = request.has_sampling_seed ? request.sampling_seed : 0;
+    options.use_fixed_seed = request.has_sampling_seed ? 1 : 0;
     AilaTTSStream* stream = aila_synthesize_stream_ex(
         engine_, request.text.c_str(),
         request.has_reference_audio_path ? request.reference_audio_path.c_str() : nullptr,

@@ -760,8 +760,18 @@ AILA_API int aila_synthesize_ex(
         if (sz >= offsetof(AilaTTSOptions, voice_clone_mode) + sizeof(options->voice_clone_mode)) {
             safe_options.voice_clone_mode = options->voice_clone_mode;
         }
+        if (sz >= offsetof(AilaTTSOptions, sampling_seed) + sizeof(options->sampling_seed)) {
+            safe_options.sampling_seed = options->sampling_seed;
+        }
+        if (sz >= offsetof(AilaTTSOptions, use_fixed_seed) + sizeof(options->use_fixed_seed)) {
+            if (options->use_fixed_seed != 0 && options->use_fixed_seed != 1) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions use_fixed_seed is invalid"); } catch (...) {}
+                return AILA_ERR_INVALID_ARGUMENT;
+            }
+            safe_options.use_fixed_seed = options->use_fixed_seed;
+        }
         if (sz >= sizeof(AilaTTSOptions)) {
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 if (options->reserved[i] != 0) {
                     if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions reserved fields must be 0"); } catch (...) {}
                     return AILA_ERR_INVALID_ARGUMENT;
@@ -852,8 +862,18 @@ AILA_API AilaTTSStream* aila_synthesize_stream_ex(
         if (sz >= offsetof(AilaTTSOptions, voice_clone_mode) + sizeof(options->voice_clone_mode)) {
             options_copy.voice_clone_mode = options->voice_clone_mode;
         }
+        if (sz >= offsetof(AilaTTSOptions, sampling_seed) + sizeof(options->sampling_seed)) {
+            options_copy.sampling_seed = options->sampling_seed;
+        }
+        if (sz >= offsetof(AilaTTSOptions, use_fixed_seed) + sizeof(options->use_fixed_seed)) {
+            if (options->use_fixed_seed != 0 && options->use_fixed_seed != 1) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions use_fixed_seed is invalid"); } catch (...) {}
+                return nullptr;
+            }
+            options_copy.use_fixed_seed = options->use_fixed_seed;
+        }
         if (sz >= sizeof(AilaTTSOptions)) {
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 if (options->reserved[i] != 0) {
                     if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions reserved fields must be 0"); } catch (...) {}
                     return nullptr;

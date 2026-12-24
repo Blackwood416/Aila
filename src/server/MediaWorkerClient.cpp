@@ -784,7 +784,7 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
     const bool useSimpleInMemory =
         params.voice.empty() && params.instruct.empty() && params.language.empty() &&
         params.referenceAudioBytes.empty() && params.referenceText.empty() &&
-        params.voiceCloneMode == 0;
+        params.voiceCloneMode == 0 && !params.useFixedSeed;
 
     const std::string configJson = BuildLegacyConfigJson(
         params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens);
@@ -849,7 +849,9 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
         ",\"config\":" + configJson +
         ",\"outputWavPath\":" + JsonString(outWav.Utf8Path()) +
         ",\"referenceText\":" + NullableJsonString(params.referenceText) +
-        ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) + "}";
+        ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) +
+        (params.useFixedSeed ? ",\"seed\":" + std::to_string(params.samplingSeed) : std::string()) +
+        "}";
 
     const ipc::Frame resp = RequestLocked("tts.synthesize", payload, {}, std::chrono::minutes(10));
     if (resp.header.kind == "error") {

@@ -66,7 +66,7 @@ Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented
 | `POST /v1/chat/completions` | Bearer | JSON or SSE streaming chat completions, function tool calling (cross-turn short `tool_call_id` reuse), reasoning budget, LCP prefix caching, and base64 `image_url`/`image` vision (<= 16 MiB/image, <= 64 MiB body; rejects remote URLs) |
 | `POST /v1/audio/transcriptions` | Bearer | Whisper-compatible ASR (`multipart/form-data` `file` or JSON `audio_base64`; `json`/`verbose_json`/`text`) |
 | `POST /v1/audio/alignments` | Bearer | Qwen3-ForcedAligner word/char millisecond timestamps (`file`+`text`+`language` or JSON) |
-| `POST /v1/audio/speech` | Bearer | OpenAI-compatible TTS (`application/json` `input`, `speaker`/`voice`, `instruct`, `reference_audio_base64` cloning; returns `audio/wav` or raw `pcm`) |
+| `POST /v1/audio/speech` | Bearer | OpenAI-compatible TTS (`application/json` `input`, `speaker`/`voice`, `instruct`, `reference_audio_base64` cloning, optional `seed`; returns `audio/wav` or raw `pcm`) |
 | `POST /v1/vision/detections` | Bearer | YOLO26 detection (`multipart/form-data` `image`/`file` or JSON `image_base64`/`image_url`) |
 | `GET /api/telemetry` | Bearer | Live 1 Hz JSON telemetry (`model`, `state`, `speed` pure-decode `tok/s` excluding TTFT, `hardware`, `engine`, `slots`, `workers[]`, `recent_requests`) |
 | `POST /api/cache/lock` | Bearer | Pin/unpin prefix cache slot (`{session_id, locked}`) |

@@ -513,7 +513,9 @@ typedef struct AilaTTSOptions {
     uint32_t struct_size;                /* set to sizeof(AilaTTSOptions) */
     const char* reference_text;          /* UTF-8 reference transcript for ICL */
     AilaVoiceCloneMode voice_clone_mode; /* Auto, Icl, or XVectorOnly */
-    int reserved[6];                     /* must be zero */
+    uint64_t sampling_seed;              /* valid when use_fixed_seed != 0 */
+    int use_fixed_seed;                  /* 0=default, 1=use sampling_seed */
+    int reserved[3];                     /* must be zero */
 } AilaTTSOptions;
 
 AILA_API AilaTTSOptions aila_tts_options_default(void);
