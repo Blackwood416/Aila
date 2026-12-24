@@ -1154,14 +1154,27 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         auto* bases = reinterpret_cast<int*>(host_base);
         auto* tokens = reinterpret_cast<int*>(host_base + tok_off);
         auto* ranks = reinterpret_cast<int*>(host_base + rnk_off);
+        const bool use_online_mlx4 =
+            is_mlx_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+            (intermediate % 64 == 0) && (hidden % 128 == 0);
         auto* slots = reinterpret_cast<ops::MoeExpertSlotDev*>(host_base + slt_off);
+        auto* mlx4_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(host_base + slt_off);
+        auto pack_slot = [&](int b, const ops::MoeExpertSlotDev& src) {
+            if (use_online_mlx4) {
+                mlx4_slots[b] = aurex::MoeMlx4SlotDesc{
+                    src.mlx4_gu_weight(), src.mlx4_gu_scales(), src.mlx4_gu_biases(),
+                    src.mlx4_dn_weight(), src.mlx4_dn_scales(), src.mlx4_dn_biases()};
+            } else {
+                slots[b] = src;
+            }
+        };
 
         int packed = 0;
         if (xmx_route_bucketed_) {
             for (int b = 0; b < b_count; ++b) {
                 const auto& m = xmx_members_[chunk_begin + b];
                 bases[b] = packed;
-                slots[b] = adaptive_prefill_slots_[m.expert];
+                pack_slot(b, adaptive_prefill_slots_[m.expert]);
                 const int src_off = expert_offsets_host_[m.expert] + m.offset;
                 std::memcpy(tokens + packed, expert_map_token_host_ + src_off, size_t(m.rows) * sizeof(int));
                 std::memcpy(ranks + packed, expert_map_rank_host_ + src_off, size_t(m.rows) * sizeof(int));
@@ -1173,7 +1186,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
             for (int b = 0; b < b_count; ++b) {
                 const auto& m = xmx_members_[chunk_begin + b];
                 bases[b] = packed;
-                slots[b] = adaptive_prefill_slots_[m.expert];
+                pack_slot(b, adaptive_prefill_slots_[m.expert]);
                 expert_offsets_host_[m.expert] = b;
                 expert_curr_pos_host_[m.expert] = 0;
                 packed += m.rows;
@@ -1192,15 +1205,17 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
             }
         }
 
+        const size_t slot_elem_bytes = use_online_mlx4
+            ? sizeof(aurex::MoeMlx4SlotDesc) : sizeof(ops::MoeExpertSlotDev);
         if (use_compact_pinned) {
-            ctx.queue().memcpy(dev_base, host_base, c_slots_off + c_slots_bytes);
+            ctx.queue().memcpy(dev_base, host_base, c_slots_off + size_t(b_count) * slot_elem_bytes);
             xmx_plan_cursor_ += int(c_total_bytes);
         } else {
             ctx.queue().memcpy(dev_base, bases, size_t(b_count + 1) * sizeof(int));
             ctx.queue().memcpy(dev_base + tok_off, tokens, size_t(packed) * sizeof(int));
             ctx.queue().memcpy(dev_base + rnk_off, ranks, size_t(packed) * sizeof(int));
-            ctx.queue().memcpy(dev_base + slt_off, slots,
-                               size_t(b_count) * sizeof(ops::MoeExpertSlotDev));
+            ctx.queue().memcpy(dev_base + slt_off, host_base + slt_off,
+                               size_t(b_count) * slot_elem_bytes);
         }
 
         ops::MoeExpertXmxChunk chunk{};
@@ -1213,6 +1228,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         chunk.member_token_ids = reinterpret_cast<const int*>(dev_base + tok_off);
         chunk.member_ranks = reinterpret_cast<const int*>(dev_base + rnk_off);
         chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(dev_base + slt_off);
+        chunk.mlx4_slots = use_online_mlx4 ? (dev_base + slt_off) : nullptr;
         last = ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, bank, x_dev, down_dev,
                                                  hidden, intermediate, 64, &ready, &last_dequant);
         xmx_bank_ ^= 1;

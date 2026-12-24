@@ -246,7 +246,7 @@ sycl::event submit_gather(Context& ctx, const MoeExpertXmxScratch& s,
     const size_t vecs_per_row = size_t(hidden) / 8;
     if (vecs_per_row % 32 == 0) {
         return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.depends_on(dep);
+            if (dep != sycl::event{}) cgh.depends_on(dep);
             cgh.parallel_for(
                 sycl::nd_range<3>(sycl::range<3>(size_t(experts), size_t(rows_per_band), vecs_per_row),
                                   sycl::range<3>(1, 1, 32)),
@@ -332,7 +332,7 @@ sycl::event submit_gather_compact(Context& ctx, const MoeExpertXmxScratch& s,
     const size_t vecs_per_row = size_t(hidden) / 8;
     if (vecs_per_row % 32 == 0) {
         return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.depends_on(dep);
+            if (dep != sycl::event{}) cgh.depends_on(dep);
             cgh.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>(size_t(total_rows), vecs_per_row),
                                   sycl::range<2>(1, 32)),
@@ -358,7 +358,7 @@ sycl::event submit_gather_compact(Context& ctx, const MoeExpertXmxScratch& s,
         });
     }
     return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.depends_on(dep);
+        if (dep != sycl::event{}) cgh.depends_on(dep);
         cgh.parallel_for(
             sycl::range<1>(size_t(total_rows) * vecs_per_row),
             [=](sycl::id<1> idx) {
@@ -816,6 +816,24 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
     if (compact) {
         const int B = chunk.num_experts;
         const int rows = chunk.total_rows;
+        if (chunk.is_mlx4 && chunk.mlx4_slots != nullptr && !scratch.c1_f32 && !scratch.w_kn &&
+            blocksize == 64 && (intermediate % 64 == 0) && (hidden % 128 == 0)) {
+            // Online-dequant MLX4 XMX path: eliminates submit_dequant and BF16 weight DRAM round-trip.
+            // Gather runs immediately (independent of weight staging 'ready'); SwiGLU waits on 'ready'.
+            (void)submit_gather_compact<bf16>(ctx, scratch, chunk, x, hidden, sycl::event{});
+            const auto* mlx4_slots = static_cast<const aurex::MoeMlx4SlotDesc*>(chunk.mlx4_slots);
+            const sycl::event* weight_dep = (ready != nullptr && *ready != sycl::event{}) ? ready : nullptr;
+            (void)aurex::grouped_swiglu_gemm_mlx4_bf16(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a1), mlx4_slots,
+                chunk.member_row_base, static_cast<bf16*>(scratch.a2),
+                B, rows, intermediate, hidden, weight_dep);
+            sycl::event ev_down = aurex::grouped_gemm_mlx4_down_f32(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a2), mlx4_slots,
+                chunk.member_row_base, static_cast<float*>(scratch.c2),
+                B, rows, hidden, intermediate);
+            if (dequant_done != nullptr) *dequant_done = ev_down;
+            return submit_scatter_compact(ctx, scratch, chunk, down_acc, hidden);
+        }
         sycl::event last =
             submit_dequant<bf16>(ctx, scratch, chunk, bank, hidden, intermediate, blocksize, ready);
         if (dequant_done != nullptr) *dequant_done = last;

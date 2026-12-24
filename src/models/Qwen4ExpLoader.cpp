@@ -2217,15 +2217,31 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
                 float* warm_down = reinterpret_cast<float*>(scratch + down_off);
                 ctx.queue().memset(warm_x, 0, x_bytes);
                 ctx.queue().memset(warm_down, 0, down_bytes);
-                (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
-                                                        warm_down, hidden, intermediate, 64,
-                                                        nullptr, nullptr);
-                // Also warm the 128-row band so LargeTile (BM=128) grouped_gemm_bf16 is pre-warmed.
-                chunk.rows_per_band = 128;
-                (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
-                                                        warm_down, hidden, intermediate, 64,
-                                                        nullptr, nullptr);
-                xmx_warmed = 2;
+                if (is_mlx_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+                    (intermediate % 64 == 0) && (hidden % 128 == 0)) {
+                    const ops::MoeExpertSlotDev src_slot = plan_slots[0];
+                    auto* mlx4_dst = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(plan_host + xmx_slots_off_);
+                    mlx4_dst[0] = aurex::MoeMlx4SlotDesc{
+                        src_slot.mlx4_gu_weight(), src_slot.mlx4_gu_scales(), src_slot.mlx4_gu_biases(),
+                        src_slot.mlx4_dn_weight(), src_slot.mlx4_dn_scales(), src_slot.mlx4_dn_biases()};
+                    ctx.queue().memcpy(xmx_plan_dev_[0] + xmx_slots_off_, mlx4_dst, sizeof(aurex::MoeMlx4SlotDesc));
+                    chunk.total_rows = 1;
+                    chunk.mlx4_slots = xmx_plan_dev_[0] + xmx_slots_off_;
+                    (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
+                                                            warm_down, hidden, intermediate, 64,
+                                                            nullptr, nullptr);
+                    xmx_warmed = 1;
+                } else {
+                    (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
+                                                            warm_down, hidden, intermediate, 64,
+                                                            nullptr, nullptr);
+                    // Also warm the 128-row band so LargeTile (BM=128) grouped_gemm_bf16 is pre-warmed.
+                    chunk.rows_per_band = 128;
+                    (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
+                                                            warm_down, hidden, intermediate, 64,
+                                                            nullptr, nullptr);
+                    xmx_warmed = 2;
+                }
             }
         }
 

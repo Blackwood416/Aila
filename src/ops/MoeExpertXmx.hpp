@@ -47,6 +47,7 @@ struct MoeExpertXmxChunk {
     const int* member_token_ids = nullptr;   // [member_row_base[B]] activation token ids
     const int* member_ranks = nullptr;       // [member_row_base[B]] activation top-k ranks
     const MoeExpertSlotDev* slots = nullptr; // [B] NF4 or MLX4 slot descriptors
+    const void* mlx4_slots = nullptr;        // optional [B] aurex::MoeMlx4SlotDesc for online-dequant MLX4 XMX
     bool is_mlx4 = false;                    // true when slots carry MLX affine 4-bit weights
 };
 
