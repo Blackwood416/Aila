@@ -137,6 +137,9 @@ int main(int argc, char** argv) {
     bool bf16_scales = false;
     int reserve_mb_override = -1;
     bool freeze_experts = false;
+    bool skip_edge_cases = false;
+    std::string target_dir_arg;
+    std::string draft_dir_arg;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--gpu-codebooks") codebooks_on_host = false;
@@ -146,22 +149,38 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-scales") bf16_scales = true;
         else if (a == "--reserve-mb" && i + 1 < argc) reserve_mb_override = std::atoi(argv[++i]);
         else if (a == "--freeze-experts") freeze_experts = true;
+        else if (a == "--skip-edge-cases") skip_edge_cases = true;
+        else if (a == "--target" && i + 1 < argc) target_dir_arg = argv[++i];
+        else if (a == "--draft" && i + 1 < argc) draft_dir_arg = argv[++i];
     }
 
-    const std::string target_dir = "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4";
     const char* home = std::getenv("HOME");
-    const std::string draft_dir = std::string(home ? home : "/home/axis") + "/models/Qwen4-35B-A3B-Dflash2";
+    const std::string default_win_target = "D:/QwenModels/Qwen4-35B-A3B-BNB-NF4";
+    const std::string default_win_draft = "D:/QwenModels/Qwen4-35B-A3B-Dflash2";
+    const std::string target_dir = !target_dir_arg.empty()
+        ? target_dir_arg
+        : (fs::exists(default_win_target) ? default_win_target : "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4");
+    const std::string draft_dir = !draft_dir_arg.empty()
+        ? draft_dir_arg
+        : (fs::exists(default_win_draft) ? default_win_draft
+           : (std::string(home ? home : "/home/axis") + "/models/Qwen4-35B-A3B-Dflash2"));
 
     if (!fs::exists(target_dir) || !fs::exists(draft_dir)) {
-        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found.\n";
+        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found (" << target_dir << " / " << draft_dir << ").\n";
         return 77;
     }
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.
     aila::test::set_env("AILA_Q4E_MTP_ENABLE", "0");
-    const int default_reserve = (quant_mode == aila::DFlash2QuantMode::BF16)
-        ? (codebooks_on_host ? 2150 : 2450)
-        : (codebooks_on_host ? 1750 : 2050);
+    int default_reserve = codebooks_on_host ? 1750 : 2050;
+    if (quant_mode == aila::DFlash2QuantMode::BF16) {
+        default_reserve = codebooks_on_host ? 2150 : 2450;
+    } else if (quant_mode == aila::DFlash2QuantMode::Mlx8BackboneFc) {
+        default_reserve = codebooks_on_host ? 1950 : 2250;
+    } else if (quant_mode == aila::DFlash2QuantMode::Mlx6BackboneFc ||
+               quant_mode == aila::DFlash2QuantMode::Mlx5BackboneFc) {
+        default_reserve = codebooks_on_host ? 1850 : 2150;
+    }
     const int reserve_mb = (reserve_mb_override > 0) ? reserve_mb_override : default_reserve;
     aila::test::set_env("AILA_Q4E_VRAM_RESERVE_MB", std::to_string(reserve_mb));
 
@@ -178,7 +197,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Loading Qwen4-35B-A3B NF4 target (codebooks_on_host=" << (codebooks_on_host ? 1 : 0) << ")...\n";
+    std::cout << "Loading target=" << target_dir
+              << " (quant=" << aila::DFlash2QuantModeName(quant_mode)
+              << ", scales=" << (bf16_scales ? "bf16" : "f32")
+              << ", reserve_mb=" << reserve_mb
+              << ", codebooks_on_host=" << (codebooks_on_host ? 1 : 0) << ")...\n";
     ModelWeights weights = LoadModelWeightsLazy(target_dir, &ctx, /*include_visual=*/false);
     Qwen4ExpBnb4Backend backend;
     if (!backend.load(ctx, weights, spec, /*max_seq_len=*/4096, &err)) {
@@ -186,8 +209,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     const size_t target_vram = ctx.current_allocated_bytes();
+    const int total_experts = backend.num_hidden_layers() * backend.adaptive_cache().NumExpertsPerLayer();
+    const int gpu_slots = backend.adaptive_cache().NumGpuSlots();
+    const double residency_pct = total_experts > 0
+        ? (100.0 * static_cast<double>(gpu_slots) / static_cast<double>(total_experts)) : 0.0;
     std::cout << "Target loaded. VRAM=" << std::fixed << std::setprecision(1)
-              << (static_cast<double>(target_vram) / (1024.0 * 1024.0)) << " MB\n";
+              << (static_cast<double>(target_vram) / (1024.0 * 1024.0)) << " MB"
+              << " experts_gpu=" << gpu_slots << "/" << total_experts
+              << " (" << residency_pct << "%)\n";
 
     std::cout << "Loading Qwen4-35B-A3B-Dflash2 drafter...\n";
     aila::DFlash2Runtime rt;
@@ -229,6 +258,19 @@ int main(int argc, char** argv) {
     const int max_new_tokens = max_new_tokens_arg;
     int exact_prompts = 0;
     int pidx = 0;
+    int agg_prompts = 0;
+    int agg_norm_dec_n = 0;
+    int agg_df_dec_n = 0;
+    double agg_norm_dc_ms = 0.0;
+    double agg_df_dc_ms = 0.0;
+    uint64_t agg_steps = 0;
+    uint64_t agg_emitted = 0;
+    uint64_t agg_accepted = 0;
+    double agg_draft_ms = 0.0;
+    double agg_verify_ms = 0.0;
+    double agg_rollback_ms = 0.0;
+    double agg_ctx_ms = 0.0;
+    std::vector<uint64_t> agg_pos(static_cast<size_t>(std::max(0, rt.Config().num_proposals())), 0);
     for (const auto& [name, text] : prompts) {
         if (pidx++ >= num_prompts_arg) break;
         auto prompt_ids = tok.encode(text);
@@ -245,6 +287,23 @@ int main(int argc, char** argv) {
         auto df_toks = run_dflash2_greedy(ctx, backend, *session, rt, *dflash_state, tok, prompt_ids, max_new_tokens, df_pf, df_dc, dh, dm);
         const int df_dec_n = std::max(1, static_cast<int>(df_toks.size()) - 1);
         const double df_tps = 1000.0 * df_dec_n / std::max(df_dc, 1e-3);
+
+        agg_prompts += 1;
+        agg_norm_dec_n += norm_dec_n;
+        agg_df_dec_n += df_dec_n;
+        agg_norm_dc_ms += norm_dc;
+        agg_df_dc_ms += df_dc;
+        const auto& st = rt.Stats();
+        agg_steps += st.verify_steps;
+        agg_emitted += st.total_emitted;
+        agg_accepted += st.total_accepted_draft;
+        agg_draft_ms += st.draft_embed_ms + st.draft_forward_ms + st.draft_lmhead_ms + st.selector_ms;
+        agg_verify_ms += st.verify_ms;
+        agg_rollback_ms += st.rollback_ms;
+        agg_ctx_ms += st.ctx_append_ms;
+        for (size_t j = 0; j < std::min(agg_pos.size(), st.pos_accepts.size()); ++j) {
+            agg_pos[j] += st.pos_accepts[j];
+        }
 
         int first_diff = -1;
         const size_t min_len = std::min(norm_toks.size(), df_toks.size());
@@ -274,6 +333,7 @@ int main(int argc, char** argv) {
 
     // Edge Case 1: Budget truncation (< block_size=8) + Edge Case 2: Post-rollback continuation!
     // Freeze adaptive MoE cache swaps during this deterministic state-equivalence test.
+    if (!skip_edge_cases) {
     std::cout << "\n=== Edge Case 1 & 2: Budget Truncation (5 < 8) + Post-Rollback Continuation ===\n";
     {
         backend.SetColdEpochEnabled(false);
@@ -321,7 +381,33 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Post-rollback continuation 100% exact!\n";
         backend.SetColdEpochEnabled(true);
     }
+    }
 
-    std::cout << "\nSummary: exact prompts = " << exact_prompts << "/" << prompts.size() << "\n";
+    const double agg_norm_tps = 1000.0 * agg_norm_dec_n / std::max(agg_norm_dc_ms, 1e-3);
+    const double agg_df_tps = 1000.0 * agg_df_dec_n / std::max(agg_df_dc_ms, 1e-3);
+    const double agg_eal = agg_steps > 0 ? static_cast<double>(agg_emitted) / static_cast<double>(agg_steps) : 0.0;
+    const double inv_s = agg_steps > 0 ? (1.0 / static_cast<double>(agg_steps)) : 0.0;
+    std::cout << "\n=== AGGREGATE (" << agg_prompts << " prompts) ===\n"
+              << "  quant=" << aila::DFlash2QuantModeName(quant_mode)
+              << " draft_vram=" << std::fixed << std::setprecision(1)
+              << (static_cast<double>(rt.Draft().WeightDeviceBytes()) / (1024.0 * 1024.0)) << "MB"
+              << " total_vram=" << (static_cast<double>(total_vram) / (1024.0 * 1024.0)) << "MB"
+              << " experts_gpu=" << gpu_slots << "/" << total_experts << "(" << residency_pct << "%)\n"
+              << "  Normal=" << agg_norm_tps << " tok/s"
+              << " DFlash2=" << agg_df_tps << " tok/s"
+              << " Speedup=" << std::setprecision(2) << (agg_df_tps / std::max(agg_norm_tps, 1e-6)) << "x"
+              << " EAL=" << std::setprecision(3) << agg_eal
+              << " steps=" << agg_steps << " acc_draft=" << agg_accepted << "\n"
+              << "  ms/step: draft=" << (agg_draft_ms * inv_s)
+              << " verify=" << (agg_verify_ms * inv_s)
+              << " rollback=" << (agg_rollback_ms * inv_s)
+              << " ctx=" << (agg_ctx_ms * inv_s) << "\n"
+              << "  pos_accepts=[";
+    for (size_t j = 0; j < agg_pos.size(); ++j) {
+        if (j) std::cout << ",";
+        std::cout << agg_pos[j];
+    }
+    std::cout << "]\n";
+    std::cout << "Summary: exact prompts = " << exact_prompts << "/" << agg_prompts << "\n";
     return 0;
 }

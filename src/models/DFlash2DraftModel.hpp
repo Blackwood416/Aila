@@ -18,24 +18,64 @@ enum class DFlash2QuantMode {
     NF4Backbone = 1,   // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
     NF4BackboneFc = 2, // Q2: Q1 + feature projection fc NF4; conv/selector BF16
     NF4AllLinear = 3,  // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
+    Mlx8BackboneFc = 4, // MLX affine 8-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx6BackboneFc = 5, // MLX affine 6-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx4BackboneFc = 6, // MLX affine 4-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx3BackboneFc = 7, // MLX affine 3-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx2BackboneFc = 8, // MLX affine 2-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx5BackboneFc = 9, // MLX affine 5-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx4AllLinear = 10, // MLX affine 4-bit: backbone + fc + conv kernel_proj + selector hidden_proj
 };
+
+inline int DFlash2QuantModeMlxBits(DFlash2QuantMode mode) noexcept {
+    switch (mode) {
+        case DFlash2QuantMode::Mlx2BackboneFc: return 2;
+        case DFlash2QuantMode::Mlx3BackboneFc: return 3;
+        case DFlash2QuantMode::Mlx4BackboneFc:
+        case DFlash2QuantMode::Mlx4AllLinear:  return 4;
+        case DFlash2QuantMode::Mlx5BackboneFc: return 5;
+        case DFlash2QuantMode::Mlx6BackboneFc: return 6;
+        case DFlash2QuantMode::Mlx8BackboneFc: return 8;
+        default:                               return 0;
+    }
+}
+
+inline bool DFlash2QuantModeIsMlx(DFlash2QuantMode mode) noexcept {
+    return DFlash2QuantModeMlxBits(mode) > 0;
+}
 
 inline const char* DFlash2QuantModeName(DFlash2QuantMode mode) noexcept {
     switch (mode) {
-        case DFlash2QuantMode::BF16:          return "Q0/bf16";
-        case DFlash2QuantMode::NF4Backbone:   return "Q1/nf4-backbone";
-        case DFlash2QuantMode::NF4BackboneFc: return "Q2/nf4-backbone-fc";
-        case DFlash2QuantMode::NF4AllLinear:  return "Q3/nf4-all-linear";
+        case DFlash2QuantMode::BF16:           return "Q0/bf16";
+        case DFlash2QuantMode::NF4Backbone:    return "Q1/nf4-backbone";
+        case DFlash2QuantMode::NF4BackboneFc:  return "Q2/nf4-backbone-fc";
+        case DFlash2QuantMode::NF4AllLinear:   return "Q3/nf4-all-linear";
+        case DFlash2QuantMode::Mlx8BackboneFc: return "mlx8/backbone-fc";
+        case DFlash2QuantMode::Mlx6BackboneFc: return "mlx6/backbone-fc";
+        case DFlash2QuantMode::Mlx4BackboneFc: return "mlx4/backbone-fc";
+        case DFlash2QuantMode::Mlx3BackboneFc: return "mlx3/backbone-fc";
+        case DFlash2QuantMode::Mlx2BackboneFc: return "mlx2/backbone-fc";
+        case DFlash2QuantMode::Mlx5BackboneFc: return "mlx5/backbone-fc";
+        case DFlash2QuantMode::Mlx4AllLinear:  return "mlx4/all-linear";
     }
     return "Q0/bf16";
 }
 
 inline DFlash2QuantMode ParseDFlash2QuantMode(const std::string& raw) {
-    if (raw.empty() || raw == "bf16" || raw == "q0" || raw == "Q0") return DFlash2QuantMode::BF16;
+    if (raw.empty() || raw == "bf16" || raw == "BF16" || raw == "q0" || raw == "Q0") return DFlash2QuantMode::BF16;
     if (raw == "q1" || raw == "Q1" || raw == "nf4-backbone") return DFlash2QuantMode::NF4Backbone;
-    if (raw == "q2" || raw == "Q2" || raw == "nf4-backbone-fc" || raw == "nf4") return DFlash2QuantMode::NF4BackboneFc;
+    if (raw == "q2" || raw == "Q2" || raw == "nf4-backbone-fc" || raw == "nf4" || raw == "NF4") return DFlash2QuantMode::NF4BackboneFc;
     if (raw == "q3" || raw == "Q3" || raw == "nf4-all" || raw == "nf4-all-linear") return DFlash2QuantMode::NF4AllLinear;
-    throw std::invalid_argument("Unknown DFlash2 quant mode: " + raw + " (expected bf16|nf4|q1|q2|q3)");
+    if (raw == "mlx8" || raw == "MLX8" || raw == "mlx8-backbone-fc") return DFlash2QuantMode::Mlx8BackboneFc;
+    if (raw == "mlx6" || raw == "MLX6" || raw == "mlx6-backbone-fc") return DFlash2QuantMode::Mlx6BackboneFc;
+    if (raw == "mlx5" || raw == "MLX5" || raw == "mlx5-backbone-fc") return DFlash2QuantMode::Mlx5BackboneFc;
+    if (raw == "mlx4" || raw == "MLX4" || raw == "mlx4-backbone-fc") return DFlash2QuantMode::Mlx4BackboneFc;
+    if (raw == "mlx3" || raw == "MLX3" || raw == "mlx3-backbone-fc") return DFlash2QuantMode::Mlx3BackboneFc;
+    if (raw == "mlx2" || raw == "MLX2" || raw == "mlx2-backbone-fc") return DFlash2QuantMode::Mlx2BackboneFc;
+    if (raw == "mlx4-all" || raw == "MLX4-ALL" || raw == "mlx4-all-linear") return DFlash2QuantMode::Mlx4AllLinear;
+    throw std::invalid_argument(
+        "Unknown DFlash2 quant mode: " + raw +
+        " (expected bf16|nf4|q1|q2|q3|mlx2|mlx3|mlx4|mlx4-all|mlx5|mlx6|mlx8)");
 }
 
 struct DFlash2LoadOptions {
@@ -67,13 +107,15 @@ struct DFlash2DraftDist {
 };
 
 struct DFlash2LmHeadL0Desc {
-    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3 };
+    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3, MLX = 4 };
     Kind kind = Kind::None;
     const void* weight_ptr = nullptr;
     const void* scale_ptr = nullptr;
+    const void* bias_ptr = nullptr;
     bool weight_is_u8 = false;  // for W8A16 (false = I8, true = U8)
     bool scale_is_bf16 = false;
     int group_size = 64;
+    int bits = 4;               // for MLX affine
 };
 
 class DFlash2DraftModel {
@@ -213,11 +255,25 @@ private:
         bool valid() const noexcept { return packed.valid() && absmax.valid(); }
     };
 
+    struct MlxLinearWeight {
+        Tensor packed;   // [N, (K*bits)/32] u32
+        Tensor scales;   // [N, K/64] f32 or bf16
+        Tensor biases;   // [N, K/64] f32 or bf16
+        int out_features = 0;
+        int in_features = 0;
+        int bits = 0;
+        int group_size = 64;
+        bool valid() const noexcept {
+            return packed.valid() && scales.valid() && biases.valid() && bits > 0;
+        }
+    };
+
     struct GroupedConvWeights {
         Tensor base_kernel;      // [2, taps, hidden_size] bf16
         Tensor kernel_proj_w;    // [2*taps*num_groups, hidden_size] bf16
         Linear kernel_proj;
         Nf4LinearWeight kernel_proj_nf4;
+        MlxLinearWeight kernel_proj_mlx;
     };
 
     struct LayerWeights {
@@ -228,16 +284,20 @@ private:
         Tensor q_proj_w, k_proj_w, v_proj_w, o_proj_w;
         Linear q_proj, k_proj, v_proj, o_proj;
         Nf4LinearWeight q_proj_nf4, k_proj_nf4, v_proj_nf4, o_proj_nf4;
+        MlxLinearWeight q_proj_mlx, k_proj_mlx, v_proj_mlx, o_proj_mlx;
         Tensor q_norm_w, k_norm_w;
         Tensor gate_proj_w, up_proj_w, down_proj_w;
         Linear gate_proj, up_proj, down_proj;
         Nf4LinearWeight gate_up_nf4; // fused [2*I, H/2] for gemv/gemm_nf4_gate_up_swiglu_bf16
         Nf4LinearWeight down_proj_nf4;
+        MlxLinearWeight gate_up_mlx; // fused [2*I, (H*bits)/32] for gemv_mlx_affine_gate_up_swiglu_bf16
+        MlxLinearWeight down_proj_mlx;
     };
 
     void EnsureScratch(Context& ctx, int max_ctx_chunk);
     void RunLinear(Context& ctx, Linear& lin, const Tensor& raw_w,
                    const Nf4LinearWeight& nf4_w,
+                   const MlxLinearWeight& mlx_w,
                    Tensor& in, Tensor& out, int rows, int out_dim, int in_dim);
 
     Context* ctx_ = nullptr;
@@ -254,6 +314,7 @@ private:
     Tensor fc_w_;
     Linear fc_;
     Nf4LinearWeight fc_nf4_;
+    MlxLinearWeight fc_mlx_;
     Tensor hidden_norm_w_;
     Tensor final_norm_w_;
     std::vector<LayerWeights> layers_;
@@ -261,6 +322,7 @@ private:
     Tensor selector_hidden_proj_w_;
     Linear selector_hidden_proj_;
     Nf4LinearWeight selector_hidden_proj_nf4_;
+    MlxLinearWeight selector_hidden_proj_mlx_;
     Tensor pred_codebook_dev_;
     Tensor succ_codebook_dev_;
     const bf16* pred_codebook_host_ = nullptr;

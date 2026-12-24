@@ -506,12 +506,38 @@ void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& head_ctx, Qwen4ExpBnb4Backen
     }
     q4_mask_embeds_cached_ = false;
     const int mask_id = cfg.mask_token_id;
-    const auto& emb = q4_draft_target_->embed_host_.valid() ? q4_draft_target_->embed_host_ : head_target.embed_host_;
-    if (emb.valid() && mask_id >= 0 && mask_id < emb.shape[0]) {
+    const bool draft_has_emb = q4_draft_target_->embed_host_.valid() || q4_draft_target_->embed_mlx_host_.valid();
+    const auto& emb_src = draft_has_emb ? *q4_draft_target_ : head_target;
+    const int64_t emb_vocab = emb_src.embed_host_.valid() ? emb_src.embed_host_.shape[0] : emb_src.embed_mlx_host_.vocab;
+    if (emb_vocab > 0 && mask_id >= 0 && mask_id < emb_vocab) {
+        std::vector<uint8_t> mask_row(row_bytes);
+        if (emb_src.embed_host_.valid()) {
+            std::memcpy(mask_row.data(),
+                        emb_src.embed_host_.ptr + static_cast<size_t>(mask_id) * row_bytes,
+                        row_bytes);
+        } else {
+            const int words_per_row = H / 8;
+            const int groups_per_row = H / 64;
+            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(mask_id) * words_per_row;
+            const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(mask_id) * groups_per_row;
+            const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(mask_id) * groups_per_row;
+            auto* dst = reinterpret_cast<bf16*>(mask_row.data());
+            for (int g = 0; g < groups_per_row; ++g) {
+                const float sc = static_cast<float>(s_row[g]);
+                const float bi = static_cast<float>(b_row[g]);
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = w_row[g * 8 + w];
+                    const int base = g * 64 + w * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t q = (word >> (4 * j)) & 0xFu;
+                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
+                    }
+                }
+            }
+        }
         std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
-        const uint8_t* src_mask = emb.ptr + static_cast<size_t>(mask_id) * row_bytes;
         for (int r = 0; r < B - 1; ++r) {
-            std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, src_mask, row_bytes);
+            std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, mask_row.data(), row_bytes);
         }
         ctx_->memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
                          mask_rows.data(), mask_rows.size());
@@ -1955,7 +1981,35 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
 
     Context& dctx = ctx_ ? *ctx_ : ctx;
     Qwen4ExpBnb4Backend& dtarget = q4_draft_target_ ? *q4_draft_target_ : target;
-    const auto& emb_host = dtarget.embed_host_.valid() ? dtarget.embed_host_ : target.embed_host_;
+    const bool draft_has_emb = dtarget.embed_host_.valid() || dtarget.embed_mlx_host_.valid();
+    const auto& emb_src = draft_has_emb ? dtarget : target;
+    const int64_t emb_vocab = emb_src.embed_host_.valid() ? emb_src.embed_host_.shape[0] : emb_src.embed_mlx_host_.vocab;
+    const bool target_has_host_embed = target.embed_host_.valid() || target.embed_mlx_host_.valid();
+    auto load_anchor_host_row = [&](int token_id, bf16* dst) {
+        if (emb_src.embed_host_.valid()) {
+            std::memcpy(dst,
+                        emb_src.embed_host_.ptr + static_cast<size_t>(token_id) * static_cast<size_t>(H) * sizeof(bf16),
+                        static_cast<size_t>(H) * sizeof(bf16));
+        } else {
+            const int words_per_row = H / 8;
+            const int groups_per_row = H / 64;
+            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row;
+            const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(token_id) * groups_per_row;
+            const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(token_id) * groups_per_row;
+            for (int g = 0; g < groups_per_row; ++g) {
+                const float sc = static_cast<float>(s_row[g]);
+                const float bi = static_cast<float>(b_row[g]);
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = w_row[g * 8 + w];
+                    const int base = g * 64 + w * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t q = (word >> (4 * j)) & 0xFu;
+                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
+                    }
+                }
+            }
+        }
+    };
 
     // 0. Kick off async Copy Engine GDN/PLE checkpoint capture across all stages BEFORE Drafter!
     const auto t0 = Clock::now();
@@ -1978,7 +2032,15 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
 
     {
         DFlash2LmHeadL0Desc lm_desc{};
-        if (dtarget.lmHeadNf4Enabled_) {
+        if (dtarget.lmHeadMlxEnabled_ && dtarget.lm_head_mlx_.valid()) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::MLX;
+            lm_desc.weight_ptr = dtarget.lm_head_mlx_.packed_weight_tensor()->data();
+            lm_desc.scale_ptr = dtarget.lm_head_mlx_.scales_tensor()->data();
+            lm_desc.bias_ptr = dtarget.lm_head_mlx_.biases_tensor()->data();
+            lm_desc.scale_is_bf16 = (dtarget.lm_head_mlx_.scales_tensor()->dtype() == aila::DType::bf16);
+            lm_desc.group_size = dtarget.lm_head_mlx_.group_size();
+            lm_desc.bits = dtarget.lm_head_mlx_.bits();
+        } else if (dtarget.lmHeadNf4Enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
             lm_desc.weight_ptr = dtarget.lm_head_nf4_weight_.data();
             lm_desc.scale_ptr = dtarget.lm_head_nf4_absmax_.data();
@@ -1993,16 +2055,14 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
             lm_desc.group_size = 64;
         }
 
-        const bool has_host_anchor = (q4_mask_embeds_cached_ && emb_host.valid() &&
-                                      anchor_token >= 0 && anchor_token < emb_host.shape[0]);
+        const bool has_host_anchor = (q4_mask_embeds_cached_ && q4_anchor_embed_host_ != nullptr &&
+                                      emb_vocab > 0 && anchor_token >= 0 && anchor_token < emb_vocab);
         if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
-            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-            const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
-                emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+            load_anchor_host_row(anchor_token, reinterpret_cast<bf16*>(q4_anchor_embed_host_));
             const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
             t1 = Clock::now();
             used_l0_draft = draft_.TryRunDraftAndSelectL0(
-                dctx, state, anchor_host_src, mask_dev, nullptr,
+                dctx, state, reinterpret_cast<const bf16*>(q4_anchor_embed_host_), mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
                 proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr);
             if (used_l0_draft) {
@@ -2016,12 +2076,10 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
     if (!used_l0_draft) {
         // Fallback: eager SYCL Draft + LM Head + Selector on Tail GPU
         bf16* draft_input_embeds = nullptr;
-        if (q4_mask_embeds_cached_ && emb_host.valid() && q4_anchor_embed_host_ &&
-            anchor_token >= 0 && anchor_token < emb_host.shape[0]) {
+        if (q4_mask_embeds_cached_ && emb_vocab > 0 && q4_anchor_embed_host_ &&
+            anchor_token >= 0 && anchor_token < emb_vocab) {
             const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-            std::memcpy(q4_anchor_embed_host_,
-                        emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes,
-                        row_bytes);
+            load_anchor_host_row(anchor_token, reinterpret_cast<bf16*>(q4_anchor_embed_host_));
             (void)dctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
             draft_input_embeds = block_embeds_dev_.data_as<bf16>();
         } else {
@@ -2198,7 +2256,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
         const int chunk_start_pos = session.CurrentLength();
 
         const auto tv0 = Clock::now();
-        if (!target.embed_host_.valid()) {
+        if (!target_has_host_embed) {
             ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data() + off,
                            static_cast<size_t>(chunk) * sizeof(int32_t));
         }
@@ -2239,8 +2297,8 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                 st.backend->dflash2_capture_.linear_inputs_stride = B;
                 st.backend->dflash2_capture_.indexer_tail_rollback_safe = true;
                 const bool stage_idle = st.is_last_stage
-                    ? (off == 0 && used_l0_draft && pre_captured_chunk0 && target.embed_host_.valid())
-                    : (st.sycl_queue_idle && target.embed_host_.valid());
+                    ? (off == 0 && used_l0_draft && pre_captured_chunk0 && target_has_host_embed)
+                    : (st.sycl_queue_idle && target_has_host_embed);
                 st.backend->mtp_sycl_idle_for_l0_ = stage_idle;
             }
 
@@ -2762,7 +2820,34 @@ void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
     Qwen4ExpBnb4Backend& dtarget = q4_draft_target_ ? *q4_draft_target_ : target;
     auto& tail_sess = Q4StageSession(session, q4_stages_.size() - 1);
     const int start_pos = tail_sess.CurrentLength();
-    const auto& emb_host = dtarget.embed_host_.valid() ? dtarget.embed_host_ : target.embed_host_;
+    const bool draft_has_emb = dtarget.embed_host_.valid() || dtarget.embed_mlx_host_.valid();
+    const auto& emb_src = draft_has_emb ? dtarget : target;
+    const int64_t emb_vocab = emb_src.embed_host_.valid() ? emb_src.embed_host_.shape[0] : emb_src.embed_mlx_host_.vocab;
+    auto load_anchor_host_row = [&](int token_id, bf16* dst) {
+        if (emb_src.embed_host_.valid()) {
+            std::memcpy(dst,
+                        emb_src.embed_host_.ptr + static_cast<size_t>(token_id) * static_cast<size_t>(H) * sizeof(bf16),
+                        static_cast<size_t>(H) * sizeof(bf16));
+        } else {
+            const int words_per_row = H / 8;
+            const int groups_per_row = H / 64;
+            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row;
+            const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(token_id) * groups_per_row;
+            const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(token_id) * groups_per_row;
+            for (int g = 0; g < groups_per_row; ++g) {
+                const float sc = static_cast<float>(s_row[g]);
+                const float bi = static_cast<float>(b_row[g]);
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = w_row[g * 8 + w];
+                    const int base = g * 64 + w * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t q = (word >> (4 * j)) & 0xFu;
+                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
+                    }
+                }
+            }
+        }
+    };
 
     const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
@@ -2775,7 +2860,15 @@ void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
     bool used_l0_draft = false;
 
     DFlash2LmHeadL0Desc lm_desc{};
-    if (dtarget.lmHeadNf4Enabled_) {
+    if (dtarget.lmHeadMlxEnabled_ && dtarget.lm_head_mlx_.valid()) {
+        lm_desc.kind = DFlash2LmHeadL0Desc::Kind::MLX;
+        lm_desc.weight_ptr = dtarget.lm_head_mlx_.packed_weight_tensor()->data();
+        lm_desc.scale_ptr = dtarget.lm_head_mlx_.scales_tensor()->data();
+        lm_desc.bias_ptr = dtarget.lm_head_mlx_.biases_tensor()->data();
+        lm_desc.scale_is_bf16 = (dtarget.lm_head_mlx_.scales_tensor()->dtype() == aila::DType::bf16);
+        lm_desc.group_size = dtarget.lm_head_mlx_.group_size();
+        lm_desc.bits = dtarget.lm_head_mlx_.bits();
+    } else if (dtarget.lmHeadNf4Enabled_) {
         lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
         lm_desc.weight_ptr = dtarget.lm_head_nf4_weight_.data();
         lm_desc.scale_ptr = dtarget.lm_head_nf4_absmax_.data();
@@ -2790,15 +2883,13 @@ void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
         lm_desc.group_size = 64;
     }
 
-    const bool has_host_anchor = (q4_mask_embeds_cached_ && emb_host.valid() &&
-                                  anchor_token >= 0 && anchor_token < emb_host.shape[0]);
+    const bool has_host_anchor = (q4_mask_embeds_cached_ && q4_anchor_embed_host_ != nullptr &&
+                                  emb_vocab > 0 && anchor_token >= 0 && anchor_token < emb_vocab);
     if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
-        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-        const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
-            emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+        load_anchor_host_row(anchor_token, reinterpret_cast<bf16*>(q4_anchor_embed_host_));
         const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
         used_l0_draft = draft_.TryRunDraftAndSelectL0(
-            dctx, state, anchor_host_src, mask_dev, nullptr,
+            dctx, state, reinterpret_cast<const bf16*>(q4_anchor_embed_host_), mask_dev, nullptr,
             start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
             proposals, &out_ctx.draft_margins, sel_sampling,
             do_sample ? &out_ctx.draft_dist : nullptr);
@@ -2809,9 +2900,7 @@ void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
             throw std::runtime_error("DFlash2 PP-Spec-PingPong requires host-resident anchor embeddings");
         }
         const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-        std::memcpy(q4_anchor_embed_host_,
-                    emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes,
-                    row_bytes);
+        load_anchor_host_row(anchor_token, reinterpret_cast<bf16*>(q4_anchor_embed_host_));
         (void)dctx.memcpy_h2d_async(block_embeds_dev_.data(), q4_anchor_embed_host_, row_bytes);
         Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
         bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
@@ -2933,7 +3022,8 @@ void DFlash2Runtime::RunQwen4ExpSpecStage0(
     const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
     const int off = sctx.block_off;
 
-    if (!head_target.embed_host_.valid()) {
+    const bool head_has_host_embed = head_target.embed_host_.valid() || head_target.embed_mlx_host_.valid();
+    if (!head_has_host_embed) {
         head_ctx.memcpy_h2d(block_ids_dev_.data(), sctx.verify_ids.data() + off,
                             static_cast<size_t>(chunk) * sizeof(int32_t));
     }
@@ -2959,14 +3049,14 @@ void DFlash2Runtime::RunQwen4ExpSpecStage0(
     st0.backend->dflash2_capture_.linear_inputs_dev = st0.linear_inputs_dev.data_as<bf16>();
     st0.backend->dflash2_capture_.linear_inputs_stride = B;
     st0.backend->dflash2_capture_.indexer_tail_rollback_safe = true;
-    st0.backend->mtp_sycl_idle_for_l0_ = (st0.sycl_queue_idle && head_target.embed_host_.valid());
+    st0.backend->mtp_sycl_idle_for_l0_ = (st0.sycl_queue_idle && head_has_host_embed);
 
     const void* aux_src = (local_taps > 0) ? st0.stage_aux_buf.data() : nullptr;
     const size_t aux_bytes = static_cast<size_t>(chunk) * static_cast<size_t>(local_taps) *
                              static_cast<size_t>(H) * sizeof(bf16);
     head_target.ForwardVerifyStage0(
         head_ctx, *sctx.session,
-        head_target.embed_host_.valid() ? nullptr : block_ids_dev_.data_as<int>(),
+        head_has_host_embed ? nullptr : block_ids_dev_.data_as<int>(),
         sctx.verify_ids.data() + off, chunk, slot, aux_src, aux_bytes);
 
     sctx.stage0_was_l0 = st0.backend->last_forward_was_l0_;

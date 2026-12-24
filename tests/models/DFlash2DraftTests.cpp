@@ -552,6 +552,153 @@ void test_indexer_tail_compaction_rollback_invariants() {
     check(all_exact, "indexer_k tail_only rollback matches exact committed tail for all (start_pos, chunk=2..4, commit=1..chunk)");
 }
 
+void test_mlx_online_quant_alignment(Context& ctx, const std::string& model_dir) {
+    std::cout << "\n=== Test: MLX Affine Online Quantization Alignment (Eager vs L0 & vs BF16) ===\n";
+    if (!fs::exists(model_dir)) {
+        std::cout << "[SKIP] Missing DFlash2 model_dir: " << model_dir << "\n";
+        return;
+    }
+
+    aila::DFlash2DraftModel ref_draft;
+    aila::DFlash2LoadOptions ref_opts;
+    ref_opts.codebooks_on_host = true;
+    ref_opts.quant_mode = aila::DFlash2QuantMode::BF16;
+    std::string err;
+    if (!ref_draft.Load(ctx, model_dir, ref_opts, &err)) {
+        check(false, "BF16 baseline load failed: " + err);
+        return;
+    }
+    const auto& cfg = ref_draft.Config();
+    const int P = 12;
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int fc_in = cfg.num_taps() * H;
+
+    std::mt19937 rng(20261225u);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<bf16> ctx_h(static_cast<size_t>(P) * fc_in);
+    std::vector<bf16> blk_h(static_cast<size_t>(B) * H);
+    for (auto& v : ctx_h) v = bf16(dist(rng));
+    for (auto& v : blk_h) v = bf16(dist(rng));
+
+    Tensor ctx_dev = Tensor::allocate(ctx, {P, fc_in}, aila::DType::bf16);
+    Tensor blk_dev = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
+    ctx.memcpy_h2d(ctx_dev.data(), ctx_h.data(), ctx_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(blk_dev.data(), blk_h.data(), blk_h.size() * sizeof(bf16));
+
+    // Reference BF16 hidden states
+    auto ref_state = ref_draft.CreateState(ctx, 256);
+    ref_draft.AppendTargetContext(ctx, *ref_state, ctx_dev.data_as<bf16>(), 0, P);
+    Tensor& ref_hidden_t = ref_draft.ForwardBlock(ctx, *ref_state, blk_dev.data_as<bf16>(), P);
+    std::vector<bf16> ref_hidden(static_cast<size_t>(B) * H);
+    ctx.memcpy_d2h(ref_hidden.data(), ref_hidden_t.data(), ref_hidden.size() * sizeof(bf16));
+
+    // Build a synthetic MLX 4-bit LM head to test TryRunDraftAndSelectL0 Kind::MLX
+    const int lm_words = H / 8;
+    const int lm_groups = H / 64;
+    std::vector<uint32_t> lm_w_h(static_cast<size_t>(V) * lm_words, 0x76543210u);
+    std::vector<bf16> lm_s_h(static_cast<size_t>(V) * lm_groups, bf16(0.01f));
+    std::vector<bf16> lm_b_h(static_cast<size_t>(V) * lm_groups, bf16(-0.075f));
+    // Give distinct weights to a few rows so top-k candidates are non-trivial
+    for (int r = 0; r < 64; ++r) {
+        lm_s_h[static_cast<size_t>(r * 1000 + 17) * lm_groups] = bf16(0.08f);
+        lm_b_h[static_cast<size_t>(r * 1000 + 17) * lm_groups] = bf16(0.02f * (r % 5));
+    }
+    Tensor lm_w_dev = Tensor::allocate(ctx, {V, lm_words}, aila::DType::u32);
+    Tensor lm_s_dev = Tensor::allocate(ctx, {V, lm_groups}, aila::DType::bf16);
+    Tensor lm_b_dev = Tensor::allocate(ctx, {V, lm_groups}, aila::DType::bf16);
+    Tensor logits_dev = Tensor::allocate(ctx, {B - 1, V}, aila::DType::bf16);
+    ctx.memcpy_h2d(lm_w_dev.data(), lm_w_h.data(), lm_w_h.size() * sizeof(uint32_t));
+    ctx.memcpy_h2d(lm_s_dev.data(), lm_s_h.data(), lm_s_h.size() * sizeof(bf16));
+    ctx.memcpy_h2d(lm_b_dev.data(), lm_b_h.data(), lm_b_h.size() * sizeof(bf16));
+
+    aila::DFlash2LmHeadL0Desc lm_desc{};
+    lm_desc.kind = aila::DFlash2LmHeadL0Desc::Kind::MLX;
+    lm_desc.weight_ptr = lm_w_dev.data();
+    lm_desc.scale_ptr = lm_s_dev.data();
+    lm_desc.bias_ptr = lm_b_dev.data();
+    lm_desc.scale_is_bf16 = true;
+    lm_desc.group_size = 64;
+    lm_desc.bits = 4;
+
+    struct ModeCheck {
+        const char* name;
+        double min_cos_vs_bf16;
+    };
+    const ModeCheck modes[] = {
+        {"mlx8", 0.999},
+        {"mlx6", 0.980},
+        {"mlx4", 0.750},
+        {"mlx3", 0.500},
+    };
+    double prev_cos = 2.0;
+    for (const auto& mc : modes) {
+        aila::DFlash2DraftModel draft;
+        aila::DFlash2LoadOptions opts;
+        opts.codebooks_on_host = true;
+        opts.quant_mode = aila::ParseDFlash2QuantMode(mc.name);
+        opts.nf4_bf16_scales = true;
+        if (!draft.Load(ctx, model_dir, opts, &err)) {
+            check(false, std::string(mc.name) + " load failed: " + err);
+            continue;
+        }
+        auto state_eager = draft.CreateState(ctx, 256);
+        draft.AppendTargetContext(ctx, *state_eager, ctx_dev.data_as<bf16>(), 0, P);
+        Tensor& h_eager_t = draft.ForwardBlock(ctx, *state_eager, blk_dev.data_as<bf16>(), P);
+        std::vector<bf16> h_eager(static_cast<size_t>(B) * H);
+        ctx.memcpy_d2h(h_eager.data(), h_eager_t.data(), h_eager.size() * sizeof(bf16));
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < h_eager.size(); ++i) {
+            const double a = static_cast<float>(h_eager[i]);
+            const double b = static_cast<float>(ref_hidden[i]);
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        std::cout << "  " << mc.name << ": vram=" << std::fixed << std::setprecision(1)
+                  << (static_cast<double>(draft.WeightDeviceBytes()) / (1024.0 * 1024.0))
+                  << " MB cos_vs_bf16=" << std::setprecision(6) << cos_sim << "\n";
+        check(cos_sim >= mc.min_cos_vs_bf16,
+              std::string(mc.name) + " draft_hidden cos_vs_bf16 >= " + std::to_string(mc.min_cos_vs_bf16));
+        check(cos_sim <= prev_cos + 1e-4,
+              std::string(mc.name) + " cos_vs_bf16 monotonic non-increasing across lower bit-widths");
+        prev_cos = cos_sim;
+
+        // Verify Context L0 (4-row chunks) + Draft L0 (with Kind::MLX LM Head)
+        auto state_l0 = draft.CreateState(ctx, 256);
+        bool l0_ctx_ok = true;
+        for (int off = 0; off < P; off += 4) {
+            if (!draft.TryAppendTargetContextL0(ctx, *state_l0, ctx_dev.data_as<bf16>() + static_cast<size_t>(off) * fc_in, off, 4)) {
+                l0_ctx_ok = false;
+                break;
+            }
+        }
+        draft.WaitPendingL0ContextSync();
+        check(l0_ctx_ok, std::string(mc.name) + " TryAppendTargetContextL0 succeeded");
+
+        std::vector<int32_t> l0_toks;
+        const bool l0_ok = draft.TryRunDraftAndSelectL0(
+            ctx, *state_l0, nullptr, nullptr, blk_dev.data_as<bf16>(),
+            P, 123, lm_desc, logits_dev.data_as<bf16>(), l0_toks);
+        check(l0_ok && static_cast<int>(l0_toks.size()) == B - 1,
+              std::string(mc.name) + " TryRunDraftAndSelectL0 (MLX4 LM Head) succeeded");
+        // Verify eager ForwardBlock matches L0 state_l0 context (run eager ForwardBlock on state_l0)
+        Tensor& h_from_l0ctx_t = draft.ForwardBlock(ctx, *state_l0, blk_dev.data_as<bf16>(), P);
+        std::vector<bf16> h_from_l0ctx(static_cast<size_t>(B) * H);
+        ctx.memcpy_d2h(h_from_l0ctx.data(), h_from_l0ctx_t.data(), h_from_l0ctx.size() * sizeof(bf16));
+        double l0_dot = 0.0, l0_na = 0.0, l0_nb = 0.0;
+        for (size_t i = 0; i < h_eager.size(); ++i) {
+            const double a = static_cast<float>(h_eager[i]);
+            const double b = static_cast<float>(h_from_l0ctx[i]);
+            l0_dot += a * b; l0_na += a * a; l0_nb += b * b;
+        }
+        const double l0_cos = l0_dot / (std::sqrt(l0_na) * std::sqrt(l0_nb) + 1e-12);
+        std::cout << "    ctx_l0 vs eager cos=" << std::setprecision(6) << l0_cos << "\n";
+        check(l0_cos > 0.999, std::string(mc.name) + " Context L0 matches eager AppendTargetContext");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -563,7 +710,8 @@ int main(int argc, char** argv) {
     Context ctx;
     const char* home = std::getenv("HOME");
     const std::string home_str = home ? home : "/home/axis";
-    const std::string q4_model = home_str + "/models/Qwen4-35B-A3B-Dflash2";
+    const std::string win_q4_model = "D:/QwenModels/Qwen4-35B-A3B-Dflash2";
+    const std::string q4_model = fs::exists(win_q4_model) ? win_q4_model : (home_str + "/models/Qwen4-35B-A3B-Dflash2");
     const std::string q4_golden = home_str + "/src/refs/dflash2/traces/qwen4_dflash2_ref/golden_io.safetensors";
     const std::string q35_model = home_str + "/models/Qwen3.5-4B-DFlash2";
     const std::string q35_golden = home_str + "/src/refs/dflash2/traces/qwen35_4b_dflash2_ref/golden_io.safetensors";
@@ -576,6 +724,7 @@ int main(int argc, char** argv) {
         test_selector_sampling_and_margins();
         test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);
+        test_mlx_online_quant_alignment(ctx, q4_model);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
         test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
         test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);

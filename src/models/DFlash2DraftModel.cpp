@@ -6,7 +6,7 @@
 #include <aurex/ops.hpp>
 #include <aurex/ops_gemm_ext.hpp>
 #include <aurex/ops_hc_moe.hpp>
-
+#include <aurex/ops_mlx_quant.hpp>
 #include <aurex/ops_moe_quant.hpp>
 #include <level_zero/ze_api.h>
 #include <thread>
@@ -1159,10 +1159,162 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return t;
     };
 
-    const bool q_backbone = (options.quant_mode != DFlash2QuantMode::BF16);
-    const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
-                       options.quant_mode == DFlash2QuantMode::NF4AllLinear);
-    const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+    const bool q_mlx_any = DFlash2QuantModeIsMlx(options.quant_mode);
+    const int mlx_bits = DFlash2QuantModeMlxBits(options.quant_mode);
+    const bool q_mlx_backbone = q_mlx_any;
+    const bool q_mlx_fc = q_mlx_any;
+    const bool q_mlx_aux = (options.quant_mode == DFlash2QuantMode::Mlx4AllLinear);
+
+    const bool q_backbone = !q_mlx_any && (options.quant_mode != DFlash2QuantMode::BF16);
+    const bool q_fc = !q_mlx_any && (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
+                                     options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+    const bool q_aux = !q_mlx_any && (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+
+    auto quantize_rows_mlx = [&](const uint16_t* src, int N, int K, int bits,
+                                 std::vector<uint32_t>& packed,
+                                 std::vector<float>& scales_f32,
+                                 std::vector<float>& biases_f32) {
+        constexpr int kGs = 64;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / kGs;
+        const float qmax = static_cast<float>((1u << bits) - 1u);
+        packed.assign(static_cast<size_t>(N) * static_cast<size_t>(packed_cols), 0u);
+        scales_f32.assign(static_cast<size_t>(N) * static_cast<size_t>(ng), 0.0f);
+        biases_f32.assign(static_cast<size_t>(N) * static_cast<size_t>(ng), 0.0f);
+        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+        auto worker = [&](int row0, int row1) {
+            for (int n = row0; n < row1; ++n) {
+                const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+                uint32_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(packed_cols);
+                float* s_row = scales_f32.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                float* b_row = biases_f32.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                for (int g = 0; g < ng; ++g) {
+                    const int k0 = g * kGs;
+                    float wmin = bf16_to_f32(row[k0]);
+                    float wmax = wmin;
+                    for (int i = 1; i < kGs; ++i) {
+                        const float v = bf16_to_f32(row[k0 + i]);
+                        if (v < wmin) wmin = v;
+                        if (v > wmax) wmax = v;
+                    }
+                    const float span = wmax - wmin;
+                    const float scale_raw = (span > 0.0f) ? (span / qmax) : 1.0f;
+                    const float bias_raw = wmin;
+                    float sc_eff = scale_raw;
+                    float bi_eff = bias_raw;
+                    if (options.nf4_bf16_scales) {
+                        const float sc_b = static_cast<float>(bf16(scale_raw));
+                        const float bi_b = static_cast<float>(bf16(bias_raw));
+                        sc_eff = (span > 0.0f && sc_b == 0.0f) ? scale_raw : sc_b;
+                        bi_eff = bi_b;
+                    }
+                    s_row[g] = sc_eff;
+                    b_row[g] = bi_eff;
+                    const float inv_s = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+                    for (int i = 0; i < kGs; ++i) {
+                        const int k = k0 + i;
+                        int q = (sc_eff > 0.0f)
+                            ? static_cast<int>(std::lround((bf16_to_f32(row[k]) - bi_eff) * inv_s))
+                            : 0;
+                        if (q < 0) q = 0;
+                        if (q > static_cast<int>(qmax)) q = static_cast<int>(qmax);
+                        const uint32_t uq = static_cast<uint32_t>(q);
+                        const size_t bit_pos = static_cast<size_t>(k) * static_cast<size_t>(bits);
+                        const size_t w_idx = bit_pos >> 5;
+                        const uint32_t b_off = static_cast<uint32_t>(bit_pos & 31u);
+                        p_row[w_idx] |= (uq << b_off);
+                        if (b_off + static_cast<uint32_t>(bits) > 32u) {
+                            p_row[w_idx + 1] |= (uq >> (32u - b_off));
+                        }
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            worker(0, N);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                int r0 = t * chunk;
+                int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) ts.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : ts) th.join();
+        }
+    };
+
+    auto upload_mlx_params = [&](MlxLinearWeight& out, int N, int K,
+                                 const std::vector<float>& scales_f32,
+                                 const std::vector<float>& biases_f32) {
+        if (options.nf4_bf16_scales) {
+            std::vector<bf16> s_b(scales_f32.size()), b_b(biases_f32.size());
+            for (size_t i = 0; i < scales_f32.size(); ++i) {
+                s_b[i] = bf16(scales_f32[i]);
+                b_b[i] = bf16(biases_f32[i]);
+            }
+            out.scales = Tensor::allocate(ctx, {N, K / 64}, aila::DType::bf16);
+            out.biases = Tensor::allocate(ctx, {N, K / 64}, aila::DType::bf16);
+            ctx.memcpy_h2d(out.scales.data(), s_b.data(), s_b.size() * sizeof(bf16));
+            ctx.memcpy_h2d(out.biases.data(), b_b.data(), b_b.size() * sizeof(bf16));
+            dev_bytes += (s_b.size() + b_b.size()) * sizeof(bf16);
+        } else {
+            out.scales = Tensor::allocate(ctx, {N, K / 64}, aila::DType::f32);
+            out.biases = Tensor::allocate(ctx, {N, K / 64}, aila::DType::f32);
+            ctx.memcpy_h2d(out.scales.data(), scales_f32.data(), scales_f32.size() * sizeof(float));
+            ctx.memcpy_h2d(out.biases.data(), biases_f32.data(), biases_f32.size() * sizeof(float));
+            dev_bytes += (scales_f32.size() + biases_f32.size()) * sizeof(float);
+        }
+    };
+
+    auto upload_mlx = [&](const std::string& norm_name, int N, int K, int bits) -> MlxLinearWeight {
+        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
+        std::vector<uint32_t> packed;
+        std::vector<float> scales_f32, biases_f32;
+        quantize_rows_mlx(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, bits, packed, scales_f32, biases_f32);
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        MlxLinearWeight out;
+        out.out_features = N;
+        out.in_features = K;
+        out.bits = bits;
+        out.group_size = 64;
+        out.packed = Tensor::allocate(ctx, {N, packed_cols}, aila::DType::u32);
+        ctx.memcpy_h2d(out.packed.data(), packed.data(), packed.size() * sizeof(uint32_t));
+        dev_bytes += packed.size() * sizeof(uint32_t);
+        upload_mlx_params(out, N, K, scales_f32, biases_f32);
+        return out;
+    };
+
+    auto upload_gate_up_mlx = [&](const std::string& gate_name, const std::string& up_name,
+                                  int inter, int hidden, int bits) -> MlxLinearWeight {
+        const HostTensorView g_hv = lazy_weights.host_view(norm_to_raw.at(gate_name));
+        const HostTensorView u_hv = lazy_weights.host_view(norm_to_raw.at(up_name));
+        std::vector<uint32_t> g_p, u_p;
+        std::vector<float> g_s, g_b, u_s, u_b;
+        quantize_rows_mlx(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, bits, g_p, g_s, g_b);
+        quantize_rows_mlx(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, bits, u_p, u_s, u_b);
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(hidden) * bits) / 32);
+        MlxLinearWeight out;
+        out.out_features = 2 * inter;
+        out.in_features = hidden;
+        out.bits = bits;
+        out.group_size = 64;
+        out.packed = Tensor::allocate(ctx, {2 * inter, packed_cols}, aila::DType::u32);
+        const size_t half_p_bytes = g_p.size() * sizeof(uint32_t);
+        ctx.memcpy_h2d(out.packed.data(), g_p.data(), half_p_bytes);
+        ctx.memcpy_h2d(static_cast<uint8_t*>(out.packed.data()) + half_p_bytes, u_p.data(), half_p_bytes);
+        dev_bytes += 2 * half_p_bytes;
+        std::vector<float> s_all(g_s.size() + u_s.size());
+        std::vector<float> b_all(g_b.size() + u_b.size());
+        std::copy(g_s.begin(), g_s.end(), s_all.begin());
+        std::copy(u_s.begin(), u_s.end(), s_all.begin() + static_cast<std::ptrdiff_t>(g_s.size()));
+        std::copy(g_b.begin(), g_b.end(), b_all.begin());
+        std::copy(u_b.begin(), u_b.end(), b_all.begin() + static_cast<std::ptrdiff_t>(g_b.size()));
+        upload_mlx_params(out, 2 * inter, hidden, s_all, b_all);
+        return out;
+    };
 
     auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
         const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
@@ -1229,7 +1381,10 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     fc_w_ = Tensor{};
     fc_nf4_ = Nf4LinearWeight{};
-    if (q_fc && (fc_in % 64 == 0)) {
+    fc_mlx_ = MlxLinearWeight{};
+    if (q_mlx_fc && (fc_in % 64 == 0) && (((static_cast<int64_t>(fc_in) * mlx_bits) % 32) == 0)) {
+        fc_mlx_ = upload_mlx("fc.weight", H, fc_in, mlx_bits);
+    } else if (q_fc && (fc_in % 64 == 0)) {
         fc_nf4_ = upload_nf4("fc.weight", H, fc_in);
     } else {
         fc_w_ = upload_tensor("fc.weight");
@@ -1247,7 +1402,9 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.post_attn_ln_w = upload_tensor(p + "post_attention_layernorm.weight");
 
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
-        if (q_aux && (H % 64 == 0)) {
+        if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
+            lw.attn_conv.kernel_proj_mlx = upload_mlx(p + "attention_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
+        } else if (q_aux && (H % 64 == 0)) {
             lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
         } else {
             lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
@@ -1255,14 +1412,21 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
 
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
-        if (q_aux && (H % 64 == 0)) {
+        if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
+            lw.mlp_conv.kernel_proj_mlx = upload_mlx(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
+        } else if (q_aux && (H % 64 == 0)) {
             lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
         } else {
             lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
             lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
         }
 
-        if (q_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
+        if (q_mlx_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
+            lw.q_proj_mlx = upload_mlx(p + "self_attn.q_proj.weight", q_dim, H, mlx_bits);
+            lw.k_proj_mlx = upload_mlx(p + "self_attn.k_proj.weight", kv_dim, H, mlx_bits);
+            lw.v_proj_mlx = upload_mlx(p + "self_attn.v_proj.weight", kv_dim, H, mlx_bits);
+            lw.o_proj_mlx = upload_mlx(p + "self_attn.o_proj.weight", H, q_dim, mlx_bits);
+        } else if (q_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
             lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj.weight", q_dim, H);
             lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj.weight", kv_dim, H);
             lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj.weight", kv_dim, H);
@@ -1280,7 +1444,10 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.q_norm_w = upload_tensor(p + "self_attn.q_norm.weight");
         lw.k_norm_w = upload_tensor(p + "self_attn.k_norm.weight");
 
-        if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
+        if (q_mlx_backbone && (H % 64 == 0) && (I % 128 == 0)) {
+            lw.gate_up_mlx = upload_gate_up_mlx(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H, mlx_bits);
+            lw.down_proj_mlx = upload_mlx(p + "mlp.down_proj.weight", H, I, mlx_bits);
+        } else if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
             lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H);
             lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj.weight", H, I);
         } else {
@@ -1295,7 +1462,10 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     selector_hidden_proj_w_ = Tensor{};
     selector_hidden_proj_nf4_ = Nf4LinearWeight{};
-    if (q_aux && (H % 64 == 0)) {
+    selector_hidden_proj_mlx_ = MlxLinearWeight{};
+    if (q_mlx_aux && (H % 64 == 0)) {
+        selector_hidden_proj_mlx_ = upload_mlx("candidate_selector.hidden_projection.weight", cfg.selector_rank, H, mlx_bits);
+    } else if (q_aux && (H % 64 == 0)) {
         selector_hidden_proj_nf4_ = upload_nf4("candidate_selector.hidden_projection.weight", cfg.selector_rank, H);
     } else {
         selector_hidden_proj_w_ = upload_tensor("candidate_selector.hidden_projection.weight");
@@ -1376,7 +1546,54 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
 
 void DFlash2DraftModel::RunLinear(Context& ctx, Linear& lin, const Tensor&,
                                   const Nf4LinearWeight& nf4_w,
+                                  const MlxLinearWeight& mlx_w,
                                   Tensor& in, Tensor& out, int rows, int out_dim, int in_dim) {
+    if (mlx_w.valid()) {
+        static const bool s_force_gemm = aila::env::read_flag("AILA_DFLASH2_NF4_GEMM", false);
+        const aurex::DType sc_dt = (mlx_w.scales.dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(in_dim) * mlx_w.bits) / 32);
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(mlx_w.packed.data()), out_dim, packed_cols, aurex::DType::U32);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+        const auto b_v = aurex::TensorView::make_2d(
+            const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+        const bool single_pass_row = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
+        if (!s_force_gemm && single_pass_row && (in_dim % 256 == 0)) {
+            const auto x_v = (rows == 1)
+                ? aurex::TensorView::make_1d(in.data_as<bf16>(), in_dim, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(in.data_as<bf16>(), rows, in_dim, aurex::DType::BF16);
+            const auto y_v = (rows == 1)
+                ? aurex::TensorView::make_1d(out.data_as<bf16>(), out_dim, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(out.data_as<bf16>(), rows, out_dim, aurex::DType::BF16);
+            aurex::gemv_mlx_affine_bf16(ctx.aurex(), w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+        } else if (!s_force_gemm && rows < 8 && (in_dim % 256 == 0)) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto x_v = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          in.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(in_dim),
+                          in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          in.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(in_dim),
+                          chunk, in_dim, aurex::DType::BF16);
+                const auto y_v = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          out.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(out_dim),
+                          out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          out.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(out_dim),
+                          chunk, out_dim, aurex::DType::BF16);
+                aurex::gemv_mlx_affine_bf16(ctx.aurex(), w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+            }
+        } else {
+            const auto x_v = aurex::TensorView::make_2d(in.data(), rows, in_dim, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), rows, out_dim, aurex::DType::BF16);
+            aurex::gemm_mlx_affine_bf16(ctx.aurex(), x_v, w_v, s_v, b_v, y_v, mlx_w.bits, mlx_w.group_size);
+        }
+        return;
+    }
     if (nf4_w.valid()) {
         static const bool s_force_gemm = aila::env::read_flag("AILA_DFLASH2_NF4_GEMM", false);
         const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
@@ -1458,8 +1675,8 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
     const int H = cfg_.hidden_size;
     const int fc_in = cfg_.num_taps() * H;
     const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
-    if ((fc_nf4_.valid() && ((fc_in % 256) != 0 || (H % 256) != 0)) ||
-        (layers_[0].k_proj_nf4.valid() && ((H % 256) != 0))) {
+    if (((fc_nf4_.valid() || fc_mlx_.valid()) && ((fc_in % 256) != 0 || (H % 256) != 0)) ||
+        ((layers_[0].k_proj_nf4.valid() || layers_[0].k_proj_mlx.valid()) && ((H % 256) != 0))) {
         return false;
     }
 
@@ -1525,12 +1742,31 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
         };
         auto append_linear = [&](const Tensor& raw_w,
                                  const Nf4LinearWeight& nf4_w,
+                                 const MlxLinearWeight& mlx_w,
                                  const bf16* in_ptr,
                                  bf16* out_ptr,
                                  int rows,
                                  int out_dim,
                                  int in_dim) {
-            if (nf4_w.valid()) {
+            if (mlx_w.valid()) {
+                const aurex::DType sc_dt = (mlx_w.scales.dtype() == aila::DType::bf16)
+                    ? aurex::DType::BF16 : aurex::DType::F32;
+                const int packed_cols = static_cast<int>((static_cast<int64_t>(in_dim) * mlx_w.bits) / 32);
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.packed.data()), out_dim, packed_cols, aurex::DType::U32);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const auto b_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const auto x_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                    actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+            } else if (nf4_w.valid()) {
                 const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
                     ? aurex::DType::BF16 : aurex::DType::F32;
                 const auto w_v = aurex::TensorView::make_2d(
@@ -1562,7 +1798,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                                               nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
                 throw std::runtime_error("DFlash2CtxL0: start_pos copy failed");
             }
-            append_linear(fc_w_, fc_nf4_, target_hidden_concat_dev, ctx_proj_buf_.data_as<bf16>(),
+            append_linear(fc_w_, fc_nf4_, fc_mlx_, target_hidden_concat_dev, ctx_proj_buf_.data_as<bf16>(),
                           count, H, fc_in);
             barrier();
             ::ops::append_dflash2_rmsnorm_bf16_l0(
@@ -1572,9 +1808,9 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
             for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
                 auto& lw = layers_[static_cast<size_t>(l)];
                 auto& kv = state.layers[static_cast<size_t>(l)];
-                append_linear(lw.k_proj_w, lw.k_proj_nf4, ctx_norm_buf_.data_as<bf16>(),
+                append_linear(lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, ctx_norm_buf_.data_as<bf16>(),
                               ctx_k_buf_.data_as<bf16>(), count, kv_dim, H);
-                append_linear(lw.v_proj_w, lw.v_proj_nf4, ctx_norm_buf_.data_as<bf16>(),
+                append_linear(lw.v_proj_w, lw.v_proj_nf4, lw.v_proj_mlx, ctx_norm_buf_.data_as<bf16>(),
                               ctx_v_buf_.data_as<bf16>(), count, kv_dim, H);
                 barrier();
                 ::ops::append_dflash2_write_ctx_kv_ctrl_bf16_l0(
@@ -1644,14 +1880,14 @@ void DFlash2DraftModel::AppendTargetContext(Context& ctx,
         auto k_view = Tensor::view(ctx, ctx_k_buf_.data(), {chunk, kv_dim}, aila::DType::bf16);
         auto v_view = Tensor::view(ctx, ctx_v_buf_.data(), {chunk, kv_dim}, aila::DType::bf16);
 
-        RunLinear(ctx, fc_, fc_w_, fc_nf4_, in_view, proj_view, chunk, H, fc_in);
+        RunLinear(ctx, fc_, fc_w_, fc_nf4_, fc_mlx_, in_view, proj_view, chunk, H, fc_in);
         ::ops::rms_norm(ctx, proj_view, hidden_norm_w_, cfg_.rms_norm_eps, norm_view, chunk, H);
 
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& lw = layers_[static_cast<size_t>(l)];
             auto& kv = state.layers[static_cast<size_t>(l)];
-            RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, norm_view, k_view, chunk, kv_dim, H);
-            RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, norm_view, v_view, chunk, kv_dim, H);
+            RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, norm_view, k_view, chunk, kv_dim, H);
+            RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, lw.v_proj_mlx, norm_view, v_view, chunk, kv_dim, H);
             ::ops::dflash2_write_ctx_kv_bf16(
                 ctx,
                 ctx_k_buf_.data_as<bf16>(),
@@ -1702,7 +1938,8 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
         // 1. Input RMSNorm -> Attention Grouped Conv prepare
         ::ops::rms_norm(ctx, h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, normed_buf_, B, H);
         RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
-                  lw.attn_conv.kernel_proj_nf4, normed_buf_, conv_delta_buf_, B, conv_out, H);
+                  lw.attn_conv.kernel_proj_nf4, lw.attn_conv.kernel_proj_mlx,
+                  normed_buf_, conv_delta_buf_, B, conv_out, H);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             normed_buf_.data_as<bf16>(),
@@ -1712,9 +1949,9 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
 
         // 2. QKV projections + Q/K RMSNorm + 1D RoPE
-        RunLinear(ctx, lw.q_proj, lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_, q_buf_, B, q_dim, H);
-        RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, conv_out_buf_, k_cur_buf_, B, kv_dim, H);
-        RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, conv_out_buf_, v_cur_buf_, B, kv_dim, H);
+        RunLinear(ctx, lw.q_proj, lw.q_proj_w, lw.q_proj_nf4, lw.q_proj_mlx, conv_out_buf_, q_buf_, B, q_dim, H);
+        RunLinear(ctx, lw.k_proj, lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, conv_out_buf_, k_cur_buf_, B, kv_dim, H);
+        RunLinear(ctx, lw.v_proj, lw.v_proj_w, lw.v_proj_nf4, lw.v_proj_mlx, conv_out_buf_, v_cur_buf_, B, kv_dim, H);
 
         ::ops::dflash2_head_rmsnorm_rope_bf16(
             ctx, q_buf_.data_as<bf16>(), lw.q_norm_w.data_as<bf16>(), q_buf_.data_as<bf16>(),
@@ -1742,7 +1979,7 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             cfg_.sliding_window);
 
         // 4. O projection -> Attention Grouped Conv finish -> Residual Add
-        RunLinear(ctx, lw.o_proj, lw.o_proj_w, lw.o_proj_nf4, attn_out_buf_, o_out_buf_, B, H, q_dim);
+        RunLinear(ctx, lw.o_proj, lw.o_proj_w, lw.o_proj_nf4, lw.o_proj_mlx, attn_out_buf_, o_out_buf_, B, H, q_dim);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             o_out_buf_.data_as<bf16>(),
@@ -1756,7 +1993,8 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
         // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare
         ::ops::rms_norm(ctx, h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, normed_buf_, B, H);
         RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
-                  lw.mlp_conv.kernel_proj_nf4, normed_buf_, conv_delta_buf_, B, conv_out, H);
+                  lw.mlp_conv.kernel_proj_nf4, lw.mlp_conv.kernel_proj_mlx,
+                  normed_buf_, conv_delta_buf_, B, conv_out, H);
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
             normed_buf_.data_as<bf16>(),
@@ -1766,7 +2004,36 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
 
         // 6. SwiGLU MLP -> MLP Grouped Conv finish -> Residual Add
-        if (lw.gate_up_nf4.valid()) {
+        if (lw.gate_up_mlx.valid()) {
+            const aurex::DType sc_dt = (lw.gate_up_mlx.scales.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const int packed_cols = static_cast<int>((static_cast<int64_t>(H) * lw.gate_up_mlx.bits) / 32);
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_mlx.packed.data()), 2 * I, packed_cols, aurex::DType::U32);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_mlx.scales.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+            const auto b_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_mlx.biases.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+            const bool single_pass_row = (B >= 1 && B <= 4) || B == 7 || B == 8;
+            if (single_pass_row && (H % 256 == 0)) {
+                const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
+                    ctx.aurex(), w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+            } else {
+                for (int off = 0; off < B; off += 4) {
+                    const int chunk = std::min(4, B - off);
+                    const auto x_v = aurex::TensorView::make_2d(
+                        conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(H),
+                        chunk, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(
+                        gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * static_cast<size_t>(I),
+                        chunk, I, aurex::DType::BF16);
+                    aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
+                        ctx.aurex(), w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+                }
+            }
+        } else if (lw.gate_up_nf4.valid()) {
             static const bool s_force_gemm = aila::env::read_flag("AILA_DFLASH2_NF4_GEMM", false);
             const aurex::DType sc_dt = (lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16)
                 ? aurex::DType::BF16 : aurex::DType::F32;
@@ -1791,11 +2058,11 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
                 aurex::gemm_nf4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
             }
         } else {
-            RunLinear(ctx, lw.gate_proj, lw.gate_proj_w, lw.gate_up_nf4, conv_out_buf_, gate_buf_, B, I, H);
-            RunLinear(ctx, lw.up_proj, lw.up_proj_w, lw.gate_up_nf4, conv_out_buf_, up_buf_, B, I, H);
+            RunLinear(ctx, lw.gate_proj, lw.gate_proj_w, lw.gate_up_nf4, lw.gate_up_mlx, conv_out_buf_, gate_buf_, B, I, H);
+            RunLinear(ctx, lw.up_proj, lw.up_proj_w, lw.gate_up_nf4, lw.gate_up_mlx, conv_out_buf_, up_buf_, B, I, H);
             ::ops::swiglu(ctx, gate_buf_, up_buf_, gate_buf_, B * I);
         }
-        RunLinear(ctx, lw.down_proj, lw.down_proj_w, lw.down_proj_nf4, gate_buf_, mlp_out_buf_, B, H, I);
+        RunLinear(ctx, lw.down_proj, lw.down_proj_w, lw.down_proj_nf4, lw.down_proj_mlx, gate_buf_, mlp_out_buf_, B, H, I);
 
         ::ops::dflash2_grouped_conv_bf16(
             ctx,
@@ -1827,7 +2094,8 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
     auto pred_view = Tensor::view(ctx, const_cast<bf16*>(pred_hidden_dev),
                                   {proposals, cfg_.hidden_size}, aila::DType::bf16);
     RunLinear(ctx, selector_hidden_proj_, selector_hidden_proj_w_,
-              selector_hidden_proj_nf4_, pred_view, selector_proj_h_, proposals, R, cfg_.hidden_size);
+              selector_hidden_proj_nf4_, selector_hidden_proj_mlx_,
+              pred_view, selector_proj_h_, proposals, R, cfg_.hidden_size);
 
     out_tokens.resize(static_cast<size_t>(proposals));
     const bool do_sample = (sample_params != nullptr && sample_params->do_sample && sample_params->rng != nullptr);
@@ -2027,9 +2295,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             e.lm_head.kind == lm_head.kind &&
             e.lm_head.weight_ptr == lm_head.weight_ptr &&
             e.lm_head.scale_ptr == lm_head.scale_ptr &&
+            e.lm_head.bias_ptr == lm_head.bias_ptr &&
             e.lm_head.weight_is_u8 == lm_head.weight_is_u8 &&
             e.lm_head.scale_is_bf16 == lm_head.scale_is_bf16 &&
             e.lm_head.group_size == lm_head.group_size &&
+            e.lm_head.bits == lm_head.bits &&
             e.logits_dev == logits_dev &&
             e.use_host_anchor == use_host_anchor &&
             e.mask_embeds_dev == exp_mask &&
@@ -2061,12 +2331,46 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         static const bool s_l0_nf4_r8 = aila::env::read_flag("AILA_DFLASH2_L0_NF4_R8", true);
         auto append_linear = [&](const Tensor& raw_w,
                                  const Nf4LinearWeight& nf4_w,
+                                 const MlxLinearWeight& mlx_w,
                                  bf16* in_ptr,
                                  bf16* out_ptr,
                                  int rows,
                                  int out_dim,
                                  int in_dim) {
-            if (nf4_w.valid()) {
+            if (mlx_w.valid()) {
+                const bool sc_bf16 = (mlx_w.scales.dtype() == aila::DType::bf16);
+                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
+                const int packed_cols = static_cast<int>((static_cast<int64_t>(in_dim) * mlx_w.bits) / 32);
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.packed.data()), out_dim, packed_cols, aurex::DType::U32);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const auto b_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const bool single_pass_row = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
+                if (single_pass_row && (in_dim % 256 == 0) && mlx_w.group_size == 64) {
+                    const auto x_v = (rows == 1)
+                        ? aurex::TensorView::make_1d(in_ptr, in_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = (rows == 1)
+                        ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                } else {
+                    for (int off = 0; off < rows; off += 4) {
+                        const int chunk = std::min(4, rows - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(in_ptr + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(in_ptr + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                            actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                    }
+                }
+            } else if (nf4_w.valid()) {
                 const bool sc_bf16 = (nf4_w.absmax.dtype() == aila::DType::bf16);
                 if (s_l0_nf4_r8 && rows == 8 &&
                     ::ops::append_dflash2_nf4_gemv_r8_l0(
@@ -2144,7 +2448,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 const auto& kv = state.layers[static_cast<size_t>(l)];
 
                 // 1. Attention grouped conv prepare
-                append_linear(lw.attn_conv.kernel_proj_w, lw.attn_conv.kernel_proj_nf4,
+                append_linear(lw.attn_conv.kernel_proj_w, lw.attn_conv.kernel_proj_nf4, lw.attn_conv.kernel_proj_mlx,
                               normed_buf_.data_as<bf16>(), conv_delta_buf_.data_as<bf16>(), B, conv_out, H);
                 barrier();
                 ::ops::append_dflash2_grouped_conv_bf16_l0(
@@ -2154,9 +2458,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 barrier();
 
                 // 2. Q, K, V projections in PARALLEL (all read conv_out_buf_, disjoint outputs)
-                append_linear(lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
-                append_linear(lw.k_proj_w, lw.k_proj_nf4, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
-                append_linear(lw.v_proj_w, lw.v_proj_nf4, conv_out_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                append_linear(lw.q_proj_w, lw.q_proj_nf4, lw.q_proj_mlx, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
+                append_linear(lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                append_linear(lw.v_proj_w, lw.v_proj_nf4, lw.v_proj_mlx, conv_out_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(), B, kv_dim, H);
                 barrier();
 
                 // 3. Q and K head RMSNorm + RoPE in PARALLEL
@@ -2186,7 +2490,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 5, nullptr, 0, nullptr);
                 }
                 // 5. Output projection + side=1 conv + FUSED residual add & post_attn_ln
-                append_linear(lw.o_proj_w, lw.o_proj_nf4, attn_out_buf_.data_as<bf16>(), o_out_buf_.data_as<bf16>(), B, H, q_dim);
+                append_linear(lw.o_proj_w, lw.o_proj_nf4, lw.o_proj_mlx, attn_out_buf_.data_as<bf16>(), o_out_buf_.data_as<bf16>(), B, H, q_dim);
                 barrier();
                 ::ops::append_dflash2_grouped_conv_bf16_l0(
                     actx, cl, o_out_buf_.data_as<bf16>(), conv_delta_buf_.data_as<bf16>(),
@@ -2200,7 +2504,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 barrier();
 
                 // 6. MLP grouped conv prepare
-                append_linear(lw.mlp_conv.kernel_proj_w, lw.mlp_conv.kernel_proj_nf4,
+                append_linear(lw.mlp_conv.kernel_proj_w, lw.mlp_conv.kernel_proj_nf4, lw.mlp_conv.kernel_proj_mlx,
                               normed_buf_.data_as<bf16>(), conv_delta_buf_.data_as<bf16>(), B, conv_out, H);
                 barrier();
                 ::ops::append_dflash2_grouped_conv_bf16_l0(
@@ -2213,7 +2517,35 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 6, nullptr, 0, nullptr);
                 }
                 // 7. Gate/Up + SwiGLU -> Down
-                if (lw.gate_up_nf4.valid()) {
+                if (lw.gate_up_mlx.valid()) {
+                    const aurex::DType sc_dt = (lw.gate_up_mlx.scales.dtype() == aila::DType::bf16)
+                        ? aurex::DType::BF16 : aurex::DType::F32;
+                    const int packed_cols = static_cast<int>((static_cast<int64_t>(H) * lw.gate_up_mlx.bits) / 32);
+                    const auto w_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.gate_up_mlx.packed.data()), 2 * I, packed_cols, aurex::DType::U32);
+                    const auto s_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.gate_up_mlx.scales.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+                    const auto b_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.gate_up_mlx.biases.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+                    const bool single_pass_row = (B >= 1 && B <= 4) || B == 7 || B == 8;
+                    if (single_pass_row && (H % 256 == 0) && lw.gate_up_mlx.group_size == 64) {
+                        const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                        aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                            actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+                    } else {
+                        for (int off = 0; off < B; off += 4) {
+                            const int chunk = std::min(4, B - off);
+                            const auto x_v = aurex::TensorView::make_2d(
+                                conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                            const auto y_v = aurex::TensorView::make_2d(
+                                gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
+                            aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                                actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+                        }
+                    }
+                    barrier();
+                } else if (lw.gate_up_nf4.valid()) {
                     const aurex::DType sc_dt = (lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16)
                         ? aurex::DType::BF16 : aurex::DType::F32;
                     const auto w_v = aurex::TensorView::make_2d(
@@ -2239,15 +2571,15 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     }
                     barrier();
                 } else {
-                    append_linear(lw.gate_proj_w, lw.gate_up_nf4, conv_out_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B, I, H);
-                    append_linear(lw.up_proj_w, lw.gate_up_nf4, conv_out_buf_.data_as<bf16>(), up_buf_.data_as<bf16>(), B, I, H);
+                    append_linear(lw.gate_proj_w, lw.gate_up_nf4, lw.gate_up_mlx, conv_out_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B, I, H);
+                    append_linear(lw.up_proj_w, lw.gate_up_nf4, lw.gate_up_mlx, conv_out_buf_.data_as<bf16>(), up_buf_.data_as<bf16>(), B, I, H);
                     barrier();
                     ::ops::append_dflash2_swiglu_bf16_l0(
                         actx, cl, gate_buf_.data_as<bf16>(), up_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B * I);
                     barrier();
                 }
 
-                append_linear(lw.down_proj_w, lw.down_proj_nf4, gate_buf_.data_as<bf16>(), mlp_out_buf_.data_as<bf16>(), B, H, I);
+                append_linear(lw.down_proj_w, lw.down_proj_nf4, lw.down_proj_mlx, gate_buf_.data_as<bf16>(), mlp_out_buf_.data_as<bf16>(), B, H, I);
                 barrier();
                 ::ops::append_dflash2_grouped_conv_bf16_l0(
                     actx, cl, mlp_out_buf_.data_as<bf16>(), conv_delta_buf_.data_as<bf16>(),
@@ -2278,10 +2610,45 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             }
             // 9. LM Head + Selector hidden projection in PARALLEL!
             bf16* pred_hidden = draft_hidden_out_.data_as<bf16>() + H;
-            append_linear(selector_hidden_proj_w_, selector_hidden_proj_nf4_,
+            append_linear(selector_hidden_proj_w_, selector_hidden_proj_nf4_, selector_hidden_proj_mlx_,
                           pred_hidden, selector_proj_h_.data_as<bf16>(), proposals, R, H);
 
-            if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::W8A16) {
+            if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::MLX) {
+                if (!lm_head.bias_ptr) {
+                    throw std::runtime_error("DFlash2DraftL0: MLX LM head missing bias_ptr");
+                }
+                const int packed_cols = static_cast<int>((static_cast<int64_t>(H) * lm_head.bits) / 32);
+                const aurex::DType sc_dt = lm_head.scale_is_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.weight_ptr), V, packed_cols, aurex::DType::U32);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.scale_ptr), V, H / lm_head.group_size, sc_dt);
+                const auto b_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.bias_ptr), V, H / lm_head.group_size, sc_dt);
+                const bool single_pass_row = (proposals >= 1 && proposals <= 4) || proposals == 7 || proposals == 8;
+                if (single_pass_row && (H % 256 == 0) && lm_head.group_size == 64) {
+                    const auto x_v = (proposals == 1)
+                        ? aurex::TensorView::make_1d(pred_hidden, H, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
+                    const auto y_v = (proposals == 1)
+                        ? aurex::TensorView::make_1d(logits_dev, V, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
+                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        actx, cl, w_v, s_v, b_v, x_v, y_v, lm_head.bits, lm_head.group_size);
+                } else {
+                    for (int off = 0; off < proposals; off += 4) {
+                        const int chunk = std::min(4, proposals - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                            actx, cl, w_v, s_v, b_v, x_v, y_v, lm_head.bits, lm_head.group_size);
+                    }
+                }
+            } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::W8A16) {
                 const bool used_fast_multi = (!lm_head.weight_is_u8) &&
                     ::ops::append_dflash2_lmhead_w8a16_fast_l0(
                         actx, cl, lm_head.weight_ptr, lm_head.scale_ptr, lm_head.scale_is_bf16,

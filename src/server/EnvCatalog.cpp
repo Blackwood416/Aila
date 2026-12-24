@@ -175,7 +175,7 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         {"AILA_DFLASH2_MODEL", "Qwen3.8-Flash-Next", "string", "",
          "Opt-in DFlash 2 speculative drafter directory (text-only greedy; supports Qwen4Exp and Qwen3.5).", ""},
         {"AILA_DFLASH2_QUANT", "Qwen3.8-Flash-Next", "string", "nf4",
-         "DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725 MiB VRAM), bf16, q1, q3.", ""},
+         "DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725 MiB VRAM), bf16, q1, q3, mlx2/mlx3/mlx4/mlx4-all/mlx5/mlx6/mlx8.", ""},
         {"AILA_DFLASH2_GPU_CODEBOOKS", "Qwen3.8-Flash-Next", "bool", "0",
          "Keep DFlash 2 selector codebooks (~242.5 MiB) in VRAM instead of host RAM.", ""},
         {"AILA_Q4E_GDN_CHUNK_MODE", "Qwen3.8-Flash-Next", "int", "1",

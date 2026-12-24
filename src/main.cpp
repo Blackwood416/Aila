@@ -200,11 +200,18 @@ int main(int argc, char** argv) {
         set_process_env("AILA_Q4E_MTP_DRAFT", "0");
         set_process_env("AILA_Q4E_SERVER_MTP", "0");
         if (!std::getenv("AILA_Q4E_VRAM_RESERVE_MB")) {
-            const bool is_bf16 = (opts.dflash2_quant == "bf16" || opts.dflash2_quant == "BF16" ||
-                                  opts.dflash2_quant == "q0" || opts.dflash2_quant == "Q0");
-            const char* reserve = is_bf16
-                ? (eff_gpu_codebooks ? "2100" : "1800")
-                : (eff_gpu_codebooks ? "1620" : "1320");
+            std::string ql = opts.dflash2_quant;
+            std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const char* reserve = "1320";
+            if (ql == "bf16" || ql == "q0") {
+                reserve = eff_gpu_codebooks ? "2100" : "1800";
+            } else if (ql == "mlx8") {
+                reserve = eff_gpu_codebooks ? "1850" : "1550";
+            } else if (ql == "mlx6" || ql == "mlx5") {
+                reserve = eff_gpu_codebooks ? "1750" : "1450";
+            } else {
+                reserve = eff_gpu_codebooks ? "1620" : "1320";
+            }
             set_process_env("AILA_Q4E_VRAM_RESERVE_MB", reserve);
             set_process_env("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", "1");
         }

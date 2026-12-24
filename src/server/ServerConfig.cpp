@@ -2048,10 +2048,13 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             result.cliEnvOverrides["AILA_DFLASH2_MODEL"] = std::string(value);
             result.cliProvided.env = true;
         } else if (name == "--dflash2-quant") {
-            if (value != "nf4" && value != "NF4" && value != "bf16" && value != "BF16" &&
-                value != "q0" && value != "Q0" && value != "q1" && value != "Q1" &&
-                value != "q2" && value != "Q2" && value != "q3" && value != "Q3") {
-                throw std::invalid_argument("Invalid --dflash2-quant (expected nf4, bf16, q1, q2 or q3)");
+            std::string ql(value);
+            std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ql != "nf4" && ql != "bf16" && ql != "q0" && ql != "q1" && ql != "q2" && ql != "q3" &&
+                ql != "mlx2" && ql != "mlx3" && ql != "mlx4" && ql != "mlx4-all" && ql != "mlx4-all-linear" &&
+                ql != "mlx5" && ql != "mlx6" && ql != "mlx8") {
+                throw std::invalid_argument(
+                    "Invalid --dflash2-quant (expected nf4, bf16, q1, q2, q3, mlx2, mlx3, mlx4, mlx4-all, mlx5, mlx6 or mlx8)");
             }
             result.cliEnvOverrides["AILA_DFLASH2_QUANT"] = std::string(value);
             result.cliProvided.env = true;
@@ -2697,10 +2700,18 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             const bool hasReserveEnv = (options.env.find("AILA_Q4E_VRAM_RESERVE_MB") != options.env.end()) ||
                                        (ReadProcessEnvUtf8("AILA_Q4E_VRAM_RESERVE_MB").has_value());
             if (!hasReserveEnv) {
-                const bool isBf16 = (dfQuant == "bf16" || dfQuant == "BF16" || dfQuant == "q0" || dfQuant == "Q0");
-                const char* reserve = isBf16
-                    ? (gpuCodebooks ? "2100" : "1800")
-                    : (gpuCodebooks ? "1620" : "1320");
+                std::string ql = dfQuant;
+                std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const char* reserve = "1320";
+                if (ql == "bf16" || ql == "q0") {
+                    reserve = gpuCodebooks ? "2100" : "1800";
+                } else if (ql == "mlx8") {
+                    reserve = gpuCodebooks ? "1850" : "1550";
+                } else if (ql == "mlx6" || ql == "mlx5") {
+                    reserve = gpuCodebooks ? "1750" : "1450";
+                } else {
+                    reserve = gpuCodebooks ? "1620" : "1320";
+                }
                 _putenv_s("AILA_Q4E_VRAM_RESERVE_MB", reserve);
                 _putenv_s("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", "1");
             }

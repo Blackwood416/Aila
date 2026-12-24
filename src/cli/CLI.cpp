@@ -278,7 +278,7 @@ Options:
   --no-ple-host-ram        Keep Qwen4Exp PLE N-gram lookup table file-backed via mmap (default)
   --dflash2-model <path>   Opt-in DFlash 2 speculative drafter directory (greedy & lossless sampling)
   --dflash2-gpu-codebooks  Keep DFlash 2 selector codebooks in VRAM instead of host RAM
-  --dflash2-quant <mode>   DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725MB VRAM), bf16, q1, q3
+  --dflash2-quant <mode>   DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725MB VRAM), bf16, q1, q3, mlx2/mlx3/mlx4/mlx4-all/mlx5/mlx6/mlx8
   --pp-devices <ids>       Multi-GPU pipeline parallelism device list for Qwen4Exp (e.g. 0,1)
   --pp-split <layers>      Optional per-stage layer split for --pp-devices (e.g. 20,20; default: auto 4-layer aligned)
   --pp-prefill-micro-chunk <N>  Prefill micro-chunk size for PP double-buffered pipelining (default: auto, 0 = off)
@@ -564,11 +564,13 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
         }
         if (arg == "--dflash2-quant" && i + 1 < argc) {
             std::string qm = argv[++i];
-            if (qm != "bf16" && qm != "BF16" && qm != "q0" && qm != "Q0" &&
-                qm != "nf4" && qm != "NF4" && qm != "q1" && qm != "Q1" &&
-                qm != "q2" && qm != "Q2" && qm != "q3" && qm != "Q3") {
+            std::string ql = qm;
+            std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ql != "bf16" && ql != "q0" && ql != "nf4" && ql != "q1" && ql != "q2" && ql != "q3" &&
+                ql != "mlx2" && ql != "mlx3" && ql != "mlx4" && ql != "mlx4-all" && ql != "mlx4-all-linear" &&
+                ql != "mlx5" && ql != "mlx6" && ql != "mlx8") {
                 std::cerr << "Invalid --dflash2-quant value: " << qm
-                          << " (expected bf16, nf4, q1, q2, or q3)\n";
+                          << " (expected bf16, nf4, q1, q2, q3, mlx2, mlx3, mlx4, mlx4-all, mlx5, mlx6, or mlx8)\n";
                 return false;
             }
             opts.dflash2_quant = std::move(qm);
