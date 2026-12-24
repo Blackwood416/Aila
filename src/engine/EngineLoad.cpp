@@ -79,9 +79,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             const auto& quant = spec.quantization;
             if (spec.is_mlx_affine()) {
-                if (quant.bits != 4 && quant.bits != 8) {
+                if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
+                    quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
                     if (error_message) {
-                        *error_message = "MLX affine quantization supports only 4-bit and 8-bit weights";
+                        *error_message = "MLX affine quantization supports only 2/3/4/5/6/8-bit weights";
                     }
                     return false;
                 }

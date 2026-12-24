@@ -160,18 +160,18 @@ struct Bnb4BitWeightRef {
 
 struct MlxAffineWeightRef {
     std::string name;
-    Tensor* packed_weight = nullptr; // [out_features, in_features / (32 / bits)] U32
+    Tensor* packed_weight = nullptr; // [out_features, in_features * bits / 32] U32
     Tensor* scales = nullptr;        // [out_features, in_features / group_size] BF16 or F32
     Tensor* biases = nullptr;        // [out_features, in_features / group_size] BF16 or F32
-    int bits = 0;                    // 4 or 8
+    int bits = 0;                    // 2, 3, 4, 5, 6, or 8
     int group_size = 0;              // 32, 64, or 128
     int64_t out_features = 0;
     int64_t in_features = 0;
 
     bool valid() const {
         return packed_weight != nullptr && scales != nullptr && biases != nullptr &&
-               (bits == 4 || bits == 8) && group_size > 0 &&
-               out_features > 0 && in_features > 0;
+               (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
+               group_size > 0 && out_features > 0 && in_features > 0;
     }
 };
 

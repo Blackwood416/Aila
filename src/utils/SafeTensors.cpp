@@ -1048,11 +1048,13 @@ bool LoadMlxAffineWeightRef(Context& ctx,
     int resolved_bits = 0;
     int resolved_gs = 0;
     int matches = 0;
-    const int bit_candidates[2] = {4, 8};
+    const int bit_candidates[6] = {2, 3, 4, 5, 6, 8};
     const int gs_candidates[3] = {32, 64, 128};
+    const int64_t total_bits = w->shape(1) * 32;
     for (int bc : bit_candidates) {
         if (bits_hint > 0 && bc != bits_hint) continue;
-        const int64_t in_f = w->shape(1) * (32 / bc);
+        if ((total_bits % bc) != 0) continue;
+        const int64_t in_f = total_bits / bc;
         for (int gc : gs_candidates) {
             if (group_size_hint > 0 && gc != group_size_hint) continue;
             if (s->shape(1) * gc == in_f) {
@@ -1074,6 +1076,6 @@ bool LoadMlxAffineWeightRef(Context& ctx,
     out.bits = resolved_bits;
     out.group_size = resolved_gs;
     out.out_features = w->shape(0);
-    out.in_features = w->shape(1) * (32 / resolved_bits);
+    out.in_features = total_bits / resolved_bits;
     return true;
 }

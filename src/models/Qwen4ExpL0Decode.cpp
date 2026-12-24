@@ -93,7 +93,7 @@ void append_mlx_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
     const int K = lin.in_features();
     const int gs = lin.group_size();
     const int bits = lin.bits();
-    const int k_words = K / (32 / bits);
+    const int k_words = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
     const auto s_dt = (lin.scales_tensor()->dtype() == aila::DType::bf16)
         ? aurex::DType::BF16 : aurex::DType::F32;
     const auto w_v = aurex::TensorView::make_2d(
@@ -155,7 +155,7 @@ void append_quant_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle
         const int K = lin.in_features();
         const int gs = lin.group_size();
         const int bits = lin.bits();
-        const int k_words = K / (32 / bits);
+        const int k_words = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
         const auto s_dt = (lin.scales_tensor()->dtype() == aila::DType::bf16)
             ? aurex::DType::BF16 : aurex::DType::F32;
         const auto w_v = aurex::TensorView::make_2d(

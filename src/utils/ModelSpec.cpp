@@ -128,7 +128,9 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
         if (quant.mode.empty()) {
             quant.mode = "affine";
         }
-        if (quant.mode == "affine" && (quant.bits == 4 || quant.bits == 8)) {
+        if (quant.mode == "affine" &&
+            (quant.bits == 2 || quant.bits == 3 || quant.bits == 4 ||
+             quant.bits == 5 || quant.bits == 6 || quant.bits == 8)) {
             quant.quant_method = "mlx_affine";
             quant.load_in_4bit = (quant.bits == 4);
             quant.load_in_8bit = (quant.bits == 8);

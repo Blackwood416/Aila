@@ -489,7 +489,7 @@ struct QuantizationConfig {
     bool is_mlx_affine() const {
         return quant_method == "mlx_affine" &&
                mode == "affine" &&
-               (bits == 4 || bits == 8) &&
+               (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
                group_size > 0;
     }
 
