@@ -311,6 +311,7 @@ set(CORE_OPS_SOURCES
     src/ops/MuseGlimmerOps.cpp
     src/ops/MistralLarge5Ops.cpp
     src/ops/MistralLarge5CpuExpertOps.cpp
+    src/ops/MlxAffineCpuOps.cpp
 )
 
 # Family-scoped model & engine source lists (acyclic DAG)
@@ -689,6 +690,7 @@ set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/MistralLarge5CpuExpertOps.cpp
+    src/ops/MlxAffineCpuOps.cpp
     src/core/ContextAurex.cpp
     src/core/InterGpuTransport.cpp
 )
@@ -1421,10 +1423,12 @@ if(MSVC)
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE /arch:AVX2)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
     set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE -mavx2 -mfma)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
     set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 add_test(NAME AilaQwen4ExpCpuExpertTests COMMAND AilaQwen4ExpCpuExpertTests)
 set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES

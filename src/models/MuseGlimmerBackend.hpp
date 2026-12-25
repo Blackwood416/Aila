@@ -4,6 +4,7 @@
 #include "DFlash2DraftModel.hpp"
 #include "../core/ExecutionPolicy.hpp"
 #include "../core/Tensor.hpp"
+#include "../ops/MlxAffineCpuOps.hpp"
 #include "../ops/MlxAffineLinear.hpp"
 #include "../ops/Ops.hpp"
 #include "engine/Types.hpp"
@@ -13,9 +14,14 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <sycl/sycl.hpp>
 
 namespace aurex {
 class EventPool;
+}
+
+namespace ops::cpu {
+class CpuTilePool;
 }
 
 namespace aila {
@@ -88,8 +94,9 @@ public:
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
     const MuseGlimmerTextConfig& TextConfig() const noexcept { return cfg_; }
-    int NumGpuLayers() const noexcept { return num_gpu_layers_; }
-    int NumStagingSlots() const noexcept { return num_staging_slots_; }
+    int NumGpuLayers() const noexcept { return num_full_gpu_layers_; }
+    int NumSplitLayers() const noexcept { return num_split_layers_; }
+    int NumStagingSlots() const noexcept { return num_chunk_staging_slots_; }
     size_t GpuWeightBytes() const noexcept { return gpu_weight_bytes_; }
     size_t HostOffloadBytes() const noexcept { return host_offload_bytes_; }
 
@@ -118,33 +125,50 @@ private:
         int group_size = 64;
     };
 
-    struct HostSlabLayout {
-        MatSlice qkvg{};
-        MatSlice o{};
+    struct HostMlpChunk {
+        uint8_t* host_ptr = nullptr;
+        size_t total_bytes = 0;
+        int chunk_inter = 0;
         MatSlice gate_up{};
         MatSlice down{};
-        size_t total_bytes = 0;
+        ops::cpu::Mlx4CpuChunkDesc cpu_desc{};
+    };
+
+    struct HostArenaAlloc {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        bool is_large_pages = false;
+    };
+
+    struct OwnedMlxTensors {
+        Tensor weight;
+        Tensor scales;
+        Tensor biases;
     };
 
     struct LayerWeights {
         bool is_sliding = false;
         float rope_theta = 0.0f;
-        bool on_gpu = true;
 
         Tensor input_ln_w;
         Tensor post_attn_ln_w;
         Tensor pre_ffn_ln_w;
         Tensor post_ffn_ln_w;
 
-        // GPU-resident projections (when on_gpu == true)
+        // 100% GPU-resident attention projections (all 52 layers)
         MlxAffineLinear qkvg_proj;
         MlxAffineLinear o_proj;
+
+        // Sub-layer MLP split: gpu_inter + host_inter == cfg_.intermediate_size
+        int gpu_inter = 0;
+        int host_inter = 0;
+
         MlxAffineLinear gate_up_proj;
         MlxAffineLinear down_proj;
+        OwnedMlxTensors gpu_gu_owned;
+        OwnedMlxTensors gpu_down_owned;
 
-        // Host pinned slab (when on_gpu == false)
-        uint8_t* host_slab = nullptr;
-        HostSlabLayout slab_layout{};
+        std::vector<HostMlpChunk> host_chunks;
     };
 
     struct HostMlxEmbed {
@@ -162,15 +186,24 @@ private:
         }
     };
 
+    static size_t ComputeChunkLayout(int H, int ci,
+                                     MatSlice& gu_out,
+                                     MatSlice& dn_out,
+                                     int bits, int gs);
+
     void EnsureRuntimeBuffers(Context& ctx, int count);
     void EnsureUnfusedMlpBuffers(Context& ctx, int count);
     void EnsureEmbedHostScratch(Context& ctx, int count);
+    void EnsurePartialMlpOutBuffer(Context& ctx, int count);
     void EmbedTokensNormalized(Context& ctx, const int* token_ids_dev, int count,
                                const int* host_token_ids, Tensor& dst);
     void RunMlxView(Context& ctx, const uint8_t* slab_dev, const MatSlice& m,
                     const bf16* x, bf16* y, int rows) const;
     bool RunMlxGateUpSwigluView(Context& ctx, const uint8_t* slab_dev, const MatSlice& m,
                                 const bf16* x, bf16* y, int ff_dim, int rows) const;
+    void RunHostChunksOnGpu(Context& ctx, const LayerWeights& lw, int count,
+                            bool accumulate_into_proj_out,
+                            double& copy_wait_ms, double& slot_wait_ms);
     void DestroyOffloadResources() noexcept;
 
     MuseGlimmerTextConfig cfg_{};
@@ -179,9 +212,15 @@ private:
     int q_dim_ = 0;
     int kv_dim_ = 0;
     int qkvg_dim_ = 0;
-    int num_gpu_layers_ = 0;
-    int num_staging_slots_ = 0;
-    size_t max_slab_bytes_ = 0;
+    int num_full_gpu_layers_ = 0;
+    int num_split_layers_ = 0;
+    int num_host_mlp_layers_ = 0;
+    int num_chunk_staging_slots_ = 0;
+    int max_chunk_inter_ = 0;
+    int cpu_threads_active_ = 0;
+    bool cpu_exact_f32_ = false;
+    bool host_using_large_pages_ = false;
+    size_t max_chunk_bytes_ = 0;
     size_t gpu_weight_bytes_ = 0;
     size_t host_offload_bytes_ = 0;
 
@@ -193,16 +232,25 @@ private:
     Tensor lm_head_b_owned_;
     std::vector<LayerWeights> layers_;
 
-    // Offload async prefetch resources (dedicated Level Zero Main Copy Engine)
+    // Sub-layer Host MLP arena & Copy Engine chunk staging
     Context* offload_ctx_ = nullptr;
+    std::vector<HostArenaAlloc> host_arenas_;
     std::unique_ptr<aurex::EventPool> copy_events_;
-    std::vector<uint8_t*> staging_slabs_;
-    std::vector<int> offload_layer_indices_;
-    std::vector<int> layer_offload_ord_;
+    std::vector<uint8_t*> chunk_staging_dev_;
+
+    // CPU AVX2 MLP executor (hot-path zero allocations for count <= 16)
+    std::unique_ptr<ops::cpu::CpuTilePool> cpu_pool_;
+    ops::cpu::Mlx4CpuMlpScratch cpu_scratch_;
+    bf16* cpu_x_h_ = nullptr;
+    bf16* cpu_out_h_[2] = {nullptr, nullptr};
+    sycl::event cpu_out_h2d_ev_[2]{};
+    bool cpu_out_h2d_pending_[2] = {false, false};
+    int cpu_buf_toggle_ = 0;
 
     // Scratch buffers (single execution slot)
     int buf_cap_ = 0;
     int mlp_unfused_cap_ = 0;
+    int partial_out_cap_ = 0;
     Tensor hidden_;
     Tensor normed_;
     Tensor qkvg_;
@@ -210,6 +258,7 @@ private:
     Tensor gate_buf_;
     Tensor attn_out_;
     Tensor proj_out_;
+    Tensor partial_mlp_out_;
     Tensor mlp_hidden_;
     Tensor mlp_gate_;
     Tensor mlp_up_;

@@ -580,8 +580,12 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Number of Muse-Glimmer-1.5 transformer layers kept GPU-resident (`-1` auto-sizes from live DXGI VRAM; remaining layers are uniformly interleaved across the stack and double-buffered over the dedicated Level Zero Main Copy Engine). |
-| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing GPU-resident layers. |
-| `AILA_MG_STAGING_SLOTS` | int | `1` (standalone) / `2` (with DFlash 2) | GPU staging slabs (`~259.6 MB` each) used for async H2D offload. Standalone `count=1` wins with `1` slot (`+1` GPU layer); DFlash 2 `count=16` verify wins with `2` double-buffered slots. |
+| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Optional override for equivalent GPU-resident MLP capacity (`-1` auto-sizes from live DXGI VRAM while keeping all 52 attention stacks GPU-resident; deficit MLP neurons are split to Host RAM in 64-neuron increments). |
+| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing sub-layer GPU-resident MLP neurons. |
+| `AILA_MG_STAGING_SLOTS` | int | `1` | Lightweight GPU chunk staging slots (`~43.9 MB` each, max `4096` neurons) used for async Copy Engine H2D during `count > 16` prefill. |
+| `AILA_MG_CPU_SPLIT_LAYERS` | int | `-1` (auto min) | Number of uniformly interleaved layers across which Host MLP neurons are distributed (`-1` uses minimum layers needed so standalone `count=1` and DFlash 2 `count=16` minimize synchronization overhead). |
+| `AILA_MG_CPU_THREADS` | int | `16` (clamped to cores) | Worker thread count for `MlxAffineCpuOps` AVX2 execution of Host MLP chunks. |
+| `AILA_MG_CPU_EXACT_F32` | bool | `0` | Use exact FP32-AVX2 dot products (`1`) instead of Q8-g32 AVX2 (`0`, default) for Host MLP chunks. |
+| `AILA_MG_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MB large pages (`LargePages`) for the contiguous Host MLP arena (`0` forces `_aligned_malloc`). |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
-| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`. |
+| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`. |

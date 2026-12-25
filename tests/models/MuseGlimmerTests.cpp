@@ -1,5 +1,6 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
+#include "ops/MlxAffineCpuOps.hpp"
 #include "ops/MlxAffineLinear.hpp"
 #include "ops/MuseGlimmerOps.hpp"
 #include "ops/Ops.hpp"
@@ -8,7 +9,9 @@
 
 #include <aurex/ops_mlx_quant.hpp>
 
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <random>
@@ -376,15 +379,265 @@ void test_mlx4_gate_up_swiglu_rows(Context& ctx) {
     }
 }
 
+void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
+    std::cout << "\n=== Test 6: MlxAffineCpuOps (exact_f32, Q8-AVX2, GPU+CPU split) ===\n";
+    constexpr int H = 6656;
+    constexpr int I = 2048;
+    constexpr int I_gpu = 1280;
+    constexpr int I_cpu = I - I_gpu;
+    constexpr int bits = 4;
+    constexpr int gs = 64;
+    constexpr int packed_h = (H * bits) / 32;
+    constexpr int ng_h = H / gs;
+    constexpr int packed_i = (I * bits) / 32;
+    constexpr int ng_i = I / gs;
+
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 0.08f);
+
+    std::vector<float> h_gu(static_cast<size_t>(2 * I) * H);
+    std::vector<float> h_dn(static_cast<size_t>(H) * I);
+    for (auto& v : h_gu) v = dist(rng);
+    for (auto& v : h_dn) v = dist(rng);
+
+    std::vector<uint32_t> gu_wp, dn_wp;
+    std::vector<float> gu_sf, gu_bf, dn_sf, dn_bf;
+    aurex::quantize_mlx_affine_host(h_gu.data(), 2 * I, H, bits, gs, gu_wp, gu_sf, gu_bf);
+    aurex::quantize_mlx_affine_host(h_dn.data(), H, I, bits, gs, dn_wp, dn_sf, dn_bf);
+    std::vector<bf16> gu_sb(gu_sf.size()), gu_bb(gu_bf.size()), dn_sb(dn_sf.size()), dn_bb(dn_bf.size());
+    for (size_t i = 0; i < gu_sf.size(); ++i) { gu_sb[i] = bf16(gu_sf[i]); gu_bb[i] = bf16(gu_bf[i]); }
+    for (size_t i = 0; i < dn_sf.size(); ++i) { dn_sb[i] = bf16(dn_sf[i]); dn_bb[i] = bf16(dn_bf[i]); }
+
+    // Pack two chunks for the full I=2048 CPU check: [1280, 768]
+    struct OwnedChunk {
+        std::vector<uint32_t> gu_w, dn_w;
+        std::vector<bf16> gu_s, gu_b, dn_s, dn_b;
+        int inter = 0;
+        ops::cpu::Mlx4CpuChunkDesc desc() const {
+            return {gu_w.data(), gu_s.data(), gu_b.data(),
+                    dn_w.data(), dn_s.data(), dn_b.data(), inter, H};
+        }
+    };
+    auto slice_chunk = [&](int i0, int ci) -> OwnedChunk {
+        OwnedChunk c;
+        c.inter = ci;
+        const size_t p_ci = static_cast<size_t>(ci) / 8;
+        const size_t g_ci = static_cast<size_t>(ci) / gs;
+        c.gu_w.resize(static_cast<size_t>(2 * ci) * packed_h);
+        c.gu_s.resize(static_cast<size_t>(2 * ci) * ng_h);
+        c.gu_b.resize(static_cast<size_t>(2 * ci) * ng_h);
+        for (int r = 0; r < ci; ++r) {
+            std::memcpy(c.gu_w.data() + static_cast<size_t>(r) * packed_h,
+                        gu_wp.data() + static_cast<size_t>(i0 + r) * packed_h, packed_h * sizeof(uint32_t));
+            std::memcpy(c.gu_s.data() + static_cast<size_t>(r) * ng_h,
+                        gu_sb.data() + static_cast<size_t>(i0 + r) * ng_h, ng_h * sizeof(bf16));
+            std::memcpy(c.gu_b.data() + static_cast<size_t>(r) * ng_h,
+                        gu_bb.data() + static_cast<size_t>(i0 + r) * ng_h, ng_h * sizeof(bf16));
+            std::memcpy(c.gu_w.data() + static_cast<size_t>(ci + r) * packed_h,
+                        gu_wp.data() + static_cast<size_t>(I + i0 + r) * packed_h, packed_h * sizeof(uint32_t));
+            std::memcpy(c.gu_s.data() + static_cast<size_t>(ci + r) * ng_h,
+                        gu_sb.data() + static_cast<size_t>(I + i0 + r) * ng_h, ng_h * sizeof(bf16));
+            std::memcpy(c.gu_b.data() + static_cast<size_t>(ci + r) * ng_h,
+                        gu_bb.data() + static_cast<size_t>(I + i0 + r) * ng_h, ng_h * sizeof(bf16));
+        }
+        c.dn_w.resize(static_cast<size_t>(H) * p_ci);
+        c.dn_s.resize(static_cast<size_t>(H) * g_ci);
+        c.dn_b.resize(static_cast<size_t>(H) * g_ci);
+        for (int r = 0; r < H; ++r) {
+            std::memcpy(c.dn_w.data() + static_cast<size_t>(r) * p_ci,
+                        dn_wp.data() + static_cast<size_t>(r) * packed_i + (i0 / 8), p_ci * sizeof(uint32_t));
+            std::memcpy(c.dn_s.data() + static_cast<size_t>(r) * g_ci,
+                        dn_sb.data() + static_cast<size_t>(r) * ng_i + (i0 / gs), g_ci * sizeof(bf16));
+            std::memcpy(c.dn_b.data() + static_cast<size_t>(r) * g_ci,
+                        dn_bb.data() + static_cast<size_t>(r) * ng_i + (i0 / gs), g_ci * sizeof(bf16));
+        }
+        return c;
+    };
+    OwnedChunk c0 = slice_chunk(0, I_gpu);
+    OwnedChunk c1 = slice_chunk(I_gpu, I_cpu);
+    std::vector<ops::cpu::Mlx4CpuChunkDesc> both_descs = {c0.desc(), c1.desc()};
+    ops::cpu::Mlx4CpuChunkDesc tail_desc = c1.desc();
+
+    // GPU full & GPU partial (first I_gpu neurons)
+    auto init_gpu_pair = [&](const OwnedChunk& src, Tensor& gw, Tensor& gs_t, Tensor& gb_t,
+                             Tensor& dw, Tensor& ds_t, Tensor& db_t,
+                             MlxAffineLinear& gu_lin, MlxAffineLinear& dn_lin) {
+        const int ci = src.inter;
+        gw = Tensor::allocate(ctx, {2 * ci, packed_h}, aila::DType::u32);
+        gs_t = Tensor::allocate(ctx, {2 * ci, ng_h}, aila::DType::bf16);
+        gb_t = Tensor::allocate(ctx, {2 * ci, ng_h}, aila::DType::bf16);
+        dw = Tensor::allocate(ctx, {H, ci / 8}, aila::DType::u32);
+        ds_t = Tensor::allocate(ctx, {H, ci / gs}, aila::DType::bf16);
+        db_t = Tensor::allocate(ctx, {H, ci / gs}, aila::DType::bf16);
+        ctx.memcpy_h2d(gw.data(), src.gu_w.data(), src.gu_w.size() * sizeof(uint32_t));
+        ctx.memcpy_h2d(gs_t.data(), src.gu_s.data(), src.gu_s.size() * sizeof(bf16));
+        ctx.memcpy_h2d(gb_t.data(), src.gu_b.data(), src.gu_b.size() * sizeof(bf16));
+        ctx.memcpy_h2d(dw.data(), src.dn_w.data(), src.dn_w.size() * sizeof(uint32_t));
+        ctx.memcpy_h2d(ds_t.data(), src.dn_s.data(), src.dn_s.size() * sizeof(bf16));
+        ctx.memcpy_h2d(db_t.data(), src.dn_b.data(), src.dn_b.size() * sizeof(bf16));
+        MlxAffineWeightRef gref{"gu", &gw, &gs_t, &gb_t, bits, gs, 2 * ci, H};
+        MlxAffineWeightRef dref{"dn", &dw, &ds_t, &db_t, bits, gs, H, ci};
+        std::string err;
+        check(gu_lin.init(ctx, gref, &err), "init gu: " + err);
+        check(dn_lin.init(ctx, dref, &err), "init dn: " + err);
+    };
+    Tensor fgw = Tensor::allocate(ctx, {2 * I, packed_h}, aila::DType::u32);
+    Tensor fgs = Tensor::allocate(ctx, {2 * I, ng_h}, aila::DType::bf16);
+    Tensor fgb = Tensor::allocate(ctx, {2 * I, ng_h}, aila::DType::bf16);
+    Tensor fdw = Tensor::allocate(ctx, {H, packed_i}, aila::DType::u32);
+    Tensor fds = Tensor::allocate(ctx, {H, ng_i}, aila::DType::bf16);
+    Tensor fdb = Tensor::allocate(ctx, {H, ng_i}, aila::DType::bf16);
+    ctx.memcpy_h2d(fgw.data(), gu_wp.data(), gu_wp.size() * sizeof(uint32_t));
+    ctx.memcpy_h2d(fgs.data(), gu_sb.data(), gu_sb.size() * sizeof(bf16));
+    ctx.memcpy_h2d(fgb.data(), gu_bb.data(), gu_bb.size() * sizeof(bf16));
+    ctx.memcpy_h2d(fdw.data(), dn_wp.data(), dn_wp.size() * sizeof(uint32_t));
+    ctx.memcpy_h2d(fds.data(), dn_sb.data(), dn_sb.size() * sizeof(bf16));
+    ctx.memcpy_h2d(fdb.data(), dn_bb.data(), dn_bb.size() * sizeof(bf16));
+    MlxAffineLinear full_gu, full_dn, part_gu, part_dn;
+    {
+        std::string err;
+        MlxAffineWeightRef gr{"fgu", &fgw, &fgs, &fgb, bits, gs, 2 * I, H};
+        MlxAffineWeightRef dr{"fdn", &fdw, &fds, &fdb, bits, gs, H, I};
+        check(full_gu.init(ctx, gr, &err), "init full_gu: " + err);
+        check(full_dn.init(ctx, dr, &err), "init full_dn: " + err);
+    }
+    Tensor pgw, pgs, pgb, pdw, pds, pdb;
+    init_gpu_pair(c0, pgw, pgs, pgb, pdw, pds, pdb, part_gu, part_dn);
+
+    ops::cpu::CpuTilePool pool(std::max(1, std::min(12, ops::cpu::PhysicalCoreCount())), 3);
+    ops::cpu::Mlx4CpuMlpScratch scratch;
+
+    auto metrics = [](const std::vector<bf16>& a, const std::vector<bf16>& b, float& max_abs, double& cos_sim) {
+        max_abs = 0.0f;
+        double dot = 0.0, n1 = 0.0, n2 = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const float fa = static_cast<float>(a[i]);
+            const float fb = static_cast<float>(b[i]);
+            max_abs = std::max(max_abs, std::abs(fa - fb));
+            dot += static_cast<double>(fa) * fb;
+            n1 += static_cast<double>(fa) * fa;
+            n2 += static_cast<double>(fb) * fb;
+        }
+        cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 0.0;
+    };
+
+    for (int rows : {1, 4, 16}) {
+        std::vector<bf16> hx(static_cast<size_t>(rows) * H);
+        for (auto& v : hx) v = bf16(dist(rng) * 3.0f);
+
+        std::vector<bf16> out_f32(static_cast<size_t>(rows) * H);
+        std::vector<bf16> out_q8(static_cast<size_t>(rows) * H);
+        std::vector<bf16> out_tail_q8(static_cast<size_t>(rows) * H);
+        ops::cpu::mlx4_cpu_mlp_chunks_forward(both_descs.data(), 2, hx.data(), rows, out_f32.data(), scratch, &pool, true);
+        ops::cpu::mlx4_cpu_mlp_chunks_forward(both_descs.data(), 2, hx.data(), rows, out_q8.data(), scratch, &pool, false);
+        ops::cpu::mlx4_cpu_mlp_chunks_forward(&tail_desc, 1, hx.data(), rows, out_tail_q8.data(), scratch, &pool, false);
+
+        // GPU full and GPU part
+        Tensor x_dev = Tensor::allocate(ctx, {rows, H}, aila::DType::bf16);
+        Tensor act_full = Tensor::allocate(ctx, {rows, I}, aila::DType::bf16);
+        Tensor act_part = Tensor::allocate(ctx, {rows, I_gpu}, aila::DType::bf16);
+        Tensor y_full_dev = Tensor::allocate(ctx, {rows, H}, aila::DType::bf16);
+        Tensor y_part_dev = Tensor::allocate(ctx, {rows, H}, aila::DType::bf16);
+        ctx.memcpy_h2d(x_dev.data(), hx.data(), hx.size() * sizeof(bf16));
+        check(MlxAffineLinear::try_forward_decode_gate_up_swiglu(ctx, full_gu, x_dev, act_full, I, rows), "full_gu fused");
+        full_dn.forward(ctx, act_full, y_full_dev, rows);
+        check(MlxAffineLinear::try_forward_decode_gate_up_swiglu(ctx, part_gu, x_dev, act_part, I_gpu, rows), "part_gu fused");
+        part_dn.forward(ctx, act_part, y_part_dev, rows);
+
+        std::vector<bf16> y_gpu_full(static_cast<size_t>(rows) * H), y_gpu_part(static_cast<size_t>(rows) * H);
+        ctx.memcpy_d2h(y_gpu_full.data(), y_full_dev.data(), y_gpu_full.size() * sizeof(bf16));
+        ctx.memcpy_d2h(y_gpu_part.data(), y_part_dev.data(), y_gpu_part.size() * sizeof(bf16));
+
+        // Combine GPU(1280) + CPU(768)
+        std::vector<bf16> y_split(static_cast<size_t>(rows) * H);
+        for (size_t i = 0; i < y_split.size(); ++i) {
+            y_split[i] = bf16(static_cast<float>(y_gpu_part[i]) + static_cast<float>(out_tail_q8[i]));
+        }
+
+        float err_f32_gpu = 0.0f, err_q8_f32 = 0.0f, err_split = 0.0f;
+        double cos_f32_gpu = 0.0, cos_q8_f32 = 0.0, cos_split = 0.0;
+        metrics(out_f32, y_gpu_full, err_f32_gpu, cos_f32_gpu);
+        metrics(out_q8, out_f32, err_q8_f32, cos_q8_f32);
+        metrics(y_split, y_gpu_full, err_split, cos_split);
+
+        std::cout << "  rows=" << rows
+                  << " | f32_vs_gpu(max=" << err_f32_gpu << ", cos=" << cos_f32_gpu << ")"
+                  << " | q8_vs_f32(max=" << err_q8_f32 << ", cos=" << cos_q8_f32 << ")"
+                  << " | split_vs_gpu(max=" << err_split << ", cos=" << cos_split << ")\n";
+        check(err_f32_gpu <= 0.25f && cos_f32_gpu > 0.9999,
+              "CPU exact_f32 matches GPU full rows=" + std::to_string(rows));
+        check(cos_q8_f32 > 0.995,
+              "CPU Q8-AVX2 matches exact_f32 rows=" + std::to_string(rows));
+        check(cos_split > 0.999,
+              "GPU+CPU split matches GPU full rows=" + std::to_string(rows));
+    }
+
+    if (!run_bench) return;
+
+    std::cout << "\n=== CPU MLX4 MLP Microbenchmark (H=6656, I=19968, 213.9 MB) ===\n";
+    constexpr int IB = 19968;
+    constexpr int kChunk = 4096;
+    std::vector<OwnedChunk> chunks;
+    std::vector<ops::cpu::Mlx4CpuChunkDesc> descs;
+    for (int i0 = 0; i0 < IB; i0 += kChunk) {
+        const int ci = std::min(kChunk, IB - i0);
+        OwnedChunk c;
+        c.inter = ci;
+        c.gu_w.assign(static_cast<size_t>(2 * ci) * (H / 8), 0x76543210u);
+        c.gu_s.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(0.01f));
+        c.gu_b.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(-0.07f));
+        c.dn_w.assign(static_cast<size_t>(H) * (ci / 8), 0x12345678u);
+        c.dn_s.assign(static_cast<size_t>(H) * (ci / gs), bf16(0.01f));
+        c.dn_b.assign(static_cast<size_t>(H) * (ci / gs), bf16(-0.07f));
+        chunks.push_back(std::move(c));
+    }
+    for (const auto& c : chunks) descs.push_back(c.desc());
+    const double weight_mb = (static_cast<double>(3) * IB * H * 0.5 +
+                              static_cast<double>(3) * IB * (H / gs) * 4.0) / (1024.0 * 1024.0);
+    const double weight_gb = weight_mb / 1024.0;
+
+    for (int n_threads : {12, 16, 18}) {
+        if (n_threads > ops::cpu::PhysicalCoreCount()) continue;
+        ops::cpu::CpuTilePool bp(n_threads, 3);
+        ops::cpu::Mlx4CpuMlpScratch bscratch;
+        for (int rows : {1, 16}) {
+            std::vector<bf16> bx(static_cast<size_t>(rows) * H, bf16(0.1f));
+            std::vector<bf16> by(static_cast<size_t>(rows) * H);
+            ops::cpu::mlx4_cpu_mlp_chunks_forward(descs.data(), static_cast<int>(descs.size()),
+                                                  bx.data(), rows, by.data(), bscratch, &bp, false);
+            const int iters = (rows == 1) ? 10 : 5;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                ops::cpu::mlx4_cpu_mlp_chunks_forward(descs.data(), static_cast<int>(descs.size()),
+                                                      bx.data(), rows, by.data(), bscratch, &bp, false);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+            const double gbps = weight_gb / (ms * 1e-3);
+            const double gops = (2.0 * 3.0 * rows * H * IB) / (ms * 1e-3) / 1e9;
+            std::cout << "  threads=" << n_threads << " rows=" << rows
+                      << " time=" << ms << " ms"
+                      << " eff_bw=" << gbps << " GB/s"
+                      << " eff_gops=" << gops << " GOPS"
+                      << " (weight=" << weight_mb << " MB)\n";
+        }
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench-cpu") run_bench = true;
+    }
     Context ctx;
     test_rms_norm_unit_offset(ctx);
     test_qk_norm_rope_and_swa_attention(ctx);
     test_scale_softcap(ctx);
     test_modelspec_and_tokenizer();
     test_mlx4_gate_up_swiglu_rows(ctx);
+    test_mlx4_cpu_mlp_and_split(ctx, run_bench);
     if (g_failures > 0) {
         std::cerr << "\nMuseGlimmerTests FAILED (" << g_failures << ")\n";
         return 1;
