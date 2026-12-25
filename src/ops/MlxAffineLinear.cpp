@@ -201,8 +201,30 @@ bool MlxAffineLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
                                                         Tensor& output,
                                                         int ff_dim,
                                                         int rows) {
-    if (!fused_gate_up.valid() || rows < 1 || rows > 4 || ff_dim <= 0 ||
+    if (!fused_gate_up.valid() || rows < 1 || rows > 16 || ff_dim <= 0 ||
         fused_gate_up.out_features_ != 2 * ff_dim) {
+        return false;
+    }
+    const bool single_pass_gemv = (rows <= 4) || (rows == 7) || (rows == 8);
+    if (single_pass_gemv) {
+        if (fused_gate_up.group_size_ != 64 || (fused_gate_up.in_features_ % 256) != 0) {
+            return false;
+        }
+        const auto w_v = aila::aurex_bridge::to_tensor_view(*fused_gate_up.weight_.packed_weight);
+        const auto s_v = aila::aurex_bridge::to_tensor_view(*fused_gate_up.weight_.scales);
+        const auto b_v = aila::aurex_bridge::to_tensor_view(*fused_gate_up.weight_.biases);
+        const auto x_v = aurex::TensorView::make_2d(
+            input.data(), rows, fused_gate_up.in_features_, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(
+            output.data(), rows, ff_dim, aurex::DType::BF16);
+        aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
+            ctx.aurex(), w_v, s_v, b_v, x_v, y_v,
+            fused_gate_up.bits_, fused_gate_up.group_size_);
+        return true;
+    }
+    if (fused_gate_up.group_size_ != 64 ||
+        (fused_gate_up.in_features_ % 64) != 0 ||
+        (ff_dim % 64) != 0) {
         return false;
     }
     const auto w_v = aila::aurex_bridge::to_tensor_view(*fused_gate_up.weight_.packed_weight);
@@ -212,8 +234,8 @@ bool MlxAffineLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
         input.data(), rows, fused_gate_up.in_features_, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_2d(
         output.data(), rows, ff_dim, aurex::DType::BF16);
-    aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
-        ctx.aurex(), w_v, s_v, b_v, x_v, y_v,
+    aurex::gemm_mlx_affine_gate_up_swiglu_bf16(
+        ctx.aurex(), x_v, w_v, s_v, b_v, y_v,
         fused_gate_up.bits_, fused_gate_up.group_size_);
     return true;
 }

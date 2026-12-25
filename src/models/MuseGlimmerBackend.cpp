@@ -9,6 +9,7 @@
 #include <aurex/ops_mlx_quant.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -100,11 +101,12 @@ MuseGlimmerBackend::~MuseGlimmerBackend() {
 }
 
 void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
-    if (prefetch_q_) {
-        try { prefetch_q_->wait(); } catch (...) {}
-    }
     if (offload_ctx_) {
+        try { offload_ctx_->aurex().sync_all(); } catch (...) {}
         try { offload_ctx_->synchronize(); } catch (...) {}
+    }
+    copy_events_.reset();
+    if (offload_ctx_) {
         for (uint8_t* p : staging_slabs_) {
             if (p) sycl::free(p, offload_ctx_->queue());
         }
@@ -116,7 +118,8 @@ void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
             }
         }
     }
-    prefetch_q_.reset();
+    offload_layer_indices_.clear();
+    layer_offload_ord_.clear();
 }
 
 bool MuseGlimmerBackend::load(Context& ctx,
@@ -299,8 +302,13 @@ bool MuseGlimmerBackend::load(Context& ctx,
     const int reserve_mb = aila::env::read_int("AILA_MG_VRAM_RESERVE_MB", 1400);
     const std::string df2_env = aila::env::read_string("AILA_DFLASH2_MODEL", "");
     const bool has_df2 = !df2_env.empty();
-    const size_t df2_reserve_bytes = has_df2 ? (static_cast<size_t>(1850) << 20) : 0;
-    const size_t scratch_reserve_bytes = static_cast<size_t>(384) << 20;
+    const bool df2_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
+    const size_t df2_reserve_bytes = has_df2
+        ? (static_cast<size_t>(df2_bf16_scales ? 1625 : 1780) << 20)
+        : 0;
+    const size_t scratch_reserve_bytes = static_cast<size_t>(160) << 20;
+    const int req_slots = aila::env::read_int("AILA_MG_STAGING_SLOTS", has_df2 ? 2 : 1);
+    const int want_slots = std::clamp(req_slots, 1, 2);
 
     if (override_gpu_layers >= 0) {
         num_gpu_layers_ = std::clamp(override_gpu_layers, 0, cfg_.num_hidden_layers);
@@ -322,33 +330,42 @@ bool MuseGlimmerBackend::load(Context& ctx,
         if (fit_all >= cfg_.num_hidden_layers) {
             num_gpu_layers_ = cfg_.num_hidden_layers;
         } else {
-            // Reserve 2 staging slots (520 MB) if possible, else 1 slot (260 MB).
-            const size_t two_slots = 2 * per_layer_bytes;
-            const size_t budget_2 = (budget_for_layers > two_slots) ? (budget_for_layers - two_slots) : 0;
-            const int fit_2 = static_cast<int>(budget_2 / per_layer_bytes);
-            if (fit_2 >= 1) {
-                num_gpu_layers_ = std::clamp(fit_2, 0, cfg_.num_hidden_layers - 1);
+            const size_t want_bytes = static_cast<size_t>(want_slots) * per_layer_bytes;
+            const size_t budget_want = (budget_for_layers > want_bytes) ? (budget_for_layers - want_bytes) : 0;
+            const int fit_want = static_cast<int>(budget_want / per_layer_bytes);
+            if (fit_want >= 1 || want_slots == 1) {
+                num_gpu_layers_ = std::clamp(fit_want, 0, cfg_.num_hidden_layers - 1);
             } else {
                 const size_t budget_1 = (budget_for_layers > per_layer_bytes) ? (budget_for_layers - per_layer_bytes) : 0;
                 num_gpu_layers_ = std::clamp(static_cast<int>(budget_1 / per_layer_bytes), 0, cfg_.num_hidden_layers - 1);
             }
         }
-        AILA_LOG_INFO("[MuseGlimmer VRAM Plan] avail=%.1fMB reserve=%dMB df2_reserve=%.1fMB kv_est=%.1fMB per_layer=%.1fMB -> gpu_layers=%d/%d",
+        AILA_LOG_INFO("[MuseGlimmer VRAM Plan] avail=%.1fMB reserve=%dMB df2_reserve=%.1fMB kv_est=%.1fMB per_layer=%.1fMB want_slots=%d -> gpu_layers=%d/%d",
                       avail / (1024.0 * 1024.0), reserve_mb, df2_reserve_bytes / (1024.0 * 1024.0),
                       est_kv_bytes / (1024.0 * 1024.0), per_layer_bytes / (1024.0 * 1024.0),
-                      num_gpu_layers_, cfg_.num_hidden_layers);
+                      want_slots, num_gpu_layers_, cfg_.num_hidden_layers);
     }
 
     const int num_offload = cfg_.num_hidden_layers - num_gpu_layers_;
+    layer_offload_ord_.assign(static_cast<size_t>(cfg_.num_hidden_layers), -1);
+    offload_layer_indices_.clear();
     if (num_offload > 0) {
-        const int req_slots = aila::env::read_int("AILA_MG_STAGING_SLOTS", 2);
-        num_staging_slots_ = std::clamp(req_slots, 1, std::min(2, num_offload));
-        // Double-buffering needs an independent in-order queue so H2D overlaps compute.
-        if (num_staging_slots_ >= 2) {
-            prefetch_q_ = std::make_unique<sycl::queue>(
-                ctx.queue().get_context(), ctx.queue().get_device(),
-                sycl::property_list{sycl::property::queue::in_order()});
+        // Uniformly space offloaded layers across the stack so GPU-resident compute
+        // always precedes and overlaps every asynchronous H2D staging transfer.
+        offload_layer_indices_.reserve(static_cast<size_t>(num_offload));
+        int prev = -1;
+        for (int k = 0; k < num_offload; ++k) {
+            int idx = ((k + 1) * cfg_.num_hidden_layers) / (num_offload + 1);
+            if (idx <= prev) idx = prev + 1;
+            const int max_allowed = cfg_.num_hidden_layers - (num_offload - k);
+            if (idx > max_allowed) idx = max_allowed;
+            layer_offload_ord_[static_cast<size_t>(idx)] = k;
+            offload_layer_indices_.push_back(idx);
+            prev = idx;
         }
+        num_staging_slots_ = std::clamp(req_slots, 1, std::min(2, num_offload));
+        copy_events_ = std::make_unique<aurex::EventPool>(
+            ctx.aurex(), 2, /*host_visible=*/true, /*kernel_timestamp=*/false);
     } else {
         num_staging_slots_ = 0;
     }
@@ -360,7 +377,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
         auto& lw = layers_[static_cast<size_t>(l)];
         lw.is_sliding = cfg_.is_sliding_layer(l) && cfg_.sliding_window > 0;
         lw.rope_theta = cfg_.rope_theta_for_layer(l);
-        lw.on_gpu = (l < num_gpu_layers_);
+        lw.on_gpu = (layer_offload_ord_[static_cast<size_t>(l)] < 0);
 
         auto upload_norm = [&](const std::string& name) -> Tensor {
             const auto hv = weights.host_view(name);
@@ -479,7 +496,16 @@ bool MuseGlimmerBackend::load(Context& ctx,
     default_session_ = CreateSession(ctx);
     ctx.synchronize();
 
-    AILA_LOG_INFO("[MuseGlimmer] Loaded text-only MLX4 model: layers=%d (gpu=%d, host=%d, staging=%d) H=%d I=%d nh=%d nkv=%d hd=%d sw=%d qk_scale=%.4f mult=%.6f cap=%.1f gpu_w=%.1fMB host_offload=%.1fMB kv_cap=%d kv_mb=%.1fMB",
+    std::array<uint8_t, 8> post_luid{};
+    aila::DxgiLocalVramInfo post_vram{};
+    if (ctx.query_device_luid(post_luid)) {
+        post_vram = aila::QueryDxgiLocalVramByLuid(post_luid.data());
+    } else {
+        post_vram = aila::QueryDxgiLocalVram();
+    }
+    const double post_free_mb = post_vram.valid ? (post_vram.availableBytes / (1024.0 * 1024.0)) : -1.0;
+
+    AILA_LOG_INFO("[MuseGlimmer] Loaded text-only MLX4 model: layers=%d (gpu=%d, host=%d, staging=%d) H=%d I=%d nh=%d nkv=%d hd=%d sw=%d qk_scale=%.4f mult=%.6f cap=%.1f gpu_w=%.1fMB host_offload=%.1fMB kv_cap=%d kv_mb=%.1fMB dxgi_free=%.1fMB",
                   cfg_.num_hidden_layers, num_gpu_layers_, num_offload, num_staging_slots_,
                   cfg_.hidden_size, cfg_.intermediate_size,
                   cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -488,7 +514,8 @@ bool MuseGlimmerBackend::load(Context& ctx,
                   gpu_weight_bytes_ / (1024.0 * 1024.0),
                   host_offload_bytes_ / (1024.0 * 1024.0),
                   max_seq_len_,
-                  default_session_->CacheBytes() / (1024.0 * 1024.0));
+                  default_session_->CacheBytes() / (1024.0 * 1024.0),
+                  post_free_mb);
     return true;
 }
 
@@ -506,7 +533,7 @@ void MuseGlimmerBackend::reset() {
 }
 
 void MuseGlimmerBackend::Reset(Session& session) {
-    if (prefetch_q_) prefetch_q_->wait();
+    if (offload_ctx_) offload_ctx_->aurex().sync_all();
     if (session.context_) session.context_->synchronize();
     session.current_len_ = 0;
 }
@@ -531,24 +558,34 @@ int MuseGlimmerBackend::Truncate(Session& session, int new_length) {
 }
 
 void MuseGlimmerBackend::EnsureRuntimeBuffers(Context& ctx, int count) {
-    if (count <= buf_cap_) return;
-    buf_cap_ = std::max(count, std::max(buf_cap_ * 2, 16));
-    const int64_t H = cfg_.hidden_size;
-    const int64_t I = cfg_.intermediate_size;
-    hidden_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
-    normed_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
-    qkvg_ = Tensor::allocate(ctx, {buf_cap_, qkvg_dim_}, aila::DType::bf16);
-    q_buf_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
-    gate_buf_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
-    attn_out_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
-    proj_out_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
-    mlp_hidden_ = Tensor::allocate(ctx, {buf_cap_, 2 * I}, aila::DType::bf16);
-    mlp_gate_ = Tensor::allocate(ctx, {buf_cap_, I}, aila::DType::bf16);
-    mlp_up_ = Tensor::allocate(ctx, {buf_cap_, I}, aila::DType::bf16);
-    mlp_act_ = Tensor::allocate(ctx, {buf_cap_, I}, aila::DType::bf16);
-    if (!logits_single_.valid()) {
-        logits_single_ = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+    if (count > buf_cap_) {
+        buf_cap_ = std::max(count, std::max(buf_cap_ * 2, 16));
+        const int64_t H = cfg_.hidden_size;
+        const int64_t I = cfg_.intermediate_size;
+        hidden_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
+        normed_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
+        qkvg_ = Tensor::allocate(ctx, {buf_cap_, qkvg_dim_}, aila::DType::bf16);
+        q_buf_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
+        gate_buf_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
+        attn_out_ = Tensor::allocate(ctx, {buf_cap_, q_dim_}, aila::DType::bf16);
+        proj_out_ = Tensor::allocate(ctx, {buf_cap_, H}, aila::DType::bf16);
+        mlp_act_ = Tensor::allocate(ctx, {buf_cap_, I}, aila::DType::bf16);
+        if (!logits_single_.valid()) {
+            logits_single_ = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+        }
     }
+    if (count > 16) {
+        EnsureUnfusedMlpBuffers(ctx, count);
+    }
+}
+
+void MuseGlimmerBackend::EnsureUnfusedMlpBuffers(Context& ctx, int count) {
+    if (count <= mlp_unfused_cap_) return;
+    mlp_unfused_cap_ = std::max(count, std::max(mlp_unfused_cap_ * 2, 16));
+    const int64_t I = cfg_.intermediate_size;
+    mlp_hidden_ = Tensor::allocate(ctx, {mlp_unfused_cap_, 2 * I}, aila::DType::bf16);
+    mlp_gate_ = Tensor::allocate(ctx, {mlp_unfused_cap_, I}, aila::DType::bf16);
+    mlp_up_ = Tensor::allocate(ctx, {mlp_unfused_cap_, I}, aila::DType::bf16);
 }
 
 void MuseGlimmerBackend::EnsureEmbedHostScratch(Context& ctx, int count) {
@@ -639,7 +676,23 @@ bool MuseGlimmerBackend::RunMlxGateUpSwigluView(Context& ctx,
                                                 bf16* y,
                                                 int ff_dim,
                                                 int rows) const {
-    if (rows < 1 || rows > 4 || m.out_features != 2 * ff_dim) return false;
+    if (rows < 1 || rows > 16 || ff_dim <= 0 || m.out_features != 2 * ff_dim) return false;
+    const bool single_pass_gemv = (rows <= 4) || (rows == 7) || (rows == 8);
+    if (single_pass_gemv) {
+        if (m.group_size != 64 || (m.in_features % 256) != 0) return false;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(m.in_features) * m.bits) / 32);
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<uint8_t*>(slab_dev + m.w_off), 2 * ff_dim, packed_cols, aurex::DType::U32);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<uint8_t*>(slab_dev + m.s_off), 2 * ff_dim, m.in_features / m.group_size, aurex::DType::BF16);
+        const auto b_v = aurex::TensorView::make_2d(
+            const_cast<uint8_t*>(slab_dev + m.b_off), 2 * ff_dim, m.in_features / m.group_size, aurex::DType::BF16);
+        const auto x_v = aurex::TensorView::make_2d(const_cast<bf16*>(x), rows, m.in_features, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(y, rows, ff_dim, aurex::DType::BF16);
+        aurex::gemv_mlx_affine_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, b_v, x_v, y_v, m.bits, m.group_size);
+        return true;
+    }
+    if (m.group_size != 64 || (m.in_features % 64) != 0 || (ff_dim % 64) != 0) return false;
     const int packed_cols = static_cast<int>((static_cast<int64_t>(m.in_features) * m.bits) / 32);
     const auto w_v = aurex::TensorView::make_2d(
         const_cast<uint8_t*>(slab_dev + m.w_off), 2 * ff_dim, packed_cols, aurex::DType::U32);
@@ -649,7 +702,7 @@ bool MuseGlimmerBackend::RunMlxGateUpSwigluView(Context& ctx,
         const_cast<uint8_t*>(slab_dev + m.b_off), 2 * ff_dim, m.in_features / m.group_size, aurex::DType::BF16);
     const auto x_v = aurex::TensorView::make_2d(const_cast<bf16*>(x), rows, m.in_features, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_2d(y, rows, ff_dim, aurex::DType::BF16);
-    aurex::gemv_mlx_affine_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, b_v, x_v, y_v, m.bits, m.group_size);
+    aurex::gemm_mlx_affine_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, b_v, y_v, m.bits, m.group_size);
     return true;
 }
 
@@ -698,12 +751,23 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
         throw std::out_of_range("MuseGlimmerBackend::Forward: context exceeds max_seq_len");
     }
 
+    static const bool s_mg_prof = aila::env::read_flag("AILA_MG_PROFILE", false);
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tf0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+    double copy_wait_ms = 0.0;
+    double slot_wait_ms = 0.0;
+
     EnsureRuntimeBuffers(ctx, count);
     const int H = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;
     const int L = cfg_.num_hidden_layers;
 
     EmbedTokensNormalized(ctx, token_ids_device, count, options.host_token_ids, hidden_);
+    const auto t_embed_end = s_mg_prof ? Clock::now() : Clock::time_point{};
+    const double embed_ms = s_mg_prof ? ms_since(tf0, t_embed_end) : 0.0;
 
     // DFlash2 auxiliary hidden state capture pointer
     const std::vector<int>* cap_layers = dflash2_capture_.capture_layer_indices;
@@ -711,16 +775,21 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
     const int cap_max_rows = dflash2_capture_.aux_max_rows;
     size_t next_cap_idx = 0;
 
-    // Async H2D double-buffer state for host-offloaded tail layers
-    sycl::event pending_h2d[2]{};
-    bool slot_has_h2d[2]{false, false};
-    if (num_gpu_layers_ < L && num_staging_slots_ > 0) {
-        const auto& first_off = layers_[static_cast<size_t>(num_gpu_layers_)];
-        if (prefetch_q_) {
-            // Overlap H2D of the first offloaded layer with GPU execution of layers 0..num_gpu_layers_-1.
-            pending_h2d[0] = prefetch_q_->memcpy(staging_slabs_[0], first_off.host_slab,
-                                                 first_off.slab_layout.total_bytes);
-            slot_has_h2d[0] = true;
+    // Zero-bubble double-buffered Copy Engine prefetch for host-offloaded layers
+    const int num_offload = static_cast<int>(offload_layer_indices_.size());
+    auto& actx = ctx.aurex();
+    sycl::event slot_compute_done[2]{};
+    bool slot_compute_pending[2]{false, false};
+    if (num_offload > 0 && num_staging_slots_ > 0 && copy_events_) {
+        const auto& off0 = layers_[static_cast<size_t>(offload_layer_indices_[0])];
+        copy_events_->reset(0);
+        actx.copy_async(staging_slabs_[0], off0.host_slab,
+                        off0.slab_layout.total_bytes, copy_events_->event(0));
+        if (num_staging_slots_ >= 2 && num_offload >= 2) {
+            const auto& off1 = layers_[static_cast<size_t>(offload_layer_indices_[1])];
+            copy_events_->reset(1);
+            actx.copy_async(staging_slabs_[1], off1.host_slab,
+                            off1.slab_layout.total_bytes, copy_events_->event(1));
         }
     }
 
@@ -751,31 +820,32 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
         auto& lkv = session.layers_[static_cast<size_t>(l)];
         const uint8_t* slab_dev = nullptr;
         int cur_slot = 0;
+        int off_idx = -1;
 
         if (!lw.on_gpu) {
-            const int off_idx = l - num_gpu_layers_;
+            off_idx = layer_offload_ord_[static_cast<size_t>(l)];
             cur_slot = (num_staging_slots_ > 1) ? (off_idx & 1) : 0;
             slab_dev = staging_slabs_[static_cast<size_t>(cur_slot)];
-            if (prefetch_q_) {
-                if (!slot_has_h2d[cur_slot]) {
-                    pending_h2d[cur_slot] = prefetch_q_->memcpy(
-                        staging_slabs_[static_cast<size_t>(cur_slot)],
-                        lw.host_slab, lw.slab_layout.total_bytes);
-                }
-                pending_h2d[cur_slot].wait();
-                slot_has_h2d[cur_slot] = false;
-                if (num_staging_slots_ > 1 && l + 1 < L) {
-                    const int next_slot = (off_idx + 1) & 1;
-                    const auto& next_lw = layers_[static_cast<size_t>(l + 1)];
-                    // Ensure compute queue finished previous use of next_slot before overwriting.
-                    if (off_idx >= 1) {
-                        ctx.synchronize();
+            if (copy_events_) {
+                if (num_staging_slots_ >= 2 && off_idx >= 1 && off_idx + 1 < num_offload) {
+                    const int prev_slot = cur_slot ^ 1;
+                    if (slot_compute_pending[prev_slot]) {
+                        const auto ts0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+                        slot_compute_done[prev_slot].wait();
+                        if (s_mg_prof) slot_wait_ms += ms_since(ts0, Clock::now());
+                        slot_compute_pending[prev_slot] = false;
                     }
-                    pending_h2d[next_slot] = prefetch_q_->memcpy(
-                        staging_slabs_[static_cast<size_t>(next_slot)],
-                        next_lw.host_slab, next_lw.slab_layout.total_bytes);
-                    slot_has_h2d[next_slot] = true;
+                    const auto& next_lw = layers_[static_cast<size_t>(offload_layer_indices_[static_cast<size_t>(off_idx + 1)])];
+                    copy_events_->reset(static_cast<uint32_t>(prev_slot));
+                    actx.copy_async(staging_slabs_[static_cast<size_t>(prev_slot)],
+                                    next_lw.host_slab, next_lw.slab_layout.total_bytes,
+                                    copy_events_->event(static_cast<uint32_t>(prev_slot)));
                 }
+                const auto tc0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+                if (zeEventHostSynchronize(copy_events_->event(static_cast<uint32_t>(cur_slot)), UINT64_MAX) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("MuseGlimmerBackend: zeEventHostSynchronize failed waiting for H2D copy");
+                }
+                if (s_mg_prof) copy_wait_ms += ms_since(tc0, Clock::now());
             } else {
                 ctx.memcpy_h2d(staging_slabs_[0], lw.host_slab, lw.slab_layout.total_bytes);
             }
@@ -828,6 +898,7 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
                 normed_.data_as<bf16>(), mlp_act_.data_as<bf16>(), I, count);
         }
         if (!did_fused_swiglu) {
+            EnsureUnfusedMlpBuffers(ctx, count);
             if (lw.on_gpu) {
                 lw.gate_up_proj.forward(ctx, normed_, mlp_hidden_, count);
             } else {
@@ -848,14 +919,36 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
         // 7. Post-FFN zero-centered RMSNorm (eps = post_norm_eps) + residual
         ops::rms_norm_unit_offset(ctx, proj_out_, lw.post_ffn_ln_w, cfg_.post_norm_eps, proj_out_, count, H);
         ops::residual_add(ctx, hidden_, proj_out_, count * H);
+
+        if (!lw.on_gpu && copy_events_) {
+            slot_compute_done[cur_slot] = ctx.queue().ext_oneapi_submit_barrier();
+            slot_compute_pending[cur_slot] = true;
+            if (num_staging_slots_ == 1 && off_idx + 1 < num_offload) {
+                const auto ts0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+                slot_compute_done[0].wait();
+                if (s_mg_prof) slot_wait_ms += ms_since(ts0, Clock::now());
+                slot_compute_pending[0] = false;
+                const auto& next_lw = layers_[static_cast<size_t>(offload_layer_indices_[static_cast<size_t>(off_idx + 1)])];
+                copy_events_->reset(0);
+                actx.copy_async(staging_slabs_[0], next_lw.host_slab,
+                                next_lw.slab_layout.total_bytes, copy_events_->event(0));
+            }
+        }
     }
 
     session.current_len_ += count;
 
     if (!options.need_logits) {
+        if (s_mg_prof) {
+            ctx.synchronize();
+            const double tot_ms = ms_since(tf0, Clock::now());
+            AILA_LOG_INFO("[MG Prof] count=%d pos=%d embed=%.2f copy_wait=%.2f slot_wait=%.2f lmhead=0.00 total=%.2f ms",
+                          count, start_pos, embed_ms, copy_wait_ms, slot_wait_ms, tot_ms);
+        }
         return logits_single_;
     }
 
+    const auto t_lm0 = s_mg_prof ? Clock::now() : Clock::time_point{};
     const int logit_rows = options.decode_verification ? count : 1;
     const int src_row_off = options.decode_verification ? 0 : (count - 1);
     Tensor final_in = Tensor::view(
@@ -868,6 +961,13 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
         lm_head_mlx_.forward(ctx, final_normed, logits_single_, 1);
         ops::muse_glimmer_scale_softcap_bf16(
             ctx, logits_single_, cfg_.output_multiplier, cfg_.final_logit_softcapping, cfg_.vocab_size);
+        if (s_mg_prof) {
+            ctx.synchronize();
+            const auto t_end = Clock::now();
+            AILA_LOG_INFO("[MG Prof] count=%d pos=%d embed=%.2f copy_wait=%.2f slot_wait=%.2f lmhead=%.2f total=%.2f ms",
+                          count, start_pos, embed_ms, copy_wait_ms, slot_wait_ms,
+                          ms_since(t_lm0, t_end), ms_since(tf0, t_end));
+        }
         return logits_single_;
     }
 
@@ -878,5 +978,12 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
     lm_head_mlx_.forward(ctx, final_normed, logits_view, logit_rows);
     ops::muse_glimmer_scale_softcap_bf16(
         ctx, logits_view, cfg_.output_multiplier, cfg_.final_logit_softcapping, logit_rows * cfg_.vocab_size);
+    if (s_mg_prof) {
+        ctx.synchronize();
+        const auto t_end = Clock::now();
+        AILA_LOG_INFO("[MG Prof] count=%d pos=%d embed=%.2f copy_wait=%.2f slot_wait=%.2f lmhead=%.2f total=%.2f ms",
+                      count, start_pos, embed_ms, copy_wait_ms, slot_wait_ms,
+                      ms_since(t_lm0, t_end), ms_since(tf0, t_end));
+    }
     return logits_;
 }

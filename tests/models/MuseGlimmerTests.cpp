@@ -1,9 +1,12 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
+#include "ops/MlxAffineLinear.hpp"
 #include "ops/MuseGlimmerOps.hpp"
 #include "ops/Ops.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
+
+#include <aurex/ops_mlx_quant.hpp>
 
 #include <cmath>
 #include <filesystem>
@@ -264,6 +267,115 @@ void test_modelspec_and_tokenizer() {
     check(!ids.empty() && rt.find("fibonacci") != std::string::npos, "Tokenizer round-trip preserves Python code");
 }
 
+void test_mlx4_gate_up_swiglu_rows(Context& ctx) {
+    std::cout << "\n=== Test 5: MlxAffineLinear::try_forward_decode_gate_up_swiglu (rows=1,4,8,15,16) ===\n";
+    constexpr int H = 512;
+    constexpr int I = 256;
+    constexpr int bits = 4;
+    constexpr int gs = 64;
+    constexpr int packed_cols = (H * bits) / 32;
+    constexpr int ng = H / gs;
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    std::vector<float> hw(static_cast<size_t>(2 * I) * H);
+    for (auto& v : hw) v = dist(rng);
+
+    std::vector<uint32_t> wp;
+    std::vector<float> sf, bf;
+    aurex::quantize_mlx_affine_host(hw.data(), 2 * I, H, bits, gs, wp, sf, bf);
+    std::vector<bf16> sb(sf.size()), bb(bf.size());
+    for (size_t i = 0; i < sf.size(); ++i) {
+        sb[i] = bf16(sf[i]);
+        bb[i] = bf16(bf[i]);
+    }
+
+    Tensor wt = Tensor::allocate(ctx, {2 * I, packed_cols}, aila::DType::u32);
+    Tensor st = Tensor::allocate(ctx, {2 * I, ng}, aila::DType::bf16);
+    Tensor bt = Tensor::allocate(ctx, {2 * I, ng}, aila::DType::bf16);
+    ctx.memcpy_h2d(wt.data(), wp.data(), wp.size() * sizeof(uint32_t));
+    ctx.memcpy_h2d(st.data(), sb.data(), sb.size() * sizeof(bf16));
+    ctx.memcpy_h2d(bt.data(), bb.data(), bb.size() * sizeof(bf16));
+
+    MlxAffineWeightRef ref{};
+    ref.name = "test_gu";
+    ref.packed_weight = &wt;
+    ref.scales = &st;
+    ref.biases = &bt;
+    ref.bits = bits;
+    ref.group_size = gs;
+    ref.out_features = 2 * I;
+    ref.in_features = H;
+    MlxAffineLinear gu;
+    std::string err;
+    check(gu.init(ctx, ref, &err), "MlxAffineLinear::init test_gu: " + err);
+
+    for (int rows : {1, 4, 8, 15, 16}) {
+        std::vector<bf16> hx(static_cast<size_t>(rows) * H);
+        for (auto& v : hx) v = bf16(dist(rng));
+        Tensor x = Tensor::allocate(ctx, {rows, H}, aila::DType::bf16);
+        Tensor y_fused = Tensor::allocate(ctx, {rows, I}, aila::DType::bf16);
+        Tensor y_gu = Tensor::allocate(ctx, {rows, 2 * I}, aila::DType::bf16);
+        Tensor y_g = Tensor::allocate(ctx, {rows, I}, aila::DType::bf16);
+        Tensor y_u = Tensor::allocate(ctx, {rows, I}, aila::DType::bf16);
+        Tensor y_ref = Tensor::allocate(ctx, {rows, I}, aila::DType::bf16);
+        ctx.memcpy_h2d(x.data(), hx.data(), hx.size() * sizeof(bf16));
+
+        const bool ok = MlxAffineLinear::try_forward_decode_gate_up_swiglu(ctx, gu, x, y_fused, I, rows);
+        check(ok, "try_forward_decode_gate_up_swiglu dispatched rows=" + std::to_string(rows));
+
+        gu.forward(ctx, x, y_gu, rows);
+        ops::split_gate_up(ctx, y_gu, y_g, y_u, rows, I);
+        ops::swiglu(ctx, y_g, y_u, y_ref, rows * I);
+
+        std::vector<bf16> hf(static_cast<size_t>(rows) * I), hr(static_cast<size_t>(rows) * I);
+        ctx.memcpy_d2h(hf.data(), y_fused.data(), hf.size() * sizeof(bf16));
+        ctx.memcpy_d2h(hr.data(), y_ref.data(), hr.size() * sizeof(bf16));
+
+        // Compare fused kernel directly against CPU FP32 reference (no intermediate BF16 rounding of gate/up).
+        auto deq = [&](int row, int k) -> float {
+            const int g = k / gs;
+            const uint32_t word = wp[static_cast<size_t>(row) * packed_cols + (k / 8)];
+            const uint32_t q = (word >> ((k & 7) * 4)) & 0xFu;
+            return static_cast<float>(q) * static_cast<float>(sb[static_cast<size_t>(row) * ng + g]) +
+                   static_cast<float>(bb[static_cast<size_t>(row) * ng + g]);
+        };
+        float max_err = 0.0f;
+        float max_rel = 0.0f;
+        float max_val = 0.0f;
+        float max_unfused_diff = 0.0f;
+        double dot = 0.0, n1 = 0.0, n2 = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < I; ++c) {
+                float gv = 0.0f, uv = 0.0f;
+                for (int k = 0; k < H; ++k) {
+                    const float xv = static_cast<float>(hx[static_cast<size_t>(r) * H + k]);
+                    gv += xv * deq(c, k);
+                    uv += xv * deq(I + c, k);
+                }
+                const float ref_f = (gv / (1.0f + std::exp(-gv))) * uv;
+                const float a = static_cast<float>(hf[static_cast<size_t>(r) * I + c]);
+                const float b = static_cast<float>(hr[static_cast<size_t>(r) * I + c]);
+                const float diff = std::abs(a - ref_f);
+                max_err = std::max(max_err, diff);
+                max_val = std::max(max_val, std::abs(ref_f));
+                max_rel = std::max(max_rel, diff / std::max(1.0f, std::abs(ref_f)));
+                max_unfused_diff = std::max(max_unfused_diff, std::abs(a - b));
+                dot += static_cast<double>(a) * ref_f;
+                n1 += static_cast<double>(a) * a;
+                n2 += static_cast<double>(ref_f) * ref_f;
+            }
+        }
+        const double cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 0.0;
+        std::cout << "  rows=" << rows << " max_abs_vs_f32=" << max_err
+                  << " max_val=" << max_val << " max_rel_vs_f32=" << max_rel
+                  << " max_vs_unfused=" << max_unfused_diff
+                  << " cos_vs_f32=" << cos_sim << "\n";
+        check(max_err <= 0.25f && cos_sim > 0.9999,
+              "fused gate_up_swiglu matches FP32 ref rows=" + std::to_string(rows));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -272,6 +384,7 @@ int main() {
     test_qk_norm_rope_and_swa_attention(ctx);
     test_scale_softcap(ctx);
     test_modelspec_and_tokenizer();
+    test_mlx4_gate_up_swiglu_rows(ctx);
     if (g_failures > 0) {
         std::cerr << "\nMuseGlimmerTests FAILED (" << g_failures << ")\n";
         return 1;

@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+namespace aurex {
+class EventPool;
+}
+
 namespace aila {
 class DFlash2Runtime;
 }
@@ -159,6 +163,7 @@ private:
     };
 
     void EnsureRuntimeBuffers(Context& ctx, int count);
+    void EnsureUnfusedMlpBuffers(Context& ctx, int count);
     void EnsureEmbedHostScratch(Context& ctx, int count);
     void EmbedTokensNormalized(Context& ctx, const int* token_ids_dev, int count,
                                const int* host_token_ids, Tensor& dst);
@@ -188,13 +193,16 @@ private:
     Tensor lm_head_b_owned_;
     std::vector<LayerWeights> layers_;
 
-    // Offload async prefetch resources
+    // Offload async prefetch resources (dedicated Level Zero Main Copy Engine)
     Context* offload_ctx_ = nullptr;
-    std::unique_ptr<sycl::queue> prefetch_q_;
+    std::unique_ptr<aurex::EventPool> copy_events_;
     std::vector<uint8_t*> staging_slabs_;
+    std::vector<int> offload_layer_indices_;
+    std::vector<int> layer_offload_ord_;
 
     // Scratch buffers (single execution slot)
     int buf_cap_ = 0;
+    int mlp_unfused_cap_ = 0;
     Tensor hidden_;
     Tensor normed_;
     Tensor qkvg_;

@@ -492,7 +492,7 @@ DFlash2DraftModel::DFlash2DraftModel() = default;
 struct DFlash2DraftModel::CtxL0Plan {
     static constexpr int kMaxEntries = 8;
     struct Entry {
-        ze_command_list_handle_t cls[4]{nullptr, nullptr, nullptr, nullptr};
+        ze_command_list_handle_t cls[16]{};
         uint64_t last_used = 0;
         uint64_t state_id = 0;
         uint64_t alloc_gen = 0;
@@ -519,11 +519,11 @@ struct DFlash2DraftModel::CtxL0Plan {
     void DestroyEntry(Entry& e) {
         WaitPending();
         bool any = false;
-        for (int i = 0; i < 4; ++i) { if (e.cls[i]) { any = true; break; } }
+        for (int i = 0; i < 16; ++i) { if (e.cls[i]) { any = true; break; } }
         if (any && actx) {
             (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 16; ++i) {
             if (e.cls[i]) {
                 (void)zeCommandListDestroy(e.cls[i]);
                 e.cls[i] = nullptr;
@@ -539,7 +539,7 @@ struct DFlash2DraftModel::CtxL0Plan {
             (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
         }
         for (auto& e : entries) {
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 16; ++i) {
                 if (e.cls[i]) {
                     (void)zeCommandListDestroy(e.cls[i]);
                     e.cls[i] = nullptr;
@@ -1435,7 +1435,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return f;
     };
 
-    const bool fracq4_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", false);
+    const bool fracq4_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
     auto expand_fracq4_params = [&](const HostTensorView& sc_hv, const HostTensorView& off_hv,
                                     int N, int K,
                                     std::vector<float>& out_sc, std::vector<float>& out_bi) {
@@ -1835,7 +1835,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                                                  int start_pos,
                                                  int count) {
     static const bool s_l0_ctx = aila::env::read_flag("AILA_DFLASH2_L0_CTX", true);
-    if (!s_l0_ctx || !loaded_ || count < 1 || count > 4) return false;
+    if (!s_l0_ctx || !loaded_ || count < 1 || count > 16) return false;
     if (count > scratch_ctx_cap_ || !target_hidden_concat_dev) return false;
     if (cfg_.sliding_window <= 0 && start_pos + count > state.kv_capacity) return false;
     if (state.layers.size() != layers_.size() || layers_.empty()) return false;
@@ -1926,14 +1926,36 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
                 const auto b_v = aurex::TensorView::make_2d(
                     const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
-                const auto x_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
-                const auto y_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_mlx_affine_bf16_l0(
-                    actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                const bool single_pass_gemv = (rows <= 4) || (rows == 7) || (rows == 8);
+                if (single_pass_gemv && (in_dim % 256 == 0) && mlx_w.group_size == 64) {
+                    const auto x_v = (rows == 1)
+                        ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = (rows == 1)
+                        ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                } else if (mlx_w.group_size == 64 && (in_dim % 64 == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(
+                        const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(
+                        out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                        actx, cl, x_v, w_v, s_v, b_v, y_v, mlx_w.bits, mlx_w.group_size);
+                } else {
+                    for (int off = 0; off < rows; off += 4) {
+                        const int chunk = std::min(4, rows - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                            actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                    }
+                }
             } else if (nf4_w.valid()) {
                 const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
                     ? aurex::DType::BF16 : aurex::DType::F32;
@@ -1941,23 +1963,29 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
                 const auto s_v = aurex::TensorView::make_2d(
                     const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
-                const auto x_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
-                const auto y_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                for (int off = 0; off < rows; off += 4) {
+                    const int chunk = std::min(4, rows - off);
+                    const auto x_v = (chunk == 1)
+                        ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                    const auto y_v = (chunk == 1)
+                        ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                }
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(raw_w.data()), out_dim, in_dim, aurex::DType::BF16);
-                const auto x_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
-                const auto y_v = (rows == 1)
-                    ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+                for (int off = 0; off < rows; off += 4) {
+                    const int chunk = std::min(4, rows - off);
+                    const auto x_v = (chunk == 1)
+                        ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                    const auto y_v = (chunk == 1)
+                        ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+                }
             }
         };
 
@@ -2183,11 +2211,16 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
             const auto b_v = aurex::TensorView::make_2d(
                 const_cast<void*>(lw.gate_up_mlx.biases.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
             const bool single_pass_row = (B >= 1 && B <= 4) || B == 7 || B == 8;
-            if (single_pass_row && (H % 256 == 0)) {
+            if (single_pass_row && (H % 256 == 0) && lw.gate_up_mlx.group_size == 64) {
                 const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                 aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
                     ctx.aurex(), w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+            } else if (B >= 5 && B <= 16 && lw.gate_up_mlx.group_size == 64 && (H % 64 == 0) && (I % 64 == 0)) {
+                const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                aurex::gemm_mlx_affine_gate_up_swiglu_bf16(
+                    ctx.aurex(), x_v, w_v, s_v, b_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
             } else {
                 for (int off = 0; off < B; off += 4) {
                     const int chunk = std::min(4, B - off);
@@ -2525,6 +2558,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
                     aurex::detail::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
+                } else if (rows >= 5 && mlx_w.group_size == 64 && (in_dim % 64 == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                        actx, cl, x_v, w_v, s_v, b_v, y_v, mlx_w.bits, mlx_w.group_size);
                 } else {
                     for (int off = 0; off < rows; off += 4) {
                         const int chunk = std::min(4, rows - off);
@@ -2701,6 +2739,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                         aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
+                    } else if (B >= 5 && B <= 16 && lw.gate_up_mlx.group_size == 64 && (H % 64 == 0) && (I % 64 == 0)) {
+                        const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                        aurex::detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
+                            actx, cl, x_v, w_v, s_v, b_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
                     } else {
                         for (int off = 0; off < B; off += 4) {
                             const int chunk = std::min(4, B - off);
@@ -2803,6 +2846,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         : aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
                     aurex::detail::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, lm_head.bits, lm_head.group_size);
+                } else if (proposals >= 5 && lm_head.group_size == 64 && (H % 64 == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
+                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                        actx, cl, x_v, w_v, s_v, b_v, y_v, lm_head.bits, lm_head.group_size);
                 } else {
                     for (int off = 0; off < proposals; off += 4) {
                         const int chunk = std::min(4, proposals - off);

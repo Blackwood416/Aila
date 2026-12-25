@@ -374,6 +374,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_DFLASH2_SAMPLE_CHUNK2_Q01` | float | `0.30` (`0.45` if GPU residency `<55%`) | Speculative-sampling joint two-token draft probability threshold for shrinking to `2` rows when `q0 * q1 < Q01`. Auto-tightens to `0.45` at `< 55%` residency. |
 | `AILA_DFLASH2_SAMPLE_CHUNK3_Q012` | float | `0.25` (`0.40` if GPU residency `<55%`) | Speculative-sampling joint three-token draft probability threshold for shrinking a `4`-row chunk to `3` rows when `q0 * q1 * q2 < Q012`. Auto-tightens to `0.40` at `< 55%` residency. |
 | `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins/probabilities (`[DF2Margin]`). |
+| `AILA_DFLASH2_FRACQ4_BF16_SCALES` | bool | `1` | Store expanded `fractional_q4` MLX4 drafter scales/biases as BF16 (`1`, default, saving `~152.3 MB` VRAM on Muse-Glimmer-1.5 INT4 assistant with identical greedy output and EAL) instead of F32 (`0`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |
@@ -572,3 +573,15 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_ML5_ADAPTIVE_SWAP_DECAY` | float | `0.85` | Usage counter decay factor applied after each adaptive swap interval. |
 | `AILA_ML5_PROFILE` | bool | `0` | Print decode timing breakdown (`router_down`, `attn_shared`, `gpu_moe`, `cpu_join`, `up_add`, `lm_head`), hit rate, and swap count every 32 tokens and at shutdown. |
 | `AILA_MISTRAL_REASONING_EFFORT` | string | `low` | Value written to `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` in the Tekken v15 chat template. |
+
+---
+
+## Muse-Glimmer-1.5 (`AILA_MG_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Number of Muse-Glimmer-1.5 transformer layers kept GPU-resident (`-1` auto-sizes from live DXGI VRAM; remaining layers are uniformly interleaved across the stack and double-buffered over the dedicated Level Zero Main Copy Engine). |
+| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing GPU-resident layers. |
+| `AILA_MG_STAGING_SLOTS` | int | `1` (standalone) / `2` (with DFlash 2) | GPU staging slabs (`~259.6 MB` each) used for async H2D offload. Standalone `count=1` wins with `1` slot (`+1` GPU layer); DFlash 2 `count=16` verify wins with `2` double-buffered slots. |
+| `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
+| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`. |

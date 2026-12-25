@@ -682,7 +682,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             dflash2_state_ = df_rt->CreateState(*ctx_, backend_->max_seq_len());
             dflash2_ = std::move(df_rt);
             AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
-                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
+                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(dflash2_->Draft().QuantMode()),
                           df_opts.codebooks_on_host ? 1 : 0,
                           dflash2_->Draft().Config().block_size);
         }
