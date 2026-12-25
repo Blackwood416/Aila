@@ -139,6 +139,15 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 }
                 return false;
             }
+            if (spec.is_mlx_mxfp4()) {
+                if (spec.family == ModelFamily::MistralLarge5) {
+                    return true;
+                }
+                if (error_message) {
+                    *error_message = "MLX MXFP4 quantization is currently supported only for MistralLarge5 models";
+                }
+                return false;
+            }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
                     *error_message = "Only bitsandbytes 4-bit and MLX affine 4/8-bit checkpoints are supported in the quantized path";
@@ -333,6 +342,27 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               config_.vocab_size, mg_cfg.sliding_window,
                               mg_cfg.qk_scale_factor, mg_cfg.output_multiplier,
                               mg_cfg.final_logit_softcapping, mg_cfg.eos_token_ids.size());
+            } else if (model_spec_.family == ModelFamily::MistralLarge5) {
+                const auto& ml5_cfg = model_spec_.mistral_large5;
+                config_.hidden_size = ml5_cfg.hidden_size;
+                config_.num_hidden_layers = ml5_cfg.num_hidden_layers;
+                config_.num_attention_heads = ml5_cfg.num_attention_heads;
+                config_.num_key_value_heads = ml5_cfg.num_key_value_heads;
+                config_.head_dim = ml5_cfg.head_dim;
+                config_.intermediate_size = ml5_cfg.intermediate_size;
+                config_.vocab_size = ml5_cfg.vocab_size;
+                config_.max_position_embeddings = ml5_cfg.max_position_embeddings;
+                config_.rms_norm_eps = ml5_cfg.rms_norm_eps;
+                config_.tie_word_embeddings = ml5_cfg.tie_word_embeddings;
+                config_.bos_token_id = ml5_cfg.bos_token_id;
+                config_.eos_token_id = ml5_cfg.eos_token_id;
+                tokenizer_.register_eos_token(ml5_cfg.eos_token_id);
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=mistral_large5 text_hidden=%d layers=%d vocab=%d experts=%d topk=%d latent=%d bias_space=%s",
+                              model_spec_.model_type.c_str(),
+                              config_.hidden_size, config_.num_hidden_layers,
+                              config_.vocab_size, ml5_cfg.n_routed_experts,
+                              ml5_cfg.num_experts_per_tok, ml5_cfg.moe_latent_size,
+                              ml5_cfg.router_bias_space.c_str());
             } else {
                 config_ = model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",
@@ -381,6 +411,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
         } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
             // Text-only v1: skip ~3.6 GB vision weights completely.
+            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, /*include_visual=*/false));
+        } else if (model_spec_.family == ModelFamily::MistralLarge5) {
+            // Text-only v1: skip ~3.1 GB vision weights completely.
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, /*include_visual=*/false));
         } else if (q35_use_lazy) {
             const bool include_visual = model_spec_.vision.enabled && !skip_q35_vision;
@@ -485,6 +518,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
         } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
             backend_ = std::make_unique<MuseGlimmerBackend>();
+        } else if (model_spec_.family == ModelFamily::MistralLarge5) {
+            backend_ = std::make_unique<MistralLarge5Backend>();
         } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
             backend_ = std::make_unique<Qwen35HybridBackend>();
         } else {

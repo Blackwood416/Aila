@@ -142,6 +142,7 @@ enum class ModelFamily {
     Yolo26,
     DiffusionGemma,
     MuseGlimmer,
+    MistralLarge5,
     Unknown
 };
 
@@ -501,6 +502,10 @@ struct QuantizationConfig {
     bool is_mlx_8bit() const {
         return is_mlx_affine() && bits == 8;
     }
+
+    bool is_mlx_mxfp4() const {
+        return (quant_method == "mlx_mxfp4" || mode == "mxfp4") && bits == 4 && group_size == 32;
+    }
 };
 
 struct AudioEncoderConfig {
@@ -555,6 +560,62 @@ struct MuseGlimmerTextConfig {
     }
 };
 
+struct MistralLarge5BlockSpec {
+    int block_idx = 0;
+    std::string mixer_type; // "linear_attention" | "full_attention"
+    std::string ffn_type;   // "none" | "dense" | "moe"
+    bool has_indexer = false;
+};
+
+struct MistralLarge5TextConfig {
+    int hidden_size = 3072;
+    int intermediate_size = 12288;
+    int head_dim = 256;
+    int num_hidden_layers = 40;
+    int num_attention_heads = 16;
+    int num_key_value_heads = 1;
+    float rms_norm_eps = 1e-5f;
+    int vocab_size = 262144;
+    bool tie_word_embeddings = false;
+    int max_position_embeddings = 1048576;
+    std::string hybrid_layer_pattern;
+    float activation_tanh_clamp_scale = 16.0f;
+    bool unemb_logits_in_fp32 = true;
+    int num_residual_streams = 3;
+    float wide_residual_max_forget = 0.1f;
+
+    // GDP linear attention
+    int linear_num_key_heads = 24;
+    int linear_num_value_heads = 24;
+    int linear_key_head_dim = 128;
+    int linear_value_head_dim = 64;
+    int linear_conv_kernel_dim = 4;
+    int linear_num_householder = 3;
+    bool has_linear_decay_lower_bound = false;
+    float linear_decay_lower_bound = -20.0f;
+
+    // DSA sparse MQA + indexer
+    int index_topk = 2048;
+    int index_n_heads = 4;
+    int index_head_dim = 128;
+    float indexer_norm_eps = 1e-6f;
+
+    // Shortcut Latent MoE
+    int n_routed_experts = 512;
+    int n_shared_experts = 1;
+    int num_experts_per_tok = 10;
+    float routed_scaling_factor = 3.16f;
+    int moe_intermediate_size = 4096;
+    int moe_latent_size = 768;
+    std::string router_bias_space = "score"; // "score" | "logit"
+    bool norm_topk_prob = true;
+
+    int bos_token_id = 1;
+    int eos_token_id = 2;
+
+    std::vector<MistralLarge5BlockSpec> blocks;
+};
+
 struct ModelSpec {
     ModelFamily family = ModelFamily::Qwen3Dense;
     std::string model_type;
@@ -573,6 +634,9 @@ struct ModelSpec {
 
     // MuseGlimmer path (text-only)
     MuseGlimmerTextConfig muse_glimmer{};
+
+    // MistralLarge5 / NemoChonk path (text-only)
+    MistralLarge5TextConfig mistral_large5{};
 
     // Qwen3-ASR path
     AudioEncoderConfig audio{};
@@ -596,6 +660,7 @@ struct ModelSpec {
     bool is_quantized() const { return quantization.enabled(); }
     bool is_bitsandbytes_4bit() const { return quantization.is_bitsandbytes_4bit(); }
     bool is_mlx_affine() const { return quantization.is_mlx_affine(); }
+    bool is_mlx_mxfp4() const { return quantization.is_mlx_mxfp4(); }
 };
 
 enum class EngineErrorCode {

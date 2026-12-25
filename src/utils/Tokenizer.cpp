@@ -1,4 +1,5 @@
 #include "Tokenizer.hpp"
+#include "utils/EnvUtils.hpp"
 #include "simdjson.h"
 #include <fstream>
 #include <sstream>
@@ -223,6 +224,15 @@ bool Tokenizer::load(const std::string& model_dir) {
     eos_token_.clear();
     extra_eos_ids_.clear();
     sentencepiece_bpe_ = false;
+    tekken_bpe_ = false;
+    tekken_num_special_tokens_ = 0;
+    tekken_bytes_to_rank_.clear();
+    bos_id_ = -1;
+
+    if (!file_exists(vocab_path) && !file_exists(tokenizer_json_path) &&
+        file_exists(effective_dir + "/tekken.json")) {
+        return load_tekken_json(effective_dir + "/tekken.json");
+    }
 
     auto load_special_tokens_from_tokenizer_json = [&]() {
         try {
@@ -1001,6 +1011,20 @@ std::vector<std::string> Tokenizer::bpe_encode(const std::vector<std::string>& t
 // ============================================================
 
 std::vector<int> Tokenizer::encode(const std::string& text) const {
+    if (tekken_bpe_) {
+        std::vector<int> ids;
+        auto pieces = pretokenize_tekken(text);
+        for (const auto& piece : pieces) {
+            auto sp_it = special_tokens_.find(piece);
+            if (sp_it != special_tokens_.end()) {
+                ids.push_back(sp_it->second);
+                continue;
+            }
+            auto sub = tekken_bpe_encode(piece);
+            ids.insert(ids.end(), sub.begin(), sub.end());
+        }
+        return ids;
+    }
     std::vector<int> ids;
     auto words = pretokenize(text);
 
@@ -1048,6 +1072,16 @@ std::string Tokenizer::decode(int token_id) const {
     }
 
     const std::string& token = id_to_token_[token_id];
+
+    if (tekken_bpe_) {
+        if (token_id < tekken_num_special_tokens_) {
+            if (true_special_token_ids_.count(token_id)) {
+                return "";
+            }
+            return token;
+        }
+        return token;
+    }
 
     if (true_special_token_ids_.count(token_id)) {
         // Keep think markers and ASR text tags visible so users and downstreams can parse them.
@@ -1128,6 +1162,37 @@ std::vector<int> Tokenizer::apply_chat_template(
     const std::string& system_prompt,
     const std::string& user_message) const {
 
+    if (tekken_bpe_) {
+        std::vector<int> ids;
+        ids.push_back(bos_id_ >= 0 ? bos_id_ : 1);
+        const std::string effort = aila::env::read_string("AILA_MISTRAL_REASONING_EFFORT", "low");
+        if (!effort.empty() && effort != "none") {
+            const int ms_start = special_token_id("[MODEL_SETTINGS]");
+            const int ms_end = special_token_id("[/MODEL_SETTINGS]");
+            if (ms_start >= 0 && ms_end >= 0) {
+                ids.push_back(ms_start);
+                auto j = encode("{\"reasoning_effort\": \"" + effort + "\"}");
+                ids.insert(ids.end(), j.begin(), j.end());
+                ids.push_back(ms_end);
+            }
+        }
+        if (!system_prompt.empty()) {
+            const int sys_start = special_token_id("[SYSTEM_PROMPT]");
+            const int sys_end = special_token_id("[/SYSTEM_PROMPT]");
+            if (sys_start >= 0 && sys_end >= 0) {
+                ids.push_back(sys_start);
+                auto s = encode(system_prompt);
+                ids.insert(ids.end(), s.begin(), s.end());
+                ids.push_back(sys_end);
+            }
+        }
+        ids.push_back(im_start_id_); // [INST] = 3
+        auto u = encode(user_message);
+        ids.insert(ids.end(), u.begin(), u.end());
+        ids.push_back(im_end_id_);   // [/INST] = 4
+        return ids;
+    }
+
     std::vector<int> ids;
     std::string cleaned_user_message = user_message;
     bool disable_think = false;
@@ -1200,6 +1265,349 @@ bool Tokenizer::is_eos(int token_id) const {
            extra_eos_ids_.find(token_id) != extra_eos_ids_.end();
 }
 
+namespace {
+
+std::string base64_decode_bytes(std::string_view src) {
+    static const std::array<int8_t, 256> kTbl = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        for (int i = 0; i < 26; ++i) {
+            t[static_cast<unsigned char>('A' + i)] = static_cast<int8_t>(i);
+            t[static_cast<unsigned char>('a' + i)] = static_cast<int8_t>(26 + i);
+        }
+        for (int i = 0; i < 10; ++i) {
+            t[static_cast<unsigned char>('0' + i)] = static_cast<int8_t>(52 + i);
+        }
+        t[static_cast<unsigned char>('+')] = 62;
+        t[static_cast<unsigned char>('/')] = 63;
+        return t;
+    }();
+    std::string out;
+    out.reserve((src.size() * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    for (char ch : src) {
+        if (ch == '=') break;
+        const int8_t val = kTbl[static_cast<unsigned char>(ch)];
+        if (val < 0) continue;
+        buf = (buf << 6) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((buf >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
+
+bool is_tekken_upper_like(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 0x80 && is_letter_cp(cp)) || is_mark_cp(cp);
+}
+
+bool is_tekken_lower_like(uint32_t cp) {
+    return (cp >= 'a' && cp <= 'z') || (cp >= 0x80 && is_letter_cp(cp)) || is_mark_cp(cp);
+}
+
+bool is_tekken_not_crlf_ln(uint32_t cp) {
+    return !is_newline_cp(cp) && !is_letter_or_mark_cp(cp) && !is_digit_cp(cp);
+}
+
+bool is_tekken_punct(uint32_t cp) {
+    return !is_whitespace_cp(cp) && !is_letter_or_mark_cp(cp) && !is_digit_cp(cp);
+}
+
+size_t match_tekken_letters(std::string_view text, size_t start) {
+    // Matches branches 1 & 2:
+    //   [^\r\n\p{L}\p{N}]? U* L+
+    //   [^\r\n\p{L}\p{N}]? U+ L*
+    auto try_from = [&](size_t pos) -> size_t {
+        if (pos >= text.size()) return 0;
+        std::vector<size_t> ends;
+        std::vector<uint32_t> cps;
+        size_t cur = pos;
+        while (cur < text.size()) {
+            const Utf8Char ch = decode_utf8_char(text, cur);
+            if (!is_tekken_upper_like(ch.cp) && !is_tekken_lower_like(ch.cp)) break;
+            cps.push_back(ch.cp);
+            cur += ch.bytes;
+            ends.push_back(cur);
+        }
+        if (cps.empty()) return 0;
+        const size_t n = cps.size();
+        // Branch 1: longest U* L+
+        for (size_t len = n; len >= 1; --len) {
+            if (!is_tekken_lower_like(cps[len - 1])) continue;
+            size_t split = len - 1;
+            while (split > 0 && is_tekken_lower_like(cps[split - 1])) --split;
+            bool ok = true;
+            for (size_t k = 0; k < split; ++k) {
+                if (!is_tekken_upper_like(cps[k])) { ok = false; break; }
+            }
+            if (ok) return ends[len - 1];
+        }
+        // Branch 2: longest U+ L*
+        size_t u = 0;
+        while (u < n && is_tekken_upper_like(cps[u])) ++u;
+        if (u > 0) {
+            size_t end = u;
+            while (end < n && is_tekken_lower_like(cps[end])) ++end;
+            return ends[end - 1];
+        }
+        return 0;
+    };
+
+    const size_t direct = try_from(start);
+    const Utf8Char first = decode_utf8_char(text, start);
+    if (is_tekken_not_crlf_ln(first.cp)) {
+        const size_t with_prefix = try_from(start + first.bytes);
+        if (with_prefix > 0) return with_prefix;
+    }
+    return direct;
+}
+
+} // namespace
+
+bool Tokenizer::load_tekken_json(const std::string& tekken_path) {
+    try {
+        std::ifstream tf(tekken_path, std::ios::binary);
+        if (!tf.is_open()) {
+            AILA_LOG_ERROR("[Tokenizer] Cannot open tekken.json: %s", tekken_path.c_str());
+            return false;
+        }
+        std::string tj_str((std::istreambuf_iterator<char>(tf)),
+                           std::istreambuf_iterator<char>());
+        tf.close();
+
+        simdjson::dom::parser parser;
+        simdjson::dom::element root = parser.parse(tj_str);
+
+        int num_special = 1000;
+        int vocab_size = 262144;
+        simdjson::dom::element cfg;
+        if (root.at_key("config").get(cfg) == simdjson::SUCCESS && cfg.is_object()) {
+            int64_t v = 0;
+            if (cfg.at_key("default_num_special_tokens").get_int64().get(v) == simdjson::SUCCESS && v > 0) {
+                num_special = static_cast<int>(v);
+            }
+            if (cfg.at_key("default_vocab_size").get_int64().get(v) == simdjson::SUCCESS && v > 0) {
+                vocab_size = static_cast<int>(v);
+            }
+        }
+
+        tekken_bpe_ = true;
+        tekken_num_special_tokens_ = num_special;
+        id_to_token_.assign(static_cast<size_t>(vocab_size), std::string{});
+        tekken_bytes_to_rank_.reserve(static_cast<size_t>(vocab_size));
+
+        simdjson::dom::array sp_arr;
+        if (root.at_key("special_tokens").get_array().get(sp_arr) == simdjson::SUCCESS) {
+            for (simdjson::dom::element item : sp_arr) {
+                int64_t rank = -1;
+                std::string_view tok_sv;
+                bool is_ctrl = true;
+                if (item.at_key("rank").get_int64().get(rank) != simdjson::SUCCESS) continue;
+                if (item.at_key("token_str").get_string().get(tok_sv) != simdjson::SUCCESS) continue;
+                (void)item.at_key("is_control").get_bool().get(is_ctrl);
+                if (rank < 0 || rank >= vocab_size) continue;
+                const int id = static_cast<int>(rank);
+                std::string tok(tok_sv);
+                id_to_token_[static_cast<size_t>(id)] = tok;
+                if (is_ctrl) true_special_token_ids_.insert(id);
+                else added_token_ids_.insert(id);
+                if (!tok.empty() && tok.rfind("<SPECIAL_", 0) != 0) {
+                    special_tokens_[tok] = id;
+                    token_to_id_[tok] = id;
+                }
+            }
+        }
+        rebuild_special_token_index();
+
+        bos_id_ = 1;
+        eos_id_ = 2;
+        eot_id_ = 2;
+        im_start_id_ = 3;
+        im_end_id_ = 4;
+        bos_token_ = "<s>";
+        eos_token_ = "</s>";
+
+        size_t loaded_vocab = 0;
+        simdjson::dom::array v_arr;
+        if (root.at_key("vocab").get_array().get(v_arr) == simdjson::SUCCESS) {
+            for (simdjson::dom::element item : v_arr) {
+                int64_t rank = -1;
+                std::string_view b64;
+                if (item.at_key("rank").get_int64().get(rank) != simdjson::SUCCESS) continue;
+                if (item.at_key("token_bytes").get_string().get(b64) != simdjson::SUCCESS) continue;
+                const int id = static_cast<int>(rank) + num_special;
+                if (id < 0 || id >= static_cast<int>(id_to_token_.size())) continue;
+                std::string bytes = base64_decode_bytes(b64);
+                id_to_token_[static_cast<size_t>(id)] = bytes;
+                if (tekken_bytes_to_rank_.find(bytes) == tekken_bytes_to_rank_.end()) {
+                    tekken_bytes_to_rank_.emplace(std::move(bytes), static_cast<int>(rank));
+                }
+                ++loaded_vocab;
+            }
+        }
+
+        AILA_LOG_INFO("[Tokenizer] Loaded tekken.json: vocab=%zu special=%d total=%zu",
+                      loaded_vocab, num_special, id_to_token_.size());
+        return loaded_vocab > 0;
+    } catch (const std::exception& e) {
+        AILA_LOG_ERROR("[Tokenizer] Failed to load tekken.json: %s", e.what());
+        return false;
+    }
+}
+
+std::vector<std::string> Tokenizer::pretokenize_tekken(std::string_view text) const {
+    std::vector<std::string> result;
+    if (text.empty()) return result;
+
+    auto split_plain = [&](std::string_view seg) {
+        size_t i = 0;
+        while (i < seg.size()) {
+            // 1 & 2: optional non-crlf/letter/digit + letter run
+            const size_t l_end = match_tekken_letters(seg, i);
+            if (l_end > i) {
+                result.emplace_back(seg.substr(i, l_end - i));
+                i = l_end;
+                continue;
+            }
+            const Utf8Char cur = decode_utf8_char(seg, i);
+            // 3: right-aligned 3-digit grouping
+            if (is_digit_cp(cur.cp)) {
+                size_t scan = i;
+                size_t count = 0;
+                std::vector<size_t> d_ends;
+                while (scan < seg.size()) {
+                    const Utf8Char dc = decode_utf8_char(seg, scan);
+                    if (!is_digit_cp(dc.cp)) break;
+                    scan += dc.bytes;
+                    d_ends.push_back(scan);
+                    ++count;
+                }
+                const size_t take = (count % 3 == 0) ? 3 : (count % 3);
+                result.emplace_back(seg.substr(i, d_ends[take - 1] - i));
+                i = d_ends[take - 1];
+                continue;
+            }
+            // 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (is_tekken_punct(cur.cp) ||
+                (cur.cp == ' ' && i + cur.bytes < seg.size() &&
+                 is_tekken_punct(decode_utf8_char(seg, i + cur.bytes).cp))) {
+                size_t j = (cur.cp == ' ') ? (i + cur.bytes) : i;
+                while (j < seg.size()) {
+                    const Utf8Char pc = decode_utf8_char(seg, j);
+                    if (!is_tekken_punct(pc.cp)) break;
+                    j += pc.bytes;
+                }
+                while (j < seg.size()) {
+                    const Utf8Char nc = decode_utf8_char(seg, j);
+                    if (nc.cp != '\r' && nc.cp != '\n' && nc.cp != '/') break;
+                    j += nc.bytes;
+                }
+                result.emplace_back(seg.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            // 5, 6, 7: whitespace runs
+            if (is_whitespace_cp(cur.cp)) {
+                size_t j = i;
+                size_t last_nl_end = 0;
+                size_t last_ws_start = i;
+                while (j < seg.size()) {
+                    const Utf8Char wc = decode_utf8_char(seg, j);
+                    if (!is_whitespace_cp(wc.cp)) break;
+                    last_ws_start = j;
+                    j += wc.bytes;
+                    if (is_newline_cp(wc.cp)) last_nl_end = j;
+                }
+                if (last_nl_end > i) {
+                    result.emplace_back(seg.substr(i, last_nl_end - i));
+                    i = last_nl_end;
+                } else if (j < seg.size() && last_ws_start > i) {
+                    // \s+(?!\S): leave the final whitespace char for the next token
+                    result.emplace_back(seg.substr(i, last_ws_start - i));
+                    i = last_ws_start;
+                } else {
+                    result.emplace_back(seg.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+            // Fallback single codepoint
+            result.emplace_back(seg.substr(i, cur.bytes));
+            i += cur.bytes;
+        }
+    };
+
+    size_t i = 0;
+    size_t plain_begin = 0;
+    while (i < text.size()) {
+        const std::string* match = nullptr;
+        if (special_first_byte_[static_cast<unsigned char>(text[i])]) {
+            for (const auto& tok : special_token_order_) {
+                if (i + tok.size() <= text.size() &&
+                    text.compare(i, tok.size(), tok) == 0) {
+                    match = &tok;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            if (i > plain_begin) split_plain(text.substr(plain_begin, i - plain_begin));
+            result.push_back(*match);
+            i += match->size();
+            plain_begin = i;
+        } else {
+            ++i;
+        }
+    }
+    if (plain_begin < text.size()) split_plain(text.substr(plain_begin));
+    return result;
+}
+
+std::vector<int> Tokenizer::tekken_bpe_encode(const std::string& piece) const {
+    if (piece.empty()) return {};
+    auto full_it = tekken_bytes_to_rank_.find(piece);
+    if (full_it != tekken_bytes_to_rank_.end()) {
+        return {full_it->second + tekken_num_special_tokens_};
+    }
+
+    std::vector<std::string> parts;
+    parts.reserve(piece.size());
+    for (unsigned char b : piece) {
+        parts.emplace_back(1, static_cast<char>(b));
+    }
+
+    std::string merged;
+    while (parts.size() > 1) {
+        int best_rank = INT_MAX;
+        size_t best_idx = parts.size();
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            merged.assign(parts[i]);
+            merged.append(parts[i + 1]);
+            auto it = tekken_bytes_to_rank_.find(merged);
+            if (it != tekken_bytes_to_rank_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx >= parts.size()) break;
+        parts[best_idx].append(parts[best_idx + 1]);
+        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    std::vector<int> out;
+    out.reserve(parts.size());
+    for (const auto& p : parts) {
+        auto it = tekken_bytes_to_rank_.find(p);
+        if (it != tekken_bytes_to_rank_.end()) {
+            out.push_back(it->second + tekken_num_special_tokens_);
+        }
+    }
+    return out;
+}
+
 // ============================================================
 // Apply ChatML template (multi-turn)
 // ============================================================
@@ -1207,6 +1615,54 @@ bool Tokenizer::is_eos(int token_id) const {
 std::vector<int> Tokenizer::apply_chat_template(
     const std::string& system_prompt,
     const ChatHistory& history) const {
+
+    if (tekken_bpe_) {
+        std::vector<int> ids;
+        ids.push_back(bos_id_ >= 0 ? bos_id_ : 1);
+        const std::string effort = aila::env::read_string("AILA_MISTRAL_REASONING_EFFORT", "low");
+        if (!effort.empty() && effort != "none") {
+            const int ms_start = special_token_id("[MODEL_SETTINGS]");
+            const int ms_end = special_token_id("[/MODEL_SETTINGS]");
+            if (ms_start >= 0 && ms_end >= 0) {
+                ids.push_back(ms_start);
+                auto j = encode("{\"reasoning_effort\": \"" + effort + "\"}");
+                ids.insert(ids.end(), j.begin(), j.end());
+                ids.push_back(ms_end);
+            }
+        }
+        if (!system_prompt.empty()) {
+            const int sys_start = special_token_id("[SYSTEM_PROMPT]");
+            const int sys_end = special_token_id("[/SYSTEM_PROMPT]");
+            if (sys_start >= 0 && sys_end >= 0) {
+                ids.push_back(sys_start);
+                auto s = encode(system_prompt);
+                ids.insert(ids.end(), s.begin(), s.end());
+                ids.push_back(sys_end);
+            }
+        }
+        for (const auto& msg : history.messages()) {
+            if (msg.role == "user") {
+                ids.push_back(im_start_id_);
+                auto u = encode(msg.content);
+                ids.insert(ids.end(), u.begin(), u.end());
+                ids.push_back(im_end_id_);
+            } else if (msg.role == "assistant") {
+                auto a = encode(msg.content);
+                ids.insert(ids.end(), a.begin(), a.end());
+                ids.push_back(eos_id_);
+            } else if (msg.role == "system" && !msg.content.empty()) {
+                const int sys_start = special_token_id("[SYSTEM_PROMPT]");
+                const int sys_end = special_token_id("[/SYSTEM_PROMPT]");
+                if (sys_start >= 0 && sys_end >= 0) {
+                    ids.push_back(sys_start);
+                    auto s = encode(msg.content);
+                    ids.insert(ids.end(), s.begin(), s.end());
+                    ids.push_back(sys_end);
+                }
+            }
+        }
+        return ids;
+    }
 
     std::vector<int> ids;
 

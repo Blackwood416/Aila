@@ -309,12 +309,18 @@ set(CORE_OPS_SOURCES
     src/ops/QsaIndexerOps.cpp
     src/ops/QsaKvStreamOps.cpp
     src/ops/MuseGlimmerOps.cpp
+    src/ops/MistralLarge5Ops.cpp
 )
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
     src/models/Qwen3Backend.cpp
     src/models/MuseGlimmerBackend.cpp
+)
+
+set(MODEL_MISTRAL5_SOURCES
+    src/models/MistralLarge5ExpertCache.cpp
+    src/models/MistralLarge5Backend.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
@@ -638,6 +644,14 @@ target_include_directories(AilaModelDiffusion PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaModelMistral5 STATIC ${MODEL_MISTRAL5_SOURCES})
+target_compile_definitions(AilaModelMistral5 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelMistral5 PUBLIC AilaCoreOps)
+target_include_directories(AilaModelMistral5 PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
 add_library(AilaDFlash2Runtime STATIC
     src/models/DFlash2Runtime.cpp
 )
@@ -657,6 +671,7 @@ target_link_libraries(AilaEngine PUBLIC
     AilaModelQwen4Exp
     AilaModelAudio
     AilaModelDiffusion
+    AilaModelMistral5
 )
 target_include_directories(AilaEngine PUBLIC
     ${PROJECT_SOURCE_DIR}/include
@@ -678,6 +693,7 @@ list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
 aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
+aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${MODEL_MISTRAL5_SOURCES})
 aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
 set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
@@ -1322,6 +1338,20 @@ target_link_libraries(AilaMuseGlimmerTests PRIVATE AilaModelDense)
 add_test(NAME AilaMuseGlimmerTests COMMAND AilaMuseGlimmerTests)
 set_tests_properties(AilaMuseGlimmerTests PROPERTIES
     LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+
+add_executable(AilaMistralLarge5Tests
+    tests/models/MistralLarge5Tests.cpp
+    src/utils/Tokenizer.cpp
+)
+target_compile_definitions(AilaMistralLarge5Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMistralLarge5Tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMistralLarge5Tests PRIVATE AilaModelMistral5)
+add_test(NAME AilaMistralLarge5Tests COMMAND AilaMistralLarge5Tests)
+set_tests_properties(AilaMistralLarge5Tests PROPERTIES
+    LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp

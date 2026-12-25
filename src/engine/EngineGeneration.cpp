@@ -76,12 +76,14 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
 
         int chunk_size = len;
         if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp ||
-            model_spec_.family == ModelFamily::MuseGlimmer) {
+            model_spec_.family == ModelFamily::MuseGlimmer || model_spec_.family == ModelFamily::MistralLarge5) {
             const int default_chunk = (model_spec_.family == ModelFamily::Qwen4Exp)
                 ? 8192
                 : ((model_spec_.family == ModelFamily::MuseGlimmer)
                        ? 512
-                       : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512));
+                       : ((model_spec_.family == ModelFamily::MistralLarge5)
+                              ? 128
+                              : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512)));
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
@@ -123,7 +125,8 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             // single-row slice still copies them because the opt-in
             // whole-token graph path reads the device row directly.
             const bool host_ids = (model_spec_.family == ModelFamily::Qwen4Exp ||
-                                   model_spec_.family == ModelFamily::MuseGlimmer);
+                                   model_spec_.family == ModelFamily::MuseGlimmer ||
+                                   model_spec_.family == ModelFamily::MistralLarge5);
             if (host_ids) {
                 slice_options.host_token_ids = token_ids.data() + pos;
                 if (prompt_phase && next < end) {
@@ -282,6 +285,7 @@ std::string InferenceEngine::current_model_family_name() const {
         case ModelFamily::Qwen3Dense: return "qwen3";
         case ModelFamily::DiffusionGemma: return "diffusion_gemma";
         case ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case ModelFamily::MistralLarge5: return "mistral_large5";
         default: return "unknown";
         }
     }
@@ -602,18 +606,44 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         aila::chat::ChatRequest chat_request =
             make_chat_request_from_legacy(render_messages, tuned_cfg, structured_request);
         aila::chat::ChatFormatTextResult rendered;
-        std::string render_error;
-        if (!chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
-            AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());
-            set_error(EngineErrorCode::TemplateError, render_error);
-            return "";
+        std::vector<int> full_ids;
+        if (model_spec_.family == ModelFamily::MistralLarge5 && tokenizer_.chat_template().empty()) {
+            std::string sys_prompt;
+            ChatHistory hist;
+            for (const auto& m : chat_request.messages) {
+                std::string txt;
+                for (const auto& p : m.content) {
+                    if (p.type == ContentType::Text) txt += p.text;
+                }
+                if (m.role == aila::chat::ChatRole::System) {
+                    if (!sys_prompt.empty()) sys_prompt += "\n";
+                    sys_prompt += txt;
+                } else if (m.role == aila::chat::ChatRole::User) {
+                    hist.add_user(txt);
+                } else if (m.role == aila::chat::ChatRole::Assistant) {
+                    hist.add_assistant(txt);
+                }
+            }
+            full_ids = tokenizer_.apply_chat_template(sys_prompt, hist);
+            last_generation_template_name_ = "mistral_v15_tekken";
+            if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
+                aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
+                AILA_LOG_INFO("[ChatTemplate] source=mistral_v15_tekken tokens=%zu", full_ids.size());
+            }
+        } else {
+            std::string render_error;
+            if (!chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
+                AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());
+                set_error(EngineErrorCode::TemplateError, render_error);
+                return "";
+            }
+            last_generation_template_name_ = rendered.template_name;
+            if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
+                aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
+                AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
+            }
+            full_ids = tokenizer_.encode(rendered.text);
         }
-        last_generation_template_name_ = rendered.template_name;
-        if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
-            aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
-            AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
-        }
-        std::vector<int> full_ids = tokenizer_.encode(rendered.text);
         auto rendered_ends_with = [](const std::string& text, const std::string& suffix) -> bool {
             return text.size() >= suffix.size() &&
                    text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -1238,8 +1268,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             tokenizer_.special_token_id("</think>"));
         int effective_chunk_size = streaming ? std::max(1, tuned_cfg.stream_chunk_size)
                                              : std::max(1, tuned_cfg.decode_chunk_size);
-        if (model_spec_.family == ModelFamily::Qwen4Exp) {
-            // Every Qwen4Exp forward already syncs with the host per layer (expert routing),
+        if (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::MistralLarge5) {
+            // Every MoE layer already syncs with the host (expert routing),
             // so decoding ahead saves nothing and an EOS inside the chunk costs a replay.
             effective_chunk_size = 1;
         }
