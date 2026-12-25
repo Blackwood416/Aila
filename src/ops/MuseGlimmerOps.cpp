@@ -1,5 +1,7 @@
 #include "MuseGlimmerOps.hpp"
 
+#include <aurex/ops.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -276,6 +278,21 @@ void muse_glimmer_attention(Context& ctx,
                     }
                 });
         });
+        return;
+    }
+
+    // Fast ESIMD XMX dpas<8, GTile> FlashAttention prefill path for head_dim == 128, GQA % 4 == 0.
+    if (head_dim == 128 && seq_len > 16 && (gqa_group % 4) == 0) {
+        auto q_v = aurex::TensorView::make_2d(const_cast<void*>(q.data()), seq_len, q_dim, aurex::DType::BF16);
+        auto g_v = aurex::TensorView::make_2d(const_cast<void*>(gate.data()), seq_len, q_dim, aurex::DType::BF16);
+        auto k_v = aurex::TensorView::make_3d(const_cast<void*>(k_cache.data()), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto v_v = aurex::TensorView::make_3d(const_cast<void*>(v_cache.data()), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto o_v = aurex::TensorView::make_2d(out.data(), seq_len, q_dim, aurex::DType::BF16);
+        aurex::sdpa_prefill_bf16(
+            ctx.aurex(), q_v, k_v, v_v, o_v,
+            num_heads, num_kv_heads, seq_len, start_pos + seq_len,
+            /*causal=*/true, start_pos, /*kv_stride=*/kv_cap,
+            /*scale=*/0.0f, /*sliding_window=*/sliding_window, /*gate=*/&g_v);
         return;
     }
 

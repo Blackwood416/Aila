@@ -633,6 +633,88 @@ void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
     }
 }
 
+void test_prefill_attention_xmx(Context& ctx) {
+    constexpr int Hq = 32, Hkv = 2, D = 128;
+    struct Case { int seq_len, start_pos, kv_cap, sw; const char* name; };
+    const Case cases[] = {
+        {48,  64, 128,  0, "full_prefill_d128"},
+        {48, 120,  96, 80, "sw_ring_prefill_d128"},
+    };
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 0.4f);
+    for (const auto& c : cases) {
+        std::vector<bf16> hq(static_cast<size_t>(c.seq_len) * Hq * D);
+        std::vector<bf16> hg(hq.size());
+        std::vector<bf16> hk(static_cast<size_t>(Hkv) * c.kv_cap * D);
+        std::vector<bf16> hv(hk.size());
+        for (auto& v : hq) v = bf16(dist(rng));
+        for (auto& v : hg) v = bf16(dist(rng));
+        for (auto& v : hk) v = bf16(dist(rng));
+        for (auto& v : hv) v = bf16(dist(rng));
+
+        Tensor q = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        Tensor g = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        Tensor k = Tensor::allocate(ctx, {Hkv, c.kv_cap, D}, aila::DType::bf16);
+        Tensor v = Tensor::allocate(ctx, {Hkv, c.kv_cap, D}, aila::DType::bf16);
+        Tensor o = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        ctx.memcpy_h2d(q.data(), hq.data(), hq.size() * sizeof(bf16));
+        ctx.memcpy_h2d(g.data(), hg.data(), hg.size() * sizeof(bf16));
+        ctx.memcpy_h2d(k.data(), hk.data(), hk.size() * sizeof(bf16));
+        ctx.memcpy_h2d(v.data(), hv.data(), hv.size() * sizeof(bf16));
+
+        ops::muse_glimmer_attention(ctx, q, g, k, v, o,
+                                    c.seq_len, c.start_pos, c.kv_cap,
+                                    Hq, Hkv, D, c.sw);
+        ctx.synchronize();
+        std::vector<bf16> got(hq.size());
+        ctx.memcpy_d2h(got.data(), o.data(), got.size() * sizeof(bf16));
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+        double max_abs = 0.0;
+        int errs = 0;
+        for (int s = 0; s < c.seq_len; ++s) {
+            const int q_pos = c.start_pos + s;
+            const int t_begin = (c.sw > 0) ? std::max(0, q_pos - c.sw + 1) : 0;
+            const int t_end = q_pos + 1;
+            const int n_tok = t_end - t_begin;
+            for (int h = 0; h < Hq; ++h) {
+                const int hk_idx = h / (Hq / Hkv);
+                std::vector<double> sc(static_cast<size_t>(n_tok));
+                double mx = -1e30;
+                for (int i = 0; i < n_tok; ++i) {
+                    const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_cap) : (t_begin + i);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hq[(s * Hq + h) * D + d])) *
+                               static_cast<double>(static_cast<float>(hk[(hk_idx * c.kv_cap + slot) * D + d]));
+                    }
+                    sc[static_cast<size_t>(i)] = dot * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(i)]);
+                }
+                double denom = 0.0;
+                for (auto& x : sc) { x = std::exp(x - mx); denom += x; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_tok; ++i) {
+                        const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_cap) : (t_begin + i);
+                        acc += (sc[static_cast<size_t>(i)] / denom) *
+                               static_cast<double>(static_cast<float>(hv[(hk_idx * c.kv_cap + slot) * D + d]));
+                    }
+                    const float gv = static_cast<float>(hg[(s * Hq + h) * D + d]);
+                    const float sig = 1.0f / (1.0f + std::exp(-gv));
+                    const float ref = static_cast<float>(acc) * sig;
+                    const float val = static_cast<float>(got[(s * Hq + h) * D + d]);
+                    const double err = std::abs(val - ref);
+                    max_abs = std::max(max_abs, err);
+                    if (!(err <= 3e-2 + 3e-2 * std::abs(ref)) || std::isnan(val)) ++errs;
+                }
+            }
+        }
+        std::cout << "  prefill " << c.name << " max_abs=" << max_abs << " errs=" << errs << "\n";
+        check(errs == 0, std::string("muse_glimmer_attention XMX ") + c.name);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -643,6 +725,7 @@ int main(int argc, char** argv) {
     Context ctx;
     test_rms_norm_unit_offset(ctx);
     test_qk_norm_rope_and_swa_attention(ctx);
+    test_prefill_attention_xmx(ctx);
     test_scale_softcap(ctx);
     test_modelspec_and_tokenizer();
     test_mlx4_gate_up_swiglu_rows(ctx);
