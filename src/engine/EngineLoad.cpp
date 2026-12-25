@@ -64,6 +64,31 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               model_spec_.yolo26.num_classes);
                 return true;
             }
+            if (detected && detected_spec.family == ModelFamily::VoxCPM2) {
+                if (!lora_dir.empty()) {
+                    set_error(EngineErrorCode::ModelCapability,
+                              "VoxCPM2 does not support LoRA adapters in this engine");
+                    return false;
+                }
+                model_spec_ = std::move(detected_spec);
+                try {
+                    voxcpm2_engine_ = std::make_unique<voxcpm2::Engine>();
+                    std::string vox_error;
+                    if (!voxcpm2_engine_->load(*ctx_, model_dir, &vox_error)) {
+                        voxcpm2_engine_.reset();
+                        set_error(EngineErrorCode::RuntimeError, vox_error);
+                        AILA_LOG_ERROR("[VoxCPM2] load failed: %s", vox_error.c_str());
+                        return false;
+                    }
+                } catch (const std::exception& error) {
+                    voxcpm2_engine_.reset();
+                    set_error(EngineErrorCode::RuntimeError, error.what());
+                    AILA_LOG_ERROR("[VoxCPM2] load failed: %s", error.what());
+                    return false;
+                }
+                AILA_LOG_INFO("[VoxCPM2] native TTS engine ready: model_dir=%s", model_dir.c_str());
+                return true;
+            }
         }
 
         // 2. Load tokenizer

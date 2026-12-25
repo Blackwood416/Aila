@@ -781,10 +781,9 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
     ApplyPendingLogLevelLocked();
 
     const bool rawPcm = (params.format == "pcm");
-    const bool useSimpleInMemory =
-        params.voice.empty() && params.instruct.empty() && params.language.empty() &&
-        params.referenceAudioBytes.empty() && params.referenceText.empty() &&
-        params.voiceCloneMode == 0 && !params.useFixedSeed;
+    // Always use the file path: the in-memory result has no sample-rate field,
+    // and VoxCPM2 correctly emits 48 kHz audio only through the WAV result.
+    const bool useSimpleInMemory = false;
 
     const std::string configJson = BuildLegacyConfigJson(
         params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens);

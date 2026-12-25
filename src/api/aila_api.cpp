@@ -1064,7 +1064,8 @@ AILA_API int aila_synthesize_ex(
             return to_c_error_code(engine->engine.last_error_code());
         }
 
-        if (!save_wav(std::string(output_wav_path), samples, 24000)) {
+        if (!save_wav(std::string(output_wav_path), samples,
+                      static_cast<unsigned int>(engine->engine.tts_sample_rate()))) {
             return AILA_ERR_RUNTIME;
         }
 

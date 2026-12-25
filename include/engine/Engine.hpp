@@ -12,6 +12,7 @@
 #include "../src/models/Qwen3ASRBackend.hpp"
 #include "../src/models/Qwen3TTSBackend.hpp"
 #include "../src/models/Qwen3ForceAlignerBackend.hpp"
+#include "../src/voxcpm2/VoxCPM2Engine.hpp"
 #include "../src/vision/IVisionEncoder.hpp"
 #include "../src/vision/Qwen35VisionEncoder.hpp"
 #include "../src/vision/Gemma4VisionEncoder.hpp"
@@ -328,6 +329,9 @@ public:
     Tokenizer& tokenizer() { return tokenizer_; }
     const Tokenizer& tokenizer() const { return tokenizer_; }
     bool vision_enabled() const { return vision_backend_enabled_; }
+    int tts_sample_rate() const {
+        return model_spec_.family == ModelFamily::VoxCPM2 ? 48000 : 24000;
+    }
     void clear_error() {
         last_error_code_ = EngineErrorCode::Ok;
         last_error_message_.clear();
@@ -429,6 +433,7 @@ private:
     std::unique_ptr<Context> ctx_;
     std::unique_ptr<ModelWeights> weights_;
     std::unique_ptr<IModelBackend> backend_;
+    std::unique_ptr<voxcpm2::Engine> voxcpm2_engine_;
     std::unique_ptr<Qwen4ExpMtpRuntime> mtp_;
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtp_state_;
     std::unique_ptr<aila::DFlash2Runtime> dflash2_;

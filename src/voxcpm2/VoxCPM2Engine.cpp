@@ -806,7 +806,10 @@ bool Engine::synthesize(Context& ctx, const std::string& text,
       }
       context = 0;
     } else {
-      const bool ultimate = !ref_text.empty();
+      // VoxCPM2 2.0.3 applies inline style control in reference-only cloning.
+      // Ultimate cloning (prompt continuation) ignores the style prefix and
+      // would read it as target text, so control selects controllable clone.
+      const bool ultimate = !ref_text.empty() && trimmed_control.empty();
       if (!generate_clone_latent(ctx, target, ultimate ? ref_text : "", ref_samples,
                                  ultimate, max_patches, 2, noises, latent,
                                  generated, context, error)) {

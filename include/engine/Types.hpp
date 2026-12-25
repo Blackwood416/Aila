@@ -145,6 +145,7 @@ enum class ModelFamily {
     Qwen3ForceAligner,  // NEW
     Yolo26,
     DiffusionGemma,
+    VoxCPM2,
     Unknown
 };
 

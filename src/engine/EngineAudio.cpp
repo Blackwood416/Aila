@@ -327,6 +327,29 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                           VoiceCloneMode clone_mode) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
+        if (model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!voxcpm2_engine_) {
+                set_error(EngineErrorCode::RuntimeError, "VoxCPM2 engine not initialized");
+                return false;
+            }
+            const uint64_t seed = gen_config.use_fixed_seed ? gen_config.sampling_seed : 42;
+            std::string vox_error;
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            bool ok = voxcpm2_engine_->synthesize(
+                *ctx_, text, reference_audio_path, reference_text, instruct_text,
+                seed, out_samples, nullptr, &vox_error);
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            if (!ok) {
+                set_error(EngineErrorCode::RuntimeError,
+                          vox_error.empty() ? "VoxCPM2 synthesis failed" : vox_error);
+                return false;
+            }
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double audio_s = static_cast<double>(out_samples.size()) / 48000.0;
+            AILA_LOG_INFO("[VoxCPM2] synthesis complete: %.0f ms, %.2f s audio, RTF=%.3f",
+                          elapsed_ms, audio_s, audio_s > 0 ? elapsed_ms / 1000.0 / audio_s : 0.0);
+            return true;
+        }
         if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;

@@ -1,6 +1,6 @@
 # VoxCPM2 A770 原生推理引擎
 
-这是 Aila 仓库内新增的 **VoxCPM2 原生 TTS 引擎**。运行时只使用 C++ / SYCL / oneAPI，不调用 Python `voxcpm`、PyTorch、ComfyUI 或 ggml 做推理。当前入口为独立可执行文件 `AilaVoxCPM2Tts.exe`；尚未注册进 `AilaServer` 的 `/v1/audio/speech`。
+这是 Aila 仓库内新增的 **VoxCPM2 原生 TTS 引擎**。运行时只使用 C++ / SYCL / oneAPI，不调用 Python `voxcpm`、PyTorch、ComfyUI 或 ggml 做推理。既可作为独立程序 `AilaVoxCPM2Tts.exe` 使用，也已通过 `--tts-model` 接入 `AilaServer` 的 OpenAI 兼容 `POST /v1/audio/speech`（48 kHz WAV/PCM）。
 
 ## 已实现
 
@@ -9,6 +9,7 @@
 - 参考克隆：仅参考音频（reference-only）以及参考音频 + 原文 + prompt continuation（ultimate cloning，同一参考同时作为 reference 和 prompt）。
 - VoxCPM2 的括号内联风格前缀；由调用方传入 `--control`，引擎按官方用法包成 `(...)` 接到目标文本前。
 - 48 kHz 输出、固定 seed、参考内容寻址缓存、可选 `--repeat` 基准。
+- `AilaServer --tts-model F:\LLM_Model\aila\VoxCPM2` 自动识别 `architecture: voxcpm2`；`/v1/audio/speech` 的 WAV 路径保留 48 kHz 头，C API 文件输出也按模型采样率写 WAV。HTTP 端已禁用“无采样率字段的 24 kHz 内存快路径”，统一走能保留采样率的 WAV 文件路径。
 - 可选环境变量：`AILA_VOXCPM2_LM_NF4=1` 使用 TSLM/RALM NF4；`AILA_VOXCPM2_DIT_NF4=1` 使用 DiT NF4。**两者默认关闭**，见下方“未采用为默认”的实测原因。
 - 默认开启 DiT 的 SYCL 命令图：两边 CFG 合并成同一个 batch=2 的 12 层 decoder（块对角 attention mask），整段 9 次 Euler 估算被捕获并 replay；捕获或工作失败时自动回退 eager。
 - 不再自行实现卷积：AudioVAE 的 Causal Conv1d / Causal Transpose Conv1d 直接用 Aurex `conv1d_f32` / `conv_transpose1d_f32`；RMSNorm、GEMM/GEMV、Attention、SwiGLU、KV cache、embedding 用 Aila/Aurex 现有实现。
@@ -55,6 +56,42 @@ AilaVoxCPM2Tts.exe --model-dir F:\LLM_Model\aila\VoxCPM2 --text "今天先到这
 
 `--ref` 给定但没有 `--ref-text` 且找不到同名 `.txt` 时走 reference-only cloning（不提供转写）。`--language` 不属于 VoxCPM2 的接口；模型自动处理语言。CLI 在 Windows 上通过 `CommandLineToArgvW` 接收 UTF-8 参数；但 Aila 现有 `load_audio`/`save_wav` 使用窄路径，中文参考音频路径会在解码时崩溃，中文输出文件名会被写坏。当前请把参考音频和输出都放到 ASCII 路径（例如先把 `达妮娅.wav` 复制成 `daniya.wav`）。目标文本、`--control` 和 `--ref-text` 的 UTF-8 内容本身不受影响。
 
+### HTTP 服务
+
+```powershell
+# 在 Aila\src 下构建 worker 与 server（当前开发构建目录为 build-refactor / build-server-out）
+pwsh build.ps1 -BuildDir build-refactor -Targets AilaWorker
+pwsh tools/server/build.ps1 -BuildRoot build-server-out -DependencyRoot ../build-deps -SkipDependencies
+
+# 启动：9082 上同时只放一个 TTS 模型（先停掉旧的 Qwen TTS 9082 实例）
+.\build-server-out\AilaServer.exe --tts-model F:\LLM_Model\aila\VoxCPM2 `
+  --worker .\build-refactor\AilaWorker.exe --host 127.0.0.1 --port 9082
+```
+
+`/v1/audio/speech` 请求示例（`reference_audio_base64` 与 `instruct` 可同时出现）：
+
+```json
+{
+  "input": "今天先到这里，明天我们继续。",
+  "reference_audio_base64": "<wav base64>",
+  "reference_audio_ext": "wav",
+  "reference_text": "好吧好吧……我会帮你的。",
+  "instruct": "slightly faster, cheerful tone",
+  "seed": 42,
+  "response_format": "wav"
+}
+```
+
+有 `instruct` 时按下面的规则走 reference-only 可控克隆，返回的音频不再朗读风格前缀；`response_format=pcm` 时是 48 kHz 单声道 16-bit PCM。
+
+## 风格指令的模式规则
+
+VoxCPM2 2.0.3 的内联括号风格前缀只在 **reference-only / controllable cloning** 生效；在 ultimate cloning（`prompt_wav + prompt_text + reference_wav`）里控制前缀会被当成正文读出来。因此引擎现在按以下规则选择模式：
+
+- 有参考音频、**没有**风格指令：参考原文非空则 ultimate cloning；否则 reference-only cloning。
+- 有参考音频、**有**风格指令：一律走 controllable reference-only cloning，`reference_text` 即使传入也不送入 prompt continuation；这样才能保证风格前缀影响语气而不会被朗读。
+- 没有参考音频：zero-shot / Voice Design，风格指令按官方括号前缀生效。
+
 ## 数值对齐（固定噪声注入，BF16 / FP32，对比官方 PyTorch CPU BF16）
 
 对照保存在工作区 `_work\tts\voxcpm2-engine-20261225\dumps\`，不进入仓库。
@@ -82,9 +119,9 @@ AilaVoxCPM2Tts.exe --model-dir F:\LLM_Model\aila\VoxCPM2 --text "今天先到这
 | 零样本中句「今天先到这里，明天我们继续。」 | 3.04 | 1.375 | **0.452** | 6.20 GB |
 | 零样本长句（约 35 汉字） | 4.80 | 2.164 | **0.451** | 6.75 GB |
 | 达妮娅 clone「你好。」（参考缓存热） | 1.92 | 0.902 | **0.470** | 6.01 GB |
-| 达妮娅 clone + `slightly faster, cheerful tone`（参考缓存热） | 8.00 | 3.660 | **0.457** | 7.88 GB |
+| 达妮娅 clone + `slightly faster, cheerful tone`（参考缓存热） | 2.08 | 1.008 | **0.484** | 5.99 GB |
 
-冷参考（`--repeat 2` 第一次）：克隆短句 RTF 0.718，带控制长句 RTF 0.554；命中缓存后分别降到 0.470 / 0.457。参考缓存按 16 kHz 样本身份（SHA-256）+ 左/右 padding 区分，最多 8 项，命中时把条目移到末尾；缓存内容为 VAE 特征和 LocEnc 之后的 2048 维 patch embedding。它不是 promp KV cache，因此不会改变合成语义。
+冷参考（`--repeat 2` 第一次）：克隆短句 RTF 0.718，带控制中句 RTF 0.630；命中缓存后分别降到 0.470 / 0.484。带控制样本修正前会朗读风格前缀并生成约 8 s；修正后走 reference-only 可控克隆为 2.08 s。参考缓存按 16 kHz 样本身份（SHA-256）+ 左/右 padding 区分，最多 8 项，命中时把条目移到末尾；缓存内容为 VAE 特征和 LocEnc 之后的 2048 维 patch embedding。它不是 prompt KV cache，因此不会改变合成语义。
 
 ## 未采用为默认的实验
 
@@ -94,8 +131,8 @@ AilaVoxCPM2Tts.exe --model-dir F:\LLM_Model\aila\VoxCPM2 --text "今天先到这
 ## 验收与当前边界
 
 - 硬线：5–15 s 句子 RTF ≤ 0.5；2–4 s 句子 RTF ≤ 0.6。本次 BF16 实测满足；目标 0.35 未达到。
-- 输出 48 kHz。Aila 现有 `synthesizeSpeech`/C-API 以 24 kHz 保存的假设尚未改，因此本引擎目前没有接进 AilaServer 的 `/v1/audio/speech`，也没有流式、并发 batching、LoRA/训练、自动 ASR 补参考文本。
-- 单实例串行；参考缓存未做跨线程锁，接入服务前必须加请求串行或锁。
+- 输出 48 kHz；HTTP 的 WAV/PCM 和 C API 文件输出都按模型采样率处理。没有流式、并发 batching、LoRA/训练、自动 ASR 补参考文本。
+- 单实例串行；`MediaWorkerClient` 用互斥锁串行化 TTS 请求，因此参考缓存不会被并发访问。若以后绕开该锁做并发，需要给参考缓存加锁。
 - Aila 现有的 `load_audio`/`save_wav` 窄路径问题会影响中文参考音频路径和中文输出文件名；CLI 的参考原文自动读取已用 `std::filesystem` 宽路径处理。
 - 没有把参考缓存做成 Qwen3-TTS 的通用缓存类；两者的数据形态和生命周期不同，沿用各自引擎内部实现，避免耦合。
 
@@ -104,7 +141,8 @@ AilaVoxCPM2Tts.exe --model-dir F:\LLM_Model\aila\VoxCPM2 --text "今天先到这
 - `AilaVoxCPM2LayerTests <model> <oracle>`：embedding、base_lm prefill、DiT、time table、首步 estimator。
 - `AilaVoxCPM2EngineTests <model> <oracle>`：zero-shot latent、official latent 的 VAE 解码、引擎 latent 的 VAE 解码、VAE 参考编码、ultimate clone latent/PCM、DiT graph=1。两个目标均通过。
 - 固定 seed 重复运行，输出 WAV SHA-256 相同。
-- 用本机 Aila Qwen3-ASR 对样本转写：零样本中句和 clone 短句「你好。」转写正确；带内联风格前缀样本会连着前缀一起被转写，官方 PyTorch 样本也同样如此（当前模型/ASR 的已知现象，非本引擎 tokenizer 偏差）。
+- 用本机 Aila Qwen3-ASR 对样本转写：零样本中句、clone 短句「你好。」转写正确；修正后的带 `slightly faster, cheerful tone` 可控克隆只转写出“今天先到这里，明天我们继续。”，不再出现风格前缀。HTTP 的 zero-shot / ultimate clone / controllable clone 三个请求均为 HTTP 200 且返回 48 kHz WAV。
+- Qwen3-TTS 0.6B 回归：同一新 server/worker 的 `/v1/audio/speech` 无参考、无 seed 请求仍为 HTTP 200、24 kHz、2.8 s，说明采样率/文件路径改动未破坏旧 TTS。
 
 ## 文件
 
