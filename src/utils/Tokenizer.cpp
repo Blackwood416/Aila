@@ -253,6 +253,22 @@ bool Tokenizer::load(const std::string& model_dir) {
                         type == "Replace" && pattern_string == " " && content == "▁") {
                         sentencepiece_bpe_ = true;
                     }
+                    // VoxCPM2/Llama-style tokenizer.json wraps the same
+                    // replacement in a normalizer sequence.
+                    simdjson::dom::array parts;
+                    if (normalizer.at_key("normalizers").get_array().get(parts) == simdjson::SUCCESS) {
+                        for (simdjson::dom::element part : parts) {
+                            std::string_view part_type, part_content, part_pattern;
+                            simdjson::dom::element part_pattern_element;
+                            if (part.at_key("type").get_string().get(part_type) == simdjson::SUCCESS &&
+                                part.at_key("content").get_string().get(part_content) == simdjson::SUCCESS &&
+                                part.at_key("pattern").get(part_pattern_element) == simdjson::SUCCESS &&
+                                part_pattern_element.at_key("String").get_string().get(part_pattern) == simdjson::SUCCESS &&
+                                part_type == "Replace" && part_pattern == " " && part_content == "▁") {
+                                sentencepiece_bpe_ = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -585,14 +601,28 @@ bool Tokenizer::load(const std::string& model_dir) {
                 std::string first;
                 std::string second;
                 int parts = 0;
-                for (auto item : merge_entry.get_array()) {
-                    std::string_view piece = item.get_string();
-                    if (parts == 0) {
-                        first = std::string(piece);
-                    } else if (parts == 1) {
-                        second = std::string(piece);
+                auto merge_type = merge_entry.type();
+                if (merge_type.error() == simdjson::SUCCESS &&
+                    merge_type.value() == simdjson::ondemand::json_type::string) {
+                    std::string_view merge_text;
+                    if (merge_entry.get_string().get(merge_text) == simdjson::SUCCESS) {
+                        const size_t split = merge_text.find(' ');
+                        if (split != std::string_view::npos) {
+                            first = std::string(merge_text.substr(0, split));
+                            second = std::string(merge_text.substr(split + 1));
+                            parts = 2;
+                        }
                     }
-                    parts++;
+                } else {
+                    for (auto item : merge_entry.get_array()) {
+                        std::string_view piece = item.get_string();
+                        if (parts == 0) {
+                            first = std::string(piece);
+                        } else if (parts == 1) {
+                            second = std::string(piece);
+                        }
+                        parts++;
+                    }
                 }
                 if (parts != 2) {
                     continue;
