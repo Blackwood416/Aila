@@ -1097,8 +1097,8 @@
         '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder=""></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsFormatLabel')) + '</span></div>' +
         '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
-        '>wav (24kHz PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
-        '>pcm (raw 24kHz PCM16)</option></select></div>' +
+        '>wav (PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
+        '>pcm (raw PCM16, model sample rate)</option></select></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefAudioLabel')) + '</span></div>' +
         '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefTextLabel')) + '</span></div>' +
