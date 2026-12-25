@@ -1,0 +1,217 @@
+#pragma once
+
+#include "IModelBackend.hpp"
+#include "DFlash2DraftModel.hpp"
+#include "../core/ExecutionPolicy.hpp"
+#include "../core/Tensor.hpp"
+#include "../ops/MlxAffineLinear.hpp"
+#include "../ops/Ops.hpp"
+#include "engine/Types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace aila {
+class DFlash2Runtime;
+}
+
+class MuseGlimmerBackend : public IModelBackend {
+    struct SessionOwner {};
+
+public:
+    class Session {
+    public:
+        ~Session();
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+        Session(Session&&) = delete;
+        Session& operator=(Session&&) = delete;
+
+        int CurrentLength() const noexcept { return current_len_; }
+        int Capacity() const noexcept { return max_seq_len_; }
+        std::size_t CacheBytes() const noexcept { return cache_bytes_; }
+
+    private:
+        friend class MuseGlimmerBackend;
+        friend class aila::DFlash2Runtime;
+
+        struct LayerKv {
+            Tensor k; // [num_kv_heads, kv_cap, head_dim] bf16
+            Tensor v; // [num_kv_heads, kv_cap, head_dim] bf16
+            int kv_cap = 0;
+            bool is_sliding = false;
+        };
+
+        Session(Context& ctx, const MuseGlimmerTextConfig& cfg, int max_seq_len,
+                std::shared_ptr<const SessionOwner> owner);
+
+        Context* context_ = nullptr;
+        std::shared_ptr<const SessionOwner> owner_;
+        std::vector<LayerKv> layers_;
+        int max_seq_len_ = 0;
+        int current_len_ = 0;
+        std::size_t cache_bytes_ = 0;
+    };
+
+    ~MuseGlimmerBackend() override;
+
+    bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+              int max_seq_len, std::string* error_message) override;
+
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len,
+                    const ForwardOptions& options) override;
+    void reset() override;
+    bool truncate_kv_cache(int new_len) override;
+    int get_current_context_len() const override {
+        return default_session_ ? default_session_->CurrentLength() : 0;
+    }
+    int max_seq_len() const override { return max_seq_len_; }
+    int vocab_size() const override { return cfg_.vocab_size; }
+    ModelFamily family() const override { return ModelFamily::MuseGlimmer; }
+
+    std::unique_ptr<Session> CreateSession(Context& ctx);
+    Session& DefaultSession(Context& ctx);
+    Tensor& Forward(Context& ctx, Session& session,
+                    const int* token_ids_device, int count,
+                    const ForwardOptions& options = {});
+    void Reset(Session& session);
+    int Truncate(Session& session, int new_length);
+
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
+    const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+    const MuseGlimmerTextConfig& TextConfig() const noexcept { return cfg_; }
+    int NumGpuLayers() const noexcept { return num_gpu_layers_; }
+    int NumStagingSlots() const noexcept { return num_staging_slots_; }
+    size_t GpuWeightBytes() const noexcept { return gpu_weight_bytes_; }
+    size_t HostOffloadBytes() const noexcept { return host_offload_bytes_; }
+
+    // DFlash2 integration helpers (note: RAW embeddings bypass embed_norm!).
+    void LookupRawEmbeddingsHost(const int32_t* token_ids, int count, bf16* dst_host) const;
+    void ForwardLmHeadRaw(Context& ctx, const bf16* hidden_dev, bf16* logits_dev, int rows) const;
+    aila::DFlash2LmHeadL0Desc GetLmHeadL0Desc() const noexcept;
+
+private:
+    friend class aila::DFlash2Runtime;
+
+    struct DFlash2CaptureHook {
+        const std::vector<int>* capture_layer_indices = nullptr; // strictly increasing
+        bf16* aux_hidden_concat_dev = nullptr;
+        int aux_max_rows = 0;
+    };
+    DFlash2CaptureHook dflash2_capture_{};
+
+    struct MatSlice {
+        size_t w_off = 0;
+        size_t s_off = 0;
+        size_t b_off = 0;
+        int out_features = 0;
+        int in_features = 0;
+        int bits = 4;
+        int group_size = 64;
+    };
+
+    struct HostSlabLayout {
+        MatSlice qkvg{};
+        MatSlice o{};
+        MatSlice gate_up{};
+        MatSlice down{};
+        size_t total_bytes = 0;
+    };
+
+    struct LayerWeights {
+        bool is_sliding = false;
+        float rope_theta = 0.0f;
+        bool on_gpu = true;
+
+        Tensor input_ln_w;
+        Tensor post_attn_ln_w;
+        Tensor pre_ffn_ln_w;
+        Tensor post_ffn_ln_w;
+
+        // GPU-resident projections (when on_gpu == true)
+        MlxAffineLinear qkvg_proj;
+        MlxAffineLinear o_proj;
+        MlxAffineLinear gate_up_proj;
+        MlxAffineLinear down_proj;
+
+        // Host pinned slab (when on_gpu == false)
+        uint8_t* host_slab = nullptr;
+        HostSlabLayout slab_layout{};
+    };
+
+    struct HostMlxEmbed {
+        const uint32_t* weight = nullptr;
+        const bf16* scales = nullptr;
+        const bf16* biases = nullptr;
+        std::vector<uint8_t> owned_bytes; // keeps embed independent of shard mmaps
+        int64_t vocab = 0;
+        int64_t hidden = 0;
+        int bits = 4;
+        int group_size = 64;
+        bool valid() const noexcept {
+            return weight != nullptr && scales != nullptr && biases != nullptr &&
+                   vocab > 0 && hidden > 0;
+        }
+    };
+
+    void EnsureRuntimeBuffers(Context& ctx, int count);
+    void EnsureEmbedHostScratch(Context& ctx, int count);
+    void EmbedTokensNormalized(Context& ctx, const int* token_ids_dev, int count,
+                               const int* host_token_ids, Tensor& dst);
+    void RunMlxView(Context& ctx, const uint8_t* slab_dev, const MatSlice& m,
+                    const bf16* x, bf16* y, int rows) const;
+    bool RunMlxGateUpSwigluView(Context& ctx, const uint8_t* slab_dev, const MatSlice& m,
+                                const bf16* x, bf16* y, int ff_dim, int rows) const;
+    void DestroyOffloadResources() noexcept;
+
+    MuseGlimmerTextConfig cfg_{};
+    aila::ExecutionPolicy policy_{};
+    int max_seq_len_ = 0;
+    int q_dim_ = 0;
+    int kv_dim_ = 0;
+    int qkvg_dim_ = 0;
+    int num_gpu_layers_ = 0;
+    int num_staging_slots_ = 0;
+    size_t max_slab_bytes_ = 0;
+    size_t gpu_weight_bytes_ = 0;
+    size_t host_offload_bytes_ = 0;
+
+    HostMlxEmbed embed_host_{};
+    Tensor final_norm_w_;
+    MlxAffineLinear lm_head_mlx_;
+    Tensor lm_head_w_owned_;
+    Tensor lm_head_s_owned_;
+    Tensor lm_head_b_owned_;
+    std::vector<LayerWeights> layers_;
+
+    // Offload async prefetch resources
+    Context* offload_ctx_ = nullptr;
+    std::unique_ptr<sycl::queue> prefetch_q_;
+    std::vector<uint8_t*> staging_slabs_;
+
+    // Scratch buffers (single execution slot)
+    int buf_cap_ = 0;
+    Tensor hidden_;
+    Tensor normed_;
+    Tensor qkvg_;
+    Tensor q_buf_;
+    Tensor gate_buf_;
+    Tensor attn_out_;
+    Tensor proj_out_;
+    Tensor mlp_hidden_;
+    Tensor mlp_gate_;
+    Tensor mlp_up_;
+    Tensor mlp_act_;
+    Tensor logits_;
+    Tensor logits_single_;
+    int* host_ids_scratch_ = nullptr;
+    bf16* host_embed_scratch_ = nullptr;
+    int host_embed_cap_ = 0;
+
+    std::shared_ptr<SessionOwner> session_owner_;
+    std::unique_ptr<Session> default_session_;
+};

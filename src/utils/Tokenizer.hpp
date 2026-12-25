@@ -58,6 +58,12 @@ public:
         rebuild_special_token_index();
     }
 
+    void register_eos_token(int id) {
+        if (id < 0) return;
+        if (eos_id_ < 0) eos_id_ = id;
+        extra_eos_ids_.insert(id);
+    }
+
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
     int im_start_id() const { return im_start_id_; }
     int im_end_id() const { return im_end_id_; }
@@ -94,6 +100,7 @@ private:
     int im_end_id_ = 151645;
     int eos_id_ = 151645;
     int eot_id_ = 151643;
+    std::unordered_set<int> extra_eos_ids_;
     std::string chat_template_;
     std::string bos_token_;
     std::string eos_token_;

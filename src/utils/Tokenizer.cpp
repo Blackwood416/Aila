@@ -221,6 +221,7 @@ bool Tokenizer::load(const std::string& model_dir) {
     chat_template_.clear();
     bos_token_.clear();
     eos_token_.clear();
+    extra_eos_ids_.clear();
     sentencepiece_bpe_ = false;
 
     auto load_special_tokens_from_tokenizer_json = [&]() {
@@ -629,7 +630,23 @@ bool Tokenizer::load(const std::string& model_dir) {
     im_start_id_ = find_special("<|im_start|>");
     im_end_id_ = find_special("<|im_end|>");
     eot_id_ = find_special("<|endoftext|>");
+    if (eot_id_ < 0) eot_id_ = find_special("<|end_of_text|>");
     eos_id_ = im_end_id_;
+    if (eos_id_ < 0 && !eos_token_.empty()) {
+        auto it = token_to_id_.find(eos_token_);
+        if (it != token_to_id_.end()) eos_id_ = it->second;
+    }
+    if (eos_id_ < 0 && eot_id_ >= 0) {
+        eos_id_ = eot_id_;
+    }
+    if (!eos_token_.empty()) {
+        auto it = token_to_id_.find(eos_token_);
+        if (it != token_to_id_.end()) extra_eos_ids_.insert(it->second);
+    }
+    const int eot_short_id = find_special("<|eot|>");
+    if (eot_short_id >= 0 && im_end_id_ < 0) {
+        extra_eos_ids_.insert(eot_short_id);
+    }
 
     if (eos_token_.empty() && eos_id_ >= 0) {
         eos_token_ = raw_token(eos_id_);
@@ -1178,7 +1195,9 @@ std::vector<int> Tokenizer::apply_chat_template(
 // ============================================================
 
 bool Tokenizer::is_eos(int token_id) const {
-    return token_id == eos_id_ || token_id == eot_id_;
+    if (token_id < 0) return false;
+    return token_id == eos_id_ || token_id == eot_id_ ||
+           extra_eos_ids_.find(token_id) != extra_eos_ids_.end();
 }
 
 // ============================================================

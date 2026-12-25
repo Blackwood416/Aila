@@ -699,6 +699,59 @@ void test_mlx_online_quant_alignment(Context& ctx, const std::string& model_dir)
     }
 }
 
+void test_fractional_q4_config_and_math() {
+    std::cout << "\n=== Test: fractional_q4 -> MLX4 F32 exact equivalence ===\n";
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) bits = sign;
+            else {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+    // Test normal, negative, subnormal, zero FP16 patterns
+    const uint16_t test_sc_h[4] = {0x2E66u, 0x3800u, 0x0001u, 0x0000u}; // ~0.1, 0.5, smallest subnormal, 0
+    const uint16_t test_off_h[4] = {0xC780u, 0xC600u, 0x4000u, 0x0000u}; // -7.5, -6.0, 2.0, 0
+    float max_err = 0.0f;
+    for (int g = 0; g < 4; ++g) {
+        const float s = fp16_to_f32(test_sc_h[g]);
+        const float o = fp16_to_f32(test_off_h[g]);
+        const float b = o * s;
+        for (int q = 0; q < 16; ++q) {
+            const float fq = static_cast<float>(q);
+            const float ref = (fq + o) * s;
+            const float mlx = fq * s + b;
+            max_err = std::max(max_err, std::abs(ref - mlx));
+        }
+    }
+    check(max_err <= 1e-6f, "fractional_q4 (q+off)*s matches MLX4 q*s+b in F32 (max_err=" + std::to_string(max_err) + ")");
+
+    const std::string int4_dir = "F:/OtherModels/Muse-Glimmer-1.5-30B-INT4-assistant";
+    if (fs::exists(int4_dir)) {
+        aila::DFlash2Config cfg{};
+        std::string err;
+        check(aila::LoadDFlash2Config(int4_dir, cfg, &err), "LoadDFlash2Config parses INT4-assistant: " + err);
+        check(cfg.is_fractional_q4 && cfg.quant_bits == 4 && cfg.quant_group_size == 256,
+              "INT4-assistant detected as fractional_q4 bits=4 gs=256");
+        check(cfg.block_size == 16 && cfg.hidden_size == 6656 && !cfg.is_causal && cfg.sliding_window == 2048,
+              "INT4-assistant geometry matches Muse-Glimmer DFlash2 (B=16, H=6656, non-causal SWA=2048)");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -721,6 +774,7 @@ int main(int argc, char** argv) {
         run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden);
     } else {
         test_validation_guards();
+        test_fractional_q4_config_and_math();
         test_selector_sampling_and_margins();
         test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);

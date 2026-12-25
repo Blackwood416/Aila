@@ -308,11 +308,13 @@ set(CORE_OPS_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/QsaIndexerOps.cpp
     src/ops/QsaKvStreamOps.cpp
+    src/ops/MuseGlimmerOps.cpp
 )
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
     src/models/Qwen3Backend.cpp
+    src/models/MuseGlimmerBackend.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
@@ -640,7 +642,7 @@ add_library(AilaDFlash2Runtime STATIC
     src/models/DFlash2Runtime.cpp
 )
 target_compile_definitions(AilaDFlash2Runtime PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaDFlash2Runtime PUBLIC AilaModelQwen35 AilaModelQwen4Exp)
+target_link_libraries(AilaDFlash2Runtime PUBLIC AilaModelDense AilaModelQwen35 AilaModelQwen4Exp)
 target_include_directories(AilaDFlash2Runtime PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
@@ -1306,6 +1308,20 @@ target_link_libraries(AilaDFlash2Qwen4E2ETests PRIVATE AilaDFlash2Runtime)
 add_test(NAME AilaDFlash2Qwen4E2ETests COMMAND AilaDFlash2Qwen4E2ETests)
 set_tests_properties(AilaDFlash2Qwen4E2ETests PROPERTIES
     LABELS "gpu;models;dflash2;qwen4_exp" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+add_executable(AilaMuseGlimmerTests
+    tests/models/MuseGlimmerTests.cpp
+    src/utils/Tokenizer.cpp
+)
+target_compile_definitions(AilaMuseGlimmerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMuseGlimmerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMuseGlimmerTests PRIVATE AilaModelDense)
+add_test(NAME AilaMuseGlimmerTests COMMAND AilaMuseGlimmerTests)
+set_tests_properties(AilaMuseGlimmerTests PROPERTIES
+    LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp

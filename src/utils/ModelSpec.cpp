@@ -808,6 +808,103 @@ void parse_diffusion_gemma_generation_config(const std::string& model_dir,
     }
 }
 
+void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
+    spec.family = ModelFamily::MuseGlimmer;
+    auto& cfg = spec.muse_glimmer;
+
+    simdjson::dom::element tc = root;
+    simdjson::dom::element text_elem;
+    if (root.at_key("text_config").get(text_elem) == simdjson::SUCCESS &&
+        text_elem.is_object()) {
+        tc = text_elem;
+    }
+
+    read_int64(tc, "hidden_size", cfg.hidden_size);
+    read_int64(tc, "intermediate_size", cfg.intermediate_size);
+    read_int64(tc, "num_hidden_layers", cfg.num_hidden_layers);
+    read_int64(tc, "num_attention_heads", cfg.num_attention_heads);
+    read_int64(tc, "num_key_value_heads", cfg.num_key_value_heads);
+    read_int64(tc, "head_dim", cfg.head_dim);
+    read_int64(tc, "vocab_size", cfg.vocab_size);
+    read_int64(tc, "max_position_embeddings", cfg.max_position_embeddings);
+    read_int64(tc, "sliding_window", cfg.sliding_window);
+    read_float(tc, "rms_norm_eps", cfg.rms_norm_eps);
+    read_float(tc, "post_norm_eps", cfg.post_norm_eps);
+    read_float(tc, "output_multiplier", cfg.output_multiplier);
+    read_float(tc, "final_logit_softcapping", cfg.final_logit_softcapping);
+    read_bool(tc, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_int64(tc, "bos_token_id", cfg.bos_token_id);
+
+    // Normalize qk_scale_factor across raw native (~43.78) vs pre-folded HF (~3.87)
+    float explicit_scale_q = 0.0f;
+    if (read_float(tc, "scale_query_by", explicit_scale_q) && explicit_scale_q > 0.0f) {
+        cfg.qk_scale_factor = explicit_scale_q;
+    } else if (read_float(tc, "qk_scale_factor", cfg.qk_scale_factor)) {
+        const float sqrt_hd = std::sqrt(static_cast<float>(std::max(1, cfg.head_dim)));
+        if (cfg.qk_scale_factor >= sqrt_hd) {
+            cfg.qk_scale_factor /= sqrt_hd;
+        }
+    }
+
+    read_float(tc, "rope_theta", cfg.rope_theta);
+    simdjson::dom::element rp_elem;
+    if (tc.at_key("rope_parameters").get(rp_elem) == simdjson::SUCCESS && rp_elem.is_object()) {
+        read_float(rp_elem, "rope_theta", cfg.rope_theta);
+    }
+
+    cfg.eos_token_ids.clear();
+    auto append_unique_eos = [&](int id) {
+        if (id < 0) return;
+        if (std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), id) == cfg.eos_token_ids.end()) {
+            cfg.eos_token_ids.push_back(id);
+        }
+    };
+    std::vector<int> top_eos, tc_eos;
+    if (read_int64_array(root, "eos_token_id", top_eos)) {
+        for (int id : top_eos) append_unique_eos(id);
+    }
+    if (read_int64_array(tc, "eos_token_id", tc_eos)) {
+        for (int id : tc_eos) append_unique_eos(id);
+    }
+
+    cfg.layer_types.clear();
+    simdjson::dom::element lt_elem;
+    if (tc.at_key("layer_types").get(lt_elem) == simdjson::SUCCESS && lt_elem.is_array()) {
+        for (auto item : lt_elem.get_array()) {
+            std::string_view sv;
+            if (item.get_string().get(sv) == simdjson::SUCCESS) {
+                cfg.layer_types.emplace_back(sv);
+            }
+        }
+    }
+    if (static_cast<int>(cfg.layer_types.size()) != cfg.num_hidden_layers) {
+        cfg.layer_types.clear();
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_types.push_back((i % 4 == 3) ? "full_attention" : "sliding_attention");
+        }
+    }
+
+    cfg.layer_rope_theta.clear();
+    simdjson::dom::element lrt_elem;
+    if (tc.at_key("layer_rope_theta").get(lrt_elem) == simdjson::SUCCESS && lrt_elem.is_array()) {
+        for (auto item : lrt_elem.get_array()) {
+            double dv = 0.0;
+            int64_t iv = 0;
+            if (item.get_double().get(dv) == simdjson::SUCCESS) {
+                cfg.layer_rope_theta.push_back(static_cast<float>(dv));
+            } else if (item.get_int64().get(iv) == simdjson::SUCCESS) {
+                cfg.layer_rope_theta.push_back(static_cast<float>(iv));
+            }
+        }
+    }
+    if (static_cast<int>(cfg.layer_rope_theta.size()) != cfg.num_hidden_layers) {
+        cfg.layer_rope_theta.clear();
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_rope_theta.push_back(cfg.is_sliding_layer(i) ? cfg.rope_theta : 0.0f);
+        }
+    }
+}
+
 } // namespace
 
 bool load_from_dir(const std::string& model_dir,
@@ -861,6 +958,8 @@ bool load_from_dir(const std::string& model_dir,
         } else if (spec.model_type == "diffusion_gemma") {
             parse_diffusion_gemma(root, spec);
             parse_diffusion_gemma_generation_config(model_dir, spec);
+        } else if (spec.model_type == "muse_glimmer" || spec.model_type == "muse_glimmer_text") {
+            parse_muse_glimmer(root, spec);
         } else {
             parse_qwen3_dense(root, spec);
         }

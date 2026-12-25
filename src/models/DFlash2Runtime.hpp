@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlash2DraftModel.hpp"
+#include "MuseGlimmerBackend.hpp"
 #include "Qwen35HybridBackend.hpp"
 #include "Qwen4ExpBnb4Backend.hpp"
 #include "../ops/GreedyOps.hpp"
@@ -106,6 +107,12 @@ public:
                       const DFlash2LoadOptions& options = {},
                       std::string* error_message = nullptr);
 
+    bool InitMuseGlimmer(Context& ctx,
+                         MuseGlimmerBackend& target,
+                         const std::string& draft_model_dir,
+                         const DFlash2LoadOptions& options = {},
+                         std::string* error_message = nullptr);
+
     bool IsReady() const noexcept { return draft_.IsLoaded(); }
     const DFlash2Config& Config() const noexcept { return draft_.Config(); }
     const DFlash2DraftModel& Draft() const noexcept { return draft_; }
@@ -176,6 +183,23 @@ public:
                                          const std::function<bool(int32_t)>& is_eos) {
         return StepQwen4Exp(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
     }
+
+    // --- MuseGlimmer Target execution (RAW embed_tokens, O(1) SWA ring rollback) ---
+    int32_t PrefillMuseGlimmer(Context& ctx,
+                               MuseGlimmerBackend& target,
+                               MuseGlimmerBackend::Session& session,
+                               DFlash2DraftModel::State& state,
+                               const std::vector<int32_t>& prompt_tokens,
+                               const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepMuseGlimmer(Context& ctx,
+                                      MuseGlimmerBackend& target,
+                                      MuseGlimmerBackend::Session& session,
+                                      DFlash2DraftModel::State& state,
+                                      int32_t anchor_token,
+                                      int max_emit_tokens,
+                                      const std::function<bool(int32_t)>& is_eos,
+                                      const DFlash2DraftSamplingParams* sampling = nullptr);
 
     // --- Server/External chunked forward aux-hidden capture helpers ---
     void BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count);
@@ -306,6 +330,11 @@ private:
     uint8_t* q4_anchor_embed_host_ = nullptr;
     bool q4_mask_embeds_cached_ = false;
     int q4_last_swap_pos_ = 0;
+
+    // MuseGlimmer DFlash2 RAW embedding cache (bypasses embed_norm!)
+    Tensor mg_mask_embeds_dev_;
+    bf16* mg_anchor_embed_host_ = nullptr;
+    bool mg_mask_embeds_cached_ = false;
 };
 
 } // namespace aila

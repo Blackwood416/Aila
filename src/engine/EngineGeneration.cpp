@@ -75,10 +75,13 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
         }
 
         int chunk_size = len;
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) {
+        if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp ||
+            model_spec_.family == ModelFamily::MuseGlimmer) {
             const int default_chunk = (model_spec_.family == ModelFamily::Qwen4Exp)
                 ? 8192
-                : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
+                : ((model_spec_.family == ModelFamily::MuseGlimmer)
+                       ? 512
+                       : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512));
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
@@ -119,7 +122,8 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             // caller's vector and the backend skips the device readback. A
             // single-row slice still copies them because the opt-in
             // whole-token graph path reads the device row directly.
-            const bool host_ids = model_spec_.family == ModelFamily::Qwen4Exp;
+            const bool host_ids = (model_spec_.family == ModelFamily::Qwen4Exp ||
+                                   model_spec_.family == ModelFamily::MuseGlimmer);
             if (host_ids) {
                 slice_options.host_token_ids = token_ids.data() + pos;
                 if (prompt_phase && next < end) {
@@ -277,6 +281,7 @@ std::string InferenceEngine::current_model_family_name() const {
         case ModelFamily::Qwen35Hybrid: return "qwen3_5_hybrid";
         case ModelFamily::Qwen3Dense: return "qwen3";
         case ModelFamily::DiffusionGemma: return "diffusion_gemma";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
         default: return "unknown";
         }
     }
@@ -975,7 +980,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&
                 (gen_config.thinking_budget_tokens <= 0) &&
-                (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
+                (model_spec_.family == ModelFamily::Qwen4Exp ||
+                 model_spec_.family == ModelFamily::Qwen35Hybrid ||
+                 model_spec_.family == ModelFamily::MuseGlimmer);
             if (!dflash2_eligible) {
                 if (!dflash2_fallback_logged_) {
                     AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
@@ -1009,11 +1016,16 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get()) : nullptr;
                 auto* q35_df = (model_spec_.family == ModelFamily::Qwen35Hybrid)
                     ? dynamic_cast<Qwen35HybridBackend*>(backend_.get()) : nullptr;
+                auto* mg_df = (model_spec_.family == ModelFamily::MuseGlimmer)
+                    ? dynamic_cast<MuseGlimmerBackend*>(backend_.get()) : nullptr;
 
                 int32_t anchor_tok = 0;
                 if (q4e_df) {
                     anchor_tok = dflash2_->PrefillQwen4Exp(
                         *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
+                } else if (mg_df) {
+                    anchor_tok = dflash2_->PrefillMuseGlimmer(
+                        *ctx_, *mg_df, mg_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
                 } else {
                     anchor_tok = dflash2_->PrefillQwen35(
                         *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
@@ -1083,9 +1095,13 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                             ? dflash2_->StepQwen4Exp(
                                   *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
                                   *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                            : dflash2_->StepQwen35(
-                                  *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                            : (mg_df
+                                ? dflash2_->StepMuseGlimmer(
+                                      *ctx_, *mg_df, mg_df->DefaultSession(*ctx_),
+                                      *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
+                                : dflash2_->StepQwen35(
+                                      *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
+                                      *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr));
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }

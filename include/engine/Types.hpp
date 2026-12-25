@@ -141,6 +141,7 @@ enum class ModelFamily {
     Qwen3ForceAligner,  // NEW
     Yolo26,
     DiffusionGemma,
+    MuseGlimmer,
     Unknown
 };
 
@@ -517,6 +518,43 @@ struct AudioEncoderConfig {
     int head_dim = 64;  // d_model / encoder_attention_heads
 };
 
+struct MuseGlimmerTextConfig {
+    int hidden_size = 6656;
+    int intermediate_size = 19968;
+    int num_hidden_layers = 52;
+    int num_attention_heads = 32;
+    int num_key_value_heads = 2;
+    int head_dim = 128;
+    int vocab_size = 202048;
+    int max_position_embeddings = 1048576;
+    int sliding_window = 2048;
+    float rms_norm_eps = 1e-5f;
+    float post_norm_eps = 1e-8f;
+    float qk_scale_factor = 3.87f; // already folded by 1/sqrt(head_dim)
+    float rope_theta = 500000.0f;
+    float output_multiplier = 1.0f;
+    float final_logit_softcapping = 20.0f;
+    bool tie_word_embeddings = false;
+    int bos_token_id = 200000;
+    std::vector<int> eos_token_ids;
+    std::vector<std::string> layer_types;   // "sliding_attention" | "full_attention"
+    std::vector<float> layer_rope_theta;    // 0.0f => NoPE
+
+    bool is_sliding_layer(int layer_idx) const {
+        if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < layer_types.size()) {
+            return layer_types[static_cast<size_t>(layer_idx)] == "sliding_attention";
+        }
+        return (layer_idx % 4) != 3;
+    }
+
+    float rope_theta_for_layer(int layer_idx) const {
+        if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < layer_rope_theta.size()) {
+            return layer_rope_theta[static_cast<size_t>(layer_idx)];
+        }
+        return is_sliding_layer(layer_idx) ? rope_theta : 0.0f;
+    }
+};
+
 struct ModelSpec {
     ModelFamily family = ModelFamily::Qwen3Dense;
     std::string model_type;
@@ -532,6 +570,9 @@ struct ModelSpec {
 
     // DiffusionGemma path
     DiffusionGemmaConfig diffusion_gemma{};
+
+    // MuseGlimmer path (text-only)
+    MuseGlimmerTextConfig muse_glimmer{};
 
     // Qwen3-ASR path
     AudioEncoderConfig audio{};

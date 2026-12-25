@@ -125,8 +125,17 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                     }
                     return true;
                 }
+                if (spec.family == ModelFamily::MuseGlimmer) {
+                    if (quant.bits != 4 || quant.group_size != 64) {
+                        if (error_message) {
+                            *error_message = "MuseGlimmer MLX affine currently supports only 4-bit group_size=64 weights";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
                 if (error_message) {
-                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, and Qwen4Exp models";
+                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, and MuseGlimmer models";
                 }
                 return false;
             }
@@ -298,6 +307,32 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               config_.hidden_size, config_.num_hidden_layers,
                               config_.vocab_size,
                               model_spec_.diffusion_gemma.canvas_length);
+            } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
+                const auto& mg_cfg = model_spec_.muse_glimmer;
+                config_.hidden_size = mg_cfg.hidden_size;
+                config_.num_hidden_layers = mg_cfg.num_hidden_layers;
+                config_.num_attention_heads = mg_cfg.num_attention_heads;
+                config_.num_key_value_heads = mg_cfg.num_key_value_heads;
+                config_.head_dim = mg_cfg.head_dim;
+                config_.intermediate_size = mg_cfg.intermediate_size;
+                config_.vocab_size = mg_cfg.vocab_size;
+                config_.max_position_embeddings = mg_cfg.max_position_embeddings;
+                config_.rope_theta = mg_cfg.rope_theta;
+                config_.rms_norm_eps = mg_cfg.rms_norm_eps;
+                config_.tie_word_embeddings = mg_cfg.tie_word_embeddings;
+                config_.bos_token_id = mg_cfg.bos_token_id;
+                if (!mg_cfg.eos_token_ids.empty()) {
+                    config_.eos_token_id = mg_cfg.eos_token_ids[0];
+                    for (int eos_id : mg_cfg.eos_token_ids) {
+                        tokenizer_.register_eos_token(eos_id);
+                    }
+                }
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=muse_glimmer text_hidden=%d layers=%d vocab=%d sw=%d qk_scale=%.4f mult=%.6f cap=%.1f eos_count=%zu",
+                              model_spec_.model_type.c_str(),
+                              config_.hidden_size, config_.num_hidden_layers,
+                              config_.vocab_size, mg_cfg.sliding_window,
+                              mg_cfg.qk_scale_factor, mg_cfg.output_multiplier,
+                              mg_cfg.final_logit_softcapping, mg_cfg.eos_token_ids.size());
             } else {
                 config_ = model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",
@@ -344,6 +379,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (model_spec_.family == ModelFamily::Qwen4Exp) {
             const bool include_visual = model_spec_.vision.enabled && !skip_q4e_vision;
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
+        } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            // Text-only v1: skip ~3.6 GB vision weights completely.
+            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, /*include_visual=*/false));
         } else if (q35_use_lazy) {
             const bool include_visual = model_spec_.vision.enabled && !skip_q35_vision;
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
@@ -445,6 +483,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
         } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
             backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
+        } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            backend_ = std::make_unique<MuseGlimmerBackend>();
         } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
             backend_ = std::make_unique<Qwen35HybridBackend>();
         } else {
@@ -594,8 +634,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 df_ok = df_rt->InitQwen4Exp(*ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
             } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
                 df_ok = df_rt->InitQwen35(*ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
+            } else if (auto* mg_b = dynamic_cast<MuseGlimmerBackend*>(backend_.get())) {
+                df_ok = df_rt->InitMuseGlimmer(*ctx_, *mg_b, dflash2_dir, df_opts, &df_err);
             } else {
-                df_err = "DFlash 2 is only supported for Qwen4Exp and Qwen35Hybrid target models";
+                df_err = "DFlash 2 is only supported for Qwen4Exp, Qwen35Hybrid, and MuseGlimmer target models";
             }
             if (!df_ok) {
                 throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);

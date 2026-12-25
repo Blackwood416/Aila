@@ -153,6 +153,12 @@ namespace ops {
     void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
                              Tensor& output, int seq_len, int hidden_size);
 
+    // Zero-centered RMSNorm (Gemma/MuseGlimmer style):
+    // output = rms(input.float(), eps) * (1.0f + weight.float()) cast to bf16.
+    // input/output: [seq_len, hidden_size], weight: [hidden_size]
+    void rms_norm_unit_offset(Context& ctx, Tensor& input, Tensor& weight,
+                              float eps, Tensor& output, int seq_len, int hidden_size);
+
     // LayerNorm: output = ((x - mean) / sqrt(var + eps)) * weight + bias
     // input/output: [rows, cols], weight/bias: [cols]
     void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,

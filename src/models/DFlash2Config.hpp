@@ -36,6 +36,10 @@ struct DFlash2Config {
     int sliding_window = 0; // <= 0 means full/unlimited prefix attention
     float output_multiplier = 1.0f;
     float final_logit_softcapping = 0.0f; // <= 0 disables softcap
+    // Native pre-quantized checkpoint metadata (e.g., Muse-Glimmer-1.5-30B-INT4-assistant).
+    bool is_fractional_q4 = false;
+    int quant_bits = 0;
+    int quant_group_size = 0;
 
     int num_taps() const noexcept { return static_cast<int>(capture_layer_indices.size()); }
     int num_proposals() const noexcept { return block_size > 1 ? (block_size - 1) : 0; }

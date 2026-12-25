@@ -5,6 +5,7 @@
 #include "../src/models/Qwen3Backend.hpp"
 #include "../src/models/Qwen35HybridBackend.hpp"
 #include "../src/models/DiffusionGemmaBnb4Backend.hpp"
+#include "../src/models/MuseGlimmerBackend.hpp"
 #include "../src/models/Qwen4ExpBnb4Backend.hpp"
 #include "../src/models/Qwen4ExpMtpRuntime.hpp"
 #include "../src/models/DFlash2Runtime.hpp"

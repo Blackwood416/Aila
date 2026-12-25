@@ -38,6 +38,39 @@ void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
     aurex::rms_norm_unweighted_bf16(ctx.aurex(), xv, ov, eps);
 }
 
+void rms_norm_unit_offset(Context& ctx, Tensor& input, Tensor& weight,
+                          float eps, Tensor& output, int seq_len, int hidden_size) {
+    if (seq_len <= 0 || hidden_size <= 0) return;
+    const bf16* in_ptr = static_cast<const bf16*>(input.data());
+    const bf16* w_ptr = static_cast<const bf16*>(weight.data());
+    bf16* out_ptr = static_cast<bf16*>(output.data());
+    constexpr int kWg = 256;
+    const float inv_h = 1.0f / static_cast<float>(hidden_size);
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(seq_len) * kWg, kWg),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int row = static_cast<int>(item.get_group(0));
+                const int lid = static_cast<int>(item.get_local_id(0));
+                const bf16* x_row = in_ptr + static_cast<size_t>(row) * static_cast<size_t>(hidden_size);
+                bf16* o_row = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(hidden_size);
+
+                float local_sq = 0.0f;
+                for (int c = lid; c < hidden_size; c += kWg) {
+                    const float v = static_cast<float>(x_row[c]);
+                    local_sq += v * v;
+                }
+                const float sum_sq = sycl::reduce_over_group(item.get_group(), local_sq, sycl::plus<float>());
+                const float inv_rms = sycl::rsqrt(sum_sq * inv_h + eps);
+                for (int c = lid; c < hidden_size; c += kWg) {
+                    const float v = static_cast<float>(x_row[c]);
+                    const float scale = 1.0f + static_cast<float>(w_ptr[c]);
+                    o_row[c] = bf16(v * inv_rms * scale);
+                }
+            });
+    });
+}
+
 void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
                 float eps, Tensor& output, int rows, int cols) {
     if (rows <= 0 || cols <= 0) return;
