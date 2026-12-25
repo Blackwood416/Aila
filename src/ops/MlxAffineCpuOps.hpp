@@ -29,17 +29,23 @@ struct Mlx4CpuMlpScratch {
     int cap_hidden = 0;
     int cap_inter = 0;
 
-    // Input activations [tokens, hidden]
-    std::vector<int8_t> x_q;
-    std::vector<float>  x_sc;    // [tokens, hidden / 32]
-    std::vector<float>  x_sum64; // [tokens, hidden / 64]
-    std::vector<float>  x_f32;   // [tokens, hidden]
+    // Input activations [tokens, hidden] (g64 symmetric Q8 + group-major packed layout)
+    std::vector<int8_t> x_q;          // [tokens, hidden]
+    std::vector<float>  x_sc;         // [tokens, hidden / 64]
+    std::vector<float>  x_sum64;      // [tokens, hidden / 64]
+    std::vector<int8_t> x_q_packed;   // [hidden / 64, 16, 64]
+    std::vector<float>  x_sc_packed;  // [hidden / 64, 16]
+    std::vector<float>  x_sum_packed; // [hidden / 64, 16]
+    std::vector<float>  x_f32;        // [tokens, hidden]
 
     // Intermediate SwiGLU activations [tokens, max_chunk_inter]
     std::vector<float>  h_f32;
-    std::vector<int8_t> h_q;
-    std::vector<float>  h_sc;    // [tokens, max_chunk_inter / 32]
-    std::vector<float>  h_sum64; // [tokens, max_chunk_inter / 64]
+    std::vector<int8_t> h_q;          // [tokens, max_chunk_inter]
+    std::vector<float>  h_sc;         // [tokens, max_chunk_inter / 64]
+    std::vector<float>  h_sum64;      // [tokens, max_chunk_inter / 64]
+    std::vector<int8_t> h_q_packed;   // [max_chunk_inter / 64, 16, 64]
+    std::vector<float>  h_sc_packed;  // [max_chunk_inter / 64, 16]
+    std::vector<float>  h_sum_packed; // [max_chunk_inter / 64, 16]
 
     // Accumulated output [tokens, hidden]
     std::vector<float>  out_f32;

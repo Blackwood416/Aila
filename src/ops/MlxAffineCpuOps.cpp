@@ -24,14 +24,25 @@ void Mlx4CpuMlpScratch::Ensure(int max_tokens, int hidden, int max_chunk_inter) 
     cap_inter = std::max(cap_inter, max_chunk_inter);
     const size_t t_h = static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_hidden);
     const size_t t_i = static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_inter);
+    const size_t gH = static_cast<size_t>(cap_hidden / 64);
+    const size_t gI = static_cast<size_t>(cap_inter / 64);
+
     x_q.resize(t_h);
-    x_sc.resize(static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_hidden / 32));
-    x_sum64.resize(static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_hidden / 64));
+    x_sc.resize(static_cast<size_t>(cap_tokens) * gH);
+    x_sum64.resize(static_cast<size_t>(cap_tokens) * gH);
+    x_q_packed.resize(gH * 16u * 64u);
+    x_sc_packed.resize(gH * 16u);
+    x_sum_packed.resize(gH * 16u);
     x_f32.resize(t_h);
+
     h_f32.resize(t_i);
     h_q.resize(t_i);
-    h_sc.resize(static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_inter / 32));
-    h_sum64.resize(static_cast<size_t>(cap_tokens) * static_cast<size_t>(cap_inter / 64));
+    h_sc.resize(static_cast<size_t>(cap_tokens) * gI);
+    h_sum64.resize(static_cast<size_t>(cap_tokens) * gI);
+    h_q_packed.resize(gI * 16u * 64u);
+    h_sc_packed.resize(gI * 16u);
+    h_sum_packed.resize(gI * 16u);
+
     out_f32.resize(t_h);
 }
 
@@ -41,8 +52,12 @@ inline float bf16_to_f32_scalar(bf16 v) noexcept {
     return static_cast<float>(v);
 }
 
+inline float silu_val(float g) noexcept {
+    return g / (1.0f + std::exp(-g));
+}
+
 inline float silu_mul(float g, float u) noexcept {
-    return (g / (1.0f + std::exp(-g))) * u;
+    return silu_val(g) * u;
 }
 
 #if defined(__AVX2__)
@@ -71,127 +86,156 @@ inline __m256i decode_mlx4_32_u8(const uint8_t* ptr, __m128i mask0f) noexcept {
     return _mm256_set_m128i(e16_31, e0_15);
 }
 
-inline void quantize_f32_row_q8_g32_sum64(const float* src,
-                                          int len,
-                                          int8_t* dst_q,
-                                          float* dst_sc32,
-                                          float* dst_sum64) noexcept {
-    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+inline void quantize_8x8_to_i8_pair(const __m256 v[8],
+                                    float amax64,
+                                    int8_t* dst64,
+                                    float& out_sc) noexcept {
+    if (amax64 == 0.0f) {
+        out_sc = 0.0f;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst64), _mm256_setzero_si256());
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst64 + 32), _mm256_setzero_si256());
+        return;
+    }
     const __m256i min_v = _mm256_set1_epi32(-127);
     const __m256i max_v = _mm256_set1_epi32(127);
     const __m256i perm_idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    out_sc = amax64 / 127.0f;
+    const __m256 inv = _mm256_set1_ps(127.0f / amax64);
 
+    __m256i q[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const __m256 r = _mm256_round_ps(_mm256_mul_ps(v[i], inv),
+                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        q[i] = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(r), min_v), max_v);
+    }
+    const __m256i p0 = _mm256_permutevar8x32_epi32(
+        _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3])), perm_idx);
+    const __m256i p1 = _mm256_permutevar8x32_epi32(
+        _mm256_packs_epi16(_mm256_packs_epi32(q[4], q[5]), _mm256_packs_epi32(q[6], q[7])), perm_idx);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst64), p0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst64 + 32), p1);
+}
+
+inline void quantize_bf16_row_q8_g64(const bf16* src,
+                                     int len,
+                                     int8_t* dst_q,
+                                     float* dst_sc64,
+                                     float* dst_sum64) noexcept {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
     const int n_g64 = len / 64;
     for (int g = 0; g < n_g64; ++g) {
+        const int base = g * 64;
+        __m256 v[8];
         __m256 sum64 = _mm256_setzero_ps();
-        for (int half = 0; half < 2; ++half) {
-            const int base = g * 64 + half * 32;
-            const __m256 v0 = _mm256_loadu_ps(src + base);
-            const __m256 v1 = _mm256_loadu_ps(src + base + 8);
-            const __m256 v2 = _mm256_loadu_ps(src + base + 16);
-            const __m256 v3 = _mm256_loadu_ps(src + base + 24);
-            sum64 = _mm256_add_ps(sum64, _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
-
-            __m256 vmax = _mm256_max_ps(
-                _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask)),
-                _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask)));
-            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
-            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-            const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
-            const int sg_idx = g * 2 + half;
-            if (amax == 0.0f) {
-                dst_sc32[sg_idx] = 0.0f;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_q + base), _mm256_setzero_si256());
-            } else {
-                dst_sc32[sg_idx] = amax / 127.0f;
-                const __m256 inv = _mm256_set1_ps(127.0f / amax);
-                const __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i p01 = _mm256_packs_epi32(q0, q1);
-                const __m256i p23 = _mm256_packs_epi32(q2, q3);
-                const __m256i packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm_idx);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_q + base), packed);
-            }
+        __m256 vmax = _mm256_setzero_ps();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = load_8_bf16_as_f32(src + base + i * 8);
+            sum64 = _mm256_add_ps(sum64, v[i]);
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(v[i], abs_mask));
         }
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
+        quantize_8x8_to_i8_pair(v, amax, dst_q + base, dst_sc64[g]);
         dst_sum64[g] = hsum256_ps(sum64);
     }
 }
 
-inline void quantize_bf16_row_q8_g32_sum64(const bf16* src,
+inline void quantize_bf16_row_q8_g64_packed(const bf16* src,
+                                            int tok,
+                                            int tokens,
+                                            int len,
+                                            int8_t* dst_q_packed,
+                                            float* dst_sc_packed,
+                                            float* dst_sum_packed) noexcept {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const int n_g64 = len / 64;
+    for (int g = 0; g < n_g64; ++g) {
+        const int base = g * 64;
+        __m256 v[8];
+        __m256 sum64 = _mm256_setzero_ps();
+        __m256 vmax = _mm256_setzero_ps();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = load_8_bf16_as_f32(src + base + i * 8);
+            sum64 = _mm256_add_ps(sum64, v[i]);
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(v[i], abs_mask));
+        }
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
+        const size_t slot = static_cast<size_t>(g) * static_cast<size_t>(tokens) + static_cast<size_t>(tok);
+        quantize_8x8_to_i8_pair(v, amax, dst_q_packed + slot * 64u, dst_sc_packed[slot]);
+        dst_sum_packed[slot] = hsum256_ps(sum64);
+    }
+}
+
+inline void quantize_f32_row_q8_g64(const float* src,
+                                    int len,
+                                    int8_t* dst_q,
+                                    float* dst_sc64,
+                                    float* dst_sum64) noexcept {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const int n_g64 = len / 64;
+    for (int g = 0; g < n_g64; ++g) {
+        const int base = g * 64;
+        __m256 v[8];
+        __m256 sum64 = _mm256_setzero_ps();
+        __m256 vmax = _mm256_setzero_ps();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = _mm256_loadu_ps(src + base + i * 8);
+            sum64 = _mm256_add_ps(sum64, v[i]);
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(v[i], abs_mask));
+        }
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
+        quantize_8x8_to_i8_pair(v, amax, dst_q + base, dst_sc64[g]);
+        dst_sum64[g] = hsum256_ps(sum64);
+    }
+}
+
+inline void quantize_f32_row_q8_g64_packed(const float* src,
+                                           int tok,
+                                           int tokens,
                                            int len,
-                                           int8_t* dst_q,
-                                           float* dst_sc32,
-                                           float* dst_sum64) noexcept {
+                                           int8_t* dst_q_packed,
+                                           float* dst_sc_packed,
+                                           float* dst_sum_packed) noexcept {
     const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-    const __m256i min_v = _mm256_set1_epi32(-127);
-    const __m256i max_v = _mm256_set1_epi32(127);
-    const __m256i perm_idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-
     const int n_g64 = len / 64;
     for (int g = 0; g < n_g64; ++g) {
+        const int base = g * 64;
+        __m256 v[8];
         __m256 sum64 = _mm256_setzero_ps();
-        for (int half = 0; half < 2; ++half) {
-            const int base = g * 64 + half * 32;
-            const __m256 v0 = load_8_bf16_as_f32(src + base);
-            const __m256 v1 = load_8_bf16_as_f32(src + base + 8);
-            const __m256 v2 = load_8_bf16_as_f32(src + base + 16);
-            const __m256 v3 = load_8_bf16_as_f32(src + base + 24);
-            sum64 = _mm256_add_ps(sum64, _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
-
-            __m256 vmax = _mm256_max_ps(
-                _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask)),
-                _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask)));
-            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
-            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-            const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
-            const int sg_idx = g * 2 + half;
-            if (amax == 0.0f) {
-                dst_sc32[sg_idx] = 0.0f;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_q + base), _mm256_setzero_si256());
-            } else {
-                dst_sc32[sg_idx] = amax / 127.0f;
-                const __m256 inv = _mm256_set1_ps(127.0f / amax);
-                const __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(
-                    _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)),
-                    min_v), max_v);
-                const __m256i p01 = _mm256_packs_epi32(q0, q1);
-                const __m256i p23 = _mm256_packs_epi32(q2, q3);
-                const __m256i packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm_idx);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_q + base), packed);
-            }
+        __m256 vmax = _mm256_setzero_ps();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = _mm256_loadu_ps(src + base + i * 8);
+            sum64 = _mm256_add_ps(sum64, v[i]);
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(v[i], abs_mask));
         }
-        dst_sum64[g] = hsum256_ps(sum64);
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehdup_ps(m4)));
+        const size_t slot = static_cast<size_t>(g) * static_cast<size_t>(tokens) + static_cast<size_t>(tok);
+        quantize_8x8_to_i8_pair(v, amax, dst_q_packed + slot * 64u, dst_sc_packed[slot]);
+        dst_sum_packed[slot] = hsum256_ps(sum64);
     }
 }
 
-// Single-token 4-row parallel Q8-g32 MLX4 dot product (group_size=64).
-// Reuses 1 activation vector across 4 weight rows with L1 prefetching.
+// Single-token 4-row parallel Q8-g64 MLX4 dot product (merged p0 + p1 halves madd_epi16 & FMA).
+// Overflow check: max |p0| <= 2 * 15 * 127 = 3810; |p0 + p1| <= 7620 << 32767.
 inline void mlx4_q8_dot_rows4(const uint8_t* w_base,
                               const bf16* s_base,
                               const bf16* b_base,
                               size_t row_w_bytes,
                               size_t row_g_count,
                               const int8_t* x_q,
-                              const float* x_sc32,
+                              const float* x_sc64,
                               const float* x_sum64,
                               int n_g64,
                               float out4[4]) noexcept {
@@ -227,18 +271,16 @@ inline void mlx4_q8_dot_rows4(const uint8_t* w_base,
         }
         const __m256i xq0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + g * 64));
         const __m256i xq1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + g * 64 + 32));
-        const float sx0 = x_sc32[g * 2];
-        const float sx1 = x_sc32[g * 2 + 1];
+        const float sx = x_sc64[g];
         const float xs = x_sum64[g];
 
         auto step = [&](const uint8_t* wp, bf16 sb, bf16 bb, __m256& acc, float& b_acc) {
-            const float sc = bf16_to_f32_scalar(sb);
             const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
             const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
-            const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, xq0), ones16);
-            const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, xq1), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(sc * sx0), _mm256_cvtepi32_ps(d0), acc);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(sc * sx1), _mm256_cvtepi32_ps(d1), acc);
+            const __m256i p0 = _mm256_maddubs_epi16(q0, xq0);
+            const __m256i p1 = _mm256_maddubs_epi16(q1, xq1);
+            const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(bf16_to_f32_scalar(sb) * sx), _mm256_cvtepi32_ps(d), acc);
             b_acc += bf16_to_f32_scalar(bb) * xs;
         };
         step(w0, s0[g], b0[g], acc0, bias0);
@@ -257,7 +299,7 @@ inline float mlx4_q8_dot_row1(const uint8_t* wp,
                               const bf16* sp,
                               const bf16* bp,
                               const int8_t* x_q,
-                              const float* x_sc32,
+                              const float* x_sc64,
                               const float* x_sum64,
                               int n_g64) noexcept {
     const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -266,134 +308,178 @@ inline float mlx4_q8_dot_row1(const uint8_t* wp,
     float b_acc = 0.0f;
     for (int g = 0; g < n_g64; ++g) {
         const int off = g * 32;
-        const float sc = bf16_to_f32_scalar(sp[g]);
         const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
         const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
         const __m256i xq0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + g * 64));
         const __m256i xq1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + g * 64 + 32));
-        const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, xq0), ones16);
-        const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, xq1), ones16);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(sc * x_sc32[g * 2]), _mm256_cvtepi32_ps(d0), acc);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(sc * x_sc32[g * 2 + 1]), _mm256_cvtepi32_ps(d1), acc);
+        const __m256i p0 = _mm256_maddubs_epi16(q0, xq0);
+        const __m256i p1 = _mm256_maddubs_epi16(q1, xq1);
+        const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(bf16_to_f32_scalar(sp[g]) * x_sc64[g]),
+                              _mm256_cvtepi32_ps(d), acc);
         b_acc += bf16_to_f32_scalar(bp[g]) * x_sum64[g];
     }
     return hsum256_ps(acc) + b_acc;
 }
 
-// Multi-token weight-reuse Q8-g32 MLX4 microkernel for 1 weight row x TB tokens (1 <= TB <= 8).
-// Decodes each 64-weight group exactly once and reuses it across TB activation tokens.
-template <int TB>
-inline void mlx4_q8_dot_row1_tokens(const uint8_t* wp,
-                                    const bf16* sp,
-                                    const bf16* bp,
-                                    const int8_t* x_q_base,
-                                    const float* x_sc32_base,
-                                    const float* x_sum64_base,
-                                    int K,
-                                    int n_g64,
-                                    float out_t[TB]) noexcept {
+// Group-major packed Q8-g64 microkernel for 1 weight row x all tokens in [2..16].
+// Streams weight row in L1-resident kGBlk=32 group chunks (1 KB per row chunk),
+// keeping TB<=8 accumulators in YMM registers with zero spills and vectorized bias FMA.
+inline void mlx4_q8_dot_row1_packed_multi(const uint8_t* wp,
+                                          const bf16* sp,
+                                          const bf16* bp,
+                                          const int8_t* x_q_packed,
+                                          const float* x_sc_packed,
+                                          const float* x_sum_packed,
+                                          int tokens,
+                                          int n_g64,
+                                          float* out_tokens) noexcept {
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    const int n_g32 = n_g64 * 2;
-    __m256 acc[TB];
-    float b_acc[TB];
-    #pragma unroll
-    for (int t = 0; t < TB; ++t) {
-        acc[t] = _mm256_setzero_ps();
-        b_acc[t] = 0.0f;
+    constexpr int kGBlk = 32;
+
+    if (tokens <= 8) {
+        __m256 acc[8];
+        float b_acc[8] = {};
+        for (int t = 0; t < tokens; ++t) acc[t] = _mm256_setzero_ps();
+        __m256 b_vec = _mm256_setzero_ps();
+
+        for (int g = 0; g < n_g64; ++g) {
+            const int off = g * 32;
+            if (g + 4 < n_g64) {
+                _mm_prefetch(reinterpret_cast<const char*>(wp + off + 128), _MM_HINT_T0);
+            }
+            const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
+            const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
+            const float sc = bf16_to_f32_scalar(sp[g]);
+            const float bi = bf16_to_f32_scalar(bp[g]);
+            const int8_t* xq_g = x_q_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens) * 64u;
+            const float* xsc_g = x_sc_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens);
+            const float* xsum_g = x_sum_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens);
+
+            if (tokens == 8) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const __m256i p0 = _mm256_maddubs_epi16(
+                        q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64)));
+                    const __m256i p1 = _mm256_maddubs_epi16(
+                        q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64 + 32)));
+                    const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc_g[t]), _mm256_cvtepi32_ps(d), acc[t]);
+                }
+                b_vec = _mm256_fmadd_ps(_mm256_set1_ps(bi), _mm256_loadu_ps(xsum_g), b_vec);
+            } else {
+                for (int t = 0; t < tokens; ++t) {
+                    const __m256i p0 = _mm256_maddubs_epi16(
+                        q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64)));
+                    const __m256i p1 = _mm256_maddubs_epi16(
+                        q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64 + 32)));
+                    const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc_g[t]), _mm256_cvtepi32_ps(d), acc[t]);
+                    b_acc[t] += bi * xsum_g[t];
+                }
+            }
+        }
+        if (tokens == 8) {
+            alignas(32) float bv[8];
+            _mm256_storeu_ps(bv, b_vec);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) out_tokens[t] = hsum256_ps(acc[t]) + bv[t];
+        } else {
+            for (int t = 0; t < tokens; ++t) out_tokens[t] = hsum256_ps(acc[t]) + b_acc[t];
+        }
+        return;
     }
 
-    for (int g = 0; g < n_g64; ++g) {
-        const int off = g * 32;
-        if (g + 4 < n_g64) {
-            _mm_prefetch(reinterpret_cast<const char*>(wp + off + 128), _MM_HINT_T0);
-        }
-        const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
-        const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
-        const float sc = bf16_to_f32_scalar(sp[g]);
-        const float bi = bf16_to_f32_scalar(bp[g]);
-        const int k0 = g * 64;
-        const int sg0 = g * 2;
+    // tokens in [9..16]: L1-blocked kGBlk=32 single-pass weight stream.
+    alignas(32) float tot[16] = {};
+    for (int g0 = 0; g0 < n_g64; g0 += kGBlk) {
+        const int g1 = std::min(n_g64, g0 + kGBlk);
 
+        // First slice: tokens 0..7 (exact TB=8 vectorized bias FMA)
+        __m256 acc0[8];
         #pragma unroll
-        for (int t = 0; t < TB; ++t) {
-            const int8_t* xq = x_q_base + static_cast<size_t>(t) * K + k0;
-            const float* xsc = x_sc32_base + static_cast<size_t>(t) * n_g32 + sg0;
-            const __m256i d0 = _mm256_madd_epi16(
-                _mm256_maddubs_epi16(q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq))), ones16);
-            const __m256i d1 = _mm256_madd_epi16(
-                _mm256_maddubs_epi16(q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32))), ones16);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc[0]), _mm256_cvtepi32_ps(d0), acc[t]);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc[1]), _mm256_cvtepi32_ps(d1), acc[t]);
-            b_acc[t] += bi * x_sum64_base[static_cast<size_t>(t) * n_g64 + g];
+        for (int t = 0; t < 8; ++t) acc0[t] = _mm256_setzero_ps();
+        __m256 b_vec0 = _mm256_setzero_ps();
+        for (int g = g0; g < g1; ++g) {
+            const int off = g * 32;
+            if (g + 4 < g1) _mm_prefetch(reinterpret_cast<const char*>(wp + off + 128), _MM_HINT_T0);
+            const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
+            const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
+            const float sc = bf16_to_f32_scalar(sp[g]);
+            const float bi = bf16_to_f32_scalar(bp[g]);
+            const int8_t* xq_g = x_q_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens) * 64u;
+            const float* xsc_g = x_sc_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens);
+            const float* xsum_g = x_sum_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const __m256i p0 = _mm256_maddubs_epi16(
+                    q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64)));
+                const __m256i p1 = _mm256_maddubs_epi16(
+                    q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64 + 32)));
+                const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc_g[t]), _mm256_cvtepi32_ps(d), acc0[t]);
+            }
+            b_vec0 = _mm256_fmadd_ps(_mm256_set1_ps(bi), _mm256_loadu_ps(xsum_g), b_vec0);
+        }
+        {
+            alignas(32) float bv[8];
+            _mm256_storeu_ps(bv, b_vec0);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) tot[t] += hsum256_ps(acc0[t]) + bv[t];
+        }
+
+        // Second slice: tokens 8..tokens-1 (reuses the L1-warm 1 KB weight chunk!)
+        const int rem = tokens - 8;
+        __m256 acc1[8];
+        float b_acc1[8] = {};
+        for (int t = 0; t < rem; ++t) acc1[t] = _mm256_setzero_ps();
+        __m256 b_vec1 = _mm256_setzero_ps();
+        for (int g = g0; g < g1; ++g) {
+            const int off = g * 32;
+            const __m256i q0 = decode_mlx4_32_u8(wp + off, mask0f);
+            const __m256i q1 = decode_mlx4_32_u8(wp + off + 16, mask0f);
+            const float sc = bf16_to_f32_scalar(sp[g]);
+            const float bi = bf16_to_f32_scalar(bp[g]);
+            const int8_t* xq_g = x_q_packed + (static_cast<size_t>(g) * static_cast<size_t>(tokens) + 8u) * 64u;
+            const float* xsc_g = x_sc_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens) + 8u;
+            const float* xsum_g = x_sum_packed + static_cast<size_t>(g) * static_cast<size_t>(tokens) + 8u;
+            if (rem == 8) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const __m256i p0 = _mm256_maddubs_epi16(
+                        q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64)));
+                    const __m256i p1 = _mm256_maddubs_epi16(
+                        q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64 + 32)));
+                    const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc_g[t]), _mm256_cvtepi32_ps(d), acc1[t]);
+                }
+                b_vec1 = _mm256_fmadd_ps(_mm256_set1_ps(bi), _mm256_loadu_ps(xsum_g), b_vec1);
+            } else {
+                for (int t = 0; t < rem; ++t) {
+                    const __m256i p0 = _mm256_maddubs_epi16(
+                        q0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64)));
+                    const __m256i p1 = _mm256_maddubs_epi16(
+                        q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq_g + t * 64 + 32)));
+                    const __m256i d = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(sc * xsc_g[t]), _mm256_cvtepi32_ps(d), acc1[t]);
+                    b_acc1[t] += bi * xsum_g[t];
+                }
+            }
+        }
+        if (rem == 8) {
+            alignas(32) float bv[8];
+            _mm256_storeu_ps(bv, b_vec1);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) tot[8 + t] += hsum256_ps(acc1[t]) + bv[t];
+        } else {
+            for (int t = 0; t < rem; ++t) tot[8 + t] += hsum256_ps(acc1[t]) + b_acc1[t];
         }
     }
-
-    #pragma unroll
-    for (int t = 0; t < TB; ++t) {
-        out_t[t] = hsum256_ps(acc[t]) + b_acc[t];
-    }
-}
-
-// Dispatches multi-token dot for arbitrary tokens in [2..16] by processing TB=8/4/tail slices
-// while keeping each weight row streamed from L1/DRAM in a single pass per slice.
-inline void mlx4_q8_dot_row1_multi(const uint8_t* wp,
-                                   const bf16* sp,
-                                   const bf16* bp,
-                                   const int8_t* x_q_base,
-                                   const float* x_sc32_base,
-                                   const float* x_sum64_base,
-                                   int tokens,
-                                   int K,
-                                   int n_g64,
-                                   float* out_tokens) noexcept {
-    const int n_g32 = n_g64 * 2;
-    int t = 0;
-    for (; t + 8 <= tokens; t += 8) {
-        float tmp[8];
-        mlx4_q8_dot_row1_tokens<8>(
-            wp, sp, bp,
-            x_q_base + static_cast<size_t>(t) * K,
-            x_sc32_base + static_cast<size_t>(t) * n_g32,
-            x_sum64_base + static_cast<size_t>(t) * n_g64,
-            K, n_g64, tmp);
-        for (int k = 0; k < 8; ++k) out_tokens[t + k] = tmp[k];
-    }
-    if (t + 4 <= tokens) {
-        float tmp[4];
-        mlx4_q8_dot_row1_tokens<4>(
-            wp, sp, bp,
-            x_q_base + static_cast<size_t>(t) * K,
-            x_sc32_base + static_cast<size_t>(t) * n_g32,
-            x_sum64_base + static_cast<size_t>(t) * n_g64,
-            K, n_g64, tmp);
-        for (int k = 0; k < 4; ++k) out_tokens[t + k] = tmp[k];
-        t += 4;
-    }
-    if (t + 2 <= tokens) {
-        float tmp[2];
-        mlx4_q8_dot_row1_tokens<2>(
-            wp, sp, bp,
-            x_q_base + static_cast<size_t>(t) * K,
-            x_sc32_base + static_cast<size_t>(t) * n_g32,
-            x_sum64_base + static_cast<size_t>(t) * n_g64,
-            K, n_g64, tmp);
-        out_tokens[t] = tmp[0];
-        out_tokens[t + 1] = tmp[1];
-        t += 2;
-    }
-    if (t < tokens) {
-        out_tokens[t] = mlx4_q8_dot_row1(
-            wp, sp, bp,
-            x_q_base + static_cast<size_t>(t) * K,
-            x_sc32_base + static_cast<size_t>(t) * n_g32,
-            x_sum64_base + static_cast<size_t>(t) * n_g64,
-            n_g64);
-    }
+    for (int t = 0; t < tokens; ++t) out_tokens[t] = tot[t];
 }
 
 // Fast exact FP32-AVX2 dot product for MLX4 group_size=64.
-// Uses exact integer nibble -> float conversion + FMA with bf16 scale/bias.
 inline float mlx4_f32_dot_row(const uint8_t* wp,
                               const bf16* sp,
                               const bf16* bp,
@@ -487,7 +573,6 @@ void mlx4_cpu_mlp_chunks_forward(
 #endif
 
     const int gH64 = H / 64;
-    const int gH32 = H / 32;
     for (int t = 0; t < tokens; ++t) {
         const bf16* x_row = x_bf16 + static_cast<size_t>(t) * H;
         if (use_f32) {
@@ -495,12 +580,14 @@ void mlx4_cpu_mlp_chunks_forward(
             for (int d = 0; d < H; ++d) dst[d] = bf16_to_f32_scalar(x_row[d]);
         }
 #if defined(__AVX2__)
-        else {
-            quantize_bf16_row_q8_g32_sum64(
+        else if (tokens == 1) {
+            quantize_bf16_row_q8_g64(
                 x_row, H,
-                sp->x_q.data() + static_cast<size_t>(t) * H,
-                sp->x_sc.data() + static_cast<size_t>(t) * gH32,
-                sp->x_sum64.data() + static_cast<size_t>(t) * gH64);
+                sp->x_q.data(), sp->x_sc.data(), sp->x_sum64.data());
+        } else {
+            quantize_bf16_row_q8_g64_packed(
+                x_row, t, tokens, H,
+                sp->x_q_packed.data(), sp->x_sc_packed.data(), sp->x_sum_packed.data());
         }
 #endif
     }
@@ -514,7 +601,6 @@ void mlx4_cpu_mlp_chunks_forward(
         const auto& ch = chunks[c];
         const int I = ch.chunk_inter;
         const int gI64 = I / 64;
-        const int gI32 = I / 32;
         const size_t d_row_w_bytes = static_cast<size_t>(I) / 2;
         const size_t d_row_g_count = static_cast<size_t>(gI64);
         const auto* gu_w = reinterpret_cast<const uint8_t*>(ch.gu_weight);
@@ -528,6 +614,7 @@ void mlx4_cpu_mlp_chunks_forward(
         auto run_gu_tile = [&, sp](int tile_idx) {
             const int r_begin = tile_idx * kGuTile;
             const int r_end = std::min(I, r_begin + kGuTile);
+
             if (use_f32) {
                 for (int r = r_begin; r < r_end; ++r) {
                     const uint8_t* gw_r = gu_w + static_cast<size_t>(r) * gu_row_w_bytes;
@@ -588,18 +675,18 @@ void mlx4_cpu_mlp_chunks_forward(
             } else {
                 float gv[16], uv[16];
                 for (int r = r_begin; r < r_end; ++r) {
-                    mlx4_q8_dot_row1_multi(
+                    mlx4_q8_dot_row1_packed_multi(
                         gu_w + static_cast<size_t>(r) * gu_row_w_bytes,
                         gu_s + static_cast<size_t>(r) * gu_row_g_count,
                         gu_b + static_cast<size_t>(r) * gu_row_g_count,
-                        sp->x_q.data(), sp->x_sc.data(), sp->x_sum64.data(),
-                        tokens, H, gH64, gv);
-                    mlx4_q8_dot_row1_multi(
+                        sp->x_q_packed.data(), sp->x_sc_packed.data(), sp->x_sum_packed.data(),
+                        tokens, gH64, gv);
+                    mlx4_q8_dot_row1_packed_multi(
                         gu_w + static_cast<size_t>(I + r) * gu_row_w_bytes,
                         gu_s + static_cast<size_t>(I + r) * gu_row_g_count,
                         gu_b + static_cast<size_t>(I + r) * gu_row_g_count,
-                        sp->x_q.data(), sp->x_sc.data(), sp->x_sum64.data(),
-                        tokens, H, gH64, uv);
+                        sp->x_q_packed.data(), sp->x_sc_packed.data(), sp->x_sum_packed.data(),
+                        tokens, gH64, uv);
                     for (int t = 0; t < tokens; ++t) {
                         sp->h_f32[static_cast<size_t>(t) * I + r] = silu_mul(gv[t], uv[t]);
                     }
@@ -616,19 +703,32 @@ void mlx4_cpu_mlp_chunks_forward(
             for (int ti = 0; ti < gu_tiles; ++ti) run_gu_tile(ti);
         }
 
+        const bool first_chunk = (c == 0);
+
 #if defined(__AVX2__)
         if (!use_f32) {
-            for (int t = 0; t < tokens; ++t) {
-                quantize_f32_row_q8_g32_sum64(
-                    sp->h_f32.data() + static_cast<size_t>(t) * I, I,
-                    sp->h_q.data() + static_cast<size_t>(t) * I,
-                    sp->h_sc.data() + static_cast<size_t>(t) * gI32,
-                    sp->h_sum64.data() + static_cast<size_t>(t) * gI64);
+            if (tokens == 1) {
+                quantize_f32_row_q8_g64(
+                    sp->h_f32.data(), I,
+                    sp->h_q.data(), sp->h_sc.data(), sp->h_sum64.data());
+            } else if (pool && tokens > 1) {
+                pool->ParallelFor(tokens, [&, sp](int first, int last) {
+                    for (int t = first; t < last; ++t) {
+                        quantize_f32_row_q8_g64_packed(
+                            sp->h_f32.data() + static_cast<size_t>(t) * I, t, tokens, I,
+                            sp->h_q_packed.data(), sp->h_sc_packed.data(), sp->h_sum_packed.data());
+                    }
+                });
+            } else {
+                for (int t = 0; t < tokens; ++t) {
+                    quantize_f32_row_q8_g64_packed(
+                        sp->h_f32.data() + static_cast<size_t>(t) * I, t, tokens, I,
+                        sp->h_q_packed.data(), sp->h_sc_packed.data(), sp->h_sum_packed.data());
+                }
             }
         }
 #endif
 
-        const bool first_chunk = (c == 0);
         const int down_tiles = (H + kDownTile - 1) / kDownTile;
         auto run_down_tile = [&, sp](int tile_idx) {
             const int r_begin = tile_idx * kDownTile;
@@ -680,12 +780,12 @@ void mlx4_cpu_mlp_chunks_forward(
             } else {
                 float ov[16];
                 for (int r = r_begin; r < r_end; ++r) {
-                    mlx4_q8_dot_row1_multi(
+                    mlx4_q8_dot_row1_packed_multi(
                         d_w + static_cast<size_t>(r) * d_row_w_bytes,
                         d_s + static_cast<size_t>(r) * d_row_g_count,
                         d_b + static_cast<size_t>(r) * d_row_g_count,
-                        sp->h_q.data(), sp->h_sc.data(), sp->h_sum64.data(),
-                        tokens, I, gI64, ov);
+                        sp->h_q_packed.data(), sp->h_sc_packed.data(), sp->h_sum_packed.data(),
+                        tokens, gI64, ov);
                     for (int t = 0; t < tokens; ++t) {
                         float& dst = sp->out_f32[static_cast<size_t>(t) * H + r];
                         dst = first_chunk ? ov[t] : (dst + ov[t]);

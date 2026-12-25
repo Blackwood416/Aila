@@ -579,16 +579,23 @@ void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
     constexpr int kChunk = 4096;
     std::vector<OwnedChunk> chunks;
     std::vector<ops::cpu::Mlx4CpuChunkDesc> descs;
+    std::mt19937 brng(99);
+    std::uniform_int_distribution<int> bdist(0, 15);
     for (int i0 = 0; i0 < IB; i0 += kChunk) {
         const int ci = std::min(kChunk, IB - i0);
         OwnedChunk c;
         c.inter = ci;
-        c.gu_w.assign(static_cast<size_t>(2 * ci) * (H / 8), 0x76543210u);
-        c.gu_s.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(0.01f));
-        c.gu_b.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(-0.07f));
-        c.dn_w.assign(static_cast<size_t>(H) * (ci / 8), 0x12345678u);
-        c.dn_s.assign(static_cast<size_t>(H) * (ci / gs), bf16(0.01f));
-        c.dn_b.assign(static_cast<size_t>(H) * (ci / gs), bf16(-0.07f));
+        c.gu_w.resize(static_cast<size_t>(2 * ci) * (H / 8));
+        for (auto& w : c.gu_w) {
+            uint32_t v = 0;
+            for (int n = 0; n < 8; ++n) v |= (static_cast<uint32_t>(bdist(brng)) << (n * 4));
+            w = v;
+        }
+        c.gu_s.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(0.004f));
+        c.gu_b.assign(static_cast<size_t>(2 * ci) * (H / gs), bf16(-0.030f));
+        c.dn_w.assign(static_cast<size_t>(H) * (ci / 8), 0x76543210u);
+        c.dn_s.assign(static_cast<size_t>(H) * (ci / gs), bf16(0.004f));
+        c.dn_b.assign(static_cast<size_t>(H) * (ci / gs), bf16(-0.030f));
         chunks.push_back(std::move(c));
     }
     for (const auto& c : chunks) descs.push_back(c.desc());
@@ -596,12 +603,14 @@ void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
                               static_cast<double>(3) * IB * (H / gs) * 4.0) / (1024.0 * 1024.0);
     const double weight_gb = weight_mb / 1024.0;
 
-    for (int n_threads : {12, 16, 18}) {
+    std::normal_distribution<float> xdist(0.0f, 0.35f);
+    for (int n_threads : {16}) {
         if (n_threads > ops::cpu::PhysicalCoreCount()) continue;
         ops::cpu::CpuTilePool bp(n_threads, 3);
         ops::cpu::Mlx4CpuMlpScratch bscratch;
         for (int rows : {1, 16}) {
-            std::vector<bf16> bx(static_cast<size_t>(rows) * H, bf16(0.1f));
+            std::vector<bf16> bx(static_cast<size_t>(rows) * H);
+            for (auto& v : bx) v = bf16(xdist(brng));
             std::vector<bf16> by(static_cast<size_t>(rows) * H);
             ops::cpu::mlx4_cpu_mlp_chunks_forward(descs.data(), static_cast<int>(descs.size()),
                                                   bx.data(), rows, by.data(), bscratch, &bp, false);
