@@ -1991,7 +1991,7 @@
       kvRow(t('lblDefaultTemp'), h.default_temperature ?? state.server.defaultTemperature) +
       kvRow(t('lblMaxSessions'), h.max_sessions ?? state.server.maxSessions) +
       kvRow(t('lblDecodeBatch'), h.max_decode_batch_size) +
-      kvRow(t('lblActiveRequests'), h.active_requests) +
+      kvRow(t('lblActiveRequests'), h.active_requests_total ?? h.active_requests) +
       kvRow(t('lblRestartPending'), h.restart_pending ? t('yes') : t('no')) + '</div>';
 
     html += '<div class="health-card"><h3>' + esc(t('cardPrefix')) + '</h3>' +
@@ -2013,6 +2013,24 @@
       html += kvRow(t('lblRuntimeState'), rm.state || 'n/a');
     }
     html += '</div>';
+
+    if (h.media) {
+      const media = h.media || {};
+      const modalities = media.modalities || {};
+      html += '<div class="health-card"><h3>' + esc(t('cardMedia')) + '</h3>' +
+        kvRow(t('lblActiveRequests'), media.active_requests ?? 0) +
+        kvRow(t('lblAdmitted'), (media.counters || {}).admitted ?? 0) +
+        kvRow(t('lblCompleted'), (media.counters || {}).completed ?? 0) +
+        kvRow(t('lblFailed'), (media.counters || {}).failed ?? 0);
+      for (const kind of ['tts', 'asr', 'align', 'vision']) {
+        const m = modalities[kind] || {};
+        const c = m.counters || {};
+        html += kvRow(kind.toUpperCase(), t('lblActiveRequests') + ': ' + (m.active_requests ?? 0) +
+          ' · ' + t('lblCompleted') + ': ' + (c.completed ?? 0) +
+          ' · ' + t('lblFailed') + ': ' + (c.failed ?? 0));
+      }
+      html += '</div>';
+    }
 
     html += '<div class="health-card"><h3>' + esc(t('cardCounters')) + '</h3>' +
       kvRow(t('lblAdmitted'), cnt.admitted ?? 0) +
@@ -2483,7 +2501,7 @@
           yolo: Boolean(data.modalities.yolo),
         };
       }
-      state.server.activeRequests = Number(data.active_requests) || 0;
+      state.server.activeRequests = Number(data.active_requests_total ?? data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
       state.server.authRequired = Boolean(data.auth_required);
       if (data.reasoning_effort_supported !== undefined) {

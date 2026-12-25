@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "utils/Sha256.hpp"
 
 int InferenceEngine::find_split_point(const float* samples, int n_samples, int target_sample, float search_sec) {
         int search_half = static_cast<int>(search_sec * 16000);
@@ -393,6 +394,15 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                 if (!reference_text.empty()) {
                     clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
                 }
+                bool audio_hash_ok = false;
+                const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
+                if (audio_hash_ok && !audio_digest.empty()) {
+                    clone_prompt.voice_cache_key =
+                        "v1:audio=" + audio_digest +
+                        ":text=" + aila::crypto::Sha256Hex(reference_text) +
+                        ":mode=" + std::to_string(static_cast<int>(clone_mode)) +
+                        ":frames=" + std::to_string(clone_prompt.reference_codes.frames);
+                }
                 p_clone_prompt = &clone_prompt;
                 AILA_LOG_INFO("[TTS] ICL mode active: %d ref codes frames, %zu ref text tokens",
                               clone_prompt.reference_codes.frames,
@@ -557,6 +567,15 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                     clone_prompt.reference_text = reference_text;
                     if (!reference_text.empty()) {
                         clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
+                    }
+                    bool audio_hash_ok = false;
+                    const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
+                    if (audio_hash_ok && !audio_digest.empty()) {
+                        clone_prompt.voice_cache_key =
+                            "v1:audio=" + audio_digest +
+                            ":text=" + aila::crypto::Sha256Hex(reference_text) +
+                            ":mode=" + std::to_string(static_cast<int>(clone_mode)) +
+                            ":frames=" + std::to_string(clone_prompt.reference_codes.frames);
                     }
                     p_clone_prompt = &clone_prompt;
                 }

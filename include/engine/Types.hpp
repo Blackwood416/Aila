@@ -100,6 +100,10 @@ struct VoiceClonePrompt {
     TTSReferenceCodes reference_codes;
     std::vector<int> reference_text_tokens;
     std::string reference_text;
+    // Internal content-addressed key for the backend's bounded device cache.
+    // Includes audio bytes, reference transcript, clone mode, and a recipe
+    // version; never derived from a temporary path or mtime.
+    std::string voice_cache_key;
 
     bool is_icl() const {
         if (mode == VoiceCloneMode::Icl) return true;

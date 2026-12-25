@@ -61,7 +61,7 @@ Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented
 |---|---|---|
 | `OPTIONS *` | Public | CORS preflight (`204 No Content`, `Cache-Control: no-store`) |
 | `GET /` & static WebUI assets | Public | Embedded offline **Unified Console WebUI** (Chat with up to 16 vision images & incremental Markdown, Monitor, Media Lab, Config, Logs); `404` when `--no-webui` |
-| `GET /health` | Public | Returns `503` while initializing (`status="initializing"`), `200` when ready (`"degraded"` if partial DP/PD worker loss), `503` if stopped/faulted. Includes `modalities`, multi-GPU topology fields, and `auth_required` |
+| `GET /health` | Public | Returns `503` while initializing (`status="initializing"`), `200` when ready (`"degraded"` if partial DP/PD worker loss), `503` if stopped/faulted. Includes `modalities`, multi-GPU topology fields, and `auth_required`. Legacy LLM `active_requests`/`counters` stay LLM-only; `active_requests_total` adds media work, and `media` reports queued, executing, per-modality counters, active details, and recent TTS/ASR/Align/Vision jobs |
 | `GET /v1/models` | Bearer | OpenAI model list with `backend`, `modality`, `vision`, `reasoning_effort_*` (`503` while initializing) |
 | `POST /v1/chat/completions` | Bearer | JSON or SSE streaming chat completions, function tool calling (cross-turn short `tool_call_id` reuse), reasoning budget, LCP prefix caching, and base64 `image_url`/`image` vision (<= 16 MiB/image, <= 64 MiB body; rejects remote URLs) |
 | `POST /v1/audio/transcriptions` | Bearer | Whisper-compatible ASR (`multipart/form-data` `file` or JSON `audio_base64`; `json`/`verbose_json`/`text`) |
@@ -73,6 +73,13 @@ Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented
 | `GET` / `POST /api/config` | Bearer | Read/persist `aila-server.json`, separating `immediate` hot-update keys from `restart_required` keys (`api_key` redacted as `api_key_configured`) |
 | `POST /api/restart` | Bearer | Optionally persist config JSON, return `202 Accepted`, shut down gracefully, and self-restart with `--config` |
 | `GET /api/logs` | Bearer | Structured ring-buffer logs (`since`, `limit` `1..500`, `level`) |
+
+### TTS reproducibility
+
+`POST /v1/audio/speech` accepts optional `seed` (`0..18446744073709551615`) in addition to `temperature`, `top_p`, `top_k`, `repetition_penalty`, and `max_tokens`.
+All sampling state is request-local: a fixed seed uses the full 64-bit value and does not advance any other request's random stream.
+Repeating a request with the same binary, model files, reference audio bytes, reference text, text, clone mode, sampling parameters, and seed produces identical PCM samples; the guarantee does not cross model/binary/driver versions. Setting `temperature=0` selects deterministic greedy decoding and ignores `seed`.
+For ICL voice cloning, prepared reference codec embeddings are cached on the device with defaults of 4 entries, 16 MiB, and a 300-second idle TTL (`AILA_TTS_VOICE_CACHE*`). The cache is bounded by entry count and actual device bytes; an entry in use is never evicted.
 
 ### Authentication Precedence
 

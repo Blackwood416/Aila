@@ -247,6 +247,7 @@ add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
     "${AILA_REPO_ROOT}/src/server/SystemTelemetry.cpp"
     "${AILA_REPO_ROOT}/src/server/MediaWorkerClient.cpp"
+    "${AILA_REPO_ROOT}/src/server/MediaJobTracker.cpp"
     "${AILA_REPO_ROOT}/src/server/EnvCatalog.cpp"
     "${AILA_REPO_ROOT}/src/utils/ModelSpec.cpp")
 target_link_libraries(AilaServerCore PUBLIC AilaServerChat Drogon::Drogon)
@@ -298,6 +299,12 @@ add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.c
 target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
 add_test(NAME AilaServerV4Tests COMMAND AilaServerV4Tests)
 set_tests_properties(AilaServerV4Tests PROPERTIES LABELS "cpu;server;v4" TIMEOUT 30)
+
+add_executable(AilaMediaJobTrackerTests "${AILA_REPO_ROOT}/tests/server/MediaJobTrackerTests.cpp")
+target_include_directories(AilaMediaJobTrackerTests PRIVATE "${AILA_REPO_ROOT}/src")
+target_link_libraries(AilaMediaJobTrackerTests PRIVATE AilaServerCore)
+add_test(NAME AilaMediaJobTrackerTests COMMAND AilaMediaJobTrackerTests)
+set_tests_properties(AilaMediaJobTrackerTests PROPERTIES LABELS "cpu;server" TIMEOUT 30)
 
 add_library(AilaServerTui STATIC
     "${AILA_REPO_ROOT}/src/server/TuiDashboard.cpp"

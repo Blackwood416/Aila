@@ -22,6 +22,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/MediaWorkerClient.hpp"
+#include "server/MediaJobTracker.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
 #include "server/SystemTelemetry.hpp"
@@ -374,7 +375,7 @@ public:
 
     Service(ServerOptions options, uint32_t maxNewTokensCeiling)
         : options(std::move(options)),
-          pool(this->options.TotalMaxSessions()), mediaPool(4),
+          mediaJobs(), pool(this->options.TotalMaxSessions()), mediaPool(4),
           maxNewTokensCeiling(maxNewTokensCeiling) {
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
@@ -2337,7 +2338,11 @@ public:
                 data["pinned_host_limit_bytes"] = Json::UInt64(usage.pinnedHostLimitBytes);
             }
         }
+        Json::Value mediaReport = mediaJobs.ToJson();
+        const uint64_t mediaActive = mediaReport["active_requests"].asUInt64();
         value["active_requests"] = Json::UInt64(active.size());
+        value["active_requests_total"] = Json::UInt64(active.size() + mediaActive);
+        value["media"] = std::move(mediaReport);
         value["active_requests_detail"] = Json::Value(Json::arrayValue);
         for (const auto& entry : active) {
             Json::Value detail(Json::objectValue);
@@ -2957,6 +2962,8 @@ public:
     bool PostMediaJob(std::function<void()> job) {
         return mediaPool.Post(std::move(job));
     }
+
+    aila::server::MediaJobTracker mediaJobs;
 
 private:
     struct Connection { std::weak_ptr<trantor::TcpConnection> connection; std::weak_ptr<RequestRun> run; uint64_t requests; };
@@ -4815,7 +4822,9 @@ int RunHttpServer(const ServerOptions& options,
             auto parsed = std::make_shared<ParsedAsrHttp>(ParseAsrHttpRequest(request));
             const size_t audioBytesCount = parsed->audioBytes.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Asr, "/v1/audio/transcriptions");
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/transcriptions bytes=" + std::to_string(audioBytesCount) +
@@ -4829,6 +4838,7 @@ int RunHttpServer(const ServerOptions& options,
                         "finished POST /v1/audio/transcriptions status=200 language=" + res.language +
                         " text_bytes=" + std::to_string(res.text.size()) +
                         " duration_ms=" + std::to_string(ms));
+                    service->mediaJobs.MarkCompleted(jobId);
                     if (parsed->responseFormat == "text") {
                         auto resp = drogon::HttpResponse::newHttpResponse();
                         resp->setStatusCode(drogon::k200OK);
@@ -4845,15 +4855,18 @@ int RunHttpServer(const ServerOptions& options,
                     }
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/transcriptions status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "asr_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/transcriptions: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "asr_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4878,7 +4891,9 @@ int RunHttpServer(const ServerOptions& options,
             const size_t audioBytesCount = parsed->audioBytes.size();
             const size_t textLen = parsed->text.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, textLen] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Align, "/v1/audio/alignments");
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, textLen, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/alignments bytes=" + std::to_string(audioBytesCount) +
@@ -4907,18 +4922,22 @@ int RunHttpServer(const ServerOptions& options,
                         arr.append(std::move(item));
                     }
                     out["items"] = std::move(arr);
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(JsonResponse(JsonText(out), 200));
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/alignments status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "align_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/alignments: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "align_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4942,7 +4961,9 @@ int RunHttpServer(const ServerOptions& options,
             auto params = std::make_shared<TtsRequestParams>(ParseTtsHttpRequest(request));
             const size_t textLen = params->text.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, params, sharedReply, textLen] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Tts, "/v1/audio/speech");
+            if (!service->PostMediaJob([service, params, sharedReply, textLen, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/speech chars=" + std::to_string(textLen) +
@@ -4959,18 +4980,22 @@ int RunHttpServer(const ServerOptions& options,
                     resp->setContentTypeString(params->format == "pcm" ? "application/octet-stream" : "audio/wav");
                     resp->addHeader("Cache-Control", "no-store");
                     resp->setBody(std::move(res.audioBytes));
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(resp);
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/speech status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "tts_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/speech: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "tts_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4994,7 +5019,9 @@ int RunHttpServer(const ServerOptions& options,
             auto parsed = std::make_shared<ParsedVisionHttp>(ParseVisionHttpRequest(request));
             const size_t imgBytes = parsed->imageBytes.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, imgBytes] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Vision, "/v1/vision/detections");
+            if (!service->PostMediaJob([service, parsed, sharedReply, imgBytes, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/vision/detections bytes=" + std::to_string(imgBytes) +
@@ -5025,18 +5052,22 @@ int RunHttpServer(const ServerOptions& options,
                         arr.append(std::move(item));
                     }
                     out["detections"] = std::move(arr);
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(JsonResponse(JsonText(out), 200));
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/vision/detections status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "vision_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/vision/detections: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "vision_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
