@@ -1436,48 +1436,40 @@ bool DFlash2DraftModel::Load(Context& ctx,
     };
 
     const bool fracq4_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
-    auto expand_fracq4_params = [&](const HostTensorView& sc_hv, const HostTensorView& off_hv,
-                                    int N, int K,
-                                    std::vector<float>& out_sc, std::vector<float>& out_bi) {
-        const int ng_src = K / cfg.quant_group_size; // K / 256
-        const int ng_dst = K / 64;
-        const int rep = cfg.quant_group_size / 64;   // 4
+    const int fracq4_conv_bits = frac_q4 ? 4 : 0;
+    auto build_fracq4_params = [&](const HostTensorView& sc_hv, const HostTensorView& off_hv,
+                                   int N, int K,
+                                   std::vector<float>& out_sc, std::vector<float>& out_bi) {
+        const int ng = K / cfg.quant_group_size; // native group_size=256 (zero 4x expansion!)
         const uint16_t* sc_ptr = reinterpret_cast<const uint16_t*>(sc_hv.ptr);
         const uint16_t* off_ptr = reinterpret_cast<const uint16_t*>(off_hv.ptr);
-        out_sc.resize(static_cast<size_t>(N) * static_cast<size_t>(ng_dst));
-        out_bi.resize(static_cast<size_t>(N) * static_cast<size_t>(ng_dst));
-        for (int n = 0; n < N; ++n) {
-            const uint16_t* s_row = sc_ptr + static_cast<size_t>(n) * ng_src;
-            const uint16_t* o_row = off_ptr + static_cast<size_t>(n) * ng_src;
-            float* ds_row = out_sc.data() + static_cast<size_t>(n) * ng_dst;
-            float* db_row = out_bi.data() + static_cast<size_t>(n) * ng_dst;
-            for (int g = 0; g < ng_src; ++g) {
-                const float s = fp16_to_f32(s_row[g]);
-                const float b = fp16_to_f32(o_row[g]) * s;
-                for (int r = 0; r < rep; ++r) {
-                    ds_row[g * rep + r] = s;
-                    db_row[g * rep + r] = b;
-                }
-            }
+        const size_t total_g = static_cast<size_t>(N) * static_cast<size_t>(ng);
+        out_sc.resize(total_g);
+        out_bi.resize(total_g);
+        for (size_t i = 0; i < total_g; ++i) {
+            const float s = fp16_to_f32(sc_ptr[i]);
+            out_sc[i] = s;
+            out_bi[i] = fp16_to_f32(off_ptr[i]) * s;
         }
     };
     auto upload_fracq4_params = [&](MlxLinearWeight& out, int N, int K,
                                     const std::vector<float>& sc_f32,
                                     const std::vector<float>& bi_f32) {
+        const int ng = K / cfg.quant_group_size;
         if (fracq4_bf16_scales) {
             std::vector<bf16> s_b(sc_f32.size()), b_b(bi_f32.size());
             for (size_t i = 0; i < sc_f32.size(); ++i) {
                 s_b[i] = bf16(sc_f32[i]);
                 b_b[i] = bf16(bi_f32[i]);
             }
-            out.scales = Tensor::allocate(ctx, {N, K / 64}, aila::DType::bf16);
-            out.biases = Tensor::allocate(ctx, {N, K / 64}, aila::DType::bf16);
+            out.scales = Tensor::allocate(ctx, {N, ng}, aila::DType::bf16);
+            out.biases = Tensor::allocate(ctx, {N, ng}, aila::DType::bf16);
             ctx.memcpy_h2d(out.scales.data(), s_b.data(), s_b.size() * sizeof(bf16));
             ctx.memcpy_h2d(out.biases.data(), b_b.data(), b_b.size() * sizeof(bf16));
             dev_bytes += (s_b.size() + b_b.size()) * sizeof(bf16);
         } else {
-            out.scales = Tensor::allocate(ctx, {N, K / 64}, aila::DType::f32);
-            out.biases = Tensor::allocate(ctx, {N, K / 64}, aila::DType::f32);
+            out.scales = Tensor::allocate(ctx, {N, ng}, aila::DType::f32);
+            out.biases = Tensor::allocate(ctx, {N, ng}, aila::DType::f32);
             ctx.memcpy_h2d(out.scales.data(), sc_f32.data(), sc_f32.size() * sizeof(float));
             ctx.memcpy_h2d(out.biases.data(), bi_f32.data(), bi_f32.size() * sizeof(float));
             dev_bytes += (sc_f32.size() + bi_f32.size()) * sizeof(float);
@@ -1491,13 +1483,13 @@ bool DFlash2DraftModel::Load(Context& ctx,
         out.out_features = N;
         out.in_features = K;
         out.bits = 4;
-        out.group_size = 64;
+        out.group_size = cfg.quant_group_size; // native 256 (saves 114.3 MB VRAM)
         out.packed = Tensor::allocate(ctx, {N, K / 8}, aila::DType::u32);
         // U8 low_nibble_even_col matches little-endian U32 LSB-first 4-bit layout verbatim.
         ctx.memcpy_h2d(out.packed.data(), p_hv.ptr, p_hv.bytes);
         dev_bytes += p_hv.bytes;
         std::vector<float> sc_f32, bi_f32;
-        expand_fracq4_params(s_hv, o_hv, N, K, sc_f32, bi_f32);
+        build_fracq4_params(s_hv, o_hv, N, K, sc_f32, bi_f32);
         upload_fracq4_params(out, N, K, sc_f32, bi_f32);
         return out;
     };
@@ -1513,14 +1505,14 @@ bool DFlash2DraftModel::Load(Context& ctx,
         out.out_features = 2 * inter;
         out.in_features = hidden;
         out.bits = 4;
-        out.group_size = 64;
+        out.group_size = cfg.quant_group_size; // native 256
         out.packed = Tensor::allocate(ctx, {2 * inter, hidden / 8}, aila::DType::u32);
         ctx.memcpy_h2d(out.packed.data(), gp_hv.ptr, gp_hv.bytes);
         ctx.memcpy_h2d(static_cast<uint8_t*>(out.packed.data()) + gp_hv.bytes, up_hv.ptr, up_hv.bytes);
         dev_bytes += gp_hv.bytes + up_hv.bytes;
         std::vector<float> gs_f32, gb_f32, us_f32, ub_f32;
-        expand_fracq4_params(gs_hv, go_hv, inter, hidden, gs_f32, gb_f32);
-        expand_fracq4_params(us_hv, uo_hv, inter, hidden, us_f32, ub_f32);
+        build_fracq4_params(gs_hv, go_hv, inter, hidden, gs_f32, gb_f32);
+        build_fracq4_params(us_hv, uo_hv, inter, hidden, us_f32, ub_f32);
         std::vector<float> s_all(gs_f32.size() + us_f32.size());
         std::vector<float> b_all(gb_f32.size() + ub_f32.size());
         std::copy(gs_f32.begin(), gs_f32.end(), s_all.begin());
@@ -1561,7 +1553,9 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.post_attn_ln_w = upload_tensor(p + "post_attention_layernorm.weight");
 
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
-        if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
+        if (fracq4_conv_bits == 4 && (H % 64 == 0)) {
+            lw.attn_conv.kernel_proj_mlx = upload_mlx(p + "attention_conv.kernel_projection.weight", conv_proj_out, H, fracq4_conv_bits);
+        } else if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
             lw.attn_conv.kernel_proj_mlx = upload_mlx(p + "attention_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
         } else if (q_aux && (H % 64 == 0)) {
             lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
@@ -1571,7 +1565,9 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
 
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
-        if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
+        if (fracq4_conv_bits == 4 && (H % 64 == 0)) {
+            lw.mlp_conv.kernel_proj_mlx = upload_mlx(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H, fracq4_conv_bits);
+        } else if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
             lw.mlp_conv.kernel_proj_mlx = upload_mlx(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
         } else if (q_aux && (H % 64 == 0)) {
             lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
@@ -1641,15 +1637,21 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     const HostTensorView pred_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.predecessor_codebook"));
     const HostTensorView succ_hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.successor_codebook"));
-    pred_codebook_host_ = reinterpret_cast<const bf16*>(pred_hv.ptr);
-    succ_codebook_host_ = reinterpret_cast<const bf16*>(succ_hv.ptr);
+    // Materialize codebooks into resident anonymous RAM so host selector lookups
+    // never incur Windows mmap page faults (197 MB), then release the file mapping.
+    pred_codebook_owned_.resize(pred_hv.bytes / sizeof(bf16));
+    succ_codebook_owned_.resize(succ_hv.bytes / sizeof(bf16));
+    std::memcpy(pred_codebook_owned_.data(), pred_hv.ptr, pred_hv.bytes);
+    std::memcpy(succ_codebook_owned_.data(), succ_hv.ptr, succ_hv.bytes);
+    pred_codebook_host_ = pred_codebook_owned_.data();
+    succ_codebook_host_ = succ_codebook_owned_.data();
     if (codebooks_on_host_) {
         host_bytes += pred_hv.bytes + succ_hv.bytes;
     } else {
         pred_codebook_dev_ = upload_tensor("candidate_selector.predecessor_codebook");
         succ_codebook_dev_ = upload_tensor("candidate_selector.successor_codebook");
     }
-    backing_weights_ = std::move(lazy_weights);
+    backing_weights_ = {};
 
     weight_device_bytes_ = dev_bytes;
     weight_host_bytes_ = host_bytes;
@@ -1926,8 +1928,10 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
                 const auto b_v = aurex::TensorView::make_2d(
                     const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const bool gs_ok = (mlx_w.group_size == 64) ||
+                                   (mlx_w.bits == 4 && mlx_w.group_size == 256);
                 const bool single_pass_gemv = (rows <= 4) || (rows == 7) || (rows == 8);
-                if (single_pass_gemv && (in_dim % 256 == 0) && mlx_w.group_size == 64) {
+                if (single_pass_gemv && (in_dim % 256 == 0) && gs_ok) {
                     const auto x_v = (rows == 1)
                         ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr), in_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
@@ -1936,7 +1940,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                         : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
                     aurex::detail::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
-                } else if (mlx_w.group_size == 64 && (in_dim % 64 == 0)) {
+                } else if (gs_ok && (in_dim % 64 == 0)) {
                     const auto x_v = aurex::TensorView::make_2d(
                         const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(
@@ -2210,13 +2214,15 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
                 const_cast<void*>(lw.gate_up_mlx.scales.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
             const auto b_v = aurex::TensorView::make_2d(
                 const_cast<void*>(lw.gate_up_mlx.biases.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+            const bool gs_ok = (lw.gate_up_mlx.group_size == 64) ||
+                               (lw.gate_up_mlx.bits == 4 && lw.gate_up_mlx.group_size == 256);
             const bool single_pass_row = (B >= 1 && B <= 4) || B == 7 || B == 8;
-            if (single_pass_row && (H % 256 == 0) && lw.gate_up_mlx.group_size == 64) {
+            if (single_pass_row && (H % 256 == 0) && gs_ok) {
                 const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                 aurex::gemv_mlx_affine_gate_up_swiglu_bf16(
                     ctx.aurex(), w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
-            } else if (B >= 5 && B <= 16 && lw.gate_up_mlx.group_size == 64 && (H % 64 == 0) && (I % 64 == 0)) {
+            } else if (B >= 5 && B <= 16 && gs_ok && (H % 64 == 0) && (I % 64 == 0)) {
                 const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                 aurex::gemm_mlx_affine_gate_up_swiglu_bf16(
@@ -2548,8 +2554,10 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const_cast<void*>(mlx_w.scales.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
                 const auto b_v = aurex::TensorView::make_2d(
                     const_cast<void*>(mlx_w.biases.data()), out_dim, in_dim / mlx_w.group_size, sc_dt);
+                const bool gs_ok = (mlx_w.group_size == 64) ||
+                                   (mlx_w.bits == 4 && mlx_w.group_size == 256);
                 const bool single_pass_row = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
-                if (single_pass_row && (in_dim % 256 == 0) && mlx_w.group_size == 64) {
+                if (single_pass_row && (in_dim % 256 == 0) && gs_ok) {
                     const auto x_v = (rows == 1)
                         ? aurex::TensorView::make_1d(in_ptr, in_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
@@ -2558,7 +2566,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
                     aurex::detail::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
-                } else if (rows >= 5 && mlx_w.group_size == 64 && (in_dim % 64 == 0)) {
+                } else if (rows >= 5 && gs_ok && (in_dim % 64 == 0)) {
                     const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
                     aurex::detail::append_gemm_mlx_affine_bf16_l0(
@@ -2733,13 +2741,15 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const_cast<void*>(lw.gate_up_mlx.scales.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
                     const auto b_v = aurex::TensorView::make_2d(
                         const_cast<void*>(lw.gate_up_mlx.biases.data()), 2 * I, H / lw.gate_up_mlx.group_size, sc_dt);
+                    const bool gs_ok = (lw.gate_up_mlx.group_size == 64) ||
+                                       (lw.gate_up_mlx.bits == 4 && lw.gate_up_mlx.group_size == 256);
                     const bool single_pass_row = (B >= 1 && B <= 4) || B == 7 || B == 8;
-                    if (single_pass_row && (H % 256 == 0) && lw.gate_up_mlx.group_size == 64) {
+                    if (single_pass_row && (H % 256 == 0) && gs_ok) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                         aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
-                    } else if (B >= 5 && B <= 16 && lw.gate_up_mlx.group_size == 64 && (H % 64 == 0) && (I % 64 == 0)) {
+                    } else if (B >= 5 && B <= 16 && gs_ok && (H % 64 == 0) && (I % 64 == 0)) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
                         aurex::detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(

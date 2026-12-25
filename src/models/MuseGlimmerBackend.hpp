@@ -9,8 +9,10 @@
 #include "../ops/Ops.hpp"
 #include "engine/Types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <level_zero/ze_api.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,6 +63,8 @@ public:
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         std::vector<LayerKv> layers_;
+        uint64_t session_id_ = 0;
+        uint64_t buffer_gen_ = 1;
         int max_seq_len_ = 0;
         int current_len_ = 0;
         std::size_t cache_bytes_ = 0;
@@ -154,6 +158,7 @@ private:
         Tensor post_attn_ln_w;
         Tensor pre_ffn_ln_w;
         Tensor post_ffn_ln_w;
+        Tensor inv_freq_dev; // [head_dim/2] f32 for RoPE layers, empty for NoPE
 
         // 100% GPU-resident attention projections (all 52 layers)
         MlxAffineLinear qkvg_proj;
@@ -205,6 +210,39 @@ private:
                             bool accumulate_into_proj_out,
                             double& copy_wait_ms, double& slot_wait_ms);
     void DestroyOffloadResources() noexcept;
+    void DestroyL0Plans() noexcept;
+    bool CanUseL0Segmented(int count) const noexcept;
+    struct L0PlanKey {
+        uint64_t session_id = 0;
+        uint64_t buffer_gen = 0;
+        uint64_t scratch_gen = 0;
+        int count = 0;
+        bool need_logits = false;
+        bool decode_verification = false;
+        bool has_capture = false;
+        const void* aux_ptr = nullptr;
+        bool operator==(const L0PlanKey& o) const noexcept {
+            return session_id == o.session_id && buffer_gen == o.buffer_gen &&
+                   scratch_gen == o.scratch_gen && count == o.count &&
+                   need_logits == o.need_logits &&
+                   decode_verification == o.decode_verification &&
+                   has_capture == o.has_capture && aux_ptr == o.aux_ptr;
+        }
+    };
+    struct L0SegmentedPlan {
+        L0PlanKey key{};
+        uint64_t last_use = 0;
+        std::vector<ze_command_list_handle_t> segments; // size == num_split_layers_ + 1
+        std::unique_ptr<aurex::EventPool> events;       // size == num_split_layers_ + 1
+        int num_splits = 0;
+    };
+    L0SegmentedPlan* GetOrBuildL0Plan(Context& ctx, Session& session, int count,
+                                      bool need_logits, bool decode_verification,
+                                      const std::vector<int>* cap_layers, bf16* cap_buf);
+    bool TryForwardL0Segmented(Context& ctx, Session& session,
+                               const int* token_ids_device, int count,
+                               const ForwardOptions& options,
+                               Tensor*& out_logits);
 
     MuseGlimmerTextConfig cfg_{};
     aila::ExecutionPolicy policy_{};
@@ -268,6 +306,16 @@ private:
     int* host_ids_scratch_ = nullptr;
     bf16* host_embed_scratch_ = nullptr;
     int host_embed_cap_ = 0;
+
+    // Native Level Zero segmented command-list engine (LRU 16)
+    uint64_t scratch_gen_ = 1;
+    uint64_t l0_use_clock_ = 0;
+    bool last_forward_was_eager_ = false;
+    bool l0_graph_enabled_ = true;
+    int32_t* d_start_pos_dev_ = nullptr;
+    int32_t* h_start_pos_ = nullptr;
+    std::vector<std::unique_ptr<L0SegmentedPlan>> l0_plans_;
+    std::vector<ops::cpu::Mlx4CpuChunkDesc> cpu_descs_tmp_;
 
     std::shared_ptr<SessionOwner> session_owner_;
     std::unique_ptr<Session> default_session_;

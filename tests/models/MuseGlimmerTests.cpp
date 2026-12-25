@@ -521,7 +521,7 @@ void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
         cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 0.0;
     };
 
-    for (int rows : {1, 4, 16}) {
+    for (int rows : {1, 4, 6, 8, 12, 16}) {
         std::vector<bf16> hx(static_cast<size_t>(rows) * H);
         for (auto& v : hx) v = bf16(dist(rng) * 3.0f);
 
@@ -608,7 +608,7 @@ void test_mlx4_cpu_mlp_and_split(Context& ctx, bool run_bench) {
         if (n_threads > ops::cpu::PhysicalCoreCount()) continue;
         ops::cpu::CpuTilePool bp(n_threads, 3);
         ops::cpu::Mlx4CpuMlpScratch bscratch;
-        for (int rows : {1, 16}) {
+        for (int rows : {1, 4, 6, 8, 12, 16}) {
             std::vector<bf16> bx(static_cast<size_t>(rows) * H);
             for (auto& v : bx) v = bf16(xdist(brng));
             std::vector<bf16> by(static_cast<size_t>(rows) * H);

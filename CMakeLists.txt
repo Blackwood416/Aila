@@ -309,6 +309,7 @@ set(CORE_OPS_SOURCES
     src/ops/QsaIndexerOps.cpp
     src/ops/QsaKvStreamOps.cpp
     src/ops/MuseGlimmerOps.cpp
+    src/ops/MuseGlimmerL0Ops.cpp
     src/ops/MistralLarge5Ops.cpp
     src/ops/MistralLarge5CpuExpertOps.cpp
     src/ops/MlxAffineCpuOps.cpp

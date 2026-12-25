@@ -1,6 +1,7 @@
 #include "MuseGlimmerBackend.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../memory/LargePages.hpp"
+#include "../ops/MuseGlimmerL0Ops.hpp"
 #include "../ops/MuseGlimmerOps.hpp"
 #include "../profile/Profiling.hpp"
 #include "../utils/DxgiMemory.hpp"
@@ -8,6 +9,7 @@
 
 #include <aurex/aurex.hpp>
 #include <aurex/ops_mlx_quant.hpp>
+#include <aurex/ops_norm_tensor.hpp>
 
 #include <algorithm>
 #include <array>
@@ -20,7 +22,17 @@
 namespace {
 
 constexpr int kMlpGroupSize = 64;
-constexpr int kMaxChunkNeurons = 4096;
+constexpr int kMlpSplitAlign = 256;
+constexpr int kMaxChunkNeurons = 2048;
+constexpr size_t kMaxL0Plans = 16;
+
+std::atomic<uint64_t> g_next_mg_session_id{1};
+
+inline void mg_ze_check(ze_result_t r, const char* what) {
+    if (r != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error(std::string("MuseGlimmerBackend L0: ") + what + " failed");
+    }
+}
 
 inline size_t align_up(size_t v, size_t a) noexcept {
     return (v + a - 1) & ~(a - 1);
@@ -102,7 +114,10 @@ MuseGlimmerBackend::Session::Session(Context& ctx,
                                      const MuseGlimmerTextConfig& cfg,
                                      int max_seq_len,
                                      std::shared_ptr<const SessionOwner> owner)
-    : context_(&ctx), owner_(std::move(owner)), max_seq_len_(max_seq_len) {
+    : context_(&ctx),
+      owner_(std::move(owner)),
+      session_id_(g_next_mg_session_id.fetch_add(1, std::memory_order_relaxed)),
+      max_seq_len_(max_seq_len) {
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lkv = layers_[static_cast<size_t>(l)];
@@ -135,6 +150,24 @@ MuseGlimmerBackend::~MuseGlimmerBackend() {
     }
 }
 
+void MuseGlimmerBackend::DestroyL0Plans() noexcept {
+    if (offload_ctx_) {
+        try { offload_ctx_->aurex().sync_all(); } catch (...) {}
+        try { offload_ctx_->synchronize(); } catch (...) {}
+    }
+    for (auto& plan : l0_plans_) {
+        if (!plan) continue;
+        for (ze_command_list_handle_t cl : plan->segments) {
+            if (cl) {
+                (void)zeCommandListDestroy(cl);
+            }
+        }
+        plan->segments.clear();
+        plan->events.reset();
+    }
+    l0_plans_.clear();
+}
+
 void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
     for (int i = 0; i < 2; ++i) {
         if (cpu_out_h2d_pending_[i]) {
@@ -142,6 +175,7 @@ void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
             cpu_out_h2d_pending_[i] = false;
         }
     }
+    DestroyL0Plans();
     if (offload_ctx_) {
         try { offload_ctx_->aurex().sync_all(); } catch (...) {}
         try { offload_ctx_->synchronize(); } catch (...) {}
@@ -149,6 +183,14 @@ void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
     cpu_pool_.reset();
     copy_events_.reset();
     if (offload_ctx_) {
+        if (d_start_pos_dev_) {
+            sycl::free(d_start_pos_dev_, offload_ctx_->queue());
+            d_start_pos_dev_ = nullptr;
+        }
+        if (h_start_pos_) {
+            sycl::free(h_start_pos_, offload_ctx_->queue());
+            h_start_pos_ = nullptr;
+        }
         for (uint8_t* p : chunk_staging_dev_) {
             if (p) sycl::free(p, offload_ctx_->queue());
         }
@@ -334,11 +376,13 @@ bool MuseGlimmerBackend::load(Context& ctx,
     const std::string df2_env = aila::env::read_string("AILA_DFLASH2_MODEL", "");
     const bool has_df2 = !df2_env.empty();
     const bool df2_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
+    // DFlash2 frac_q4 quantizes conv_proj as 4-bit MLX (g64) by default (~1320 MB VRAM total).
     const size_t df2_reserve_bytes = has_df2
-        ? (static_cast<size_t>(df2_bf16_scales ? 1625 : 1780) << 20)
+        ? (static_cast<size_t>(df2_bf16_scales ? 1363 : 1403) << 20)
         : 0;
     const size_t scratch_reserve_bytes = static_cast<size_t>(260) << 20;
     const int req_split_layers = aila::env::read_int("AILA_MG_CPU_SPLIT_LAYERS", -1);
+    l0_graph_enabled_ = aila::env::read_flag("AILA_MG_L0_GRAPH", true);
     const int req_chunk_slots = aila::env::read_int("AILA_MG_STAGING_SLOTS", 1);
     const int want_chunk_slots = std::clamp(req_chunk_slots, 1, 2);
     const int max_chunk_n = std::min(kMaxChunkNeurons, I);
@@ -379,23 +423,21 @@ bool MuseGlimmerBackend::load(Context& ctx,
                 ? (full_stack_bytes - effective_budget) : 0;
             const int64_t max_total_n = static_cast<int64_t>(L) * I;
             total_host_neurons = static_cast<int64_t>(
-                align_up(static_cast<size_t>((deficit_bytes + b_per_neuron - 1) / b_per_neuron), kMlpGroupSize));
+                align_up(static_cast<size_t>((deficit_bytes + b_per_neuron - 1) / b_per_neuron), kMlpSplitAlign));
             total_host_neurons = std::min(total_host_neurons, max_total_n);
         }
     }
 
-    // Assign host_inter per layer (uniformly interleaved across the 52-layer stack).
+    // Assign host_inter per layer (uniformly interleaved, 256-aligned for Aurex fast paths).
     std::vector<int> layer_host_inter(static_cast<size_t>(L), 0);
     std::vector<int> host_layer_indices;
     if (total_host_neurons > 0) {
-        const int64_t total_groups = total_host_neurons / kMlpGroupSize;
-        const int64_t i_groups = I / kMlpGroupSize;
+        const int64_t total_groups = total_host_neurons / kMlpSplitAlign;
+        const int64_t i_groups = I / kMlpSplitAlign;
         const int min_layers = static_cast<int>((total_groups + i_groups - 1) / i_groups);
-        // DFlash2 verify stays pure-CPU AVX2 with minimum split layers (highest throughput,
-        // zero Copy Engine contention); AILA_MG_CPU_SPLIT_LAYERS remains as an opt-in override.
         const int split_target = (req_split_layers > 0)
             ? std::clamp(req_split_layers, min_layers, L)
-            : min_layers;
+            : ((has_df2 && l0_graph_enabled_) ? L : min_layers);
         host_layer_indices.reserve(static_cast<size_t>(split_target));
         int prev = -1;
         for (int k = 0; k < split_target; ++k) {
@@ -411,7 +453,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
             const int left = split_target - k;
             const int64_t take = std::min(i_groups, (rem_groups + left - 1) / left);
             layer_host_inter[static_cast<size_t>(host_layer_indices[static_cast<size_t>(k)])] =
-                static_cast<int>(take * kMlpGroupSize);
+                static_cast<int>(take * kMlpSplitAlign);
             rem_groups -= take;
         }
     }
@@ -492,6 +534,18 @@ bool MuseGlimmerBackend::load(Context& ctx,
         lw.post_attn_ln_w = upload_norm(p + "post_attention_layernorm.weight");
         lw.pre_ffn_ln_w = upload_norm(p + "pre_feedforward_layernorm.weight");
         lw.post_ffn_ln_w = upload_norm(p + "post_feedforward_layernorm.weight");
+        if (lw.rope_theta > 0.0f) {
+            const int half_d = cfg_.head_dim / 2;
+            std::vector<float> inv_freq(static_cast<size_t>(half_d));
+            const double d_theta = static_cast<double>(lw.rope_theta);
+            for (int d = 0; d < half_d; ++d) {
+                inv_freq[static_cast<size_t>(d)] = static_cast<float>(
+                    std::pow(d_theta, -2.0 * static_cast<double>(d) / static_cast<double>(cfg_.head_dim)));
+            }
+            lw.inv_freq_dev = Tensor::allocate(ctx, {half_d}, aila::DType::f32);
+            ctx.memcpy_h2d(lw.inv_freq_dev.data(), inv_freq.data(), inv_freq.size() * sizeof(float));
+            gpu_weight_bytes_ += inv_freq.size() * sizeof(float);
+        }
 
         auto erase_mlx = [&](const std::string& base) {
             weights.erase(base + ".weight");
@@ -726,8 +780,12 @@ bool MuseGlimmerBackend::load(Context& ctx,
         const int req_threads = aila::env::read_int("AILA_MG_CPU_THREADS", default_threads);
         cpu_threads_active_ = std::clamp(req_threads, 1, std::max(1, ops::cpu::PhysicalCoreCount()));
         cpu_exact_f32_ = aila::env::read_flag("AILA_MG_CPU_EXACT_F32", false);
+        int max_layer_host_inter = 0;
+        for (const auto& lw : layers_) {
+            max_layer_host_inter = std::max(max_layer_host_inter, lw.host_inter);
+        }
         cpu_pool_ = std::make_unique<ops::cpu::CpuTilePool>(cpu_threads_active_, 3);
-        cpu_scratch_.Ensure(16, H, max_chunk_inter_);
+        cpu_scratch_.Ensure(16, H, std::max(max_chunk_inter_, max_layer_host_inter));
 
         cpu_x_h_ = sycl::malloc_host<bf16>(static_cast<size_t>(16) * H, ctx.queue());
         cpu_out_h_[0] = sycl::malloc_host<bf16>(static_cast<size_t>(16) * H, ctx.queue());
@@ -741,6 +799,16 @@ bool MuseGlimmerBackend::load(Context& ctx,
 
     // All required tensors are now in GPU memory or independent host buffers.
     weights.release_unused_shards({});
+
+    d_start_pos_dev_ = sycl::malloc_device<int32_t>(1, ctx.queue());
+    h_start_pos_ = sycl::malloc_host<int32_t>(1, ctx.queue());
+    if (!d_start_pos_dev_ || !h_start_pos_) {
+        DestroyOffloadResources();
+        return fail("MuseGlimmerBackend: failed to allocate L0 start_pos control scalars");
+    }
+    *h_start_pos_ = 0;
+    last_forward_was_eager_ = false;
+    scratch_gen_ = 1;
 
     default_session_ = CreateSession(ctx);
     ctx.synchronize();
@@ -788,8 +856,11 @@ void MuseGlimmerBackend::Reset(Session& session) {
             cpu_out_h2d_pending_[i] = false;
         }
     }
-    if (offload_ctx_) offload_ctx_->aurex().sync_all();
+    if (offload_ctx_) {
+        offload_ctx_->aurex().sync_all();
+    }
     if (session.context_) session.context_->synchronize();
+    last_forward_was_eager_ = false;
     session.current_len_ = 0;
 }
 
@@ -811,6 +882,7 @@ int MuseGlimmerBackend::Truncate(Session& session, int new_length) {
 
 void MuseGlimmerBackend::EnsureRuntimeBuffers(Context& ctx, int count) {
     if (count > buf_cap_) {
+        ++scratch_gen_;
         buf_cap_ = std::max(count, std::max(buf_cap_ * 2, 16));
         const int64_t H = cfg_.hidden_size;
         const int64_t I = cfg_.intermediate_size;
@@ -845,12 +917,14 @@ void MuseGlimmerBackend::EnsureUnfusedMlpBuffers(Context& ctx, int count) {
 
 void MuseGlimmerBackend::EnsurePartialMlpOutBuffer(Context& ctx, int count) {
     if (count <= partial_out_cap_) return;
+    ++scratch_gen_;
     partial_out_cap_ = std::max(count, std::max(partial_out_cap_ * 2, 16));
     partial_mlp_out_ = Tensor::allocate(ctx, {partial_out_cap_, cfg_.hidden_size}, aila::DType::bf16);
 }
 
 void MuseGlimmerBackend::EnsureEmbedHostScratch(Context& ctx, int count) {
     if (count <= host_embed_cap_) return;
+    ++scratch_gen_;
     ctx.synchronize();
     if (host_ids_scratch_) sycl::free(host_ids_scratch_, ctx.queue());
     if (host_embed_scratch_) sycl::free(host_embed_scratch_, ctx.queue());
@@ -1101,6 +1175,472 @@ Tensor& MuseGlimmerBackend::forward(Context& ctx, const int* token_ids_device, i
     return Forward(ctx, DefaultSession(ctx), token_ids_device, seq_len, options);
 }
 
+bool MuseGlimmerBackend::CanUseL0Segmented(int count) const noexcept {
+    if (!l0_graph_enabled_ || count < 1 || count > 16 || cfg_.head_dim != 128) return false;
+    if ((cfg_.hidden_size % 256) != 0 || (cfg_.hidden_size & 7) != 0) return false;
+    if (!d_start_pos_dev_ || !h_start_pos_) return false;
+    for (const auto& lw : layers_) {
+        if (lw.gpu_inter > 0 && (lw.gpu_inter % 256) != 0) return false;
+        if (lw.host_inter > 0 && (!cpu_x_h_ || !cpu_out_h_[0] || !cpu_out_h_[1] || !cpu_pool_)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
+    Context& ctx,
+    Session& session,
+    int count,
+    bool need_logits,
+    bool decode_verification,
+    const std::vector<int>* cap_layers,
+    bf16* cap_buf) {
+    const bool has_capture = (cap_layers != nullptr && !cap_layers->empty() && cap_buf != nullptr);
+    L0PlanKey key{};
+    key.session_id = session.session_id_;
+    key.buffer_gen = session.buffer_gen_;
+    key.scratch_gen = scratch_gen_;
+    key.count = count;
+    key.need_logits = need_logits;
+    key.decode_verification = decode_verification;
+    key.has_capture = has_capture;
+    key.aux_ptr = has_capture ? static_cast<const void*>(cap_buf) : nullptr;
+
+    for (auto& p : l0_plans_) {
+        if (p && p->key == key) {
+            p->last_use = ++l0_use_clock_;
+            return p.get();
+        }
+    }
+
+    // Evict LRU plan if cache is full (sync first so no live CL is destroyed).
+    if (l0_plans_.size() >= kMaxL0Plans) {
+        size_t victim = 0;
+        for (size_t i = 1; i < l0_plans_.size(); ++i) {
+            if (l0_plans_[i]->last_use < l0_plans_[victim]->last_use) victim = i;
+        }
+        ctx.aurex().sync_all();
+        auto& vp = l0_plans_[victim];
+        for (ze_command_list_handle_t cl : vp->segments) {
+            if (cl) (void)zeCommandListDestroy(cl);
+        }
+        vp->segments.clear();
+        vp->events.reset();
+        l0_plans_.erase(l0_plans_.begin() + static_cast<std::ptrdiff_t>(victim));
+    }
+
+    int num_splits = 0;
+    for (const auto& lw : layers_) {
+        if (lw.host_inter > 0) ++num_splits;
+    }
+
+    auto plan = std::make_unique<L0SegmentedPlan>();
+    plan->key = key;
+    plan->last_use = ++l0_use_clock_;
+    plan->num_splits = num_splits;
+
+    struct PlanCleanupGuard {
+        L0SegmentedPlan* p = nullptr;
+        bool committed = false;
+        ~PlanCleanupGuard() {
+            if (!committed && p) {
+                for (ze_command_list_handle_t cl : p->segments) {
+                    if (cl) (void)zeCommandListDestroy(cl);
+                }
+                p->segments.clear();
+                p->events.reset();
+            }
+        }
+    } guard{plan.get(), false};
+
+    auto& actx = ctx.aurex();
+    plan->events = std::make_unique<aurex::EventPool>(
+        actx, static_cast<uint32_t>(num_splits + 1),
+        /*host_visible=*/true, /*kernel_timestamp=*/false);
+    plan->segments.resize(static_cast<size_t>(num_splits + 1), nullptr);
+
+    ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+    for (int s = 0; s <= num_splits; ++s) {
+        mg_ze_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld,
+                                        &plan->segments[static_cast<size_t>(s)]),
+                    "zeCommandListCreate");
+    }
+
+    const int H = cfg_.hidden_size;
+    const int L = cfg_.num_hidden_layers;
+    const size_t act_bytes = static_cast<size_t>(count) * static_cast<size_t>(H) * sizeof(bf16);
+
+    auto make_2d = [](const void* ptr, int r, int c, aurex::DType dt) {
+        return aurex::TensorView::make_2d(const_cast<void*>(ptr), r, c, dt);
+    };
+    auto make_1d = [](const void* ptr, int n, aurex::DType dt) {
+        return aurex::TensorView::make_1d(const_cast<void*>(ptr), n, dt);
+    };
+    auto barrier = [](ze_command_list_handle_t cl) {
+        mg_ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "zeCommandListAppendBarrier");
+    };
+    auto append_mlx_linear = [&](ze_command_list_handle_t cl,
+                                 const MlxAffineLinear& m,
+                                 const bf16* in_ptr, bf16* out_ptr, int rows) {
+        const int out_dim = m.out_features();
+        const int in_dim = m.in_features();
+        const int bits = m.bits();
+        const int gs = m.group_size();
+        const aurex::DType sc_dt = (m.scales_tensor()->dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(in_dim) * bits) / 32);
+        const auto w_v = make_2d(m.packed_weight_tensor()->data(), out_dim, packed_cols, aurex::DType::U32);
+        const auto s_v = make_2d(m.scales_tensor()->data(), out_dim, in_dim / gs, sc_dt);
+        const auto b_v = make_2d(m.biases_tensor()->data(), out_dim, in_dim / gs, sc_dt);
+        const bool gs_ok = (gs == 64) || (bits == 4 && gs == 256);
+        const bool single_pass_row = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
+        if (single_pass_row && (in_dim % 256 == 0) && gs_ok) {
+            const auto x_v = (rows == 1) ? make_1d(in_ptr, in_dim, aurex::DType::BF16)
+                                         : make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+            const auto y_v = (rows == 1) ? make_1d(out_ptr, out_dim, aurex::DType::BF16)
+                                         : make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+            aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+        } else if (rows >= 5 && gs_ok && (in_dim % 64 == 0)) {
+            const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+            const auto y_v = make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+            aurex::detail::append_gemm_mlx_affine_bf16_l0(actx, cl, x_v, w_v, s_v, b_v, y_v, bits, gs);
+        } else {
+            for (int off = 0; off < rows; off += 4) {
+                const int ch = std::min(4, rows - off);
+                const auto x_v = (ch == 1)
+                    ? make_1d(in_ptr + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                    : make_2d(in_ptr + static_cast<size_t>(off) * in_dim, ch, in_dim, aurex::DType::BF16);
+                const auto y_v = (ch == 1)
+                    ? make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                    : make_2d(out_ptr + static_cast<size_t>(off) * out_dim, ch, out_dim, aurex::DType::BF16);
+                aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+            }
+        }
+    };
+    auto append_mlx_gu_swiglu = [&](ze_command_list_handle_t cl,
+                                    const MlxAffineLinear& m,
+                                    const bf16* in_ptr, bf16* out_ptr, int ff_dim, int rows) {
+        const int in_dim = m.in_features();
+        const int bits = m.bits();
+        const int gs = m.group_size();
+        const aurex::DType sc_dt = (m.scales_tensor()->dtype() == aila::DType::bf16)
+            ? aurex::DType::BF16 : aurex::DType::F32;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(in_dim) * bits) / 32);
+        const auto w_v = make_2d(m.packed_weight_tensor()->data(), 2 * ff_dim, packed_cols, aurex::DType::U32);
+        const auto s_v = make_2d(m.scales_tensor()->data(), 2 * ff_dim, in_dim / gs, sc_dt);
+        const auto b_v = make_2d(m.biases_tensor()->data(), 2 * ff_dim, in_dim / gs, sc_dt);
+        const bool gs_ok = (gs == 64) || (bits == 4 && gs == 256);
+        const bool single_pass_row = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
+        if (single_pass_row && (in_dim % 256 == 0) && gs_ok) {
+            const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+            const auto y_v = make_2d(out_ptr, rows, ff_dim, aurex::DType::BF16);
+            aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+        } else if (rows >= 5 && rows <= 16 && gs_ok && (in_dim % 64 == 0) && (ff_dim % 64 == 0)) {
+            const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+            const auto y_v = make_2d(out_ptr, rows, ff_dim, aurex::DType::BF16);
+            aurex::detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
+                actx, cl, x_v, w_v, s_v, b_v, y_v, bits, gs);
+        } else {
+            for (int off = 0; off < rows; off += 4) {
+                const int ch = std::min(4, rows - off);
+                const auto x_v = make_2d(in_ptr + static_cast<size_t>(off) * in_dim, ch, in_dim, aurex::DType::BF16);
+                const auto y_v = make_2d(out_ptr + static_cast<size_t>(off) * ff_dim, ch, ff_dim, aurex::DType::BF16);
+                aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                    actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+            }
+        }
+    };
+
+    const auto hidden_v = make_2d(hidden_.data(), count, H, aurex::DType::BF16);
+    const auto normed_v = make_2d(normed_.data(), count, H, aurex::DType::BF16);
+    const auto proj_v = make_2d(proj_out_.data(), count, H, aurex::DType::BF16);
+    const auto partial_v = make_2d(partial_mlp_out_.valid() ? partial_mlp_out_.data() : proj_out_.data(),
+                                   count, H, aurex::DType::BF16);
+    const auto final_w_v = make_1d(final_norm_w_.data(), H, aurex::DType::BF16);
+
+    int seg_idx = 0;
+    int split_k = 0;
+    ze_command_list_handle_t cur_cl = plan->segments[0];
+
+    // Segment 0 prologue: copy start_pos (4B) + raw host embeddings -> unweighted embed RMSNorm
+    mg_ze_check(zeCommandListAppendMemoryCopy(cur_cl, d_start_pos_dev_, h_start_pos_, sizeof(int32_t),
+                                              nullptr, 0, nullptr), "copy start_pos");
+    mg_ze_check(zeCommandListAppendMemoryCopy(cur_cl, hidden_.data(), host_embed_scratch_, act_bytes,
+                                              nullptr, 0, nullptr), "copy embeds");
+    barrier(cur_cl);
+    aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+        actx, cur_cl, hidden_v, nullptr, hidden_v, cfg_.rms_norm_eps, /*unit_offset=*/false);
+    barrier(cur_cl);
+
+    size_t next_cap_idx = 0;
+    if (has_capture && next_cap_idx < cap_layers->size() && (*cap_layers)[next_cap_idx] == 0) {
+        ops::append_muse_glimmer_tap_capture_l0(
+            actx, cur_cl, hidden_.data_as<bf16>(), cap_buf,
+            count, H, static_cast<int>(cap_layers->size()), static_cast<int>(next_cap_idx));
+        barrier(cur_cl);
+        ++next_cap_idx;
+    }
+    const auto ln0_w_v = make_1d(layers_[0].input_ln_w.data(), H, aurex::DType::BF16);
+    aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+        actx, cur_cl, hidden_v, &ln0_w_v, normed_v, cfg_.rms_norm_eps, /*unit_offset=*/true);
+    barrier(cur_cl);
+
+    const bool fuse_final_norm = need_logits && (decode_verification || count == 1);
+
+    auto append_post_ffn_3in1 = [&](ze_command_list_handle_t cl, int l, const LayerWeights& lw) {
+        const auto post_ffn_w_v = make_1d(lw.post_ffn_ln_w.data(), H, aurex::DType::BF16);
+        if (l + 1 < L) {
+            const auto next_in_w_v = make_1d(layers_[static_cast<size_t>(l + 1)].input_ln_w.data(),
+                                             H, aurex::DType::BF16);
+            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+                actx, cl, proj_v, &post_ffn_w_v, hidden_v, &next_in_w_v, &normed_v,
+                cfg_.post_norm_eps, cfg_.rms_norm_eps, true, true);
+            barrier(cl);
+        } else if (fuse_final_norm) {
+            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+                actx, cl, proj_v, &post_ffn_w_v, hidden_v, &final_w_v, &normed_v,
+                cfg_.post_norm_eps, cfg_.rms_norm_eps, true, false);
+            barrier(cl);
+        } else {
+            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+                actx, cl, proj_v, &post_ffn_w_v, hidden_v, nullptr, nullptr,
+                cfg_.post_norm_eps, cfg_.rms_norm_eps, true, false);
+            barrier(cl);
+            if (need_logits) {
+                // !decode_verification && count > 1: norm only the last row into normed_[0].
+                const auto last_h_v = make_2d(
+                    hidden_.data_as<bf16>() + static_cast<size_t>(count - 1) * H,
+                    1, H, aurex::DType::BF16);
+                const auto normed1_v = make_2d(normed_.data_as<bf16>(), 1, H, aurex::DType::BF16);
+                aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+                    actx, cl, last_h_v, &final_w_v, normed1_v, cfg_.rms_norm_eps, /*unit_offset=*/false);
+                barrier(cl);
+            }
+        }
+    };
+
+    for (int l = 0; l < L; ++l) {
+        if (l > 0 && has_capture && next_cap_idx < cap_layers->size() &&
+            (*cap_layers)[next_cap_idx] == l) {
+            ops::append_muse_glimmer_tap_capture_l0(
+                actx, cur_cl, hidden_.data_as<bf16>(), cap_buf,
+                count, H, static_cast<int>(cap_layers->size()), static_cast<int>(next_cap_idx));
+            barrier(cur_cl);
+            ++next_cap_idx;
+        }
+
+        const auto& lw = layers_[static_cast<size_t>(l)];
+        auto& lkv = session.layers_[static_cast<size_t>(l)];
+
+        // Attention block (100% GPU)
+        append_mlx_linear(cur_cl, lw.qkvg_proj, normed_.data_as<bf16>(), qkvg_.data_as<bf16>(), count);
+        barrier(cur_cl);
+        ops::append_muse_glimmer_qk_norm_rope_kv_write_ctrl_l0(
+            actx, cur_cl,
+            qkvg_.data_as<bf16>(), q_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(),
+            lkv.k.data_as<bf16>(), lkv.v.data_as<bf16>(),
+            lw.inv_freq_dev.valid() ? lw.inv_freq_dev.data_as<float>() : nullptr,
+            d_start_pos_dev_, count, lkv.kv_cap,
+            cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+            cfg_.rms_norm_eps, cfg_.qk_scale_factor, lkv.is_sliding ? 1 : 0);
+        barrier(cur_cl);
+        ops::append_muse_glimmer_attention_ctrl_l0(
+            actx, cur_cl,
+            q_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(),
+            lkv.k.data_as<bf16>(), lkv.v.data_as<bf16>(), attn_out_.data_as<bf16>(),
+            d_start_pos_dev_, count, lkv.kv_cap,
+            cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+            lkv.is_sliding ? cfg_.sliding_window : 0);
+        barrier(cur_cl);
+        append_mlx_linear(cur_cl, lw.o_proj, attn_out_.data_as<bf16>(), proj_out_.data_as<bf16>(), count);
+        barrier(cur_cl);
+        const auto post_attn_w_v = make_1d(lw.post_attn_ln_w.data(), H, aurex::DType::BF16);
+        const auto pre_ffn_w_v = make_1d(lw.pre_ffn_ln_w.data(), H, aurex::DType::BF16);
+        aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+            actx, cur_cl, proj_v, &post_attn_w_v, hidden_v, &pre_ffn_w_v, &normed_v,
+            cfg_.post_norm_eps, cfg_.rms_norm_eps, true, true);
+        barrier(cur_cl);
+
+        if (lw.host_inter == 0) {
+            append_mlx_gu_swiglu(cur_cl, lw.gate_up_proj, normed_.data_as<bf16>(),
+                                 mlp_act_.data_as<bf16>(), lw.gpu_inter, count);
+            barrier(cur_cl);
+            append_mlx_linear(cur_cl, lw.down_proj, mlp_act_.data_as<bf16>(),
+                              proj_out_.data_as<bf16>(), count);
+            barrier(cur_cl);
+            append_post_ffn_3in1(cur_cl, l, lw);
+        } else {
+            // Split/Host layer: emit D2H copy signaling events[split_k], then run GPU MLP slice
+            // WITHOUT waiting for D2H so CPU and GPU execute concurrently!
+            mg_ze_check(zeCommandListAppendMemoryCopy(
+                            cur_cl, cpu_x_h_, normed_.data(), act_bytes,
+                            plan->events->event(static_cast<uint32_t>(split_k)), 0, nullptr),
+                        "split D2H copy");
+            if (lw.gpu_inter > 0) {
+                append_mlx_gu_swiglu(cur_cl, lw.gate_up_proj, normed_.data_as<bf16>(),
+                                     mlp_act_.data_as<bf16>(), lw.gpu_inter, count);
+                barrier(cur_cl);
+                append_mlx_linear(cur_cl, lw.down_proj, mlp_act_.data_as<bf16>(),
+                                  proj_out_.data_as<bf16>(), count);
+                barrier(cur_cl);
+            }
+            mg_ze_check(zeCommandListClose(cur_cl), "zeCommandListClose(split)");
+
+            // Advance to next segment: wait-implicit H2D of CPU partial output + add + 3-in-1.
+            ++seg_idx;
+            cur_cl = plan->segments[static_cast<size_t>(seg_idx)];
+            const int buf_idx = split_k & 1;
+            if (lw.gpu_inter == 0) {
+                mg_ze_check(zeCommandListAppendMemoryCopy(
+                                cur_cl, proj_out_.data(), cpu_out_h_[buf_idx], act_bytes,
+                                nullptr, 0, nullptr),
+                            "split H2D copy(full host)");
+                barrier(cur_cl);
+            } else {
+                mg_ze_check(zeCommandListAppendMemoryCopy(
+                                cur_cl, partial_mlp_out_.data(), cpu_out_h_[buf_idx], act_bytes,
+                                nullptr, 0, nullptr),
+                            "split H2D copy(partial)");
+                barrier(cur_cl);
+                aurex::detail::append_residual_add_bf16_l0(
+                    actx, cur_cl, proj_v, partial_v, proj_v);
+                barrier(cur_cl);
+            }
+            append_post_ffn_3in1(cur_cl, l, lw);
+            ++split_k;
+        }
+    }
+
+    if (need_logits) {
+        const int logit_rows = decode_verification ? count : 1;
+        bf16* dst_logits = (logit_rows == 1) ? logits_single_.data_as<bf16>() : logits_.data_as<bf16>();
+        append_mlx_linear(cur_cl, lm_head_mlx_, normed_.data_as<bf16>(), dst_logits, logit_rows);
+        barrier(cur_cl);
+        ops::append_muse_glimmer_scale_softcap_bf16_l0(
+            actx, cur_cl, dst_logits,
+            cfg_.output_multiplier, cfg_.final_logit_softcapping, logit_rows * cfg_.vocab_size);
+        barrier(cur_cl);
+    }
+
+    mg_ze_check(zeCommandListAppendSignalEvent(
+                    cur_cl, plan->events->event(static_cast<uint32_t>(num_splits))),
+                "signal final");
+    mg_ze_check(zeCommandListClose(cur_cl), "zeCommandListClose(final)");
+
+    guard.committed = true;
+    auto* raw = plan.get();
+    l0_plans_.push_back(std::move(plan));
+    return raw;
+}
+
+bool MuseGlimmerBackend::TryForwardL0Segmented(Context& ctx,
+                                               Session& session,
+                                               const int* token_ids_device,
+                                               int count,
+                                               const ForwardOptions& options,
+                                               Tensor*& out_logits) {
+    if (!CanUseL0Segmented(count)) return false;
+
+    static const bool s_mg_prof = aila::env::read_flag("AILA_MG_PROFILE", false);
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tf0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+
+    EnsureRuntimeBuffers(ctx, count);
+    EnsureEmbedHostScratch(ctx, count);
+    const int logit_rows = options.decode_verification ? count : 1;
+    if (options.need_logits && logit_rows > 1 && (!logits_.valid() || logits_.shape(0) < logit_rows)) {
+        ++scratch_gen_;
+        logits_ = Tensor::allocate(ctx, {std::max(logit_rows, 16), cfg_.vocab_size}, aila::DType::bf16);
+    }
+
+    const std::vector<int>* cap_layers = dflash2_capture_.capture_layer_indices;
+    bf16* cap_buf = dflash2_capture_.aux_hidden_concat_dev;
+    const bool active_cap = (cap_layers && !cap_layers->empty() && cap_buf && count <= dflash2_capture_.aux_max_rows);
+
+    L0SegmentedPlan* plan = GetOrBuildL0Plan(
+        ctx, session, count, options.need_logits, options.decode_verification,
+        active_cap ? cap_layers : nullptr, active_cap ? cap_buf : nullptr);
+    if (!plan) return false;
+
+    if (last_forward_was_eager_) {
+        ctx.synchronize();
+        last_forward_was_eager_ = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (cpu_out_h2d_pending_[i]) {
+            cpu_out_h2d_ev_[i].wait();
+            cpu_out_h2d_pending_[i] = false;
+        }
+    }
+
+    const int32_t* ids = options.host_token_ids;
+    if (!ids) {
+        ctx.memcpy_d2h(host_ids_scratch_, token_ids_device, static_cast<size_t>(count) * sizeof(int));
+        ids = host_ids_scratch_;
+    }
+    LookupRawEmbeddingsHost(ids, count, host_embed_scratch_);
+    *h_start_pos_ = session.current_len_;
+    const auto t_embed_end = s_mg_prof ? Clock::now() : Clock::time_point{};
+
+    const int num_splits = plan->num_splits;
+    for (int s = 0; s <= num_splits; ++s) {
+        plan->events->reset(static_cast<uint32_t>(s));
+    }
+
+    auto& actx = ctx.aurex();
+    ze_command_queue_handle_t cq = actx.ze_compute_queue();
+    ze_command_list_handle_t cl0 = plan->segments[0];
+    mg_ze_check(zeCommandQueueExecuteCommandLists(cq, 1, &cl0, nullptr), "exec seg0");
+
+    double d2h_wait_ms = 0.0;
+    double cpu_mlp_ms = 0.0;
+    int split_k = 0;
+    for (int l = 0; l < cfg_.num_hidden_layers && split_k < num_splits; ++l) {
+        const auto& lw = layers_[static_cast<size_t>(l)];
+        if (lw.host_inter <= 0) continue;
+
+        const auto td0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+        mg_ze_check(zeEventHostSynchronize(plan->events->event(static_cast<uint32_t>(split_k)), UINT64_MAX),
+                    "wait split D2H");
+        if (s_mg_prof) d2h_wait_ms += ms_since(td0, Clock::now());
+
+        cpu_descs_tmp_.resize(lw.host_chunks.size());
+        for (size_t ci = 0; ci < lw.host_chunks.size(); ++ci) {
+            cpu_descs_tmp_[ci] = lw.host_chunks[ci].cpu_desc;
+        }
+        const auto tc0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+        ops::cpu::mlx4_cpu_mlp_chunks_forward(
+            cpu_descs_tmp_.data(), static_cast<int>(cpu_descs_tmp_.size()),
+            cpu_x_h_, count, cpu_out_h_[split_k & 1], cpu_scratch_,
+            cpu_pool_.get(), cpu_exact_f32_);
+        if (s_mg_prof) cpu_mlp_ms += ms_since(tc0, Clock::now());
+
+        ze_command_list_handle_t cl_next = plan->segments[static_cast<size_t>(split_k + 1)];
+        mg_ze_check(zeCommandQueueExecuteCommandLists(cq, 1, &cl_next, nullptr), "exec seg_next");
+        ++split_k;
+    }
+
+    const auto t_fin0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+    mg_ze_check(zeEventHostSynchronize(plan->events->event(static_cast<uint32_t>(num_splits)), UINT64_MAX),
+                "wait final");
+    if (s_mg_prof) {
+        const auto t_end = Clock::now();
+        AILA_LOG_INFO("[MG L0Prof] count=%d pos=%d segs=%d embed=%.2f d2h=%.2f cpu=%.2f fin=%.2f total=%.2f ms",
+                      count, session.current_len_, num_splits + 1,
+                      ms_since(tf0, t_embed_end), d2h_wait_ms, cpu_mlp_ms,
+                      ms_since(t_fin0, t_end), ms_since(tf0, t_end));
+    }
+
+    session.current_len_ += count;
+    out_logits = (!options.need_logits || logit_rows == 1) ? &logits_single_ : &logits_;
+    return true;
+}
+
 Tensor& MuseGlimmerBackend::Forward(Context& ctx,
                                     Session& session,
                                     const int* token_ids_device,
@@ -1113,6 +1653,12 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
     if (start_pos + count > session.max_seq_len_) {
         throw std::out_of_range("MuseGlimmerBackend::Forward: context exceeds max_seq_len");
     }
+
+    Tensor* l0_out = nullptr;
+    if (TryForwardL0Segmented(ctx, session, token_ids_device, count, options, l0_out)) {
+        return *l0_out;
+    }
+    last_forward_was_eager_ = true;
 
     static const bool s_mg_prof = aila::env::read_flag("AILA_MG_PROFILE", false);
     using Clock = std::chrono::steady_clock;
@@ -1292,6 +1838,7 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
     }
 
     if (!logits_.valid() || logits_.shape(0) < logit_rows) {
+        ++scratch_gen_;
         logits_ = Tensor::allocate(ctx, {std::max(logit_rows, 16), cfg_.vocab_size}, aila::DType::bf16);
     }
     Tensor logits_view = Tensor::view(ctx, logits_.data_as<bf16>(), {logit_rows, cfg_.vocab_size}, aila::DType::bf16);

@@ -356,12 +356,14 @@ void DFlash2Runtime::EnsureCommonBuffers(Context& ctx) {
     block_ids_dev_ = Tensor::allocate(ctx, {std::max(kPrefillChunkCap, B)}, aila::DType::s32);
     block_embeds_dev_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
     draft_logits_dev_ = Tensor::allocate(ctx, {B - 1, V}, aila::DType::bf16);
+    const int need_greedy_rows = std::max(B, 4);
     greedy_partials_ = Tensor::allocate(
-        ctx, {4 * ::ops::GreedyGroups * static_cast<int64_t>(sizeof(::ops::GreedyResult))},
+        ctx, {static_cast<int64_t>(need_greedy_rows) * ::ops::GreedyGroups * static_cast<int64_t>(sizeof(::ops::GreedyResult))},
         aila::DType::u8);
-    if (!greedy_host_) {
+    if (!greedy_host_ || sample_host_max_rows_ < need_greedy_rows) {
+        if (greedy_host_) ctx.free_host(greedy_host_);
         greedy_host_ = static_cast<::ops::GreedyResult*>(
-            ctx.alloc_host(4 * sizeof(::ops::GreedyResult)));
+            ctx.alloc_host(static_cast<size_t>(need_greedy_rows) * sizeof(::ops::GreedyResult)));
     }
     const int need_sample_rows = std::max(B, 4);
     if (!sample_ids_host_ || sample_host_max_rows_ < need_sample_rows) {
@@ -753,6 +755,7 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
     const auto t1 = Clock::now();
 
     const auto lm_desc = target.GetLmHeadL0Desc();
+    std::vector<float> draft_margins;
     bool used_l0 = draft_.TryRunDraftAndSelectL0(
         ctx, state,
         mg_anchor_embed_host_,
@@ -760,7 +763,7 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
         /*block_embeds_dev_fallback=*/nullptr,
         start_pos, anchor_token, lm_desc,
         draft_logits_dev_.data_as<bf16>(),
-        proposals, nullptr,
+        proposals, &draft_margins,
         (do_sample || banned) ? sampling : nullptr,
         do_sample ? &draft_dist : nullptr);
     const auto t2 = Clock::now();
@@ -779,18 +782,53 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
             ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
             anchor_token, proposals,
             (do_sample || banned) ? sampling : nullptr,
-            do_sample ? &draft_dist : nullptr);
+            do_sample ? &draft_dist : nullptr,
+            &draft_margins);
         const auto te4 = Clock::now();
         t_draft_ms = elapsed_ms(t1, te2);
         t_lm_ms = elapsed_ms(te2, te3);
         t_sel_ms = elapsed_ms(te3, te4);
     }
 
-    // 2. Verify all B tokens in ONE target forward pass (capturing aux hidden states).
+    // Dynamic confidence-truncated verification length in {4, 8, 12, 16} (100% lossless).
+    static const bool s_dyn_vlen = aila::env::read_flag("AILA_MG_DFLASH2_DYN_VLEN", true);
+    static const float s_margin_t = aila::env::read_float("AILA_MG_DFLASH2_MARGIN_T", 3.5f);
+    static const float s_conf_t = aila::env::read_float("AILA_MG_DFLASH2_CONF_T", 0.45f);
+    static const bool s_mg_prof_v = aila::env::read_flag("AILA_MG_PROFILE", false);
+    int vlen = B;
+    if (s_dyn_vlen && B >= 4) {
+        const size_t n_sc = do_sample ? draft_dist.confidences.size() : draft_margins.size();
+        if (n_sc >= static_cast<size_t>(B - 1)) {
+            const float thr = do_sample ? s_conf_t : s_margin_t;
+            const float* sc = do_sample ? draft_dist.confidences.data() : draft_margins.data();
+            int first_low = B - 1;
+            for (int j = 0; j < B - 1; ++j) {
+                if (sc[j] < thr) {
+                    first_low = j;
+                    break;
+                }
+            }
+            int raw_vlen = std::min(B, first_low + 1);
+            if (max_emit_tokens > 0 && raw_vlen > max_emit_tokens) {
+                raw_vlen = max_emit_tokens;
+            }
+            vlen = std::clamp(((raw_vlen + 3) / 4) * 4, 4, B);
+        }
+    }
+    if (s_mg_prof_v) {
+        AILA_LOG_INFO("[MG DynVlen] pos=%d vlen=%d m0=%.2f m1=%.2f m2=%.2f m3=%.2f",
+                      start_pos, vlen,
+                      (draft_margins.size() > 0 ? draft_margins[0] : -1.0f),
+                      (draft_margins.size() > 1 ? draft_margins[1] : -1.0f),
+                      (draft_margins.size() > 2 ? draft_margins[2] : -1.0f),
+                      (draft_margins.size() > 3 ? draft_margins[3] : -1.0f));
+    }
+
+    // 2. Verify vlen tokens in ONE target forward pass (capturing aux hidden states).
     const auto tv0 = Clock::now();
-    std::vector<int32_t> verify_ids_host(static_cast<size_t>(B));
+    std::vector<int32_t> verify_ids_host(static_cast<size_t>(vlen));
     verify_ids_host[0] = anchor_token;
-    for (int j = 0; j < B - 1; ++j) {
+    for (int j = 0; j < vlen - 1; ++j) {
         verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
     }
 
@@ -810,27 +848,36 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
         target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
         target.dflash2_capture_.aux_max_rows = std::max(kPrefillChunkCap, B);
 
-        verify_logits = &target.Forward(ctx, session, nullptr, B, opts);
+        verify_logits = &target.Forward(ctx, session, nullptr, vlen, opts);
     }
 
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, B, V, *banned);
+        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, vlen, V, *banned);
     }
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
-        std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
-        for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
-        aurex::sample_topk_topp_rows_bf16(
-            ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
-            sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
-            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+        std::vector<float> u_target(static_cast<size_t>(vlen), 0.0f);
+        for (int r = 0; r < vlen; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        for (int done = 0; done < vlen; ) {
+            const int chunk = std::min(4, vlen - done);
+            aurex::sample_topk_topp_rows_bf16(
+                ctx.aurex(),
+                verify_logits->data_as<bf16>() + static_cast<size_t>(done) * static_cast<size_t>(V),
+                chunk, V,
+                sampling->inv_temperature, eff_k, sampling->top_p,
+                u_target.data() + done,
+                sample_ids_host_ + done,
+                target_topk_ids_host_ + static_cast<size_t>(done) * static_cast<size_t>(eff_k),
+                target_topk_probs_host_ + static_cast<size_t>(done) * static_cast<size_t>(eff_k)).wait_and_throw();
+            done += chunk;
+        }
         res.emitted_tokens.clear();
-        res.emitted_tokens.reserve(static_cast<size_t>(std::min(B, max_emit_tokens)));
+        res.emitted_tokens.reserve(static_cast<size_t>(std::min(vlen, max_emit_tokens)));
         int accept_len = 0;
         bool terminated = false;
         const int K = draft_dist.top_k;
-        for (int j = 0; j < B - 1; ++j) {
+        for (int j = 0; j < vlen - 1; ++j) {
             const int32_t x = proposals[static_cast<size_t>(j)];
             const int32_t* t_ids = target_topk_ids_host_ + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
             const float* t_probs = target_topk_probs_host_ + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
@@ -881,7 +928,7 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
             }
         }
         if (!terminated) {
-            const int32_t bonus = sample_ids_host_[B - 1];
+            const int32_t bonus = sample_ids_host_[vlen - 1];
             res.emitted_tokens.push_back(bonus);
             res.next_anchor = bonus;
             if (is_eos && is_eos(bonus)) res.stopped_eos = true;
@@ -891,8 +938,8 @@ DFlash2StepResult DFlash2Runtime::StepMuseGlimmer(
         res.commit_len = static_cast<int>(res.emitted_tokens.size());
     } else {
         std::vector<int32_t> target_top1;
-        GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
-        evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
+        GreedyRows(ctx, verify_logits->data_as<bf16>(), vlen, V, target_top1);
+        evaluate_linear_block_verify(proposals, target_top1, vlen, max_emit_tokens, is_eos, res);
     }
     const auto tv1 = Clock::now();
 
@@ -931,24 +978,33 @@ void DFlash2Runtime::GreedyRows(Context& ctx,
                                 int vocab,
                                 std::vector<int32_t>& out_ids) {
     out_ids.resize(static_cast<size_t>(rows));
+    const int cap_rows = std::max(draft_.Config().block_size, 4);
+    if (rows > cap_rows) {
+        throw std::invalid_argument("DFlash2Runtime::GreedyRows: rows exceeds allocated buffer capacity");
+    }
     int done = 0;
+    sycl::event last_ev{};
+    bool has_ev = false;
     while (done < rows) {
         const int chunk = std::min(4, rows - done);
-        auto ev = ::ops::greedy_bf16(
+        last_ev = ::ops::greedy_bf16(
             ctx,
             logits_dev + static_cast<size_t>(done) * static_cast<size_t>(vocab),
             vocab,
-            greedy_partials_.data_as<::ops::GreedyResult>(),
-            greedy_host_,
+            greedy_partials_.data_as<::ops::GreedyResult>() + static_cast<size_t>(done) * ::ops::GreedyGroups,
+            greedy_host_ + static_cast<size_t>(done),
             chunk);
-        ev.wait_and_throw();
-        for (int r = 0; r < chunk; ++r) {
-            if (greedy_host_[r].nonfinite || greedy_host_[r].index < 0 || greedy_host_[r].index >= vocab) {
-                throw std::runtime_error("DFlash2Runtime::GreedyRows encountered non-finite or invalid logits");
-            }
-            out_ids[static_cast<size_t>(done + r)] = greedy_host_[r].index;
-        }
+        has_ev = true;
         done += chunk;
+    }
+    if (has_ev) {
+        last_ev.wait_and_throw();
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (greedy_host_[r].nonfinite || greedy_host_[r].index < 0 || greedy_host_[r].index >= vocab) {
+            throw std::runtime_error("DFlash2Runtime::GreedyRows encountered non-finite or invalid logits");
+        }
+        out_ids[static_cast<size_t>(r)] = greedy_host_[r].index;
     }
 }
 

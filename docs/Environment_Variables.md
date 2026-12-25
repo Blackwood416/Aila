@@ -374,7 +374,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_DFLASH2_SAMPLE_CHUNK2_Q01` | float | `0.30` (`0.45` if GPU residency `<55%`) | Speculative-sampling joint two-token draft probability threshold for shrinking to `2` rows when `q0 * q1 < Q01`. Auto-tightens to `0.45` at `< 55%` residency. |
 | `AILA_DFLASH2_SAMPLE_CHUNK3_Q012` | float | `0.25` (`0.40` if GPU residency `<55%`) | Speculative-sampling joint three-token draft probability threshold for shrinking a `4`-row chunk to `3` rows when `q0 * q1 * q2 < Q012`. Auto-tightens to `0.40` at `< 55%` residency. |
 | `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins/probabilities (`[DF2Margin]`). |
-| `AILA_DFLASH2_FRACQ4_BF16_SCALES` | bool | `1` | Store expanded `fractional_q4` MLX4 drafter scales/biases as BF16 (`1`, default, saving `~152.3 MB` VRAM on Muse-Glimmer-1.5 INT4 assistant with identical greedy output and EAL) instead of F32 (`0`). |
+| `AILA_DFLASH2_FRACQ4_BF16_SCALES` | bool | `1` | Store native `group_size=256` `fractional_q4` MLX4 drafter scales/biases as BF16 (`1`, default; `conv_proj` is quantized to 4-bit MLX `g64`, reducing drafter VRAM to `~1320.2 MB` on Muse-Glimmer-1.5 INT4 assistant) instead of F32 (`0`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |
@@ -582,10 +582,14 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 |----------|------|---------|-------------|
 | `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Optional override for equivalent GPU-resident MLP capacity (`-1` auto-sizes from live DXGI VRAM while keeping all 52 attention stacks GPU-resident; deficit MLP neurons are split to Host RAM in 64-neuron increments). |
 | `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing sub-layer GPU-resident MLP neurons. |
-| `AILA_MG_STAGING_SLOTS` | int | `1` | Lightweight GPU chunk staging slots (`~43.9 MB` each, max `4096` neurons) used for async Copy Engine H2D during `count > 16` prefill. |
-| `AILA_MG_CPU_SPLIT_LAYERS` | int | `-1` (auto min) | Number of uniformly interleaved layers across which Host MLP neurons are distributed (`-1` uses minimum layers needed so standalone `count=1` and DFlash 2 `count=16` minimize synchronization overhead). |
+| `AILA_MG_STAGING_SLOTS` | int | `1` | Lightweight GPU chunk staging slots (`~21.9 MB` each, max `2048` neurons) used for async Copy Engine H2D during `count > 16` prefill. |
+| `AILA_MG_CPU_SPLIT_LAYERS` | int | `-1` (auto: `52` w/ DFlash2+L0, else min) | Number of uniformly interleaved layers across which Host MLP neurons are distributed in 256-neuron increments (`-1` selects all 52 layers when `AILA_DFLASH2_MODEL` and `AILA_MG_L0_GRAPH=1` are active so GPU/CPU overlap maximizes throughput, else uses minimum layers). |
 | `AILA_MG_CPU_THREADS` | int | `16` (clamped to cores) | Worker thread count for `MlxAffineCpuOps` AVX2 execution of Host MLP chunks. |
-| `AILA_MG_CPU_EXACT_F32` | bool | `0` | Use exact FP32-AVX2 dot products (`1`) instead of Q8-g32 AVX2 (`0`, default) for Host MLP chunks. |
+| `AILA_MG_CPU_EXACT_F32` | bool | `0` | Use exact FP32-AVX2 dot products (`1`) instead of symmetric Q8-g64 horizontal-pack AVX2 (`0`, default) for Host MLP chunks. |
 | `AILA_MG_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MB large pages (`LargePages`) for the contiguous Host MLP arena (`0` forces `_aligned_malloc`). |
+| `AILA_MG_L0_GRAPH` | bool | `1` | Enable the native Level Zero segmented command-list engine (`LRU 16`) with 3-in-1 RMSNorm fusion and overlapped D2H/GPU-MLP/CPU-MLP execution for `1 <= count <= 16`. |
+| `AILA_MG_DFLASH2_DYN_VLEN` | bool | `1` | Enable lossless confidence-truncated DFlash 2 verification length (`V_len in {4, 8, 12, 16}`) in `StepMuseGlimmer`. |
+| `AILA_MG_DFLASH2_MARGIN_T` | float | `3.5` | Greedy Top-1/Top-2 draft logit margin threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
+| `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
-| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`. |
+| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |

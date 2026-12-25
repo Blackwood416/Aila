@@ -325,6 +325,8 @@ private:
     MlxLinearWeight selector_hidden_proj_mlx_;
     Tensor pred_codebook_dev_;
     Tensor succ_codebook_dev_;
+    std::vector<bf16> pred_codebook_owned_;
+    std::vector<bf16> succ_codebook_owned_;
     const bf16* pred_codebook_host_ = nullptr;
     const bf16* succ_codebook_host_ = nullptr;
 
