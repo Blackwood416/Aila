@@ -176,10 +176,23 @@ void muse_glimmer_attention(Context& ctx,
     const bf16* vc_ptr = static_cast<const bf16*>(v_cache.data());
     bf16* o_ptr = static_cast<bf16*>(out.data());
 
-    // Fast path specialized for head_dim == 128, 16-lane sub-group (8 dims/lane in registers!).
-    // Each work-group processes 1 (s, head) pair with 1 sub-group of 16 lanes (or multi-SG for decode?
-    // Keeping 1 SG per (s, h) with 8 elems/lane avoids SLM overhead; for seq_len=1, num_heads=32,
-    // use 8 SGs (128 threads) split-K inside a single work-group to saturate A770!).
+    // Fast ESIMD XMX dpas<8,8> Split-K GQA FlashDecoding path (symmetric with L0 ctrl path).
+    const bool aligned_64 = ((reinterpret_cast<uintptr_t>(k_cache.data()) & 63u) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(v_cache.data()) & 63u) == 0);
+    if (head_dim == 128 && seq_len <= 16 && (gqa_group % 4) == 0 && aligned_64) {
+        auto q_v = aurex::TensorView::make_2d(const_cast<void*>(q.data()), seq_len, q_dim, aurex::DType::BF16);
+        auto g_v = aurex::TensorView::make_2d(const_cast<void*>(gate.data()), seq_len, q_dim, aurex::DType::BF16);
+        auto k_v = aurex::TensorView::make_3d(const_cast<void*>(k_cache.data()), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto v_v = aurex::TensorView::make_3d(const_cast<void*>(v_cache.data()), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto o_v = aurex::TensorView::make_2d(out.data(), seq_len, q_dim, aurex::DType::BF16);
+        aurex::sdpa_gqa_splitk_bf16(
+            ctx.aurex(), q_v, k_v, v_v, o_v,
+            num_heads, num_kv_heads, seq_len, start_pos, /*kv_stride=*/kv_cap,
+            /*scale=*/0.0f, /*sliding_window=*/sliding_window, /*gate=*/&g_v);
+        return;
+    }
+
+    // Fast path specialized for head_dim == 128 fallback (non-multiple-of-4 GQA or unaligned K/V).
     if (head_dim == 128 && seq_len <= 16) {
         constexpr int kSg = 16;
         constexpr int kSgs = 8; // 128 threads/WG splitting KV positions across SGs

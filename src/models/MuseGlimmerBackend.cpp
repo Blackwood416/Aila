@@ -8,6 +8,7 @@
 #include "../utils/EnvUtils.hpp"
 
 #include <aurex/aurex.hpp>
+#include <aurex/ops.hpp>
 #include <aurex/ops_mlx_quant.hpp>
 #include <aurex/ops_norm_tensor.hpp>
 
@@ -904,6 +905,18 @@ void MuseGlimmerBackend::EnsureRuntimeBuffers(Context& ctx, int count) {
     if (host_offload_bytes_ > 0 && count > partial_out_cap_) {
         EnsurePartialMlpOutBuffer(ctx, count);
     }
+    if (!sdpa_splitk_scratch_.valid() && cfg_.head_dim == 128 &&
+        ((cfg_.num_attention_heads / cfg_.num_key_value_heads) % 4) == 0) {
+        const int hq = cfg_.num_attention_heads;
+        const size_t max_bytes = std::max({
+            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 1, 64),
+            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 4, 32),
+            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 16, 16)
+        });
+        sdpa_splitk_scratch_ = Tensor::allocate(
+            ctx, {static_cast<int64_t>(max_bytes)}, aila::DType::u8);
+        ++scratch_gen_;
+    }
 }
 
 void MuseGlimmerBackend::EnsureUnfusedMlpBuffers(Context& ctx, int count) {
@@ -1452,7 +1465,8 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
             lkv.k.data_as<bf16>(), lkv.v.data_as<bf16>(), attn_out_.data_as<bf16>(),
             d_start_pos_dev_, count, lkv.kv_cap,
             cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-            lkv.is_sliding ? cfg_.sliding_window : 0);
+            lkv.is_sliding ? cfg_.sliding_window : 0,
+            sdpa_splitk_scratch_.valid() ? sdpa_splitk_scratch_.data() : nullptr);
         barrier(cur_cl);
         append_mlx_linear(cur_cl, lw.o_proj, attn_out_.data_as<bf16>(), proj_out_.data_as<bf16>(), count);
         barrier(cur_cl);

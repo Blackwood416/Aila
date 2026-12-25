@@ -1,5 +1,6 @@
 #include "MuseGlimmerL0Ops.hpp"
 
+#include <aurex/ops.hpp>
 #include <sycl/ext/oneapi/group_local_memory.hpp>
 
 #include <algorithm>
@@ -197,109 +198,7 @@ struct MgQkNormRopeKvWriteCtrlKernel {
     }
 };
 
-// --- 3a. GQA 16:1 Shared-KV SLM-Tiled Attention (head_dim=128, gqa=16, WG=256=16 SGs) ---
-struct MgAttnGqa16CtrlKernel {
-    const bf16* q_ptr;
-    const bf16* g_ptr;
-    const bf16* kc_ptr;
-    const bf16* vc_ptr;
-    bf16* o_ptr;
-    const int32_t* d_start_pos;
-    int seq_len;
-    int kv_cap;
-    int num_heads;
-    int num_kv_heads;
-    int sliding_window;
-
-    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
-        constexpr int kSg = 16;
-        constexpr int kTileT = 8;
-        auto grp = item.get_group();
-        auto sg = item.get_sub_group();
-        auto sm_k = sycl::ext::oneapi::group_local_memory_for_overwrite<bf16[kTileT * 128]>(grp);
-        auto sm_v = sycl::ext::oneapi::group_local_memory_for_overwrite<bf16[kTileT * 128]>(grp);
-
-        const int gid = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int sg_id = lid / kSg; // 0..15 => Q head within GQA group
-        const int lane = lid % kSg;
-
-        const int s = gid / num_kv_heads;
-        if (s >= seq_len) return;
-        const int hk = gid - s * num_kv_heads;
-        const int h = hk * 16 + sg_id;
-        const int q_dim = num_heads * 128;
-        const int q_pos = (*d_start_pos) + s;
-        const bool is_sliding = (sliding_window > 0);
-        const int t_begin = is_sliding ? std::max(0, q_pos - sliding_window + 1) : 0;
-        const int t_end = q_pos + 1;
-        constexpr float kAttnScale = 0.08838834764831845f; // 1 / sqrt(128)
-
-        const bf16* q_vec = q_ptr + static_cast<size_t>(s) * q_dim + h * 128;
-        float qr[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qr[i] = static_cast<float>(q_vec[lane + i * kSg]) * kAttnScale;
-        }
-        const bf16* k_head = kc_ptr + static_cast<size_t>(hk) * kv_cap * 128;
-        const bf16* v_head = vc_ptr + static_cast<size_t>(hk) * kv_cap * 128;
-
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float m_cur = -1e30f;
-        float l_cur = 0.0f;
-
-        // Cooperatively load kTileT=8 KV tokens (1024 bf16 each) using 256 threads x 4 bf16/thread.
-        const int t_row = lid >> 5;       // 0..7
-        const int d_vec4 = (lid & 31) << 2; // 0..124 step 4
-
-        for (int t0 = t_begin; t0 < t_end; t0 += kTileT) {
-            const int tile_n = std::min(kTileT, t_end - t0);
-            if (t_row < tile_n) {
-                const int t = t0 + t_row;
-                const int slot = is_sliding ? (t % kv_cap) : t;
-                const auto* kp = reinterpret_cast<const sycl::vec<bf16, 4>*>(k_head + static_cast<size_t>(slot) * 128 + d_vec4);
-                const auto* vp = reinterpret_cast<const sycl::vec<bf16, 4>*>(v_head + static_cast<size_t>(slot) * 128 + d_vec4);
-                *reinterpret_cast<sycl::vec<bf16, 4>*>(&(*sm_k)[t_row * 128 + d_vec4]) = *kp;
-                *reinterpret_cast<sycl::vec<bf16, 4>*>(&(*sm_v)[t_row * 128 + d_vec4]) = *vp;
-            }
-            sycl::group_barrier(grp);
-
-            for (int j = 0; j < tile_n; ++j) {
-                const bf16* kv = &(*sm_k)[j * 128];
-                const bf16* vv = &(*sm_v)[j * 128];
-                float dot_part = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    dot_part = sycl::fma(qr[i], static_cast<float>(kv[lane + i * kSg]), dot_part);
-                }
-                const float score = sycl::reduce_over_group(sg, dot_part, sycl::plus<float>{});
-                const float m_new = sycl::max(m_cur, score);
-                const float alpha = (l_cur > 0.0f) ? sycl::exp(m_cur - m_new) : 0.0f;
-                const float p = sycl::exp(score - m_new);
-                l_cur = l_cur * alpha + p;
-                m_cur = m_new;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    acc[i] = sycl::fma(p, static_cast<float>(vv[lane + i * kSg]), acc[i] * alpha);
-                }
-            }
-            sycl::group_barrier(grp);
-        }
-
-        const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
-        const bf16* g_vec = g_ptr + static_cast<size_t>(s) * q_dim + h * 128;
-        bf16* o_vec = o_ptr + static_cast<size_t>(s) * q_dim + h * 128;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int d = lane + i * kSg;
-            const float gv = static_cast<float>(g_vec[d]);
-            const float sig = 1.0f / (1.0f + sycl::exp(-gv));
-            o_vec[d] = bf16((acc[i] * inv_l) * sig);
-        }
-    }
-};
-
-// --- 3b. Split-K 8-SG Decode Attention (head_dim=128, seq_len<=7, device d_start_pos) ---
+// --- 3. Split-K 8-SG Decode Attention Fallback (head_dim=128, non-multiple-of-4 GQA) ---
 struct MgAttnSplitK8CtrlKernel {
     const bf16* q_ptr;
     const bf16* g_ptr;
@@ -521,35 +420,26 @@ void append_muse_glimmer_attention_ctrl_l0(
     const int32_t* d_start_pos,
     int seq_len, int kv_cap,
     int num_heads, int num_kv_heads, int head_dim,
-    int sliding_window) {
+    int sliding_window,
+    void* splitk_scratch) {
     if (seq_len <= 0) return;
     if (head_dim != 128) {
         throw std::invalid_argument("append_muse_glimmer_attention_ctrl_l0: requires head_dim == 128");
     }
     const int gqa = num_heads / num_kv_heads;
-    if (gqa == 16 && seq_len >= 8) {
-        if (false) {
-            actx.sycl_queue().parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
-                MgAttnGqa16CtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr,
-                                      nullptr, 0, 0, 0, 0, 0});
-        }
-        ze_kernel_handle_t zk = get_or_load_mg_kernel<MgAttnGqa16CtrlKernel>(actx, "mg_attn_gqa16_ctrl", 11);
-        mg_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q), &q), "a16 arg0");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(gate), &gate), "a16 arg1");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(k_cache), &k_cache), "a16 arg2");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(v_cache), &v_cache), "a16 arg3");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(out), &out), "a16 arg4");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(d_start_pos), &d_start_pos), "a16 arg5");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(seq_len), &seq_len), "a16 arg6");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_cap), &kv_cap), "a16 arg7");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "a16 arg8");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "a16 arg9");
-        mg_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(sliding_window), &sliding_window), "a16 arg10");
-        const uint32_t wgs = static_cast<uint32_t>(seq_len * num_kv_heads);
-        mg_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(a16)");
-        ze_group_count_t d{wgs, 1, 1};
-        mg_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(a16)");
+    const bool aligned_64 = ((reinterpret_cast<uintptr_t>(k_cache) & 63u) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(v_cache) & 63u) == 0);
+    if ((gqa % 4) == 0 && aligned_64) {
+        const int q_dim = num_heads * head_dim;
+        auto q_v = aurex::TensorView::make_2d(const_cast<bf16*>(q), seq_len, q_dim, aurex::DType::BF16);
+        auto g_v = aurex::TensorView::make_2d(const_cast<bf16*>(gate), seq_len, q_dim, aurex::DType::BF16);
+        auto k_v = aurex::TensorView::make_3d(const_cast<bf16*>(k_cache), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto v_v = aurex::TensorView::make_3d(const_cast<bf16*>(v_cache), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
+        auto o_v = aurex::TensorView::make_2d(out, seq_len, q_dim, aurex::DType::BF16);
+        (void)aurex::detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(
+            actx, cl, q_v, k_v, v_v, o_v, d_start_pos,
+            num_heads, num_kv_heads, seq_len, kv_cap,
+            /*scale=*/0.0f, sliding_window, &g_v, splitk_scratch);
         return;
     }
 

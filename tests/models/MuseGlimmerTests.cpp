@@ -2,11 +2,14 @@
 #include "core/Tensor.hpp"
 #include "ops/MlxAffineCpuOps.hpp"
 #include "ops/MlxAffineLinear.hpp"
+#include "ops/MuseGlimmerL0Ops.hpp"
 #include "ops/MuseGlimmerOps.hpp"
 #include "ops/Ops.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
 
+#include <aurex/memory.hpp>
+#include <aurex/ops.hpp>
 #include <aurex/ops_mlx_quant.hpp>
 
 #include <chrono>
@@ -715,6 +718,133 @@ void test_prefill_attention_xmx(Context& ctx) {
     }
 }
 
+void test_decode_attention_splitk_l0_and_eager(Context& ctx) {
+    std::cout << "\n=== Test: Split-K GQA FlashDecoding Eager vs L0 parity ===\n";
+    constexpr int Hq = 32, Hkv = 2, D = 128;
+    struct Case { int seq_len, start_pos, kv_cap, sw; const char* name; };
+    const Case cases[] = {
+        {1,     5,  128,    0, "s1_sp5_full"},
+        {1,  2048, 2064,    0, "s1_sp2048_full"},
+        {4,     5,  128,    0, "s4_sp5_full"},
+        {4,  2048, 2080,    0, "s4_sp2048_full"},
+        {8,  2048, 2080,    0, "s8_sp2048_full"},
+        {12, 2048, 2080,    0, "s12_sp2048_full"},
+        {16, 2048, 2080,    0, "s16_sp2048_full"},
+        {4,  2060, 2080, 2048, "s4_sp2060_sw2048"},
+        {16, 2060, 2080, 2048, "s16_sp2060_sw2048"},
+    };
+    auto& actx = ctx.aurex();
+    const size_t max_scratch = std::max({
+        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 1, 64),
+        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 4, 32),
+        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 16, 16)
+    });
+    Tensor scratch = Tensor::allocate(ctx, {static_cast<int64_t>(max_scratch)}, aila::DType::u8);
+    int32_t* d_start_pos = sycl::malloc_device<int32_t>(1, ctx.queue());
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    for (const auto& c : cases) {
+        std::vector<bf16> hq(static_cast<size_t>(c.seq_len) * Hq * D);
+        std::vector<bf16> hg(hq.size());
+        std::vector<bf16> hk(static_cast<size_t>(Hkv) * c.kv_cap * D);
+        std::vector<bf16> hv(hk.size());
+        for (auto& v : hq) v = bf16(dist(rng));
+        for (auto& v : hg) v = bf16(dist(rng));
+        for (auto& v : hk) v = bf16(dist(rng));
+        for (auto& v : hv) v = bf16(dist(rng));
+
+        Tensor q = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        Tensor g = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        Tensor k = Tensor::allocate(ctx, {Hkv, c.kv_cap, D}, aila::DType::bf16);
+        Tensor v = Tensor::allocate(ctx, {Hkv, c.kv_cap, D}, aila::DType::bf16);
+        Tensor oe = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        Tensor ol = Tensor::allocate(ctx, {c.seq_len, Hq * D}, aila::DType::bf16);
+        ctx.memcpy_h2d(q.data(), hq.data(), hq.size() * sizeof(bf16));
+        ctx.memcpy_h2d(g.data(), hg.data(), hg.size() * sizeof(bf16));
+        ctx.memcpy_h2d(k.data(), hk.data(), hk.size() * sizeof(bf16));
+        ctx.memcpy_h2d(v.data(), hv.data(), hv.size() * sizeof(bf16));
+        ctx.memcpy_h2d(d_start_pos, &c.start_pos, sizeof(int32_t));
+
+        ops::muse_glimmer_attention(ctx, q, g, k, v, oe, c.seq_len, c.start_pos, c.kv_cap, Hq, Hkv, D, c.sw);
+        ctx.synchronize();
+
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cl) == ZE_RESULT_SUCCESS, "zeCommandListCreate");
+        ops::append_muse_glimmer_attention_ctrl_l0(
+            actx, cl, q.data_as<bf16>(), g.data_as<bf16>(),
+            k.data_as<bf16>(), v.data_as<bf16>(), ol.data_as<bf16>(),
+            d_start_pos, c.seq_len, c.kv_cap, Hq, Hkv, D, c.sw, scratch.data());
+        check(zeCommandListClose(cl) == ZE_RESULT_SUCCESS, "zeCommandListClose");
+        ze_command_queue_handle_t cq = actx.ze_compute_queue();
+        check(zeCommandQueueExecuteCommandLists(cq, 1, &cl, nullptr) == ZE_RESULT_SUCCESS, "zeCommandQueueExecuteCommandLists");
+        actx.sync_all();
+        (void)zeCommandListDestroy(cl);
+
+        std::vector<bf16> got_e(hq.size()), got_l(hq.size());
+        ctx.memcpy_d2h(got_e.data(), oe.data(), got_e.size() * sizeof(bf16));
+        ctx.memcpy_d2h(got_l.data(), ol.data(), got_l.size() * sizeof(bf16));
+
+        float max_el_diff = 0.0f;
+        for (size_t i = 0; i < got_e.size(); ++i) {
+            uint16_t be = 0, bl = 0;
+            std::memcpy(&be, &got_e[i], 2);
+            std::memcpy(&bl, &got_l[i], 2);
+            if (be != bl) {
+                max_el_diff = std::max(max_el_diff, std::abs(static_cast<float>(got_e[i]) - static_cast<float>(got_l[i])));
+            }
+        }
+        bool bitwise_eq = (std::memcmp(got_e.data(), got_l.data(), got_e.size() * sizeof(bf16)) == 0);
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+        int errs = 0;
+        double max_abs = 0.0;
+        for (int s = 0; s < c.seq_len; ++s) {
+            const int q_pos = c.start_pos + s;
+            const int t_begin = (c.sw > 0) ? std::max(0, q_pos - c.sw + 1) : 0;
+            const int t_end = q_pos + 1;
+            const int n_tok = t_end - t_begin;
+            for (int h = 0; h < Hq; ++h) {
+                const int hk_idx = h / (Hq / Hkv);
+                std::vector<double> sc(static_cast<size_t>(n_tok));
+                double mx = -1e30;
+                for (int i = 0; i < n_tok; ++i) {
+                    const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_cap) : (t_begin + i);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hq[(s * Hq + h) * D + d])) *
+                               static_cast<double>(static_cast<float>(hk[(hk_idx * c.kv_cap + slot) * D + d]));
+                    }
+                    sc[static_cast<size_t>(i)] = dot * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(i)]);
+                }
+                double denom = 0.0;
+                for (auto& x : sc) { x = std::exp(x - mx); denom += x; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_tok; ++i) {
+                        const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_cap) : (t_begin + i);
+                        acc += (sc[static_cast<size_t>(i)] / denom) *
+                               static_cast<double>(static_cast<float>(hv[(hk_idx * c.kv_cap + slot) * D + d]));
+                    }
+                    const float gv = static_cast<float>(hg[(s * Hq + h) * D + d]);
+                    const float sig = 1.0f / (1.0f + std::exp(-gv));
+                    const float ref = static_cast<float>(acc) * sig;
+                    const float val = static_cast<float>(got_e[(s * Hq + h) * D + d]);
+                    const double err = std::abs(val - ref);
+                    max_abs = std::max(max_abs, err);
+                    if (!(err <= 3e-2 + 3e-2 * std::abs(ref)) || std::isnan(val)) ++errs;
+                }
+            }
+        }
+        std::cout << "  splitk " << c.name << " errs=" << errs << " max_abs=" << max_abs
+                  << " bitwise_eq=" << bitwise_eq << " max_el_diff=" << max_el_diff << "\n";
+        check(errs == 0 && bitwise_eq, std::string("splitk eager==l0 ") + c.name);
+    }
+    sycl::free(d_start_pos, ctx.queue());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -726,6 +856,7 @@ int main(int argc, char** argv) {
     test_rms_norm_unit_offset(ctx);
     test_qk_norm_rope_and_swa_attention(ctx);
     test_prefill_attention_xmx(ctx);
+    test_decode_attention_splitk_l0_and_eager(ctx);
     test_scale_softcap(ctx);
     test_modelspec_and_tokenizer();
     test_mlx4_gate_up_swiglu_rows(ctx);

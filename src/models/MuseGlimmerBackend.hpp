@@ -301,6 +301,7 @@ private:
     Tensor mlp_gate_;
     Tensor mlp_up_;
     Tensor mlp_act_;
+    Tensor sdpa_splitk_scratch_;
     Tensor logits_;
     Tensor logits_single_;
     int* host_ids_scratch_ = nullptr;

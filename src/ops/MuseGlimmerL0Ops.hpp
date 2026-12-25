@@ -30,8 +30,8 @@ void append_muse_glimmer_qk_norm_rope_kv_write_ctrl_l0(
     int is_sliding);
 
 // Append online-softmax causal GQA attention + fused sigmoid(gate) using device-side d_start_pos.
-// Dispatches GQA 16:1 shared-KV SLM-tiled kernel when head_dim==128 && gqa==16 && seq_len>=8,
-// else 8-SG Split-K kernel per (s, head) (zero extra partial buffers).
+// Dispatches Aurex ESIMD XMX Split-K GQA FlashDecoding when head_dim==128 && gqa%4==0
+// (64B-aligned K/V), else 8-SG Split-K fallback kernel per (s, head).
 void append_muse_glimmer_attention_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* q, const bf16* gate,
@@ -39,7 +39,8 @@ void append_muse_glimmer_attention_ctrl_l0(
     const int32_t* d_start_pos,
     int seq_len, int kv_cap,
     int num_heads, int num_kv_heads, int head_dim,
-    int sliding_window);
+    int sliding_window,
+    void* splitk_scratch = nullptr);
 
 // Vectorized BF16 logits post-processing: x = bf16(tanh((float(x) * output_multiplier) / softcap) * softcap).
 void append_muse_glimmer_scale_softcap_bf16_l0(
