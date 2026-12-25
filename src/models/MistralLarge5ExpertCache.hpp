@@ -1,13 +1,18 @@
 #pragma once
 
 #include "../core/Context.hpp"
+#include "../ops/MistralLarge5CpuExpertOps.hpp"
 #include "../utils/SafeTensors.hpp"
 #include <aurex/ops_mxfp4.hpp>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sycl/sycl.hpp>
 
@@ -36,9 +41,28 @@ struct MistralLarge5CacheConfig {
     int intermediate_size = 4096;
     int top_k = 10;
     float clamp_scale = 16.0f;
-    int num_gpu_slots = -1;      // -1 => auto from DXGI VRAM
-    int staging_slots = 16;      // per ping-pong bank
+    int num_gpu_slots = -1;            // -1 => auto from DXGI VRAM
+    int staging_slots = 16;            // per ping-pong bank
     int vram_reserve_mb = 1500;
+    bool use_large_pages = true;       // Windows 2MB large pages for Host Arena
+    bool enable_cpu_overlap = true;    // AVX2 CPU cold-expert overlap via CpuTilePool
+    int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount()*2/3, 1, 12)
+    bool cpu_exact_f32 = false;        // false => Q8-AVX2, true => FP32-AVX2
+    bool enable_adaptive_swap = true;  // online hysteresis cache replacement
+    int adaptive_swap_freq = 8;        // token interval
+    int adaptive_max_swaps = 4;        // total swaps per interval
+    int adaptive_swap_min_pos = 16;    // min sequence length before swapping
+    float adaptive_swap_decay = 0.85f; // usage decay factor per interval
+    float hysteresis_threshold = 1.5f;
+    float candidate_min_usage = 2.0f;
+};
+
+struct MistralLarge5SwapPlan {
+    int moe_idx = -1;
+    int candidate_expert = -1; // incoming host expert
+    int victim_expert = -1;    // outgoing GPU expert
+    int victim_slot = -1;      // GPU slot index (stays inside moe_idx's span)
+    float gain = 0.0f;
 };
 
 struct MistralLarge5CacheStats {
@@ -46,6 +70,8 @@ struct MistralLarge5CacheStats {
     uint64_t cache_hits = 0;
     uint64_t cache_misses = 0;
     uint64_t cold_bytes_h2d = 0;
+    uint64_t cpu_cold_experts = 0;
+    uint64_t swaps_executed = 0;
 
     double hit_rate() const noexcept {
         const uint64_t tot = cache_hits + cache_misses;
@@ -53,8 +79,12 @@ struct MistralLarge5CacheStats {
     }
 };
 
-// Two-tier OCP MXFP4 expert storage (GPU resident pool + complementary Host RAM arena)
-// with double-buffered pinned H2D staging and grouped prefill / dispatched decode.
+// Two-tier OCP MXFP4 expert storage:
+//   - GPU resident pool (chunked allocations <= 64 slots)
+//   - Complementary Host RAM arena (2MB large pages preferred, incremental shard release)
+//   - Double-buffered pinned H2D staging + dedicated in-order copy queue
+//   - Optional async AVX2 CPU cold-expert coordinator (overlaps self_attn + shared expert)
+//   - Online intra-layer hysteresis adaptive replacement overlapped with lm_head
 class MistralLarge5ExpertCache {
 public:
     MistralLarge5ExpertCache() = default;
@@ -64,10 +94,10 @@ public:
     MistralLarge5ExpertCache& operator=(const MistralLarge5ExpertCache&) = delete;
 
     // Allocates GPU pool, staging banks, and complementary Host Arena, then streams
-    // every MoE layer's experts from ModelWeights (validating no 0xFF E8M0 bytes).
-    // `moe_layer_names[l]` is the full safetensors prefix like "language_model.model.layers.3.mlp.".
+    // every MoE layer's experts from ModelWeights (validating no 0xFF E8M0 bytes) and
+    // incrementally releases safetensors shard mappings as soon as their last MoE layer completes.
     bool LoadFromModelWeights(Context& ctx,
-                              const ModelWeights& weights,
+                              ModelWeights& weights,
                               const std::vector<std::string>& moe_layer_prefixes,
                               const MistralLarge5CacheConfig& cfg,
                               std::string* error_message = nullptr);
@@ -82,10 +112,27 @@ public:
                               const uint32_t* w1_w, const uint8_t* w1_s,
                               const uint32_t* w2_w, const uint8_t* w2_s);
 
-    // Executes routed experts for `tokens` rows:
-    //   latent_in_bf16: [tokens, L] BF16 (device)
-    //   topk_ids_dev  : [tokens, top_k] I32 (device)
-    //   rank_acc_f32  : [tokens, top_k, L] F32 (device, overwritten for every valid (t, r))
+    // -------------------------------------------------------------------------
+    // Async decode overlap API (used by MistralLarge5Backend when T <= 4 && CpuOverlapEnabled)
+    // -------------------------------------------------------------------------
+    bool CpuOverlapEnabled() const noexcept { return cpu_overlap_active_; }
+    void StartDecodeLayerAsync(Context& ctx,
+                               int moe_idx,
+                               const bf16* latent_in_bf16,
+                               const int32_t* topk_ids_dev,
+                               int tokens);
+    void SubmitDecodeGpuHits(Context& ctx,
+                             int moe_idx,
+                             const bf16* latent_in_bf16,
+                             float* rank_acc_f32);
+    // Returns bitmask where bit (t * top_k + r) == 1 indicates row is in *out_cpu_host_ptr.
+    uint64_t JoinDecodeCpuCold(const float** out_cpu_host_ptr);
+    // Records GPU completion dependency for the pinned CPU output bank used by the last join.
+    void RecordCpuOutConsumer(Context& ctx);
+
+    // -------------------------------------------------------------------------
+    // Synchronous / prefill / fallback execution API
+    // -------------------------------------------------------------------------
     void ForwardLayer(Context& ctx,
                       int moe_idx,
                       const bf16* latent_in_bf16,
@@ -93,13 +140,28 @@ public:
                       float* rank_acc_f32,
                       int tokens);
 
+    // -------------------------------------------------------------------------
+    // Adaptive hotset tracking & intra-layer replacement
+    // -------------------------------------------------------------------------
+    void SetAdaptiveEnabled(bool enabled) noexcept { adaptive_enabled_ = enabled; }
+    bool AdaptiveEnabled() const noexcept { return adaptive_enabled_; }
+    void ObserveRouting(int moe_idx, const int32_t* expert_ids, int count, float weight = 1.0f);
+    void Decay(float factor = -1.0f);
+    std::vector<MistralLarge5SwapPlan> PlanSwaps(int max_per_layer, int max_total) const;
+    void BeginSwapsAsync(int max_per_layer, int max_total, const sycl::event* compute_dep = nullptr);
+    void CompletePendingSwaps();
+    void AdaptiveSwapIfDue(int current_seq_len, const sycl::event* compute_dep = nullptr);
+
     void Release() noexcept;
 
     int NumGpuSlots() const noexcept { return num_gpu_slots_; }
     int TotalExperts() const noexcept { return total_experts_; }
+    int CpuThreads() const noexcept { return cpu_threads_active_; }
+    bool UsingLargePages() const noexcept { return using_large_pages_; }
     size_t GpuPoolBytes() const noexcept { return gpu_pool_bytes_; }
     size_t StagingVramBytes() const noexcept { return staging_vram_bytes_; }
     size_t HostArenaBytes() const noexcept { return host_arena_bytes_; }
+    int32_t GetSlot(int moe_idx, int expert_id) const noexcept;
     const Mxfp4SlotGeometry& Geometry() const noexcept { return geom_; }
     const MistralLarge5CacheStats& Stats() const noexcept { return stats_; }
     void ResetStats() noexcept { stats_ = {}; }
@@ -107,11 +169,21 @@ public:
     static bool ValidateNoE8m0NaN(const uint8_t* scales, size_t bytes);
 
 private:
+    struct ResidentEntry {
+        int32_t moe_idx = -1;
+        int32_t expert_id = -1;
+    };
+
     bool AllocatePools(Context& ctx, int num_gpu_slots, std::string* error_message);
+    void StartCpuCoordinator();
+    void StopCpuCoordinator() noexcept;
+    void CpuCoordinatorLoop();
+    void WaitPrefillBankCompute(int bank);
     void EnsureDispatchScratch(Context& ctx, int max_dispatches);
     void EnsureGroupedScratch(Context& ctx, int max_rows);
     aurex::MoeMxfp4SlotDesc MakeDesc(uint8_t* slot_base) const noexcept;
     uint8_t* HostExpertPtr(int moe_idx, int expert_id) const noexcept;
+    void ExchangeHostOwner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept;
 
     Context* ctx_ = nullptr;
     MistralLarge5CacheConfig cfg_{};
@@ -121,9 +193,19 @@ private:
     size_t gpu_pool_bytes_ = 0;
     size_t staging_vram_bytes_ = 0;
     size_t host_arena_bytes_ = 0;
+    bool using_large_pages_ = false;
+    bool adaptive_enabled_ = true;
+    bool cpu_overlap_active_ = false;
+    int cpu_threads_active_ = 0;
 
     // Flat table [num_moe_layers * num_experts_per_layer]: >= 0 GPU slot, -1 host arena
     std::vector<int32_t> slot_table_;
+    std::vector<ResidentEntry> slot_to_expert_;
+    std::vector<int> layer_slot_begin_;
+    std::vector<int> layer_slot_end_;
+    std::vector<float> usage_;
+    std::vector<uint64_t> access_count_;
+    int swap_step_counter_ = 0;
 
     // GPU resident pool (chunked allocations <= 64 slots)
     std::vector<uint8_t*> gpu_chunks_;
@@ -131,16 +213,64 @@ private:
     std::vector<aurex::MoeMxfp4SlotDesc> resident_descs_h_;
     aurex::MoeMxfp4SlotDesc* resident_descs_dev_ = nullptr;
 
-    // Complementary Host RAM arena (aligned_malloc chunks <= 64 experts)
+    // Complementary Host RAM arena (2MB large pages preferred, fallback _aligned_malloc)
     std::vector<uint8_t*> host_chunks_;
+    std::vector<bool> host_chunk_large_;
     std::vector<uint8_t*> host_expert_ptrs_;
 
-    // Double-buffered staging (2 banks) + dedicated copy queue
+    // Double-buffered staging (2 banks) + dedicated in-order copy queue
     std::unique_ptr<sycl::queue> copy_q_;
     uint8_t* staging_dev_[2] = {nullptr, nullptr};
     uint8_t* pinned_host_[2] = {nullptr, nullptr};
     aurex::MoeMxfp4SlotDesc* staging_descs_dev_[2] = {nullptr, nullptr};
     std::vector<aurex::MoeMxfp4SlotDesc> staging_descs_h_[2];
+    sycl::event bank_compute_ev_[2]{};
+    bool bank_compute_pending_[2] = {false, false};
+
+    // Pending async adaptive swap state
+    bool swap_in_flight_ = false;
+    sycl::event swap_d2h_ev_{};
+    std::vector<MistralLarge5SwapPlan> pending_swaps_;
+
+    // Async CPU cold-expert coordinator state (hot-path zero-alloc for tokens <= 4, top_k <= 16)
+    static constexpr int kMaxAsyncPairs = 64;
+    std::unique_ptr<ops::cpu::CpuTilePool> cpu_pool_;
+    std::thread coord_thread_;
+    std::mutex coord_mutex_;
+    std::condition_variable coord_cv_;
+    bool coord_stop_ = false;
+    bool job_pending_ = false;
+    bool route_parsed_ = false;
+    bool job_done_ = false;
+    bool job_in_flight_ = false;
+    int job_moe_idx_ = 0;
+    int job_tokens_ = 0;
+    int job_bank_ = 0;
+    sycl::event job_route_ev_{};
+
+    int active_out_bank_ = 0;
+    int32_t* pinned_ids_h_ = nullptr;
+    bf16* pinned_z_h_ = nullptr;
+    float* pinned_cpu_out_h_[2] = {nullptr, nullptr};
+    sycl::event cpu_out_reader_ev_[2]{};
+    bool cpu_out_reader_pending_[2] = {false, false};
+
+    int* pinned_disp_sel_h_ = nullptr;   // [num_moe_layers * kMaxAsyncPairs]
+    int* pinned_disp_ranks_h_ = nullptr;
+    int* pinned_disp_toks_h_ = nullptr;
+
+    std::vector<int> hit_slots_h_;
+    std::vector<int> hit_ranks_h_;
+    std::vector<int> hit_toks_h_;
+    std::vector<int> miss_flat_h_;
+    std::vector<ops::cpu::Mxfp4CpuTask> miss_tasks_h_;
+    std::vector<float> cpu_tmp_out_h_;
+    uint64_t cpu_rank_mask_ = 0;
+
+    // Reusable sync/fallback host vectors
+    std::vector<int32_t> sync_ids_h_;
+    std::vector<int> sync_hit_slots_, sync_hit_ranks_, sync_hit_toks_;
+    std::vector<int> sync_miss_eids_, sync_miss_ranks_, sync_miss_toks_;
 
     // Reusable execution scratch
     int disp_cap_ = 0;
@@ -154,6 +284,8 @@ private:
     bf16* grp_h_dev_ = nullptr;
     float* grp_o_dev_ = nullptr;
     int32_t* grp_off_dev_ = nullptr;
+    int32_t* grp_tok_dev_ = nullptr;
+    int32_t* grp_rank_dev_ = nullptr;
 
     MistralLarge5CacheStats stats_{};
 };

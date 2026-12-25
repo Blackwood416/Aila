@@ -636,6 +636,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 5. Warmup to amortize first-run JIT/primitive costs
         auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
+        auto* ml5_warmup_backend=dynamic_cast<MistralLarge5Backend*>(backend_.get());
+        if(ml5_warmup_backend)ml5_warmup_backend->SetAdaptiveEnabled(false);
         std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
         bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
@@ -982,6 +984,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         AILA_LOG_INFO("========================================");
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(true);
+        if(ml5_warmup_backend)ml5_warmup_backend->SetAdaptiveEnabled(true);
         AILA_LOG_INFO("  Engine ready!");
         AILA_LOG_INFO("========================================");
 

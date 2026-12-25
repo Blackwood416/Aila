@@ -4,6 +4,8 @@
 #include "../utils/EnvUtils.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -86,10 +88,34 @@ MistralLarge5Backend::Session::~Session() {
 }
 
 MistralLarge5Backend::~MistralLarge5Backend() {
+    if (profile_enabled_ && prof_decode_steps_ > 0) {
+        LogProfileSummary("final");
+    }
     expert_cache_.Release();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
     }
+}
+
+void MistralLarge5Backend::LogProfileSummary(const char* tag) const {
+    if (prof_decode_steps_ == 0) return;
+    const double n = static_cast<double>(prof_decode_steps_);
+    const auto& st = expert_cache_.Stats();
+    AILA_LOG_INFO("[ML5 Profile:%s] steps=%llu total=%.2f ms/tok (router_down=%.2f attn_shared=%.2f gpu_moe=%.2f cpu_join=%.2f up_add=%.2f lm_head=%.2f) hit=%.1f%% (%llu/%llu) cpu_cold=%llu swaps=%llu",
+                  tag,
+                  static_cast<unsigned long long>(prof_decode_steps_),
+                  prof_total_ms_ / n,
+                  prof_router_down_ms_ / n,
+                  prof_attn_shared_ms_ / n,
+                  prof_gpu_moe_ms_ / n,
+                  prof_cpu_join_ms_ / n,
+                  prof_up_add_ms_ / n,
+                  prof_lm_head_ms_ / n,
+                  st.hit_rate() * 100.0,
+                  static_cast<unsigned long long>(st.cache_hits),
+                  static_cast<unsigned long long>(st.cache_hits + st.cache_misses),
+                  static_cast<unsigned long long>(st.cpu_cold_experts),
+                  static_cast<unsigned long long>(st.swaps_executed));
 }
 
 bool MistralLarge5Backend::LoadOwnedMlxF16(Context& ctx,
@@ -166,6 +192,10 @@ bool MistralLarge5Backend::load(Context& ctx,
     max_seq_len_ = max_seq_len;
     backbone_gpu_bytes_ = 0;
     prefill_chunk_ = std::max(1, aila::env::read_int("AILA_ML5_PREFILL_CHUNK", 128));
+    profile_enabled_ = aila::env::read_flag("AILA_ML5_PROFILE", false);
+    prof_decode_steps_ = 0;
+    prof_router_down_ms_ = prof_attn_shared_ms_ = prof_gpu_moe_ms_ = 0.0;
+    prof_cpu_join_ms_ = prof_up_add_ms_ = prof_lm_head_ms_ = prof_total_ms_ = 0.0;
     session_owner_ = std::make_shared<SessionOwner>();
     default_session_.reset();
     expert_cache_.Release();
@@ -298,17 +328,39 @@ bool MistralLarge5Backend::load(Context& ctx,
         ccfg.num_gpu_slots = aila::env::read_int("AILA_ML5_GPU_SLOTS", -1);
         ccfg.staging_slots = std::max(1, aila::env::read_int("AILA_ML5_STAGING_SLOTS", 16));
         ccfg.vram_reserve_mb = aila::env::read_int("AILA_ML5_VRAM_RESERVE_MB", 1500);
+        ccfg.use_large_pages = aila::env::read_flag("AILA_ML5_HOST_ARENA_LARGE_PAGES", true);
+        ccfg.enable_cpu_overlap = aila::env::read_flag("AILA_ML5_CPU_OVERLAP", true);
+        ccfg.cpu_threads = aila::env::read_int("AILA_ML5_CPU_THREADS", -1);
+        ccfg.cpu_exact_f32 = aila::env::read_flag("AILA_ML5_CPU_EXACT_F32", false);
+        ccfg.adaptive_swap_freq = aila::env::read_int("AILA_ML5_ADAPTIVE_SWAP_FREQ", 8);
+        ccfg.adaptive_max_swaps = aila::env::read_int("AILA_ML5_MAX_SWAPS", 4);
+        ccfg.adaptive_swap_min_pos = aila::env::read_int("AILA_ML5_ADAPTIVE_SWAP_MIN_POS", 16);
+        {
+            const std::string dec_str = aila::env::read_string("AILA_ML5_ADAPTIVE_SWAP_DECAY", "");
+            if (!dec_str.empty()) {
+                const float parsed = std::strtof(dec_str.c_str(), nullptr);
+                if (parsed > 0.0f && parsed <= 1.0f) ccfg.adaptive_swap_decay = parsed;
+            }
+        }
         if (!expert_cache_.LoadFromModelWeights(ctx, weights, moe_prefixes, ccfg, error_message)) {
             return false;
         }
 
-        // Release all 13 safetensors shard mappings immediately to free OS cache pressure.
+        // Release any remaining safetensors shard mappings immediately to free OS cache pressure.
         const size_t released = weights.release_unused_shards({});
-        AILA_LOG_INFO("[MistralLarge5] Released %zu safetensors shard mapping(s); GPU pool=%.2f GB, staging=%.1f MB, Host arena=%.2f GB",
+        AILA_LOG_INFO("[MistralLarge5] Remaining shards released=%zu; GPU pool=%.2f GB, staging=%.1f MB, Host arena=%.2f GB (large_pages=%d), cpu_overlap=%d (threads=%d, exact_f32=%d), swap_freq=%d max_swaps=%d min_pos=%d decay=%.2f",
                       released,
                       expert_cache_.GpuPoolBytes() / (1024.0 * 1024.0 * 1024.0),
                       expert_cache_.StagingVramBytes() / (1024.0 * 1024.0),
-                      expert_cache_.HostArenaBytes() / (1024.0 * 1024.0 * 1024.0));
+                      expert_cache_.HostArenaBytes() / (1024.0 * 1024.0 * 1024.0),
+                      expert_cache_.UsingLargePages() ? 1 : 0,
+                      expert_cache_.CpuOverlapEnabled() ? 1 : 0,
+                      expert_cache_.CpuThreads(),
+                      ccfg.cpu_exact_f32 ? 1 : 0,
+                      ccfg.adaptive_swap_freq,
+                      ccfg.adaptive_max_swaps,
+                      ccfg.adaptive_swap_min_pos,
+                      ccfg.adaptive_swap_decay);
 
         // Allocate default session and initial scratch.
         default_session_ = CreateSession(ctx);
@@ -465,26 +517,57 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
     const int vd = cfg_.linear_value_head_dim;
     const int K_conv = cfg_.linear_conv_kernel_dim;
 
+    // Ensure any adaptive swap from the previous step finishes before touching expert slots.
+    expert_cache_.CompletePendingSwaps();
+
     int offset = 0;
     while (offset < count) {
         const int T = std::min(chunk, count - offset);
         const int kv_pos = session.current_len_;
         const int* ids_dev = token_ids_device ? (token_ids_device + offset) : nullptr;
         const int* ids_host = options.host_token_ids ? (options.host_token_ids + offset) : nullptr;
+        const bool is_decode_step = (T == 1 && options.need_logits);
+        const bool prof = profile_enabled_ && is_decode_step;
+        using clk = std::chrono::steady_clock;
+        const auto t_step0 = prof ? clk::now() : clk::time_point{};
+        auto ms_since = [](clk::time_point a, clk::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
 
         // 1. Host 8-bit embedding lookup -> 3-stream wide residual init
         EmbedTokensHost(ctx, ids_dev, T, ids_host, embed_buf_);
         ops::wide_residual_init(ctx, embed_buf_, streams_, T, S, D);
 
         // 2. Run 40 hybrid layers
+        const bool bias_on_logits = (cfg_.router_bias_space == "logit");
         for (size_t li = 0; li < layers_.size(); ++li) {
             auto& lw = layers_[li];
             auto& ls = session.layers_[li];
+            const bool use_async_moe = (lw.spec.ffn_type == "moe") && (T <= 4) &&
+                                       expert_cache_.CpuOverlapEnabled();
+
+            clk::time_point t_rd0{}, t_rd1{}, t_as1{}, t_gm1{}, t_cj1{}, t_ua1{};
+            if (use_async_moe) {
+                // Pre-Mixer shortcut read -> Router -> Down -> kick off async CPU cold experts!
+                if (prof) t_rd0 = clk::now();
+                ops::wide_read_rms_norm(ctx, streams_, lw.shortcut_read_logit, lw.shortcut_norm_w,
+                                        x_sc_, T, S, D, cfg_.rms_norm_eps);
+                ops::linear_bf16_w_out(ctx, x_sc_, lw.gate_weight, router_logits_,
+                                       T, D, cfg_.n_routed_experts);
+                ops::moe_router_sigmoid_topk_f32(
+                    ctx, router_logits_, lw.router_biases, topk_ids_, topk_weights_,
+                    T, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
+                    cfg_.routed_scaling_factor, bias_on_logits);
+                lw.down_proj.lin.forward(ctx, x_sc_, moe_z_, T);
+                expert_cache_.StartDecodeLayerAsync(
+                    ctx, lw.moe_idx, moe_z_.data_as<bf16>(), topk_ids_.data_as<int32_t>(), T);
+                if (prof) t_rd1 = clk::now();
+            }
 
             ops::wide_read_rms_norm(ctx, streams_, lw.attn_read_logit, lw.input_ln_w,
                                     x_mix_, T, S, D, cfg_.rms_norm_eps);
-            // CRITICAL: read shortcut MoE input BEFORE mixer writes streams!
-            if (lw.spec.ffn_type == "moe") {
+            // CRITICAL (sync/prefill path): read shortcut MoE input BEFORE mixer writes streams!
+            if (lw.spec.ffn_type == "moe" && !use_async_moe) {
                 ops::wide_read_rms_norm(ctx, streams_, lw.shortcut_read_logit, lw.shortcut_norm_w,
                                         x_sc_, T, S, D, cfg_.rms_norm_eps);
             }
@@ -547,37 +630,58 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                                             cfg_.activation_tanh_clamp_scale);
                     lw.dense_w2.lin.forward(ctx, dense_act_, u_ffn_, T);
                 } else {
-                    // Shared expert
+                    // Shared expert (runs on GPU concurrently with CPU cold experts when use_async_moe)
                     lw.shared_w1.lin.forward(ctx, x_ffn_, shared_h_, T);
                     ops::clamped_relu2_bf16(ctx, shared_h_, shared_act_,
                                             static_cast<int64_t>(T) * cfg_.moe_intermediate_size,
                                             cfg_.activation_tanh_clamp_scale);
                     lw.shared_w2.lin.forward(ctx, shared_act_, shared_out_, T);
 
-                    // Router on pre-mixer x_sc_
-                    ops::linear_bf16_w_out(ctx, x_sc_, lw.gate_weight, router_logits_,
-                                           T, D, cfg_.n_routed_experts);
-                    const bool bias_on_logits = (cfg_.router_bias_space == "logit");
-                    ops::moe_router_sigmoid_topk_f32(
-                        ctx, router_logits_, lw.router_biases, topk_ids_, topk_weights_,
-                        T, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
-                        cfg_.routed_scaling_factor, bias_on_logits);
-
-                    // Latent down -> routed MXFP4 experts -> weighted sum + RMSNorm -> latent up
-                    lw.down_proj.lin.forward(ctx, x_sc_, moe_z_, T);
-                    expert_cache_.ForwardLayer(
-                        ctx, lw.moe_idx,
-                        moe_z_.data_as<bf16>(),
-                        topk_ids_.data_as<int32_t>(),
-                        moe_rank_acc_.data_as<float>(),
-                        T);
-                    ops::moe_weighted_sum_rmsnorm_bf16(
-                        ctx, moe_rank_acc_, topk_weights_, lw.routed_norm_w, moe_y_lat_,
-                        T, cfg_.num_experts_per_tok, cfg_.moe_latent_size, cfg_.rms_norm_eps);
+                    if (use_async_moe) {
+                        if (prof) t_as1 = clk::now();
+                        expert_cache_.SubmitDecodeGpuHits(
+                            ctx, lw.moe_idx, moe_z_.data_as<bf16>(), moe_rank_acc_.data_as<float>());
+                        if (prof) t_gm1 = clk::now();
+                        const float* cpu_host_ptr = nullptr;
+                        const uint64_t cpu_mask = expert_cache_.JoinDecodeCpuCold(&cpu_host_ptr);
+                        if (prof) t_cj1 = clk::now();
+                        ops::moe_weighted_sum_rmsnorm_hetero_bf16(
+                            ctx, moe_rank_acc_, cpu_host_ptr, cpu_mask,
+                            topk_weights_, lw.routed_norm_w, moe_y_lat_,
+                            T, cfg_.num_experts_per_tok, cfg_.moe_latent_size, cfg_.rms_norm_eps);
+                        if (cpu_mask != 0ULL) {
+                            expert_cache_.RecordCpuOutConsumer(ctx);
+                        }
+                    } else {
+                        // Sync/prefill path: router + latent down -> ForwardLayer -> reduce
+                        ops::linear_bf16_w_out(ctx, x_sc_, lw.gate_weight, router_logits_,
+                                               T, D, cfg_.n_routed_experts);
+                        ops::moe_router_sigmoid_topk_f32(
+                            ctx, router_logits_, lw.router_biases, topk_ids_, topk_weights_,
+                            T, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
+                            cfg_.routed_scaling_factor, bias_on_logits);
+                        lw.down_proj.lin.forward(ctx, x_sc_, moe_z_, T);
+                        expert_cache_.ForwardLayer(
+                            ctx, lw.moe_idx,
+                            moe_z_.data_as<bf16>(),
+                            topk_ids_.data_as<int32_t>(),
+                            moe_rank_acc_.data_as<float>(),
+                            T);
+                        ops::moe_weighted_sum_rmsnorm_bf16(
+                            ctx, moe_rank_acc_, topk_weights_, lw.routed_norm_w, moe_y_lat_,
+                            T, cfg_.num_experts_per_tok, cfg_.moe_latent_size, cfg_.rms_norm_eps);
+                    }
                     lw.up_proj.lin.forward(ctx, moe_y_lat_, moe_routed_out_, T);
-
                     ops::bf16_add_out(ctx, moe_routed_out_, shared_out_, u_ffn_,
                                       static_cast<int64_t>(T) * D);
+                    if (prof && use_async_moe) {
+                        t_ua1 = clk::now();
+                        prof_router_down_ms_ += ms_since(t_rd0, t_rd1);
+                        prof_attn_shared_ms_ += ms_since(t_rd1, t_as1);
+                        prof_gpu_moe_ms_ += ms_since(t_as1, t_gm1);
+                        prof_cpu_join_ms_ += ms_since(t_gm1, t_cj1);
+                        prof_up_add_ms_ += ms_since(t_cj1, t_ua1);
+                    }
                 }
                 ops::wide_write_inplace(ctx, streams_, u_ffn_, lw.ffn_write_logit, lw.ffn_ret_logit,
                                         T, S, D, cfg_.wide_residual_max_forget);
@@ -588,6 +692,11 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
         offset += T;
 
         if (offset == count && options.need_logits) {
+            if (is_decode_step) {
+                sycl::event moe_done_ev = ctx.queue().ext_oneapi_submit_barrier();
+                expert_cache_.AdaptiveSwapIfDue(session.current_len_, &moe_done_ev);
+            }
+            const auto t_lm0 = prof ? clk::now() : clk::time_point{};
             ops::wide_read_rms_norm(ctx, streams_, wide_readout_logit_, final_norm_w_,
                                     h_out_, T, S, D, cfg_.rms_norm_eps);
             Tensor last_h = Tensor::view(
@@ -595,6 +704,15 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                 h_out_.data_as<bf16>() + static_cast<size_t>(T - 1) * D,
                 {1, D}, aila::DType::bf16);
             lm_head_.lin.forward(ctx, last_h, logits_, 1);
+            if (prof) {
+                const auto t_lm1 = clk::now();
+                prof_lm_head_ms_ += ms_since(t_lm0, t_lm1);
+                prof_total_ms_ += ms_since(t_step0, t_lm1);
+                ++prof_decode_steps_;
+                if ((prof_decode_steps_ % 32) == 0) {
+                    LogProfileSummary("tick");
+                }
+            }
         }
     }
     return logits_;
@@ -605,6 +723,7 @@ void MistralLarge5Backend::reset() {
 }
 
 void MistralLarge5Backend::Reset(Session& session) {
+    expert_cache_.CompletePendingSwaps();
     if (ctx_) ctx_->synchronize();
     for (auto& ls : session.layers_) {
         if (ls.is_linear) {

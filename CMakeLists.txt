@@ -310,6 +310,7 @@ set(CORE_OPS_SOURCES
     src/ops/QsaKvStreamOps.cpp
     src/ops/MuseGlimmerOps.cpp
     src/ops/MistralLarge5Ops.cpp
+    src/ops/MistralLarge5CpuExpertOps.cpp
 )
 
 # Family-scoped model & engine source lists (acyclic DAG)
@@ -687,6 +688,7 @@ aila_configure_sycl_pch()
 set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
+    src/ops/MistralLarge5CpuExpertOps.cpp
     src/core/ContextAurex.cpp
     src/core/InterGpuTransport.cpp
 )
@@ -1349,6 +1351,9 @@ target_include_directories(AilaMistralLarge5Tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(AilaMistralLarge5Tests PRIVATE AilaModelMistral5)
+if(NOT MSVC)
+    target_compile_options(AilaMistralLarge5Tests PRIVATE -mavx2 -mfma)
+endif()
 add_test(NAME AilaMistralLarge5Tests COMMAND AilaMistralLarge5Tests)
 set_tests_properties(AilaMistralLarge5Tests PROPERTIES
     LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu TIMEOUT 300)
@@ -1415,9 +1420,11 @@ target_link_libraries(AilaQwen4ExpCpuExpertTests PRIVATE AilaCoreOps)
 if(MSVC)
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE /arch:AVX2)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE -mavx2 -mfma)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 add_test(NAME AilaQwen4ExpCpuExpertTests COMMAND AilaQwen4ExpCpuExpertTests)
 set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES

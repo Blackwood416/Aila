@@ -5,6 +5,8 @@
 
 namespace ops {
 
+using bf16 = sycl::ext::oneapi::bfloat16;
+
 // Broadcast embed [tokens, hidden] BF16 -> streams [tokens, num_streams, hidden] BF16.
 void wide_residual_init(Context& ctx,
                         const Tensor& embed_bf16,
@@ -176,6 +178,38 @@ void moe_weighted_sum_rmsnorm_bf16(Context& ctx,
                                    int top_k,
                                    int L,
                                    float eps);
+
+// Heterogeneous variant reading CPU cold-expert rows directly from pinned host USM
+// without an H2D copy. Bit `t * top_k + r` set in `cpu_rank_mask` selects `cpu_rank_out_host`.
+// Supports tokens * top_k <= 64.
+void moe_weighted_sum_rmsnorm_hetero_bf16(Context& ctx,
+                                          const Tensor& rank_acc_f32,
+                                          const float* cpu_rank_out_host,
+                                          uint64_t cpu_rank_mask,
+                                          const Tensor& topk_weights_f32,
+                                          const Tensor& norm_w_bf16,
+                                          Tensor& out_bf16,
+                                          int tokens,
+                                          int top_k,
+                                          int L,
+                                          float eps);
+
+// Prefill GPU-side gather/scatter for grouped MXFP4 expert batches (avoids D2H/H2D roundtrips).
+void mxfp4_gather_rows_bf16(Context& ctx,
+                            const bf16* src_latent,
+                            const int32_t* row_tok_dev,
+                            bf16* dst_a,
+                            int rows,
+                            int L);
+
+void mxfp4_scatter_rank_f32(Context& ctx,
+                            const float* src_o,
+                            const int32_t* row_tok_dev,
+                            const int32_t* row_rank_dev,
+                            float* dst_rank_acc,
+                            int rows,
+                            int top_k,
+                            int L);
 
 // Elementwise BF16 add: out = a + b.
 void bf16_add_out(Context& ctx,

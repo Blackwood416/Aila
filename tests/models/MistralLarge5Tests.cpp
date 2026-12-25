@@ -1,6 +1,7 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "models/MistralLarge5ExpertCache.hpp"
+#include "ops/MistralLarge5CpuExpertOps.hpp"
 #include "ops/MistralLarge5Ops.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
@@ -464,6 +465,338 @@ void test_real_metadata_and_tokenizer() {
                 tok.vocab_size(), samples.size(), chat_ids.size());
 }
 
+float cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    const double den = std::sqrt(na) * std::sqrt(nb);
+    return (den > 0.0) ? static_cast<float>(dot / den) : 0.0f;
+}
+
+void test_router_parallel_vs_ref(Context& ctx) {
+    const int T = 4, E = 512, TK = 10;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> rl(T * E), rb(E);
+    for (auto& v : rl) v = dist(rng);
+    for (auto& v : rb) v = dist(rng) * 0.25f;
+    // Inject exact tie at row 2 to test lower-ID tie-breaking.
+    for (int e : {5, 19, 300, 501}) {
+        rl[2 * E + e] = 10.0f;
+        rb[e] = 0.0f;
+    }
+    // Inject exact all-equal row 3.
+    for (int e = 0; e < E; ++e) rl[3 * E + e] = 1.5f;
+
+    Tensor t_rl = Tensor::allocate(ctx, {T, E}, aila::DType::f32);
+    Tensor t_rb = Tensor::allocate(ctx, {E}, aila::DType::f32);
+    Tensor t_id = Tensor::allocate(ctx, {T, TK}, aila::DType::s32);
+    Tensor t_tw = Tensor::allocate(ctx, {T, TK}, aila::DType::f32);
+    ctx.memcpy_h2d(t_rl.data(), rl.data(), rl.size() * 4);
+    ctx.memcpy_h2d(t_rb.data(), rb.data(), rb.size() * 4);
+
+    for (bool on_logit : {false, true}) {
+        ops::moe_router_sigmoid_topk_f32(ctx, t_rl, t_rb, t_id, t_tw, T, E, TK, 3.16f, on_logit);
+        ctx.synchronize();
+        std::vector<int32_t> gid(T * TK);
+        std::vector<float> gw(T * TK);
+        ctx.memcpy_d2h(gid.data(), t_id.data(), gid.size() * 4);
+        ctx.memcpy_d2h(gw.data(), t_tw.data(), gw.size() * 4);
+
+        bool id_ok = true;
+        std::vector<float> rw(T * TK);
+        for (int t = 0; t < T; ++t) {
+            std::vector<int32_t> order(E);
+            for (int e = 0; e < E; ++e) order[e] = e;
+            auto key = [&](int e) {
+                const float lg = rl[t * E + e];
+                return on_logit ? (lg + rb[e]) : (sig(lg) + rb[e]);
+            };
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                const float ka = key(a), kb = key(b);
+                return (ka != kb) ? (ka > kb) : (a < b);
+            });
+            float wsum = 0.0f;
+            for (int k = 0; k < TK; ++k) wsum += sig(rl[t * E + order[k]]);
+            for (int k = 0; k < TK; ++k) {
+                if (gid[t * TK + k] != order[k]) id_ok = false;
+                rw[t * TK + k] = sig(rl[t * E + order[k]]) / wsum * 3.16f;
+            }
+        }
+        if (!id_ok) {
+            std::printf("[FAIL] router_parallel_%s ids mismatch\n", on_logit ? "logit" : "score");
+            ++g_failures;
+        } else {
+            check_close(on_logit ? "router_parallel_logit" : "router_parallel_score", gw, rw, 1e-4f, 1e-4f);
+        }
+    }
+}
+
+void test_mxfp4_cpu_vs_gpu(Context& ctx) {
+    // 1. Realistic NemoChonk geometry (L=768, Eh=4096) with 3 tasks (2 tokens)
+    const int L = 768, Eh = 4096, count = 3, tokens = 2;
+    const float clamp_scale = 16.0f;
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> wdist(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+
+    std::vector<std::vector<uint32_t>> p1s(count), p2s(count);
+    std::vector<std::vector<uint8_t>> s1s(count), s2s(count);
+    std::vector<aurex::MoeMxfp4SlotDesc> h_descs(count);
+    std::vector<ops::cpu::Mxfp4CpuTask> tasks(count);
+    std::vector<void*> dev_allocs;
+    auto up = [&](const void* src, size_t bytes) -> void* {
+        void* p = ctx.alloc_device(bytes);
+        ctx.memcpy_h2d(p, src, bytes);
+        dev_allocs.push_back(p);
+        return p;
+    };
+    for (int i = 0; i < count; ++i) {
+        std::vector<float> w1(static_cast<size_t>(Eh) * L), w2(static_cast<size_t>(L) * Eh);
+        for (auto& v : w1) v = wdist(rng);
+        for (auto& v : w2) v = wdist(rng);
+        aurex::quantize_mxfp4_host(w1.data(), Eh, L, p1s[i], s1s[i]);
+        aurex::quantize_mxfp4_host(w2.data(), L, Eh, p2s[i], s2s[i]);
+        // Force a subnormal e=0 scale block to verify parity.
+        if (i == 0) {
+            s1s[i][0] = 0u;
+            s2s[i][0] = 0u;
+        }
+        h_descs[i].w1_weight = static_cast<const uint32_t*>(up(p1s[i].data(), p1s[i].size() * 4));
+        h_descs[i].w1_scales = static_cast<const uint8_t*>(up(s1s[i].data(), s1s[i].size()));
+        h_descs[i].w2_weight = static_cast<const uint32_t*>(up(p2s[i].data(), p2s[i].size() * 4));
+        h_descs[i].w2_scales = static_cast<const uint8_t*>(up(s2s[i].data(), s2s[i].size()));
+
+        tasks[i].slot.w1_weight = p1s[i].data();
+        tasks[i].slot.w1_scales = s1s[i].data();
+        tasks[i].slot.w2_weight = p2s[i].data();
+        tasks[i].slot.w2_scales = s2s[i].data();
+        tasks[i].token = (i == 2) ? 1 : 0;
+    }
+
+    std::vector<bf16> x(tokens * L);
+    for (auto& v : x) v = bf16(xdist(rng));
+    std::vector<int> sel = {0, 1, 2}, ranks = {0, 1, 0}, toks = {0, 0, 1};
+
+    Tensor t_x = Tensor::allocate(ctx, {tokens, L}, aila::DType::bf16);
+    Tensor t_h = Tensor::allocate(ctx, {count, Eh}, aila::DType::bf16);
+    Tensor t_out = Tensor::allocate(ctx, {tokens, 2, L}, aila::DType::f32);
+    auto* d_descs = static_cast<aurex::MoeMxfp4SlotDesc*>(up(h_descs.data(), count * sizeof(aurex::MoeMxfp4SlotDesc)));
+    auto* d_sel = static_cast<int*>(up(sel.data(), count * 4));
+    auto* d_ranks = static_cast<int*>(up(ranks.data(), count * 4));
+    auto* d_toks = static_cast<int*>(up(toks.data(), count * 4));
+    ctx.memcpy_h2d(t_x.data(), x.data(), x.size() * 2);
+    ctx.queue().memset(t_out.data(), 0, t_out.size_bytes());
+
+    aurex::moe_mxfp4_w1_clamped_relu2_bf16(
+        ctx.aurex(), d_descs, d_sel, d_toks, t_x.data_as<bf16>(), t_h.data_as<bf16>(), count, L, Eh, clamp_scale);
+    aurex::moe_mxfp4_w2_to_rank_f32(
+        ctx.aurex(), d_descs, d_sel, d_ranks, d_toks, t_h.data_as<bf16>(), t_out.data_as<float>(), count, 2, Eh, L);
+    ctx.synchronize();
+
+    std::vector<float> gpu_raw(tokens * 2 * L);
+    ctx.memcpy_d2h(gpu_raw.data(), t_out.data(), gpu_raw.size() * 4);
+    std::vector<float> gpu_ref(count * L);
+    for (int i = 0; i < count; ++i) {
+        const size_t src_off = (static_cast<size_t>(toks[i]) * 2 + ranks[i]) * L;
+        std::copy(gpu_raw.begin() + src_off, gpu_raw.begin() + src_off + L, gpu_ref.begin() + static_cast<size_t>(i) * L);
+    }
+
+    ops::cpu::CpuTilePool pool(4, 3);
+    std::vector<float> cpu_f32(count * L), cpu_q8(count * L);
+    ops::cpu::mxfp4_cpu_expert_batch_forward(
+        tasks.data(), count, x.data(), tokens, cpu_f32.data(), L, Eh, clamp_scale, &pool, /*exact_f32=*/true);
+    ops::cpu::mxfp4_cpu_expert_batch_forward(
+        tasks.data(), count, x.data(), tokens, cpu_q8.data(), L, Eh, clamp_scale, &pool, /*exact_f32=*/false);
+
+    const float cos_f32 = cosine_sim(cpu_f32, gpu_ref);
+    const float cos_q8 = cosine_sim(cpu_q8, gpu_ref);
+    float max_f32 = 0.0f, max_q8 = 0.0f;
+    for (size_t i = 0; i < gpu_ref.size(); ++i) {
+        max_f32 = std::max(max_f32, std::abs(cpu_f32[i] - gpu_ref[i]));
+        max_q8 = std::max(max_q8, std::abs(cpu_q8[i] - gpu_ref[i]));
+    }
+    if (cos_f32 < 0.9999f || max_f32 > 1e-2f) {
+        std::printf("[FAIL] mxfp4_cpu_exact_f32_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_f32, max_f32);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] mxfp4_cpu_exact_f32_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_f32, max_f32);
+    }
+    if (cos_q8 < 0.999f) {
+        std::printf("[FAIL] mxfp4_cpu_q8_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_q8, max_q8);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] mxfp4_cpu_q8_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_q8, max_q8);
+    }
+
+    for (void* p : dev_allocs) ctx.free_device(p);
+}
+
+void test_adaptive_swap_roundtrip(Context& ctx) {
+    aila::MistralLarge5CacheConfig cfg{};
+    cfg.num_moe_layers = 2;
+    cfg.num_experts_per_layer = 6;
+    cfg.latent_size = 64;
+    cfg.intermediate_size = 64;
+    cfg.top_k = 2;
+    cfg.clamp_scale = 16.0f;
+    cfg.staging_slots = 4;
+    cfg.enable_cpu_overlap = false;
+    cfg.use_large_pages = false;
+    cfg.candidate_min_usage = 2.0f;
+    cfg.hysteresis_threshold = 1.5f;
+
+    aila::MistralLarge5ExpertCache cache;
+    std::string err;
+    if (!cache.AllocateSynthetic(ctx, cfg, /*num_gpu_slots=*/4, &err)) {
+        std::printf("[FAIL] adaptive_swap_alloc: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    std::mt19937 rng(555);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    for (int l = 0; l < 2; ++l) {
+        for (int e = 0; e < 6; ++e) {
+            std::vector<float> w1(64 * 64), w2(64 * 64);
+            for (auto& v : w1) v = dist(rng);
+            for (auto& v : w2) v = dist(rng);
+            std::vector<uint32_t> p1, p2;
+            std::vector<uint8_t> s1, s2;
+            aurex::quantize_mxfp4_host(w1.data(), 64, 64, p1, s1);
+            aurex::quantize_mxfp4_host(w2.data(), 64, 64, p2, s2);
+            cache.WriteSyntheticExpert(l, e, p1.data(), s1.data(), p2.data(), s2.data());
+        }
+    }
+
+    // Record baseline output for all 6 experts in layer 0.
+    std::vector<bf16> lat(64);
+    for (auto& v : lat) v = bf16(dist(rng) * 2.0f);
+    Tensor t_lat = Tensor::allocate(ctx, {1, 64}, aila::DType::bf16);
+    Tensor t_ids = Tensor::allocate(ctx, {1, 2}, aila::DType::s32);
+    Tensor t_out = Tensor::allocate(ctx, {1, 2, 64}, aila::DType::f32);
+    ctx.memcpy_h2d(t_lat.data(), lat.data(), lat.size() * 2);
+
+    auto run_pair = [&](int e0, int e1) -> std::vector<float> {
+        int32_t pair[2] = {e0, e1};
+        ctx.memcpy_h2d(t_ids.data(), pair, 8);
+        cache.ForwardLayer(ctx, 0, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), t_out.data_as<float>(), 1);
+        ctx.synchronize();
+        std::vector<float> out(128);
+        ctx.memcpy_d2h(out.data(), t_out.data(), out.size() * 4);
+        return out;
+    };
+    const auto base01 = run_pair(0, 1);
+    const auto base23 = run_pair(2, 3);
+    const auto base45 = run_pair(4, 5);
+
+    // Push cold experts 4 and 5 well above victims 0 and 1.
+    for (int i = 0; i < 6; ++i) {
+        int32_t hot[2] = {4, 5};
+        cache.ObserveRouting(0, hot, 2, 1.0f);
+    }
+    cache.BeginSwapsAsync(/*max_per_layer=*/2, /*max_total=*/4);
+    cache.CompletePendingSwaps();
+
+    if (cache.GetSlot(0, 4) < 0 || cache.GetSlot(0, 5) < 0 ||
+        cache.GetSlot(0, 0) >= 0 || cache.GetSlot(0, 1) >= 0) {
+        std::printf("[FAIL] adaptive_swap_residency: s0=%d s1=%d s4=%d s5=%d\n",
+                    cache.GetSlot(0, 0), cache.GetSlot(0, 1), cache.GetSlot(0, 4), cache.GetSlot(0, 5));
+        ++g_failures;
+        return;
+    }
+
+    const auto after01 = run_pair(0, 1); // evicted victims now served from Host Arena
+    const auto after23 = run_pair(2, 3);
+    const auto after45 = run_pair(4, 5); // promoted candidates now served from GPU pool
+    check_close("adaptive_swap_roundtrip_01", after01, base01, 0.0f, 0.0f);
+    check_close("adaptive_swap_roundtrip_23", after23, base23, 0.0f, 0.0f);
+    check_close("adaptive_swap_roundtrip_45", after45, base45, 0.0f, 0.0f);
+}
+
+void test_hetero_async_vs_sync_parity(Context& ctx) {
+    aila::MistralLarge5CacheConfig cfg{};
+    cfg.num_moe_layers = 2;
+    cfg.num_experts_per_layer = 4;
+    cfg.latent_size = 64;
+    cfg.intermediate_size = 64;
+    cfg.top_k = 2;
+    cfg.clamp_scale = 16.0f;
+    cfg.staging_slots = 2;
+    cfg.use_large_pages = false;
+    cfg.enable_adaptive_swap = false;
+    cfg.enable_cpu_overlap = true;
+    cfg.cpu_threads = 2;
+    cfg.cpu_exact_f32 = true;
+
+    aila::MistralLarge5ExpertCache cache_async;
+    std::string err;
+    if (!cache_async.AllocateSynthetic(ctx, cfg, /*num_gpu_slots=*/4, &err)) {
+        std::printf("[FAIL] hetero_alloc: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+
+    std::mt19937 rng(888);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    for (int l = 0; l < 2; ++l) {
+        for (int e = 0; e < 4; ++e) {
+            std::vector<float> w1(64 * 64), w2(64 * 64);
+            for (auto& v : w1) v = dist(rng);
+            for (auto& v : w2) v = dist(rng);
+            std::vector<uint32_t> p1, p2;
+            std::vector<uint8_t> s1, s2;
+            aurex::quantize_mxfp4_host(w1.data(), 64, 64, p1, s1);
+            aurex::quantize_mxfp4_host(w2.data(), 64, 64, p2, s2);
+            cache_async.WriteSyntheticExpert(l, e, p1.data(), s1.data(), p2.data(), s2.data());
+        }
+    }
+
+    std::vector<bf16> lat(64), nw(64, bf16(1.0f));
+    for (auto& v : lat) v = bf16(dist(rng) * 2.0f);
+    std::vector<float> tw = {0.6f, 0.4f};
+    Tensor t_lat = Tensor::allocate(ctx, {1, 64}, aila::DType::bf16);
+    Tensor t_nw = Tensor::allocate(ctx, {64}, aila::DType::bf16);
+    Tensor t_tw = Tensor::allocate(ctx, {1, 2}, aila::DType::f32);
+    Tensor t_ids = Tensor::allocate(ctx, {1, 2}, aila::DType::s32);
+    Tensor t_acc_s = Tensor::allocate(ctx, {1, 2, 64}, aila::DType::f32);
+    Tensor t_acc_a = Tensor::allocate(ctx, {1, 2, 64}, aila::DType::f32);
+    Tensor t_y_s = Tensor::allocate(ctx, {1, 64}, aila::DType::bf16);
+    Tensor t_y_a = Tensor::allocate(ctx, {1, 64}, aila::DType::bf16);
+    ctx.memcpy_h2d(t_lat.data(), lat.data(), lat.size() * 2);
+    ctx.memcpy_h2d(t_nw.data(), nw.data(), nw.size() * 2);
+    ctx.memcpy_h2d(t_tw.data(), tw.data(), tw.size() * 4);
+
+    // Run 3 consecutive mixed-hit/miss layers to exercise both pinned CPU output banks.
+    const int32_t seq_ids[3][2] = {{0, 2}, {1, 3}, {2, 3}};
+    for (int step = 0; step < 3; ++step) {
+        const int moe_idx = step & 1;
+        ctx.memcpy_h2d(t_ids.data(), seq_ids[step], 8);
+        cache_async.ForwardLayer(ctx, moe_idx, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), t_acc_s.data_as<float>(), 1);
+        ops::moe_weighted_sum_rmsnorm_bf16(ctx, t_acc_s, t_tw, t_nw, t_y_s, 1, 2, 64, 1e-5f);
+
+        cache_async.StartDecodeLayerAsync(ctx, moe_idx, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), 1);
+        cache_async.SubmitDecodeGpuHits(ctx, moe_idx, t_lat.data_as<bf16>(), t_acc_a.data_as<float>());
+        const float* cpu_host_ptr = nullptr;
+        const uint64_t cpu_mask = cache_async.JoinDecodeCpuCold(&cpu_host_ptr);
+        ops::moe_weighted_sum_rmsnorm_hetero_bf16(
+            ctx, t_acc_a, cpu_host_ptr, cpu_mask, t_tw, t_nw, t_y_a, 1, 2, 64, 1e-5f);
+        if (cpu_mask != 0ULL) cache_async.RecordCpuOutConsumer(ctx);
+        ctx.synchronize();
+
+        std::vector<bf16> hs(64), ha(64);
+        ctx.memcpy_d2h(hs.data(), t_y_s.data(), 128);
+        ctx.memcpy_d2h(ha.data(), t_y_a.data(), 128);
+        std::vector<float> ref(64);
+        for (int i = 0; i < 64; ++i) ref[i] = static_cast<float>(hs[i]);
+        char label[64];
+        std::snprintf(label, sizeof(label), "hetero_async_vs_sync_step%d", step);
+        check_close_bf16(label, ha, ref, 2e-2f, 2e-2f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -473,7 +806,11 @@ int main() {
         test_wide_and_clamped_relu2(*ctx);
         test_gdp_conv_and_scan(*ctx);
         test_dsa_and_router(*ctx);
+        test_router_parallel_vs_ref(*ctx);
+        test_mxfp4_cpu_vs_gpu(*ctx);
         test_expert_cache_synthetic(*ctx);
+        test_adaptive_swap_roundtrip(*ctx);
+        test_hetero_async_vs_sync_parity(*ctx);
         test_real_metadata_and_tokenizer();
         if (g_failures > 0) {
             std::printf("[FAILED] %d failures\n", g_failures);

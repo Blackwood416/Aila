@@ -548,3 +548,27 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_ALLOW_VIRTUAL_PP` | bool | `0` | Allow duplicate GPU indices in `--pp-devices` / `AILA_PP_DEVICES` for single-card virtual multi-stage PP debugging. |
 | `AILA_ALLOW_DUPLICATE_DEVICES` | bool | `0` | Allow duplicate selectors in `--dp-devices` or overlapping P/D selectors in `--pd-prefill-devices` / `--pd-decode-devices` (testing only). |
 | `AILA_SKIP_PCIE_PROBE` | bool | `0` | Skip the lightweight startup `16 MiB` H2D/D2H host-pinned PCIe bandwidth probe in multi-GPU modes. |
+
+---
+
+## MistralLarge5 (`NemoChonk-Nano-95B`, `AILA_ML5_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_ML5_GPU_SLOTS` | int | `-1` (auto) | GPU resident MXFP4 expert slots (`-1` sizes automatically from live DXGI VRAM). |
+| `AILA_ML5_STAGING_SLOTS` | int | `16` | Expert slots per ping-pong H2D staging bank (2 banks). |
+| `AILA_ML5_VRAM_RESERVE_MB` | int | `1500` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
+| `AILA_ML5_PREFILL_CHUNK` | int | `128` | Maximum prompt tokens processed per prefill chunk. |
+| `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
+| `AILA_ML5_HOST_ARENA_PREFETCH` | bool | `1` | Issue advisory `PrefetchVirtualMemory` hints (1 MiB chunks) before copying each MoE layer from safetensors shards. |
+| `AILA_ML5_ARENA_FILL_THREADS` | int | `4` | Worker threads used to copy & validate cold experts into the Host RAM arena per layer (`1..16`). |
+| `AILA_ML5_ARENA_WORKING_SET_TRIM` | bool | `auto` (`1` when large pages active) | Call `SetProcessWorkingSetSize(-1, -1)` after each MoE layer finishes to release consumed mmap source pages. |
+| `AILA_ML5_CPU_OVERLAP` | bool | `1` | Overlap AVX2 CPU cold-expert execution with GPU `self_attn` + shared expert via pre-mixer routing and pinned host output readback (`0` uses pure GPU PCIe staging). |
+| `AILA_ML5_CPU_THREADS` | int | `clamp(cores * 2 / 3, 1, 12)` | `CpuTilePool` threads for cold MXFP4 experts (`12` on an 18-core host, `1..18`). |
+| `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8-AVX2 sparse-block dot products (`0`). |
+| `AILA_ML5_ADAPTIVE_SWAP_FREQ` | int | `8` | Decode token interval for intra-layer hysteresis adaptive hot-expert replacement. |
+| `AILA_ML5_MAX_SWAPS` | int | `4` | Maximum total expert swaps per adaptive swap interval. |
+| `AILA_ML5_ADAPTIVE_SWAP_MIN_POS` | int | `16` | Minimum sequence length before adaptive expert swaps trigger. |
+| `AILA_ML5_ADAPTIVE_SWAP_DECAY` | float | `0.85` | Usage counter decay factor applied after each adaptive swap interval. |
+| `AILA_ML5_PROFILE` | bool | `0` | Print decode timing breakdown (`router_down`, `attn_shared`, `gpu_moe`, `cpu_join`, `up_add`, `lm_head`), hit rate, and swap count every 32 tokens and at shutdown. |
+| `AILA_MISTRAL_REASONING_EFFORT` | string | `low` | Value written to `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` in the Tekken v15 chat template. |

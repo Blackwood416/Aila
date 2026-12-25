@@ -801,6 +801,9 @@ void moe_router_sigmoid_topk_f32(Context& ctx,
                 auto& s_scores = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(it.get_group());
                 const int t = static_cast<int>(it.get_group(0));
                 const int lid = static_cast<int>(it.get_local_id(0));
+                auto sg = it.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
                 const float* row = lp + static_cast<size_t>(t) * num_experts;
                 for (int e = lid; e < num_experts; e += kWg) {
                     const float lg = row[e];
@@ -810,45 +813,59 @@ void moe_router_sigmoid_topk_f32(Context& ctx,
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                if (lid == 0) {
+                if (sg_id == 0) {
                     int32_t* id_row = id_out + static_cast<size_t>(t) * top_k;
                     float* w_row = w_out + static_cast<size_t>(t) * top_k;
                     float w_sum = 0.0f;
                     for (int k = 0; k < top_k; ++k) {
-                        int best_e = 0;
                         float best_k = -1e30f;
-                        for (int e = 0; e < num_experts; ++e) {
+                        int best_e = 0x7FFFFFFF;
+                        for (int e = lane; e < num_experts; e += 16) {
                             const float kv = s_keys[e];
                             if (kv > best_k) {
                                 best_k = kv;
                                 best_e = e;
                             }
                         }
-                        s_keys[best_e] = -1e38f;
-                        id_row[k] = best_e;
-                        const float sc = s_scores[best_e];
-                        w_row[k] = sc;
-                        w_sum += sc;
+                        const float max_k = sycl::reduce_over_group(sg, best_k, sycl::maximum<float>());
+                        const int cand_e = (best_k == max_k) ? best_e : 0x7FFFFFFF;
+                        int win_e = sycl::reduce_over_group(sg, cand_e, sycl::minimum<int>());
+                        if (win_e == 0x7FFFFFFF) win_e = 0;
+                        if (lane == 0) {
+                            s_keys[win_e] = -1e38f;
+                            id_row[k] = win_e;
+                            const float sc = s_scores[win_e];
+                            w_row[k] = sc;
+                            w_sum += sc;
+                        }
+                        sycl::group_barrier(sg);
                     }
-                    const float inv_s = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
-                    for (int k = 0; k < top_k; ++k) {
-                        w_row[k] *= inv_s;
+                    if (lane == 0) {
+                        const float inv_s = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+                        for (int k = 0; k < top_k; ++k) {
+                            w_row[k] *= inv_s;
+                        }
                     }
                 }
             });
     });
 }
 
-void moe_weighted_sum_rmsnorm_bf16(Context& ctx,
-                                   const Tensor& rank_acc_f32,
-                                   const Tensor& topk_weights_f32,
-                                   const Tensor& norm_w_bf16,
-                                   Tensor& out_bf16,
-                                   int tokens,
-                                   int top_k,
-                                   int L,
-                                   float eps) {
+void moe_weighted_sum_rmsnorm_hetero_bf16(Context& ctx,
+                                          const Tensor& rank_acc_f32,
+                                          const float* cpu_rank_out_host,
+                                          uint64_t cpu_rank_mask,
+                                          const Tensor& topk_weights_f32,
+                                          const Tensor& norm_w_bf16,
+                                          Tensor& out_bf16,
+                                          int tokens,
+                                          int top_k,
+                                          int L,
+                                          float eps) {
     if (tokens <= 0 || top_k <= 0 || L <= 0) return;
+    if (cpu_rank_mask != 0ULL && (!cpu_rank_out_host || tokens * top_k > 64)) {
+        throw std::invalid_argument("moe_weighted_sum_rmsnorm_hetero_bf16: invalid host mask/pointer");
+    }
     const auto* acc_p = rank_acc_f32.data_as<float>();
     const auto* wp = topk_weights_f32.data_as<float>();
     const auto* nw = norm_w_bf16.data_as<bf16>();
@@ -867,15 +884,21 @@ void moe_weighted_sum_rmsnorm_bf16(Context& ctx,
                 const int sg_id = static_cast<int>(sg.get_group_linear_id());
                 const int lane = static_cast<int>(sg.get_local_linear_id());
 
-                const float* w_row = wp + static_cast<size_t>(t) * top_k;
-                const float* t_acc = acc_p + static_cast<size_t>(t) * top_k * L;
+                const int base_flat = t * top_k;
+                const float* w_row = wp + static_cast<size_t>(base_flat);
                 bf16* o_row = out + static_cast<size_t>(t) * L;
 
                 float sum_sq = 0.0f;
                 for (int l = lid; l < L; l += kWg) {
                     float s = 0.0f;
                     for (int r = 0; r < top_k; ++r) {
-                        s += t_acc[static_cast<size_t>(r) * L + l] * w_row[r];
+                        const int flat = base_flat + r;
+                        const bool from_cpu = (cpu_rank_mask != 0ULL) && (flat < 64) &&
+                                              (((cpu_rank_mask >> flat) & 1ULL) != 0ULL);
+                        const float v = from_cpu
+                            ? cpu_rank_out_host[static_cast<size_t>(flat) * L + l]
+                            : acc_p[static_cast<size_t>(flat) * L + l];
+                        s += v * w_row[r];
                     }
                     const bf16 yb = bf16(s);
                     o_row[l] = yb;
@@ -896,6 +919,67 @@ void moe_weighted_sum_rmsnorm_bf16(Context& ctx,
                 }
             });
     });
+}
+
+void moe_weighted_sum_rmsnorm_bf16(Context& ctx,
+                                   const Tensor& rank_acc_f32,
+                                   const Tensor& topk_weights_f32,
+                                   const Tensor& norm_w_bf16,
+                                   Tensor& out_bf16,
+                                   int tokens,
+                                   int top_k,
+                                   int L,
+                                   float eps) {
+    moe_weighted_sum_rmsnorm_hetero_bf16(
+        ctx, rank_acc_f32, nullptr, 0ULL, topk_weights_f32, norm_w_bf16, out_bf16,
+        tokens, top_k, L, eps);
+}
+
+void mxfp4_gather_rows_bf16(Context& ctx,
+                            const bf16* src_latent,
+                            const int32_t* row_tok_dev,
+                            bf16* dst_a,
+                            int rows,
+                            int L) {
+    if (rows <= 0 || L <= 0) return;
+    constexpr int kWg = 256;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(L);
+    const size_t global = ((total + kWg - 1) / kWg) * kWg;
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = static_cast<size_t>(it.get_global_linear_id());
+            if (idx >= total) return;
+            const int r = static_cast<int>(idx / static_cast<size_t>(L));
+            const int d = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(L));
+            const int tok = row_tok_dev[r];
+            dst_a[idx] = src_latent[static_cast<size_t>(tok) * L + d];
+        });
+}
+
+void mxfp4_scatter_rank_f32(Context& ctx,
+                            const float* src_o,
+                            const int32_t* row_tok_dev,
+                            const int32_t* row_rank_dev,
+                            float* dst_rank_acc,
+                            int rows,
+                            int top_k,
+                            int L) {
+    if (rows <= 0 || top_k <= 0 || L <= 0) return;
+    constexpr int kWg = 256;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(L);
+    const size_t global = ((total + kWg - 1) / kWg) * kWg;
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = static_cast<size_t>(it.get_global_linear_id());
+            if (idx >= total) return;
+            const int r = static_cast<int>(idx / static_cast<size_t>(L));
+            const int d = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(L));
+            const int tok = row_tok_dev[r];
+            const int rk = row_rank_dev[r];
+            dst_rank_acc[(static_cast<size_t>(tok) * top_k + rk) * L + d] = src_o[idx];
+        });
 }
 
 void bf16_add_out(Context& ctx,

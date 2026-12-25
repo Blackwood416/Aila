@@ -82,6 +82,7 @@ public:
     void Reset(Session& session);
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
+    void SetAdaptiveEnabled(bool enabled) noexcept { expert_cache_.SetAdaptiveEnabled(enabled); }
     const MistralLarge5TextConfig& TextConfig() const noexcept { return cfg_; }
     const aila::MistralLarge5ExpertCache& ExpertCache() const noexcept { return expert_cache_; }
     size_t BackboneGpuBytes() const noexcept { return backbone_gpu_bytes_; }
@@ -196,6 +197,18 @@ private:
     Context* ctx_ = nullptr;
     std::vector<int> host_ids_buf_;
     std::vector<bf16> host_embed_buf_;
+
+    // Optional profiling accumulators (enabled by AILA_ML5_PROFILE=1)
+    bool profile_enabled_ = false;
+    uint64_t prof_decode_steps_ = 0;
+    double prof_router_down_ms_ = 0.0;
+    double prof_attn_shared_ms_ = 0.0;
+    double prof_gpu_moe_ms_ = 0.0;
+    double prof_cpu_join_ms_ = 0.0;
+    double prof_up_add_ms_ = 0.0;
+    double prof_lm_head_ms_ = 0.0;
+    double prof_total_ms_ = 0.0;
+    void LogProfileSummary(const char* tag) const;
 
     std::shared_ptr<SessionOwner> session_owner_;
     std::unique_ptr<Session> default_session_;

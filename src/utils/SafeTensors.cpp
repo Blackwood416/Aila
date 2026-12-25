@@ -140,6 +140,21 @@ size_t ModelWeights::release_unused_shards(const std::vector<std::string>& keep_
     return released;
 }
 
+size_t ModelWeights::release_shard(size_t shard_index) {
+    if (shard_index >= mmaps_.size() || !mmaps_[shard_index]) {
+        return 0;
+    }
+    mmaps_[shard_index].reset();
+    for (auto it = host_index_.begin(); it != host_index_.end();) {
+        if (it->second.shard_index == shard_index) {
+            it = host_index_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return 1;
+}
+
 
 // ============================================================
 // DataType -> aila::DType 转换

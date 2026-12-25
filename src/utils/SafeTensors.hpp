@@ -215,6 +215,9 @@ public:
     // Unmaps shard files that hold no host tensor matching any keep_prefix.
     // Returns the number of shard mappings released.
     size_t release_unused_shards(const std::vector<std::string>& keep_prefixes);
+    size_t shard_count() const noexcept { return mmaps_.size(); }
+    // Unmaps a single shard and erases its host_index_ entries. Returns 1 if released.
+    size_t release_shard(size_t shard_index);
 
     Tensor& upload(const std::string& name);
     Tensor& upload(const std::string& name, Context& ctx);
