@@ -335,9 +335,14 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
             const uint64_t seed = gen_config.use_fixed_seed ? gen_config.sampling_seed : 42;
             std::string vox_error;
             const auto t0 = std::chrono::high_resolution_clock::now();
+            voxcpm2::Engine::SynthesisOptions options;
+            options.seed = seed;
+            options.inference_timesteps = gen_config.vox_inference_timesteps;
+            options.cfg_value = gen_config.vox_cfg_value;
+            options.max_patches = gen_config.vox_max_patches;
             bool ok = voxcpm2_engine_->synthesize(
                 *ctx_, text, reference_audio_path, reference_text, instruct_text,
-                seed, out_samples, nullptr, &vox_error);
+                options, out_samples, nullptr, &vox_error);
             const auto t1 = std::chrono::high_resolution_clock::now();
             if (!ok) {
                 set_error(EngineErrorCode::RuntimeError,
@@ -526,6 +531,34 @@ std::thread InferenceEngine::synthesizeSpeechStream(
         if (reject_yolo_capability("TTS")) {
             if (status_out) status_out->store(static_cast<int>(EngineErrorCode::ModelCapability));
             return {};
+        }
+        if (model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!voxcpm2_engine_) {
+                if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
+                if (err_msg_out) *err_msg_out = "VoxCPM2 engine not initialized";
+                return {};
+            }
+            return std::thread([this, text, reference_audio_path, instruct_text,
+                                gen_config, callback, reference_text,
+                                status_out, err_msg_out]() {
+                voxcpm2::Engine::SynthesisOptions options;
+                options.seed = gen_config.use_fixed_seed ? gen_config.sampling_seed : 42;
+                options.inference_timesteps = gen_config.vox_inference_timesteps;
+                options.cfg_value = gen_config.vox_cfg_value;
+                options.max_patches = gen_config.vox_max_patches;
+                options.on_audio = callback;
+                std::vector<float> pcm;
+                std::string vox_error;
+                const bool ok = voxcpm2_engine_->synthesize(
+                    *ctx_, text, reference_audio_path, reference_text, instruct_text,
+                    options, pcm, nullptr, &vox_error);
+                if (!ok) {
+                    if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
+                    if (err_msg_out) {
+                        *err_msg_out = vox_error.empty() ? "VoxCPM2 streaming synthesis failed" : vox_error;
+                    }
+                }
+            });
         }
 
         if (clone_mode == VoiceCloneMode::Icl) {

@@ -292,6 +292,24 @@ TtsRequestParams ParseTtsHttpRequest(const drogon::HttpRequestPtr& request) {
         if (!std::isfinite(dv) || dv <= 0.0 || dv > 10.0) throw ApiError(400, "invalid_parameter", "repetition_penalty must be > 0", "repetition_penalty");
         params.repetitionPenalty = dv;
     }
+    if (obj["inference_timesteps"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 1 || iv > 100) {
+            throw ApiError(400, "invalid_parameter", "inference_timesteps must be in 1..100", "inference_timesteps");
+        }
+        params.inferenceTimesteps = static_cast<int>(iv);
+    }
+    if (obj["cfg_value"].get_double().get(dv) == simdjson::SUCCESS) {
+        if (!std::isfinite(dv) || dv <= 0.0 || dv > 10.0) {
+            throw ApiError(400, "invalid_parameter", "cfg_value must be in (0, 10]", "cfg_value");
+        }
+        params.cfgValue = dv;
+    }
+    if (obj["max_patches"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 0 || iv > 2000) {
+            throw ApiError(400, "invalid_parameter", "max_patches must be in 0..2000", "max_patches");
+        }
+        params.maxPatches = static_cast<int>(iv);
+    }
     simdjson::dom::element seedEl;
     if (obj["seed"].get(seedEl) == simdjson::SUCCESS) {
         uint64_t seed = 0;

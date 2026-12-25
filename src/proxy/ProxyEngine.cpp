@@ -1249,6 +1249,15 @@ int ProxyEngine::synthesize_file(
             (options && options->use_fixed_seed != 0
                 ? ",\"seed\":" + std::to_string(options->sampling_seed)
                 : std::string()) +
+            (options && options->inference_timesteps != 0
+                ? ",\"inferenceTimesteps\":" + std::to_string(options->inference_timesteps)
+                : std::string()) +
+            (options && options->cfg_value != 0.0f
+                ? ",\"cfgValue\":" + std::to_string(options->cfg_value)
+                : std::string()) +
+            (options && options->max_patches != 0
+                ? ",\"maxPatches\":" + std::to_string(options->max_patches)
+                : std::string()) +
             "}";
         const ipc::Frame response = request_locked("tts.synthesize", payload);
         if (!accept_lifecycle_response_locked(response, "tts.synthesize")) return error_code_;
@@ -1566,6 +1575,15 @@ int ProxyEngine::synthesize_stream(
             ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) +
             (options && options->use_fixed_seed != 0
                 ? ",\"seed\":" + std::to_string(options->sampling_seed)
+                : std::string()) +
+            (options && options->inference_timesteps != 0
+                ? ",\"inferenceTimesteps\":" + std::to_string(options->inference_timesteps)
+                : std::string()) +
+            (options && options->cfg_value != 0.0f
+                ? ",\"cfgValue\":" + std::to_string(options->cfg_value)
+                : std::string()) +
+            (options && options->max_patches != 0
+                ? ",\"maxPatches\":" + std::to_string(options->max_patches)
                 : std::string()) +
             "}";
         bool terminal_seen = false;

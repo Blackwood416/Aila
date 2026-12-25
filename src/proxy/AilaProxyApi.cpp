@@ -770,6 +770,27 @@ AILA_API int aila_synthesize_ex(
             }
             safe_options.use_fixed_seed = options->use_fixed_seed;
         }
+        if (sz >= offsetof(AilaTTSOptions, inference_timesteps) + sizeof(options->inference_timesteps)) {
+            if (options->inference_timesteps < 0 || options->inference_timesteps > 100) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions inference_timesteps is invalid"); } catch (...) {}
+                return AILA_ERR_INVALID_ARGUMENT;
+            }
+            safe_options.inference_timesteps = options->inference_timesteps;
+        }
+        if (sz >= offsetof(AilaTTSOptions, cfg_value) + sizeof(options->cfg_value)) {
+            if (!(options->cfg_value >= 0.0f && options->cfg_value <= 10.0f)) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions cfg_value is invalid"); } catch (...) {}
+                return AILA_ERR_INVALID_ARGUMENT;
+            }
+            safe_options.cfg_value = options->cfg_value;
+        }
+        if (sz >= offsetof(AilaTTSOptions, max_patches) + sizeof(options->max_patches)) {
+            if (options->max_patches < 0 || options->max_patches > 2000) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions max_patches is invalid"); } catch (...) {}
+                return AILA_ERR_INVALID_ARGUMENT;
+            }
+            safe_options.max_patches = options->max_patches;
+        }
         if (sz >= sizeof(AilaTTSOptions)) {
             for (int i = 0; i < 3; ++i) {
                 if (options->reserved[i] != 0) {
@@ -871,6 +892,27 @@ AILA_API AilaTTSStream* aila_synthesize_stream_ex(
                 return nullptr;
             }
             options_copy.use_fixed_seed = options->use_fixed_seed;
+        }
+        if (sz >= offsetof(AilaTTSOptions, inference_timesteps) + sizeof(options->inference_timesteps)) {
+            if (options->inference_timesteps < 0 || options->inference_timesteps > 100) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions inference_timesteps is invalid"); } catch (...) {}
+                return nullptr;
+            }
+            options_copy.inference_timesteps = options->inference_timesteps;
+        }
+        if (sz >= offsetof(AilaTTSOptions, cfg_value) + sizeof(options->cfg_value)) {
+            if (!(options->cfg_value >= 0.0f && options->cfg_value <= 10.0f)) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions cfg_value is invalid"); } catch (...) {}
+                return nullptr;
+            }
+            options_copy.cfg_value = options->cfg_value;
+        }
+        if (sz >= offsetof(AilaTTSOptions, max_patches) + sizeof(options->max_patches)) {
+            if (options->max_patches < 0 || options->max_patches > 2000) {
+                if (engine) try { engine->proxy->record_invalid_argument("AilaTTSOptions max_patches is invalid"); } catch (...) {}
+                return nullptr;
+            }
+            options_copy.max_patches = options->max_patches;
         }
         if (sz >= sizeof(AilaTTSOptions)) {
             for (int i = 0; i < 3; ++i) {

@@ -8,6 +8,7 @@
 #include "utils/Tokenizer.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,17 @@ namespace voxcpm2 {
 
 class Engine {
  public:
+  struct SynthesisOptions {
+    uint64_t seed = 42;
+    int max_patches = 0;          // 0 = target_tokens*6+10, capped at 2000
+    int min_len = 2;
+    int inference_timesteps = 10;
+    float cfg_value = 2.0f;
+    // Optional streaming sink. It is called with the newly decoded 48 kHz
+    // float PCM after each generated patch. Empty for normal synthesis.
+    std::function<void(const float*, int)> on_audio;
+  };
+
   bool load(Context& ctx, const std::string& model_dir, std::string* error = nullptr);
 
   // Zero-shot latent path used while bringing up and validating the LM/CFM
@@ -23,7 +35,10 @@ class Engine {
                                  int max_patches, int min_len,
                                  const std::vector<std::vector<float>>& noise_by_patch,
                                  std::vector<float>& latent_out,
-                                 int& patches_out, std::string* error = nullptr);
+                                 int& patches_out, std::string* error = nullptr,
+                                 int inference_timesteps = 10,
+                                 float cfg_value = 2.0f,
+                                 const std::function<void(const std::vector<float>&, int)>& on_patch = {});
 
   // Reference cloning. use_prompt_text=false is reference-only cloning;
   // true is ultimate cloning (the same clip is the reference and prompt
@@ -38,7 +53,10 @@ class Engine {
                              const std::vector<std::vector<float>>& noise_by_patch,
                              std::vector<float>& latent_out,
                              int& generated_patches, int& context_patches,
-                             std::string* error = nullptr);
+                             std::string* error = nullptr,
+                             int inference_timesteps = 10,
+                             float cfg_value = 2.0f,
+                             const std::function<void(const std::vector<float>&, int)>& on_patch = {});
 
   bool decode_latent(Context& ctx, const std::vector<float>& latent,
                      int latent_frames, std::vector<float>& pcm,
@@ -60,6 +78,14 @@ class Engine {
                   const std::string& ref_text,
                   const std::string& control,
                   uint64_t seed,
+                  std::vector<float>& pcm,
+                  int* out_patches = nullptr,
+                  std::string* error = nullptr);
+  bool synthesize(Context& ctx, const std::string& text,
+                  const std::string& reference_wav,
+                  const std::string& ref_text,
+                  const std::string& control,
+                  const SynthesisOptions& options,
                   std::vector<float>& pcm,
                   int* out_patches = nullptr,
                   std::string* error = nullptr);

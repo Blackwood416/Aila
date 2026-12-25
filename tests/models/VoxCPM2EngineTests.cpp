@@ -139,9 +139,40 @@ int main(int argc, char** argv) {
   std::vector<float> trimmed(clone_pcm.begin() + 3 * 7680, clone_pcm.end());
   auto expected_clone_pcm = read_f32(std::string(argv[2]) + "/../ref_4patch/final_wav.bin", 30720);
   const double rel_clone_pcm = print_compare("clone pcm", trimmed, expected_clone_pcm);
+  voxcpm2::Engine::SynthesisOptions plain_options;
+  plain_options.seed = 42;
+  std::vector<float> plain_pcm, stream_pcm;
+  int plain_patches = 0, stream_patches = 0;
+  std::string stream_error;
+  const bool plain_ok = engine.synthesize(ctx, "你好。", "", "", "",
+                                          plain_options, plain_pcm,
+                                          &plain_patches, &stream_error);
+  auto stream_options = plain_options;
+  std::vector<float> streamed_chunks;
+  stream_options.on_audio = [&](const float* samples, int count) {
+    if (count > 0) streamed_chunks.insert(streamed_chunks.end(), samples, samples + count);
+  };
+  const bool stream_ok = plain_ok && engine.synthesize(
+      ctx, "你好。", "", "", "", stream_options, stream_pcm,
+      &stream_patches, &stream_error);
+  bool stream_match = stream_ok && plain_patches == stream_patches &&
+                      !plain_pcm.empty() && streamed_chunks.size() == plain_pcm.size();
+  float stream_max_abs = 0.0f;
+  if (stream_match) {
+    for (size_t i = 0; i < plain_pcm.size(); ++i) {
+      stream_max_abs = std::max(stream_max_abs,
+                                std::fabs(plain_pcm[i] - streamed_chunks[i]));
+    }
+    stream_match = stream_max_abs < 1e-3f;
+  }
+  std::cout << "stream: plain_patches=" << plain_patches
+            << " stream_patches=" << stream_patches
+            << " samples=" << streamed_chunks.size()
+            << " max_abs=" << stream_max_abs
+            << " match=" << (stream_match ? 1 : 0) << std::endl;
   const bool ok = latent.size() == expected.size() && rel < 0.05 &&
                   rel_vae < 0.05 && rel_full < 0.15 && ref_patches == 22 &&
                   rel_ref < 0.03 && clone_generated == 4 && clone_context == 3 &&
-                  rel_clone_latent < 0.05 && rel_clone_pcm < 0.15;
+                  rel_clone_latent < 0.05 && rel_clone_pcm < 0.15 && stream_match;
   return ok ? 0 : 1;
 }

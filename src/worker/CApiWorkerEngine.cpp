@@ -283,6 +283,9 @@ bool CApiWorkerEngine::process_audio(
             options.voice_clone_mode = static_cast<AilaVoiceCloneMode>(request.voice_clone_mode);
             options.sampling_seed = request.has_sampling_seed ? request.sampling_seed : 0;
             options.use_fixed_seed = request.has_sampling_seed ? 1 : 0;
+            options.inference_timesteps = request.inference_timesteps;
+            options.cfg_value = request.cfg_value;
+            options.max_patches = request.max_patches;
             return aila_synthesize_ex(
                 engine_, request.text.c_str(),
                 request.has_reference_audio_path ? request.reference_audio_path.c_str() : nullptr,

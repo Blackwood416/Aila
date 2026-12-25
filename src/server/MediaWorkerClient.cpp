@@ -850,6 +850,9 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
         ",\"referenceText\":" + NullableJsonString(params.referenceText) +
         ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) +
         (params.useFixedSeed ? ",\"seed\":" + std::to_string(params.samplingSeed) : std::string()) +
+        (params.inferenceTimesteps ? ",\"inferenceTimesteps\":" + std::to_string(*params.inferenceTimesteps) : std::string()) +
+        (params.cfgValue ? ",\"cfgValue\":" + JsonFloat(*params.cfgValue) : std::string()) +
+        (params.maxPatches ? ",\"maxPatches\":" + std::to_string(*params.maxPatches) : std::string()) +
         "}";
 
     const ipc::Frame resp = RequestLocked("tts.synthesize", payload, {}, std::chrono::minutes(10));

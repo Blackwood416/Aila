@@ -39,8 +39,11 @@ class VoxCPMLocDiT {
 
  private:
   void sample_eager(Context& ctx, const Tensor& mu, const Tensor& cond,
-                    const Tensor& noise, Tensor& out, float cfg_value);
+                    const Tensor& noise, Tensor& out, float cfg_value,
+                    int timesteps);
   void build_time_table(Context& ctx, int timesteps);
+  void build_time_table_into(Context& ctx, int timesteps, Tensor& table,
+                             std::vector<float>& span);
 
   MiniCPM decoder_;
   LinearBias in_proj_;
@@ -52,6 +55,9 @@ class VoxCPMLocDiT {
   LinearBias delta_linear_2_;
   Tensor time_table_;      // [timesteps+1, 1024]
   std::vector<float> t_span_;
+  Tensor dynamic_time_table_;
+  std::vector<float> dynamic_t_span_;
+  int dynamic_steps_ = 0;
   Tensor x_tokens_;        // [4,64]
   Tensor cond_proj_buf_;   // [4,1024]
   Tensor x_proj_buf_;      // [4,1024]

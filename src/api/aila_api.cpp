@@ -977,11 +977,16 @@ AILA_API AilaTTSOptions aila_tts_options_default(void) {
 }
 
 static bool parse_tts_options(const AilaTTSOptions* in, std::string& out_ref_text, VoiceCloneMode& out_mode,
-                              uint64_t& out_sampling_seed, bool& out_use_fixed_seed) {
+                              uint64_t& out_sampling_seed, bool& out_use_fixed_seed,
+                              int& out_inference_timesteps, float& out_cfg_value,
+                              int& out_max_patches) {
     out_ref_text.clear();
     out_mode = VoiceCloneMode::Auto;
     out_sampling_seed = 0;
     out_use_fixed_seed = false;
+    out_inference_timesteps = 10;
+    out_cfg_value = 2.0f;
+    out_max_patches = 0;
     if (!in) {
         return true;
     }
@@ -1018,6 +1023,20 @@ static bool parse_tts_options(const AilaTTSOptions* in, std::string& out_ref_tex
             }
         }
     }
+    if (sz >= offsetof(AilaTTSOptions, inference_timesteps) + sizeof(in->inference_timesteps)) {
+        if (in->inference_timesteps != 0) {
+            if (in->inference_timesteps < 1 || in->inference_timesteps > 100) return false;
+            out_inference_timesteps = in->inference_timesteps;
+        }
+    }
+    if (sz >= offsetof(AilaTTSOptions, cfg_value) + sizeof(in->cfg_value)) {
+        if (!(in->cfg_value >= 0.0f && in->cfg_value <= 10.0f)) return false;
+        if (in->cfg_value != 0.0f) out_cfg_value = in->cfg_value;
+    }
+    if (sz >= offsetof(AilaTTSOptions, max_patches) + sizeof(in->max_patches)) {
+        if (in->max_patches < 0 || in->max_patches > 2000) return false;
+        out_max_patches = in->max_patches;
+    }
     return true;
 }
 
@@ -1039,13 +1058,20 @@ AILA_API int aila_synthesize_ex(
     VoiceCloneMode mode = VoiceCloneMode::Auto;
     uint64_t sampling_seed = 0;
     bool use_fixed_seed = false;
-    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed)) {
+    int inference_timesteps = 10;
+    float cfg_value = 2.0f;
+    int max_patches = 0;
+    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed,
+                           inference_timesteps, cfg_value, max_patches)) {
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
         GenerationConfig cpp_cfg = to_cpp_config(config);
         cpp_cfg.use_fixed_seed = use_fixed_seed;
         cpp_cfg.sampling_seed = sampling_seed;
+        cpp_cfg.vox_inference_timesteps = inference_timesteps;
+        cpp_cfg.vox_cfg_value = cfg_value;
+        cpp_cfg.vox_max_patches = max_patches;
 
         std::vector<float> samples;
         bool ok = engine->engine.synthesizeSpeech(
@@ -1123,7 +1149,11 @@ AILA_API AilaTTSStream* aila_synthesize_stream_ex(
     VoiceCloneMode mode = VoiceCloneMode::Auto;
     uint64_t sampling_seed = 0;
     bool use_fixed_seed = false;
-    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed)) {
+    int inference_timesteps = 10;
+    float cfg_value = 2.0f;
+    int max_patches = 0;
+    if (!parse_tts_options(options, ref_text, mode, sampling_seed, use_fixed_seed,
+                           inference_timesteps, cfg_value, max_patches)) {
         engine->engine.set_error(EngineErrorCode::InvalidArgument, "Invalid AilaTTSOptions");
         return nullptr;
     }
@@ -1132,6 +1162,9 @@ AILA_API AilaTTSStream* aila_synthesize_stream_ex(
     GenerationConfig cpp_cfg = to_cpp_config(config);
     cpp_cfg.use_fixed_seed = use_fixed_seed;
     cpp_cfg.sampling_seed = sampling_seed;
+    cpp_cfg.vox_inference_timesteps = inference_timesteps;
+    cpp_cfg.vox_cfg_value = cfg_value;
+    cpp_cfg.vox_max_patches = max_patches;
 
     stream->worker = engine->engine.synthesizeSpeechStream(
         std::string(text),

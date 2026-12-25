@@ -234,7 +234,9 @@ bool Engine::generate_zero_shot_latent(Context& ctx, const std::string& text,
                                        int max_patches, int min_len,
                                        const std::vector<std::vector<float>>& noise_by_patch,
                                        std::vector<float>& latent_out,
-                                       int& patches_out, std::string* error) {
+                                       int& patches_out, std::string* error,
+                                       int inference_timesteps, float cfg_value,
+                                       const std::function<void(const std::vector<float>&, int)>& on_patch) {
   try {
     if (!loaded_) throw std::runtime_error("VoxCPM2 engine is not loaded");
     if (max_patches <= 0) throw std::runtime_error("max_patches must be positive");
@@ -276,6 +278,20 @@ bool Engine::generate_zero_shot_latent(Context& ctx, const std::string& text,
     }
 
     Tensor latent = Tensor::allocate(ctx, {64, static_cast<int64_t>(max_patches) * 4});
+    auto export_latent = [&](int used_cols) {
+      std::vector<float> out(static_cast<size_t>(64) * used_cols);
+      if (used_cols <= 0) return out;
+      std::vector<bf16> raw(static_cast<size_t>(64) * max_patches * 4);
+      ctx.memcpy_d2h(raw.data(), latent.data(), raw.size() * sizeof(bf16));
+      const int stride = max_patches * 4;
+      for (int c = 0; c < 64; ++c) {
+        for (int t = 0; t < used_cols; ++t) {
+          out[static_cast<size_t>(c) * used_cols + t] =
+              static_cast<float>(raw[static_cast<size_t>(c) * stride + t]);
+        }
+      }
+      return out;
+    };
     Tensor prefix = Tensor::allocate(ctx, {64, 4});
     fill_zero_bf16(ctx, prefix, 64 * 4);
 
@@ -307,7 +323,7 @@ bool Engine::generate_zero_shot_latent(Context& ctx, const std::string& text,
       lm_to_dit_.forward(ctx, lm_hidden, lm_dit, 1);
       res_to_dit_.forward(ctx, residual_hidden, res_dit, 1);
       concat_columns_bf16(ctx, mu, lm_dit, res_dit, 1, 1024, 1024);
-      dit_.sample(ctx, mu, prefix, noise, cf_out, 10, 2.0f);
+      dit_.sample(ctx, mu, prefix, noise, cf_out, inference_timesteps, cfg_value);
 
       // Copy by channel to preserve the [64, 4*patches] layout.
       {
@@ -326,6 +342,7 @@ bool Engine::generate_zero_shot_latent(Context& ctx, const std::string& text,
       feat_encoder_.forward(ctx, pred_feat, 1, feat_out);
       enc_to_lm_.forward(ctx, feat_out, curr_embed, 1);
       produced = i + 1;
+      if (on_patch) on_patch(export_latent(produced * 4), 0);
 
       stop_proj_.forward(ctx, lm_hidden, stop_mid, 1);
       silu_bf16_inplace(ctx, stop_mid, 2048);
@@ -344,18 +361,7 @@ bool Engine::generate_zero_shot_latent(Context& ctx, const std::string& text,
       ++pos;
     }
 
-    latent_out.resize(static_cast<size_t>(64) * max_patches * 4);
-    // Copy the compact prefix columns, not the unused tail.
-    const size_t used_cols = static_cast<size_t>(produced) * 4;
-    std::vector<bf16> raw(64 * max_patches * 4);
-    ctx.memcpy_d2h(raw.data(), latent.data(), raw.size() * sizeof(bf16));
-    latent_out.resize(64 * used_cols);
-    for (int c = 0; c < 64; ++c) {
-      for (size_t t = 0; t < used_cols; ++t) {
-        latent_out[static_cast<size_t>(c) * used_cols + t] =
-            static_cast<float>(raw[static_cast<size_t>(c) * max_patches * 4 + t]);
-      }
-    }
+    latent_out = export_latent(produced * 4);
     patches_out = produced;
     if (error) error->clear();
     return true;
@@ -451,7 +457,9 @@ bool Engine::generate_clone_latent(Context& ctx, const std::string& target_text,
                                    const std::vector<std::vector<float>>& noise_by_patch,
                                    std::vector<float>& latent_out,
                                    int& generated_patches, int& context_patches,
-                                   std::string* error) {
+                                   std::string* error,
+                                   int inference_timesteps, float cfg_value,
+                                   const std::function<void(const std::vector<float>&, int)>& on_patch) {
   try {
     if (!loaded_) throw std::runtime_error("VoxCPM2 engine is not loaded");
     if (reference_16k.empty()) throw std::runtime_error("reference audio is required");
@@ -573,6 +581,19 @@ bool Engine::generate_clone_latent(Context& ctx, const std::string& target_text,
     context_patches = use_prompt_text ? std::min(3, prompt_patches) : 0;
     const int max_frames = (context_patches + max_patches) * 4;
     Tensor latent = Tensor::allocate(ctx, {64, max_frames});
+    auto export_latent = [&](int used_frames) {
+      std::vector<float> out(static_cast<size_t>(64) * used_frames);
+      if (used_frames <= 0) return out;
+      std::vector<bf16> raw(static_cast<size_t>(64) * max_frames);
+      ctx.memcpy_d2h(raw.data(), latent.data(), raw.size() * sizeof(bf16));
+      for (int c = 0; c < 64; ++c) {
+        for (int t = 0; t < used_frames; ++t) {
+          out[static_cast<size_t>(c) * used_frames + t] =
+              static_cast<float>(raw[static_cast<size_t>(c) * max_frames + t]);
+        }
+      }
+      return out;
+    };
     Tensor prefix = Tensor::allocate(ctx, {64, 4});
     {
       auto last_feat = Tensor::view(ctx, audio_feat_gpu.data_as<bf16>() +
@@ -623,7 +644,7 @@ bool Engine::generate_clone_latent(Context& ctx, const std::string& target_text,
       lm_to_dit_.forward(ctx, lm_hidden, lm_dit, 1);
       res_to_dit_.forward(ctx, residual_hidden, res_dit, 1);
       concat_columns_bf16(ctx, mu, lm_dit, res_dit, 1, 1024, 1024);
-      dit_.sample(ctx, mu, prefix, noise, cf_out, 10, 2.0f);
+      dit_.sample(ctx, mu, prefix, noise, cf_out, inference_timesteps, cfg_value);
 
       {
         const bf16* src = cf_out.data_as<bf16>();
@@ -642,6 +663,7 @@ bool Engine::generate_clone_latent(Context& ctx, const std::string& target_text,
       feat_encoder_.forward(ctx, pred_feat, 1, feat_out);
       enc_to_lm_.forward(ctx, feat_out, curr_embed, 1);
       produced = i + 1;
+      if (on_patch) on_patch(export_latent((context_patches + produced) * 4), context_patches);
 
       stop_proj_.forward(ctx, lm_hidden, stop_mid, 1);
       silu_bf16_inplace(ctx, stop_mid, 2048);
@@ -660,16 +682,7 @@ bool Engine::generate_clone_latent(Context& ctx, const std::string& target_text,
       ++pos;
     }
 
-    const int used_frames = (context_patches + produced) * 4;
-    std::vector<bf16> raw(static_cast<size_t>(64) * max_frames);
-    ctx.memcpy_d2h(raw.data(), latent.data(), raw.size() * sizeof(bf16));
-    latent_out.resize(static_cast<size_t>(64) * used_frames);
-    for (int c = 0; c < 64; ++c) {
-      for (int t = 0; t < used_frames; ++t) {
-        latent_out[static_cast<size_t>(c) * used_frames + t] =
-            static_cast<float>(raw[static_cast<size_t>(c) * max_frames + t]);
-      }
-    }
+    latent_out = export_latent((context_patches + produced) * 4);
     generated_patches = produced;
     if (error) error->clear();
     return true;
@@ -722,8 +735,28 @@ bool Engine::synthesize(Context& ctx, const std::string& text,
                         std::vector<float>& pcm,
                         int* out_patches,
                         std::string* error) {
+  SynthesisOptions options;
+  options.seed = seed;
+  return synthesize(ctx, text, reference_wav, ref_text, control, options,
+                    pcm, out_patches, error);
+}
+
+bool Engine::synthesize(Context& ctx, const std::string& text,
+                        const std::string& reference_wav,
+                        const std::string& ref_text,
+                        const std::string& control,
+                        const SynthesisOptions& options,
+                        std::vector<float>& pcm,
+                        int* out_patches,
+                        std::string* error) {
   try {
     if (!loaded_) throw std::runtime_error("VoxCPM2 engine is not loaded");
+    if (options.inference_timesteps < 1 || options.inference_timesteps > 100) {
+      throw std::runtime_error("inference_timesteps must be in 1..100");
+    }
+    if (!(options.cfg_value >= 0.0f && options.cfg_value <= 10.0f)) {
+      throw std::runtime_error("cfg_value must be in 0..10");
+    }
     std::string raw = text;
     if (raw.find_first_not_of(" \t\r\n") == std::string::npos) {
       throw std::runtime_error("target text must not be empty");
@@ -787,9 +820,12 @@ bool Engine::synthesize(Context& ctx, const std::string& text,
     }
 
     const int target_tokens = static_cast<int>(encode_text(target).size());
-    int max_patches = std::min(2000, target_tokens * 6 + 10);
+    int max_patches = options.max_patches > 0
+                          ? std::min(2000, options.max_patches)
+                          : std::min(2000, target_tokens * 6 + 10);
     if (max_patches < 2) max_patches = 2;
-    std::mt19937_64 rng(seed);
+    const int min_len = std::max(0, std::min(options.min_len, max_patches - 1));
+    std::mt19937_64 rng(options.seed);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<std::vector<float>> noises(static_cast<size_t>(max_patches),
                                            std::vector<float>(64 * 4));
@@ -799,9 +835,29 @@ bool Engine::synthesize(Context& ctx, const std::string& text,
 
     std::vector<float> latent;
     int generated = 0, context = 0;
+    std::vector<float> decoded;
+    std::string stream_error;
+    int emitted = 0;
+    auto on_patch = [&](const std::vector<float>& prefix, int context_patches) {
+      if (!options.on_audio) return;
+      std::vector<float> prefix_pcm;
+      if (!decode_latent(ctx, prefix, static_cast<int>(prefix.size() / 64), prefix_pcm,
+                         &stream_error)) {
+        return;
+      }
+      const int trim = context_patches * 7680;
+      if (static_cast<int>(prefix_pcm.size()) <= trim) return;
+      const int available = static_cast<int>(prefix_pcm.size()) - trim;
+      if (available > emitted) {
+        options.on_audio(prefix_pcm.data() + trim + emitted, available - emitted);
+        emitted = available;
+      }
+      decoded = std::move(prefix_pcm);
+    };
     if (reference_wav.empty()) {
-      if (!generate_zero_shot_latent(ctx, target, max_patches, 2, noises,
-                                     latent, generated, error)) {
+      if (!generate_zero_shot_latent(ctx, target, max_patches, min_len, noises,
+                                     latent, generated, error,
+                                     options.inference_timesteps, options.cfg_value, on_patch)) {
         return false;
       }
       context = 0;
@@ -811,14 +867,19 @@ bool Engine::synthesize(Context& ctx, const std::string& text,
       // would read it as target text, so control selects controllable clone.
       const bool ultimate = !ref_text.empty() && trimmed_control.empty();
       if (!generate_clone_latent(ctx, target, ultimate ? ref_text : "", ref_samples,
-                                 ultimate, max_patches, 2, noises, latent,
-                                 generated, context, error)) {
+                                 ultimate, max_patches, min_len, noises, latent,
+                                 generated, context, error,
+                                 options.inference_timesteps, options.cfg_value, on_patch)) {
         return false;
       }
     }
+    if (!stream_error.empty()) {
+      throw std::runtime_error("VoxCPM2 streaming decode failed: " + stream_error);
+    }
     const int latent_frames = (context + generated) * 4;
-    std::vector<float> decoded;
-    if (!decode_latent(ctx, latent, latent_frames, decoded, error)) return false;
+    if (!options.on_audio || decoded.empty()) {
+      if (!decode_latent(ctx, latent, latent_frames, decoded, error)) return false;
+    }
     const int trim = context * 7680;
     if (static_cast<int>(decoded.size()) <= trim) {
       throw std::runtime_error("VoxCPM2 produced no audio");
