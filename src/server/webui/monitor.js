@@ -15,10 +15,24 @@
     inFlight: false,
     lastData: null,
     isFallback: false,
+    lastFallbackVisible: false,
+    lastErrorMsg: '',
     showAllRequests: false,
     resizeTimer: null,
     lastHexKey: '',
   };
+
+  function announceLive(message, options) {
+    if (window.AilaLiveAnnouncer && typeof window.AilaLiveAnnouncer.announce === 'function') {
+      window.AilaLiveAnnouncer.announce(message, options);
+    }
+  }
+
+  function clearLiveKey(key) {
+    if (window.AilaLiveAnnouncer && typeof window.AilaLiveAnnouncer.clearKey === 'function') {
+      window.AilaLiveAnnouncer.clearKey(key);
+    }
+  }
 
   function apiFetch(url, init) {
     if (window.AilaAuth && typeof window.AilaAuth.apiFetch === 'function') {
@@ -83,8 +97,14 @@
   }
 
   function setReadout(name, text, pct) {
-    $('mon-res-' + name + '-val').textContent = text;
-    $('mon-res-' + name + '-fill').style.width = clampPct(pct) + '%';
+    const clamped = clampPct(pct);
+    const valEl = $('mon-res-' + name + '-val');
+    if (valEl) valEl.textContent = text;
+    const fillEl = $('mon-res-' + name + '-fill');
+    if (fillEl) {
+      fillEl.style.width = clamped + '%';
+      fillEl.setAttribute('aria-valuenow', String(Math.round(clamped)));
+    }
   }
 
   function clampPct(v) {
@@ -531,7 +551,7 @@
           '<div class="mon-slot-col">' +
             '<div class="mon-slot-col-lbl">' + esc(t('monSlotContext')) + '</div>' +
             '<div class="mon-slot-metric-sm mono">' + (ctxCap > 0 ? esc(fmtCompact(ctxUsed)) + ' <span class="muted">/ ' + esc(fmtCompact(ctxCap)) + ' · ' + Math.round(ctxPct) + '%</span>' : '—') + '</div>' +
-            '<div class="mon-slot-bar-track"><div class="mon-slot-bar-fill ' + stClass + '" style="width:' + ctxPct.toFixed(1) + '%"></div></div>' +
+            '<div class="mon-slot-bar-track"><div class="mon-slot-bar-fill ' + stClass + '" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(clampPct(ctxPct)) + '" aria-label="' + esc(t('monSlotLabelFmt', { n: s.slot || 1 }) + ' ' + t('monSlotContext')) + '" style="width:' + ctxPct.toFixed(1) + '%"></div></div>' +
             '<div class="mon-slot-kv"><span>' + esc(t('monSlotCacheHit')) + '</span><span class="mono">' + esc(cacheHitStr) + '</span></div>' +
             '<div class="mon-slot-kv"><span>' + esc(t('monSlotPrefill')) + '</span><span class="mono">' + esc(prefillStr) + '</span></div>' +
           '</div>' +
@@ -619,7 +639,20 @@
 
     // Fallback banner
     const fb = $('mon-fallback-banner');
-    if (fb) fb.classList.toggle('hidden', !mon.isFallback);
+    if (fb) {
+      fb.classList.toggle('hidden', !mon.isFallback);
+      if (mon.isFallback && !mon.lastFallbackVisible) {
+        mon.lastFallbackVisible = true;
+        announceLive(fb.textContent.trim() || t('monFallbackBanner'), {
+          politeness: 'polite',
+          key: 'mon-fallback',
+          dedupe: true,
+        });
+      } else if (!mon.isFallback && mon.lastFallbackVisible) {
+        mon.lastFallbackVisible = false;
+        clearLiveKey('mon-fallback');
+      }
+    }
 
     // Model identity and runtime metadata
     if ($('mon-model-id')) $('mon-model-id').textContent = model.id || '--';
@@ -659,8 +692,20 @@
     const errMsgEl = $('mon-state-error-msg');
     if (errMsgEl) {
       const hasErr = Boolean(st.error_message);
-      errMsgEl.textContent = hasErr ? String(st.error_message) : '';
+      const errText = hasErr ? String(st.error_message) : '';
+      errMsgEl.textContent = errText;
       errMsgEl.classList.toggle('hidden', !hasErr);
+      if (hasErr && errText !== mon.lastErrorMsg) {
+        mon.lastErrorMsg = errText;
+        announceLive(errText, {
+          politeness: 'assertive',
+          key: 'mon-error',
+          dedupe: true,
+        });
+      } else if (!hasErr && mon.lastErrorMsg) {
+        mon.lastErrorMsg = '';
+        clearLiveKey('mon-error');
+      }
     }
 
     const phase = String(st.phase || 'idle').toLowerCase();
@@ -704,6 +749,7 @@
     if (progBar) {
       const pct = activeStatePill === 'idle' ? 0 : clampPct(st.active_progress_pct);
       progBar.style.width = pct.toFixed(1) + '%';
+      progBar.setAttribute('aria-valuenow', String(Math.round(pct)));
       progBar.className = 'mon-progress-bar is-' + activeStatePill;
     }
 

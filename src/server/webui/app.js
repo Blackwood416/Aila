@@ -31,6 +31,18 @@
       window.AilaToast.show(msg, kind, ms);
     }
   };
+  const announceLive = (msg, opts) => {
+    if (window.AilaLiveAnnouncer && typeof window.AilaLiveAnnouncer.announce === 'function') {
+      window.AilaLiveAnnouncer.announce(msg, opts);
+    }
+  };
+  const clearLiveKey = (key) => {
+    if (window.AilaLiveAnnouncer && typeof window.AilaLiveAnnouncer.clearKey === 'function') {
+      window.AilaLiveAnnouncer.clearKey(key);
+    }
+  };
+  const announcedStreamPhase = new WeakMap();
+  let lastSearchAnnouncementKey = '';
 
   const state = {
     sessions: [],
@@ -125,15 +137,25 @@
     }
     const banner = $('auth-modal-banner');
     if (banner) {
+      banner.setAttribute('aria-live', 'off');
       if (opts.reason === 'unauthorized') {
         banner.className = 'config-banner err';
-        banner.textContent = t('authUnauthorizedBanner');
+        banner.setAttribute('role', 'alert');
+        const msg = t('authUnauthorizedBanner');
+        banner.textContent = msg;
+        announceLive(msg, { politeness: 'assertive', key: 'auth-banner', allowRepeat: true });
       } else if (state.server.authRequired) {
         banner.className = 'config-banner warn';
-        banner.textContent = t('authRequiredBanner');
+        banner.setAttribute('role', 'status');
+        const msg = t('authRequiredBanner');
+        banner.textContent = msg;
+        announceLive(msg, { politeness: 'polite', key: 'auth-banner', allowRepeat: true });
       } else {
         banner.className = 'config-banner';
-        banner.textContent = t('authNotRequiredBanner');
+        banner.setAttribute('role', 'status');
+        const msg = t('authNotRequiredBanner');
+        banner.textContent = msg;
+        announceLive(msg, { politeness: 'polite', key: 'auth-banner', allowRepeat: true });
       }
     }
   }
@@ -594,7 +616,7 @@
       '<div class="msg-header-right"></div>' +
       '</div>' +
       '<div class="msg-content"></div>' +
-      '<div class="msg-error hidden"></div>' +
+      '<div class="msg-error hidden" role="alert" aria-live="off"></div>' +
       '</div>' +
       '<div class="msg-footer"></div>';
     el.dataset.idx = String(idx);
@@ -643,6 +665,31 @@
       if (phaseTextEl && phaseTextEl.textContent !== phaseText) phaseTextEl.textContent = phaseText;
     } else if (phaseEl) {
       phaseEl.remove();
+    }
+
+    const msgKey = msg.id || String(idx);
+    if (isLive) {
+      const currentPhase = showWaitPhase ? 'waiting' : (thinkingActive ? 'thinking' : 'generating');
+      if (announcedStreamPhase.get(msg) !== currentPhase) {
+        announcedStreamPhase.set(msg, currentPhase);
+        const phaseAnnouncement = currentPhase === 'waiting'
+          ? t('a11yStreamWaiting')
+          : (currentPhase === 'thinking' ? t('a11yStreamThinking') : t('a11yStreamGenerating'));
+        announceLive(phaseAnnouncement, {
+          politeness: 'polite',
+          key: 'chat-phase:' + msgKey,
+          dedupe: true,
+        });
+      }
+    } else if (announcedStreamPhase.has(msg) && announcedStreamPhase.get(msg) !== 'done') {
+      announcedStreamPhase.set(msg, 'done');
+      if (!(msg.error || msg.errorInfo)) {
+        announceLive(msg.stopped ? t('a11yStreamStopped') : t('a11yStreamComplete'), {
+          politeness: 'polite',
+          key: 'chat-phase:' + msgKey,
+          dedupe: true,
+        });
+      }
     }
 
     let box = bubble.querySelector(':scope > .thinking-box');
@@ -774,6 +821,17 @@
           errEl.textContent = msg.error || '';
         }
       }
+      if (msg._announceError) {
+        delete msg._announceError;
+        const errText = (window.AilaExtras && typeof window.AilaExtras.formatFriendlyError === 'function')
+          ? window.AilaExtras.formatFriendlyError(msg.errorInfo || { message: msg.error, context: 'chat' }).summary
+          : String(msg.error || '');
+        announceLive(errText, {
+          politeness: 'assertive',
+          key: 'chat-error:' + msgKey,
+          allowRepeat: true,
+        });
+      }
     } else {
       errEl.classList.add('hidden');
       if (errEl._errKey) {
@@ -879,6 +937,24 @@
     const emptyEl = $('session-search-empty');
     if (emptyEl) {
       emptyEl.classList.toggle('hidden', !(query && visible.length === 0));
+    }
+    if (query) {
+      const searchKey = query + '|' + visible.length + '|' + state.sessions.length;
+      if (searchKey !== lastSearchAnnouncementKey) {
+        lastSearchAnnouncementKey = searchKey;
+        const searchMsg = visible.length === 0
+          ? t('sessionSearchEmpty')
+          : t('sessionSearchCountFmt', { matched: visible.length, total: state.sessions.length });
+        announceLive(searchMsg, {
+          politeness: 'polite',
+          key: 'session-search',
+          debounceMs: 350,
+          allowRepeat: true,
+        });
+      }
+    } else if (lastSearchAnnouncementKey) {
+      lastSearchAnnouncementKey = '';
+      clearLiveKey('session-search');
     }
 
     for (const s of visible) {
@@ -1028,7 +1104,9 @@
     const mediaOnly = isMediaOnlyMode();
     $('session-title').textContent = title;
     $('empty-state').classList.toggle('hidden', !mediaOnly && msgs.length > 0);
-    $('chat-messages').classList.toggle('hidden', mediaOnly);
+    const chatMessagesEl = $('chat-messages');
+    chatMessagesEl.classList.toggle('hidden', mediaOnly);
+    chatMessagesEl.setAttribute('aria-busy', String(Boolean(session && isSessionStreaming(session.id))));
     const scrollEl = $('chat-scroll');
     const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
     const prevTop = scrollEl.scrollTop;
@@ -1081,8 +1159,8 @@
       '</div>' +
       '<button class="btn btn-ghost btn-xs pane-clear-btn" type="button">' + esc(t('paneClear')) + '</button>' +
       '</div>' +
-      '<div class="pane-messages"></div>' +
-      '<div class="pane-edit-banner hidden">' +
+      '<div class="pane-messages" role="log" aria-relevant="additions" aria-busy="false"></div>' +
+      '<div class="pane-edit-banner hidden" role="status" aria-live="off">' +
       '<span class="pane-edit-label"></span>' +
       '<button class="btn btn-ghost btn-xs pane-cancel-edit-btn" type="button"></button>' +
       '</div>' +
@@ -1127,6 +1205,7 @@
 
     const body = pane.querySelector('.pane-messages');
     if (body) {
+      body.setAttribute('aria-busy', String(live));
       const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       const prevTop = body.scrollTop;
       renderSessionMessagesInto(body, session);
@@ -1233,7 +1312,9 @@
     const sessionStreaming = isSessionStreaming(sessionId);
 
     if (state.viewMode === 'single' && sessionId === state.activeId) {
-      const el = $('chat-messages').querySelector('.msg[data-idx="' + idx + '"]');
+      const chatMessagesEl = $('chat-messages');
+      if (chatMessagesEl) chatMessagesEl.setAttribute('aria-busy', String(sessionStreaming));
+      const el = chatMessagesEl.querySelector('.msg[data-idx="' + idx + '"]');
       if (el) {
         const scrollEl = $('chat-scroll');
         const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
@@ -1249,6 +1330,7 @@
       for (const pane of panes) {
         if (pane.dataset.sessionId !== sessionId) continue;
         const msgBox = pane.querySelector('.pane-messages');
+        if (msgBox) msgBox.setAttribute('aria-busy', String(sessionStreaming));
         const el = msgBox && msgBox.querySelector('.msg[data-idx="' + idx + '"]');
         if (el) {
           const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 80;
@@ -1289,6 +1371,8 @@
       if (pane.dataset.sessionId !== sessionId) continue;
       const live = isSessionStreaming(sessionId);
       pane.classList.toggle('is-streaming', live);
+      const msgBox = pane.querySelector('.pane-messages');
+      if (msgBox) msgBox.setAttribute('aria-busy', String(live));
       const clearBtn = pane.querySelector('.pane-clear-btn');
       if (clearBtn) clearBtn.disabled = live;
       const left = pane.querySelector('.pane-header-left');
@@ -1322,6 +1406,8 @@
 
   function renderComposerState() {
     const activeLive = isSessionStreaming(state.activeId);
+    const chatMessagesEl = $('chat-messages');
+    if (chatMessagesEl) chatMessagesEl.setAttribute('aria-busy', String(activeLive));
     $('send-btn').classList.toggle('hidden', activeLive);
     $('stop-btn').classList.toggle('hidden', !activeLive);
     $('edit-banner').classList.toggle('hidden', state.editIndex === null);
@@ -1377,14 +1463,19 @@
     $('prompt-input').value = session.messages[idx].content;
     autoResizeInput();
     renderComposerState();
+    announceLive(t('editBanner'), { politeness: 'polite', key: 'edit-banner', allowRepeat: true });
     $('prompt-input').focus();
   }
 
   function cancelEdit() {
+    const wasEditing = state.editIndex !== null;
     state.editIndex = null;
     $('prompt-input').value = '';
     autoResizeInput();
     renderComposerState();
+    if (wasEditing) {
+      announceLive(t('a11yEditCancelled'), { politeness: 'polite', key: 'edit-banner', allowRepeat: true });
+    }
   }
 
   function setPaneEditMode(paneIdx, session, idx) {
@@ -1403,6 +1494,11 @@
         btn.dataset.paneIdx = String(paneIdx);
       }
     }
+    announceLive(t('paneLabelFmt', { n: paneIdx + 1 }) + ': ' + t('paneEditBanner'), {
+      politeness: 'polite',
+      key: 'pane-edit-banner:' + paneIdx,
+      allowRepeat: true,
+    });
     const input = pane.querySelector('.pane-input');
     if (input) {
       input.value = session.messages[idx].content;
@@ -1412,11 +1508,19 @@
   }
 
   function cancelPaneEdit(paneIdx) {
+    const wasEditing = state.paneEditIndex.has(paneIdx);
     state.paneEditIndex.delete(paneIdx);
     const pane = $('concurrent-grid').querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
     if (!pane) return;
     const banner = pane.querySelector('.pane-edit-banner');
     if (banner) banner.classList.add('hidden');
+    if (wasEditing) {
+      announceLive(t('paneLabelFmt', { n: paneIdx + 1 }) + ': ' + t('a11yEditCancelled'), {
+        politeness: 'polite',
+        key: 'pane-edit-banner:' + paneIdx,
+        allowRepeat: true,
+      });
+    }
     const input = pane.querySelector('.pane-input');
     if (input) {
       input.value = '';
@@ -1733,8 +1837,10 @@
         const errInfo = window.AilaExtras.errorToInfo(err, 'chat');
         assistantMsg.errorInfo = errInfo;
         assistantMsg.error = window.AilaExtras.formatFriendlyError(errInfo).summary;
+        assistantMsg._announceError = true;
       } else {
         assistantMsg.error = (err && err.message) ? err.message : 'Request failed';
+        assistantMsg._announceError = true;
       }
     } finally {
       finishThinking();
@@ -2545,20 +2651,36 @@
     const banner = $('config-banner');
     if (!message) {
       banner.className = 'config-banner hidden';
+      banner.setAttribute('role', 'status');
+      banner.setAttribute('aria-live', 'off');
       banner.innerHTML = '';
+      clearLiveKey('config-banner');
       return;
     }
+    const isErr = kind === 'err';
     banner.className = 'config-banner ' + kind;
+    banner.setAttribute('role', isErr ? 'alert' : 'status');
+    banner.setAttribute('aria-live', 'off');
+    let announceText = '';
     if (
-      kind === 'err' &&
+      isErr &&
       typeof message === 'object' &&
       window.AilaExtras &&
       typeof window.AilaExtras.renderFriendlyErrorHtml === 'function'
     ) {
       banner.innerHTML = window.AilaExtras.renderFriendlyErrorHtml(message);
+      announceText = typeof window.AilaExtras.formatFriendlyError === 'function'
+        ? window.AilaExtras.formatFriendlyError(message).summary
+        : String(message.message || '');
     } else {
-      banner.textContent = String(message);
+      announceText = String(message);
+      banner.textContent = announceText;
     }
+    announceLive(announceText, {
+      politeness: isErr ? 'assertive' : 'polite',
+      key: 'config-banner',
+      allowRepeat: true,
+    });
   }
 
   function cfgInputField(section, key, type, labelKey, hintText, activeVal, savedVal, attrs = {}) {

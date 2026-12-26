@@ -162,6 +162,86 @@
     return { status: 0, code: '', message: String(err || ''), context: context || '' };
   }
 
+  // ---------- Centralized Live-Region Announcer ----------
+  const liveAnnouncer = (() => {
+    const debounceTimers = new Map();
+    const lastByKey = new Map();
+    const injectTimers = { polite: null, assertive: null };
+
+    function clearKey(key) {
+      if (!key) return;
+      const k = String(key);
+      if (debounceTimers.has(k)) {
+        clearTimeout(debounceTimers.get(k));
+        debounceTimers.delete(k);
+      }
+      lastByKey.delete(k);
+    }
+
+    function commit(text, politeness, key, dedupe, dedupeMs) {
+      const region = $(politeness === 'assertive' ? 'a11y-live-assertive' : 'a11y-live-polite');
+      if (!region) return;
+      if (dedupe && key) {
+        const prev = lastByKey.get(key);
+        if (prev && prev.text === text && (dedupeMs === 0 || (Date.now() - prev.ts) < dedupeMs)) {
+          return;
+        }
+      }
+      if (key) {
+        lastByKey.set(key, { text, ts: Date.now() });
+      }
+      if (injectTimers[politeness]) {
+        clearTimeout(injectTimers[politeness]);
+        injectTimers[politeness] = null;
+      }
+      region.textContent = '';
+      injectTimers[politeness] = setTimeout(() => {
+        injectTimers[politeness] = null;
+        region.textContent = text;
+      }, 30);
+    }
+
+    function announce(message, options = {}) {
+      const opts = (options && typeof options === 'object') ? options : {};
+      const politeness = opts.politeness === 'assertive' ? 'assertive' : 'polite';
+      const key = opts.key ? String(opts.key) : '';
+      const text = String(message ?? '').replace(/\s+/g, ' ').trim();
+      if (!text) {
+        if (key) clearKey(key);
+        return;
+      }
+      const debounceMs = Math.max(0, Number(opts.debounceMs) || 0);
+      const dedupe = opts.dedupe !== undefined ? Boolean(opts.dedupe) : Boolean(key && !opts.allowRepeat);
+      const dedupeMs = opts.dedupeMs !== undefined ? Math.max(0, Number(opts.dedupeMs) || 0) : 0;
+
+      if (dedupe && key) {
+        const prev = lastByKey.get(key);
+        if (prev && prev.text === text && (dedupeMs === 0 || (Date.now() - prev.ts) < dedupeMs)) {
+          return;
+        }
+      }
+
+      const timerKey = key || ('__politeness_' + politeness);
+      if (debounceTimers.has(timerKey)) {
+        clearTimeout(debounceTimers.get(timerKey));
+        debounceTimers.delete(timerKey);
+      }
+
+      if (debounceMs > 0) {
+        debounceTimers.set(timerKey, setTimeout(() => {
+          debounceTimers.delete(timerKey);
+          commit(text, politeness, key, dedupe, dedupeMs);
+        }, debounceMs));
+      } else {
+        commit(text, politeness, key, dedupe, dedupeMs);
+      }
+    }
+
+    return { announce, clearKey };
+  })();
+
+  window.AilaLiveAnnouncer = liveAnnouncer;
+
   // ---------- Global Toast System ----------
   function showToast(message, kind = 'info', durationMs = 2400) {
     const container = $('toast-container');
@@ -172,27 +252,87 @@
     }
     const toast = document.createElement('div');
     toast.className = 'toast toast-' + allowed;
-    toast.setAttribute('role', 'status');
+    toast.setAttribute('role', allowed === 'err' ? 'alert' : 'status');
+    toast.setAttribute('aria-atomic', 'true');
     const dot = document.createElement('span');
     dot.className = 'toast-dot';
+    dot.setAttribute('aria-hidden', 'true');
     const text = document.createElement('span');
     text.textContent = String(message);
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'toast-dismiss';
+    dismissBtn.setAttribute('aria-label', t('toastDismiss'));
+    dismissBtn.innerHTML = '<span aria-hidden="true">&times;</span>';
     toast.appendChild(dot);
     toast.appendChild(text);
+    toast.appendChild(dismissBtn);
     container.appendChild(toast);
 
     let removed = false;
+    let timerId = null;
+    let remainingMs = Math.max(800, Number(durationMs) || 2400);
+    let startedAt = 0;
+    let hovered = false;
+    let focused = false;
+
+    const clearAutoTimer = () => {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
     const dismiss = () => {
       if (removed) return;
       removed = true;
+      clearAutoTimer();
       toast.classList.remove('is-visible');
       setTimeout(() => { if (toast.parentNode) toast.remove(); }, 200);
     };
+    const startTimer = () => {
+      if (removed || hovered || focused) return;
+      clearAutoTimer();
+      startedAt = Date.now();
+      timerId = setTimeout(dismiss, Math.max(200, remainingMs));
+    };
+    const pauseTimer = () => {
+      if (!timerId) return;
+      clearAutoTimer();
+      remainingMs = Math.max(200, remainingMs - (Date.now() - startedAt));
+    };
+
+    dismissBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dismiss();
+    });
     toast.addEventListener('click', dismiss);
+    toast.addEventListener('mouseenter', () => {
+      hovered = true;
+      pauseTimer();
+    });
+    toast.addEventListener('mouseleave', () => {
+      hovered = false;
+      startTimer();
+    });
+    toast.addEventListener('focusin', () => {
+      focused = true;
+      pauseTimer();
+    });
+    toast.addEventListener('focusout', (e) => {
+      if (e.relatedTarget && toast.contains(e.relatedTarget)) return;
+      focused = false;
+      startTimer();
+    });
+    toast.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        dismiss();
+      }
+    });
+
     void toast.offsetWidth;
     toast.classList.add('is-visible');
-    const ms = Math.max(800, Number(durationMs) || 2400);
-    setTimeout(dismiss, ms);
+    startTimer();
   }
 
   window.AilaToast = { show: showToast };
@@ -912,6 +1052,24 @@
       (!hasContent ? '<p class="media-output-empty muted">' + esc(t('mediaOutputEmpty')) + '</p>' : '');
   }
 
+  function announceMediaBanner(tab, kind, errOrText) {
+    const modal = $('media-modal');
+    const key = 'media-' + kind + ':' + tab;
+    if (!modal || modal.classList.contains('hidden')) return;
+    if (!errOrText) {
+      liveAnnouncer.clearKey(key);
+      return;
+    }
+    const text = typeof errOrText === 'string'
+      ? errOrText
+      : formatFriendlyError(errOrText).summary;
+    liveAnnouncer.announce(text, {
+      politeness: kind === 'err' ? 'assertive' : 'polite',
+      key,
+      dedupe: true,
+    });
+  }
+
   function renderMediaLab(preserveInputs = false) {
     if (preserveInputs) captureMediaInputsBeforeRender();
     updateMediaStatusPills();
@@ -930,7 +1088,7 @@
       const loaded = Boolean(mods.asr);
       let html = '';
       if (!loaded) {
-        html += '<div class="config-banner warn">' + esc(t('asrNotLoadedHint')) + '</div>';
+        html += '<div class="config-banner warn" role="status" aria-live="off">' + esc(t('asrNotLoadedHint')) + '</div>';
       }
       const asrFileName = mediaState.asrFile ? mediaState.asrFile.name : '';
       html += mediaDeckStart() +
@@ -958,7 +1116,7 @@
         esc(t(mediaState.asrBusy ? 'asrRunning' : 'asrRunBtn')) + '</button></div>';
       html += mediaDeckOutput(mediaState.asrError || mediaState.asrResult);
       if (mediaState.asrError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.asrError === 'string' ? esc(mediaState.asrError) : renderFriendlyErrorHtml(mediaState.asrError)) + '</div>';
+        html += '<div class="config-banner err" role="alert" aria-live="off">' + (typeof mediaState.asrError === 'string' ? esc(mediaState.asrError) : renderFriendlyErrorHtml(mediaState.asrError)) + '</div>';
       }
       if (mediaState.asrResult) {
         html += '<div class="media-result-box">' +
@@ -973,6 +1131,8 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      announceMediaBanner('asr', 'warn', !loaded ? t('asrNotLoadedHint') : '');
+      announceMediaBanner('asr', 'err', mediaState.asrError);
       return;
     }
 
@@ -980,7 +1140,7 @@
       const loaded = Boolean(mods.align);
       let html = '';
       if (!loaded) {
-        html += '<div class="config-banner warn">' + esc(t('alignNotLoadedHint')) + '</div>';
+        html += '<div class="config-banner warn" role="status" aria-live="off">' + esc(t('alignNotLoadedHint')) + '</div>';
       }
       const alignFileName = mediaState.alignFile ? mediaState.alignFile.name : '';
       const alignLangChips = ALIGN_LANG_PRESETS.map((lg) =>
@@ -1006,7 +1166,7 @@
         esc(t(mediaState.alignBusy ? 'alignRunning' : 'alignRunBtn')) + '</button></div>';
       html += mediaDeckOutput(mediaState.alignError || mediaState.alignAudioUrl || mediaState.alignResult);
       if (mediaState.alignError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.alignError === 'string' ? esc(mediaState.alignError) : renderFriendlyErrorHtml(mediaState.alignError)) + '</div>';
+        html += '<div class="config-banner err" role="alert" aria-live="off">' + (typeof mediaState.alignError === 'string' ? esc(mediaState.alignError) : renderFriendlyErrorHtml(mediaState.alignError)) + '</div>';
       }
       if (mediaState.alignAudioUrl) {
         html += '<audio id="align-audio-player" controls src="' + esc(mediaState.alignAudioUrl) + '" style="width:100%;"></audio>';
@@ -1047,6 +1207,8 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      announceMediaBanner('align', 'warn', !loaded ? t('alignNotLoadedHint') : '');
+      announceMediaBanner('align', 'err', mediaState.alignError);
       return;
     }
 
@@ -1054,7 +1216,7 @@
       const loaded = Boolean(mods.tts);
       let html = '';
       if (!loaded) {
-        html += '<div class="config-banner warn">' + esc(t('ttsNotLoadedHint')) + '</div>';
+        html += '<div class="config-banner warn" role="status" aria-live="off">' + esc(t('ttsNotLoadedHint')) + '</div>';
       }
       const speakerChips = TTS_SPEAKER_PRESETS.map((sp) =>
         '<button type="button" class="btn btn-xs preset-chip' + (mediaState.ttsVoice === sp ? ' btn-active' : '') +
@@ -1114,7 +1276,7 @@
         esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
       html += mediaDeckOutput(mediaState.ttsError || mediaState.ttsAudioUrl);
       if (mediaState.ttsError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
+        html += '<div class="config-banner err" role="alert" aria-live="off">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
       }
       if (mediaState.ttsAudioUrl) {
         html += '<div class="media-result-box">' +
@@ -1125,6 +1287,8 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      announceMediaBanner('tts', 'warn', !loaded ? t('ttsNotLoadedHint') : '');
+      announceMediaBanner('tts', 'err', mediaState.ttsError);
       return;
     }
 
@@ -1132,7 +1296,7 @@
     const loaded = Boolean(mods.yolo);
     let html = '';
     if (!loaded) {
-      html += '<div class="config-banner warn">' + esc(t('yoloNotLoadedHint')) + '</div>';
+      html += '<div class="config-banner warn" role="status" aria-live="off">' + esc(t('yoloNotLoadedHint')) + '</div>';
     }
     const yoloFileName = mediaState.yoloFile ? mediaState.yoloFile.name : '';
     html += mediaDeckStart() +
@@ -1157,7 +1321,7 @@
       '</div>';
     html += mediaDeckOutput(mediaState.yoloError || mediaState.yoloImageUrl || Array.isArray(mediaState.yoloDetections));
     if (mediaState.yoloError) {
-      html += '<div class="config-banner err">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
+      html += '<div class="config-banner err" role="alert" aria-live="off">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
     }
     if (mediaState.yoloImageUrl) {
       html += '<div class="yolo-canvas-wrap"><canvas id="yolo-preview-canvas"></canvas></div>';
@@ -1180,6 +1344,8 @@
     }
     html += '</section></div>';
     body.innerHTML = html;
+    announceMediaBanner('yolo', 'warn', !loaded ? t('yoloNotLoadedHint') : '');
+    announceMediaBanner('yolo', 'err', mediaState.yoloError);
     if (mediaState.yoloImageUrl) {
       renderYoloCanvas(mediaState.yoloImageUrl, mediaState.yoloDetections || []);
     }
