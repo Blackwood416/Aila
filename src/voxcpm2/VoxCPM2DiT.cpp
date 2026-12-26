@@ -27,10 +27,9 @@ float log_10000_over_511() {
 } // namespace
 
 void VoxCPMLocDiT::init(Context& ctx, ModelWeights& weights,
-                        const MiniCPMConfig& decoder_cfg,
-                        ModelWeights* nf4_weights) {
+                        const MiniCPMConfig& decoder_cfg) {
   const std::string p = "feat_decoder.estimator";
-  decoder_.init(ctx, weights, p + ".decoder", decoder_cfg, false, nf4_weights);
+  decoder_.init(ctx, weights, p + ".decoder", decoder_cfg, false);
   in_proj_.init(ctx, weights, p + ".in_proj", 64, 1024, true);
   cond_proj_.init(ctx, weights, p + ".cond_proj", 64, 1024, true);
   out_proj_.init(ctx, weights, p + ".out_proj", 1024, 64, true);

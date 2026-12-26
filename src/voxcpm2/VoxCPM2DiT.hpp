@@ -15,8 +15,7 @@ namespace voxcpm2 {
 class VoxCPMLocDiT {
  public:
   void init(Context& ctx, ModelWeights& weights,
-            const MiniCPMConfig& decoder_cfg,
-            ModelWeights* nf4_weights = nullptr);
+            const MiniCPMConfig& decoder_cfg);
 
   // mu: [2048] BF16 = concat(lm_to_dit, res_to_dit).
   // cond: [64,4] BF16 (the previous patch's latent).

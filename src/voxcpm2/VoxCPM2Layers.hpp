@@ -2,7 +2,6 @@
 
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
-#include "ops/Bnb4BitLinear.hpp"
 #include "ops/Ops.hpp"
 #include "utils/SafeTensors.hpp"
 #include "VoxCPM2Ops.hpp"
@@ -32,16 +31,10 @@ class LinearBias {
  public:
   void init(Context& ctx, ModelWeights& weights, const std::string& prefix,
             int in_features, int out_features, bool has_bias);
-  void init_quantized(Context& ctx, ModelWeights& nf4_weights,
-                      const std::string& weight_name,
-                      int in_features, int out_features);
   void forward(Context& ctx, Tensor& input, Tensor& output, int rows);
 
  private:
   Linear linear_;
-  Bnb4BitLinear nf4_;
-  Bnb4BitLinearScratch nf4_scratch_;
-  bool quantized_ = false;
   Tensor* bias_ = nullptr;
 };
 
@@ -81,8 +74,7 @@ struct MiniCPMScratch {
 class MiniCPM {
  public:
   bool init(Context& ctx, ModelWeights& weights, const std::string& prefix,
-            const MiniCPMConfig& cfg, bool with_embedding,
-            ModelWeights* nf4_weights = nullptr);
+            const MiniCPMConfig& cfg, bool with_embedding);
   void init_caches(Context& ctx, KVCaches& caches, int max_seq_len) const;
 
   // Full non-cached pass (LocEnc / DiT). Causal or all-to-all attention.

@@ -38,6 +38,7 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | [Qwen4Exp_A770.md](Qwen4Exp_A770.md) | Qwen4-35B-A3B / Qwen3.8-Flash-Next MoE Hybrid architecture, residency, and tuning |
 | [DiffusionGemma_A770.md](DiffusionGemma_A770.md) | DiffusionGemma-26B-A4B NF4 build, run, env vars, and A770 performance |
 | [YOLO26.md](YOLO26.md) | YOLO26 weight conversion, detection CLI/API, and COCO validation |
+| [VoxCPM2_A770.md](VoxCPM2_A770.md) | Native VoxCPM2 TTS engine, VAE weight conversion, server/WebUI integration, streaming, and A770 benchmarks |
 | [MULTIGPU_PROBE_README.md](../tools/diagnostics/MULTIGPU_PROBE_README.md) | Standalone Level Zero multi-GPU topology & P2P diagnostic probe |
 
 ---

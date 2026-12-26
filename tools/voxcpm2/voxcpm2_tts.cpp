@@ -1,6 +1,5 @@
 #include "core/Context.hpp"
 #include "audio/AudioPreprocessor.hpp"
-#include "ops/Bnb4BitLinear.hpp"
 #include "voxcpm2/VoxCPM2Engine.hpp"
 
 #include <chrono>
@@ -126,11 +125,6 @@ int main(int argc, char** argv) {
       std::cerr << "failed to write " << out_path << "\n";
       return 5;
     }
-    const auto stats = Bnb4BitLinear::get_prefill_dispatch_stats();
-    std::cout << "nf4_dispatch fused_gemm=" << stats.fused_gemm
-              << " on_demand_dequant=" << stats.on_demand_dequant
-              << " sync_wait=" << stats.sync_wait
-              << " direct_io=" << stats.direct_io << std::endl;
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "fatal: " << e.what() << "\n";

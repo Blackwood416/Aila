@@ -34,33 +34,10 @@ void fill_block_diag_mask_f32(Context& ctx, Tensor& mask, int batch, int seq) {
 void LinearBias::init(Context& ctx, ModelWeights& weights, const std::string& prefix,
                       int in_features, int out_features, bool has_bias) {
   linear_.init(ctx, weights.get(prefix + ".weight"), in_features, out_features, false, true);
-  quantized_ = false;
   bias_ = has_bias ? &weights.get(prefix + ".bias") : nullptr;
 }
 
-void LinearBias::init_quantized(Context& ctx, ModelWeights& nf4_weights,
-                                const std::string& weight_name,
-                                int in_features, int out_features) {
-  Bnb4BitWeightRef ref;
-  std::string error;
-  if (!LoadBnb4BitWeightRef(ctx, nf4_weights, weight_name, ref, &error, in_features)) {
-    throw std::runtime_error("VoxCPM2 NF4 ref failed: " + error);
-  }
-  if (!nf4_.init(ctx, ref, &error)) {
-    throw std::runtime_error("VoxCPM2 NF4 init failed: " + error);
-  }
-  if (nf4_.in_features() != in_features || nf4_.out_features() != out_features) {
-    throw std::runtime_error("VoxCPM2 NF4 shape mismatch: " + weight_name);
-  }
-  bias_ = nullptr;
-  quantized_ = true;
-}
-
 void LinearBias::forward(Context& ctx, Tensor& input, Tensor& output, int rows) {
-  if (quantized_) {
-    nf4_.forward(ctx, nf4_scratch_, input, output, rows);
-    return;
-  }
   if (bias_) {
     linear_.forward_bias(ctx, input, *bias_, output, rows);
   } else {
@@ -69,8 +46,7 @@ void LinearBias::forward(Context& ctx, Tensor& input, Tensor& output, int rows) 
 }
 
 bool MiniCPM::init(Context& ctx, ModelWeights& weights, const std::string& prefix,
-                   const MiniCPMConfig& cfg, bool with_embedding,
-                   ModelWeights* nf4_weights) {
+                   const MiniCPMConfig& cfg, bool with_embedding) {
   cfg_ = cfg;
   if (with_embedding) {
     embed_ = &weights.get(prefix + ".embed_tokens.weight");
@@ -82,21 +58,13 @@ bool MiniCPM::init(Context& ctx, ModelWeights& weights, const std::string& prefi
   for (int i = 0; i < cfg.num_layers; ++i) {
     const std::string base = prefix + ".layers." + std::to_string(i);
     auto& l = layers_[static_cast<size_t>(i)];
-    auto init_linear = [&](LinearBias& dst, const char* suffix, int in_f, int out_f) {
-      const std::string short_name = base + suffix;
-      if (nf4_weights && nf4_weights->has(short_name + ".weight")) {
-        dst.init_quantized(ctx, *nf4_weights, short_name + ".weight", in_f, out_f);
-      } else {
-        dst.init(ctx, weights, short_name, in_f, out_f, false);
-      }
-    };
-    init_linear(l.q, ".self_attn.q_proj", cfg.hidden_size, cfg.num_heads * cfg.head_dim);
-    init_linear(l.k, ".self_attn.k_proj", cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim);
-    init_linear(l.v, ".self_attn.v_proj", cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim);
-    init_linear(l.o, ".self_attn.o_proj", cfg.num_heads * cfg.head_dim, cfg.hidden_size);
-    init_linear(l.gate, ".mlp.gate_proj", cfg.hidden_size, cfg.intermediate_size);
-    init_linear(l.up, ".mlp.up_proj", cfg.hidden_size, cfg.intermediate_size);
-    init_linear(l.down, ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size);
+    l.q.init(ctx, weights, base + ".self_attn.q_proj", cfg.hidden_size, cfg.num_heads * cfg.head_dim, false);
+    l.k.init(ctx, weights, base + ".self_attn.k_proj", cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, false);
+    l.v.init(ctx, weights, base + ".self_attn.v_proj", cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim, false);
+    l.o.init(ctx, weights, base + ".self_attn.o_proj", cfg.num_heads * cfg.head_dim, cfg.hidden_size, false);
+    l.gate.init(ctx, weights, base + ".mlp.gate_proj", cfg.hidden_size, cfg.intermediate_size, false);
+    l.up.init(ctx, weights, base + ".mlp.up_proj", cfg.hidden_size, cfg.intermediate_size, false);
+    l.down.init(ctx, weights, base + ".mlp.down_proj", cfg.intermediate_size, cfg.hidden_size, false);
     l.input_norm = &weights.get(base + ".input_layernorm.weight");
     l.post_norm = &weights.get(base + ".post_attention_layernorm.weight");
   }

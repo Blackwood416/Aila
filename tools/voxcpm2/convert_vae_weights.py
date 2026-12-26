@@ -2,9 +2,11 @@
 
 Weight normalization is folded into the convolution weights once, so the
 native engine never runs PyTorch's weight_norm hooks. The source checkpoint is
-only read; the derived file goes to the approved F: model-assets directory.
+only read; the derived file is written beside the model directory by default
+as ``VoxCPM2-aila/vae_f32.safetensors``.
 """
 
+import argparse
 import json
 import os
 import time
@@ -13,15 +15,24 @@ import torch
 from safetensors.torch import save_file
 
 
-SRC = r"F:\LLM_Model\aila\VoxCPM2\audiovae.pth"
-DST_DIR = r"F:\LLM_Model\aila\VoxCPM2-aila"
-DST = os.path.join(DST_DIR, "vae_f32.safetensors")
-
-
 def main() -> None:
-    os.makedirs(DST_DIR, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", required=True,
+                        help="VoxCPM2 directory containing audiovae.pth")
+    parser.add_argument("--output-dir", default="",
+                        help="derived-weight directory (default: sibling VoxCPM2-aila)")
+    args = parser.parse_args()
+    model_dir = os.path.abspath(args.model_dir)
+    src = os.path.join(model_dir, "audiovae.pth")
+    dst_dir = os.path.abspath(args.output_dir) if args.output_dir else \
+        os.path.join(os.path.dirname(model_dir), "VoxCPM2-aila")
+    dst = os.path.join(dst_dir, "vae_f32.safetensors")
+    if not os.path.isfile(src):
+        raise SystemExit(f"missing source checkpoint: {src}")
+
+    os.makedirs(dst_dir, exist_ok=True)
     t0 = time.perf_counter()
-    loaded = torch.load(SRC, map_location="cpu", weights_only=True)
+    loaded = torch.load(src, map_location="cpu", weights_only=True)
     state = loaded.get("state_dict", loaded)
     state = dict(state)
     for key in [k for k in state if k.endswith(".weight_g")]:
@@ -39,17 +50,17 @@ def main() -> None:
         else:
             value = value.contiguous()
         out[key] = value
-    save_file(out, DST, metadata={"format": "pt", "source": "voxcpm-2.0.3 audiovae.pth"})
+    save_file(out, dst, metadata={"format": "pt", "source": "voxcpm-2.0.3 audiovae.pth"})
     manifest = {
-        "source": SRC,
-        "derived": DST,
+        "source": src,
+        "derived": dst,
         "tensor_count": len(out),
-        "bytes": os.path.getsize(DST),
+        "bytes": os.path.getsize(dst),
         "seconds": time.perf_counter() - t0,
         "dtype": "float32",
         "weight_norm": "folded along dim 0",
     }
-    with open(os.path.join(DST_DIR, "vae_f32_manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(dst_dir, "vae_f32_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
     print(json.dumps(manifest))
 

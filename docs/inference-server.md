@@ -81,6 +81,8 @@ All sampling state is request-local: a fixed seed uses the full 64-bit value and
 Repeating a request with the same binary, model files, reference audio bytes, reference text, text, clone mode, sampling parameters, and seed produces identical PCM samples; the guarantee does not cross model/binary/driver versions. Setting `temperature=0` selects deterministic greedy decoding and ignores `seed`.
 For ICL voice cloning, prepared reference codec embeddings are cached on the device with defaults of 4 entries, 16 MiB, and a 300-second idle TTL (`AILA_TTS_VOICE_CACHE*`). The cache is bounded by entry count and actual device bytes; an entry in use is never evicted.
 
+With `--tts-model` pointing at a VoxCPM2 directory, `POST /v1/audio/speech` additionally accepts optional `inference_timesteps` (1..100, default 10), `cfg_value` ((0,10], default 2.0), and `max_patches` (0 = automatic, cap 2000). Omitting `seed` selects a fresh random seed and logs `[VoxCPM2] random seed=...`; Qwen token-sampling fields (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `max_tokens`) do not apply to VoxCPM2. VoxCPM2 output is 48 kHz WAV/PCM. See [VoxCPM2_A770.md](VoxCPM2_A770.md).
+
 ### Authentication Precedence
 
 1. CLI `--api-key <non-empty>` — auth enabled.

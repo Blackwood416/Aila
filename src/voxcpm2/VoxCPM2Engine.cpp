@@ -137,22 +137,13 @@ bool Engine::load(Context& ctx, const std::string& model_dir, std::string* error
     lm.use_mup = false;
     lm.scale_depth = 1.4f;
     lm.rope_factors = rope_factors_;
-    const std::string lm_nf4_path =
-        (std::filesystem::path(model_dir).parent_path() / "VoxCPM2-aila" /
-         "lm_nf4.safetensors").string();
-    ModelWeights* lm_nf4_ptr = nullptr;
-    const char* lm_nf4_env = std::getenv("AILA_VOXCPM2_LM_NF4");
-    if (lm_nf4_env && std::string(lm_nf4_env) != "0" && std::filesystem::exists(lm_nf4_path)) {
-      lm_nf4_weights_ = LoadSafetensors(lm_nf4_path, ctx);
-      lm_nf4_ptr = &lm_nf4_weights_;
-    }
-    base_lm_.init(ctx, weights_, "base_lm", lm, true, lm_nf4_ptr);
+    base_lm_.init(ctx, weights_, "base_lm", lm, true);
     base_lm_.init_caches(ctx, base_cache_, max_seq_len_);
 
     MiniCPMConfig residual = lm;
     residual.num_layers = 8;
     residual.use_rope = false;
-    residual_lm_.init(ctx, weights_, "residual_lm", residual, false, lm_nf4_ptr);
+    residual_lm_.init(ctx, weights_, "residual_lm", residual, false);
     residual_lm_.init_caches(ctx, residual_cache_, max_seq_len_);
 
     MiniCPMConfig enc;
@@ -171,16 +162,7 @@ bool Engine::load(Context& ctx, const std::string& model_dir, std::string* error
     feat_encoder_.init(ctx, weights_, enc);
 
     MiniCPMConfig dit_cfg = enc;
-    const std::string nf4_path =
-        (std::filesystem::path(model_dir).parent_path() / "VoxCPM2-aila" /
-         "dit_nf4.safetensors").string();
-    ModelWeights* nf4_ptr = nullptr;
-    const char* nf4_env = std::getenv("AILA_VOXCPM2_DIT_NF4");
-    if (nf4_env && std::string(nf4_env) != "0" && std::filesystem::exists(nf4_path)) {
-      nf4_weights_ = LoadSafetensors(nf4_path, ctx);
-      nf4_ptr = &nf4_weights_;
-    }
-    dit_.init(ctx, weights_, dit_cfg, nf4_ptr);
+    dit_.init(ctx, weights_, dit_cfg);
     fsq_.init(ctx, weights_);
 
     enc_to_lm_.init(ctx, weights_, "enc_to_lm_proj", 1024, 2048, true);

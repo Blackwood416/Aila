@@ -112,8 +112,6 @@ class Engine {
 
   bool loaded_ = false;
   ModelWeights weights_;
-  ModelWeights nf4_weights_;
-  ModelWeights lm_nf4_weights_;
   Tokenizer tokenizer_;
   MiniCPM base_lm_;
   MiniCPM residual_lm_;
