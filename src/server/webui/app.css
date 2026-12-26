@@ -1117,6 +1117,7 @@ html, body {
   gap: 6px;
 }
 .pane-header-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.pane-label { font-weight: 700; white-space: nowrap; }
 .pane-select {
   max-width: 170px;
   padding: 3px 6px;

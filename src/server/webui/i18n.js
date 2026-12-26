@@ -183,6 +183,7 @@
       broadcastSend: 'Send All',
       broadcastStopAll: 'Stop All',
       paneLabelFmt: 'Pane {n}',
+      paneInputAriaFmt: 'Pane {n} message input',
       panePlaceholder: 'Prompt for this pane...',
       paneClear: 'Clear',
       streamingBadge: 'Live',
@@ -854,6 +855,7 @@
       broadcastSend: '并发发送全部',
       broadcastStopAll: '全部停止',
       paneLabelFmt: '窗格 #{n}',
+      paneInputAriaFmt: '窗格 #{n} 消息输入',
       panePlaceholder: '向此窗格发送独立消息...',
       paneClear: '清空',
       streamingBadge: '运行中',
@@ -1379,6 +1381,9 @@
     }
     for (const el of document.querySelectorAll('[data-i18n-title]')) {
       el.setAttribute('title', t(el.dataset.i18nTitle));
+    }
+    for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
+      el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel));
     }
     for (const el of document.querySelectorAll('[data-i18n-prompt]')) {
       el.dataset.prompt = t(el.dataset.i18nPrompt);

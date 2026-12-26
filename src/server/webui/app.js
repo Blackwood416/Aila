@@ -668,6 +668,9 @@
         labelEl.innerHTML = labelHtml;
       }
 
+      const toggleBtn = box.querySelector('.thinking-toggle');
+      if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(Boolean(expanded)));
+
       const toggleActionEl = box.querySelector('.thinking-toggle-action');
       const toggleLabel = t(expanded ? 'hide' : 'show');
       if (toggleActionEl.textContent !== toggleLabel) toggleActionEl.textContent = toggleLabel;
@@ -894,7 +897,7 @@
         '<span class="session-actions">' +
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
-        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
+        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
         '</span>';
       list.appendChild(item);
     }
@@ -1073,11 +1076,13 @@
     const pane = document.createElement('div');
     pane.className = 'concurrent-pane';
     pane.dataset.paneIdx = String(paneIdx);
+    const selectId = 'pane-select-' + paneIdx;
+    const inputId = 'pane-input-' + paneIdx;
     pane.innerHTML =
       '<div class="pane-header">' +
       '<div class="pane-header-left">' +
-      '<strong class="pane-label"></strong>' +
-      '<select class="pane-select" data-pane-idx="' + paneIdx + '"></select>' +
+      '<label class="pane-label" for="' + selectId + '"></label>' +
+      '<select id="' + selectId + '" class="pane-select" data-pane-idx="' + paneIdx + '"></select>' +
       '</div>' +
       '<button class="btn btn-ghost btn-xs pane-clear-btn" type="button">' + esc(t('paneClear')) + '</button>' +
       '</div>' +
@@ -1087,7 +1092,7 @@
       '<button class="btn btn-ghost btn-xs pane-cancel-edit-btn" type="button"></button>' +
       '</div>' +
       '<div class="pane-composer">' +
-      '<textarea class="pane-input" rows="1"></textarea>' +
+      '<textarea id="' + inputId + '" class="pane-input" rows="1" aria-label="' + esc(t('paneInputAriaFmt', { n: paneIdx + 1 })) + '"></textarea>' +
       '<button class="btn btn-primary btn-xs pane-send-btn" type="button"></button>' +
       '</div>';
     return pane;
@@ -1157,6 +1162,7 @@
     if (input) {
       input.dataset.sessionId = sid;
       input.dataset.paneIdx = String(paneIdx);
+      input.setAttribute('aria-label', t('paneInputAriaFmt', { n: paneIdx + 1 }));
       input.placeholder = t(state.sendKeyMode === 'ctrl-enter' ? 'panePlaceholderCtrlEnter' : 'panePlaceholder');
       if (opts.clearInput) {
         input.value = '';
@@ -1337,10 +1343,22 @@
     if ($('monitor-view')) $('monitor-view').classList.toggle('hidden', !isMonitor);
     $('single-view').classList.toggle('hidden', isMonitor || isGrid);
     $('concurrent-view').classList.toggle('hidden', isMonitor || !isGrid);
-    $('view-mode-btn').classList.toggle('btn-active', isGrid);
+    const viewModeBtn = $('view-mode-btn');
+    viewModeBtn.classList.toggle('btn-active', isGrid);
+    viewModeBtn.setAttribute('aria-pressed', String(isGrid));
     $('view-mode-label').textContent = t(isGrid ? 'viewSingle' : 'viewConcurrent');
-    if ($('nav-chat-btn')) $('nav-chat-btn').classList.toggle('is-active', !isMonitor);
-    if ($('nav-monitor-btn')) $('nav-monitor-btn').classList.toggle('is-active', isMonitor);
+    const navChatBtn = $('nav-chat-btn');
+    if (navChatBtn) {
+      navChatBtn.classList.toggle('is-active', !isMonitor);
+      if (!isMonitor) navChatBtn.setAttribute('aria-current', 'page');
+      else navChatBtn.removeAttribute('aria-current');
+    }
+    const navMonitorBtn = $('nav-monitor-btn');
+    if (navMonitorBtn) {
+      navMonitorBtn.classList.toggle('is-active', isMonitor);
+      if (isMonitor) navMonitorBtn.setAttribute('aria-current', 'page');
+      else navMonitorBtn.removeAttribute('aria-current');
+    }
   }
 
   function setWorkspace(ws) {
@@ -2147,6 +2165,7 @@
       if (drawer && !drawer.classList.contains('collapsed')) {
         drawer.classList.add('collapsed');
       }
+      if (paramsToggle) paramsToggle.setAttribute('aria-expanded', 'false');
       if (state.viewMode === 'grid') {
         state.viewMode = 'single';
         renderViewToggle();
@@ -2561,6 +2580,38 @@
     }
   }
 
+  function renderSharedLabeledField(opts) {
+    if (window.AilaExtras && typeof window.AilaExtras.renderLabeledField === 'function') {
+      return window.AilaExtras.renderLabeledField(opts);
+    }
+    const {
+      forId = '',
+      label = '',
+      labelClass = '',
+      headExtraHtml = '',
+      controlHtml = '',
+      afterControlHtml = '',
+      hintHtml = '',
+      extraClass = '',
+      fieldAttrs = '',
+    } = opts || {};
+    const cls = 'config-field' + (extraClass ? ' ' + extraClass : '');
+    const attrs = fieldAttrs ? ' ' + fieldAttrs : '';
+    const lblCls = labelClass ? ' class="' + esc(labelClass) + '"' : '';
+    const labelHtml = forId
+      ? '<label for="' + esc(forId) + '"' + lblCls + '>' + esc(label) + '</label>'
+      : '<span' + lblCls + '>' + esc(label) + '</span>';
+    return '<div class="' + cls + '"' + attrs + '>' +
+      '<div class="config-field-head">' +
+      labelHtml +
+      headExtraHtml +
+      '</div>' +
+      controlHtml +
+      afterControlHtml +
+      hintHtml +
+      '</div>';
+  }
+
   function cfgInputField(section, key, type, labelKey, hintText, activeVal, savedVal, attrs = {}) {
     const isDiff = savedVal !== activeVal;
     const isRestart = section === 'restart_required';
@@ -2588,14 +2639,17 @@
     const diffTag = isPending
       ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>'
       : (isDiff ? '<span class="badge">' + esc(t('cfgImmediateDiffTag')) + '</span>' : '');
-    return '<div class="config-field' + (isPending ? ' is-pending' : '') + '">' +
-      '<div class="config-field-head"><span>' + esc(t(labelKey)) + '</span>' +
-      diffTag +
-      '</div>' +
-      control +
-      '<div class="config-field-hint">' + esc(hintText) +
+    const hintHtml = '<div class="config-field-hint">' + esc(hintText) +
       (isDiff ? ' · <strong>' + esc(t('cfgActiveValFmt', { val: String(activeVal) })) + '</strong>' : '') +
-      '</div></div>';
+      '</div>';
+    return renderSharedLabeledField({
+      forId: type === 'bool' ? '' : id,
+      label: t(labelKey),
+      headExtraHtml: diffTag,
+      controlHtml: control,
+      hintHtml,
+      extraClass: isPending ? 'is-pending' : '',
+    });
   }
 
   function renderConfigModal() {
@@ -2655,17 +2709,20 @@
         const badgeCls = savConf ? 'badge-ok' : '';
         const badgeLbl = t(savConf ? 'cfgApiKeyConfigured' : 'cfgApiKeyUnset');
         const ph = t(savConf ? 'cfgApiKeyKeepPlaceholder' : 'cfgApiKeyNewPlaceholder');
-        return '<div class="config-field' + (pending ? ' is-pending' : '') + '">' +
-          '<div class="config-field-head"><span>' + esc(t('cfgApiKey')) + '</span>' +
-          '<div style="display:flex;align-items:center;gap:6px;">' +
-          '<span id="cfg-api-key-status" class="badge ' + badgeCls + '">' + esc(badgeLbl) + '</span>' +
-          (pending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
-          '</div></div>' +
-          '<div class="cfg-secret-row">' +
-          '<input id="cfg-restart_required-api_key" type="password" autocomplete="new-password" data-configured="' + (savConf ? '1' : '0') + '" data-clear="0" placeholder="' + esc(ph) + '">' +
-          '<button id="cfg-api-key-clear-btn" class="btn btn-ghost btn-xs" type="button">' + esc(t('cfgApiKeyClearBtn')) + '</button>' +
-          '</div>' +
-          '<div id="cfg-api-key-hint" class="config-field-hint">' + esc(t('cfgApiKeyHint')) + '</div></div>';
+        return renderSharedLabeledField({
+          forId: 'cfg-restart_required-api_key',
+          label: t('cfgApiKey'),
+          headExtraHtml: '<div style="display:flex;align-items:center;gap:6px;">' +
+            '<span id="cfg-api-key-status" class="badge ' + badgeCls + '">' + esc(badgeLbl) + '</span>' +
+            (pending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
+            '</div>',
+          controlHtml: '<div class="cfg-secret-row">' +
+            '<input id="cfg-restart_required-api_key" type="password" autocomplete="new-password" data-configured="' + (savConf ? '1' : '0') + '" data-clear="0" placeholder="' + esc(ph) + '">' +
+            '<button id="cfg-api-key-clear-btn" class="btn btn-ghost btn-xs" type="button">' + esc(t('cfgApiKeyClearBtn')) + '</button>' +
+            '</div>',
+          hintHtml: '<div id="cfg-api-key-hint" class="config-field-hint">' + esc(t('cfgApiKeyHint')) + '</div>',
+          extraClass: pending ? 'is-pending' : '',
+        });
       })() +
       cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
       cfgInputField('restart_required', 'log_file', 'text', 'cfgLogFile', t('cfgLogFileHint'), actRr.log_file || '', savRr.log_file || '') +
@@ -3256,6 +3313,7 @@
       const idx = Number(box.dataset.msgIdx);
       const body = box.querySelector('.thinking-body');
       const hidden = body.classList.toggle('hidden');
+      thinkBtn.setAttribute('aria-expanded', String(!hidden));
       if (session && session.messages[idx]) {
         session.messages[idx].thinkExpanded = !hidden;
         saveState();
@@ -3329,10 +3387,24 @@
   }
 
   function bindEvents() {
+    const syncDrawerAria = () => {
+      const sbToggle = $('sidebar-toggle');
+      const sb = $('sidebar');
+      if (sbToggle && sb) {
+        sbToggle.setAttribute('aria-expanded', String(!sb.classList.contains('collapsed')));
+      }
+      const pmToggle = $('params-toggle');
+      const pm = $('params-drawer');
+      if (pmToggle && pm) {
+        pmToggle.setAttribute('aria-expanded', String(!pm.classList.contains('collapsed')));
+      }
+    };
+
     const updateBackdrop = () => {
       const mobile = window.innerWidth <= 960;
       const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
       $('backdrop').classList.toggle('hidden', !open);
+      syncDrawerAria();
     };
 
     $('sidebar-toggle').addEventListener('click', () => {
@@ -3352,6 +3424,7 @@
       $('sidebar').classList.add('collapsed');
       $('params-drawer').classList.add('collapsed');
     }
+    syncDrawerAria();
 
     const closeTopbarMoreMenu = () => {
       const menu = $('topbar-more-menu');

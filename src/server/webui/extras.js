@@ -17,6 +17,40 @@
     return fetch(url, init);
   }
 
+  function makeEnvFieldId(prefix, key) {
+    const encoded = String(key || '').replace(/[^A-Za-z0-9_-]/g, (ch) => '_' + ch.charCodeAt(0).toString(16) + '_');
+    return prefix + encoded;
+  }
+
+  function renderLabeledField(opts) {
+    const {
+      forId = '',
+      label = '',
+      labelClass = '',
+      headExtraHtml = '',
+      controlHtml = '',
+      afterControlHtml = '',
+      hintHtml = '',
+      extraClass = '',
+      fieldAttrs = '',
+    } = opts || {};
+    const cls = 'config-field' + (extraClass ? ' ' + extraClass : '');
+    const attrs = fieldAttrs ? ' ' + fieldAttrs : '';
+    const lblCls = labelClass ? ' class="' + esc(labelClass) + '"' : '';
+    const labelHtml = forId
+      ? '<label for="' + esc(forId) + '"' + lblCls + '>' + esc(label) + '</label>'
+      : '<span' + lblCls + '>' + esc(label) + '</span>';
+    return '<div class="' + cls + '"' + attrs + '>' +
+      '<div class="config-field-head">' +
+      labelHtml +
+      headExtraHtml +
+      '</div>' +
+      controlHtml +
+      afterControlHtml +
+      hintHtml +
+      '</div>';
+  }
+
   // ---------- Friendly Actionable Error Mapping ----------
   function formatFriendlyError(input) {
     const info = (input && typeof input === 'object')
@@ -348,10 +382,11 @@
       const activeVal = Object.prototype.hasOwnProperty.call(envState.activeEnv, item.key) ? envState.activeEnv[item.key] : undefined;
       const effVal = Object.prototype.hasOwnProperty.call(envState.effectiveEnv, item.key) ? envState.effectiveEnv[item.key] : undefined;
       const isPending = (hasDraft ? draftVal : undefined) !== activeVal;
+      const fieldId = makeEnvFieldId('env-input-', item.key);
 
       let controlHtml = '';
       if (item.type === 'bool') {
-        controlHtml = '<select class="env-input" data-env-key="' + esc(item.key) + '">' +
+        controlHtml = '<select id="' + esc(fieldId) + '" class="env-input" data-env-key="' + esc(item.key) + '">' +
           '<option value=""' + (!hasDraft ? ' selected' : '') + '>' + esc(t('cfgEnvUnset')) + '</option>' +
           '<option value="1"' + (hasDraft && (draftVal === '1' || draftVal.toLowerCase() === 'true') ? ' selected' : '') + '>1 (true)</option>' +
           '<option value="0"' + (hasDraft && (draftVal === '0' || draftVal.toLowerCase() === 'false') ? ' selected' : '') + '>0 (false)</option>' +
@@ -359,27 +394,32 @@
       } else {
         const inputType = (item.type === 'int' || item.type === 'float') ? 'number' : 'text';
         const stepAttr = item.type === 'float' ? ' step="any"' : '';
-        controlHtml = '<input class="env-input" data-env-key="' + esc(item.key) + '" type="' + inputType + '"' + stepAttr +
+        controlHtml = '<input id="' + esc(fieldId) + '" class="env-input" data-env-key="' + esc(item.key) + '" type="' + inputType + '"' + stepAttr +
           ' placeholder="' + esc(item.default_val ? ('default: ' + item.default_val) : t('cfgEnvUnset')) + '"' +
           ' value="' + esc(hasDraft ? draftVal : '') + '">';
       }
 
-      return '<div class="config-field env-field' + (isPending ? ' is-pending' : '') + '" data-env-card="' + esc(item.key) + '">' +
-        '<div class="config-field-head">' +
-        '<span class="mono">' + esc(item.key) + '</span>' +
-        '<div class="env-badges">' +
+      const headExtraHtml = '<div class="env-badges">' +
         (item.scrubbed ? '<span class="badge env-badge-scrubbed">' + esc(t('cfgEnvScrubbedBadge')) + '</span>' : '') +
         (isPending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
         '<button type="button" class="btn btn-ghost btn-xs env-clear-btn' + (hasDraft ? '' : ' hidden') + '" data-env-clear="' + esc(item.key) + '">' + esc(t('cfgEnvClear')) + '</button>' +
-        '</div>' +
-        '</div>' +
-        controlHtml +
-        '<div class="config-field-hint">' + esc(item.description) +
+        '</div>';
+      const hintHtml = '<div class="config-field-hint">' + esc(item.description) +
         (item.default_val !== '' ? ' · ' + esc(t('cfgEnvDefaultFmt', { val: item.default_val })) : '') +
         (effVal !== undefined ? ' · <strong>' + esc(t('cfgEnvActiveFmt', { val: effVal })) + '</strong>' : '') +
         '</div>' +
-        (item.safety_note ? '<div class="env-safety-note">' + esc(item.safety_note) + '</div>' : '') +
-        '</div>';
+        (item.safety_note ? '<div class="env-safety-note">' + esc(item.safety_note) + '</div>' : '');
+
+      return renderLabeledField({
+        forId: fieldId,
+        label: item.key,
+        labelClass: 'mono',
+        headExtraHtml,
+        controlHtml,
+        hintHtml,
+        extraClass: 'env-field' + (isPending ? ' is-pending' : ''),
+        fieldAttrs: 'data-env-card="' + esc(item.key) + '"',
+      });
     }).join('');
 
     const customEntries = Object.entries(envState.draftEnv).filter(([k]) => !catalogKeys.has(k));
@@ -387,9 +427,10 @@
       ? customEntries.map(([k, v]) => {
           const activeVal = Object.prototype.hasOwnProperty.call(envState.activeEnv, k) ? envState.activeEnv[k] : undefined;
           const isPending = v !== activeVal;
+          const customId = makeEnvFieldId('env-custom-val-', k);
           return '<div class="env-custom-row' + (isPending ? ' is-pending' : '') + '">' +
-            '<span class="mono env-custom-key">' + esc(k) + '</span>' +
-            '<input type="text" class="env-input env-custom-val" data-env-key="' + esc(k) + '" value="' + esc(v) + '">' +
+            '<label class="mono env-custom-key" for="' + esc(customId) + '">' + esc(k) + '</label>' +
+            '<input id="' + esc(customId) + '" type="text" class="env-input env-custom-val" data-env-key="' + esc(k) + '" value="' + esc(v) + '">' +
             '<button type="button" class="btn btn-ghost btn-xs env-clear-btn" data-env-clear="' + esc(k) + '">' + esc(t('cfgEnvClear')) + '</button>' +
             '</div>';
         }).join('')
@@ -400,15 +441,15 @@
       '<div class="muted">' + esc(t('cfgEnvDesc')) + '</div></div>' +
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="env-controls-bar">' +
-      '<input id="env-search-input" type="search" value="' + esc(envState.search) + '" placeholder="' + esc(t('cfgEnvSearchPlaceholder')) + '">' +
+      '<input id="env-search-input" type="search" value="' + esc(envState.search) + '" placeholder="' + esc(t('cfgEnvSearchPlaceholder')) + '" aria-label="' + esc(t('cfgEnvSearchPlaceholder')) + '">' +
       '</div>' +
       '<div class="env-group-tabs">' + tabsHtml + '</div>' +
       '<div class="config-grid env-grid">' + cardsHtml + '</div>' +
       '<div class="env-custom-box">' +
       '<div class="env-custom-title">' + esc(t('cfgEnvCustomTitle')) + '</div>' +
       '<div class="env-custom-add">' +
-      '<input id="env-custom-key-input" type="text" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
-      '<input id="env-custom-val-input" type="text" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '">' +
+      '<input id="env-custom-key-input" type="text" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '" aria-label="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
+      '<input id="env-custom-val-input" type="text" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '" aria-label="' + esc(t('cfgEnvValPlaceholder')) + '">' +
       '<button id="env-custom-add-btn" type="button" class="btn btn-sm">' + esc(t('cfgEnvAddBtn')) + '</button>' +
       '</div>' +
       '<div id="env-custom-list" class="env-custom-list">' + customRowsHtml + '</div>' +
@@ -937,18 +978,29 @@
         '<div id="media-asr-dropzone" class="media-dropzone" tabindex="0">' +
         '<div>' + esc(t('asrDropHint')) + '</div>' +
         (asrFileName ? '<div class="media-dropzone-file mono">' + esc(asrFileName) + '</div>' : '') +
-        '<input id="media-asr-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
+        '<input id="media-asr-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac" aria-label="' + esc(t('asrDropHint')) + '">' +
         '</div>' +
         '<div class="config-grid">' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrLanguageLabel')) + '</span></div>' +
-        '<input id="media-asr-lang" type="text" value="' + esc(mediaState.asrLang) + '" placeholder="e.g. Chinese / English"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrPromptLabel')) + '</span></div>' +
-        '<input id="media-asr-prompt" type="text" value="' + esc(mediaState.asrPrompt) + '" placeholder=""></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrSegmentLabel')) + '</span></div>' +
-        '<input id="media-asr-seg" type="number" min="0" step="1" value="' + esc(mediaState.asrSeg || '0') + '"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrPastCondLabel')) + '</span></div>' +
-        '<label class="field-row" style="margin:4px 0 0;"><span class="muted">' + esc(t('asrPastCondHint')) + '</span>' +
-        '<input id="media-asr-past" type="checkbox"' + (mediaState.asrPastCond ? ' checked' : '') + '></label></div>' +
+        renderLabeledField({
+          forId: 'media-asr-lang',
+          label: t('asrLanguageLabel'),
+          controlHtml: '<input id="media-asr-lang" type="text" value="' + esc(mediaState.asrLang) + '" placeholder="e.g. Chinese / English">',
+        }) +
+        renderLabeledField({
+          forId: 'media-asr-prompt',
+          label: t('asrPromptLabel'),
+          controlHtml: '<input id="media-asr-prompt" type="text" value="' + esc(mediaState.asrPrompt) + '" placeholder="">',
+        }) +
+        renderLabeledField({
+          forId: 'media-asr-seg',
+          label: t('asrSegmentLabel'),
+          controlHtml: '<input id="media-asr-seg" type="number" min="0" step="1" value="' + esc(mediaState.asrSeg || '0') + '">',
+        }) +
+        renderLabeledField({
+          label: t('asrPastCondLabel'),
+          controlHtml: '<label class="field-row" style="margin:4px 0 0;"><span class="muted">' + esc(t('asrPastCondHint')) + '</span>' +
+            '<input id="media-asr-past" type="checkbox"' + (mediaState.asrPastCond ? ' checked' : '') + '></label>',
+        }) +
         '</div>' +
         '<div class="media-actions-row">' +
         '<button id="media-asr-mic-btn" class="btn btn-sm' + (mediaState.asrRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
@@ -991,13 +1043,19 @@
         '<div id="media-align-dropzone" class="media-dropzone" tabindex="0">' +
         '<div>' + esc(t('alignDropHint')) + '</div>' +
         (alignFileName ? '<div class="media-dropzone-file mono">' + esc(alignFileName) + '</div>' : '') +
-        '<input id="media-align-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
+        '<input id="media-align-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac" aria-label="' + esc(t('alignDropHint')) + '">' +
         '</div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignTextLabel')) + '</span></div>' +
-        '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignLangLabel')) + '</span></div>' +
-        '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'Chinese') + '" placeholder="Chinese / English">' +
-        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + alignLangChips + '</div></div>' +
+        renderLabeledField({
+          forId: 'media-align-text',
+          label: t('alignTextLabel'),
+          controlHtml: '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea>',
+        }) +
+        renderLabeledField({
+          forId: 'media-align-lang',
+          label: t('alignLangLabel'),
+          controlHtml: '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'Chinese') + '" placeholder="Chinese / English">',
+          afterControlHtml: '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + alignLangChips + '</div>',
+        }) +
         '<div class="media-actions-row">' +
         '<button id="media-align-mic-btn" class="btn btn-sm' + (mediaState.alignRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
         (mediaState.alignBusy || !loaded ? ' disabled' : '') + '>' +
@@ -1068,46 +1126,85 @@
       const langOpts = TTS_LANG_PRESETS.map((lg) => '<option value="' + esc(lg) + '">').join('');
 
       html += mediaDeckStart() +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
-        '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+        renderLabeledField({
+          forId: 'media-tts-text',
+          label: t('ttsTextLabel'),
+          controlHtml: '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea>',
+        }) +
         '<div class="config-grid">' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoiceLabel')) + '</span></div>' +
-        '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">' +
-        '<datalist id="tts-speaker-presets">' + speakerOpts + '</datalist>' +
-        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsSpeakerPresetsLabel')) + '</span>' + speakerChips + '</div></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsLanguageLabel')) + '</span></div>' +
-        '<input id="media-tts-lang" type="text" list="tts-lang-presets" value="' + esc(mediaState.ttsLang) + '" placeholder="e.g. Chinese / English">' +
-        '<datalist id="tts-lang-presets">' + langOpts + '</datalist>' +
-        '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + langChips + '</div></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsInstructLabel')) + '</span></div>' +
-        '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder=""></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsFormatLabel')) + '</span></div>' +
-        '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
-        '>wav (24kHz PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
-        '>pcm (raw 24kHz PCM16)</option></select></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefAudioLabel')) + '</span></div>' +
-        '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefTextLabel')) + '</span></div>' +
-        '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsCloneModeLabel')) + '</span></div>' +
-        '<select id="media-tts-clone-mode">' +
-        '<option value="0"' + (mediaState.ttsCloneMode === '0' ? ' selected' : '') + '>' + esc(t('ttsCloneModeAuto')) + '</option>' +
-        '<option value="1"' + (mediaState.ttsCloneMode === '1' ? ' selected' : '') + '>' + esc(t('ttsCloneModeIcl')) + '</option>' +
-        '<option value="2"' + (mediaState.ttsCloneMode === '2' ? ' selected' : '') + '>' + esc(t('ttsCloneModeXvec')) + '</option>' +
-        '</select></div>' +
+        renderLabeledField({
+          forId: 'media-tts-voice',
+          label: t('ttsVoiceLabel'),
+          controlHtml: '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">',
+          afterControlHtml: '<datalist id="tts-speaker-presets">' + speakerOpts + '</datalist>' +
+            '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsSpeakerPresetsLabel')) + '</span>' + speakerChips + '</div>',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-lang',
+          label: t('ttsLanguageLabel'),
+          controlHtml: '<input id="media-tts-lang" type="text" list="tts-lang-presets" value="' + esc(mediaState.ttsLang) + '" placeholder="e.g. Chinese / English">',
+          afterControlHtml: '<datalist id="tts-lang-presets">' + langOpts + '</datalist>' +
+            '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + langChips + '</div>',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-instruct',
+          label: t('ttsInstructLabel'),
+          controlHtml: '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder="">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-format',
+          label: t('ttsFormatLabel'),
+          controlHtml: '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
+            '>wav (24kHz PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
+            '>pcm (raw 24kHz PCM16)</option></select>',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-ref-file',
+          label: t('ttsRefAudioLabel'),
+          controlHtml: '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-ref-text',
+          label: t('ttsRefTextLabel'),
+          controlHtml: '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder="">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-clone-mode',
+          label: t('ttsCloneModeLabel'),
+          controlHtml: '<select id="media-tts-clone-mode">' +
+            '<option value="0"' + (mediaState.ttsCloneMode === '0' ? ' selected' : '') + '>' + esc(t('ttsCloneModeAuto')) + '</option>' +
+            '<option value="1"' + (mediaState.ttsCloneMode === '1' ? ' selected' : '') + '>' + esc(t('ttsCloneModeIcl')) + '</option>' +
+            '<option value="2"' + (mediaState.ttsCloneMode === '2' ? ' selected' : '') + '>' + esc(t('ttsCloneModeXvec')) + '</option>' +
+            '</select>',
+        }) +
         '</div>' +
         '<details class="tts-adv-details"><summary>' + esc(t('ttsAdvancedSampling')) + '</summary>' +
         '<div class="config-grid" style="margin-top:8px;">' +
-        '<div class="config-field"><div class="config-field-head"><span>temperature</span></div>' +
-        '<input id="media-tts-temp" type="number" min="0" max="2" step="0.05" value="' + esc(mediaState.ttsTemp) + '" placeholder="default"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>top_p</span></div>' +
-        '<input id="media-tts-top-p" type="number" min="0.05" max="1" step="0.05" value="' + esc(mediaState.ttsTopP) + '" placeholder="default"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>top_k</span></div>' +
-        '<input id="media-tts-top-k" type="number" min="0" max="10000" step="1" value="' + esc(mediaState.ttsTopK) + '" placeholder="default"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>repetition_penalty</span></div>' +
-        '<input id="media-tts-rep" type="number" min="0.1" max="10" step="0.05" value="' + esc(mediaState.ttsRepPenalty) + '" placeholder="default"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>max_tokens</span></div>' +
-        '<input id="media-tts-max-tokens" type="number" min="1" max="32768" step="16" value="' + esc(mediaState.ttsMaxTokens) + '" placeholder="default"></div>' +
+        renderLabeledField({
+          forId: 'media-tts-temp',
+          label: 'temperature',
+          controlHtml: '<input id="media-tts-temp" type="number" min="0" max="2" step="0.05" value="' + esc(mediaState.ttsTemp) + '" placeholder="default">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-top-p',
+          label: 'top_p',
+          controlHtml: '<input id="media-tts-top-p" type="number" min="0.05" max="1" step="0.05" value="' + esc(mediaState.ttsTopP) + '" placeholder="default">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-top-k',
+          label: 'top_k',
+          controlHtml: '<input id="media-tts-top-k" type="number" min="0" max="10000" step="1" value="' + esc(mediaState.ttsTopK) + '" placeholder="default">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-rep',
+          label: 'repetition_penalty',
+          controlHtml: '<input id="media-tts-rep" type="number" min="0.1" max="10" step="0.05" value="' + esc(mediaState.ttsRepPenalty) + '" placeholder="default">',
+        }) +
+        renderLabeledField({
+          forId: 'media-tts-max-tokens',
+          label: 'max_tokens',
+          controlHtml: '<input id="media-tts-max-tokens" type="number" min="1" max="32768" step="16" value="' + esc(mediaState.ttsMaxTokens) + '" placeholder="default">',
+        }) +
         '</div></details>' +
         '<div class="media-actions-row">' +
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
@@ -1139,14 +1236,20 @@
       '<div id="media-yolo-dropzone" class="media-dropzone" tabindex="0">' +
       '<div>' + esc(t('yoloDropHint')) + '</div>' +
       (yoloFileName ? '<div class="media-dropzone-file mono">' + esc(yoloFileName) + '</div>' : '') +
-      '<input id="media-yolo-file" class="media-drop-input" type="file" accept="image/*">' +
+      '<input id="media-yolo-file" class="media-drop-input" type="file" accept="image/*" aria-label="' + esc(t('yoloDropHint')) + '">' +
       '</div>' +
       '<div class="config-grid">' +
-      '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloConfLabel')) + '</span><span id="yolo-conf-val" class="mono">' +
-      esc(Number(mediaState.yoloConf || 0.25).toFixed(2)) + '</span></div>' +
-      '<input id="media-yolo-conf" type="range" min="0.05" max="0.95" step="0.05" value="' + esc(mediaState.yoloConf || '0.25') + '"></div>' +
-      '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloMaxDetLabel')) + '</span></div>' +
-      '<input id="media-yolo-max" type="number" min="1" max="300" value="' + esc(mediaState.yoloMaxDet || '100') + '"></div>' +
+      renderLabeledField({
+        forId: 'media-yolo-conf',
+        label: t('yoloConfLabel'),
+        headExtraHtml: '<span id="yolo-conf-val" class="mono">' + esc(Number(mediaState.yoloConf || 0.25).toFixed(2)) + '</span>',
+        controlHtml: '<input id="media-yolo-conf" type="range" min="0.05" max="0.95" step="0.05" value="' + esc(mediaState.yoloConf || '0.25') + '">',
+      }) +
+      renderLabeledField({
+        forId: 'media-yolo-max',
+        label: t('yoloMaxDetLabel'),
+        controlHtml: '<input id="media-yolo-max" type="number" min="1" max="300" value="' + esc(mediaState.yoloMaxDet || '100') + '">',
+      }) +
       '</div>' +
       '<div class="media-actions-row">' +
       '<button id="media-yolo-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.yoloBusy || !loaded ? ' disabled' : '') + '>' +
@@ -1757,6 +1860,7 @@
     downloadTextFile,
     buildBackupFilename,
     buildSessionMarkdown,
+    renderLabeledField,
     renderMediaOnlyCardsHtml,
     openMediaTab(tab) {
       if (tab === 'asr' || tab === 'align' || tab === 'tts' || tab === 'yolo') {

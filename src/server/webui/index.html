@@ -34,7 +34,7 @@
       </div>
       <div class="sidebar-search">
         <input id="session-search-input" type="search" data-i18n-placeholder="sessionSearchPlaceholder" aria-label="Search sessions">
-        <button id="session-search-clear" class="btn btn-ghost btn-xs hidden" type="button" data-i18n-title="sessionSearchClear">&times;</button>
+        <button id="session-search-clear" class="btn btn-ghost btn-xs hidden" type="button" data-i18n-title="sessionSearchClear" data-i18n-aria-label="sessionSearchClear" aria-label="Clear search">&times;</button>
       </div>
       <div id="session-search-meta" class="sidebar-search-meta muted hidden"></div>
       <div id="session-search-empty" class="sidebar-search-empty muted hidden" data-i18n="sessionSearchEmpty">No matching sessions</div>
@@ -55,7 +55,7 @@
     <main class="main-pane">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="sidebar-toggle" class="icon-btn" type="button" data-i18n-title="toggleSessions">
+          <button id="sidebar-toggle" class="icon-btn" type="button" data-i18n-title="toggleSessions" data-i18n-aria-label="toggleSessions" aria-label="Toggle sessions" aria-expanded="true">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>
             </svg>
@@ -65,7 +65,7 @@
             <span class="brand-name">Aila</span>
           </div>
           <nav class="nav-segmented" aria-label="Primary navigation">
-            <button id="nav-chat-btn" class="nav-pill is-active" type="button" data-i18n-title="navChatTitle">
+            <button id="nav-chat-btn" class="nav-pill is-active" type="button" data-i18n-title="navChatTitle" aria-current="page">
               <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
               </svg>
@@ -104,7 +104,7 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <button id="view-mode-btn" class="btn btn-sm" type="button" data-i18n-title="viewToggleTitle">
+          <button id="view-mode-btn" class="btn btn-sm" type="button" data-i18n-title="viewToggleTitle" aria-pressed="false">
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
               <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
@@ -146,7 +146,7 @@
               <button id="lang-btn" class="btn btn-sm" type="button" data-i18n-title="toggleLang">
                 <span data-i18n="langLabel">中文</span>
               </button>
-              <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme">
+              <button id="theme-btn" class="icon-btn" type="button" data-i18n-title="toggleTheme" data-i18n-aria-label="toggleTheme" aria-label="Toggle light/dark theme">
                 <svg id="theme-icon-sun" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
                 </svg>
@@ -157,7 +157,7 @@
               </button>
             </div>
           </div>
-          <button id="params-toggle" class="icon-btn" type="button" data-i18n-title="toggleParams">
+          <button id="params-toggle" class="icon-btn" type="button" data-i18n-title="toggleParams" data-i18n-aria-label="toggleParams" aria-label="Toggle generation parameters" aria-expanded="true">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
               <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
@@ -213,14 +213,14 @@
             <textarea id="prompt-input" rows="1" data-i18n-placeholder="inputPlaceholder" aria-label="Message input"></textarea>
             <div class="composer-actions">
               <input id="chat-img-file" type="file" accept="image/*" multiple class="hidden" />
-              <button id="attach-img-btn" class="btn btn-sm hidden" type="button" data-i18n-title="attachImgTitle" aria-label="Attach image">
+              <button id="attach-img-btn" class="btn btn-sm hidden" type="button" data-i18n-title="attachImgTitle" data-i18n-aria-label="attachImgTitle" aria-label="Attach image">
                 <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
                   <circle cx="8.5" cy="8.5" r="1.5"/>
                   <polyline points="21 15 16 10 5 21"/>
                 </svg>
               </button>
-              <button id="mic-btn" class="btn btn-sm hidden" type="button" data-i18n-title="micBtnTitle" aria-label="Voice input">
+              <button id="mic-btn" class="btn btn-sm hidden" type="button" data-i18n-title="micBtnTitle" data-i18n-aria-label="micBtnTitle" aria-label="Voice input">
                 <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
                   <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
