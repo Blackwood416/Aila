@@ -214,19 +214,19 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Level Zero device hierarchy mode (COMPOSITE or FLAT).", ""},
         {"AILA_WORKER_ENV_PASSTHROUGH", "Device & Runtime Passthrough", "string", "",
          "Semicolon-separated scrubbed runtime var names to forward to Worker.",
-         "Scrubbed keys in config env are auto-appended here at startup."},
+         "CLI/OS-only; cannot be persisted via restart_required.env."},
         {"AILA_KEEP_SYCL_CACHE_PERSISTENT", "Device & Runtime Passthrough", "bool", "0",
          "Keep inherited SYCL_CACHE_PERSISTENT instead of forcing 0.",
          "DANGEROUS: SYCL_CACHE_PERSISTENT=1 crashes the bundled DPC++ runtime (issue #4)."},
         {"UR_L0_BATCH_SIZE", "Device & Runtime Passthrough", "int", "64",
          "Unified Runtime Level Zero batch size.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"UR_L0_USE_COPY_ENGINE", "Device & Runtime Passthrough", "bool", "1",
          "Enable Level Zero dedicated copy engine.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"UR_L0_USE_IMMEDIATE_COMMANDLISTS", "Device & Runtime Passthrough", "bool", "0",
          "Enable Level Zero immediate command lists.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"SYCL_CACHE_PERSISTENT", "Device & Runtime Passthrough", "bool", "0",
          "DPC++ persistent kernel cache.",
          "DANGEROUS: Setting 1 crashes bundled oneAPI runtime unless runtime bug is fixed (issue #4)."},
@@ -358,12 +358,68 @@ Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>
     return obj;
 }
 
+bool IsDeniedConfigEnvKey(std::string_view key) noexcept {
+    if (key.empty()) return true;
+    auto eqInsensitive = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const unsigned char ca = static_cast<unsigned char>(a[i]);
+            const unsigned char cb = static_cast<unsigned char>(b[i]);
+            const unsigned char ua = (ca >= 'a' && ca <= 'z') ? static_cast<unsigned char>(ca - ('a' - 'A')) : ca;
+            const unsigned char ub = (cb >= 'a' && cb <= 'z') ? static_cast<unsigned char>(cb - ('a' - 'A')) : cb;
+            if (ua != ub) return false;
+        }
+        return true;
+    };
+    auto startsWithInsensitive = [&](std::string_view s, std::string_view prefix) noexcept {
+        if (s.size() < prefix.size()) return false;
+        return eqInsensitive(s.substr(0, prefix.size()), prefix);
+    };
+
+    static constexpr std::string_view kDeniedPrefixes[] = {
+        "LD_",
+        "DYLD_",
+        "XPTI_",
+        "UR_",
+        "ZES_",
+        "ZET_",
+        "ZE_ENABLE_",
+        "OCL_ICD_",
+        "SYCL_CACHE_",
+        "__KMP_REGISTERED_LIB_",
+    };
+    for (const std::string_view prefix : kDeniedPrefixes) {
+        if (startsWithInsensitive(key, prefix)) {
+            return true;
+        }
+    }
+    if (eqInsensitive(key, "PATH") || eqInsensitive(key, "AILA_WORKER_ENV_PASSTHROUGH")) {
+        return true;
+    }
+    return false;
+}
+
+bool IsAllowedConfigEnvKey(std::string_view key) noexcept {
+    if (IsDeniedConfigEnvKey(key)) {
+        return false;
+    }
+    for (const auto& spec : GetEnvCatalog()) {
+        if (spec.key == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& configEnv,
                                 const std::map<std::string, std::string>& cliEnv) {
     size_t applied = 0;
     std::vector<std::string> scrubbedKeys;
 
     for (const auto& [key, val] : configEnv) {
+        if (!IsAllowedConfigEnvKey(key)) {
+            continue;
+        }
         if (cliEnv.find(key) != cliEnv.end()) {
             continue; // --env overrides config
         }
@@ -372,9 +428,6 @@ size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& config
             if (SetProcessEnvUtf8(key, val)) {
                 ++applied;
             }
-        }
-        if (IsScrubbedRuntimeEnvKey(key)) {
-            scrubbedKeys.push_back(key);
         }
     }
 

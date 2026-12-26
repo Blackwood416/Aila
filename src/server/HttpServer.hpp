@@ -54,8 +54,11 @@ struct ServerOptions {
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
-    std::string corsOrigin = "*";
+    std::string corsOrigin = "none";
     std::string apiKey;
+    // Transient per-process admin token used for POST /api/config and POST /api/restart
+    // when apiKey is empty; never persisted to config or written to ServerLog.
+    std::string adminToken;
     bool enableWebUi = true;
     bool openBrowser = false;
     bool tui = false;

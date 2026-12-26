@@ -359,6 +359,11 @@ public:
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
         }
+        if (!this->options.apiKey.empty()) {
+            this->options.adminToken = this->options.apiKey;
+        } else if (this->options.enableWebUi && this->options.adminToken.empty()) {
+            this->options.adminToken = GenerateEphemeralAdminToken();
+        }
         plannedModalities.llm = !this->options.modelDirectory.empty();
         plannedModalities.asr = !this->options.asrModelDirectory.empty();
         plannedModalities.align = !this->options.alignModelDirectory.empty();
@@ -4342,6 +4347,10 @@ int RunHttpServer(const ServerOptions& options,
     if (options.memorySampleInterval < 0ms || options.memorySampleInterval > 60000ms ||
         (options.memorySampleInterval != 0ms && options.memorySampleInterval < 100ms))
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
+    if (options.enableWebUi && options.corsOrigin == "*") {
+        throw std::invalid_argument(
+            "Wildcard --cors-origin '*' cannot be used when WebUI is enabled; pass --no-webui or an explicit origin");
+    }
 
     const auto initialLogLevel = TryParseLogLevel(options.logLevel).value_or(aila::LogLevel::Info);
     if (!options.logFile.empty()) {
@@ -4431,6 +4440,13 @@ int RunHttpServer(const ServerOptions& options,
     const int mediaLogLevel = std::max(0, static_cast<int>(initialLogLevel));
 
     auto service = std::make_shared<Service>(options, initialMaxNewTokensCeiling);
+    if (options.enableWebUi && options.apiKey.empty() && options.adminToken.empty() &&
+        !options.tui && !service->options.adminToken.empty()) {
+        // Print ephemeral admin token directly to stderr; never send it to ServerLog or /api/logs.
+        std::cerr << "AilaServer: ephemeral admin token for POST /api/config and POST /api/restart "
+                     "(pass as Authorization: Bearer <token>): "
+                  << service->options.adminToken << '\n';
+    }
     auto& app = drogon::app();
     app.setThreadNum(2);
     SyncLogLevelsToRuntime(initialLogLevel);
@@ -4453,14 +4469,23 @@ int RunHttpServer(const ServerOptions& options,
         if (request->version() != drogon::Version::kHttp11 || !request->getHeader("upgrade").empty()) {
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
+        const auto& path = request->path();
         if (request->method() == drogon::Options) {
+            const std::string origin = request->getHeader("origin");
+            const bool isAdminPath = IsStateChangingApiPath(path) ||
+                (path.size() >= 5 && path.substr(0, 5) == "/api/");
+            if (!origin.empty() &&
+                !IsAllowedOriginHeader(origin, service->options.host, service->options.port,
+                                       service->options.corsOrigin, isAdminPath)) {
+                reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-origin preflight denied").ToJson(), 403));
+                return;
+            }
             auto response = drogon::HttpResponse::newHttpResponse();
             response->setStatusCode(drogon::k204NoContent);
             response->addHeader("Cache-Control", "no-store");
             reply(response);
             return;
         }
-        const auto& path = request->path();
         const bool allowWebUiAsset = service->options.enableWebUi && IsWebUiPath(path);
         const bool allowWebUiApi = service->options.enableWebUi &&
             (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry" ||
@@ -4472,7 +4497,39 @@ int RunHttpServer(const ServerOptions& options,
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
-        if (!service->options.apiKey.empty()) {
+        if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
+            const std::string hostHeader = request->getHeader("host");
+            if (!IsAllowedHostHeader(hostHeader, service->options.host, service->options.port)) {
+                reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
+                return;
+            }
+            const std::string originHeader = request->getHeader("origin");
+            bool originExplicitlyAllowed = false;
+            if (!originHeader.empty()) {
+                if (!IsAllowedOriginHeader(originHeader, service->options.host, service->options.port,
+                                           service->options.corsOrigin, /*isAdminEndpoint=*/true)) {
+                    reply(JsonResponse(ApiError(403, "forbidden_origin", "Origin header is not allowed for administrative API").ToJson(), 403));
+                    return;
+                }
+                originExplicitlyAllowed = true;
+            }
+            const std::string fetchSite = request->getHeader("sec-fetch-site");
+            if (!originExplicitlyAllowed && fetchSite == "cross-site") {
+                reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-site administrative request denied").ToJson(), 403));
+                return;
+            }
+        }
+        const bool isAdminWrite = (request->method() == drogon::Post) && IsAdminWritePath(path);
+        if (isAdminWrite) {
+            const std::string authHeader = request->getHeader("authorization");
+            if (!IsAuthorizedAdminBearerHeader(authHeader, service->options.adminToken)) {
+                auto response = JsonResponse(
+                    ApiError(401, "admin_auth_required", "Valid Bearer API key or admin token is required").ToJson(), 401);
+                response->addHeader("WWW-Authenticate", "Bearer realm=\"AilaServer\"");
+                reply(response);
+                return;
+            }
+        } else if (!service->options.apiKey.empty()) {
             const bool isPublicPath = (path == "/health") || allowWebUiAsset;
             if (!isPublicPath) {
                 const std::string authHeader = request->getHeader("authorization");
@@ -4487,14 +4544,20 @@ int RunHttpServer(const ServerOptions& options,
         }
         next();
     });
-    app.registerPreSendingAdvice([service](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& response) {
+    app.registerPreSendingAdvice([service](const drogon::HttpRequestPtr& request, const drogon::HttpResponsePtr& response) {
         // Drogon 1.9.11 skips asyncStreamCallback when its internal close flag
         // is true. Own the final close in RequestRun, including callers that
         // explicitly send Connection: close; advertise that ownership on wire.
         response->setCloseConnection(!response->asyncStreamCallback());
         response->addHeader("Connection", "close");
-        if (IsCorsEnabled(service->options.corsOrigin)) {
+        const std::string path = request ? request->path() : std::string{};
+        const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
+        if (ShouldAttachCorsHeaders(path, service->options.corsOrigin, reqOrigin,
+                                    service->options.host, service->options.port)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
+            if (service->options.corsOrigin != "*") {
+                response->addHeader("Vary", "Origin");
+            }
             response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
             response->addHeader("Access-Control-Max-Age", "86400");

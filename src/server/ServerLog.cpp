@@ -3,8 +3,13 @@
 #ifdef _WIN32
 #include <Windows.h>
 #else
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <json/json.h>
 #include <trantor/utils/Logger.h>
@@ -13,6 +18,7 @@
 #include <cctype>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 namespace aila::server {
@@ -113,7 +119,168 @@ aila::LogLevel ParseTrantorLogLevel(std::string_view line) noexcept {
     return aila::LogLevel::Info;
 }
 
+bool IsWindowsReparsePoint(const std::filesystem::path& p) noexcept {
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+bool HasInvalidLogFileChars(std::string_view text) noexcept {
+    if (text.size() > 4096) return true;
+    for (const unsigned char ch : text) {
+        if (ch < 0x20 || ch == 0x7f) return true;
+    }
+    return false;
+}
+
+bool IsValidLogFileNameComponent(const std::filesystem::path& name) noexcept {
+    if (name.empty()) return false;
+    const std::string utf8 = name.u8string();
+    if (utf8.empty() || utf8 == "." || utf8 == ".." || utf8.size() > 255) return false;
+    if (HasInvalidLogFileChars(utf8)) return false;
+    for (const char ch : utf8) {
+        if (ch == '/' || ch == '\\' || ch == ':') return false;
+    }
+    return true;
+}
+
+std::filesystem::path CurrentExecutableDirectoryForLogs() {
+#ifndef _WIN32
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        return exe.parent_path().lexically_normal();
+    }
+    return std::filesystem::current_path(ec).lexically_normal();
+#else
+    std::vector<wchar_t> buffer(MAX_PATH);
+    for (;;) {
+        const DWORD copied = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (copied == 0) {
+            std::error_code ec;
+            return std::filesystem::current_path(ec).lexically_normal();
+        }
+        if (copied < buffer.size()) {
+            return std::filesystem::path(std::wstring(buffer.data(), copied)).parent_path().lexically_normal();
+        }
+        if (buffer.size() > (std::numeric_limits<DWORD>::max)() / 2) {
+            std::error_code ec;
+            return std::filesystem::current_path(ec).lexically_normal();
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+#endif
+}
+
+std::filesystem::path NormalizeDirectoryPath(const std::filesystem::path& dir) {
+    std::error_code ec;
+    const auto absDir = dir.empty() ? std::filesystem::current_path(ec) : std::filesystem::absolute(dir, ec);
+    auto normalized = (ec ? dir : absDir).lexically_normal();
+    while (!normalized.empty() && normalized.filename().empty() && normalized != normalized.root_path()) {
+        normalized = normalized.parent_path();
+    }
+    return normalized;
+}
+
 } // namespace
+
+std::filesystem::path DefaultServerLogDirectory() {
+    const auto baseDir = CurrentExecutableDirectoryForLogs();
+    if (baseDir.empty()) {
+        return NormalizeDirectoryPath(std::filesystem::path("logs"));
+    }
+    return NormalizeDirectoryPath(baseDir / "logs");
+}
+
+bool ResolveAllowedLogFilePath(const std::filesystem::path& rawPath,
+                               const std::filesystem::path& allowedLogDir,
+                               std::filesystem::path* resolvedOut,
+                               std::string* errorOut) {
+    auto fail = [&](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
+        return false;
+    };
+
+    if (rawPath.empty()) {
+        if (resolvedOut) resolvedOut->clear();
+        return true;
+    }
+
+    const std::string rawUtf8 = rawPath.u8string();
+    if (HasInvalidLogFileChars(rawUtf8)) {
+        return fail("log_file contains control characters or exceeds maximum length");
+    }
+
+    for (const auto& part : rawPath) {
+        const std::string partUtf8 = part.u8string();
+        if (partUtf8 == ".." || partUtf8 == ".") {
+            return fail("log_file must not contain relative traversal components ('.' or '..')");
+        }
+    }
+
+    const std::filesystem::path normAllowedDir = NormalizeDirectoryPath(
+        allowedLogDir.empty() ? DefaultServerLogDirectory() : allowedLogDir);
+    if (normAllowedDir.empty()) {
+        return fail("Allowed server log directory cannot be resolved");
+    }
+
+    std::error_code ec;
+    const auto dirStatus = std::filesystem::symlink_status(normAllowedDir, ec);
+    if (!ec && dirStatus.type() != std::filesystem::file_type::not_found) {
+        if (std::filesystem::is_symlink(dirStatus) || IsWindowsReparsePoint(normAllowedDir)) {
+            return fail("Server log directory must not be a symlink");
+        }
+        if (!std::filesystem::is_directory(dirStatus)) {
+            return fail("Server log directory path is not a directory");
+        }
+    }
+
+    std::filesystem::path fileName;
+    if (rawPath.is_absolute()) {
+        const auto normRaw = rawPath.lexically_normal();
+        fileName = normRaw.filename();
+        if (!IsValidLogFileNameComponent(fileName)) {
+            return fail("log_file must specify a regular filename inside the server log directory");
+        }
+        const auto normParent = NormalizeDirectoryPath(normRaw.parent_path());
+        if (normParent != normAllowedDir) {
+            return fail("log_file must reside directly inside the server log directory: " +
+                        normAllowedDir.u8string());
+        }
+    } else {
+        if (rawPath.has_root_name() || rawPath.has_root_directory() || rawPath.has_parent_path()) {
+            return fail("log_file must be a regular filename inside the server log directory without subdirectories");
+        }
+        fileName = rawPath.filename();
+        if (!IsValidLogFileNameComponent(fileName)) {
+            return fail("log_file must be a valid regular filename");
+        }
+    }
+
+    const std::filesystem::path candidate = (normAllowedDir / fileName).lexically_normal();
+    if (NormalizeDirectoryPath(candidate.parent_path()) != normAllowedDir) {
+        return fail("log_file resolved outside the server log directory");
+    }
+
+    const auto fileStatus = std::filesystem::symlink_status(candidate, ec);
+    if (!ec && fileStatus.type() != std::filesystem::file_type::not_found) {
+        if (std::filesystem::is_symlink(fileStatus) || IsWindowsReparsePoint(candidate)) {
+            return fail("log_file must not be a symlink");
+        }
+        if (!std::filesystem::is_regular_file(fileStatus)) {
+            return fail("log_file must be a regular file");
+        }
+    }
+
+    if (resolvedOut) {
+        *resolvedOut = candidate;
+    }
+    return true;
+}
 
 bool IsValidLogLevelName(std::string_view value) noexcept {
     return value == "verbose" || value == "debug" || value == "info" ||
@@ -154,7 +321,9 @@ aila::LogLevel ClampWorkerLogLevel(int rawLevel) noexcept {
 }
 
 ServerLog::ServerLog(size_t maxEntries, bool stderrEnabled)
-    : maxEntries_(std::max<size_t>(1, maxEntries)), stderrEnabled_(stderrEnabled) {}
+    : maxEntries_(std::max<size_t>(1, maxEntries)),
+      stderrEnabled_(stderrEnabled),
+      allowedLogDir_(DefaultServerLogDirectory()) {}
 
 ServerLog::~ServerLog() {
     CloseFile();
@@ -175,6 +344,16 @@ void ServerLog::SetStderrEnabled(bool enabled) noexcept {
     stderrEnabled_ = enabled;
 }
 
+void ServerLog::SetAllowedLogDirectory(std::filesystem::path dir) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    allowedLogDir_ = NormalizeDirectoryPath(dir.empty() ? DefaultServerLogDirectory() : dir);
+}
+
+std::filesystem::path ServerLog::AllowedLogDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return allowedLogDir_;
+}
+
 bool ServerLog::OpenFile(const std::filesystem::path& path, std::string* errorOut) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_.is_open()) {
@@ -185,21 +364,79 @@ bool ServerLog::OpenFile(const std::filesystem::path& path, std::string* errorOu
     if (path.empty()) {
         return true;
     }
+
+    std::filesystem::path resolved;
+    if (!ResolveAllowedLogFilePath(path, allowedLogDir_, &resolved, errorOut)) {
+        return false;
+    }
+
     std::error_code ec;
-    const auto parent = path.parent_path();
-    if (!parent.empty()) {
-        std::filesystem::create_directories(parent, ec);
-        if (ec) {
-            if (errorOut) *errorOut = "Cannot create log directory: " + ec.message();
+    const auto parent = resolved.parent_path();
+    const auto preDirStatus = std::filesystem::symlink_status(parent, ec);
+    if (!ec && preDirStatus.type() != std::filesystem::file_type::not_found) {
+        if (std::filesystem::is_symlink(preDirStatus) || IsWindowsReparsePoint(parent)) {
+            if (errorOut) *errorOut = "Server log directory must not be a symlink";
             return false;
         }
     }
-    file_.open(path, std::ios::binary | std::ios::app);
-    if (!file_) {
-        if (errorOut) *errorOut = "Cannot open log file: " + path.u8string();
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+        if (errorOut) *errorOut = "Cannot create log directory: " + ec.message();
         return false;
     }
-    filePath_ = path;
+
+    const auto postDirStatus = std::filesystem::symlink_status(parent, ec);
+    if (ec || std::filesystem::is_symlink(postDirStatus) || IsWindowsReparsePoint(parent) ||
+        !std::filesystem::is_directory(postDirStatus)) {
+        if (errorOut) *errorOut = "Server log directory is invalid or a symlink";
+        return false;
+    }
+
+    const auto canonicalParent = std::filesystem::canonical(parent, ec);
+    if (ec) {
+        if (errorOut) *errorOut = "Cannot canonicalize log directory: " + ec.message();
+        return false;
+    }
+    const auto finalPath = canonicalParent / resolved.filename();
+
+    const auto targetStatus = std::filesystem::symlink_status(finalPath, ec);
+    if (!ec && targetStatus.type() != std::filesystem::file_type::not_found) {
+        if (std::filesystem::is_symlink(targetStatus) || IsWindowsReparsePoint(finalPath)) {
+            if (errorOut) *errorOut = "log_file must not be a symlink";
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(targetStatus)) {
+            if (errorOut) *errorOut = "log_file must be a regular file";
+            return false;
+        }
+    }
+
+#ifndef _WIN32
+    const int fd = ::open(finalPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        const int errNo = errno;
+        if (errorOut) {
+            *errorOut = (errNo == ELOOP)
+                ? std::string("log_file must not be a symlink")
+                : ("Cannot open log file: " + std::string(std::strerror(errNo)));
+        }
+        return false;
+    }
+    struct stat st{};
+    const bool isReg = (::fstat(fd, &st) == 0) && S_ISREG(st.st_mode);
+    ::close(fd);
+    if (!isReg) {
+        if (errorOut) *errorOut = "log_file must be a regular file";
+        return false;
+    }
+#endif
+
+    file_.open(finalPath, std::ios::binary | std::ios::app);
+    if (!file_) {
+        if (errorOut) *errorOut = "Cannot open log file: " + finalPath.u8string();
+        return false;
+    }
+    filePath_ = finalPath;
     return true;
 }
 

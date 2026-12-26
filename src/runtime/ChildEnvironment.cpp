@@ -31,6 +31,8 @@ constexpr wchar_t kPassthroughVariable[] = L"AILA_WORKER_ENV_PASSTHROUGH";
 // the isolated process (XPTI_SUBSCRIBERS, UR_ENABLE_LAYERS, OCL_ICD_FILENAMES),
 // so the child environment drops them unless explicitly passed through.
 constexpr std::wstring_view kScrubbedRuntimePrefixes[] = {
+    L"LD_",                    // Linux/ELF dynamic linker overrides (LD_PRELOAD, LD_LIBRARY_PATH, etc.)
+    L"DYLD_",                  // macOS dynamic linker overrides (DYLD_INSERT_LIBRARIES, etc.)
     L"XPTI_",                  // XPTI trace framework: dispatcher/subscriber DLL loading
     L"UR_",                    // oneAPI Unified Runtime loader: layers, forced adapters
     L"ZES_",                   // Level Zero sysman instrumentation

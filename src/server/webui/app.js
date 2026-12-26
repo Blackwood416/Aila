@@ -2647,7 +2647,7 @@
       cfgInputField('restart_required', 'media_device_selector', 'text', 'cfgMediaDeviceSelector', t('cfgMediaDeviceSelectorHint'), actRr.media_device_selector || '', savRr.media_device_selector || '') +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
-      cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? '*', savRr.cors_origin ?? '*') +
+      cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? 'none', savRr.cors_origin ?? 'none') +
       (() => {
         const actConf = Boolean(actRr.api_key_configured);
         const savConf = Boolean(savRr.api_key_configured);

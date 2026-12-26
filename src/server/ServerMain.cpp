@@ -222,9 +222,14 @@ int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, boo
     std::exception_ptr serverExc;
     bool localRestart = false;
 
+    aila::server::ServerOptions localOptions = options;
+    if (localOptions.apiKey.empty() && localOptions.enableWebUi && localOptions.adminToken.empty()) {
+        localOptions.adminToken = aila::server::GenerateEphemeralAdminToken();
+    }
+
     std::thread serverThread([&] {
         try {
-            serverRc = aila::server::RunHttpServer(options, stopRequested, &localRestart);
+            serverRc = aila::server::RunHttpServer(localOptions, stopRequested, &localRestart);
         } catch (...) {
             serverExc = std::current_exception();
         }
@@ -242,8 +247,9 @@ int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, boo
 
     aila::server::tui::TuiAppOptions tuiOpts;
     tuiOpts.demo = false;
-    tuiOpts.serverUrl = aila::server::tui::MakeServerAttachEndpoint(options.host, options.port, options.apiKey).url;
-    tuiOpts.apiKey = options.apiKey;
+    const std::string& tuiToken = !localOptions.apiKey.empty() ? localOptions.apiKey : localOptions.adminToken;
+    tuiOpts.serverUrl = aila::server::tui::MakeServerAttachEndpoint(localOptions.host, localOptions.port, tuiToken).url;
+    tuiOpts.apiKey = tuiToken;
     tuiOpts.compactBanner = options.tuiCompact;
     tuiOpts.plainMode = options.tuiPlain;
     tuiOpts.seamMode = ParseSeamModeOrThrow(options.tuiSeam);
