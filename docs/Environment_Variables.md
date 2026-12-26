@@ -73,8 +73,8 @@ load the host's profiling DLLs into the isolated process, which has crashed the
 worker under ComfyUI and other torch-based hosts. `SYCL_CACHE_PERSISTENT=1`
 (commonly exported for llama.cpp-SYCL or torch XPU startup speedups) crashes
 the bundled DPC++ runtime outright (issue #4). The proxy therefore removes
-variables matching these prefixes from the worker environment: `XPTI_`, `UR_`,
-`ZES_`, `ZET_`, `ZE_ENABLE_`, `OCL_ICD_`, `SYCL_CACHE_`, and
+variables matching these prefixes from the worker environment: `LD_`, `DYLD_`,
+`XPTI_`, `UR_`, `ZES_`, `ZET_`, `ZE_ENABLE_`, `OCL_ICD_`, `SYCL_CACHE_`, and
 `__KMP_REGISTERED_LIB_`. All other variables — including `AILA_*`,
 `ONEAPI_DEVICE_SELECTOR`, `ZE_AFFINITY_MASK`, and `ZE_FLAT_DEVICE_HIERARCHY` —
 are inherited unchanged. To forward a scrubbed variable deliberately, list its

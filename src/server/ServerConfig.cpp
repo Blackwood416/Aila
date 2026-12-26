@@ -44,6 +44,7 @@ inline int _putenv_s(const char* name, const char* value) {
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -701,6 +702,210 @@ bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHe
     return false;
 }
 
+bool IsStateChangingApiPath(std::string_view path) noexcept {
+    return path == "/api/config" || path == "/api/restart" || path == "/api/cache/lock";
+}
+
+namespace {
+
+std::string_view TrimOws(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+std::string_view UnwrapIpv6Brackets(std::string_view host) noexcept {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool IsLoopbackHost(std::string_view host) noexcept {
+    const std::string_view bare = UnwrapIpv6Brackets(host);
+    return bare == "127.0.0.1" || bare == "::1" || AsciiEqualsIgnoreCase(bare, "localhost");
+}
+
+bool IsWildcardBindHost(std::string_view host) noexcept {
+    const std::string_view bare = UnwrapIpv6Brackets(host);
+    return bare == "0.0.0.0" || bare == "::";
+}
+
+struct ParsedAuthority {
+    std::string_view host; // unwrapped IPv6 or hostname/IPv4
+    uint16_t port = 0;
+};
+
+bool ParseHostAndPort(std::string_view authority, uint16_t defaultPort, ParsedAuthority& out) noexcept {
+    authority = TrimOws(authority);
+    if (authority.empty() || authority.size() > 512) return false;
+    for (const unsigned char ch : authority) {
+        if (ch <= 0x20 || ch == 0x7f || ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == '\\') {
+            return false;
+        }
+    }
+
+    std::string_view hostPart;
+    std::string_view portPart;
+    if (authority.front() == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string_view::npos || close == 1) return false;
+        hostPart = authority.substr(1, close - 1);
+        const std::string_view rest = authority.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || rest.size() == 1) return false;
+            portPart = rest.substr(1);
+        }
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string_view::npos && authority.find(':') == colon) {
+            hostPart = authority.substr(0, colon);
+            portPart = authority.substr(colon + 1);
+            if (portPart.empty()) return false;
+        } else if (colon != std::string_view::npos) {
+            // Unbracketed IPv6 in Host/Origin header is invalid per RFC 3986.
+            return false;
+        } else {
+            hostPart = authority;
+        }
+    }
+
+    if (hostPart.empty()) return false;
+    uint16_t parsedPort = defaultPort;
+    if (!portPart.empty()) {
+        uint32_t acc = 0;
+        for (const char ch : portPart) {
+            if (ch < '0' || ch > '9') return false;
+            acc = acc * 10u + static_cast<uint32_t>(ch - '0');
+            if (acc > 65535u) return false;
+        }
+        if (acc == 0u) return false;
+        parsedPort = static_cast<uint16_t>(acc);
+    }
+
+    out.host = hostPart;
+    out.port = parsedPort;
+    return true;
+}
+
+bool ParseOriginUrl(std::string_view origin, std::string_view& schemeOut, ParsedAuthority& authOut) noexcept {
+    origin = TrimOws(origin);
+    if (origin.empty() || AsciiEqualsIgnoreCase(origin, "null")) return false;
+    const size_t sep = origin.find("://");
+    if (sep == std::string_view::npos || sep == 0) return false;
+    const std::string_view scheme = origin.substr(0, sep);
+    uint16_t defaultPort = 0;
+    if (AsciiEqualsIgnoreCase(scheme, "http")) {
+        defaultPort = 80;
+    } else if (AsciiEqualsIgnoreCase(scheme, "https")) {
+        defaultPort = 443;
+    } else {
+        return false;
+    }
+    const std::string_view authority = origin.substr(sep + 3);
+    if (!ParseHostAndPort(authority, defaultPort, authOut)) {
+        return false;
+    }
+    schemeOut = scheme;
+    return true;
+}
+
+bool HostMatchesBoundHost(std::string_view requestHost, std::string_view boundHost) noexcept {
+    const std::string_view bareBound = UnwrapIpv6Brackets(boundHost);
+    if (bareBound.empty()) return false;
+    if (IsWildcardBindHost(bareBound)) {
+        return true;
+    }
+    if (AsciiEqualsIgnoreCase(requestHost, bareBound)) {
+        return true;
+    }
+    if (IsLoopbackHost(bareBound) && IsLoopbackHost(requestHost)) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsAllowedHostHeader(std::string_view hostHeader,
+                         std::string_view boundHost,
+                         uint16_t boundPort) noexcept {
+    ParsedAuthority parsed;
+    if (!ParseHostAndPort(hostHeader, 80, parsed)) {
+        return false;
+    }
+    if (parsed.port != boundPort) {
+        return false;
+    }
+    return HostMatchesBoundHost(parsed.host, boundHost);
+}
+
+bool IsAllowedOriginHeader(std::string_view originHeader,
+                           std::string_view boundHost,
+                           uint16_t boundPort,
+                           std::string_view corsOrigin,
+                           bool isAdminEndpoint) noexcept {
+    std::string_view reqScheme;
+    ParsedAuthority reqAuth;
+    if (!ParseOriginUrl(originHeader, reqScheme, reqAuth)) {
+        return false;
+    }
+    // Same-origin match against the plaintext HTTP/1.1 bound listener.
+    if (AsciiEqualsIgnoreCase(reqScheme, "http") &&
+        reqAuth.port == boundPort &&
+        HostMatchesBoundHost(reqAuth.host, boundHost)) {
+        return true;
+    }
+    // Configured explicit CORS allowlist match.
+    if (IsCorsEnabled(corsOrigin)) {
+        if (corsOrigin == "*") {
+            return !isAdminEndpoint;
+        }
+        std::string_view cfgScheme;
+        ParsedAuthority cfgAuth;
+        if (ParseOriginUrl(corsOrigin, cfgScheme, cfgAuth)) {
+            if (AsciiEqualsIgnoreCase(reqScheme, cfgScheme) &&
+                reqAuth.port == cfgAuth.port &&
+                AsciiEqualsIgnoreCase(reqAuth.host, cfgAuth.host)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ShouldAttachCorsHeaders(std::string_view path,
+                             std::string_view corsOrigin,
+                             std::string_view requestOrigin,
+                             std::string_view boundHost,
+                             uint16_t boundPort) noexcept {
+    if (!IsCorsEnabled(corsOrigin)) {
+        return false;
+    }
+    const bool isAdminPath = IsStateChangingApiPath(path) ||
+        (path.size() >= 5 && path.substr(0, 5) == "/api/");
+    if (corsOrigin == "*" && isAdminPath) {
+        return false;
+    }
+    const std::string_view trimmedOrigin = TrimOws(requestOrigin);
+    if (!trimmedOrigin.empty()) {
+        return IsAllowedOriginHeader(trimmedOrigin, boundHost, boundPort, corsOrigin, isAdminPath);
+    }
+    return true;
+}
+
 Json::Value ParseStrictConfigJson(std::string_view body) {
     if (body.size() > kMaxConfigBytes) {
         throw ApiError(413, "request_too_large", "Config payload exceeds maximum allowed size");
@@ -803,8 +1008,20 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidCorsOrigin(config.corsOrigin)) {
         InvalidParam("restart_required.cors_origin", "cors_origin must be non-empty without whitespace or control characters");
     }
+    if (config.enableWebUi && config.corsOrigin == "*") {
+        InvalidParam("restart_required.cors_origin",
+                     "Wildcard cors_origin '*' cannot be used when enable_webui is true; use 'none' or an explicit origin");
+    }
     if (!IsValidApiKey(config.apiKey)) {
         InvalidParam("restart_required.api_key", "api_key must not contain control characters or exceed 512 bytes");
+    }
+    if (!config.logFile.empty()) {
+        std::string logErr;
+        if (!ResolveAllowedLogFilePath(std::filesystem::u8path(config.logFile),
+                                       DefaultServerLogDirectory(), nullptr, &logErr)) {
+            InvalidParam("restart_required.log_file",
+                         logErr.empty() ? "log_file must be a regular filename inside the server log directory" : logErr);
+        }
     }
     if (config.asrMaxSeq < 32 || config.asrMaxSeq > 262144) {
         InvalidParam("restart_required.asr_max_seq", "asr_max_seq must be in 32..262144");
@@ -846,6 +1063,10 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
         if (IsReservedRestartEnvKey(k)) {
             InvalidParam("restart_required.env",
                          "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
+        }
+        if (!IsAllowedConfigEnvKey(k)) {
+            InvalidParam("restart_required.env",
+                         "Environment variable is not permitted in persisted config: " + k);
         }
         if (!IsValidEnvValue(v)) {
             InvalidParam("restart_required.env", "Invalid environment variable value for: " + k);
@@ -1060,7 +1281,16 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->enableWebUi = true;
         }
         if (rr.isMember("log_file")) {
-            target.restartRequired.logFile = RequireString(rr["log_file"], "restart_required.log_file", true, 4096);
+            auto value = RequireString(rr["log_file"], "restart_required.log_file", true, 4096);
+            if (!value.empty()) {
+                std::string logErr;
+                if (!ResolveAllowedLogFilePath(std::filesystem::u8path(value),
+                                               DefaultServerLogDirectory(), nullptr, &logErr)) {
+                    InvalidParam("restart_required.log_file",
+                                 logErr.empty() ? "log_file must be a regular filename inside the server log directory" : logErr);
+                }
+            }
+            target.restartRequired.logFile = std::move(value);
             if (presence) presence->logFile = true;
         }
         if (rr.isMember("asr_model")) {
@@ -1173,6 +1403,10 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
                 if (IsReservedRestartEnvKey(k)) {
                     InvalidParam("restart_required.env",
                                  "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
+                }
+                if (!IsAllowedConfigEnvKey(k)) {
+                    InvalidParam("restart_required.env",
+                                 "Environment variable is not permitted in persisted config: " + k);
                 }
                 const auto val = RequireString(envObj[k], "restart_required.env." + k, true, 4096);
                 if (!IsValidEnvValue(val)) {
@@ -1571,7 +1805,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--port", {}, CliArgKind::Required, "--port N",
      "Listen port, 1..65535 (8080)"},
     {"--cors-origin", {}, CliArgKind::Required, "--cors-origin VALUE",
-     "CORS Allow-Origin header (*, origin URL, or none/off) (*)"},
+     "CORS Allow-Origin header (none/off, origin URL, or * with --no-webui) (none)"},
     {"--api-key", {}, CliArgKind::Required, "--api-key VALUE",
      "Optional Bearer API key (or AILA_SERVER_API_KEY env; pass \"\" to disable)"},
     {"--log-level", {}, CliArgKind::Required, "--log-level LEVEL",
@@ -2386,6 +2620,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidCorsOrigin(options.corsOrigin)) {
         throw std::invalid_argument("Invalid --cors-origin");
+    }
+    if (options.enableWebUi && options.corsOrigin == "*") {
+        throw std::invalid_argument(
+            "Wildcard --cors-origin '*' cannot be used when WebUI is enabled; pass --no-webui or an explicit origin");
     }
     if (!IsValidApiKey(options.apiKey)) {
         throw std::invalid_argument("Invalid --api-key");

@@ -25,6 +25,8 @@ const std::vector<EnvVarSpec>& GetEnvCatalog();
 Json::Value EnvCatalogToJson();
 
 bool IsScrubbedRuntimeEnvKey(std::string_view key);
+bool IsDeniedConfigEnvKey(std::string_view key) noexcept;
+bool IsAllowedConfigEnvKey(std::string_view key) noexcept;
 std::optional<std::string> ReadProcessEnvUtf8(std::string_view key);
 bool SetProcessEnvUtf8(std::string_view key, std::string_view value);
 bool UnsetProcessEnvUtf8(std::string_view key);
@@ -32,8 +34,9 @@ bool UnsetProcessEnvUtf8(std::string_view key);
 Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& activeEnv,
                                         const std::map<std::string, std::string>& savedEnv);
 
-// Applies startup env overrides (config + --env) and appends any configured scrubbed
-// runtime variable keys to AILA_WORKER_ENV_PASSTHROUGH. Returns count of applied keys.
+// Applies startup env overrides (allowlisted config env + explicit CLI --env).
+// Only explicit CLI --env scrubbed runtime keys are appended to AILA_WORKER_ENV_PASSTHROUGH;
+// configEnv keys never weaken worker environment scrubbing. Returns count of applied keys.
 size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& configEnv,
                                 const std::map<std::string, std::string>& cliEnv);
 

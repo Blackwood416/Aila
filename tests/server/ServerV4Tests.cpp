@@ -100,22 +100,44 @@ void TestServerLog() {
     Expect(sinceTwo.size() == 2, "since=2 & level>=warning should return 2 entries");
     Expect(sinceTwo[0].seq == 3 && sinceTwo[1].seq == 4, "Filtered seq mismatch");
 
-    const auto tmpFile = std::filesystem::temp_directory_path() / "aila_server_log_test.log";
+    const auto tmpLogDir = std::filesystem::temp_directory_path() / "aila_server_log_test_dir";
     std::error_code ec;
-    std::filesystem::remove(tmpFile, ec);
+    std::filesystem::remove_all(tmpLogDir, ec);
+    log.SetAllowedLogDirectory(tmpLogDir);
     std::string err;
-    Expect(log.OpenFile(tmpFile, &err), "OpenFile failed: " + err);
+    Expect(log.OpenFile(std::filesystem::path("aila_server_log_test.log"), &err), "OpenFile failed: " + err);
     log.Info("server", "disk line hello");
     log.CloseFile();
 
+    const auto tmpFile = tmpLogDir / "aila_server_log_test.log";
     std::ifstream in(tmpFile, std::ios::binary);
     std::ostringstream ss;
     ss << in.rdbuf();
     in.close();
-    std::filesystem::remove(tmpFile, ec);
     const std::string content = ss.str();
     Expect(content.find("] [INFO] [server] disk line hello\n") != std::string::npos,
            "Log file line format mismatch: " + content);
+
+    // Reject path traversal, subdirectories, and outside absolute paths.
+    Expect(!log.OpenFile(std::filesystem::path("../escape.log"), &err), "OpenFile must reject '..' traversal");
+    Expect(!log.OpenFile(std::filesystem::path("sub/nested.log"), &err), "OpenFile must reject subdirectories");
+    Expect(!log.OpenFile(std::filesystem::temp_directory_path() / "outside_escape.log", &err),
+           "OpenFile must reject absolute paths outside allowed log directory");
+#ifndef _WIN32
+    {
+        const auto outsideTarget = std::filesystem::temp_directory_path() / "aila_symlink_target.log";
+        const auto symlinkPath = tmpLogDir / "link.log";
+        std::filesystem::remove(outsideTarget, ec);
+        std::filesystem::remove(symlinkPath, ec);
+        std::filesystem::create_symlink(outsideTarget, symlinkPath, ec);
+        if (!ec) {
+            Expect(!log.OpenFile(std::filesystem::path("link.log"), &err), "OpenFile must reject symlinks");
+        }
+        std::filesystem::remove(symlinkPath, ec);
+        std::filesystem::remove(outsideTarget, ec);
+    }
+#endif
+    std::filesystem::remove_all(tmpLogDir, ec);
 
     Expect(TryParseLogLevel("VERBOSE") == aila::LogLevel::Verbose, "TryParseLogLevel verbose");
     Expect(TryParseLogLevel("warn") == aila::LogLevel::Warning, "TryParseLogLevel warn");
@@ -134,12 +156,12 @@ void TestServerConfigAndEnv() {
         "restart_required": {
             "model": "",
             "yolo_model": "models/yolo26",
-            "log_file": "logs/server.log",
+            "log_file": "server.log",
             "asr_max_seq": 2048,
             "tts_max_seq": 1024,
             "env": {
                 "AILA_Q4E_MTP_WIDTH": "3",
-                "UR_L0_BATCH_SIZE": "64"
+                "ONEAPI_DEVICE_SELECTOR": "level_zero:0"
             }
         }
     })";
@@ -148,9 +170,9 @@ void TestServerConfigAndEnv() {
     ApplyConfigPatch(root, cfg, 4096, false, &presence);
     Expect(presence.logLevel && cfg.immediate.logLevel == "debug", "log_level patch failed");
     Expect(presence.yoloModel && cfg.restartRequired.yoloModel == "models/yolo26", "yolo_model patch failed");
-    Expect(presence.logFile && cfg.restartRequired.logFile == "logs/server.log", "log_file patch failed");
+    Expect(presence.logFile && cfg.restartRequired.logFile == "server.log", "log_file patch failed");
     Expect(cfg.restartRequired.asrMaxSeq == 2048 && cfg.restartRequired.ttsMaxSeq == 1024, "max_seq patch failed");
-    Expect(cfg.restartRequired.env.size() == 2 && cfg.restartRequired.env.at("UR_L0_BATCH_SIZE") == "64", "env patch failed");
+    Expect(cfg.restartRequired.env.size() == 2 && cfg.restartRequired.env.at("ONEAPI_DEVICE_SELECTOR") == "level_zero:0", "env patch failed");
 
     // Empty all 4 models must fail when allowEmptyModel=false.
     PersistentServerConfig emptyModels;
@@ -164,6 +186,39 @@ void TestServerConfigAndEnv() {
     const Json::Value badEnvPatch = ParseStrictConfigJson(R"({"restart_required":{"env":{"BAD=KEY":"1"}}})");
     ExpectThrows([&] { ApplyConfigPatch(badEnvPatch, badEnv, 4096, false, nullptr); },
                  "Env key with '=' must fail");
+
+    // Loader, runtime-layer, passthrough, and unlisted env keys must be rejected in ApplyConfigPatch.
+    for (const char* forbiddenKey : {
+             "LD_PRELOAD",
+             "LD_LIBRARY_PATH",
+             "DYLD_INSERT_LIBRARIES",
+             "XPTI_SUBSCRIBERS",
+             "UR_L0_BATCH_SIZE",
+             "ZES_ENABLE_SYSMAN",
+             "ZET_ENABLE_PROGRAM_INSTRUMENTATION",
+             "ZE_ENABLE_TRACING_LAYER",
+             "OCL_ICD_FILENAMES",
+             "PATH",
+             "AILA_WORKER_ENV_PASSTHROUGH",
+             "UNLISTED_CUSTOM_KEY",
+         }) {
+        const Json::Value forbiddenPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"env":{")") + forbiddenKey + R"(":"1"}}})");
+        ExpectThrows([&] { ApplyConfigPatch(forbiddenPatch, badEnv, 4096, false, nullptr); },
+                     std::string("Forbidden restart_required.env key must fail: ") + forbiddenKey);
+    }
+
+    // Disallowed log_file paths must be rejected in ApplyConfigPatch.
+    for (const char* badLogPath : {
+             "../escape.log",
+             "subdir/server.log",
+             "/tmp/outside_server.log",
+         }) {
+        const Json::Value badLogPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"log_file":")") + badLogPath + R"("}})");
+        ExpectThrows([&] { ApplyConfigPatch(badLogPatch, badEnv, 4096, false, nullptr); },
+                     std::string("Forbidden restart_required.log_file must fail: ") + badLogPath);
+    }
 
     const Json::Value badLvPatch = ParseStrictConfigJson(R"({"immediate":{"log_level":"trace"}})");
     ExpectThrows([&] { ApplyConfigPatch(badLvPatch, badEnv, 4096, false, nullptr); },
@@ -198,27 +253,28 @@ void TestServerConfigAndEnv() {
     Expect(foundDgSteps, "AILA_DIFFUSION_STEPS missing from EnvCatalog");
     Expect(!foundDead, "Dead/CLI-only keys must not remain in EnvCatalog");
 
-    // Precedence & passthrough test using unique test variable names.
-    _wputenv_s(L"AILA_TEST_V4_OS", L"from_os");
-    _wputenv_s(L"AILA_TEST_V4_CFG", L"");
+    // Precedence & passthrough test: configEnv must NEVER add keys to AILA_WORKER_ENV_PASSTHROUGH.
+    _wputenv_s(L"AILA_Q4E_MTP_WIDTH", L"from_os");
+    _wputenv_s(L"AILA_Q4E_MAX_SWAPS", L"");
     _wputenv_s(L"UR_TEST_V4_SCRUB", L"");
     _wputenv_s(L"AILA_WORKER_ENV_PASSTHROUGH", L"");
     const std::map<std::string, std::string> cfgEnv = {
-        {"AILA_TEST_V4_OS", "from_cfg"},
-        {"AILA_TEST_V4_CFG", "from_cfg"},
+        {"AILA_Q4E_MTP_WIDTH", "from_cfg"},
+        {"AILA_Q4E_MAX_SWAPS", "6"},
         {"UR_TEST_V4_SCRUB", "1"},
     };
     const std::map<std::string, std::string> cliEnv = {
-        {"AILA_TEST_V4_OS", "from_cli"},
+        {"AILA_Q4E_MTP_WIDTH", "from_cli"},
     };
     ApplyStartupEnvOverrides(cfgEnv, cliEnv);
-    Expect(ReadProcessEnvUtf8("AILA_TEST_V4_OS") == "from_cli", "--env must override OS and config");
-    Expect(ReadProcessEnvUtf8("AILA_TEST_V4_CFG") == "from_cfg", "config env must apply when unset in OS");
+    Expect(ReadProcessEnvUtf8("AILA_Q4E_MTP_WIDTH") == "from_cli", "--env must override OS and config");
+    Expect(ReadProcessEnvUtf8("AILA_Q4E_MAX_SWAPS") == "6", "allowlisted config env must apply when unset in OS");
+    Expect(!ReadProcessEnvUtf8("UR_TEST_V4_SCRUB").has_value(), "scrubbed config env key must not be applied");
     const auto pt = ReadProcessEnvUtf8("AILA_WORKER_ENV_PASSTHROUGH");
-    Expect(pt.has_value() && pt->find("UR_TEST_V4_SCRUB") != std::string::npos,
-           "Scrubbed key must auto-append to AILA_WORKER_ENV_PASSTHROUGH");
-    _wputenv_s(L"AILA_TEST_V4_OS", L"");
-    _wputenv_s(L"AILA_TEST_V4_CFG", L"");
+    Expect(!pt.has_value() || pt->find("UR_TEST_V4_SCRUB") == std::string::npos,
+           "configEnv key must NEVER be auto-appended to AILA_WORKER_ENV_PASSTHROUGH");
+    _wputenv_s(L"AILA_Q4E_MTP_WIDTH", L"");
+    _wputenv_s(L"AILA_Q4E_MAX_SWAPS", L"");
     _wputenv_s(L"UR_TEST_V4_SCRUB", L"");
     _wputenv_s(L"AILA_WORKER_ENV_PASSTHROUGH", L"");
 }
@@ -431,7 +487,43 @@ void TestCorsAndApiKeyAuth() {
     // CLI value flag parsing.
     ServerOptions opts;
     ConfigPresence cli;
-    Expect(opts.corsOrigin == "*" && opts.apiKey.empty(), "ServerOptions CORS/API key defaults");
+    Expect(opts.corsOrigin == "none" && opts.apiKey.empty(), "ServerOptions CORS/API key defaults");
+
+    // Host, Origin, and CORS attachment policy helpers.
+    Expect(IsAllowedHostHeader("127.0.0.1:8080", "127.0.0.1", 8080), "Matching IPv4 Host allowed");
+    Expect(IsAllowedHostHeader("localhost:8080", "127.0.0.1", 8080), "Loopback alias Host allowed");
+    Expect(!IsAllowedHostHeader("127.0.0.1:9999", "127.0.0.1", 8080), "Mismatched port Host rejected");
+    Expect(!IsAllowedHostHeader("evil.example:8080", "127.0.0.1", 8080), "Foreign Host rejected");
+    Expect(!IsAllowedHostHeader("", "127.0.0.1", 8080), "Empty Host rejected");
+
+    Expect(IsAllowedOriginHeader("http://127.0.0.1:8080", "127.0.0.1", 8080, "none", true), "Same-origin allowed");
+    Expect(!IsAllowedOriginHeader("https://evil.example", "127.0.0.1", 8080, "none", true), "Foreign Origin rejected");
+    Expect(!IsAllowedOriginHeader("null", "127.0.0.1", 8080, "none", true), "Null Origin rejected");
+    Expect(IsAllowedOriginHeader("http://localhost:5173", "127.0.0.1", 8080, "http://localhost:5173", true),
+           "Allowlisted explicit Origin allowed");
+    Expect(!IsAllowedOriginHeader("https://evil.example", "127.0.0.1", 8080, "*", true),
+           "Wildcard CORS must never allow foreign Origin on admin endpoints");
+    Expect(!ShouldAttachCorsHeaders("/v1/models", "none", "https://evil.example", "127.0.0.1", 8080),
+           "Default 'none' omits CORS headers");
+    Expect(!ShouldAttachCorsHeaders("/api/config", "*", "https://evil.example", "127.0.0.1", 8080),
+           "Wildcard CORS must never attach to /api/config");
+    Expect(!ShouldAttachCorsHeaders("/api/restart", "*", "https://evil.example", "127.0.0.1", 8080),
+           "Wildcard CORS must never attach to /api/restart");
+    Expect(ShouldAttachCorsHeaders("/v1/models", "*", "https://client.example", "127.0.0.1", 8080),
+           "Wildcard CORS attaches to /v1/models when explicitly enabled");
+
+    // Wildcard cors_origin '*' must be rejected when enable_webui is true, allowed when false.
+    {
+        PersistentServerConfig wildcardCfg;
+        wildcardCfg.restartRequired.model = "models/qwen3";
+        const Json::Value badWildcard = ParseStrictConfigJson(R"({"restart_required":{"cors_origin":"*","enable_webui":true}})");
+        ExpectThrows([&] { ApplyConfigPatch(badWildcard, wildcardCfg, 4096, false, nullptr); },
+                     "Wildcard cors_origin '*' with enable_webui=true must fail");
+        const Json::Value okWildcard = ParseStrictConfigJson(R"({"restart_required":{"cors_origin":"*","enable_webui":false}})");
+        ApplyConfigPatch(okWildcard, wildcardCfg, 4096, false, nullptr);
+        Expect(wildcardCfg.restartRequired.corsOrigin == "*" && !wildcardCfg.restartRequired.enableWebUi,
+               "Wildcard cors_origin '*' with enable_webui=false should succeed");
+    }
     Expect(TryApplyValueCliFlag("--cors-origin", "https://webui.local", opts, cli), "--cors-origin handled");
     Expect(cli.corsOrigin && opts.corsOrigin == "https://webui.local", "--cors-origin stored");
     Expect(TryApplyValueCliFlag("--api-key", "cli-secret", opts, cli), "--api-key handled");
@@ -539,7 +631,7 @@ void TestActiveEnvEffectiveCatalogAllowlist() {
     active.restartRequired.env["AILA_TEST_ACTIVE_HOST_SECRET"] = "configured-active-placeholder";
     PersistentServerConfig saved = active;
 
-    const Json::Value customEnvPatch = ParseStrictConfigJson(R"({
+    const Json::Value uncatalogedEnvPatch = ParseStrictConfigJson(R"({
         "restart_required": {
             "env": {
                 "AILA_TEST_HOST_SECRET": "configured-saved-placeholder",
@@ -547,9 +639,22 @@ void TestActiveEnvEffectiveCatalogAllowlist() {
             }
         }
     })");
-    ApplyConfigPatch(customEnvPatch, saved, 4096, false, nullptr);
-    Expect(saved.restartRequired.env.at("AILA_TEST_HOST_SECRET") == "configured-saved-placeholder",
-           "Custom non-reserved env key remains editable in saved config");
+    ExpectThrows([&] { ApplyConfigPatch(uncatalogedEnvPatch, saved, 4096, false, nullptr); },
+                 "Uncataloged env key must be rejected in ApplyConfigPatch");
+
+    const Json::Value catalogedEnvPatch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "env": {
+                "AILA_LOG_LEVEL": "warning"
+            }
+        }
+    })");
+    ApplyConfigPatch(catalogedEnvPatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.env.at("AILA_LOG_LEVEL") == "warning",
+           "Cataloged env key remains editable in saved config");
+    // Simulate a legacy/manually-edited saved config containing an uncataloged key
+    // to verify BuildApiConfigPayload defense-in-depth still omits it from active_env_effective.
+    saved.restartRequired.env["AILA_TEST_HOST_SECRET"] = "configured-saved-placeholder";
 
     const Json::Value apiPayload = BuildApiConfigPayload(
         TestPath(L"C:\\Aila\\aila-server.json"),
