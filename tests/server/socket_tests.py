@@ -872,11 +872,9 @@ class Runner:
         valid = self.chat("hello", 8)
         malformed = [
             ("invalid_json", b'{"model":'),
-            ("unknown_parameter", {**valid, "unknown_option": 1}),
             ("negative_seed", {**valid, "seed": -1}),
             ("too_many_tokens", {**valid, "max_tokens": 257}),
-            ("multiple_choices", {**valid, "n": 2}),
-            ("usage_without_stream", {**valid, "stream_options": {"include_usage": True}}),
+            ("zero_choices", {**valid, "n": 0}),
             ("image_content", {**valid, "messages": [{"role": "user", "content":
                 [{"type": "image_url", "image_url": {"url": "https://invalid.example/image.png"}}]}]}),
         ]

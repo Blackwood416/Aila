@@ -358,7 +358,7 @@ StreamView Inspect(const std::vector<std::string>& frames, bool includeUsage, bo
         }
         if (delta.isMember("role")) {
             Expect(result.roles == 0 && result.content.empty() && result.reasoning.empty(), "Assistant role was not first");
-            Expect(delta["role"].asString() == "assistant" && delta["content"].asString().empty(), "Invalid initial role delta");
+            Expect(delta["role"].asString() == "assistant", "Invalid initial role delta");
             ++result.roles;
         }
         if (delta.isMember("content")) result.content += delta["content"].asString();
@@ -582,25 +582,47 @@ void ThinkingBudgetParameters(const Fixture& fixture) {
 }
 
 void UnsupportedFields(const Fixture& fixture) {
-    for (const char* field : {"chat_template_kwargs", "template_override", "template_override_path", "response_format", "logprobs"}) {
-        auto body = Request(); body[field] = Json::nullValue;
-        ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", field);
+    // OpenAI/client compatibility fields and unknown extensions must be ignored
+    // rather than rejected with 400 unsupported_parameter, while template overrides
+    // must never influence the rendered prompt tokens.
+    const auto baseline = fixture.Prepare(Request());
+    for (const char* field : {"chat_template_kwargs", "template_override", "template_override_path",
+                              "response_format", "logprobs", "top_logprobs", "logit_bias",
+                              "audio", "prediction", "echo", "suffix"}) {
+        auto body = Request();
+        body[field] = (std::string(field) == "response_format") ? Parse(R"({"type":"json_object"})")
+                    : (std::string(field) == "chat_template_kwargs") ? Parse(R"({"enable_thinking":true})")
+                    : (std::string(field) == "template_override") ? Json::Value("INJECTED")
+                    : (std::string(field) == "template_override_path") ? Json::Value("/etc/passwd")
+                    : Json::Value(true);
+        const auto prepared = fixture.Prepare(body);
+        Expect(prepared.promptIds == baseline.promptIds,
+               std::string("Ignored field ") + field + " altered rendered promptIds");
+        Expect(std::find(prepared.ignoredFields.begin(), prepared.ignoredFields.end(), field) != prepared.ignoredFields.end(),
+               std::string("Ignored field ") + field + " was not recorded");
     }
-    for (const char* field : {"extra"}) {
-        auto body = Request(); body["messages"][0][field] = "unsupported";
-        ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", std::string("messages[0].") + field);
+    {
+        auto body = Request();
+        body["messages"][0]["extra"] = "ignored";
+        body["messages"][0]["cache_control"]["type"] = "ephemeral";
+        const auto prepared = fixture.Prepare(body);
+        Expect(prepared.promptIds == baseline.promptIds, "Extra message fields altered promptIds");
+    }
+    {
+        auto body = Request();
+        body["stream"] = true;
+        body["stream_options"]["extra"] = false;
+        const auto prepared = fixture.Prepare(body);
+        Expect(prepared.stream, "stream_options extra key should be ignored");
     }
     auto body = Request();
-    body["stream"] = true; body["stream_options"]["extra"] = false;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", "stream_options.extra");
-    body = Request();
     body["messages"][0]["content"] = Json::arrayValue;
     Json::Value part(Json::objectValue); part["type"] = "image"; part["text"] = "payload";
     body["messages"][0]["content"].append(part);
     ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_content_type");
     body["messages"][0]["content"][0]["type"] = "text";
     body["messages"][0]["content"][0]["image_url"] = "https://example.invalid/image.png";
-    ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter");
+    Expect(!fixture.Prepare(body).promptIds.empty(), "Extra property on text content part should be ignored");
 }
 
 void InvalidMessages(const Fixture& fixture) {
@@ -659,15 +681,30 @@ void InvalidParameters(const Fixture& fixture) {
         {"top_k", "-1"}, {"top_k", "2147483648"}, {"top_k", "1.0"},
         {"seed", "-1"}, {"seed", "1.5"}, {"seed", "1e2"},
         {"repetition_penalty", "0"}, {"repetition_penalty", "-0.5"}, {"repetition_penalty", "1e-50"},
-        {"presence_penalty", "1e39"}, {"frequency_penalty", "false"}, {"n", "2"}, {"n", "0"}
+        {"presence_penalty", "1e39"}, {"frequency_penalty", "false"}, {"n", "0"}
     };
     for (const auto& [field, raw] : invalid) {
         ExpectError([&] { fixture.Raw(RawRequest("\"" + std::string(field) + "\":" + raw)); }, 400, {}, field);
     }
-    auto body = Request(); body["max_tokens"] = 1; body["max_completion_tokens"] = 1;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "max_completion_tokens");
+    {
+        auto nMulti = Request(); nMulti["n"] = 3;
+        const auto prep = fixture.Prepare(nMulti);
+        Expect(!prep.promptIds.empty() &&
+               std::find(prep.ignoredFields.begin(), prep.ignoredFields.end(), "n") != prep.ignoredFields.end(),
+               "n>1 should degrade gracefully to n=1 and record n as ignored");
+    }
+    auto body = Request(); body["max_tokens"] = 10; body["max_completion_tokens"] = 5;
+    {
+        const auto prep = fixture.Prepare(body);
+        Expect(prep.options.generation.maxNewTokens == 5,
+               "max_completion_tokens should take precedence when both max_tokens and max_completion_tokens are supplied");
+    }
     body = Request(); body["stream_options"]["include_usage"] = true;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "stream_options");
+    {
+        const auto prep = fixture.Prepare(body);
+        Expect(!prep.stream && !prep.includeUsage,
+               "stream_options with stream=false should be ignored gracefully");
+    }
     body["stream"] = true; body["stream_options"]["include_usage"] = "true";
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "stream_options.include_usage");
     body["stream_options"] = Json::nullValue;
@@ -744,7 +781,12 @@ void PiClientCompatibility(const Fixture& fixture) {
     auto body = Request(); body["store"] = false;
     Expect(!fixture.Prepare(body).promptIds.empty(), "store:false must be accepted and ignored");
     body["store"] = true;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", "store");
+    {
+        const auto storePrep = fixture.Prepare(body);
+        Expect(!storePrep.promptIds.empty() &&
+               std::find(storePrep.ignoredFields.begin(), storePrep.ignoredFields.end(), "store") != storePrep.ignoredFields.end(),
+               "store:true should be tolerated and recorded as ignored");
+    }
     // reasoning_effort only selects the thinking channel, never a token budget.
     body = Request(); body["reasoning_effort"] = "low";
     Expect(fixture.Prepare(body).startsInReasoning, "reasoning_effort must open the thinking channel");
@@ -1171,7 +1213,7 @@ void HybridVisionTextBoundary(const Fixture& fixture) {
     image["messages"][0]["content"][0]["type"] = "image_url";
     image["messages"][0]["content"][0]["image_url"]["url"] = "file:///not-loaded.png";
     ExpectError([&] { PrepareChat(Serialize(image), fixture.hybridVision, settings); },
-                400, "unsupported_parameter", "messages[0].content[0].image_url");
+                400, "unsupported_content_type", "messages[0].content[0].type");
 }
 
 void HybridLimitsAndTemplateFailures(const Fixture& fixture) {
@@ -1189,8 +1231,11 @@ void HybridLimitsAndTemplateFailures(const Fixture& fixture) {
     ExpectError([&] { PrepareChat(Serialize(body), fixture.brokenTemplate, settings); }, 500, "chat_template_failed");
     ExpectError([&] { PrepareChat(Serialize(body), fixture.noEos, settings); }, 500, "tokenizer_failed");
     body["chat_template_kwargs"]["enable_thinking"] = true;
-    ExpectError([&] { PrepareChat(Serialize(body), fixture.hybrid, settings); },
-                400, "unsupported_parameter", "chat_template_kwargs");
+    {
+        const auto ignoredKwargs = PrepareChat(Serialize(body), fixture.hybrid, settings);
+        Expect(ignoredKwargs.promptIds == baseline.promptIds,
+               "chat_template_kwargs must be ignored and never alter rendered promptIds");
+    }
     body.removeMember("chat_template_kwargs");
     body["enable_thinking"] = 1;
     ExpectError([&] { PrepareChat(Serialize(body), fixture.hybrid, settings); },
@@ -1370,7 +1415,7 @@ void InvalidToolDefinitions(const Fixture& fixture) {
     body = ToolRequest(); body["tools"][0]["function"]["description"] = std::string(131073, 'x');
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.description");
     body = ToolRequest(); body["tools"][0]["function"]["extra"] = false;
-    ExpectError([&] { fixture.Prepare(body); }, 400, "unsupported_parameter", "tools[0].function.extra");
+    Expect(!fixture.Prepare(body).promptIds.empty(), "Extra field on tool function should be ignored");
     for (const auto& invalid : {Json::Value("sometimes"), Json::Value(false), Json::Value(Json::arrayValue)}) {
         body = ToolRequest(); body["tool_choice"] = invalid;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tool_choice");
@@ -2219,7 +2264,7 @@ void DiffusionChatPrepareAndMessagesJson() {
     dgSummary.generatedTokens = 5;
     dgSummary.eventCount = 6;
     const auto completion = out.Finish(dgSummary, false);
-    Expect(!completion.failed && completion.httpStatus == 200 && !beginFrames.empty() &&
+    Expect(!completion.failed && completion.httpStatus == 200 && beginFrames.empty() &&
                !chunkFrames.empty() && completion.json.find("Two men near a bus.") != std::string::npos,
            "ChatOutput failed to finalize DiffusionGemma workerTokenized response");
 
@@ -2438,9 +2483,12 @@ void Batch2P1OpenAiCompatibilityAndHygiene(const Fixture& fixture) {
                    !nullPrep.stream && !nullPrep.options.generation.useFixedSeed,
                "Null optional parameters did not match omitted defaults");
 
-        auto badMod = Request();
-        badMod["modalities"].append("audio");
-        ExpectError([&] { fixture.Prepare(badMod); }, 400, "unsupported_parameter", "modalities");
+        auto audioMod = Request();
+        audioMod["modalities"].append("audio");
+        const auto audioModPrep = fixture.Prepare(audioMod);
+        Expect(!audioModPrep.promptIds.empty() &&
+               std::find(audioModPrep.ignoredFields.begin(), audioModPrep.ignoredFields.end(), "modalities") != audioModPrep.ignoredFields.end(),
+               "Non-text modalities should be ignored rather than rejected");
 
         Expect(Parse(ApiError(400, "bad", "msg").ToJson())["error"]["type"].asString() == "invalid_request_error" &&
                Parse(ApiError(401, "auth", "msg").ToJson())["error"]["type"].asString() == "authentication_error" &&
@@ -3338,6 +3386,172 @@ int main() {
                     const bool hasImEnd = std::find(prepared.promptIds.begin(), prepared.promptIds.end(), imEndId) != prepared.promptIds.end();
                     Expect(hasImEnd, "User message '" + content + "' lost <|im_end|> special token ID");
                 }
+            }},
+            {"OpenAI tolerant parameters & reasoning object mapping", [&] {
+                auto body = Request();
+                body["response_format"] = Parse(R"({"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}})");
+                body["logprobs"] = true;
+                body["top_logprobs"] = 5;
+                body["logit_bias"] = Parse(R"({"42":-10})");
+                body["audio"] = Parse(R"({"voice":"alloy","format":"wav"})");
+                body["prediction"] = Parse(R"({"type":"content","content":"hint"})");
+                body["echo"] = true;
+                body["suffix"] = "END";
+                body["n"] = 2;
+                body["reasoning"] = Parse(R"({"effort":"high","max_tokens":64,"exclude":false})");
+                const auto prep = fixture.Prepare(body);
+                Expect(prep.startsInReasoning, "reasoning object with effort=high should enable thinking");
+                Expect(prep.options.thinkingBudget.has_value() && prep.options.thinkingBudget->maxTokens == 64,
+                       "reasoning.max_tokens should map to thinkingBudget");
+                Expect(prep.ignoredFields.size() >= 8, "Unsupported OpenAI compat fields should be recorded");
+
+                auto offBody = Request();
+                offBody["reasoning"] = Parse(R"({"enabled":false})");
+                const auto offPrep = fixture.Prepare(offBody);
+                Expect(!offPrep.startsInReasoning, "reasoning.enabled=false should disable thinking");
+            }},
+            {"Legacy /v1/completions codec (non-stream, stream, echo, stop, raw text)", [&] {
+                // 1. Non-stream with echo + ignored OpenAI fields
+                Json::Value req(Json::objectValue);
+                req["model"] = fixture.settings.modelId;
+                req["prompt"] = "Hello ";
+                req["max_tokens"] = 16;
+                req["echo"] = true;
+                req["logprobs"] = 2;
+                req["suffix"] = "!";
+                req["n"] = 3;
+                const auto prep = PrepareCompletion(Serialize(req), fixture.tokenizer, fixture.settings);
+                Expect(prep.isTextCompletion && prep.echoPrompt && prep.rawPromptText == "Hello ",
+                       "PrepareCompletion flags mismatch");
+                Expect(!prep.promptIds.empty(), "PrepareCompletion produced empty promptIds");
+                ChatOutput out(ChatIdentity{"cmpl-test-1", fixture.settings.modelId, 1700000000}, prep, fixture.settings.maxOutputBytes);
+                (void)out.PushToken("<think>raw</think>world");
+                auto summary = Summary(prep, 1, wire::EndReason::StopToken);
+                const auto done = out.Finish(summary, false);
+                Expect(!done.failed && done.httpStatus == 200, "Completion Finish failed");
+                const auto json = Parse(done.json);
+                Expect(json["object"].asString() == "text_completion", "object must be text_completion");
+                Expect(json["choices"][0]["text"].asString() == "Hello <think>raw</think>world",
+                       "echo + raw text preservation mismatch: " + json["choices"][0]["text"].asString());
+                Expect(json["choices"][0]["logprobs"].isNull(), "logprobs must be null");
+                Expect(json["choices"][0]["finish_reason"].asString() == "stop", "finish_reason mismatch");
+
+                // 2. Streaming SSE with stop sequence & include_usage
+                Json::Value sreq(Json::objectValue);
+                sreq["model"] = fixture.settings.modelId;
+                sreq["prompt"] = Json::arrayValue;
+                sreq["prompt"].append("Prefix:");
+                sreq["stream"] = true;
+                sreq["stream_options"]["include_usage"] = true;
+                sreq["echo"] = true;
+                sreq["stop"] = "STOP";
+                const auto sprep = PrepareCompletion(Serialize(sreq), fixture.tokenizer, fixture.settings);
+                ChatOutput sout(ChatIdentity{"cmpl-test-2", fixture.settings.modelId, 1700000000}, sprep, fixture.settings.maxOutputBytes);
+                auto frames = sout.Begin();
+                auto f1 = sout.PushToken("abcST");
+                frames.insert(frames.end(), f1.begin(), f1.end());
+                auto f2 = sout.PushToken("OPtail");
+                frames.insert(frames.end(), f2.begin(), f2.end());
+                Expect(sout.StopSequenceMatched(), "Completion stop sequence did not trigger");
+                auto ssum = Summary(sprep, 2, wire::EndReason::Cancelled);
+                ssum.status = wire::RequestStatus::Cancelled;
+                const auto sdone = sout.Finish(ssum, false);
+                Expect(!sdone.failed, "Streaming completion Finish failed");
+                frames.insert(frames.end(), sdone.sseFrames.begin(), sdone.sseFrames.end());
+                Expect(!frames.empty() && frames.back() == "data: [DONE]\n\n", "Missing [DONE] frame");
+                std::string combined;
+                bool sawUsage = false;
+                bool sawFinishStop = false;
+                for (const auto& frame : frames) {
+                    if (frame == "data: [DONE]\n\n") continue;
+                    const auto chunk = Parse(frame.substr(6));
+                    Expect(chunk["object"].asString() == "text_completion", "SSE chunk object must be text_completion");
+                    if (!chunk["choices"].empty()) {
+                        combined += chunk["choices"][0]["text"].asString();
+                        if (chunk["choices"][0]["finish_reason"].isString() &&
+                            chunk["choices"][0]["finish_reason"].asString() == "stop") {
+                            sawFinishStop = true;
+                        }
+                    }
+                    if (!chunk["usage"].isNull()) sawUsage = true;
+                }
+                Expect(combined == "Prefix:abc", "Streamed completion text mismatch: " + combined);
+                Expect(sawFinishStop && sawUsage, "Missing finish_reason=stop or usage chunk in streaming completion");
+
+                // 3. Token ID array prompt
+                Json::Value treq(Json::objectValue);
+                treq["model"] = fixture.settings.modelId;
+                treq["prompt"] = Json::arrayValue;
+                treq["prompt"].append(static_cast<Json::Int>(prep.promptIds[0]));
+                const auto tprep = PrepareCompletion(Serialize(treq), fixture.tokenizer, fixture.settings);
+                Expect(tprep.promptIds.size() == 1 && tprep.promptIds[0] == prep.promptIds[0],
+                       "Token ID prompt array not preserved");
+            }},
+            {"tool_call_id_cache_prompt_and_deferred_role", [&] {
+                // #51: Tool call IDs with slashes/colons & MCP function names with slashes/colons.
+                auto req = Request();
+                Json::Value tool(Json::objectValue);
+                tool["type"] = "function";
+                tool["function"]["name"] = "mcp:fs/read_file";
+                tool["function"]["parameters"]["type"] = "object";
+                req["tools"] = Json::arrayValue;
+                req["tools"].append(tool);
+                Json::Value assistant(Json::objectValue);
+                assistant["role"] = "assistant";
+                assistant["content"] = Json::nullValue;
+                Json::Value call(Json::objectValue);
+                call["id"] = "call_abc/123:xyz";
+                call["type"] = "function";
+                call["function"]["name"] = "mcp:fs/read_file";
+                call["function"]["arguments"] = "{}";
+                assistant["tool_calls"] = Json::arrayValue;
+                assistant["tool_calls"].append(call);
+                req["messages"].append(assistant);
+                Json::Value toolMsg(Json::objectValue);
+                toolMsg["role"] = "tool";
+                toolMsg["tool_call_id"] = "call_abc/123:xyz";
+                toolMsg["content"] = "ok";
+                req["messages"].append(toolMsg);
+                req["cache_prompt"] = false;
+                req["stream"] = true;
+                const auto prep = PrepareChat(Serialize(req), fixture.tokenizer, fixture.settings);
+                Expect(!prep.cachePrompt, "cache_prompt=false was not parsed into PreparedChat");
+                Expect(std::find(prep.ignoredFields.begin(), prep.ignoredFields.end(), "cache_prompt") == prep.ignoredFields.end(),
+                       "cache_prompt should be handled, not recorded as ignored");
+
+                // cache_prompt=false on /v1/completions as well
+                Json::Value creq(Json::objectValue);
+                creq["model"] = fixture.settings.modelId;
+                creq["prompt"] = "hello";
+                creq["cache_prompt"] = false;
+                const auto cprep = PrepareCompletion(Serialize(creq), fixture.tokenizer, fixture.settings);
+                Expect(!cprep.cachePrompt, "cache_prompt=false was not parsed for /v1/completions");
+
+                // Invalid cache_prompt type must fail 400
+                creq["cache_prompt"] = "false";
+                ExpectError([&] { (void)PrepareCompletion(Serialize(creq), fixture.tokenizer, fixture.settings); },
+                            400, "invalid_parameter", "cache_prompt");
+
+                // #52: Begin() must not emit a role-only SSE frame before the first token.
+                ChatOutput out(ChatIdentity{"chatcmpl-defer-1", fixture.settings.modelId, 1700000000}, prep, fixture.settings.maxOutputBytes);
+                const auto beginFrames = out.Begin();
+                Expect(beginFrames.empty(), "Begin() must defer assistant role until first real delta");
+                const auto tokFrames = out.PushToken("Hi");
+                Expect(tokFrames.size() == 1, "First token should emit one merged role+content frame");
+                const auto firstChunk = Parse(tokFrames[0].substr(6));
+                Expect(firstChunk["choices"][0]["delta"]["role"].asString() == "assistant" &&
+                       firstChunk["choices"][0]["delta"]["content"].asString() == "Hi",
+                       "First delta did not merge role and content");
+
+                // #52 empty completion must still emit assistant role before terminal delta.
+                ChatOutput emptyOut(Identity(), prep, fixture.settings.maxOutputBytes);
+                Expect(emptyOut.Begin().empty(), "Begin() must be empty for empty stream");
+                auto sum = Summary(prep, 0, wire::EndReason::StopToken);
+                const auto done = emptyOut.Finish(sum, false);
+                Expect(!done.failed, "Empty stream Finish failed");
+                const auto view = Inspect(done.sseFrames, false, true);
+                Expect(view.roles == 1 && view.finishes == 1 && view.done == 1 && view.content.empty(),
+                       "Empty stream did not emit role frame before terminal delta");
             }}
         };
         size_t failed = 0;

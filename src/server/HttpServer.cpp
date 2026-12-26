@@ -80,10 +80,7 @@ constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
 constexpr uint64_t kSessionReuseMinPercent = 90;
 
 bool IsWebUiPath(std::string_view path) noexcept {
-    return path == "/" || path == "/index.html" || path == "/app.css" ||
-           path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
-           path == "/monitor.js" || path == "/app.js" ||
-           path == "/logo.svg" || path == "/banner.svg" || path == "/favicon.svg" || path == "/favicon.ico";
+    return path == "/favicon.ico" || FindWebUiAsset(path) != nullptr;
 }
 
 int64_t NowUnixMs() noexcept {
@@ -134,7 +131,7 @@ class Service;
 class RequestRun final : public std::enable_shared_from_this<RequestRun> {
 public:
     RequestRun(std::shared_ptr<Service> owner, const trantor::TcpConnectionPtr& connection,
-               Reply reply, std::string body, ChatIdentity identity);
+               Reply reply, std::string body, ChatIdentity identity, bool isTextCompletion = false);
     void Execute() noexcept;
     void ArmDeadline();
     void Cancel(const std::string& reason);
@@ -179,6 +176,7 @@ private:
     Reply reply;
     std::string body;
     ChatIdentity identity;
+    bool isTextCompletion = false;
     std::chrono::milliseconds idleTimeout{0};
     std::atomic<int64_t> deadlineNs{0};
     mutable std::mutex mutex;
@@ -863,7 +861,8 @@ public:
                                            bool forceEvict = false,
                                            const RequestRun* requester = nullptr,
                                            const std::vector<bool>& skipWorkers = {},
-                                           std::optional<WorkerRole> requiredRole = std::nullopt) {
+                                           std::optional<WorkerRole> requiredRole = std::nullopt,
+                                           bool allowReuse = true) {
         // Snapshot worker health outside `mutex` to preserve strict lock ordering.
         const auto snapClients = SnapshotLlmClients();
         std::vector<bool> workerHealthy(snapClients.size(), false);
@@ -915,7 +914,7 @@ public:
             bool strongBestExact = false;
             size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
 
-            if (options.reuseSessions) {
+            if (options.reuseSessions && allowReuse) {
                 for (size_t wi = 0; wi < W; ++wi) {
                     if (requiredRole && workers[wi].role != *requiredRole) continue;
                     if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model)) continue;
@@ -1831,7 +1830,7 @@ public:
         else { minSendBuffer = minSendBuffer == 0 ? actual : std::min(minSendBuffer, actual); maxSendBuffer = std::max(maxSendBuffer, actual); }
     }
 
-    void Handle(const drogon::HttpRequestPtr& request, Reply callback) {
+    void Handle(const drogon::HttpRequestPtr& request, Reply callback, bool isTextCompletion = false) {
         if (stopping.load())
             throw ApiError(503, "worker_unavailable", "The inference service is stopping");
         if (!ready.load())
@@ -1871,12 +1870,13 @@ public:
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
         const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
-        identity.id = "chatcmpl-" + epochTag + "-" + std::to_string(++nextId);
+        identity.id = (isTextCompletion ? std::string("cmpl-") : std::string("chatcmpl-")) +
+                      epochTag + "-" + std::to_string(++nextId);
         identity.model = snap.options.modelId;
         identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         auto run = std::make_shared<RequestRun>(shared_from_this(), connection, std::move(callback),
-                                               std::string(request->body()), std::move(identity));
+                                               std::string(request->body()), std::move(identity), isTextCompletion);
         {
             std::lock_guard<std::mutex> lock(mutex);
             // A completed response can still be draining its TCP connection.
@@ -2970,9 +2970,10 @@ private:
 };
 
 RequestRun::RequestRun(std::shared_ptr<Service> service, const trantor::TcpConnectionPtr& connection,
-                       Reply reply, std::string body, ChatIdentity identity)
+                       Reply reply, std::string body, ChatIdentity identity, bool textCompletion)
     : owner(service), connection(connection), key(connection.get()), loop(connection->getLoop()),
       reply(std::move(reply)), body(std::move(body)), identity(std::move(identity)),
+      isTextCompletion(textCompletion),
       idleTimeout(service->SnapshotRequestTimeout()) {
     TouchActivity();
 }
@@ -3489,6 +3490,9 @@ void RequestRun::Execute() noexcept {
         }
         const auto configSnap = service->SnapshotConfig();
         if (service->diffusionWorker) {
+            if (isTextCompletion) {
+                throw ApiError(400, "unsupported_endpoint", "DiffusionGemma only supports /v1/chat/completions");
+            }
             auto prepared = PrepareDiffusionChat(body, configSnap.chat);
             body.clear(); body.shrink_to_fit();
             streaming = prepared.stream;
@@ -3587,7 +3591,9 @@ void RequestRun::Execute() noexcept {
             if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
             else SendJson(std::move(completion.json), completion.httpStatus);
         } else {
-        auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
+        auto prepared = isTextCompletion
+            ? PrepareCompletion(body, *service->tokenizer, configSnap.chat)
+            : PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
         hasVisionRequest = !prepared.images.empty();
@@ -3678,10 +3684,12 @@ void RequestRun::Execute() noexcept {
         // 1-token final prompt decode on D-worker. Short continuations hitting D-worker prefix
         // cache bypass P-worker completely with zero state migration.
         if (isPdMode && !hasVisionRequest && prepared.promptIds.size() >= 2) {
-            const size_t bestDecodeLcp = service->EstimateBestPrefixLcp(
-                Service::WorkerRole::Decode, prepared.promptIds, {});
-            const size_t bestPrefillLcp = service->EstimateBestPrefixLcp(
-                Service::WorkerRole::Prefill, prepared.promptIds, {});
+            const size_t bestDecodeLcp = prepared.cachePrompt
+                ? service->EstimateBestPrefixLcp(Service::WorkerRole::Decode, prepared.promptIds, {})
+                : 0u;
+            const size_t bestPrefillLcp = prepared.cachePrompt
+                ? service->EstimateBestPrefixLcp(Service::WorkerRole::Prefill, prepared.promptIds, {})
+                : 0u;
             // A short prompt normally prefills locally on the Decode worker. Under
             // concurrent load that local prefill (cold expert staging ~0.5 s) would
             // interrupt active decode streams, so offload it to the Prefill worker
@@ -3738,7 +3746,7 @@ void RequestRun::Execute() noexcept {
                         const auto budget = RemainingBudget();
                         auto pAcq = service->AcquireWorkerSession(
                             pdPrefix, {}, true, pForceEvict, this, skipPrefillWorkers,
-                            Service::WorkerRole::Prefill);
+                            Service::WorkerRole::Prefill, prepared.cachePrompt);
                         if (pAcq.noHealthyWorkers) {
                             lastPdError = "No healthy Prefill workers available";
                             break;
@@ -3827,7 +3835,7 @@ void RequestRun::Execute() noexcept {
                         exportOwnerClient = service->WorkerClientAt(*pWorkerIdx);
                         TouchActivity();
 
-                        if (service->options.reuseSessions) {
+                        if (service->options.reuseSessions && prepared.cachePrompt) {
                             Service::CachedSession pKeep;
                             pKeep.session = std::move(pSession);
                             pKeep.tokens = pdPrefix;
@@ -3978,13 +3986,13 @@ void RequestRun::Execute() noexcept {
                 const auto budget = RemainingBudget();
                 Service::TakeSessionResult acquired;
                 if (!hasVisionRequest) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else if (visionMetaAllCached) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else {
                     acquired = visionProbeIds.empty()
-                        ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter)
-                        : service->AcquireWorkerSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                        ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt)
+                        : service->AcquireWorkerSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 }
                 if (acquired.noHealthyWorkers) {
                     throw ApiError(503, "worker_unavailable", "No healthy LLM workers are available");
@@ -4127,15 +4135,26 @@ void RequestRun::Execute() noexcept {
             }
         }
         const size_t totalPromptTokens = prepared.promptIds.size();
-        keepableSession = service->options.reuseSessions &&
+        keepableSession = service->options.reuseSessions && prepared.cachePrompt &&
             (!hasVisionRequest || requestImageSpans.size() == prepared.images.size());
         if (keepableSession) {
             completedTokens = prepared.promptIds;
             completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
             completedImageSpans = std::move(requestImageSpans);
         }
+        std::string ignoredSummary;
+        if (!prepared.ignoredFields.empty()) {
+            ignoredSummary = " ignored=[";
+            for (size_t i = 0; i < prepared.ignoredFields.size(); ++i) {
+                if (i > 0) ignoredSummary += ",";
+                ignoredSummary += prepared.ignoredFields[i];
+            }
+            ignoredSummary += "]";
+        }
         DefaultServerLog().Info("http",
-            "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
+            "admitted id=" + identity.id + " method=POST path=" +
+            std::string(isTextCompletion ? "/v1/completions" : "/v1/chat/completions") +
+            " model=" + identity.model +
             (service->options.WorkerCount() > 1 && boundWorkerIndex
                 ? (" worker=" + std::to_string(*boundWorkerIndex))
                 : std::string{}) +
@@ -4144,7 +4163,7 @@ void RequestRun::Execute() noexcept {
             " prompt_tokens=" + std::to_string(totalPromptTokens) +
             " cached_tokens=" + std::to_string(cachedPromptTokens) +
             " lcp=" + std::to_string(lcpTokens) +
-            " trunc_restored=" + std::to_string(truncRestored));
+            " trunc_restored=" + std::to_string(truncRestored) + ignoredSummary);
         // P-worker prefix hits (p_cached) remain internal to the P-worker; OpenAI usage
         // cached_tokens continues to report only D-worker prefix cache reuse.
         const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens;
@@ -4468,15 +4487,20 @@ int RunHttpServer(const ServerOptions& options,
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
-        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
+        if (path != "/health" && path != "/healthz" && path != "/v1/models" &&
+            path != "/v1/chat/completions" && path != "/v1/completions" &&
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
         if (!service->options.apiKey.empty()) {
-            const bool isPublicPath = (path == "/health") || allowWebUiAsset;
+            // /health requires the same API key as /v1/* so client connectivity tests
+            // never report a false positive; /healthz remains a minimal unauthenticated
+            // liveness probe exposing no sensitive telemetry.
+            const bool isPublicPath = (path == "/healthz") || allowWebUiAsset;
             if (!isPublicPath) {
                 const std::string authHeader = request->getHeader("authorization");
-                if (!IsAuthorizedBearerHeader(authHeader, service->options.apiKey)) {
+                const std::string xApiKeyHeader = request->getHeader("x-api-key");
+                if (!IsAuthorizedRequest(authHeader, xApiKeyHeader, service->options.apiKey)) {
                     auto response = JsonResponse(
                         ApiError(401, "invalid_api_key", "Invalid or missing API key").ToJson(), 401);
                     response->addHeader("WWW-Authenticate", "Bearer realm=\"AilaServer\"");
@@ -4496,7 +4520,7 @@ int RunHttpServer(const ServerOptions& options,
         if (IsCorsEnabled(service->options.corsOrigin)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
             response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With");
             response->addHeader("Access-Control-Max-Age", "86400");
         }
     });
@@ -4515,6 +4539,16 @@ int RunHttpServer(const ServerOptions& options,
         }
         reply(JsonResponse(JsonText(report), status));
     }, {drogon::Get});
+    app.registerHandler("/healthz", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+        auto report = service->Report();
+        const std::string healthState = report["status"].asString();
+        const int status = (healthState == "ok" || healthState == "degraded") ? 200 : 503;
+        Json::Value out(Json::objectValue);
+        out["status"] = healthState;
+        out["initializing"] = report["initializing"].asBool();
+        out["auth_required"] = !service->options.apiKey.empty();
+        reply(JsonResponse(JsonText(out), status));
+    }, {drogon::Get});
     app.registerHandler("/v1/models", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         if (!service->ready.load()) {
             reply(JsonResponse(ApiError(503, "server_initializing", "Models are still loading; please wait").ToJson(), 503));
@@ -4523,15 +4557,30 @@ int RunHttpServer(const ServerOptions& options,
         reply(JsonResponse(JsonText(service->BuildModelsJson())));
     }, {drogon::Get});
     app.registerHandler("/v1/chat/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
-        try { service->Handle(request, reply); }
+        try { service->Handle(request, reply, false); }
         catch (const ApiError& error) {
             DefaultServerLog().Warn("http",
                 "rejected POST /v1/chat/completions status=" + std::to_string(error.httpStatus) +
-                " code=" + error.code + " msg=" + error.what());
+                " code=" + error.code + (error.param.empty() ? std::string{} : (" param=" + error.param)) +
+                " msg=" + error.what());
             reply(JsonResponse(error.ToJson(), error.httpStatus));
         }
         catch (const std::exception& e) {
             DefaultServerLog().Error("http", std::string("dispatch_failed POST /v1/chat/completions: ") + e.what());
+            reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
+        }
+    }, {drogon::Post});
+    app.registerHandler("/v1/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try { service->Handle(request, reply, true); }
+        catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/completions status=" + std::to_string(error.httpStatus) +
+                " code=" + error.code + (error.param.empty() ? std::string{} : (" param=" + error.param)) +
+                " msg=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        }
+        catch (const std::exception& e) {
+            DefaultServerLog().Error("http", std::string("dispatch_failed POST /v1/completions: ") + e.what());
             reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
         }
     }, {drogon::Post});
@@ -4798,13 +4847,18 @@ int RunHttpServer(const ServerOptions& options,
             auto response = drogon::HttpResponse::newHttpResponse();
             response->setStatusCode(drogon::k200OK);
             response->setContentTypeString(std::string(asset->contentType));
-            response->addHeader("Cache-Control", "no-cache");
+            if (asset->contentType == "font/woff2") {
+                response->addHeader("Cache-Control", "public, max-age=86400, immutable");
+            } else {
+                response->addHeader("Cache-Control", "no-cache");
+            }
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/monitor.js", "/app.js", "/logo.svg", "/banner.svg", "/favicon.svg", "/favicon.ico"}) {
-            app.registerHandler(route, serveWebUi, {drogon::Get});
+        for (const std::string_view route : AllWebUiAssetPaths()) {
+            app.registerHandler(std::string(route), serveWebUi, {drogon::Get});
         }
+        app.registerHandler("/favicon.ico", serveWebUi, {drogon::Get});
         app.registerHandler("/api/telemetry", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
             DefaultServerLog().Verbose("http", "GET /api/telemetry");
             reply(JsonResponse(JsonText(service->TelemetryReport())));
