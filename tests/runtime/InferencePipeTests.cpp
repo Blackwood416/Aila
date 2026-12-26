@@ -1,8 +1,15 @@
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
 #include <TlHelp32.h>
+#else
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#endif
 
 #include "runtime/InferenceClient.hpp"
 
@@ -73,6 +80,7 @@ void ExpectUnavailable(Function function) {
     throw std::runtime_error("Old or released inference handle was still usable");
 }
 
+#ifdef _WIN32
 std::optional<std::wstring> EnvironmentValue(const wchar_t* name) {
     SetLastError(ERROR_SUCCESS);
     const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
@@ -87,7 +95,11 @@ std::optional<std::wstring> EnvironmentValue(const wchar_t* name) {
     return std::wstring(buffer.data(), copied);
 }
 
-DWORD ProcessHandleCount() {
+std::optional<std::wstring> PathEnvironmentValue() {
+    return EnvironmentValue(L"PATH");
+}
+
+uint64_t ProcessHandleCount() {
     DWORD count = 0;
     Expect(GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE, "GetProcessHandleCount failed");
     return count;
@@ -121,13 +133,44 @@ void ExpectNoGpuRuntime() {
     } while (Module32NextW(snapshot.Get(), &module));
     Expect(GetLastError() == ERROR_NO_MORE_FILES, "Host module enumeration failed");
 }
+#else
+std::optional<std::string> PathEnvironmentValue() {
+    const char* value = std::getenv("PATH");
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+}
+
+uint64_t ProcessHandleCount() {
+    std::error_code ec;
+    fs::directory_iterator it("/proc/self/fd", ec);
+    Expect(!ec, "Could not inspect /proc/self/fd");
+    return static_cast<uint64_t>(std::distance(it, fs::directory_iterator{}));
+}
+
+void ExpectNoGpuRuntime() {
+    std::ifstream maps("/proc/self/maps");
+    Expect(maps.is_open(), "Could not read /proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        const auto slash = line.rfind('/');
+        if (slash == std::string::npos) continue;
+        std::string name = line.substr(slash + 1);
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        Expect(name.find("sycl") == std::string::npos && name.find("dnnl") == std::string::npos &&
+                   name.find("onednn") == std::string::npos,
+               "Ordinary C++ inference host loaded a SYCL/oneDNN module");
+    }
+}
+#endif
 
 struct HostIsolation {
     fs::path directory = fs::current_path();
-    std::optional<std::wstring> path = EnvironmentValue(L"PATH");
+    decltype(PathEnvironmentValue()) path = PathEnvironmentValue();
     void Check() const {
         Expect(fs::current_path() == directory, "Starting/stopping an inference Worker changed host cwd");
-        Expect(EnvironmentValue(L"PATH") == path, "Starting/stopping an inference Worker changed host PATH");
+        Expect(PathEnvironmentValue() == path, "Starting/stopping an inference Worker changed host PATH");
         ExpectNoGpuRuntime();
     }
 };
@@ -641,7 +684,7 @@ void TestRepeatedLifecycleAndHandleStability() {
     // Earlier cases warm ordinary C++/Win32 lazy initialization before this
     // baseline. A small fixed allowance covers thread teardown observations;
     // it cannot hide a per-connection pipe/process handle leak over five runs.
-    const DWORD baseline = ProcessHandleCount();
+    const auto baseline = ProcessHandleCount();
     for (unsigned cycle = 0; cycle < 5; ++cycle) {
         {
             Run run(ClientOptions(), cycle % 3 == 0 ? "qwen3_nf4" : cycle % 3 == 1 ? "qwen35_nf4" : "qwen35_bf16");
