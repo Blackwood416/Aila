@@ -264,9 +264,9 @@ Options:
   --speaker <name>         CustomVoice speaker name (vivian, ryan, serena, ...)
   --language <lang>        Language code: chinese, english, japanese, korean (default: auto)
   --ref-cache-dir <dir>    Reference embedding cache directory (default: alongside audio)
-  --align-text <text>      ForceAligner: transcript text to align
-  --align-audio <path>     ForceAligner: audio file path for alignment
-  --align-lang <lang>      ForceAligner: language (default: Chinese)
+  --align-text <text>      ForcedAligner: transcript text to align
+  --align-audio <path>     ForcedAligner: audio file path for alignment
+  --align-lang <lang>      ForcedAligner: language (default: Chinese)
   --q35-prefill-step <N>   Qwen3.5 prefill checkpoint step (default: 64)
   --prefill-chunk <N>      Prefill chunk size (default: 8192 for Qwen4Exp, 512 for Qwen3.5)
   --kv-type <type>         KV cache type: auto (default), bf16, or int8
@@ -921,7 +921,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
             return true;
         }
         if (engine->model_spec().family != ModelFamily::Qwen3ForceAligner) {
-            std::cout << "[Align] Current model is not a ForceAligner model!" << std::endl;
+            std::cout << "[Align] Current model is not a ForcedAligner model!" << std::endl;
             return true;
         }
 

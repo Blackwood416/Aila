@@ -61,7 +61,7 @@
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, BF16 | ❌ | ❌ |
 | [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ | ❌ |
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
-| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
+| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder (Base / CustomVoice / VoiceDesign) | BF16 | ❌ | ✅ TTS |
 | [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | End-to-End NMS-Free Detection (640×640) | FP16 | ✅ Detection | ❌ |
 | **DFlash 2 Drafter (Qwen4-35B-A3B)** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5-Layer Causal Parallel Drafter (`B=8`, `sw=2048`) | Online NF4 (default), BF16 | ❌ | ❌ |
@@ -268,19 +268,38 @@ pwsh -NoProfile -File tools/package-release.ps1
 
 ## 🤝 Contributors
 
-Thanks to everyone whose pull requests have been merged into **Aila**:
+Thanks to everyone who has contributed to **Aila**!
 
-| Contributor | Merged PRs | Key Contributions |
+<p>
+  <a href="https://github.com/Blackwood416" title="@Blackwood416"><img src="https://github.com/Blackwood416.png?size=88" width="44" height="44" alt="Blackwood416" /></a>
+  <a href="https://github.com/duncanmcqueen" title="@duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=88" width="44" height="44" alt="duncanmcqueen" /></a>
+  <a href="https://github.com/XiaoCXXX" title="@XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=88" width="44" height="44" alt="XiaoCXXX" /></a>
+  <a href="https://github.com/savvadesogle" title="@savvadesogle"><img src="https://github.com/savvadesogle.png?size=88" width="44" height="44" alt="savvadesogle" /></a>
+  <a href="https://github.com/1830488003" title="@1830488003"><img src="https://github.com/1830488003.png?size=88" width="44" height="44" alt="1830488003" /></a>
+  <a href="https://github.com/domm671" title="@domm671"><img src="https://github.com/domm671.png?size=88" width="44" height="44" alt="domm671" /></a>
+  <a href="https://github.com/yeweimei" title="@yeweimei"><img src="https://github.com/yeweimei.png?size=88" width="44" height="44" alt="yeweimei" /></a>
+  <a href="https://github.com/qqjoyko" title="@qqjoyko"><img src="https://github.com/qqjoyko.png?size=88" width="44" height="44" alt="qqjoyko" /></a>
+  <a href="https://github.com/aslater3" title="@aslater3"><img src="https://github.com/aslater3.png?size=88" width="44" height="44" alt="aslater3" /></a>
+  <a href="https://github.com/rtlinux" title="@rtlinux"><img src="https://github.com/rtlinux.png?size=88" width="44" height="44" alt="rtlinux" /></a>
+</p>
+
+<details>
+<summary>View all 10 contributors &amp; merged PR highlights</summary>
+
+| Contributor | PRs | Key Contributions |
 | :--- | :---: | :--- |
-| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, Unified Console WebUI, Obsidian TUI, release engineering) |
-| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **7** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24), [#40](https://github.com/Blackwood416/Aila/pull/40)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock & scheduler decode-window batching fixes, cross-turn `tool_call_id` reuse & Q4E diagnostics |
-| <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **7** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22), [#35](https://github.com/Blackwood416/Aila/pull/35), [#36](https://github.com/Blackwood416/Aila/pull/36)) | Windows build/server tooling (`dependencies.ps1`, `vswhere`, 32-bit CMake `ze_loader.dll`, `--prefill-chunk-size`), `--process-priority` with Win32 worker inheritance, and Win11/prefix-cache ops docs |
-| <a href="https://github.com/savvadesogle"><img src="https://github.com/savvadesogle.png?size=48" width="36" valign="middle" alt="savvadesogle" /></a> **[@savvadesogle](https://github.com/savvadesogle)** | **2** ([#33](https://github.com/Blackwood416/Aila/pull/33), [#34](https://github.com/Blackwood416/Aila/pull/34)) | Extended context ceiling up to `1048576` tokens across server/IPC/CLI and per-role `ONEAPI_DEVICE_SELECTOR` for LLM & media workers |
-| <a href="https://github.com/1830488003"><img src="https://github.com/1830488003.png?size=48" width="36" valign="middle" alt="1830488003" /></a> **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | Opt-in `Qwen4Exp` L0 & MTP text decode replay after vision prompts (`AILA_Q4E_VISION_TEXT_REPLAY`, Aurex RoPE delta) and single-stream two-chat prefix retention (`AILA_Q4E_TWO_CHAT_CACHE`) |
-| <a href="https://github.com/domm671"><img src="https://github.com/domm671.png?size=48" width="36" valign="middle" alt="domm671" /></a> **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30), [Aurex#3](https://github.com/Blackwood416/Aurex/pull/3)) | Fixed `AilaServer` build failure caused by amalgamated `simdjson` zero-header dependency checking; dual-token NF4 MoE weight reuse & L1/L2 tile caching (`RoutedMoeMode`) in Aurex |
-| <a href="https://github.com/yeweimei"><img src="https://github.com/yeweimei.png?size=48" width="36" valign="middle" alt="yeweimei" /></a> **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | Cross-platform `stb_image` image decoding on non-Windows platforms |
-| <a href="https://github.com/qqjoyko"><img src="https://github.com/qqjoyko.png?size=48" width="36" valign="middle" alt="qqjoyko" /></a> **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux hybrid P/E-core physical topology & `pthread_setaffinity_np` pinning (`CpuTilePool`) and Level Zero Sysman live VRAM budget guard (`zesMemoryGetState`) |
-| <a href="https://github.com/aslater3"><img src="https://github.com/aslater3.png?size=48" width="36" valign="middle" alt="aslater3" /></a> **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Filtered Linux DRM character devices (major 226) via `fstatat` before reading `/proc/<pid>/fdinfo` in GPU telemetry, avoiding large `fanotify` reads and `kswapd` wakeups |
+| **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, Unified Console WebUI, Obsidian TUI, release engineering) |
+| **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **7** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24), [#40](https://github.com/Blackwood416/Aila/pull/40)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock & scheduler decode-window batching fixes, cross-turn `tool_call_id` reuse & Q4E diagnostics |
+| **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **7** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22), [#35](https://github.com/Blackwood416/Aila/pull/35), [#36](https://github.com/Blackwood416/Aila/pull/36)) | Windows build/server tooling (`dependencies.ps1`, `vswhere`, 32-bit CMake `ze_loader.dll`, `--prefill-chunk-size`), `--process-priority` with Win32 worker inheritance, and Win11/prefix-cache ops docs |
+| **[@savvadesogle](https://github.com/savvadesogle)** | **2** ([#33](https://github.com/Blackwood416/Aila/pull/33), [#34](https://github.com/Blackwood416/Aila/pull/34)) | Extended context ceiling up to `1048576` tokens across server/IPC/CLI and per-role `ONEAPI_DEVICE_SELECTOR` for LLM & media workers |
+| **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | Opt-in `Qwen4Exp` L0 & MTP text decode replay after vision prompts (`AILA_Q4E_VISION_TEXT_REPLAY`, Aurex RoPE delta) and single-stream two-chat prefix retention (`AILA_Q4E_TWO_CHAT_CACHE`) |
+| **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30), [Aurex#3](https://github.com/Blackwood416/Aurex/pull/3)) | Fixed `AilaServer` build failure caused by amalgamated `simdjson` zero-header dependency checking; dual-token NF4 MoE weight reuse & L1/L2 tile caching (`RoutedMoeMode`) in Aurex |
+| **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | Cross-platform `stb_image` image decoding on non-Windows platforms |
+| **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux hybrid P/E-core physical topology & `pthread_setaffinity_np` pinning (`CpuTilePool`) and Level Zero Sysman live VRAM budget guard (`zesMemoryGetState`) |
+| **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Filtered Linux DRM character devices (major 226) via `fstatat` before reading `/proc/<pid>/fdinfo` in GPU telemetry, avoiding large `fanotify` reads and `kswapd` wakeups |
+| **[@rtlinux](https://github.com/rtlinux)** | **1** ([#54](https://github.com/Blackwood416/Aila/pull/54), `d8867b4`) | Relaxed `tool_call_id` validation (`/` and `:`), `cache_prompt` prefix-cache control, deferred SSE assistant role delta fixing `llama-benchy` PP metrics ([#51](https://github.com/Blackwood416/Aila/issues/51), [#52](https://github.com/Blackwood416/Aila/issues/52)), and long-session MTP diagnostics |
+
+</details>
 
 ---
 
@@ -291,6 +310,7 @@ Thanks to everyone whose pull requests have been merged into **Aila**:
 - **[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)** — NF4 quantization format & LUT reference
 - **[Drogon](https://github.com/drogonframework/drogon)** & **[simdjson](https://github.com/simdjson/simdjson)** — High-concurrency HTTP/SSE serving & fast JSON parsing
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — Native C++ Jinja chat template engine
+- **[KaTeX](https://katex.org/)** (MIT) — Offline LaTeX math rendering in WebUI
 - **[libsoxr](https://sourceforge.net/projects/soxr/)** (LGPL v2.1) & **[dr_libs](https://github.com/mackron/dr_libs)** — Audio resampling & decoding
 
 See [LICENSE](LICENSE) for details (`third_party/soxr` retains [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)).

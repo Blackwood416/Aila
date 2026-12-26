@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
     // ForceAligner mode
     if (!opts.align_audio.empty()) {
         if (engine.model_spec().family != ModelFamily::Qwen3ForceAligner) {
-            AILA_LOG_ERROR("The loaded model does not support forced alignment! Please load a Qwen3-ForceAligner model.");
+            AILA_LOG_ERROR("The loaded model does not support forced alignment! Please load a Qwen3-ForcedAligner model.");
             return 2;
         }
         if (opts.align_text.empty()) {

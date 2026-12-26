@@ -61,7 +61,7 @@
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense（GQA） | BNB NF4, BF16 | ❌ | ❌ |
 | [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | 块扩散（Gemma 4 + MoE） | BNB NF4 | ✅ | ❌ |
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
-| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
+| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder（Base / CustomVoice / VoiceDesign） | BF16 | ❌ | ✅ TTS |
 | [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | 端到端 NMS-Free 目标检测（640×640） | FP16 | ✅ 检测 | ❌ |
 | **DFlash 2 草稿模型（Qwen4-35B-A3B）** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 层因果块并行草稿器（`B=8`，`sw=2048`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
@@ -266,21 +266,40 @@ pwsh -NoProfile -File tools/package-release.ps1
 
 ---
 
-## 🤝 贡献者看板
+## 🤝 贡献者
 
-感谢所有向 **Aila** 提交并成功合并 PR 的贡献者：
+感谢所有为 **Aila** 做出贡献的开发者！
 
-| 贡献者 | 已合并 PR | 主要贡献 |
+<p>
+  <a href="https://github.com/Blackwood416" title="@Blackwood416"><img src="https://github.com/Blackwood416.png?size=88" width="44" height="44" alt="Blackwood416" /></a>
+  <a href="https://github.com/duncanmcqueen" title="@duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=88" width="44" height="44" alt="duncanmcqueen" /></a>
+  <a href="https://github.com/XiaoCXXX" title="@XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=88" width="44" height="44" alt="XiaoCXXX" /></a>
+  <a href="https://github.com/savvadesogle" title="@savvadesogle"><img src="https://github.com/savvadesogle.png?size=88" width="44" height="44" alt="savvadesogle" /></a>
+  <a href="https://github.com/1830488003" title="@1830488003"><img src="https://github.com/1830488003.png?size=88" width="44" height="44" alt="1830488003" /></a>
+  <a href="https://github.com/domm671" title="@domm671"><img src="https://github.com/domm671.png?size=88" width="44" height="44" alt="domm671" /></a>
+  <a href="https://github.com/yeweimei" title="@yeweimei"><img src="https://github.com/yeweimei.png?size=88" width="44" height="44" alt="yeweimei" /></a>
+  <a href="https://github.com/qqjoyko" title="@qqjoyko"><img src="https://github.com/qqjoyko.png?size=88" width="44" height="44" alt="qqjoyko" /></a>
+  <a href="https://github.com/aslater3" title="@aslater3"><img src="https://github.com/aslater3.png?size=88" width="44" height="44" alt="aslater3" /></a>
+  <a href="https://github.com/rtlinux" title="@rtlinux"><img src="https://github.com/rtlinux.png?size=88" width="44" height="44" alt="rtlinux" /></a>
+</p>
+
+<details>
+<summary>查看全部 10 位贡献者与主要贡献明细</summary>
+
+| 贡献者 | PR | 主要贡献 |
 | :--- | :---: | :--- |
-| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | 维护者 ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | 项目发起人与核心维护者（SYCL/Aurex 推理后端、DFlash 2、`AilaServer`、Unified Console WebUI、Obsidian TUI、发行构建体系） |
-| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **7** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24), [#40](https://github.com/Blackwood416/Aila/pull/40)) | Linux Intel Arc 移植（`Qwen4Exp`、原生 Linux `AilaServer` 与 `AilaWorker`）、批量 PLE 预取（`process_madvise`）、服务端死锁与调度器窗口合批修复、跨轮 `tool_call_id` 复用与 Q4E 诊断 |
-| <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **7** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22), [#35](https://github.com/Blackwood416/Aila/pull/35), [#36](https://github.com/Blackwood416/Aila/pull/36)) | Windows 构建与服务端工具链修复（`dependencies.ps1`、`vswhere`、32 位 CMake `ze_loader.dll`、`--prefill-chunk-size`）、`--process-priority` 及子 Worker 优先级继承、Win11/前缀缓存运维文档 |
-| <a href="https://github.com/savvadesogle"><img src="https://github.com/savvadesogle.png?size=48" width="36" valign="middle" alt="savvadesogle" /></a> **[@savvadesogle](https://github.com/savvadesogle)** | **2** ([#33](https://github.com/Blackwood416/Aila/pull/33), [#34](https://github.com/Blackwood416/Aila/pull/34)) | 扩展 server/IPC/CLI 上下文上限至 `1048576`，以及按角色为 LLM 与多模态 Worker 分别配置 `ONEAPI_DEVICE_SELECTOR` |
-| <a href="https://github.com/1830488003"><img src="https://github.com/1830488003.png?size=48" width="36" valign="middle" alt="1830488003" /></a> **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | 视觉会话后 `Qwen4Exp` 可选 L0 与 MTP 文本续写重放（`AILA_Q4E_VISION_TEXT_REPLAY`、Aurex RoPE 偏移支持）及单流双会话前缀缓存保留（`AILA_Q4E_TWO_CHAT_CACHE`） |
-| <a href="https://github.com/domm671"><img src="https://github.com/domm671.png?size=48" width="36" valign="middle" alt="domm671" /></a> **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30), [Aurex#3](https://github.com/Blackwood416/Aurex/pull/3)) | 修复 `simdjson` 单头文件合并源码导致的 `AilaServer` 头文件依赖校验构建失败；Aurex 双 Token NF4 MoE 权重复用与 L1/L2 tile 缓存优化（`RoutedMoeMode`） |
-| <a href="https://github.com/yeweimei"><img src="https://github.com/yeweimei.png?size=48" width="36" valign="middle" alt="yeweimei" /></a> **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | 非 Windows 平台基于 `stb_image` 的图像解码支持 |
-| <a href="https://github.com/qqjoyko"><img src="https://github.com/qqjoyko.png?size=48" width="36" valign="middle" alt="qqjoyko" /></a> **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux 混合 P/E 核物理拓扑发现与 `pthread_setaffinity_np` 线程绑核（`CpuTilePool`），以及基于 Level Zero Sysman（`zesMemoryGetState`）的实时显存预算保护 |
-| <a href="https://github.com/aslater3"><img src="https://github.com/aslater3.png?size=48" width="36" valign="middle" alt="aslater3" /></a> **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Linux GPU 遥测在读取 `/proc/<pid>/fdinfo` 前通过 `fstatat` 预过滤 DRM 字符设备（主设备号 226），避免扫描超大 `fanotify` 描述符导致的 CPU 开销与 `kswapd` 唤醒 |
+| **[@Blackwood416](https://github.com/Blackwood416)** | 维护者 ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | 项目发起人与核心维护者（SYCL/Aurex 推理后端、DFlash 2、`AilaServer`、Unified Console WebUI、Obsidian TUI、发行构建体系） |
+| **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **7** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24), [#40](https://github.com/Blackwood416/Aila/pull/40)) | Linux Intel Arc 移植（`Qwen4Exp`、原生 Linux `AilaServer` 与 `AilaWorker`）、批量 PLE 预取（`process_madvise`）、服务端死锁与调度器窗口合批修复、跨轮 `tool_call_id` 复用与 Q4E 诊断 |
+| **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **7** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22), [#35](https://github.com/Blackwood416/Aila/pull/35), [#36](https://github.com/Blackwood416/Aila/pull/36)) | Windows 构建与服务端工具链修复（`dependencies.ps1`、`vswhere`、32 位 CMake `ze_loader.dll`、`--prefill-chunk-size`）、`--process-priority` 及子 Worker 优先级继承、Win11/前缀缓存运维文档 |
+| **[@savvadesogle](https://github.com/savvadesogle)** | **2** ([#33](https://github.com/Blackwood416/Aila/pull/33), [#34](https://github.com/Blackwood416/Aila/pull/34)) | 扩展 server/IPC/CLI 上下文上限至 `1048576`，以及按角色为 LLM 与多模态 Worker 分别配置 `ONEAPI_DEVICE_SELECTOR` |
+| **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | 视觉会话后 `Qwen4Exp` 可选 L0 与 MTP 文本续写重放（`AILA_Q4E_VISION_TEXT_REPLAY`、Aurex RoPE 偏移支持）及单流双会话前缀缓存保留（`AILA_Q4E_TWO_CHAT_CACHE`） |
+| **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30), [Aurex#3](https://github.com/Blackwood416/Aurex/pull/3)) | 修复 `simdjson` 单头文件合并源码导致的 `AilaServer` 头文件依赖校验构建失败；Aurex 双 Token NF4 MoE 权重复用与 L1/L2 tile 缓存优化（`RoutedMoeMode`） |
+| **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | 非 Windows 平台基于 `stb_image` 的图像解码支持 |
+| **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux 混合 P/E 核物理拓扑发现与 `pthread_setaffinity_np` 线程绑核（`CpuTilePool`），以及基于 Level Zero Sysman（`zesMemoryGetState`）的实时显存预算保护 |
+| **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Linux GPU 遥测在读取 `/proc/<pid>/fdinfo` 前通过 `fstatat` 预过滤 DRM 字符设备（主设备号 226），避免扫描超大 `fanotify` 描述符导致的 CPU 开销与 `kswapd` 唤醒 |
+| **[@rtlinux](https://github.com/rtlinux)** | **1** ([#54](https://github.com/Blackwood416/Aila/pull/54), `d8867b4`) | 放宽 `tool_call_id` 校验（支持 `/` 与 `:`）、`cache_prompt` 前缀缓存控制、延迟 SSE 首帧 assistant role 修复 `llama-benchy` 指标（[#51](https://github.com/Blackwood416/Aila/issues/51)、[#52](https://github.com/Blackwood416/Aila/issues/52)）及长会话 MTP 诊断 |
+
+</details>
 
 ---
 
@@ -291,6 +310,7 @@ pwsh -NoProfile -File tools/package-release.ps1
 - **[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)** — NF4 量化格式与反量化参考
 - **[Drogon](https://github.com/drogonframework/drogon)** 与 **[simdjson](https://github.com/simdjson/simdjson)** — 高并发 HTTP/SSE 服务与高速 JSON 解析
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — 原生 C++ Jinja 聊天模板引擎
+- **[KaTeX](https://katex.org/)**（MIT）— WebUI 离线 LaTeX 数学公式渲染
 - **[libsoxr](https://sourceforge.net/projects/soxr/)**（LGPL v2.1）与 **[dr_libs](https://github.com/mackron/dr_libs)** — 音频重采样与解码
 
 详见 [LICENSE](LICENSE)（`third_party/soxr` 遵循 [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)）。
