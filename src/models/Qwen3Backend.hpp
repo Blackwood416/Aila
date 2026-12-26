@@ -7,6 +7,8 @@
 #include "../core/Tensor.hpp"
 #include "../memory/KVCache.hpp"
 #include "engine/Types.hpp"
+#include <aurex/graph.hpp>
+#include <aurex/memory.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -52,12 +54,19 @@ public:
         int CurrentLength() const { return cache_.current_length(); }
         int Capacity() const { return cache_.max_length(); }
         std::size_t CacheBytes() const { return cacheBytes_; }
+        bool GraphNeedsSyclSync() const noexcept { return graphNeedsSyclSync_; }
 
     private:
         friend class Qwen3Backend;
         Session(Context& ctx, const Qwen3Config& config, int capacity,
                 bool quantizedKv, std::shared_ptr<const SessionOwner> owner);
         void InvalidateDecodeGraph();
+
+        struct alignas(64) DecodeGraphHostBlock {
+            aurex::GraphControl ctrl{};
+            alignas(64) int32_t argmax_out = 0;
+            alignas(64) int32_t token_id = 0;
+        };
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -68,7 +77,13 @@ public:
         std::shared_ptr<aurex::Context> graphAurexCtx_;
         std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> decodeGraphWorkspace_;
         std::unique_ptr<aurex::ExecutableGraph> decodeGraph_;
+#if defined(AILA_HAS_LEVEL_ZERO)
+        ze_command_list_handle_t graphCtrlCmdList_ = nullptr;
+#endif
         int32_t* graphTokenIdDev_ = nullptr;
+        DecodeGraphHostBlock* graphHostBlock_ = nullptr;
+        bool graphHasArgmax_ = false;
+        bool graphNeedsSyclSync_ = true;
     };
 
     ~Qwen3Backend() override;
@@ -78,6 +93,8 @@ public:
     bool apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
                     std::string* error_message = nullptr) override;
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len,
+                    const ForwardOptions& options) override;
     void reset() override;
     bool truncate_kv_cache(int new_len) override;
     int get_current_context_len() const override {
@@ -92,7 +109,11 @@ public:
     // The returned logits belong to the execution slot and must be consumed
     // before the next forward call (including calls through the legacy API).
     Tensor& Forward(Context& ctx, Session& session,
-                    const int* tokenIdsDevice, int count);
+                    const int* tokenIdsDevice, int count,
+                    const int* hostTokenIds = nullptr);
+    Tensor& Forward(Context& ctx, Session& session,
+                    const int* tokenIdsDevice, int count,
+                    const ForwardOptions& options);
     // One token for each distinct Session, in the supplied row order. B=1
     // retains Forward's original decode path; B=2..4 shares each layer's
     // projections while positional/KV attention stays per Session. The
@@ -181,4 +202,5 @@ private:
 
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;
+    bool syclQueueDirtyForGraph_ = true;
 };

@@ -1358,6 +1358,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             bool stop_decode = false;
             int available_tokens = 1;
             std::vector<int> host_tokens(static_cast<size_t>(max_new_tokens));
+            std::vector<uint8_t> host_token_ready(static_cast<size_t>(max_new_tokens), 0);
             int* generated_tokens_device = static_cast<int*>(
                 ctx_->alloc_device(static_cast<size_t>(max_new_tokens + 1) * sizeof(int)));
             if (tuned_cfg.do_sample) {
@@ -1365,7 +1366,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                tuned_cfg, ops::next_sampling_uniform(),
                                                generated_tokens_device);
             } else {
-                ops::argmax(*ctx_, logits, config_.vocab_size, generated_tokens_device);
+                int precomputed_id = 0;
+                if (ctx_->consume_precomputed_argmax(logits.data(), config_.vocab_size, &precomputed_id)) {
+                    host_tokens[0] = precomputed_id;
+                    host_token_ready[0] = 1;
+                    ctx_->set_cached_device_token(generated_tokens_device, precomputed_id);
+                } else {
+                    ops::argmax(*ctx_, logits, config_.vocab_size, generated_tokens_device);
+                }
             }
 
             while (generated_count < max_new_tokens && !stop_decode) {
@@ -1375,7 +1383,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 while (available_tokens < chunk_end) {
                     int current_index = available_tokens - 1;
                     ForwardOptions step_options = forward_options;
-                    if (current_index < chunk_begin) {
+                    if (host_token_ready[static_cast<size_t>(current_index)] ||
+                        current_index < chunk_begin) {
                         step_options.host_token_ids = &host_tokens[static_cast<size_t>(current_index)];
                     }
                     Tensor& logits_next = backend_->forward(*ctx_, generated_tokens_device + current_index, 1, step_options);
@@ -1384,17 +1393,44 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                        tuned_cfg, ops::next_sampling_uniform(),
                                                        generated_tokens_device + available_tokens);
                     } else {
-                        ops::argmax(*ctx_, logits_next, config_.vocab_size,
-                                    generated_tokens_device + available_tokens);
+                        int precomputed_id = 0;
+                        if (ctx_->consume_precomputed_argmax(logits_next.data(), config_.vocab_size, &precomputed_id)) {
+                            host_tokens[static_cast<size_t>(available_tokens)] = precomputed_id;
+                            host_token_ready[static_cast<size_t>(available_tokens)] = 1;
+                            ctx_->set_cached_device_token(generated_tokens_device + available_tokens, precomputed_id);
+                        } else {
+                            ops::argmax(*ctx_, logits_next, config_.vocab_size,
+                                        generated_tokens_device + available_tokens);
+                        }
                     }
                     ++available_tokens;
                 }
 
-                int copied = chunk_end - chunk_begin;
-                auto copy_evt = ctx_->memcpy_d2h_async(host_tokens.data() + chunk_begin,
-                                                       generated_tokens_device + chunk_begin,
-                                                       static_cast<size_t>(copied) * sizeof(int));
-                copy_evt.wait();
+                bool has_pending_copy = false;
+                sycl::event last_copy_evt;
+                int idx = chunk_begin;
+                while (idx < chunk_end) {
+                    if (host_token_ready[static_cast<size_t>(idx)]) {
+                        ++idx;
+                        continue;
+                    }
+                    int run_begin = idx;
+                    while (idx < chunk_end && !host_token_ready[static_cast<size_t>(idx)]) {
+                        ++idx;
+                    }
+                    int run_len = idx - run_begin;
+                    last_copy_evt = ctx_->memcpy_d2h_async(
+                        host_tokens.data() + run_begin,
+                        generated_tokens_device + run_begin,
+                        static_cast<size_t>(run_len) * sizeof(int));
+                    has_pending_copy = true;
+                    for (int k = run_begin; k < idx; ++k) {
+                        host_token_ready[static_cast<size_t>(k)] = 1;
+                    }
+                }
+                if (has_pending_copy) {
+                    last_copy_evt.wait();
+                }
 
                 for (int i = chunk_begin; i < chunk_end; ++i) {
                     int current_token = host_tokens[i];

@@ -3,10 +3,14 @@
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
+#if defined(AILA_HAS_LEVEL_ZERO)
+#include <level_zero/ze_api.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <new>
 #include <stdexcept>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -100,13 +104,25 @@ Qwen3Backend::Session::~Session() {
 }
 
 void Qwen3Backend::Session::InvalidateDecodeGraph() {
+    if (graphAurexCtx_) {
+        try { graphAurexCtx_->sync_all(); } catch (...) {}
+    }
     if (decodeGraph_ && context_) {
         try { context_->synchronize(); } catch (...) {}
     }
+#if defined(AILA_HAS_LEVEL_ZERO)
+    if (graphCtrlCmdList_) {
+        (void)zeCommandListDestroy(graphCtrlCmdList_);
+        graphCtrlCmdList_ = nullptr;
+    }
+#endif
     decodeGraph_.reset();
     decodeGraphWorkspace_.reset();
     graphAurexCtx_.reset();
     graphTokenIdDev_ = nullptr;
+    graphHostBlock_ = nullptr;
+    graphHasArgmax_ = false;
+    graphNeedsSyclSync_ = true;
 }
 
 Qwen3Backend::~Qwen3Backend() {
@@ -728,10 +744,13 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
             static_cast<size_t>(8) *
                 (static_cast<size_t>(2 * ff_dim_ + fused_qkv_dim_ + hidden_size_) * sizeof(bf16) + 256) +
                 4096);
+        const size_t host_bytes = (sizeof(Session::DecodeGraphHostBlock) + 63u) & ~size_t(63u);
         auto ws = aila::aurex_bridge::DecodeGraphWorkspace::Acquire(
-            ctx, buf_.decode_graph_workspace, aurex_ctx, est_bytes);
+            ctx, buf_.decode_graph_workspace, aurex_ctx, est_bytes, host_bytes);
         auto* arena = ws->arena.get();
         auto* token_id_dev = static_cast<int32_t*>(arena->allocate(sizeof(int32_t), 64));
+        auto* host_block = ws->host_block->as<Session::DecodeGraphHostBlock>();
+        new (host_block) Session::DecodeGraphHostBlock{};
 
         aurex::GraphBuilder gb(*aurex_ctx, *arena);
         const int H = hidden_size_;
@@ -830,17 +849,68 @@ bool Qwen3Backend::EnsureDecodeGraph(Context& ctx, Session& session) {
         auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
             buf_.logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
         gb.gemv_bf16(tLmW, tNormed, tLogits);
+        gb.argmax_bf16(tLogits, {}, &host_block->argmax_out);
+        const bool has_argmax = true;
 
         auto exec = gb.compile(/*enable_fusion=*/true, /*enable_tier3_jit=*/false);
+
+#if defined(AILA_HAS_LEVEL_ZERO)
+        ze_command_list_handle_t ctrl_cl = nullptr;
+        struct CtrlClGuard {
+            ze_command_list_handle_t& cl;
+            bool active = true;
+            ~CtrlClGuard() {
+                if (active && cl) {
+                    (void)zeCommandListDestroy(cl);
+                    cl = nullptr;
+                }
+            }
+        } ctrl_cl_guard{ctrl_cl, true};
+
+        if (exec.device_control_ptr() != nullptr) {
+            ze_command_list_desc_t cl_desc{
+                ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, aurex_ctx->compute_ordinal(), 0};
+            if (zeCommandListCreate(aurex_ctx->ze_context(), aurex_ctx->ze_device(),
+                                    &cl_desc, &ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: zeCommandListCreate(ctrl) failed");
+            }
+            if (zeCommandListAppendMemoryCopy(ctrl_cl, exec.device_control_ptr(), &host_block->ctrl,
+                                              sizeof(aurex::GraphControl), nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: ctrl H2D append failed");
+            }
+            if (token_id_dev != nullptr) {
+                if (zeCommandListAppendMemoryCopy(ctrl_cl, token_id_dev, &host_block->token_id,
+                                                  sizeof(int32_t), nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("EnsureDecodeGraph: token_id H2D append failed");
+                }
+            }
+            if (zeCommandListAppendBarrier(ctrl_cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: ctrl barrier append failed");
+            }
+            if (zeCommandListClose(ctrl_cl) != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("EnsureDecodeGraph: zeCommandListClose(ctrl) failed");
+            }
+        }
+#endif
+
         const auto& st = exec.stats();
-        AILA_LOG_INFO("[Qwen3] Compiled Aurex decode graph (%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
-                      is_nf4_ ? "nf4" : "bf16", st.recorded_ops, st.lowered_kernels,
+        AILA_LOG_INFO("[Qwen3] Compiled Aurex decode graph (%s%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
+                      is_nf4_ ? "nf4" : "bf16",
+                      has_argmax ? "+argmax" : "",
+                      st.recorded_ops, st.lowered_kernels,
                       st.arena_bytes_used / 1024.0, st.compile_us / 1000.0);
 
         session.graphAurexCtx_ = std::move(aurex_ctx);
         session.decodeGraphWorkspace_ = std::move(ws);
         session.graphTokenIdDev_ = token_id_dev;
+        session.graphHostBlock_ = host_block;
+        session.graphHasArgmax_ = has_argmax;
+        session.graphNeedsSyclSync_ = true;
         session.decodeGraph_ = std::make_unique<aurex::ExecutableGraph>(std::move(exec));
+#if defined(AILA_HAS_LEVEL_ZERO)
+        session.graphCtrlCmdList_ = ctrl_cl;
+        ctrl_cl_guard.active = false;
+#endif
         return true;
     } catch (const std::exception& e) {
         AILA_LOG_WARN("[Qwen3] Aurex decode graph compilation failed; falling back to eager: %s", e.what());
@@ -1020,6 +1090,15 @@ Tensor& Qwen3Backend::forward(Context& ctx, const int* token_ids_device, int seq
     return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
 }
 
+Tensor& Qwen3Backend::forward(Context& ctx, const int* token_ids_device, int seq_len,
+                              const ForwardOptions& options) {
+    if (seq_len <= 0 || !token_ids_device) {
+        throw std::invalid_argument("Qwen3Backend::forward: token IDs must be non-null and seq_len positive");
+    }
+    if (!defaultSession_) defaultSession_ = CreateSessionImpl(ctx);
+    return Forward(ctx, *defaultSession_, token_ids_device, seq_len, options);
+}
+
 bool Qwen3Backend::SupportsDecodeBatch() const noexcept {
     return decoderPlan_ && !policy_.q3_profile_decode;
 }
@@ -1058,6 +1137,12 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
     }
     if (!SupportsDecodeBatch()) {
         throw std::invalid_argument("Qwen3 decode profiling configuration requires the original single-sequence path");
+    }
+
+    ctx.clear_precomputed_argmax();
+    syclQueueDirtyForGraph_ = true;
+    for (auto* session : sessions) {
+        session->graphNeedsSyclSync_ = true;
     }
 
     // Reserve the row workspace before touching any Session's KV. These
@@ -1187,7 +1272,15 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
 }
 
 Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
-                              const int* token_ids_device, int seq_len) {
+                              const int* token_ids_device, int seq_len,
+                              const ForwardOptions& options) {
+    return Forward(ctx, session, token_ids_device, seq_len, options.host_token_ids);
+}
+
+Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
+                              const int* token_ids_device, int seq_len,
+                              const int* host_token_ids) {
+    ctx.clear_precomputed_argmax();
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument("Qwen3Backend::Forward: context does not match the loaded model");
@@ -1214,13 +1307,86 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
         aurex::GraphControl ctrl{};
         ctrl.step = start_pos;
         ctrl.seq_len = cached_len;
-        ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
-        ctx.queue().memcpy(session.decodeGraph_->device_control_ptr(), &ctrl, sizeof(aurex::GraphControl));
-        ctx.synchronize();
-        session.decodeGraph_->replay(true);
+#if defined(AILA_HAS_LEVEL_ZERO)
+        if (session.graphCtrlCmdList_ != nullptr && session.graphHostBlock_ != nullptr) {
+            int token_id = 0;
+            bool drained_sycl = false;
+            if (host_token_ids != nullptr) {
+                token_id = host_token_ids[0];
+                ctx.clear_cached_device_token();
+            } else if (!ctx.consume_cached_device_token(token_ids_device, &token_id)) {
+                ctx.memcpy_d2h(&token_id, token_ids_device, sizeof(int));
+                drained_sycl = true;
+            }
+            if (session.graphNeedsSyclSync_ || syclQueueDirtyForGraph_) {
+                if (!drained_sycl) {
+                    ctx.synchronize();
+                }
+            }
+            if (token_id < 0 || token_id >= cfg_.vocab_size) {
+                throw std::runtime_error("Qwen3Backend: token id " + std::to_string(token_id) +
+                                         " outside vocabulary");
+            }
+            session.graphHostBlock_->token_id = token_id;
+            session.graphHostBlock_->ctrl = ctrl;
+
+            ze_command_list_handle_t cls[2] = {
+                session.graphCtrlCmdList_,
+                session.decodeGraph_->native_command_list()
+            };
+            const ze_result_t r_exec = zeCommandQueueExecuteCommandLists(
+                session.graphAurexCtx_->ze_compute_queue(), 2, cls, nullptr);
+            if (r_exec != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("Qwen3Backend: L0 decode graph execute failed");
+            }
+            const ze_result_t r_sync = zeCommandQueueSynchronize(
+                session.graphAurexCtx_->ze_compute_queue(), UINT64_MAX);
+            if (r_sync != ZE_RESULT_SUCCESS) {
+                throw std::runtime_error("Qwen3Backend: L0 decode graph sync failed");
+            }
+            session.graphNeedsSyclSync_ = false;
+            syclQueueDirtyForGraph_ = false;
+            if (session.graphHasArgmax_) {
+                ctx.set_precomputed_argmax(
+                    buf_.logits.data(), cfg_.vocab_size, session.graphHostBlock_->argmax_out);
+            }
+        } else
+#endif
+        {
+            int token_id = 0;
+            if (host_token_ids != nullptr) {
+                token_id = host_token_ids[0];
+                ctx.clear_cached_device_token();
+                if (token_id < 0 || token_id >= cfg_.vocab_size) {
+                    throw std::runtime_error("Qwen3Backend: token id " + std::to_string(token_id) +
+                                             " outside vocabulary");
+                }
+                ctx.queue().memcpy(session.graphTokenIdDev_, &token_id, sizeof(int32_t));
+            } else if (ctx.consume_cached_device_token(token_ids_device, &token_id)) {
+                if (token_id < 0 || token_id >= cfg_.vocab_size) {
+                    throw std::runtime_error("Qwen3Backend: token id " + std::to_string(token_id) +
+                                             " outside vocabulary");
+                }
+                ctx.queue().memcpy(session.graphTokenIdDev_, &token_id, sizeof(int32_t));
+            } else {
+                ctx.queue().memcpy(session.graphTokenIdDev_, token_ids_device, sizeof(int32_t));
+            }
+            ctx.synchronize();
+            session.decodeGraph_->update_control(ctrl);
+            session.decodeGraph_->replay(/*sync=*/true);
+            session.graphNeedsSyclSync_ = false;
+            syclQueueDirtyForGraph_ = false;
+            if (session.graphHasArgmax_ && session.graphHostBlock_ != nullptr) {
+                ctx.set_precomputed_argmax(
+                    buf_.logits.data(), cfg_.vocab_size, session.graphHostBlock_->argmax_out);
+            }
+        }
         kvCache.advance(1);
         return buf_.logits;
     }
+
+    session.graphNeedsSyclSync_ = true;
+    syclQueueDirtyForGraph_ = true;
 
     const bool s_profile_decode = policy_.q3_profile_decode;
     const bool s_profile_prefill = policy_.q3_profile_prefill;
@@ -1339,6 +1505,7 @@ bool Qwen3Backend::truncate_kv_cache(int new_len) {
 void Qwen3Backend::Reset(Session& session) {
     ValidateSession(session);
     session.cache_.reset();
+    session.graphNeedsSyclSync_ = true;
 }
 
 int Qwen3Backend::Truncate(Session& session, int newLength) {
@@ -1347,5 +1514,6 @@ int Qwen3Backend::Truncate(Session& session, int newLength) {
         throw std::invalid_argument("Qwen3Backend::Truncate: length must be between zero and the current length");
     }
     session.cache_.truncate(newLength);
+    session.graphNeedsSyclSync_ = true;
     return session.CurrentLength();
 }
