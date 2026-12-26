@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/Types.hpp"
+#include "ops/HostSampling.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -43,6 +44,7 @@ struct SamplingInput {
     bool forceHost = false;
     bool legacyPrefillLogits = false;
     const std::vector<int>* bannedTokenIds = nullptr;
+    const ops::TokenFrequencyTracker* tokenFrequencies = nullptr;
 };
 
 struct ExecutionResult {

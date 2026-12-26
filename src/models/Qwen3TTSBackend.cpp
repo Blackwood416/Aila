@@ -971,6 +971,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     // Track generated CB0 tokens for repetition penalty
     std::vector<int> generated_cb0_tokens;
     generated_cb0_tokens.reserve(tts_gen.max_new_tokens);
+    ops::TokenFrequencyTracker cb0_frequencies;
 
     // ------------------------------------------------------------------------
     // 2. 自回归 Decode 循环
@@ -983,6 +984,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     int eos_id = talker_cfg_.codec_eos_token_id; // 2150
     if (first_token != eos_id) {
         generated_cb0_tokens.push_back(first_token);
+        cb0_frequencies.record(first_token);
     }
     int gen_step = 0;
 
@@ -1256,10 +1258,11 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         talker_codec_head_.forward(ctx, final_normed_talker, t_buf_.logits, 1);
         suppress_special_tokens(t_buf_.logits);
-        token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, tts_gen, generated_cb0_tokens);
+        token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, tts_gen, cb0_frequencies);
 
         if (token != eos_id) {
             generated_cb0_tokens.push_back(token);
+            cb0_frequencies.record(token);
         }
         talker_kv_cache_.advance(1);
         current_talker_len_++;

@@ -1465,8 +1465,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             }
             ctx_->free_device(generated_tokens_device);
         } else {
+                ops::TokenFrequencyTracker token_frequencies;
                 int next_token = ops::sample_with_config(*ctx_, logits, config_.vocab_size,
-                                                         tuned_cfg, generated_token_ids);
+                                                         tuned_cfg, token_frequencies);
                 int* current_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
                 int* next_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
                 ctx_->memcpy_h2d(current_token_device, &next_token, sizeof(int));
@@ -1498,6 +1499,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     generated_token_ids.push_back(current_token);
+                    token_frequencies.record(current_token);
                     int step_index = generated_count;
                     generated_count++;
                     if (same_token_run >= 48) {
@@ -1543,7 +1545,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         next_token = pop_forced_token();
                     } else {
                         next_token = ops::sample_with_config(*ctx_, logits_next, config_.vocab_size,
-                                                             tuned_cfg, generated_token_ids);
+                                                             tuned_cfg, token_frequencies);
                     }
                     ctx_->memcpy_h2d(next_token_device, &next_token, sizeof(int));
                     std::swap(current_token_device, next_token_device);

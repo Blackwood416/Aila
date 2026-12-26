@@ -798,6 +798,18 @@ target_link_libraries(AilaRequestStateTests PRIVATE Threads::Threads)
 add_test(NAME AilaRequestStateTests COMMAND AilaRequestStateTests)
 set_tests_properties(AilaRequestStateTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
 
+add_executable(AilaHostSamplingTests
+    tests/ops/HostSamplingTests.cpp
+)
+target_include_directories(AilaHostSamplingTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(AilaHostSamplingTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaHostSamplingTests PRIVATE -fno-sycl)
+target_link_options(AilaHostSamplingTests PRIVATE -fno-sycl)
+add_test(NAME AilaHostSamplingTests COMMAND AilaHostSamplingTests)
+set_tests_properties(AilaHostSamplingTests PROPERTIES LABELS "cpu;ops" TIMEOUT 30)
+
 add_executable(AilaSchedulerTests
     tests/inference/SchedulerTests.cpp
     src/inference/Session.cpp
