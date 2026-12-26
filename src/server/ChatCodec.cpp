@@ -1795,6 +1795,7 @@ struct ChatOutput::State {
     size_t normalLimit;
     size_t emittedBytes = 0;
     bool begun = false;
+    bool roleEmitted = false;
     bool finished = false;
     bool toolBlockSeen = false;
     bool extractTools;
@@ -1880,12 +1881,23 @@ struct ChatOutput::State {
         frames.push_back(std::move(frame));
     }
 
-    void AddDelta(const Json::Value& delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
+    void AddDelta(Json::Value delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
         if (!stream) return;
+        if (!roleEmitted) {
+            if (finishReason) {
+                Json::Value roleDelta(Json::objectValue);
+                roleDelta["role"] = "assistant";
+                roleDelta["content"] = "";
+                AddDelta(std::move(roleDelta), frames);
+            } else {
+                delta["role"] = "assistant";
+                roleEmitted = true;
+            }
+        }
         auto value = Envelope(true);
         Json::Value choice(Json::objectValue);
         choice["index"] = 0;
-        choice["delta"] = delta;
+        choice["delta"] = std::move(delta);
         if (finishReason) choice["finish_reason"] = finishReason;
         else choice["finish_reason"] = Json::nullValue;
         value["choices"].append(std::move(choice));
@@ -1896,10 +1908,9 @@ struct ChatOutput::State {
         std::vector<std::string> frames;
         if (begun || finished) return frames;
         if (failure) throw *failure;
-        Json::Value delta(Json::objectValue);
-        delta["role"] = "assistant";
-        delta["content"] = "";
-        AddDelta(delta, frames);
+        // #52: Do not emit a role-only frame before the first real delta.
+        // AddDelta adds the role to the first content/tool delta; an empty
+        // completion emits it immediately before the empty terminal delta.
         begun = true;
         return frames;
     }

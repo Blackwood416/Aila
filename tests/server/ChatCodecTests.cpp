@@ -358,7 +358,7 @@ StreamView Inspect(const std::vector<std::string>& frames, bool includeUsage, bo
         }
         if (delta.isMember("role")) {
             Expect(result.roles == 0 && result.content.empty() && result.reasoning.empty(), "Assistant role was not first");
-            Expect(delta["role"].asString() == "assistant" && delta["content"].asString().empty(), "Invalid initial role delta");
+            Expect(delta["role"].asString() == "assistant", "Invalid initial role delta");
             ++result.roles;
         }
         if (delta.isMember("content")) result.content += delta["content"].asString();
@@ -2219,7 +2219,7 @@ void DiffusionChatPrepareAndMessagesJson() {
     dgSummary.generatedTokens = 5;
     dgSummary.eventCount = 6;
     const auto completion = out.Finish(dgSummary, false);
-    Expect(!completion.failed && completion.httpStatus == 200 && !beginFrames.empty() &&
+    Expect(!completion.failed && completion.httpStatus == 200 && beginFrames.empty() &&
                !chunkFrames.empty() && completion.json.find("Two men near a bus.") != std::string::npos,
            "ChatOutput failed to finalize DiffusionGemma workerTokenized response");
 
