@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aila Workbench</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/i18n.js"></script>
+  <script defer src="/vendor/katex/katex.min.js"></script>
   <script defer src="/markdown.js"></script>
   <script defer src="/extras.js"></script>
   <script defer src="/monitor.js"></script>
@@ -105,6 +107,12 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="delete-current-session-btn" class="btn btn-sm topbar-del-session-btn" type="button" data-i18n-title="deleteCurrentChatTitle" aria-label="Delete current chat">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+            </svg>
+            <span data-i18n="deleteTitle">Delete</span>
+          </button>
           <button id="view-mode-btn" class="btn btn-sm" type="button" data-i18n-title="viewToggleTitle">
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>

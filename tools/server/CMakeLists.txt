@@ -213,6 +213,7 @@ target_link_libraries(AilaServerChat PUBLIC AilaServerClient JsonCpp::JsonCpp)
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(GLOB AILA_WEBUI_KATEX_FONTS CONFIGURE_DEPENDS "${AILA_WEBUI_INPUT_DIR}/vendor/katex/fonts/*.woff2")
 set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/index.html"
     "${AILA_WEBUI_INPUT_DIR}/app.css"
@@ -221,6 +222,9 @@ set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/extras.js"
     "${AILA_WEBUI_INPUT_DIR}/monitor.js"
     "${AILA_WEBUI_INPUT_DIR}/app.js"
+    "${AILA_WEBUI_INPUT_DIR}/vendor/katex/katex.min.css"
+    "${AILA_WEBUI_INPUT_DIR}/vendor/katex/katex.min.js"
+    ${AILA_WEBUI_KATEX_FONTS}
     "${AILA_REPO_ROOT}/assets/logo.svg"
     "${AILA_REPO_ROOT}/assets/banner.svg")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")

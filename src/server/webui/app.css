@@ -163,6 +163,7 @@ html, body {
 .app-shell.is-monitor-mode .params-drawer,
 .app-shell.is-monitor-mode #sidebar-toggle,
 .app-shell.is-monitor-mode #params-toggle,
+.app-shell.is-monitor-mode #delete-current-session-btn,
 .app-shell.is-monitor-mode #view-mode-btn {
   display: none !important;
 }
@@ -2626,4 +2627,53 @@ html, body {
   display: block;
   height: 100%;
   background: var(--text);
+}
+
+
+/* Offline KaTeX math blocks & inline formulas */
+.md-math-block {
+  margin: 10px 0;
+  padding: 6px 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+  max-width: 100%;
+  color: var(--text);
+}
+.md-math-block .katex-display {
+  margin: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.md-math-inline {
+  color: var(--text);
+}
+.md-math-inline .katex {
+  font-size: 1.04em;
+}
+.md-math-fallback {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  color: var(--text-muted);
+}
+
+/* Direct current-chat delete button & sidebar danger hover */
+.topbar-del-session-btn {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.topbar-del-session-btn:hover,
+.session-actions .delete-session-btn:hover {
+  color: var(--sem-err);
+  border-color: var(--sem-err);
+}
+.session-actions .delete-session-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+}
+.session-actions .delete-session-btn svg {
+  width: 12px;
+  height: 12px;
 }

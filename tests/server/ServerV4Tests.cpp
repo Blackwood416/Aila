@@ -415,6 +415,15 @@ void TestCorsAndApiKeyAuth() {
     Expect(IsValidCorsOrigin("OFF") && !IsCorsEnabled("OFF"), "OFF disables CORS");
     Expect(!IsValidCorsOrigin("") && !IsValidCorsOrigin("http://bad origin") && !IsValidCorsOrigin("http://bad\n"),
            "Invalid CORS origins rejected");
+    Expect(IsAuthorizedRequest("", "", ""), "Empty expectedApiKey allows all");
+    Expect(IsAuthorizedRequest("Bearer secret123", "", "secret123"), "Valid Bearer accepted");
+    Expect(!IsAuthorizedRequest("Bearer wrong", "", "secret123"), "Wrong Bearer rejected");
+    Expect(!IsAuthorizedRequest("", "", "secret123"), "Missing auth rejected when key set");
+    Expect(IsAuthorizedRequest("", "secret123", "secret123"), "Valid X-API-Key accepted when Authorization omitted");
+    Expect(IsAuthorizedRequest("", "  secret123  ", "secret123"), "Trimmed X-API-Key accepted");
+    Expect(!IsAuthorizedRequest("", "wrong", "secret123"), "Wrong X-API-Key rejected");
+    Expect(!IsAuthorizedRequest("Bearer wrong", "secret123", "secret123"),
+           "Wrong Authorization must not fall back to X-API-Key");
     Expect(IsValidApiKey("") && IsValidApiKey("sk-aila-123"), "Valid API keys accepted");
     Expect(!IsValidApiKey("bad\nkey") && !IsValidApiKey("bad\rkey") && !IsValidApiKey(std::string_view("bad\0key", 7)),
            "Control chars in API key rejected");

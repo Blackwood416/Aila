@@ -51,21 +51,87 @@
     return null;
   }
 
-  function formatInline(raw) {
-    const codeSpans = [];
-    const escapes = [];
-    let built = '';
-    let i = 0;
-    while (i < raw.length) {
-      const ch = raw[i];
-      if (ch === '\\' && i + 1 < raw.length && /[\\`*_{}[\]()#+\-.!|>~]/.test(raw[i + 1])) {
-        const idx = escapes.length;
-        escapes.push(escapeHtml(raw[i + 1]));
-        built += '\x00E' + idx + '\x00';
+  function renderLatex(tex, displayMode) {
+    const src = String(tex || '').trim();
+    if (!src) return '';
+    if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        const html = window.katex.renderToString(src, {
+          displayMode: Boolean(displayMode),
+          throwOnError: false,
+          strict: false,
+          trust: false,
+          output: 'htmlAndMathml',
+        });
+        return displayMode
+          ? '<div class="md-math-block">' + html + '</div>'
+          : '<span class="md-math-inline">' + html + '</span>';
+      } catch {
+        /* fall through to escaped fallback */
+      }
+    }
+    return displayMode
+      ? '<div class="md-math-block"><code class="md-math-fallback">' + escapeHtml(src) + '</code></div>'
+      : '<code class="md-math-fallback">' + escapeHtml(src) + '</code>';
+  }
+
+  function findClosingDelim(str, start, closeDelim) {
+    let i = start;
+    while (i < str.length) {
+      if (str[i] === '\\' && i + 1 < str.length) {
+        if (closeDelim.startsWith('\\') && str.startsWith(closeDelim, i)) {
+          return i;
+        }
         i += 2;
         continue;
       }
-      if (ch === '`') {
+      if (str.startsWith(closeDelim, i)) {
+        return i;
+      }
+      if (str[i] === '\n') return -1;
+      i++;
+    }
+    return -1;
+  }
+
+  function findInlineDollarClose(str, start) {
+    // Reject "$ foo" (leading space after opening $) to avoid currency false positives.
+    if (start >= str.length || /\s/.test(str[start]) || str[start] === '$') return -1;
+    let i = start;
+    while (i < str.length) {
+      const ch = str[i];
+      if (ch === '\n') return -1;
+      if (ch === '\\' && i + 1 < str.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '$') {
+        // Closing $ must not be preceded by whitespace, and must not be immediately
+        // followed by a digit (e.g. "$5 and $10").
+        if (i > start && !/\s/.test(str[i - 1])) {
+          const nextCh = i + 1 < str.length ? str[i + 1] : '';
+          if (!/\d/.test(nextCh)) {
+            return i;
+          }
+        }
+        return -1;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  function formatInline(raw) {
+    const codeSpans = [];
+    const mathSpans = [];
+    const escapes = [];
+
+    // Pass 1: isolate inline code spans before math scanning so `$...$` inside
+    // backticks can never pair with an earlier currency `$` on the same line.
+    let noCode = '';
+    let i = 0;
+    while (i < raw.length) {
+      if (raw[i] === '`') {
         let len = 1;
         while (i + len < raw.length && raw[i + len] === '`') len++;
         let j = i + len;
@@ -88,12 +154,81 @@
           const code = raw.slice(i + len, found);
           const idx = codeSpans.length;
           codeSpans.push('<code>' + escapeHtml(code) + '</code>');
-          built += '\x00C' + idx + '\x00';
+          noCode += '\x00C' + idx + '\x00';
           i = found + len;
           continue;
         }
-        built += raw.slice(i, i + len);
+        noCode += raw.slice(i, i + len);
         i += len;
+        continue;
+      }
+      if (raw[i] === '\\' && i + 1 < raw.length && raw[i + 1] === '`') {
+        const idx = escapes.length;
+        escapes.push('`');
+        noCode += '\x00E' + idx + '\x00';
+        i += 2;
+        continue;
+      }
+      noCode += raw[i];
+      i++;
+    }
+
+    // Pass 2: extract inline math & remaining backslash escapes.
+    let built = '';
+    i = 0;
+    while (i < noCode.length) {
+      const ch = noCode[i];
+      if (ch === '\\' && i + 1 < noCode.length && (noCode[i + 1] === '(' || noCode[i + 1] === '[')) {
+        const isDisplay = noCode[i + 1] === '[';
+        const closeDelim = isDisplay ? '\\]' : '\\)';
+        const end = findClosingDelim(noCode, i + 2, closeDelim);
+        if (end !== -1) {
+          const tex = noCode.slice(i + 2, end);
+          if (tex.trim().length > 0 && !tex.includes('\x00C')) {
+            const idx = mathSpans.length;
+            mathSpans.push(renderLatex(tex, isDisplay));
+            built += '\x00M' + idx + '\x00';
+            i = end + 2;
+            continue;
+          }
+        }
+      }
+      if (ch === '$') {
+        if (noCode[i + 1] === '$') {
+          const end = findClosingDelim(noCode, i + 2, '$$');
+          if (end !== -1) {
+            const tex = noCode.slice(i + 2, end);
+            if (tex.trim().length > 0 && !tex.includes('\x00C')) {
+              const idx = mathSpans.length;
+              mathSpans.push(renderLatex(tex, true));
+              built += '\x00M' + idx + '\x00';
+              i = end + 2;
+              continue;
+            }
+          }
+        } else {
+          // Require opening $ not to be immediately preceded by a word char (e.g. foo$bar)
+          const prevCh = i > 0 ? noCode[i - 1] : '';
+          if (!/[\w$]/.test(prevCh)) {
+            const end = findInlineDollarClose(noCode, i + 1);
+            if (end !== -1) {
+              const tex = noCode.slice(i + 1, end);
+              if (!tex.includes('\x00C')) {
+                const idx = mathSpans.length;
+                mathSpans.push(renderLatex(tex, false));
+                built += '\x00M' + idx + '\x00';
+                i = end + 1;
+                continue;
+              }
+            }
+          }
+        }
+      }
+      if (ch === '\\' && i + 1 < noCode.length && /[\\`*_{}[\]()#+\-.!|>~$]/.test(noCode[i + 1])) {
+        const idx = escapes.length;
+        escapes.push(escapeHtml(noCode[i + 1]));
+        built += '\x00E' + idx + '\x00';
+        i += 2;
         continue;
       }
       built += ch;
@@ -117,6 +252,7 @@
     s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
     s = s.replace(/(^|[^\w_])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
     s = s.replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)]);
+    s = s.replace(/\x00M(\d+)\x00/g, (_, idx) => mathSpans[Number(idx)]);
     return s.replace(/\x00C(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)]);
   }
 
@@ -284,10 +420,40 @@
     return { html: '<' + listTag + '>' + items.join('') + '</' + listTag + '>', nextIdx: i };
   }
 
+  function matchMathBlockOpen(line) {
+    const t = line.trim();
+    if (t.startsWith('$$')) {
+      const rest = t.slice(2);
+      if (rest.endsWith('$$') && rest.length >= 2) {
+        return { kind: '$$', singleLine: true, content: rest.slice(0, -2) };
+      }
+      return { kind: '$$', singleLine: false, content: rest };
+    }
+    if (t.startsWith('\\[')) {
+      const rest = t.slice(2);
+      if (rest.endsWith('\\]') && rest.length >= 2) {
+        return { kind: '\\[', singleLine: true, content: rest.slice(0, -2) };
+      }
+      return { kind: '\\[', singleLine: false, content: rest };
+    }
+    return null;
+  }
+
+  function matchMathBlockClose(line, kind) {
+    const t = line.trim();
+    const closeDelim = kind === '$$' ? '$$' : '\\]';
+    if (t === closeDelim) return { closed: true, prefix: '' };
+    if (t.endsWith(closeDelim)) {
+      return { closed: true, prefix: t.slice(0, -closeDelim.length) };
+    }
+    return { closed: false, prefix: '' };
+  }
+
   function isBlockStart(lines, i) {
     const line = lines[i];
     if (/^\s*$/.test(line)) return true;
     if (matchFenceOpen(line)) return true;
+    if (matchMathBlockOpen(line)) return true;
     if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) return true;
     if (/^(#{1,6})\s+/.test(line)) return true;
     if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) return true;
@@ -326,6 +492,7 @@
     if (!text) return 0;
     let pos = 0;
     let fence = null;
+    let mathFence = null;
     let hasContent = false;
     let lastSafe = 0;
     const len = text.length;
@@ -340,18 +507,35 @@
           hasContent = false;
           if (nl !== -1) lastSafe = nextPos;
         }
+      } else if (mathFence) {
+        if (matchMathBlockClose(line, mathFence).closed) {
+          mathFence = null;
+          hasContent = false;
+          if (nl !== -1) lastSafe = nextPos;
+        }
       } else {
         const open = matchFenceOpen(line);
         if (open) {
           fence = open;
           hasContent = true;
-        } else if (/^\s*$/.test(line)) {
-          if (hasContent && nl !== -1) {
-            lastSafe = nextPos;
-            hasContent = false;
-          }
         } else {
-          hasContent = true;
+          const mathOpen = matchMathBlockOpen(line);
+          if (mathOpen) {
+            if (mathOpen.singleLine) {
+              hasContent = false;
+              if (nl !== -1) lastSafe = nextPos;
+            } else {
+              mathFence = mathOpen.kind;
+              hasContent = true;
+            }
+          } else if (/^\s*$/.test(line)) {
+            if (hasContent && nl !== -1) {
+              lastSafe = nextPos;
+              hasContent = false;
+            }
+          } else {
+            hasContent = true;
+          }
         }
       }
       pos = nextPos;
@@ -381,6 +565,37 @@
       }
 
       if (/^\s*$/.test(line)) { i++; continue; }
+
+      const mathOpen = matchMathBlockOpen(line);
+      if (mathOpen) {
+        if (mathOpen.singleLine) {
+          out.push(renderLatex(mathOpen.content, true));
+          i++;
+          continue;
+        }
+        const mathLines = [];
+        if (mathOpen.content.trim()) mathLines.push(mathOpen.content);
+        i++;
+        let closed = false;
+        while (i < lines.length) {
+          const closeCheck = matchMathBlockClose(lines[i], mathOpen.kind);
+          if (closeCheck.closed) {
+            if (closeCheck.prefix.trim()) mathLines.push(closeCheck.prefix);
+            closed = true;
+            i++;
+            break;
+          }
+          mathLines.push(lines[i]);
+          i++;
+        }
+        const tex = mathLines.join('\n').trim();
+        if (closed || !opts || !opts.fastTail) {
+          out.push(tex ? renderLatex(tex, true) : '');
+        } else {
+          out.push('<div class="md-math-block"><code class="md-math-fallback">' + escapeHtml(tex) + '</code></div>');
+        }
+        continue;
+      }
 
       if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
         out.push('<hr>');
