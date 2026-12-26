@@ -215,11 +215,15 @@ std::string Identifier(const Json::Value& value, const std::string& param, size_
     for (const unsigned char character : name) {
         if (!(character >= 'a' && character <= 'z') && !(character >= 'A' && character <= 'Z') &&
             !(character >= '0' && character <= '9') && character != '_' && character != '-' &&
-            character != '.') {
-            Invalid(param, "Identifiers may contain only ASCII letters, digits, underscores, hyphens and dots");
+            character != '.' && character != '/' && character != ':') {
+            Invalid(param, "Identifiers may contain only ASCII letters, digits, underscores, hyphens, dots, slashes and colons");
         }
     }
     return name;
+}
+
+std::string ToolCallId(const Json::Value& value, const std::string& param, size_t maximum = kMaxToolCallIdBytes) {
+    return String(value, param, false, maximum);
 }
 
 std::string ToolArguments(const Json::Value& value, const std::string& param) {
@@ -445,7 +449,7 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
             Invalid(prefix + ".reasoning", "Conflicting reasoning and reasoning_content values");
         }
         if (role == "tool") {
-            const auto id = Identifier(message["tool_call_id"], prefix + ".tool_call_id", kMaxToolCallIdBytes);
+            const auto id = ToolCallId(message["tool_call_id"], prefix + ".tool_call_id", kMaxToolCallIdBytes);
             const auto found = pendingCalls.find(id);
             if (found == pendingCalls.end()) Invalid(prefix + ".tool_call_id", "Tool result must match one pending assistant call");
             if (message.isMember("name") && message["name"].asString() != found->second) Invalid(prefix + ".name", "Tool result name differs from its call");
@@ -464,7 +468,7 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
                 const auto& call = calls[callIndex];
                 const auto path = parameter + "[" + std::to_string(callIndex) + "]";
                 Fields(call, {"id", "type", "function"}, path);
-                const auto id = Identifier(call["id"], path + ".id", kMaxToolCallIdBytes);
+                const auto id = ToolCallId(call["id"], path + ".id", kMaxToolCallIdBytes);
                 if (pendingCalls.find(id) != pendingCalls.end()) {
                     Invalid(path + ".id", "Tool call IDs must be unique within one assistant message");
                 }
@@ -647,7 +651,7 @@ chat::ChatToolCall ParseToolEvent(
         if (!inner.empty() && inner.front() == '{') {
             const auto json = ParseBody(inner, kProtocolMaxBodyBytes);
             Fields(json, {"id", "name", "arguments"});
-            if (json.isMember("id")) Identifier(json["id"], "id", kMaxToolCallIdBytes);
+            if (json.isMember("id")) ToolCallId(json["id"], "id", kMaxToolCallIdBytes);
             call.function.name = Identifier(json["name"], "name");
             // Qwen JSON templates use object arguments. Also accept a string
             // containing that object, as in a Chat Completions history call.
@@ -915,7 +919,8 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
                   "frequency_penalty", "n", "enable_thinking", "max_thinking_tokens",
                   "thinking_budget", "thinking_budget_tokens", "tools", "tool_choice", "parallel_tool_calls",
                   "store", "reasoning_effort", "user", "metadata", "prompt_cache_key",
-                  "service_tier", "safety_identifier", "modalities", "stop"});
+                  "service_tier", "safety_identifier", "modalities", "stop",
+                  "cache_prompt", "parallel", "n_parallel", "return_token_ids"});
     // Benign OpenAI/gateway passthrough fields accept null as omitted.
     for (const char* field : {"user", "prompt_cache_key", "service_tier", "safety_identifier"}) {
         if (root.isMember(field) && !root[field].isNull()) {
@@ -1011,6 +1016,19 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     }
     if (root.isMember("n") && !root["n"].isNull() && Unsigned(root["n"], "n", (std::numeric_limits<uint64_t>::max)()) != 1) {
         throw ApiError(400, "unsupported_parameter", "Only n=1 is supported", "n");
+    }
+    // llama-bench-style cache/concurrency fields: honor cache_prompt (default true);
+    // accept-and-validate parallel/n_parallel (Aila owns its own scheduling).
+    // return_token_ids: llama-benchy requests per-chunk token ids for exact
+    // accounting; Aila streams text deltas only, so accept-and-ignore (the tool
+    // falls back to local tokenization, which stays aligned for per-token streams).
+    if (root.isMember("cache_prompt") && !root["cache_prompt"].isNull())
+        prepared.cachePrompt = Boolean(root["cache_prompt"], "cache_prompt");
+    if (root.isMember("return_token_ids") && !root["return_token_ids"].isNull())
+        (void)Boolean(root["return_token_ids"], "return_token_ids");
+    for (const char* field : {"parallel", "n_parallel"}) {
+        if (root.isMember(field) && !root[field].isNull())
+            (void)Unsigned(root[field], field, (std::numeric_limits<uint64_t>::max)());
     }
     auto& generation = prepared.options.generation;
     generation.maxNewTokens = settings.maxNewTokens;

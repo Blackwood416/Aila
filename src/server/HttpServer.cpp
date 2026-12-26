@@ -863,7 +863,8 @@ public:
                                            bool forceEvict = false,
                                            const RequestRun* requester = nullptr,
                                            const std::vector<bool>& skipWorkers = {},
-                                           std::optional<WorkerRole> requiredRole = std::nullopt) {
+                                           std::optional<WorkerRole> requiredRole = std::nullopt,
+                                           bool allowReuse = true) {
         // Snapshot worker health outside `mutex` to preserve strict lock ordering.
         const auto snapClients = SnapshotLlmClients();
         std::vector<bool> workerHealthy(snapClients.size(), false);
@@ -915,7 +916,7 @@ public:
             bool strongBestExact = false;
             size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
 
-            if (options.reuseSessions) {
+            if (options.reuseSessions && allowReuse) {
                 for (size_t wi = 0; wi < W; ++wi) {
                     if (requiredRole && workers[wi].role != *requiredRole) continue;
                     if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model)) continue;
@@ -3978,9 +3979,9 @@ void RequestRun::Execute() noexcept {
                 const auto budget = RemainingBudget();
                 Service::TakeSessionResult acquired;
                 if (!hasVisionRequest) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else if (visionMetaAllCached) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else {
                     acquired = visionProbeIds.empty()
                         ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter)

@@ -82,6 +82,9 @@ struct PreparedChat {
     // True when B3-3 auto answer-room thinking reserve populated options.thinkingBudget.
     bool autoThinkingReserve = false;
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
+    // OpenAI-style cache_prompt (default true). false disables server-owned exact
+    // prefix reuse for this request (llama-bench-style cache-off).
+    bool cachePrompt = true;
 };
 
 // Strict text and function-tool OpenAI-style input (plus data-URI image parts when
