@@ -126,31 +126,76 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
+    ("tools/diagnostics", "test_execution_trace.py"),
+    ("tools/server", "test_gpu_run_guard.py"),
+    ("tools/server", "test_service_baseline.py"),
+    ("tools/server", "test_service_benchmark.py"),
+)
+
+CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
+    "tests/cmake/RuntimeDllSelectionTests.cmake",
+)
+
+
 def cmd_test(args: argparse.Namespace) -> int:
     worker_dir = args.build_dir or default_worker_dir(args.profile)
     server_dir = args.server_dir or default_server_dir(worker_dir)
-    rc = 0
+    ran_steps: list[str] = []
+
+    def fail(step: str, code: int) -> int:
+        print(f"[aila.py] FAIL: {step} exited with code {code}", file=sys.stderr, flush=True)
+        return code
+
+    if args.suite in ("python", "portable", "all"):
+        for directory, pattern in PYTHON_TEST_SUITES:
+            step = f"python:{directory}/{pattern}"
+            rc = run([
+                sys.executable,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                str(REPO_ROOT / directory),
+                "-p",
+                pattern,
+                "-v",
+            ])
+            if rc != 0:
+                return fail(step, rc)
+            ran_steps.append(step)
+
+    if args.suite in ("cmake-scripts", "portable", "all"):
+        for script in CMAKE_SCRIPT_TESTS:
+            step = f"cmake-scripts:{script}"
+            rc = run(["cmake", "-P", str(REPO_ROOT / script)])
+            if rc != 0:
+                return fail(step, rc)
+            ran_steps.append(step)
 
     if args.suite in ("cpu", "all"):
         label = "cpu|abi" if IS_WIN else "cpu"
         rc = run(["ctest", "--test-dir", worker_dir, "-L", label, "--output-on-failure"])
         if rc != 0:
-            return rc
+            return fail("cpu", rc)
+        ran_steps.append("cpu")
 
     if args.suite in ("qwen4exp",):
         rc = run(["ctest", "--test-dir", worker_dir, "-L", "qwen4_exp", "--output-on-failure"])
         if rc != 0:
-            return rc
+            return fail("qwen4exp", rc)
+        ran_steps.append("qwen4exp")
 
-    if args.suite in ("server", "all"):
+    if args.suite in ("server", "portable", "all"):
         cmd = ["ctest", "--test-dir", server_dir, "--output-on-failure"]
         if IS_WIN:
             cmd += ["-C", "Release"]
         rc = run(cmd)
         if rc != 0:
-            return rc
+            return fail("server", rc)
+        ran_steps.append("server")
 
-    if args.suite in ("socket-fake", "all"):
+    if args.suite in ("socket-fake", "portable", "all"):
         srv_bin = Path(server_dir) / ("AilaServer.exe" if IS_WIN else "AilaServer")
         fake_bin = (Path(worker_dir) / "AilaFakeInferenceWorker.exe") if IS_WIN else (Path(server_dir) / "AilaFakeInferenceWorker")
         rc = run([
@@ -162,9 +207,11 @@ def cmd_test(args: argparse.Namespace) -> int:
             "--output", str(Path(server_dir) / "socket-tests-fake"),
         ])
         if rc != 0:
-            return rc
+            return fail("socket-fake", rc)
+        ran_steps.append("socket-fake")
 
-    return rc
+    print(f"[aila.py] PASS ({args.suite}): {', '.join(ran_steps)}", flush=True)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -185,8 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--targets", nargs="*", help="Specific CMake targets to build")
     pb.set_defaults(func=cmd_build)
 
-    pt = sub.add_parser("test", help="Run CTest and fake-worker socket test suites")
-    pt.add_argument("--suite", choices=["cpu", "server", "socket-fake", "qwen4exp", "all"], default="all")
+    pt = sub.add_parser("test", help="Run Python, CMake script, CTest, and fake-worker socket test suites")
+    pt.add_argument(
+        "--suite",
+        choices=["python", "cmake-scripts", "portable", "cpu", "server", "socket-fake", "qwen4exp", "all"],
+        default="all",
+    )
     pt.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="dev-aot")
     pt.add_argument("--build-dir", help="Override worker/core build directory")
     pt.add_argument("--server-dir", help="Override server build directory")

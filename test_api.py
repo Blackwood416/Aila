@@ -1533,12 +1533,18 @@ def main():
                         help="Skip stress tests")
     args = parser.parse_args()
 
-    dll = os.path.abspath(os.path.join(args.build_dir, "AilaShared.dll"))
+    lib_name = (
+        "AilaShared.dll"
+        if sys.platform == "win32"
+        else ("libAilaShared.dylib" if sys.platform == "darwin" else "libAilaShared.so")
+    )
+    dll = os.path.abspath(os.path.join(args.build_dir, lib_name))
     if not os.path.isfile(dll):
-        print(f"ERROR: DLL not found at {dll}")
+        print(f"ERROR: Shared library not found at {dll}")
         sys.exit(1)
-    # DLL's oneAPI dependencies are in the same directory; add to PATH
-    os.add_dll_directory(os.path.dirname(dll))
+    if hasattr(os, "add_dll_directory"):
+        # DLL's oneAPI dependencies are in the same directory; add to PATH
+        os.add_dll_directory(os.path.dirname(dll))
 
     print(f"DLL : {dll}")
     print(f"Model: {args.model}")
