@@ -143,6 +143,18 @@ public:
     bool UsesInferenceSlot() const { return !inferenceDone.load(); }
     void SetSessionLocked(bool locked) noexcept { sessionLocked.store(locked, std::memory_order_release); }
     bool SessionLocked() const noexcept { return sessionLocked.load(std::memory_order_acquire); }
+    void ObserveTransport(size_t pending, bool paused) noexcept;
+    bool HasRecordedFirstToken() const noexcept { return firstTokenRecorded; }
+    void MarkFirstTokenRecorded(Clock::time_point now) noexcept {
+        firstTokenRecorded = true;
+        firstTokenAt = now;
+    }
+    void RecordToken(Clock::time_point now, double& outLiveTps);
+    uint64_t PeakPendingBytes() const noexcept { return peakPendingBytes.load(std::memory_order_relaxed); }
+    uint64_t PauseCount() const noexcept { return pauseCount.load(std::memory_order_relaxed); }
+    uint64_t LiveTokens() const noexcept { return liveTokenCount.load(std::memory_order_relaxed); }
+    int64_t LastTokenAtNs() const noexcept { return lastTokenAtNs.load(std::memory_order_acquire); }
+    double LiveDecodeTokPerS() const noexcept { return liveDecodeTps.load(std::memory_order_relaxed); }
 
 private:
     bool HasTimeout() const noexcept { return idleTimeout > 0ms; }
@@ -164,6 +176,7 @@ private:
     void Pump();
     void SchedulePump();
     void EndStream();
+    void BeginDrainOnLoop();
     void DrainOnLoop();
     void CloseOnLoop(bool force);
     void MarkIoDone();
@@ -181,10 +194,21 @@ private:
     std::atomic<int64_t> deadlineNs{0};
     mutable std::mutex mutex;
     std::condition_variable changed;
-    std::string stagedFrame;
+    std::deque<std::string> pendingFrames;
+    size_t pendingFrameBytes = 0;
     std::string cancellationReason;
-    bool framePending = false;
+    bool pumpScheduled = false;
+    bool streamEndRequested = false;
+    bool drainStarted = false;
     std::atomic<bool> cancelled{false}, timedOut{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false}, sessionLocked{false};
+    std::atomic<uint64_t> peakPendingBytes{0};
+    std::atomic<uint64_t> pauseCount{0};
+    std::atomic<uint64_t> liveTokenCount{0};
+    std::atomic<int64_t> lastTokenAtNs{0};
+    std::atomic<double> liveDecodeTps{0.0};
+    bool firstTokenRecorded = false; // Request job only.
+    Clock::time_point firstTokenAt{}; // Request job only.
+    std::deque<Clock::time_point> recentTokenTimes; // Request job only.
     bool responseStarted = false; // Request job only.
     bool streaming = false;       // Request job only.
     // These fields are accessed only on the connection's I/O loop.
@@ -214,8 +238,6 @@ struct Record {
     bool sessionLocked = false;
     uint64_t maxNewTokens = 0;
     uint64_t liveTokens = 0;
-    std::deque<Clock::time_point> recentTokenTimes;
-    double liveDecodeTokPerS = 0.0;
     double decodeTokPerS = 0.0;
     double prefillTokPerS = 0.0;
     double ttftMs = 0.0;
@@ -391,6 +413,8 @@ public:
             savedConfig.restartRequired = ExtractRestartRequiredConfig(this->options);
         }
         restartPending = false;
+        cachedStreamBufferBytes.store(this->options.streamBufferBytes, std::memory_order_relaxed);
+        cachedStreamStallTimeoutMs.store(this->options.streamStallTimeout.count(), std::memory_order_relaxed);
         serviceStartedAt = Clock::now();
         engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "diffusion_gemma_nf4");
         std::string dfModel;
@@ -706,9 +730,11 @@ public:
         return options.requestTimeout;
     }
 
-    std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const {
-        std::lock_guard<std::mutex> lock(mutex);
-        return {options.streamBufferBytes, options.streamStallTimeout};
+    std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const noexcept {
+        return {
+            cachedStreamBufferBytes.load(std::memory_order_acquire),
+            std::chrono::milliseconds(cachedStreamStallTimeoutMs.load(std::memory_order_acquire))
+        };
     }
 
     Json::Value GetConfigReport() const {
@@ -742,6 +768,8 @@ public:
             SaveConfigFileAtomic(options.configFile, nextSaved);
             const std::string prevLogLevel = options.logLevel;
             ApplyImmediateConfig(nextSaved.immediate, options, chat, maxNewTokensCeiling);
+            cachedStreamBufferBytes.store(options.streamBufferBytes, std::memory_order_release);
+            cachedStreamStallTimeoutMs.store(options.streamStallTimeout.count(), std::memory_order_release);
             if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
                 options.maxNewTokens = std::max<uint32_t>(1, maxNewTokensCeiling);
                 chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
@@ -1344,12 +1372,11 @@ public:
         lastCachedTokens = cachedTokens;
     }
 
-    void ObserveToken(const RequestRun* run) {
+    void ObserveFirstToken(RequestRun* run, Clock::time_point now) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
         if (found == active.end()) return;
         auto& rec = found->second.record;
-        const auto now = Clock::now();
         if (!rec.hasFirstToken) {
             rec.hasFirstToken = true;
             rec.firstTokenAt = now;
@@ -1366,25 +1393,20 @@ public:
                 pendingPrefillPeakTps = std::max(pendingPrefillPeakTps, rec.prefillTokPerS);
             }
         }
-        ++rec.liveTokens;
-        ++totalTokensGenerated;
-        rec.recentTokenTimes.push_back(now);
-        const auto cutoff = now - 1200ms;
-        while (rec.recentTokenTimes.size() > 2 && rec.recentTokenTimes.front() < cutoff) {
-            rec.recentTokenTimes.pop_front();
+        run->MarkFirstTokenRecorded(now);
+    }
+
+    void ObserveToken(RequestRun* run) {
+        if (!run) return;
+        const auto now = Clock::now();
+        if (!run->HasRecordedFirstToken()) {
+            ObserveFirstToken(run, now);
         }
-        if (rec.recentTokenTimes.size() >= 2) {
-            const double spanSec = std::chrono::duration<double>(
-                rec.recentTokenTimes.back() - rec.recentTokenTimes.front()).count();
-            if (spanSec > 0.01) {
-                rec.liveDecodeTokPerS = static_cast<double>(rec.recentTokenTimes.size() - 1) / spanSec;
-            }
-        } else if (rec.hasFirstToken) {
-            const double spanSec = std::chrono::duration<double>(now - rec.firstTokenAt).count();
-            if (spanSec > 0.01) rec.liveDecodeTokPerS = static_cast<double>(rec.liveTokens) / spanSec;
-        }
-        if (rec.liveDecodeTokPerS > 0.0) {
-            lastDecodeTokPerS = rec.liveDecodeTokPerS;
+        double liveTps = 0.0;
+        run->RecordToken(now, liveTps);
+        totalTokensGenerated.fetch_add(1, std::memory_order_relaxed);
+        if (liveTps > 0.0) {
+            lastDecodeTokPerS.store(liveTps, std::memory_order_relaxed);
         }
     }
 
@@ -1613,9 +1635,12 @@ public:
                     const auto now = Clock::now();
                     for (const auto& entry : active) {
                         const auto& rec = entry.second.record;
-                        if (rec.status == "running" && rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
-                            (now - rec.recentTokenTimes.back()) < 2500ms) {
-                            liveDecode += rec.liveDecodeTokPerS;
+                        const auto& run = entry.second.run;
+                        if (rec.status == "running" && rec.hasFirstToken && run) {
+                            const int64_t lastNs = run->LastTokenAtNs();
+                            if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                                liveDecode += run->LiveDecodeTokPerS();
+                            }
                         }
                     }
                     TelemetryHistoryPoint pt;
@@ -1918,16 +1943,17 @@ public:
         }
     }
 
-    void Observe(const RequestRun* run, size_t pending, size_t handoff, bool paused) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (pending != std::numeric_limits<size_t>::max()) peakPending = std::max<uint64_t>(peakPending, pending);
-        peakHandoff = std::max<uint64_t>(peakHandoff, handoff);
-        if (paused) ++pauseTicks;
-        const auto found = active.find(run);
-        if (found != active.end()) {
-            if (pending != std::numeric_limits<size_t>::max()) found->second.record.peakPending = std::max<uint64_t>(found->second.record.peakPending, pending);
-            if (paused) ++found->second.record.pauses;
+    static void AtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+        uint64_t cur = target.load(std::memory_order_relaxed);
+        while (cur < value && !target.compare_exchange_weak(cur, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
         }
+    }
+
+    void Observe(RequestRun* run, size_t pending, size_t handoff, bool paused) noexcept {
+        if (pending != std::numeric_limits<size_t>::max()) AtomicMax(peakPending, pending);
+        AtomicMax(peakHandoff, handoff);
+        if (paused) pauseTicks.fetch_add(1, std::memory_order_relaxed);
+        if (run) run->ObserveTransport(pending, paused);
     }
 
     void Outcome(const RequestRun* run, std::string status, std::optional<uint64_t> generated,
@@ -1936,6 +1962,11 @@ public:
         const auto found = active.find(run);
         if (found == active.end() || found->second.record.status != "running") return;
         auto& rec = found->second.record;
+        if (found->second.run) {
+            rec.liveTokens = std::max(rec.liveTokens, found->second.run->LiveTokens());
+            rec.peakPending = std::max(rec.peakPending, found->second.run->PeakPendingBytes());
+            rec.pauses = std::max(rec.pauses, found->second.run->PauseCount());
+        }
         rec.status = std::move(status);
         rec.generated = generated;
         if (!finishReason.empty()) rec.finishReason = std::move(finishReason);
@@ -1952,7 +1983,7 @@ public:
                 ? std::max(1.0, static_cast<double>(rec.durationMs) - rec.ttftMs)
                 : std::max(1.0, static_cast<double>(rec.durationMs));
             rec.decodeTokPerS = static_cast<double>(genCount) / (decodeMs / 1000.0);
-            lastDecodeTokPerS = rec.decodeTokPerS;
+            lastDecodeTokPerS.store(rec.decodeTokPerS, std::memory_order_relaxed);
         }
         rec.vramHitRate = engineTelemetry.vramHitRate;
         const auto& result = rec.status;
@@ -1975,8 +2006,12 @@ public:
             std::lock_guard<std::mutex> lock(mutex);
             const auto found = active.find(run);
             if (found == active.end() || !found->second.run->Reclaimable()) return;
+            auto& rec = found->second.record;
+            rec.liveTokens = std::max(rec.liveTokens, found->second.run->LiveTokens());
+            rec.peakPending = std::max(rec.peakPending, found->second.run->PeakPendingBytes());
+            rec.pauses = std::max(rec.pauses, found->second.run->PauseCount());
             if (recent.size() == RecentRecords) recent.pop_front();
-            recent.push_back(found->second.record);
+            recent.push_back(rec);
             active.erase(found);
         }
         idle.notify_all();
@@ -2317,8 +2352,14 @@ public:
                 detail["worker_index"] = Json::UInt64(*entry.second.record.workerIndex);
             }
             detail["cached_prompt_tokens"] = Json::UInt64(entry.second.record.cachedPromptTokens);
-            detail["peak_pending_bytes"] = Json::UInt64(entry.second.record.peakPending);
-            detail["pause_ticks"] = Json::UInt64(entry.second.record.pauses);
+            const uint64_t reqPeakPending = entry.second.run
+                ? std::max(entry.second.record.peakPending, entry.second.run->PeakPendingBytes())
+                : entry.second.record.peakPending;
+            const uint64_t reqPauses = entry.second.run
+                ? std::max(entry.second.record.pauses, entry.second.run->PauseCount())
+                : entry.second.record.pauses;
+            detail["peak_pending_bytes"] = Json::UInt64(reqPeakPending);
+            detail["pause_ticks"] = Json::UInt64(reqPauses);
             value["active_requests_detail"].append(std::move(detail));
         }
         auto& counters = value["counters"];
@@ -2330,9 +2371,9 @@ public:
         auto& transport = value["transport"];
         transport["stream_limit_bytes"] = Json::UInt64(options.streamBufferBytes);
         transport["frame_limit_bytes"] = Json::UInt64(MaxFrameBytes);
-        transport["peak_pending_bytes"] = Json::UInt64(peakPending);
-        transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
-        transport["pause_ticks"] = Json::UInt64(pauseTicks);
+        transport["peak_pending_bytes"] = Json::UInt64(peakPending.load(std::memory_order_relaxed));
+        transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff.load(std::memory_order_relaxed));
+        transport["pause_ticks"] = Json::UInt64(pauseTicks.load(std::memory_order_relaxed));
         auto& ipc = value["ipc"];
         ipc["status"] = (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
         ipc["epoch"] = llmEpoch;
@@ -2424,26 +2465,32 @@ public:
         uint64_t maxContextUsed = 0;
         uint64_t lockedSessions = 0;
 
+        const double lastDecodeSnap = lastDecodeTokPerS.load(std::memory_order_relaxed);
         Json::Value slotsArr(Json::arrayValue);
         uint32_t slotNum = 1;
         for (const auto& entry : active) {
             const auto& rec = entry.second.record;
+            const auto& run = entry.second.run;
             if (rec.status != "running") continue;
             ++activeRunning;
             const bool isGen = rec.hasFirstToken;
             if (isGen) anyGenerating = true;
             else anyReading = true;
-            activeTokens += rec.liveTokens;
+            const uint64_t liveTokens = run ? std::max(rec.liveTokens, run->LiveTokens()) : rec.liveTokens;
+            activeTokens += liveTokens;
             activePrompt += rec.promptTokens;
             activeCached += rec.cachedPromptTokens;
             activeMaxNew += rec.maxNewTokens;
             double slotLiveTps = 0.0;
-            if (isGen && !rec.recentTokenTimes.empty() && (now - rec.recentTokenTimes.back()) < 2500ms) {
-                slotLiveTps = rec.liveDecodeTokPerS;
-                liveDecodeTps += slotLiveTps;
+            if (isGen && run) {
+                const int64_t lastNs = run->LastTokenAtNs();
+                if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                    slotLiveTps = run->LiveDecodeTokPerS();
+                    liveDecodeTps += slotLiveTps;
+                }
             }
             if (rec.prefillTokPerS > 0.0) activePrefillTps = rec.prefillTokPerS;
-            const uint64_t ctxUsed = rec.promptTokens + rec.liveTokens;
+            const uint64_t ctxUsed = rec.promptTokens + liveTokens;
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
 
             Json::Value s(Json::objectValue);
@@ -2456,8 +2503,8 @@ public:
             s["locked"] = rec.sessionLocked;
             s["mode"] = "chat";
             s["live_tok_per_s"] = slotLiveTps;
-            s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeTokPerS;
-            s["output_tokens"] = Json::UInt64(rec.liveTokens);
+            s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeSnap;
+            s["output_tokens"] = Json::UInt64(liveTokens);
             s["max_new_tokens"] = Json::UInt64(rec.maxNewTokens);
             s["prompt_tokens"] = Json::UInt64(rec.promptTokens);
             s["cached_tokens"] = Json::UInt64(rec.cachedPromptTokens);
@@ -2491,7 +2538,7 @@ public:
                 s["locked"] = cs.locked;
                 s["mode"] = "cached";
                 s["live_tok_per_s"] = 0.0;
-                s["last_tok_per_s"] = lastDecodeTokPerS;
+                s["last_tok_per_s"] = lastDecodeSnap;
                 s["output_tokens"] = Json::UInt64(0);
                 s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
                 s["prompt_tokens"] = Json::UInt64(ctxUsed);
@@ -2559,13 +2606,13 @@ public:
 
         auto& spd = root["speed"];
         spd["decode_tok_per_s"] = liveDecodeTps;
-        spd["last_decode_tok_per_s"] = lastDecodeTokPerS;
+        spd["last_decode_tok_per_s"] = lastDecodeSnap;
         spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : lastPrefillTokPerS;
         spd["last_ttft_ms"] = lastTtftMs;
         spd["last_prompt_tokens"] = Json::UInt64(lastPromptTokens);
         spd["last_cached_tokens"] = Json::UInt64(lastCachedTokens);
         spd["total_requests_served"] = Json::UInt64(completed + failed);
-        spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated);
+        spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated.load(std::memory_order_relaxed));
 
         const HardwareSnapshot effectiveHardware = FilterAndOrderHardwareGpus(
             latestHardware, BuildEffectiveL0LuidOrderLocked(), HasUserTelemetryGpuOverride());
@@ -2649,10 +2696,13 @@ public:
             double wLiveTps = 0.0;
             for (const auto& entry : active) {
                 const auto& rec = entry.second.record;
+                const auto& run = entry.second.run;
                 if (rec.status == "running" && rec.workerIndex && *rec.workerIndex == wi &&
-                    rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
-                    (now - rec.recentTokenTimes.back()) < 2500ms) {
-                    wLiveTps += rec.liveDecodeTokPerS;
+                    rec.hasFirstToken && run) {
+                    const int64_t lastNs = run->LastTokenAtNs();
+                    if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                        wLiveTps += run->LiveDecodeTokPerS();
+                    }
                 }
             }
             uint64_t wUsmBytes = 0;
@@ -2943,7 +2993,9 @@ private:
     std::atomic<uint64_t> nextId{0};
     uint64_t admitted = 0, rejected = 0, completed = 0, failed = 0, cancelled = 0;
     uint64_t disconnectCancellations = 0, slowCancellations = 0;
-    uint64_t peakPending = 0, peakHandoff = 0, pauseTicks = 0;
+    std::atomic<uint64_t> peakPending{0}, peakHandoff{0}, pauseTicks{0};
+    std::atomic<size_t> cachedStreamBufferBytes{524288};
+    std::atomic<int64_t> cachedStreamStallTimeoutMs{30000};
     uint64_t connectionsAccepted = 0, connectionsClosed = 0, reusedRejected = 0;
     uint64_t socketOptionCallbacks = 0, socketOptionFailures = 0;
     int minSendBuffer = 0, maxSendBuffer = 0;
@@ -2968,9 +3020,10 @@ private:
     EngineTelemetryState engineTelemetry;
     std::deque<TelemetryHistoryPoint> telemetryHistory;
     int configuredCpuThreads = 0;
-    uint64_t totalTokensGenerated = 0;
+    std::atomic<uint64_t> totalTokensGenerated{0};
     uint64_t lastPromptTokens = 0, lastCachedTokens = 0;
-    double lastDecodeTokPerS = 0.0, lastPrefillTokPerS = 0.0, lastTtftMs = 0.0;
+    std::atomic<double> lastDecodeTokPerS{0.0};
+    double lastPrefillTokPerS = 0.0, lastTtftMs = 0.0;
     double pendingPrefillPeakTps = 0.0;
 };
 
@@ -3077,6 +3130,40 @@ void RequestRun::JobFinished() {
     if (auto service = owner.lock()) service->Retire(this);
 }
 
+void RequestRun::ObserveTransport(size_t pending, bool paused) noexcept {
+    if (pending != std::numeric_limits<size_t>::max()) {
+        Service::AtomicMax(peakPendingBytes, pending);
+    }
+    if (paused) {
+        pauseCount.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RequestRun::RecordToken(Clock::time_point now, double& outLiveTps) {
+    const uint64_t count = liveTokenCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    recentTokenTimes.push_back(now);
+    const auto cutoff = now - 1200ms;
+    while (recentTokenTimes.size() > 2 && recentTokenTimes.front() < cutoff) {
+        recentTokenTimes.pop_front();
+    }
+    double tps = liveDecodeTps.load(std::memory_order_relaxed);
+    if (recentTokenTimes.size() >= 2) {
+        const double spanSec = std::chrono::duration<double>(
+            recentTokenTimes.back() - recentTokenTimes.front()).count();
+        if (spanSec > 0.01) {
+            tps = static_cast<double>(recentTokenTimes.size() - 1) / spanSec;
+        }
+    } else if (firstTokenRecorded) {
+        const double spanSec = std::chrono::duration<double>(now - firstTokenAt).count();
+        if (spanSec > 0.01) {
+            tps = static_cast<double>(count) / spanSec;
+        }
+    }
+    outLiveTps = tps;
+    liveDecodeTps.store(tps, std::memory_order_relaxed);
+    lastTokenAtNs.store(now.time_since_epoch().count(), std::memory_order_release);
+}
+
 bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
     if (allowAfterTimeout) {
         if (cancelled.load() || ioFailed.load()) return false;
@@ -3085,25 +3172,36 @@ bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
     }
     if (frame.size() > MaxFrameBytes) throw ApiError(500, "stream_frame_too_large", "A formatted stream event exceeds the frame limit");
     const auto bytes = frame.size();
+    auto service = owner.lock();
+    const size_t limit = service ? service->SnapshotTransportLimits().first : MaxFrameBytes;
+    const size_t highWater = std::min(limit, MaxFrameBytes);
+    size_t queuedBytes = 0;
+    bool shouldSchedulePump = false;
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!pendingFrames.empty() && pendingFrameBytes + bytes > highWater &&
+               !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load())) {
+            changed.wait_for(lock, 10ms);
+            if (!allowAfterTimeout && HasTimeout() && !timedOut.load() && Clock::now() >= Deadline()) {
+                lock.unlock();
+                MarkTimedOut();
+                lock.lock();
+            }
+        }
         if (cancelled.load() || ioFailed.load() || (!allowAfterTimeout && timedOut.load())) return false;
-        if (framePending) throw std::logic_error("Only one HTTP handoff frame is permitted");
-        stagedFrame = std::move(frame);
-        framePending = true;
-    }
-    if (auto service = owner.lock()) service->Observe(this, 0, bytes, false);
-    // One job waits for acceptance before queuing another callback or reading
-    // another IPC token. This also bounds the cross-thread loop handoff.
-    loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
-    std::unique_lock<std::mutex> lock(mutex);
-    while (framePending && !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load())) {
-        changed.wait_for(lock, 10ms);
-        if (!allowAfterTimeout && HasTimeout() && !timedOut.load() && Clock::now() >= Deadline()) {
-            lock.unlock(); MarkTimedOut(); lock.lock();
+        pendingFrames.push_back(std::move(frame));
+        pendingFrameBytes += bytes;
+        queuedBytes = pendingFrameBytes;
+        if (!pumpScheduled) {
+            pumpScheduled = true;
+            shouldSchedulePump = true;
         }
     }
-    return !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load());
+    if (service) service->Observe(this, 0, queuedBytes, false);
+    if (shouldSchedulePump) {
+        loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
+    }
+    return true;
 }
 
 bool RequestRun::OfferAll(std::vector<std::string> frames, bool allowAfterTimeout) {
@@ -3217,13 +3315,13 @@ void RequestRun::SendError(const ApiError& error, ChatOutput* output) {
         bool busyPending = false;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            if (framePending) {
+            if (!pendingFrames.empty()) {
                 changed.wait_for(lock, 500ms, [&] {
-                    return !framePending || cancelled.load() || ioFailed.load();
+                    return pendingFrames.empty() || cancelled.load() || ioFailed.load();
                 });
             }
             if (cancelled.load() || ioFailed.load()) return;
-            busyPending = framePending;
+            busyPending = !pendingFrames.empty();
         }
         if (busyPending) {
             Cancel(timedOut.load() ? "request_timeout" : "response_failed");
@@ -3246,72 +3344,146 @@ void RequestRun::Pump() {
     loop->assertInLoopThread();
     if (cancelled.load() || ioFailed.load()) { CloseOnLoop(true); return; }
     if (draining) { DrainOnLoop(); return; }
-    if (!stream) return;
+    if (!stream) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pumpScheduled = false;
+        return;
+    }
     auto conn = connection.lock();
     auto service = owner.lock();
     if (!conn || !conn->connected() || !service) { Cancel("disconnect"); return; }
-    std::string frame;
-    { std::lock_guard<std::mutex> lock(mutex); if (!framePending) return; frame = stagedFrame; }
-    const size_t pending = conn->pendingWriteBytes();
+
     const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
-    service->Observe(this, pending, frame.size(), false);
-    // Unsupported TLS/file/synchronous-stream nodes fail closed. The getter
-    // counts actual ordinary/async buffer bytes, including earlier HTTP writes.
-    if (pending == std::numeric_limits<size_t>::max() || pending > limit) { Cancel("transport_limit"); return; }
-    const size_t required = ChunkBytes(frame.size()) + ClosingChunkBytes;
-    if (required > limit - pending) {
-        service->Observe(this, pending, frame.size(), true);
-        if (stalledAt == Clock::time_point{}) stalledAt = Clock::now();
-        if (Clock::now() - stalledAt >= stallTimeout) { Cancel("slow_client"); return; }
-        SchedulePump();
-        return;
+    bool wokeProducer = false;
+    bool shouldFinishStream = false;
+
+    for (;;) {
+        const size_t pending = conn->pendingWriteBytes();
+        // Unsupported TLS/file/synchronous-stream nodes fail closed. The getter
+        // counts actual ordinary/async buffer bytes, including earlier HTTP writes.
+        if (pending == std::numeric_limits<size_t>::max() || pending > limit) {
+            service->Observe(this, pending, 0, false);
+            Cancel("transport_limit");
+            return;
+        }
+
+        std::string frame;
+        size_t frameBytes = 0;
+        bool stalled = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (cancelled.load() || ioFailed.load()) {
+                pumpScheduled = false;
+                break;
+            }
+            if (pendingFrames.empty()) {
+                pumpScheduled = false;
+                shouldFinishStream = streamEndRequested;
+                break;
+            }
+            frameBytes = pendingFrames.front().size();
+            const size_t required = ChunkBytes(frameBytes) + ClosingChunkBytes;
+            if (required > limit - pending) {
+                pumpScheduled = true;
+                stalled = true;
+            } else {
+                frame = std::move(pendingFrames.front());
+                pendingFrames.pop_front();
+                pendingFrameBytes -= frameBytes;
+            }
+        }
+
+        if (stalled) {
+            if (wokeProducer) changed.notify_all();
+            service->Observe(this, pending, frameBytes, true);
+            if (stalledAt == Clock::time_point{}) stalledAt = Clock::now();
+            if (Clock::now() - stalledAt >= stallTimeout) { Cancel("slow_client"); return; }
+            SchedulePump();
+            return;
+        }
+
+        stalledAt = Clock::time_point{};
+        service->Observe(this, pending, frameBytes, false);
+        const bool isDoneFrame = (frame == "data: [DONE]\n\n");
+        if (cancelled.load() || ioFailed.load()) {
+            CloseOnLoop(true);
+            return;
+        }
+        if (!stream->send(frame)) {
+            ioFailed.store(true);
+            CloseOnLoop(true);
+            return;
+        }
+        service->Observe(this, conn->pendingWriteBytes(), 0, false);
+        if (isDoneFrame) {
+            std::lock_guard<std::mutex> lock(mutex);
+            // Mark terminal delivery complete only after stream->send(frame) succeeds.
+            if (!cancelled.load() && !ioFailed.load()) {
+                deliveryComplete.store(true);
+            }
+        }
+        wokeProducer = true;
     }
-    stalledAt = Clock::time_point{};
-    const bool isDoneFrame = (frame == "data: [DONE]\n\n");
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (cancelled.load() || ioFailed.load()) return;
-    }
-    if (!stream->send(frame)) {
-        ioFailed.store(true);
+
+    if (cancelled.load() || ioFailed.load()) {
         CloseOnLoop(true);
         return;
     }
-    service->Observe(this, conn->pendingWriteBytes(), 0, false);
+    if (shouldFinishStream) {
+        BeginDrainOnLoop();
+        return;
+    }
+    if (wokeProducer) {
+        changed.notify_all();
+    }
+}
+
+void RequestRun::BeginDrainOnLoop() {
+    loop->assertInLoopThread();
+    if (cancelled.load() || ioFailed.load()) { CloseOnLoop(true); return; }
+    if (draining) { DrainOnLoop(); return; }
+    draining = true;
+    if (stream) { stream->close(); stream.reset(); }
+    auto service = owner.lock();
+    if (!service) { CloseOnLoop(true); return; }
+    const auto now = Clock::now();
+    const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
+    (void)limit;
+    drainStallWindow = service->options.drainTimeout;
+    drainDeadline = now + drainStallWindow;
+    drainMaxDeadline = now + std::max(drainStallWindow, stallTimeout);
+    if (auto conn = connection.lock()) {
+        lastDrainPendingBytes = conn->pendingWriteBytes();
+        conn->shutdown();
+    } else {
+        lastDrainPendingBytes = 0;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex);
-        // Mark terminal delivery complete only after stream->send(frame) succeeds.
-        if (isDoneFrame && !cancelled.load() && !ioFailed.load()) {
-            deliveryComplete.store(true);
-        }
-        stagedFrame.clear();
-        framePending = false;
+        drainStarted = true;
     }
     changed.notify_all();
+    DrainOnLoop();
 }
 
 void RequestRun::EndStream() {
-    loop->queueInLoop([self = shared_from_this()] {
-        self->loop->assertInLoopThread();
-        if (self->cancelled.load()) { self->CloseOnLoop(true); return; }
-        self->draining = true;
-        if (self->stream) { self->stream->close(); self->stream.reset(); }
-        auto service = self->owner.lock();
-        if (!service) { self->CloseOnLoop(true); return; }
-        const auto now = Clock::now();
-        const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
-        (void)limit;
-        self->drainStallWindow = service->options.drainTimeout;
-        self->drainDeadline = now + self->drainStallWindow;
-        self->drainMaxDeadline = now + std::max(self->drainStallWindow, stallTimeout);
-        if (auto conn = self->connection.lock()) {
-            self->lastDrainPendingBytes = conn->pendingWriteBytes();
-            conn->shutdown();
-        } else {
-            self->lastDrainPendingBytes = 0;
+    bool shouldSchedulePump = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (cancelled.load() || ioFailed.load() || ioDone.load()) return;
+        streamEndRequested = true;
+        if (!pumpScheduled && !drainStarted) {
+            pumpScheduled = true;
+            shouldSchedulePump = true;
         }
-        self->DrainOnLoop();
-    });
+    }
+    if (shouldSchedulePump) {
+        loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    while (!drainStarted && !cancelled.load() && !ioFailed.load() && !ioDone.load()) {
+        changed.wait_for(lock, 10ms);
+    }
 }
 
 void RequestRun::DrainOnLoop() {
@@ -3347,7 +3519,13 @@ void RequestRun::CloseOnLoop(bool force) {
     if (timer != trantor::InvalidTimerId) loop->invalidateTimer(timer);
     timer = trantor::InvalidTimerId;
     if (stream) { stream->close(); stream.reset(); }
-    { std::lock_guard<std::mutex> lock(mutex); stagedFrame.clear(); framePending = false; }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        pendingFrames.clear();
+        pendingFrameBytes = 0;
+        pumpScheduled = false;
+        streamEndRequested = false;
+    }
     if (force) if (auto conn = connection.lock()) if (!conn->disconnected()) conn->forceClose();
     MarkIoDone();
 }

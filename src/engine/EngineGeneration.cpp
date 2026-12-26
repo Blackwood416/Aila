@@ -623,25 +623,16 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             gen_config.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
             total_vision_tokens == 0 && total_audio_tokens == 0) {
             std::string stable_err;
-            aila::chat::ChatFormatTextResult stable_rendered;
-            if (chat_formatter_.render_text(make_chat_format_input(chat_request), false, stable_rendered, &stable_err)) {
-                std::vector<int> stable_ids = tokenizer_.encode(stable_rendered.text);
-                if (!stable_ids.empty() && stable_ids.size() < full_ids.size() &&
-                    std::equal(stable_ids.begin(), stable_ids.end(), full_ids.begin())) {
-                    recurrent_prefill_anchor = static_cast<int>(stable_ids.size());
-                    std::vector<int> assistant_header;
-                    assistant_header.push_back(tokenizer_.im_start_id());
-                    auto assistant_header_text = tokenizer_.encode("assistant\n");
-                    assistant_header.insert(assistant_header.end(),
-                                            assistant_header_text.begin(),
-                                            assistant_header_text.end());
-                    if (stable_ids.size() + assistant_header.size() < full_ids.size() &&
-                        std::equal(assistant_header.begin(), assistant_header.end(),
-                                   full_ids.begin() + static_cast<std::ptrdiff_t>(stable_ids.size()))) {
-                        recurrent_prefill_anchor += static_cast<int>(assistant_header.size());
-                    }
-                }
-            } else {
+            const auto anchor_result = aila::chat::resolve_recurrent_prefill_anchor(
+                chat_formatter_,
+                make_chat_format_input(chat_request),
+                rendered,
+                full_ids,
+                tokenizer_.im_start_id(),
+                [&](const std::string& text) { return tokenizer_.encode(text); },
+                &stable_err);
+            recurrent_prefill_anchor = static_cast<int>(anchor_result.anchor);
+            if (!stable_err.empty()) {
                 AILA_LOG_WARN("[GenerateMessages] Stable-prefix render failed; skipping recurrent prefill anchor: %s",
                               stable_err.c_str());
             }
@@ -1358,6 +1349,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             bool stop_decode = false;
             int available_tokens = 1;
             std::vector<int> host_tokens(static_cast<size_t>(max_new_tokens));
+            std::vector<uint8_t> host_token_ready(static_cast<size_t>(max_new_tokens), 0);
             int* generated_tokens_device = static_cast<int*>(
                 ctx_->alloc_device(static_cast<size_t>(max_new_tokens + 1) * sizeof(int)));
             if (tuned_cfg.do_sample) {
@@ -1365,7 +1357,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                tuned_cfg, ops::next_sampling_uniform(),
                                                generated_tokens_device);
             } else {
-                ops::argmax(*ctx_, logits, config_.vocab_size, generated_tokens_device);
+                int precomputed_id = 0;
+                if (ctx_->consume_precomputed_argmax(logits.data(), config_.vocab_size, &precomputed_id)) {
+                    host_tokens[0] = precomputed_id;
+                    host_token_ready[0] = 1;
+                    ctx_->set_cached_device_token(generated_tokens_device, precomputed_id);
+                } else {
+                    ops::argmax(*ctx_, logits, config_.vocab_size, generated_tokens_device);
+                }
             }
 
             while (generated_count < max_new_tokens && !stop_decode) {
@@ -1375,7 +1374,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 while (available_tokens < chunk_end) {
                     int current_index = available_tokens - 1;
                     ForwardOptions step_options = forward_options;
-                    if (current_index < chunk_begin) {
+                    if (host_token_ready[static_cast<size_t>(current_index)] ||
+                        current_index < chunk_begin) {
                         step_options.host_token_ids = &host_tokens[static_cast<size_t>(current_index)];
                     }
                     Tensor& logits_next = backend_->forward(*ctx_, generated_tokens_device + current_index, 1, step_options);
@@ -1384,17 +1384,44 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                        tuned_cfg, ops::next_sampling_uniform(),
                                                        generated_tokens_device + available_tokens);
                     } else {
-                        ops::argmax(*ctx_, logits_next, config_.vocab_size,
-                                    generated_tokens_device + available_tokens);
+                        int precomputed_id = 0;
+                        if (ctx_->consume_precomputed_argmax(logits_next.data(), config_.vocab_size, &precomputed_id)) {
+                            host_tokens[static_cast<size_t>(available_tokens)] = precomputed_id;
+                            host_token_ready[static_cast<size_t>(available_tokens)] = 1;
+                            ctx_->set_cached_device_token(generated_tokens_device + available_tokens, precomputed_id);
+                        } else {
+                            ops::argmax(*ctx_, logits_next, config_.vocab_size,
+                                        generated_tokens_device + available_tokens);
+                        }
                     }
                     ++available_tokens;
                 }
 
-                int copied = chunk_end - chunk_begin;
-                auto copy_evt = ctx_->memcpy_d2h_async(host_tokens.data() + chunk_begin,
-                                                       generated_tokens_device + chunk_begin,
-                                                       static_cast<size_t>(copied) * sizeof(int));
-                copy_evt.wait();
+                bool has_pending_copy = false;
+                sycl::event last_copy_evt;
+                int idx = chunk_begin;
+                while (idx < chunk_end) {
+                    if (host_token_ready[static_cast<size_t>(idx)]) {
+                        ++idx;
+                        continue;
+                    }
+                    int run_begin = idx;
+                    while (idx < chunk_end && !host_token_ready[static_cast<size_t>(idx)]) {
+                        ++idx;
+                    }
+                    int run_len = idx - run_begin;
+                    last_copy_evt = ctx_->memcpy_d2h_async(
+                        host_tokens.data() + run_begin,
+                        generated_tokens_device + run_begin,
+                        static_cast<size_t>(run_len) * sizeof(int));
+                    has_pending_copy = true;
+                    for (int k = run_begin; k < idx; ++k) {
+                        host_token_ready[static_cast<size_t>(k)] = 1;
+                    }
+                }
+                if (has_pending_copy) {
+                    last_copy_evt.wait();
+                }
 
                 for (int i = chunk_begin; i < chunk_end; ++i) {
                     int current_token = host_tokens[i];
@@ -1438,8 +1465,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             }
             ctx_->free_device(generated_tokens_device);
         } else {
+                ops::TokenFrequencyTracker token_frequencies;
                 int next_token = ops::sample_with_config(*ctx_, logits, config_.vocab_size,
-                                                         tuned_cfg, generated_token_ids);
+                                                         tuned_cfg, token_frequencies);
                 int* current_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
                 int* next_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
                 ctx_->memcpy_h2d(current_token_device, &next_token, sizeof(int));
@@ -1471,6 +1499,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     generated_token_ids.push_back(current_token);
+                    token_frequencies.record(current_token);
                     int step_index = generated_count;
                     generated_count++;
                     if (same_token_run >= 48) {
@@ -1516,7 +1545,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         next_token = pop_forced_token();
                     } else {
                         next_token = ops::sample_with_config(*ctx_, logits_next, config_.vocab_size,
-                                                             tuned_cfg, generated_token_ids);
+                                                             tuned_cfg, token_frequencies);
                     }
                     ctx_->memcpy_h2d(next_token_device, &next_token, sizeof(int));
                     std::swap(current_token_device, next_token_device);

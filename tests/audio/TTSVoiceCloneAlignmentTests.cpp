@@ -1,10 +1,14 @@
+#include "../TestCommon.hpp"
 #include "engine/Engine.hpp"
+#include <filesystem>
 #include <iostream>
 #include <vector>
 #include <string>
 #include <cmath>
 #include <numeric>
 #include <mutex>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -47,10 +51,10 @@ TestContext g_ctx;
 
 } // anonymous namespace
 
-void test_tokenization_helper() {
+void test_tokenization_helper(const std::string& model_dir) {
     std::cout << "[Test] TTS Tokenization helper purity..." << std::endl;
     InferenceEngine engine;
-    bool ok = engine.init("models/Qwen3-TTS-12Hz-0.6B-Base", 4096);
+    bool ok = engine.init(model_dir, 4096);
     EXPECT_TRUE(ok);
     if (!ok) return;
 
@@ -72,10 +76,11 @@ void test_tokenization_helper() {
     }
 }
 
-void test_blocking_streaming_e2e_parity_and_rms() {
+void test_blocking_streaming_e2e_parity_and_rms(const std::string& model_dir,
+                                                const std::string& ref_wav_path) {
     std::cout << "[Test] TTS E2E Blocking vs Streaming parity and RMS validation..." << std::endl;
     InferenceEngine engine;
-    bool ok = engine.init("models/Qwen3-TTS-12Hz-0.6B-Base", 4096);
+    bool ok = engine.init(model_dir, 4096);
     EXPECT_TRUE(ok);
     if (!ok) return;
 
@@ -92,7 +97,7 @@ void test_blocking_streaming_e2e_parity_and_rms() {
     std::vector<float> blocking_samples;
     bool b_ok = engine.synthesizeSpeech(
         "你好，世界。",
-        "ref_test.wav",
+        ref_wav_path,
         "", // speaker_name
         "", // instruct
         "chinese",
@@ -109,7 +114,7 @@ void test_blocking_streaming_e2e_parity_and_rms() {
     std::mutex stream_mtx;
     auto worker = engine.synthesizeSpeechStream(
         "你好，世界。",
-        "ref_test.wav",
+        ref_wav_path,
         "", // speaker_name
         "", // instruct
         "chinese",
@@ -159,13 +164,40 @@ void test_blocking_streaming_e2e_parity_and_rms() {
     EXPECT_GE(max_peak, 0.5f);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_model_dir;
+    std::string cli_ref_wav;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model_dir = argv[++i];
+        } else if (arg == "--ref-wav" && i + 1 < argc) {
+            cli_ref_wav = argv[++i];
+        }
+    }
+
+    const std::string model_dir = aila::test::resolve_fixture_path(
+        cli_model_dir, "AILA_TTS_MODEL_DIR", "models/Qwen3-TTS-12Hz-0.6B-Base");
+    const std::string ref_wav_path = aila::test::resolve_fixture_path(
+        cli_ref_wav, "AILA_TTS_REF_WAV", "ref_test.wav");
+
+    if (model_dir.empty() || !fs::exists(model_dir)) {
+        std::cout << "[SKIP] TTS model directory not found at '" << model_dir
+                  << "' (set AILA_TTS_MODEL_DIR or pass --model <dir>)." << std::endl;
+        return aila::test::kSkipReturnCode;
+    }
+    if (ref_wav_path.empty() || !fs::exists(ref_wav_path)) {
+        std::cout << "[SKIP] Reference WAV fixture not found at '" << ref_wav_path
+                  << "' (set AILA_TTS_REF_WAV or pass --ref-wav <path>)." << std::endl;
+        return aila::test::kSkipReturnCode;
+    }
+
     std::cout << "========================================" << std::endl;
     std::cout << "  Running TTS Voice Clone Alignment Tests" << std::endl;
     std::cout << "========================================" << std::endl;
 
-    test_tokenization_helper();
-    test_blocking_streaming_e2e_parity_and_rms();
+    test_tokenization_helper(model_dir);
+    test_blocking_streaming_e2e_parity_and_rms(model_dir, ref_wav_path);
 
     std::cout << "========================================" << std::endl;
     std::cout << "  Alignment Tests: " << g_ctx.passed << " passed, " << g_ctx.failed << " failed" << std::endl;

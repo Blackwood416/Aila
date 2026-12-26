@@ -1,4 +1,5 @@
 #define _CRT_SECURE_NO_WARNINGS
+#include "../TestCommon.hpp"
 #include "models/Qwen4ExpExpertReader.hpp"
 #include "utils/SafeTensors.hpp"
 
@@ -23,15 +24,10 @@ void expect(bool cond, const std::string& msg) {
     }
 }
 
-static std::string resolve_qwen4exp_model_dir() {
-    const char* env_dir = std::getenv("AILA_QWEN4EXP_MODEL_DIR");
-    if (env_dir && fs::exists(env_dir)) return env_dir;
-    const std::string candidate_d = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (std::filesystem::exists(candidate_d)) return candidate_d;
-    const std::string candidate_c = "C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_c)) return candidate_c;
-    const std::string candidate_f = "F:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_f)) return candidate_f;
+static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
+    const std::string dir =
+        aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
+    if (!dir.empty() && fs::exists(dir)) return dir;
     return "";
 }
 
@@ -232,9 +228,15 @@ void test_sliced_multipart_reads() {
     std::cout << "  Multi-part sliced reads assembled 100% bitwise identical! [PASSED]\n";
 }
 
-void test_first_vs_second_read_latency_comparison() {
+bool test_first_vs_second_read_latency_comparison(const std::string& cli_model_dir, bool real_only = false) {
     std::cout << "[Test 4] Comparing first-read vs second-read latency on real or synthetic weights...\n";
-    const std::string real_dir = resolve_qwen4exp_model_dir();
+    const std::string real_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+
+    if (real_only && real_dir.empty()) {
+        std::cout << "[SKIP] Real Qwen4Exp model directory not configured or missing "
+                     "(set AILA_QWEN4EXP_MODEL_DIR or pass --model <dir>).\n";
+        return false;
+    }
 
     if (!real_dir.empty()) {
         std::cout << "  Using real Qwen3.8-Flash-Next model at: " << real_dir << "\n";
@@ -353,6 +355,7 @@ void test_first_vs_second_read_latency_comparison() {
                   << " ReadFile 2nd=" << rf2_ms << " ms,"
                   << " Mmap=" << mmap_ms << " ms [PASSED]\n";
     }
+    return true;
 }
 
 void test_cancellation_and_boundaries() {
@@ -480,18 +483,35 @@ void test_non_compact_unnested_float_absmax() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_model_dir;
+    bool real_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model_dir = argv[++i];
+        } else if (arg == "--real-only") {
+            real_only = true;
+        }
+    }
+
     try {
         std::cout << "========================================\n";
         std::cout << "  Qwen4Exp ExpertReader Unit Tests (H4) \n";
         std::cout << "========================================\n";
 
-        test_filespan_population();
-        test_mmap_vs_overlapped_readfile_exact_match();
-        test_sliced_multipart_reads();
-        test_first_vs_second_read_latency_comparison();
-        test_cancellation_and_boundaries();
-        test_non_compact_unnested_float_absmax();
+        if (real_only) {
+            if (!test_first_vs_second_read_latency_comparison(cli_model_dir, /*real_only=*/true)) {
+                return aila::test::kSkipReturnCode;
+            }
+        } else {
+            test_filespan_population();
+            test_mmap_vs_overlapped_readfile_exact_match();
+            test_sliced_multipart_reads();
+            (void)test_first_vs_second_read_latency_comparison(cli_model_dir, /*real_only=*/false);
+            test_cancellation_and_boundaries();
+            test_non_compact_unnested_float_absmax();
+        }
 
         std::cout << "========================================\n";
         std::cout << "  All H4 ExpertReader Tests PASSED!     \n";

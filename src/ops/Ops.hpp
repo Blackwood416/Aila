@@ -4,6 +4,7 @@
 #include "../core/Tensor.hpp"
 #include "engine/Types.hpp"
 #include "GraphControl.hpp"
+#include "HostSampling.hpp"
 #include "QsaKvStreamOps.hpp"
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -644,17 +645,33 @@ namespace ops {
                          float presence_penalty,
                          float frequency_penalty);
 
+    void apply_penalties(float* logits_f, int vocab_size,
+                         const TokenFrequencyTracker& tracker,
+                         float repetition_penalty,
+                         float presence_penalty,
+                         float frequency_penalty);
+
     // Unified sampling: D2H logits → penalties → temperature → top-k → sample/argmax
     // Returns sampled token ID.
     int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                            const GenerationConfig& gen_config,
                            const std::vector<int>& generated_ids);
 
+    int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
+                           const GenerationConfig& gen_config,
+                           const TokenFrequencyTracker& tracker);
+
     // Explicit request-owned RNG for interleaved sessions. The legacy overload
     // retains its thread-local seed behavior.
     int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                            const GenerationConfig& gen_config,
                            const std::vector<int>& generated_ids,
+                           std::mt19937& rng,
+                           const std::vector<int>* banned_ids = nullptr);
+
+    int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
+                           const GenerationConfig& gen_config,
+                           const TokenFrequencyTracker& tracker,
                            std::mt19937& rng,
                            const std::vector<int>* banned_ids = nullptr);
 

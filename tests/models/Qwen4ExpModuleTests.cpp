@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "../TestEnvUtils.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
@@ -805,16 +806,8 @@ void test_ple_ticket_pipeline(Context& ctx) {
 // 3. Real Model Integration Test (if present)
 // ---------------------------------------------------------------------------
 
-static std::string resolve_qwen4exp_model_dir() {
-    const std::string env_dir = aila::env::read_string("AILA_QWEN4EXP_MODEL_DIR", "");
-    if (!env_dir.empty() && fs::exists(env_dir)) return env_dir;
-    const std::string candidate_d = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (std::filesystem::exists(candidate_d)) return candidate_d;
-    const std::string candidate_c = "C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_c)) return candidate_c;
-    const std::string candidate_f = "F:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_f)) return candidate_f;
-    return candidate_c;
+static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
+    return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
 
 void test_vision_text_replay_boundary(Context& ctx) {
@@ -1203,12 +1196,12 @@ ModelWeights& get_shared_real_model_weights(Context& ctx, const std::string& mod
     return *s_weights;
 }
 
-void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        expect(!pleOnly, "--ple-only requires a real model");
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model tests.\n";
-        return;
+bool test_real_model_ple_and_cache_if_present(Context& ctx, const std::string& cli_model_dir = {}, bool pleOnly = false) {
+    (void)pleOnly;
+    const std::string model_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
+        std::cout << "[Test] Real model directory not configured or missing, skipping real model tests.\n";
+        return false;
     }
 
     std::cout << "[Test] Loading real model lazy index from " << model_dir << "...\n";
@@ -1340,6 +1333,7 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
         expect(ahead.prev_tokens==std::array<int,2>{changed[5],changed[6]},"PLE retry committed stale input");
         std::cout<<"[PASS] Real PLE lookahead: chained banks, exact outputs/state, discarded input, no new USM\n";
     }
+    return true;
 }
 
 void test_qsa_indexer_long_context_dispatch(Context& ctx) {
@@ -1567,11 +1561,11 @@ void test_qsa_causal_prefill_append_chunk(Context& ctx) {
     std::cout << "[PASS] QSA append chunk uses per-query causal prefixes across visible lengths 2051..2054, including incomplete tails.\n";
 }
 
-void test_real_model_qsa_indexer_weights_if_present(Context& ctx) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model QSA indexer tests.\n";
-        return;
+bool test_real_model_qsa_indexer_weights_if_present(Context& ctx, const std::string& cli_model_dir = {}) {
+    const std::string model_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
+        std::cout << "[Test] Real model directory not configured or missing, skipping real model QSA indexer tests.\n";
+        return false;
     }
 
     std::cout << "[Test] Verifying QSA Indexer weights on real model from " << model_dir << "...\n";
@@ -1607,13 +1601,14 @@ void test_real_model_qsa_indexer_weights_if_present(Context& ctx) {
     }
     expect(verified_layers == 12, "Expected 12 full attention layers with QSA indexers, verified: " + std::to_string(verified_layers));
     std::cout << "[PASS] Verified all 12 QSA Indexer weight tensors (index_qk_proj [640, 2560], q_layernorm [128], k_layernorm [128]).\n";
+    return true;
 }
 
-void test_real_model_qsa_indexer_fixture(Context& ctx) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model QSA fixture test.\n";
-        return;
+bool test_real_model_qsa_indexer_fixture(Context& ctx, const std::string& cli_model_dir = {}) {
+    const std::string model_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
+        std::cout << "[Test] Real model directory not configured or missing, skipping real model QSA fixture test.\n";
+        return false;
     }
 
     std::cout << "[Test] Running real-checkpoint layer 11 QSA indexer fixture test (F4 precision & margin audit)...\n";
@@ -1787,6 +1782,7 @@ void test_real_model_qsa_indexer_fixture(Context& ctx) {
     std::cout << "[PASS] Real-model QSA fixture with Compressed K: Top-512 set agreement with upstream="
               << (comp_agreement * 100.0f) << "%\n";
     expect(comp_agreement >= 0.98f, "Compressed K agreement with upstream reference must be >= 98%");
+    return true;
 }
 
 void test_qsa_dense_prefill_buffer_bounds(Context& ctx) {
@@ -2991,29 +2987,56 @@ void test_fused_resident_router_bitwise(Context& ctx) {
 
 int main(int argc, char** argv) {
     aila::env::enable_l0_copy_engine();
+    std::string cli_model_dir;
+    bool vision_text_replay_only = false;
+    bool gdn_graph_state_only = false;
+    bool ple_only = false;
+    bool real_model_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model_dir = argv[++i];
+        } else if (arg == "--vision-text-replay-only") {
+            vision_text_replay_only = true;
+        } else if (arg == "--gdn-graph-state-only") {
+            gdn_graph_state_only = true;
+        } else if (arg == "--ple-only") {
+            ple_only = true;
+        } else if (arg == "--real-model") {
+            real_model_only = true;
+        }
+    }
+
     try {
         Context ctx;
-        if (argc == 2 && std::string(argv[1]) == "--vision-text-replay-only") {
+        if (vision_text_replay_only) {
             test_vision_text_replay_boundary(ctx);
             std::cout << "AilaQwen4ExpModuleTests: VISION TEXT REPLAY PASSED\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--gdn-graph-state-only") {
+        if (gdn_graph_state_only) {
             test_graph_gdn_device_head_state(ctx);
             std::cout << "AilaQwen4ExpModuleTests: GDN GRAPH STATE PASSED\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--ple-only") {
-            test_real_model_ple_and_cache_if_present(ctx, true);
+        if (ple_only) {
+            const bool ran = test_real_model_ple_and_cache_if_present(ctx, cli_model_dir, true);
             shared_real_model_weights_slot().reset();
+            if (!ran) {
+                return aila::test::kSkipReturnCode;
+            }
             std::cout << "AilaQwen4ExpModuleTests: PLE PASSED\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--real-model") {
-            test_real_model_ple_and_cache_if_present(ctx);
-            test_real_model_qsa_indexer_weights_if_present(ctx);
-            test_real_model_qsa_indexer_fixture(ctx);
+        if (real_model_only) {
+            int real_checks_ran = 0;
+            if (test_real_model_ple_and_cache_if_present(ctx, cli_model_dir)) ++real_checks_ran;
+            if (test_real_model_qsa_indexer_weights_if_present(ctx, cli_model_dir)) ++real_checks_ran;
+            if (test_real_model_qsa_indexer_fixture(ctx, cli_model_dir)) ++real_checks_ran;
             shared_real_model_weights_slot().reset();
+            if (real_checks_ran == 0) {
+                return aila::test::kSkipReturnCode;
+            }
             std::cout << "AilaQwen4ExpModuleTests: REAL MODEL PASSED\n";
             return 0;
         }

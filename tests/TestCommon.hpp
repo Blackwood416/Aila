@@ -1,12 +1,15 @@
 #pragma once
 
 #include <cstdlib>
+#include <initializer_list>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace aila::test {
+
+inline constexpr int kSkipReturnCode = 77;
 
 inline void require(bool condition, const std::string& message) {
     if (!condition) {
@@ -31,6 +34,31 @@ inline std::optional<std::string> get_env(const char* name) {
     }
     return std::string(value);
 #endif
+}
+
+inline std::string resolve_fixture_path(
+    const std::string& cli_override,
+    std::initializer_list<const char*> env_vars,
+    const std::string& fallback_path = {}) {
+    if (!cli_override.empty()) {
+        return cli_override;
+    }
+    for (const char* env_var : env_vars) {
+        if (!env_var || env_var[0] == '\0') {
+            continue;
+        }
+        if (auto value = get_env(env_var); value && !value->empty()) {
+            return *value;
+        }
+    }
+    return fallback_path;
+}
+
+inline std::string resolve_fixture_path(
+    const std::string& cli_override,
+    const char* env_var,
+    const std::string& fallback_path = {}) {
+    return resolve_fixture_path(cli_override, {env_var}, fallback_path);
 }
 
 class ScopedEnv final {

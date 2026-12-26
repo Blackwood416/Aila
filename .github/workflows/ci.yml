@@ -1,0 +1,87 @@
+name: Portable CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable-tests:
+    name: Python & CMake Script Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python tool test suites
+        run: python scripts/aila.py test --suite python
+
+      - name: Run CMake script tests
+        run: python scripts/aila.py test --suite cmake-scripts
+
+  server-linux:
+    name: Host-Only AilaServer (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            libjsoncpp-dev \
+            uuid-dev \
+            zlib1g-dev
+
+      - name: Cache Drogon and Trantor prefix
+        id: server-deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/aila-server-deps/prefix
+          key: ${{ runner.os }}-aila-server-deps-${{ hashFiles('tools/server/dependencies-linux.sh', 'tools/server/trantor-pending-bytes.patch', 'tools/server/trantor-channel-interest.patch', 'tools/http-probe/drogon-windows-listener-callbacks.patch') }}
+
+      - name: Build pinned Drogon and Trantor dependencies
+        if: steps.server-deps-cache.outputs.cache-hit != 'true'
+        run: bash tools/server/dependencies-linux.sh "${{ runner.temp }}/aila-server-deps" "$(nproc)"
+
+      - name: Configure and build host-only AilaServer
+        run: |
+          version=$(tr -d '[:space:]' < VERSION.txt)
+          abi=$(sed -nE 's/^set\(AILA_PUBLIC_ABI_VERSION "([0-9]+)"\)/\1/p' CMakeLists.txt)
+          revision=$(git rev-parse HEAD)
+          build_id="aila-${version}-abi${abi}-${revision}"
+          cmake -S tools/server -B build-server -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/aila-server-deps/prefix" \
+            -DAILA_WORKER_BUILD_ID="${build_id}"
+          cmake --build build-server --parallel "$(nproc)"
+
+      - name: Run AilaServer CTest suite
+        run: python3 scripts/aila.py test --suite server --server-dir build-server
+
+      - name: Run fake-worker socket tests
+        run: python3 scripts/aila.py test --suite socket-fake --server-dir build-server

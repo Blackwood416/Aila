@@ -152,6 +152,7 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
 
         std::vector<int> generated_token_ids;
         generated_token_ids.reserve(static_cast<size_t>(num_tokens));
+        ops::TokenFrequencyTracker token_frequencies;
 
         for (int i = 0; i < num_tokens; i++) {
             Tensor& logits = backend_->forward(*ctx_, current_token_device, 1);
@@ -159,8 +160,9 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
                 ops::argmax(*ctx_, logits, config_.vocab_size, next_token_device);
             } else {
                 int sampled = ops::sample_with_config(*ctx_, logits, config_.vocab_size,
-                                                      bench_gen_cfg, generated_token_ids);
+                                                      bench_gen_cfg, token_frequencies);
                 generated_token_ids.push_back(sampled);
+                token_frequencies.record(sampled);
                 ctx_->memcpy_h2d(next_token_device, &sampled, sizeof(int));
             }
             std::swap(current_token_device, next_token_device);

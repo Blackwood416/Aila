@@ -404,6 +404,92 @@ void CheckSmallCapacity(Context& context, const std::string& modelDirectory) {
     }
     std::cout << "[PASS] capacity=1 B=4 complete, full-final-row rejection and reset replay\n";
 }
+
+void CheckDecodeGraphFusedArgmaxAndSync(Fixture& fixture) {
+    const aila::ExecutionPolicy savedPolicy = fixture.backend.GetExecutionPolicy();
+    struct PolicyRestoreGuard {
+        Backend& backend;
+        aila::ExecutionPolicy policy;
+        ~PolicyRestoreGuard() { backend.SetExecutionPolicy(policy); }
+    } restoreGuard{fixture.backend, savedPolicy};
+
+    const Tokens prompt = Prefix(0, 7);
+    const int steps = 6;
+
+    // 1. Capture greedy reference sequence with decode graph disabled (eager).
+    auto eagerPolicy = savedPolicy;
+    eagerPolicy.q3_decode_graph = false;
+    fixture.backend.SetExecutionPolicy(eagerPolicy);
+    Tokens eagerTokens;
+    Trace eagerLogits;
+    {
+        auto session = fixture.backend.CreateSession(fixture.context);
+        DrainOnExit drain{fixture.context};
+        Logits logits = fixture.Forward(*session, prompt);
+        int nextTok = static_cast<int>(
+            std::max_element(logits.begin(), logits.end()) - logits.begin());
+        eagerTokens.push_back(nextTok);
+        for (int s = 0; s < steps; ++s) {
+            logits = fixture.Forward(*session, {nextTok});
+            eagerLogits.push_back(logits);
+            nextTok = static_cast<int>(
+                std::max_element(logits.begin(), logits.end()) - logits.begin());
+            eagerTokens.push_back(nextTok);
+        }
+    }
+
+    // 2. Run greedy decode with decode graph enabled, passing host_token_ids.
+    auto graphPolicy = savedPolicy;
+    graphPolicy.q3_decode_graph = true;
+    fixture.backend.SetExecutionPolicy(graphPolicy);
+    Tokens graphTokens;
+    {
+        auto session = fixture.backend.CreateSession(fixture.context);
+        DrainOnExit drain{fixture.context};
+        Logits prefillLogits = fixture.Forward(*session, prompt);
+        Expect(session->GraphNeedsSyclSync(),
+               "Session should require SYCL sync immediately after prefill");
+        int nextTok = static_cast<int>(
+            std::max_element(prefillLogits.begin(), prefillLogits.end()) - prefillLogits.begin());
+        graphTokens.push_back(nextTok);
+
+        for (int s = 0; s < steps; ++s) {
+            ForwardOptions opts;
+            opts.host_token_ids = &nextTok;
+            // Provide a valid device pointer; L0 fast path reads host_token_ids directly.
+            Tensor& output = fixture.backend.Forward(
+                fixture.context, *session, fixture.ids.data_as<int>(), 1, opts);
+            Expect(!session->GraphNeedsSyclSync(),
+                   "Steady-state graph decode step did not clear GraphNeedsSyclSync");
+            int precomputed = -1;
+            const bool hadPrecomputed = fixture.context.consume_precomputed_argmax(
+                output.data(), fixture.backend.vocab_size(), &precomputed);
+            Expect(hadPrecomputed,
+                   "Decode graph step did not publish precomputed argmax");
+            Logits stepLogits = fixture.ReadRow(output, 0, 1);
+            const int hostArgmax = static_cast<int>(
+                std::max_element(stepLogits.begin(), stepLogits.end()) - stepLogits.begin());
+            Expect(precomputed == hostArgmax,
+                   "Precomputed argmax (" + std::to_string(precomputed) +
+                       ") differs from logits argmax (" + std::to_string(hostArgmax) + ")");
+            Compare(stepLogits, eagerLogits[static_cast<size_t>(s)],
+                    "decode_graph_vs_eager step=" + std::to_string(s), false);
+            nextTok = precomputed;
+            graphTokens.push_back(nextTok);
+        }
+
+        fixture.backend.Truncate(*session, static_cast<int>(prompt.size()));
+        Expect(session->GraphNeedsSyclSync(),
+               "Truncate did not mark session as needing SYCL sync");
+        fixture.backend.Reset(*session);
+        Expect(session->GraphNeedsSyclSync(),
+               "Reset did not mark session as needing SYCL sync");
+    }
+
+    Expect(graphTokens == eagerTokens,
+           "Decode graph greedy token sequence diverged from eager reference");
+    std::cout << "[PASS] decode graph fused argmax, greedy parity, and steady-state SYCL sync elision\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -450,6 +536,7 @@ int main(int argc, char** argv) {
                 Compare(dynamicBatch[row], dynamicReference[row], "dynamic record=" + std::to_string(row), false);
             }
             CheckRejectedGroups(fixture);
+            CheckDecodeGraphFusedArgmaxAndSync(fixture);
         }
         CheckSmallCapacity(context, modelDirectory);
         CheckLongContextMerged(context, modelDirectory);

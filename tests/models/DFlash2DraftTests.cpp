@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2DraftModel.hpp"
 #include "ops/DFlash2Ops.hpp"
@@ -146,16 +147,16 @@ void test_row_topk(Context& ctx) {
           "dflash2_row_topk_bf16 tie-breaks strictly by lowest token id");
 }
 
-void test_golden_alignment(Context& ctx,
+bool test_golden_alignment(Context& ctx,
                            const std::string& label,
                            const std::string& model_dir,
                            const std::string& golden_file,
                            bool codebooks_on_host) {
     std::cout << "\n=== Golden Alignment: " << label
               << (codebooks_on_host ? " [host codebooks]" : " [gpu codebooks]") << " ===\n";
-    if (!fs::exists(model_dir) || !fs::exists(golden_file)) {
+    if (model_dir.empty() || golden_file.empty() || !fs::exists(model_dir) || !fs::exists(golden_file)) {
         std::cout << "[SKIP] Missing model_dir or golden_file: " << model_dir << " / " << golden_file << "\n";
-        return;
+        return false;
     }
 
     aila::DFlash2DraftModel draft;
@@ -164,7 +165,7 @@ void test_golden_alignment(Context& ctx,
     std::string err;
     const bool ok = draft.Load(ctx, model_dir, opts, &err);
     check(ok, label + " strict Load(): " + (ok ? "OK" : err));
-    if (!ok) return;
+    if (!ok) return true;
 
     const auto& cfg = draft.Config();
     auto raw = read_safetensors_raw(golden_file);
@@ -242,6 +243,7 @@ void test_golden_alignment(Context& ctx,
 
     check(sel_from_ref == exp_toks, label + " CandidateSelector (from ref hidden) exact token match");
     check(sel_e2e == exp_toks, label + " Full Drafter + CandidateSelector E2E exact token match");
+    return true;
 }
 
 void test_validation_guards() {
@@ -261,14 +263,14 @@ void test_validation_guards() {
 }
 
 
-void run_quant_ablation(Context& ctx,
+bool run_quant_ablation(Context& ctx,
                         const std::string& label,
                         const std::string& model_dir,
                         const std::string& golden_file) {
     std::cout << "\n=== NF4 Drafter Offline Golden Ablation: " << label << " ===\n";
-    if (!fs::exists(model_dir) || !fs::exists(golden_file)) {
+    if (model_dir.empty() || golden_file.empty() || !fs::exists(model_dir) || !fs::exists(golden_file)) {
         std::cout << "[SKIP] Missing model_dir or golden_file\n";
-        return;
+        return false;
     }
     auto raw = read_safetensors_raw(golden_file);
     Tensor target_hidden_concat = upload_raw(ctx, raw.at("target_hidden_concat"), aila::DType::bf16);
@@ -384,6 +386,7 @@ void run_quant_ablation(Context& ctx,
                   << std::setw(6) << tok_match << "/" << exp_toks.size() << "\n";
         check(cos_sim > 0.70, std::string(c.tag) + " cos_sim sanity (>0.70)");
     }
+    return true;
 }
 
 
@@ -556,35 +559,58 @@ void test_indexer_tail_compaction_rollback_invariants() {
 
 int main(int argc, char** argv) {
     bool quant_ablation = false;
+    bool golden_only = false;
+    std::string cli_q4_model;
+    std::string cli_q4_golden;
+    std::string cli_q35_model;
+    std::string cli_q35_golden;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--quant-ablation") quant_ablation = true;
+        const std::string arg = argv[i];
+        if (arg == "--quant-ablation") quant_ablation = true;
+        else if (arg == "--golden-only") golden_only = true;
+        else if (arg == "--q4-model" && i + 1 < argc) cli_q4_model = argv[++i];
+        else if (arg == "--q4-golden" && i + 1 < argc) cli_q4_golden = argv[++i];
+        else if (arg == "--q35-model" && i + 1 < argc) cli_q35_model = argv[++i];
+        else if (arg == "--q35-golden" && i + 1 < argc) cli_q35_golden = argv[++i];
     }
 
     Context ctx;
-    const char* home = std::getenv("HOME");
-    const std::string home_str = home ? home : "/home/axis";
-    const std::string q4_model = home_str + "/models/Qwen4-35B-A3B-Dflash2";
-    const std::string q4_golden = home_str + "/src/refs/dflash2/traces/qwen4_dflash2_ref/golden_io.safetensors";
-    const std::string q35_model = home_str + "/models/Qwen3.5-4B-DFlash2";
-    const std::string q35_golden = home_str + "/src/refs/dflash2/traces/qwen35_4b_dflash2_ref/golden_io.safetensors";
+    const std::string q4_model =
+        aila::test::resolve_fixture_path(cli_q4_model, "AILA_DFLASH2_Q4_MODEL_DIR");
+    const std::string q4_golden =
+        aila::test::resolve_fixture_path(cli_q4_golden, "AILA_DFLASH2_Q4_GOLDEN");
+    const std::string q35_model =
+        aila::test::resolve_fixture_path(cli_q35_model, "AILA_DFLASH2_Q35_MODEL_DIR");
+    const std::string q35_golden =
+        aila::test::resolve_fixture_path(cli_q35_golden, "AILA_DFLASH2_Q35_GOLDEN");
 
+    int fixture_checks_ran = 0;
     if (quant_ablation) {
-        run_quant_ablation(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden);
-        run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden);
+        if (run_quant_ablation(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden)) ++fixture_checks_ran;
+        if (run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden)) ++fixture_checks_ran;
+    } else if (golden_only) {
+        if (test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false)) ++fixture_checks_ran;
+        if (test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true)) ++fixture_checks_ran;
+        if (test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false)) ++fixture_checks_ran;
+        if (test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true)) ++fixture_checks_ran;
     } else {
         test_validation_guards();
         test_selector_sampling_and_margins();
         test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);
-        test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
-        test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
-        test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);
-        test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true);
+        (void)test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/false);
+        (void)test_golden_alignment(ctx, "Qwen4-35B-A3B-Dflash2", q4_model, q4_golden, /*codebooks_on_host=*/true);
+        (void)test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/false);
+        (void)test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true);
     }
 
     if (g_failures > 0) {
         std::cerr << "\nDFlash2DraftTests FAILED with " << g_failures << " failure(s).\n";
         return 1;
+    }
+    if ((quant_ablation || golden_only) && fixture_checks_ran == 0) {
+        std::cout << "\n[SKIP] No DFlash2 golden fixtures available for requested fixture-only run.\n";
+        return aila::test::kSkipReturnCode;
     }
     std::cout << "\nALL DFlash2DraftTests PASSED!\n";
     return 0;

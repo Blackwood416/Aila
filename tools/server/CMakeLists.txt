@@ -280,15 +280,19 @@ target_link_libraries(AilaServerClientTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerClientTests COMMAND AilaServerClientTests)
 set_tests_properties(AilaServerClientTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
 
-if(WIN32)
 add_executable(AilaServerPipeTests "${AILA_REPO_ROOT}/tests/runtime/InferencePipeTests.cpp")
 target_compile_definitions(AilaServerPipeTests PRIVATE
-    AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}"
-    AILA_FAKE_INFERENCE_WORKER_PATH="${AILA_FAKE_WORKER_PATH}")
+    AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
+if(WIN32)
+    target_compile_definitions(AilaServerPipeTests PRIVATE
+        AILA_FAKE_INFERENCE_WORKER_PATH="${AILA_FAKE_WORKER_PATH}")
+else()
+    target_compile_definitions(AilaServerPipeTests PRIVATE
+        AILA_FAKE_INFERENCE_WORKER_PATH="$<TARGET_FILE:AilaFakeInferenceWorker>")
+endif()
 target_link_libraries(AilaServerPipeTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerPipeTests COMMAND AilaServerPipeTests)
 set_tests_properties(AilaServerPipeTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
-endif()
 
 add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.cpp")
 target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
@@ -325,6 +329,7 @@ if(NOT WIN32)
         "${AILA_REPO_ROOT}/src/inference/Scheduler.cpp")
     target_compile_definitions(AilaFakeInferenceWorker PRIVATE AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
     target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaServerChat)
+    add_dependencies(AilaServerPipeTests AilaFakeInferenceWorker)
 endif()
 
 message(STATUS "AilaServer external Worker identity: ${AILA_WORKER_BUILD_ID}")

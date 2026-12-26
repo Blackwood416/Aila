@@ -344,6 +344,19 @@ bool ContainsAsciiInsensitive(std::string_view haystack, std::string_view needle
     return LowerAsciiCopy(haystack).find(LowerAsciiCopy(needle)) != std::string::npos;
 }
 
+bool IsReservedRestartEnvKey(std::string_view key) noexcept {
+    constexpr std::string_view kReservedApiKey = "aila_server_api_key";
+    if (key.size() != kReservedApiKey.size()) return false;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(key[i]);
+        const unsigned char lower = (ch >= 'A' && ch <= 'Z')
+            ? static_cast<unsigned char>(ch + ('a' - 'A'))
+            : ch;
+        if (lower != static_cast<unsigned char>(kReservedApiKey[i])) return false;
+    }
+    return true;
+}
+
 bool IsGenericDirectoryName(std::string_view lowerName) noexcept {
     return lowerName.empty() || lowerName == "." || lowerName == ".." ||
            lowerName == "model" || lowerName == "models" ||
@@ -1090,6 +1103,10 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
         if (!IsValidEnvKey(k)) {
             InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
         }
+        if (IsReservedRestartEnvKey(k)) {
+            InvalidParam("restart_required.env",
+                         "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
+        }
         if (!IsAllowedConfigEnvKey(k)) {
             InvalidParam("restart_required.env",
                          "Environment variable is not permitted in persisted config: " + k);
@@ -1425,6 +1442,10 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             for (const auto& k : names) {
                 if (!IsValidEnvKey(k)) {
                     InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
+                }
+                if (IsReservedRestartEnvKey(k)) {
+                    InvalidParam("restart_required.env",
+                                 "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
                 }
                 if (!IsAllowedConfigEnvKey(k)) {
                     InvalidParam("restart_required.env",
