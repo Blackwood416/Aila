@@ -173,6 +173,20 @@ public:
         for (const int tokenId : state->context) hash = hash * 33u + static_cast<uint32_t>(tokenId);
         ExecutionResult result;
         if (sampling) {
+            Expect(sampling->tokenFrequencies != nullptr,
+                   "RequestState must pass incremental tokenFrequencies in SamplingInput");
+            Expect(sampling->tokenFrequencies->total_count() == sampling->generatedIds.size(),
+                   "tokenFrequencies total_count must match generatedIds size");
+            std::unordered_map<int, int> expectedCounts;
+            for (const int tokenId : sampling->generatedIds) {
+                if (tokenId >= 0) ++expectedCounts[tokenId];
+            }
+            Expect(sampling->tokenFrequencies->unique_count() == expectedCounts.size(),
+                   "tokenFrequencies unique_count must match generatedIds unique tokens");
+            for (const auto& [tokenId, count] : expectedCounts) {
+                Expect(sampling->tokenFrequencies->count(tokenId) == count,
+                       "tokenFrequencies per-token count must match generatedIds");
+            }
             state->samplingHistories.push_back(sampling->generatedIds);
             state->samplingConfigs.push_back(sampling->config);
             state->hostSampling.push_back(sampling->forceHost);
@@ -1609,6 +1623,45 @@ void TestDecodeBatchRejectsPendingDecodeWindow() {
            "Peer request context diverged after batching with drained window request");
 }
 
+void TestIncrementalFrequencyTrackerResetAndTruncate() {
+    auto fixture = MakeFixture(64, 32);
+    fixture.state->samples = {7, 7, 9, 7};
+    auto opts = Options(4);
+    opts.generation.do_sample = true;
+    opts.generation.repetition_penalty = 1.12f;
+    opts.generation.presence_penalty = 0.05f;
+    opts.generation.frequency_penalty = 0.10f;
+
+    auto req1 = RequestState::Create(fixture.session, {1, 2}, opts);
+    Complete(req1);
+    Expect(req1->Snapshot().generatedIds == std::vector<int>({7, 7, 9, 7}),
+           "First request did not produce expected repeated tokens");
+
+    // Truncate session and start a new request: stale frequency counts must not carry over.
+    Expect(fixture.session->Truncate(2) == 2, "Truncate failed");
+    fixture.state->samples = {7, 8};
+    fixture.state->samplesTaken = 0;
+    fixture.state->samplingHistories.clear();
+    auto req2 = RequestState::Create(fixture.session, {3}, Options(2));
+    Complete(req2);
+    Expect(fixture.state->samplingHistories.size() == 2 &&
+               fixture.state->samplingHistories[0].empty() &&
+               fixture.state->samplingHistories[1] == std::vector<int>({7}),
+           "Truncated session carried stale history into next request");
+
+    // Reset session and start a third request: frequency tracker starts clean.
+    fixture.session->Reset();
+    fixture.state->samples = {9, 9};
+    fixture.state->samplesTaken = 0;
+    fixture.state->samplingHistories.clear();
+    auto req3 = RequestState::Create(fixture.session, {4}, Options(2));
+    Complete(req3);
+    Expect(fixture.state->samplingHistories.size() == 2 &&
+               fixture.state->samplingHistories[0].empty() &&
+               fixture.state->samplingHistories[1] == std::vector<int>({9}),
+           "Reset session carried stale history into next request");
+}
+
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"prefill chunk remaining phase metadata", TestPrefillChunkPhaseRemaining},
@@ -1644,6 +1697,7 @@ int main() {
         {"deferred batch callbacks retain all rows and guards", TestDecodeBatchDeferredCallbacksRetainEveryRow},
         {"batch logits row order and transactional admission", TestSessionBatchLogitsAndAdmission},
         {"decode batches reject pending decode windows until drained", TestDecodeBatchRejectsPendingDecodeWindow},
+        {"incremental frequency tracker clears across reset and truncate", TestIncrementalFrequencyTrackerResetAndTruncate},
     };
     int failures = 0;
     for (const auto& test : tests) {

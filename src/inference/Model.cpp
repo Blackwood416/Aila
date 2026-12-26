@@ -1867,10 +1867,15 @@ public:
                             tailLogits.data_as<bf16>() + i * static_cast<size_t>(VocabSize()),
                             {1, static_cast<int64_t>(VocabSize())}, tailLogits.dtype());
                         if (needHostSample) {
-                            tailResults[i].tokenId = ops::sample_with_config(
-                                tailCtx, rowLogits, VocabSize(),
-                                tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
-                                tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
+                            tailResults[i].tokenId = tailRows[i].sampling->tokenFrequencies
+                                ? ops::sample_with_config(
+                                    tailCtx, rowLogits, VocabSize(),
+                                    tailRows[i].sampling->config, *tailRows[i].sampling->tokenFrequencies,
+                                    tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds)
+                                : ops::sample_with_config(
+                                    tailCtx, rowLogits, VocabSize(),
+                                    tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
+                                    tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
                             if (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= VocabSize()) {
                                 ThrowNonfiniteSampledLogits(tailCtx, rowLogits, VocabSize(), -1,
                                                             "pp_tail_host_sample", tailResults[i].tokenId);
@@ -2311,9 +2316,13 @@ private:
                                                 "device_sample", result.tokenId);
                 }
             } else {
-                result.tokenId = ops::sample_with_config(context, logits, VocabSize(),
-                    sampling->config, sampling->generatedIds, sampling->rng,
-                    sampling->bannedTokenIds);
+                result.tokenId = sampling->tokenFrequencies
+                    ? ops::sample_with_config(context, logits, VocabSize(),
+                        sampling->config, *sampling->tokenFrequencies, sampling->rng,
+                        sampling->bannedTokenIds)
+                    : ops::sample_with_config(context, logits, VocabSize(),
+                        sampling->config, sampling->generatedIds, sampling->rng,
+                        sampling->bannedTokenIds);
                 if (result.tokenId < 0 || result.tokenId >= VocabSize()) {
                     ThrowNonfiniteSampledLogits(context, logits, VocabSize(),
                                                 cache ? cache->CurrentLength() : -1,

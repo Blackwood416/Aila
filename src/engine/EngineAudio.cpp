@@ -172,6 +172,7 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
                 backend_->clear_mrope_positions();
 
             std::vector<int> generated_ids;
+            ops::TokenFrequencyTracker token_frequencies;
             int* one_token_dev = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
             for (int step = 0; step < tuned_gen.max_new_tokens; ++step) {
                 int next_token;
@@ -182,11 +183,12 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
                     ctx_->free_device(argmax_dev);
                 } else {
                     next_token = ops::sample_with_config(*ctx_, *logits_ptr, config_.vocab_size,
-                                                         tuned_gen, generated_ids);
+                                                         tuned_gen, token_frequencies);
                 }
 
                 if (next_token == config_.eos_token_id || next_token == config_.im_end_id) break;
                 generated_ids.push_back(next_token);
+                token_frequencies.record(next_token);
                 ctx_->memcpy_h2d(one_token_dev, &next_token, sizeof(int));
                 logits_ptr = &backend_->forward(*ctx_, one_token_dev, 1);
             }
