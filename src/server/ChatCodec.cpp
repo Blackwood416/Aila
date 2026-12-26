@@ -170,12 +170,33 @@ Json::Value ParseBody(std::string_view body, size_t maxBytes = kProtocolMaxBodyB
     return root;
 }
 
+constexpr size_t kMaxRecordedIgnoredFields = 24;
+
+void RecordIgnoredField(std::vector<std::string>& ignored, const std::string& name) {
+    if (name.empty() || ignored.size() >= kMaxRecordedIgnoredFields) return;
+    if (std::find(ignored.begin(), ignored.end(), name) == ignored.end()) {
+        ignored.push_back(name);
+    }
+}
+
+void RecordUnknownFields(const Json::Value& object, std::initializer_list<std::string_view> known,
+                         const std::string& prefix, std::vector<std::string>& ignored) {
+    if (!object.isObject()) Invalid(prefix, "Expected a JSON object");
+    for (const auto& name : object.getMemberNames()) {
+        if (std::find(known.begin(), known.end(), name) == known.end()) {
+            const auto parameter = prefix.empty() ? name : prefix + "." + name;
+            RecordIgnoredField(ignored, parameter);
+        }
+    }
+}
+
 void Fields(const Json::Value& object, std::initializer_list<std::string_view> allowed, const std::string& prefix = {}) {
     if (!object.isObject()) Invalid(prefix, "Expected a JSON object");
     for (const auto& name : object.getMemberNames()) {
         if (std::find(allowed.begin(), allowed.end(), name) == allowed.end()) {
             const auto parameter = prefix.empty() ? name : prefix + "." + name;
-            throw ApiError(400, "unsupported_parameter", "This chat endpoint does not support the supplied field", parameter);
+            throw ApiError(400, "unsupported_parameter",
+                           "Unsupported parameter: '" + parameter + "'", parameter);
         }
     }
 }
@@ -215,11 +236,15 @@ std::string Identifier(const Json::Value& value, const std::string& param, size_
     for (const unsigned char character : name) {
         if (!(character >= 'a' && character <= 'z') && !(character >= 'A' && character <= 'Z') &&
             !(character >= '0' && character <= '9') && character != '_' && character != '-' &&
-            character != '.') {
-            Invalid(param, "Identifiers may contain only ASCII letters, digits, underscores, hyphens and dots");
+            character != '.' && character != '/' && character != ':') {
+            Invalid(param, "Identifiers may contain only ASCII letters, digits, underscores, hyphens, dots, slashes and colons");
         }
     }
     return name;
+}
+
+std::string ToolCallId(const Json::Value& value, const std::string& param, size_t maximum = kMaxToolCallIdBytes) {
+    return String(value, param, false, maximum);
 }
 
 std::string ToolArguments(const Json::Value& value, const std::string& param) {
@@ -228,7 +253,7 @@ std::string ToolArguments(const Json::Value& value, const std::string& param) {
     catch (const ApiError&) { Invalid(param, "Function arguments must encode one strict JSON object"); }
 }
 
-std::vector<std::string> ValidateTools(const Json::Value& root) {
+std::vector<std::string> ValidateTools(const Json::Value& root, std::vector<std::string>& ignored) {
     std::unordered_set<std::string> names;
     if (root.isMember("tools") && !root["tools"].isNull()) {
         const auto& tools = root["tools"];
@@ -236,11 +261,11 @@ std::vector<std::string> ValidateTools(const Json::Value& root) {
         for (Json::ArrayIndex index = 0; index < tools.size(); ++index) {
             const auto& tool = tools[index];
             const auto prefix = "tools[" + std::to_string(index) + "]";
-            Fields(tool, {"type", "function"}, prefix);
+            RecordUnknownFields(tool, {"type", "function"}, prefix, ignored);
             if (String(tool["type"], prefix + ".type") != "function") Invalid(prefix + ".type", "Only function tools are supported");
             const auto& function = tool["function"];
             const auto fn = prefix + ".function";
-            Fields(function, {"name", "description", "parameters", "strict"}, fn);
+            RecordUnknownFields(function, {"name", "description", "parameters", "strict"}, fn, ignored);
             if (!names.insert(Identifier(function["name"], fn + ".name")).second) Invalid(fn + ".name", "Tool names must be unique");
             if (function.isMember("description") && !function["description"].isNull()) {
                 String(function["description"], fn + ".description", true, kMaxToolDescriptionBytes);
@@ -265,16 +290,16 @@ std::vector<std::string> ValidateTools(const Json::Value& root) {
     if (!choice.isObject()) Invalid("tool_choice", "Expected auto, none, required, or a tool choice object");
     const auto type = String(choice["type"], "tool_choice.type");
     if (type == "function") {
-        Fields(choice, {"type", "function"}, "tool_choice");
-        Fields(choice["function"], {"name"}, "tool_choice.function");
+        RecordUnknownFields(choice, {"type", "function"}, "tool_choice", ignored);
+        RecordUnknownFields(choice["function"], {"name"}, "tool_choice.function", ignored);
         const auto name = Identifier(choice["function"]["name"], "tool_choice.function.name");
         if (!names.count(name)) Invalid("tool_choice.function.name", "The chosen function must be declared in tools");
         return {};
     }
     if (type == "allowed_tools") {
-        Fields(choice, {"type", "allowed_tools"}, "tool_choice");
+        RecordUnknownFields(choice, {"type", "allowed_tools"}, "tool_choice", ignored);
         const auto& allowed = choice["allowed_tools"];
-        Fields(allowed, {"mode", "tools"}, "tool_choice.allowed_tools");
+        RecordUnknownFields(allowed, {"mode", "tools"}, "tool_choice.allowed_tools", ignored);
         const auto mode = String(allowed["mode"], "tool_choice.allowed_tools.mode", false, 16);
         if (mode != "auto" && mode != "required") {
             Invalid("tool_choice.allowed_tools.mode", "Expected auto or required");
@@ -288,11 +313,11 @@ std::vector<std::string> ValidateTools(const Json::Value& root) {
         for (Json::ArrayIndex index = 0; index < allowedArr.size(); ++index) {
             const auto path = "tool_choice.allowed_tools.tools[" + std::to_string(index) + "]";
             const auto& entry = allowedArr[index];
-            Fields(entry, {"type", "function"}, path);
+            RecordUnknownFields(entry, {"type", "function"}, path, ignored);
             if (String(entry["type"], path + ".type") != "function") {
                 Invalid(path + ".type", "Only function tools are supported");
             }
-            Fields(entry["function"], {"name"}, path + ".function");
+            RecordUnknownFields(entry["function"], {"name"}, path + ".function", ignored);
             const auto name = Identifier(entry["function"]["name"], path + ".function.name");
             if (!names.count(name)) {
                 Invalid(path + ".function.name", "Every allowed tool must be declared in tools");
@@ -390,11 +415,11 @@ struct ExtractedImages {
     size_t totalUriBytes = 0;
 };
 
-void ValidateImageUrlField(const Json::Value& imgField, std::string& uri, std::string& uriParam) {
+void ValidateImageUrlField(const Json::Value& imgField, std::string& uri, std::string& uriParam, std::vector<std::string>& ignored) {
     if (imgField.isString()) {
         uri = String(imgField, uriParam, false, kMaxVisionBodyBytes);
     } else if (imgField.isObject()) {
-        Fields(imgField, {"url", "detail"}, uriParam);
+        RecordUnknownFields(imgField, {"url", "detail"}, uriParam, ignored);
         uri = String(imgField["url"], uriParam + ".url", false, kMaxVisionBodyBytes);
         if (imgField.isMember("detail")) {
             const auto detail = String(imgField["detail"], uriParam + ".detail", false, 16);
@@ -408,7 +433,8 @@ void ValidateImageUrlField(const Json::Value& imgField, std::string& uri, std::s
     }
 }
 
-void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t maxVisionImages, ExtractedImages& extracted) {
+void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t maxVisionImages,
+                      ExtractedImages& extracted, std::vector<std::string>& ignored) {
     if (!messages.isArray() || messages.empty() || messages.size() > kMaxMessages) {
         Invalid("messages", "Expected between 1 and 16384 text messages");
     }
@@ -420,13 +446,13 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
     for (Json::ArrayIndex index = 0; index < messages.size(); ++index) {
         const auto& message = messages[index];
         const std::string prefix = "messages[" + std::to_string(index) + "]";
-        Fields(message, {"role", "content", "name", "reasoning_content", "reasoning", "tool_calls", "tool_call_id"}, prefix);
+        RecordUnknownFields(message, {"role", "content", "name", "reasoning_content", "reasoning", "tool_calls", "tool_call_id"}, prefix, ignored);
         const auto role = String(message["role"], prefix + ".role", false, 16);
         if (role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool") {
             throw ApiError(400, "unsupported_message_role", "Only system, developer, user, assistant and tool messages are supported", prefix + ".role");
         }
         if (role != "tool" && !pendingCalls.empty()) Invalid(prefix + ".role", "All pending tool calls require results before the next message");
-        if (message.isMember("name")) String(message["name"], prefix + ".name", false, 64);
+        if (message.isMember("name") && !message["name"].isNull()) String(message["name"], prefix + ".name", false, 64);
         std::optional<std::string> reasoningContentValue;
         std::optional<std::string> reasoningAliasValue;
         if (message.isMember("reasoning_content")) {
@@ -438,22 +464,34 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
         if (message.isMember("reasoning")) {
             if (role != "assistant") Invalid(prefix + ".reasoning", "Only assistant messages may carry reasoning");
             if (!message["reasoning"].isNull()) {
-                reasoningAliasValue = String(message["reasoning"], prefix + ".reasoning");
+                if (message["reasoning"].isString()) {
+                    reasoningAliasValue = String(message["reasoning"], prefix + ".reasoning");
+                } else if (message["reasoning"].isObject()) {
+                    if (message["reasoning"].isMember("text") && message["reasoning"]["text"].isString()) {
+                        reasoningAliasValue = String(message["reasoning"]["text"], prefix + ".reasoning.text");
+                    } else {
+                        RecordIgnoredField(ignored, prefix + ".reasoning");
+                    }
+                } else {
+                    Invalid(prefix + ".reasoning", "Expected a string, object, or null");
+                }
             }
         }
         if (reasoningContentValue && reasoningAliasValue && *reasoningContentValue != *reasoningAliasValue) {
             Invalid(prefix + ".reasoning", "Conflicting reasoning and reasoning_content values");
         }
         if (role == "tool") {
-            const auto id = Identifier(message["tool_call_id"], prefix + ".tool_call_id", kMaxToolCallIdBytes);
+            const auto id = ToolCallId(message["tool_call_id"], prefix + ".tool_call_id", kMaxToolCallIdBytes);
             const auto found = pendingCalls.find(id);
             if (found == pendingCalls.end()) Invalid(prefix + ".tool_call_id", "Tool result must match one pending assistant call");
-            if (message.isMember("name") && message["name"].asString() != found->second) Invalid(prefix + ".name", "Tool result name differs from its call");
+            if (message.isMember("name") && !message["name"].isNull() && message["name"].asString() != found->second) {
+                Invalid(prefix + ".name", "Tool result name differs from its call");
+            }
             pendingCalls.erase(found);
-        } else if (message.isMember("tool_call_id")) {
+        } else if (message.isMember("tool_call_id") && !message["tool_call_id"].isNull()) {
             Invalid(prefix + ".tool_call_id", "Only tool messages may carry tool_call_id");
         }
-        const bool hasCalls = message.isMember("tool_calls");
+        const bool hasCalls = message.isMember("tool_calls") && !message["tool_calls"].isNull();
         if (hasCalls) {
             const auto parameter = prefix + ".tool_calls";
             const auto& calls = message["tool_calls"];
@@ -463,13 +501,13 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
             for (Json::ArrayIndex callIndex = 0; callIndex < calls.size(); ++callIndex) {
                 const auto& call = calls[callIndex];
                 const auto path = parameter + "[" + std::to_string(callIndex) + "]";
-                Fields(call, {"id", "type", "function"}, path);
-                const auto id = Identifier(call["id"], path + ".id", kMaxToolCallIdBytes);
+                RecordUnknownFields(call, {"id", "type", "function"}, path, ignored);
+                const auto id = ToolCallId(call["id"], path + ".id", kMaxToolCallIdBytes);
                 if (pendingCalls.find(id) != pendingCalls.end()) {
                     Invalid(path + ".id", "Tool call IDs must be unique within one assistant message");
                 }
                 if (String(call["type"], path + ".type") != "function") Invalid(path + ".type", "Only function calls are supported");
-                Fields(call["function"], {"name", "arguments"}, path + ".function");
+                RecordUnknownFields(call["function"], {"name", "arguments"}, path + ".function", ignored);
                 const auto name = Identifier(call["function"]["name"], path + ".function.name");
                 ToolArguments(call["function"]["arguments"], path + ".function.arguments");
                 pendingCalls.emplace(id, name);
@@ -484,18 +522,18 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
         for (Json::ArrayIndex partIndex = 0; partIndex < content.size(); ++partIndex) {
             const auto& part = content[partIndex];
             const auto parameter = prefix + ".content[" + std::to_string(partIndex) + "]";
+            if (!part.isObject()) Invalid(parameter, "Expected a JSON object");
+            const auto partType = String(part["type"], parameter + ".type", false, 32);
             if (!allowVision) {
-                Fields(part, {"type", "text"}, parameter);
-                if (String(part["type"], parameter + ".type", false, 32) != "text") {
+                if (partType != "text" && partType != "input_text" && partType != "output_text") {
                     throw ApiError(400, "unsupported_content_type", "Only text content parts are supported", parameter + ".type");
                 }
+                RecordUnknownFields(part, {"type", "text"}, parameter, ignored);
                 String(part["text"], parameter + ".text");
                 continue;
             }
-            if (!part.isObject()) Invalid(parameter, "Expected a JSON object");
-            const auto partType = String(part["type"], parameter + ".type", false, 32);
-            if (partType == "text") {
-                Fields(part, {"type", "text"}, parameter);
+            if (partType == "text" || partType == "input_text" || partType == "output_text") {
+                RecordUnknownFields(part, {"type", "text"}, parameter, ignored);
                 String(part["text"], parameter + ".text");
             } else if (partType == "image_url" || partType == "image") {
                 if (role != "user") {
@@ -509,15 +547,15 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
                 std::string uri;
                 std::string uriParam = parameter + ".image_url";
                 if (partType == "image_url") {
-                    Fields(part, {"type", "image_url"}, parameter);
-                    ValidateImageUrlField(part["image_url"], uri, uriParam);
+                    RecordUnknownFields(part, {"type", "image_url"}, parameter, ignored);
+                    ValidateImageUrlField(part["image_url"], uri, uriParam, ignored);
                 } else {
-                    Fields(part, {"type", "image", "image_url"}, parameter);
+                    RecordUnknownFields(part, {"type", "image", "image_url"}, parameter, ignored);
                     if (part.isMember("image") && part["image"].isString()) {
                         uriParam = parameter + ".image";
                         uri = String(part["image"], uriParam, false, kMaxVisionBodyBytes);
                     } else if (part.isMember("image_url")) {
-                        ValidateImageUrlField(part["image_url"], uri, uriParam);
+                        ValidateImageUrlField(part["image_url"], uri, uriParam, ignored);
                     } else {
                         Invalid(parameter, "image content part must provide image or image_url");
                     }
@@ -647,7 +685,7 @@ chat::ChatToolCall ParseToolEvent(
         if (!inner.empty() && inner.front() == '{') {
             const auto json = ParseBody(inner, kProtocolMaxBodyBytes);
             Fields(json, {"id", "name", "arguments"});
-            if (json.isMember("id")) Identifier(json["id"], "id", kMaxToolCallIdBytes);
+            if (json.isMember("id")) ToolCallId(json["id"], "id", kMaxToolCallIdBytes);
             call.function.name = Identifier(json["name"], "name");
             // Qwen JSON templates use object arguments. Also accept a string
             // containing that object, as in a Chat Completions history call.
@@ -895,7 +933,7 @@ struct ParsedChatCore {
     bool hasParallelToolCalls = false;
 };
 
-ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settings) {
+void ValidateSettings(const ChatSettings& settings) {
     // The published absolute profile is the elementwise maximum of both
     // optional extensions, so a server may be configured for either or both.
     const auto absolute = wire::absolute_limits();
@@ -908,70 +946,10 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         settings.maxOutputBytes < kMinimumOutputBytes) {
         throw ApiError(500, "invalid_server_configuration", "Server chat limits or model identity are invalid");
     }
-    const size_t parseLimit = settings.allowVision ? kMaxVisionBodyBytes : settings.maxBodyBytes;
-    const auto root = ParseBody(body, parseLimit);
-    Fields(root, {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens",
-                  "temperature", "top_p", "top_k", "seed", "repetition_penalty", "presence_penalty",
-                  "frequency_penalty", "n", "enable_thinking", "max_thinking_tokens",
-                  "thinking_budget", "thinking_budget_tokens", "tools", "tool_choice", "parallel_tool_calls",
-                  "store", "reasoning_effort", "user", "metadata", "prompt_cache_key",
-                  "service_tier", "safety_identifier", "modalities", "stop"});
-    // Benign OpenAI/gateway passthrough fields accept null as omitted.
-    for (const char* field : {"user", "prompt_cache_key", "service_tier", "safety_identifier"}) {
-        if (root.isMember(field) && !root[field].isNull()) {
-            (void)String(root[field], field, true, kProtocolMaxBodyBytes);
-        }
-    }
-    if (root.isMember("metadata") && !root["metadata"].isNull() && !root["metadata"].isObject()) {
-        Invalid("metadata", "Expected a JSON object");
-    }
-    if (root.isMember("modalities") && !root["modalities"].isNull()) {
-        const auto& modalities = root["modalities"];
-        if (!modalities.isArray() || modalities.empty()) {
-            Invalid("modalities", "Expected a non-empty array of modalities");
-        }
-        bool hasText = false;
-        for (Json::ArrayIndex index = 0; index < modalities.size(); ++index) {
-            const auto mod = String(modalities[index], "modalities[" + std::to_string(index) + "]", false, 32);
-            if (mod == "text") hasText = true;
-        }
-        if (!hasText) {
-            throw ApiError(400, "unsupported_parameter", "Only text modality is supported", "modalities");
-        }
-    }
-    // The PI coding agent (openai-completions) always sends store:false, which
-    // this stateless server ignores. Storing a conversation is not supported,
-    // so store:true is rejected rather than silently dropped. reasoning_effort
-    // controls both the template's enable_thinking gate and (for checkpoints
-    // whose chat_template supports effort levels, e.g. Qwen4 / Qwen3.8) the
-    // template's reasoning_effort tier.
-    if (root.isMember("store") && !root["store"].isNull() && Boolean(root["store"], "store")) {
-        throw ApiError(400, "unsupported_parameter", "Server-side response storage is not supported", "store");
-    }
-    std::string requestedEffort;
-    if (root.isMember("reasoning_effort") && !root["reasoning_effort"].isNull()) {
-        static const std::unordered_set<std::string> efforts = {
-            "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"};
-        requestedEffort = String(root["reasoning_effort"], "reasoning_effort", false, 16);
-        if (!efforts.count(requestedEffort)) {
-            Invalid("reasoning_effort", "Expected off, none, minimal, low, medium, high, xhigh or max");
-        }
-    }
-    const auto requestedModel = String(root["model"], "model", false, 256);
-    if (requestedModel != settings.modelId) throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
-    ParsedChatCore core;
-    ValidateMessages(root["messages"], settings.allowVision, EffectiveMaxVisionImages(settings), core.extracted);
-    const size_t nonImageBodyBytes = body.size() > core.extracted.totalUriBytes ? (body.size() - core.extracted.totalUriBytes) : 0;
-    if ((core.extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
-        (!core.extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {
-        throw ApiError(413, "request_too_large", "Chat request body exceeds the configured byte limit");
-    }
-    auto allowedTools = ValidateTools(root);
-    core.hasTools = root.isMember("tools") && root["tools"].isArray() && !root["tools"].empty();
-    core.hasToolChoice = root.isMember("tool_choice") && !root["tool_choice"].isNull();
-    core.hasParallelToolCalls = root.isMember("parallel_tool_calls") && !root["parallel_tool_calls"].isNull();
-    auto& prepared = core.prepared;
-    prepared.allowedTools = std::move(allowedTools);
+}
+
+void ParseCommonGenerationAndStreamParams(const Json::Value& root, const ChatSettings& settings,
+                                          PreparedChat& prepared, bool allowMaxCompletionTokens) {
     if (root.isMember("stop") && !root["stop"].isNull()) {
         const auto& stopVal = root["stop"];
         auto addStop = [&](std::string seq) {
@@ -993,38 +971,54 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
             Invalid("stop", "stop must be a string, an array of up to 4 strings, or null");
         }
     }
-    if (root.isMember("parallel_tool_calls") && !root["parallel_tool_calls"].isNull()) {
-        prepared.parallelToolCalls = Boolean(root["parallel_tool_calls"], "parallel_tool_calls");
-    }
     if (root.isMember("stream") && !root["stream"].isNull()) {
         prepared.stream = Boolean(root["stream"], "stream");
     }
     if (root.isMember("stream_options") && !root["stream_options"].isNull()) {
-        if (!prepared.stream) Invalid("stream_options", "stream_options requires stream=true");
-        Fields(root["stream_options"], {"include_usage", "include_obfuscation"}, "stream_options");
-        if (root["stream_options"].isMember("include_usage") && !root["stream_options"]["include_usage"].isNull()) {
-            prepared.includeUsage = Boolean(root["stream_options"]["include_usage"], "stream_options.include_usage");
+        if (!root["stream_options"].isObject()) {
+            Invalid("stream_options", "Expected a JSON object");
         }
-        if (root["stream_options"].isMember("include_obfuscation") && !root["stream_options"]["include_obfuscation"].isNull()) {
-            (void)Boolean(root["stream_options"]["include_obfuscation"], "stream_options.include_obfuscation");
+        RecordUnknownFields(root["stream_options"], {"include_usage", "include_obfuscation"},
+                            "stream_options", prepared.ignoredFields);
+        if (!prepared.stream) {
+            // Clients frequently send stream_options even when stream=false; ignore tolerantly.
+            RecordIgnoredField(prepared.ignoredFields, "stream_options");
+        } else {
+            if (root["stream_options"].isMember("include_usage") && !root["stream_options"]["include_usage"].isNull()) {
+                prepared.includeUsage = Boolean(root["stream_options"]["include_usage"], "stream_options.include_usage");
+            }
+            if (root["stream_options"].isMember("include_obfuscation") && !root["stream_options"]["include_obfuscation"].isNull()) {
+                (void)Boolean(root["stream_options"]["include_obfuscation"], "stream_options.include_obfuscation");
+            }
         }
     }
-    if (root.isMember("n") && !root["n"].isNull() && Unsigned(root["n"], "n", (std::numeric_limits<uint64_t>::max)()) != 1) {
-        throw ApiError(400, "unsupported_parameter", "Only n=1 is supported", "n");
+    if (root.isMember("n") && !root["n"].isNull()) {
+        const uint64_t n = Unsigned(root["n"], "n", (std::numeric_limits<uint64_t>::max)(), false);
+        if (n > 1) {
+            // Degrade gracefully to a single completion choice rather than rejecting the whole request.
+            RecordIgnoredField(prepared.ignoredFields, "n");
+        }
+    }
+    if (root.isMember("cache_prompt") && !root["cache_prompt"].isNull()) {
+        prepared.cachePrompt = Boolean(root["cache_prompt"], "cache_prompt");
     }
     auto& generation = prepared.options.generation;
     generation.maxNewTokens = settings.maxNewTokens;
     prepared.autoMaxNewTokens = true;
     const bool hasMaxTokens = root.isMember("max_tokens") && !root["max_tokens"].isNull();
-    const bool hasMaxCompletionTokens = root.isMember("max_completion_tokens") && !root["max_completion_tokens"].isNull();
-    if (hasMaxTokens && hasMaxCompletionTokens) {
-        Invalid("max_completion_tokens", "max_tokens and max_completion_tokens are mutually exclusive");
-    }
-    for (const char* field : {"max_tokens", "max_completion_tokens"}) {
-        if (root.isMember(field) && !root[field].isNull()) {
-            generation.maxNewTokens = static_cast<uint32_t>(Unsigned(root[field], field, settings.maxNewTokens, false));
-            prepared.autoMaxNewTokens = false;
+    const bool hasMaxCompletionTokens = allowMaxCompletionTokens &&
+        root.isMember("max_completion_tokens") && !root["max_completion_tokens"].isNull();
+    if (hasMaxCompletionTokens) {
+        generation.maxNewTokens = static_cast<uint32_t>(
+            Unsigned(root["max_completion_tokens"], "max_completion_tokens", settings.maxNewTokens, false));
+        prepared.autoMaxNewTokens = false;
+        if (hasMaxTokens) {
+            RecordIgnoredField(prepared.ignoredFields, "max_tokens");
         }
+    } else if (hasMaxTokens) {
+        generation.maxNewTokens = static_cast<uint32_t>(
+            Unsigned(root["max_tokens"], "max_tokens", settings.maxNewTokens, false));
+        prepared.autoMaxNewTokens = false;
     }
     generation.temperature = settings.defaultTemperature;
     generation.topP = settings.defaultTopP;
@@ -1047,6 +1041,113 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     }
     if (root.isMember("presence_penalty") && !root["presence_penalty"].isNull()) generation.presencePenalty = Number(root["presence_penalty"], "presence_penalty");
     if (root.isMember("frequency_penalty") && !root["frequency_penalty"].isNull()) generation.frequencyPenalty = Number(root["frequency_penalty"], "frequency_penalty");
+}
+
+ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settings) {
+    ValidateSettings(settings);
+    const size_t parseLimit = settings.allowVision ? kMaxVisionBodyBytes : settings.maxBodyBytes;
+    const auto root = ParseBody(body, parseLimit);
+    ParsedChatCore core;
+    auto& prepared = core.prepared;
+    // OpenAI-compatible tolerant parsing: record any unrecognized or unsupported
+    // compatibility fields (response_format, logprobs, top_logprobs, logit_bias,
+    // audio, prediction, echo, suffix, etc.) rather than rejecting the request.
+    // Template override fields are ignored here and never reach normalized JSON.
+    RecordUnknownFields(
+        root,
+        {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens",
+         "temperature", "top_p", "top_k", "seed", "repetition_penalty", "presence_penalty",
+         "frequency_penalty", "n", "enable_thinking", "max_thinking_tokens",
+         "thinking_budget", "thinking_budget_tokens", "tools", "tool_choice", "parallel_tool_calls",
+         "store", "reasoning_effort", "reasoning", "user", "metadata", "prompt_cache_key",
+         "service_tier", "safety_identifier", "modalities", "stop", "cache_prompt"},
+        "", prepared.ignoredFields);
+    // Benign OpenAI/gateway passthrough fields accept null as omitted.
+    for (const char* field : {"user", "prompt_cache_key", "service_tier", "safety_identifier"}) {
+        if (root.isMember(field) && !root[field].isNull()) {
+            (void)String(root[field], field, true, kProtocolMaxBodyBytes);
+        }
+    }
+    if (root.isMember("metadata") && !root["metadata"].isNull() && !root["metadata"].isObject()) {
+        Invalid("metadata", "Expected a JSON object");
+    }
+    if (root.isMember("modalities") && !root["modalities"].isNull()) {
+        const auto& modalities = root["modalities"];
+        if (!modalities.isArray() || modalities.empty()) {
+            Invalid("modalities", "Expected a non-empty array of modalities");
+        }
+        bool hasText = false;
+        bool hasNonText = false;
+        for (Json::ArrayIndex index = 0; index < modalities.size(); ++index) {
+            const auto mod = String(modalities[index], "modalities[" + std::to_string(index) + "]", false, 32);
+            if (mod == "text") hasText = true;
+            else hasNonText = true;
+        }
+        if (!hasText || hasNonText) {
+            RecordIgnoredField(prepared.ignoredFields, "modalities");
+        }
+    }
+    if (root.isMember("store") && !root["store"].isNull() && Boolean(root["store"], "store")) {
+        RecordIgnoredField(prepared.ignoredFields, "store");
+    }
+    static const std::unordered_set<std::string> kEfforts = {
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    std::string requestedEffort;
+    if (root.isMember("reasoning_effort") && !root["reasoning_effort"].isNull()) {
+        requestedEffort = String(root["reasoning_effort"], "reasoning_effort", false, 16);
+        if (!kEfforts.count(requestedEffort)) {
+            Invalid("reasoning_effort", "Expected off, none, minimal, low, medium, high, xhigh or max");
+        }
+    }
+    std::optional<bool> reasoningObjEnabled;
+    std::optional<uint32_t> reasoningObjMaxTokens;
+    if (root.isMember("reasoning") && !root["reasoning"].isNull()) {
+        const auto& r = root["reasoning"];
+        if (r.isObject()) {
+            RecordUnknownFields(r, {"effort", "enabled", "max_tokens"}, "reasoning", prepared.ignoredFields);
+            if (requestedEffort.empty() && r.isMember("effort") && !r["effort"].isNull() && r["effort"].isString()) {
+                const auto eff = r["effort"].asString();
+                if (kEfforts.count(eff)) requestedEffort = eff;
+                else RecordIgnoredField(prepared.ignoredFields, "reasoning.effort");
+            }
+            if (r.isMember("enabled") && r["enabled"].isBool()) {
+                reasoningObjEnabled = r["enabled"].asBool();
+            }
+            if (r.isMember("max_tokens") && !r["max_tokens"].isNull() &&
+                (r["max_tokens"].type() == Json::intValue || r["max_tokens"].type() == Json::uintValue) &&
+                r["max_tokens"].isUInt64()) {
+                const uint64_t val = r["max_tokens"].asUInt64();
+                reasoningObjMaxTokens = static_cast<uint32_t>(std::min<uint64_t>(val, settings.maxNewTokens));
+            }
+        } else if (r.isString()) {
+            const auto eff = r.asString();
+            if (requestedEffort.empty() && kEfforts.count(eff)) requestedEffort = eff;
+            else RecordIgnoredField(prepared.ignoredFields, "reasoning");
+        } else if (r.isBool()) {
+            reasoningObjEnabled = r.asBool();
+        } else {
+            RecordIgnoredField(prepared.ignoredFields, "reasoning");
+        }
+    }
+    const auto requestedModel = String(root["model"], "model", false, 256);
+    if (requestedModel != settings.modelId) throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
+    ValidateMessages(root["messages"], settings.allowVision, EffectiveMaxVisionImages(settings),
+                     core.extracted, prepared.ignoredFields);
+    const size_t nonImageBodyBytes = body.size() > core.extracted.totalUriBytes ? (body.size() - core.extracted.totalUriBytes) : 0;
+    if ((core.extracted.images.empty() && body.size() > settings.maxBodyBytes) ||
+        (!core.extracted.images.empty() && nonImageBodyBytes > settings.maxBodyBytes)) {
+        throw ApiError(413, "request_too_large", "Chat request body exceeds the configured byte limit");
+    }
+    auto allowedTools = ValidateTools(root, prepared.ignoredFields);
+    core.hasTools = root.isMember("tools") && root["tools"].isArray() && !root["tools"].empty();
+    core.hasToolChoice = root.isMember("tool_choice") && !root["tool_choice"].isNull();
+    core.hasParallelToolCalls = root.isMember("parallel_tool_calls") && !root["parallel_tool_calls"].isNull();
+    prepared.allowedTools = std::move(allowedTools);
+    if (root.isMember("parallel_tool_calls") && !root["parallel_tool_calls"].isNull()) {
+        prepared.parallelToolCalls = Boolean(root["parallel_tool_calls"], "parallel_tool_calls");
+    }
+    ParseCommonGenerationAndStreamParams(root, settings, prepared, true);
+    auto& generation = prepared.options.generation;
     for (const char* field : {"max_thinking_tokens", "thinking_budget", "thinking_budget_tokens"}) {
         if (!root.isMember(field) || root[field].isNull()) continue;
         if (core.budgetField) Invalid(field, "Supply only one thinking budget field");
@@ -1055,8 +1156,16 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         if (value.type() == Json::intValue && value.isInt64() && value.asInt64() == -1) continue;
         core.thinkingBudget = static_cast<uint32_t>(Unsigned(value, field, settings.maxNewTokens));
     }
-    const bool explicitEnableThinking = root.isMember("enable_thinking") && !root["enable_thinking"].isNull();
-    bool thinking = explicitEnableThinking ? Boolean(root["enable_thinking"], "enable_thinking")
+    if (!core.budgetField && reasoningObjMaxTokens) {
+        core.budgetField = "reasoning.max_tokens";
+        core.thinkingBudget = *reasoningObjMaxTokens;
+    }
+    const bool explicitEnableThinking = (root.isMember("enable_thinking") && !root["enable_thinking"].isNull()) ||
+        reasoningObjEnabled.has_value();
+    const bool enableThinkingVal = (root.isMember("enable_thinking") && !root["enable_thinking"].isNull())
+        ? Boolean(root["enable_thinking"], "enable_thinking")
+        : (reasoningObjEnabled ? *reasoningObjEnabled : false);
+    bool thinking = explicitEnableThinking ? enableThinkingVal
         : core.thinkingBudget && *core.thinkingBudget > 0;
     const bool effortIsOff = (requestedEffort == "off" || requestedEffort == "none");
     if (explicitEnableThinking && thinking && effortIsOff) {
@@ -1081,40 +1190,88 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     // Only this normalized object reaches the existing permissive ChatJson
     // reader; request-provided template kwargs and overrides never do.
     Json::Value normalized(Json::objectValue);
-    normalized["messages"] = root["messages"];
-    if (root.isMember("tools") && !root["tools"].isNull()) normalized["tools"] = root["tools"];
+    Json::Value cleanMessages(Json::arrayValue);
+    for (const auto& srcMsg : root["messages"]) {
+        Json::Value message(Json::objectValue);
+        message["role"] = srcMsg["role"];
+        if (srcMsg.isMember("name") && !srcMsg["name"].isNull()) message["name"] = srcMsg["name"];
+        if (srcMsg.isMember("tool_call_id") && !srcMsg["tool_call_id"].isNull()) {
+            message["tool_call_id"] = srcMsg["tool_call_id"];
+        }
+        if (srcMsg.isMember("tool_calls") && !srcMsg["tool_calls"].isNull()) {
+            Json::Value cleanCalls(Json::arrayValue);
+            for (const auto& srcCall : srcMsg["tool_calls"]) {
+                Json::Value call(Json::objectValue);
+                call["id"] = srcCall["id"];
+                call["type"] = srcCall["type"];
+                Json::Value fn(Json::objectValue);
+                fn["name"] = srcCall["function"]["name"];
+                fn["arguments"] = srcCall["function"]["arguments"];
+                call["function"] = std::move(fn);
+                cleanCalls.append(std::move(call));
+            }
+            message["tool_calls"] = std::move(cleanCalls);
+        }
+        if (srcMsg.isMember("reasoning_content") && !srcMsg["reasoning_content"].isNull()) {
+            message["reasoning_content"] = srcMsg["reasoning_content"];
+        } else if (srcMsg.isMember("reasoning") && !srcMsg["reasoning"].isNull()) {
+            if (srcMsg["reasoning"].isString()) {
+                message["reasoning_content"] = srcMsg["reasoning"];
+            } else if (srcMsg["reasoning"].isObject() &&
+                       srcMsg["reasoning"].isMember("text") &&
+                       srcMsg["reasoning"]["text"].isString()) {
+                message["reasoning_content"] = srcMsg["reasoning"]["text"];
+            }
+        }
+        const auto& srcContent = srcMsg["content"];
+        if (srcContent.isNull()) {
+            message["content"] = "";
+        } else if (srcContent.isArray()) {
+            std::string content;
+            for (const auto& part : srcContent) {
+                const auto partType = part["type"].asString();
+                if (partType == "text" || partType == "input_text" || partType == "output_text") {
+                    content += part["text"].asString();
+                } else if (partType == "image_url" || partType == "image") {
+                    content += core.sentinelPrefix + std::to_string(nextImageIndex++) + ">>";
+                }
+            }
+            // Qwen's text templates expect message.content to be one string.
+            message["content"] = std::move(content);
+        } else {
+            message["content"] = srcContent;
+        }
+        cleanMessages.append(std::move(message));
+    }
+    normalized["messages"] = std::move(cleanMessages);
+    if (root.isMember("tools") && !root["tools"].isNull()) {
+        Json::Value cleanTools(Json::arrayValue);
+        for (const auto& srcTool : root["tools"]) {
+            Json::Value tool(Json::objectValue);
+            tool["type"] = srcTool["type"];
+            Json::Value fn(Json::objectValue);
+            const auto& srcFn = srcTool["function"];
+            fn["name"] = srcFn["name"];
+            if (srcFn.isMember("description") && !srcFn["description"].isNull()) fn["description"] = srcFn["description"];
+            if (srcFn.isMember("parameters") && !srcFn["parameters"].isNull()) fn["parameters"] = srcFn["parameters"];
+            if (srcFn.isMember("strict") && !srcFn["strict"].isNull()) fn["strict"] = srcFn["strict"];
+            tool["function"] = std::move(fn);
+            cleanTools.append(std::move(tool));
+        }
+        normalized["tools"] = std::move(cleanTools);
+    }
     if (root.isMember("tool_choice") && !root["tool_choice"].isNull()) {
         const auto& choice = root["tool_choice"];
         if (choice.isObject() && choice["type"].asString() == "allowed_tools") {
             normalized["tool_choice"] = choice["allowed_tools"]["mode"];
+        } else if (choice.isObject() && choice["type"].asString() == "function") {
+            Json::Value cleanChoice(Json::objectValue);
+            cleanChoice["type"] = "function";
+            cleanChoice["function"]["name"] = choice["function"]["name"];
+            normalized["tool_choice"] = std::move(cleanChoice);
         } else {
             normalized["tool_choice"] = choice;
         }
-    }
-    for (auto& message : normalized["messages"]) {
-        if (message.isMember("reasoning")) {
-            if (!message["reasoning"].isNull() &&
-                (!message.isMember("reasoning_content") || message["reasoning_content"].isNull())) {
-                message["reasoning_content"] = message["reasoning"];
-            }
-            message.removeMember("reasoning");
-        }
-        if (message.isMember("reasoning_content") && message["reasoning_content"].isNull()) {
-            message.removeMember("reasoning_content");
-        }
-        if (message["content"].isNull()) message["content"] = "";
-        if (!message["content"].isArray()) continue;
-        std::string content;
-        for (const auto& part : message["content"]) {
-            const auto partType = part["type"].asString();
-            if (partType == "text") {
-                content += part["text"].asString();
-            } else if (partType == "image_url" || partType == "image") {
-                content += core.sentinelPrefix + std::to_string(nextImageIndex++) + ">>";
-            }
-        }
-        // Qwen's text templates expect message.content to be one string.
-        message["content"] = std::move(content);
     }
     normalized["chat_template_kwargs"]["enable_thinking"] = thinking;
     if (thinking && !requestedEffort.empty() && !effortIsOff) {
@@ -1396,6 +1553,115 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
                 prepared.options.toolCallGuard = guard;
             }
         }
+    }
+    prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
+    return prepared;
+}
+
+PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer,
+                               const ChatSettings& settings) {
+    ValidateSettings(settings);
+    const auto root = ParseBody(body, settings.maxBodyBytes);
+    PreparedChat prepared;
+    prepared.isTextCompletion = true;
+    RecordUnknownFields(
+        root,
+        {"model", "prompt", "stream", "stream_options", "max_tokens", "temperature", "top_p",
+         "top_k", "seed", "repetition_penalty", "presence_penalty", "frequency_penalty",
+         "n", "stop", "echo", "user", "metadata", "prompt_cache_key", "service_tier",
+         "safety_identifier", "cache_prompt"},
+        "", prepared.ignoredFields);
+    for (const char* field : {"user", "prompt_cache_key", "service_tier", "safety_identifier"}) {
+        if (root.isMember(field) && !root[field].isNull()) {
+            (void)String(root[field], field, true, kProtocolMaxBodyBytes);
+        }
+    }
+    if (root.isMember("metadata") && !root["metadata"].isNull() && !root["metadata"].isObject()) {
+        Invalid("metadata", "Expected a JSON object");
+    }
+    const auto requestedModel = String(root["model"], "model", false, 256);
+    if (requestedModel != settings.modelId) {
+        throw ApiError(404, "model_not_found", "Requested model is not served by this process", "model");
+    }
+    if (root.isMember("echo") && !root["echo"].isNull()) {
+        prepared.echoPrompt = Boolean(root["echo"], "echo");
+    }
+    ParseCommonGenerationAndStreamParams(root, settings, prepared, false);
+    auto& generation = prepared.options.generation;
+
+    if (!root.isMember("prompt") || root["prompt"].isNull()) {
+        Invalid("prompt", "prompt is required");
+    }
+    const auto& promptVal = root["prompt"];
+    std::vector<int> ids;
+    if (promptVal.isString()) {
+        const auto promptText = String(promptVal, "prompt", true, settings.maxBodyBytes);
+        if (prepared.echoPrompt) prepared.rawPromptText = promptText;
+        ids = tokenizer.encode(promptText);
+    } else if (promptVal.isArray()) {
+        if (promptVal.empty()) {
+            Invalid("prompt", "prompt array must not be empty");
+        }
+        if (promptVal[0].isString()) {
+            const auto promptText = String(promptVal[0], "prompt[0]", true, settings.maxBodyBytes);
+            if (promptVal.size() > 1) {
+                RecordIgnoredField(prepared.ignoredFields, "prompt[1..]");
+            }
+            if (prepared.echoPrompt) prepared.rawPromptText = promptText;
+            ids = tokenizer.encode(promptText);
+        } else if (promptVal[0].type() == Json::intValue || promptVal[0].type() == Json::uintValue) {
+            if (promptVal.size() > settings.maxPromptTokens) {
+                Invalid("prompt", "Prompt token array exceeds the server prompt limit");
+            }
+            ids.reserve(promptVal.size());
+            const int vocab = tokenizer.vocab_size();
+            for (Json::ArrayIndex i = 0; i < promptVal.size(); ++i) {
+                const uint64_t tok = Unsigned(promptVal[i], "prompt[" + std::to_string(i) + "]",
+                                              vocab > 0 ? static_cast<uint64_t>(vocab - 1) : 0u);
+                ids.push_back(static_cast<int>(tok));
+            }
+            if (prepared.echoPrompt) {
+                prepared.rawPromptText = tokenizer.decode(ids);
+            }
+        } else {
+            Invalid("prompt", "prompt must be a string, an array of strings, or an array of token IDs");
+        }
+    } else {
+        Invalid("prompt", "prompt must be a string, an array of strings, or an array of token IDs");
+    }
+    if (ids.empty() && !tokenizer.bos_token().empty()) {
+        const int bosId = tokenizer.special_token_id(tokenizer.bos_token());
+        if (bosId >= 0 && bosId < tokenizer.vocab_size()) {
+            ids.push_back(bosId);
+        }
+    }
+    if (ids.empty() || ids.size() > settings.maxPromptTokens) {
+        Invalid("prompt", "Prompt token count exceeds the server limit or is empty");
+    }
+    if (prepared.autoMaxNewTokens) {
+        if (ids.size() >= settings.maxContextTokens) {
+            throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "prompt");
+        }
+        const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
+        generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+    } else if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
+        throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_tokens");
+    }
+    prepared.promptIds.reserve(ids.size());
+    for (const int token : ids) {
+        if (token < 0 || token >= tokenizer.vocab_size()) {
+            throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid prompt token");
+        }
+        prepared.promptIds.push_back(static_cast<int32_t>(token));
+    }
+    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>")}) {
+        if (candidate >= 0 && candidate < tokenizer.vocab_size() && tokenizer.is_eos(candidate) &&
+            std::find(prepared.options.stopTokenIds.begin(), prepared.options.stopTokenIds.end(), candidate) == prepared.options.stopTokenIds.end()) {
+            prepared.options.stopTokenIds.push_back(candidate);
+        }
+    }
+    if (prepared.options.stopTokenIds.empty()) {
+        throw ApiError(500, "tokenizer_failed", "Model tokenizer has no valid EOS token");
     }
     prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
     return prepared;
@@ -1777,7 +2043,11 @@ struct ChatOutput::State {
     size_t normalLimit;
     size_t emittedBytes = 0;
     bool begun = false;
+    bool roleEmitted = false;
     bool finished = false;
+    bool isTextCompletion = false;
+    bool echoPrompt = false;
+    std::string rawPromptText;
     bool toolBlockSeen = false;
     bool extractTools;
     bool parallelToolCalls;
@@ -1802,11 +2072,16 @@ struct ChatOutput::State {
 
     State(ChatIdentity value, const PreparedChat& prepared, size_t limit)
         : identity(std::move(value)), stream(prepared.stream), includeUsage(prepared.includeUsage),
-          startsInReasoning(prepared.startsInReasoning), workerTokenized(prepared.workerTokenized),
+          startsInReasoning(!prepared.isTextCompletion && prepared.startsInReasoning),
+          workerTokenized(prepared.workerTokenized),
           promptTokens(prepared.promptIds.size()),
           cachedPromptTokens(prepared.cachedPromptTokens),
           maxGenerated(prepared.options.generation.maxNewTokens), maximum(limit), normalLimit(limit - kErrorReserveBytes),
-          extractTools(!prepared.chatRequest.tools.empty() && prepared.chatRequest.tool_choice != chat::ToolChoice::None),
+          isTextCompletion(prepared.isTextCompletion),
+          echoPrompt(prepared.echoPrompt),
+          rawPromptText(prepared.rawPromptText),
+          extractTools(!prepared.isTextCompletion && !prepared.chatRequest.tools.empty() &&
+                       prepared.chatRequest.tool_choice != chat::ToolChoice::None),
           parallelToolCalls(prepared.parallelToolCalls),
           requireTool(prepared.chatRequest.tool_choice == chat::ToolChoice::Required || prepared.chatRequest.tool_choice == chat::ToolChoice::Function),
           forcedFunction(prepared.chatRequest.tool_choice == chat::ToolChoice::Function ? prepared.chatRequest.tool_choice_function_name : ""),
@@ -1847,12 +2122,44 @@ struct ChatOutput::State {
     Json::Value Envelope(bool chunk) const {
         Json::Value result(Json::objectValue);
         result["id"] = identity.id;
-        result["object"] = chunk ? "chat.completion.chunk" : "chat.completion";
+        result["object"] = isTextCompletion
+            ? "text_completion"
+            : (chunk ? "chat.completion.chunk" : "chat.completion");
         result["created"] = Json::Int64(identity.createdUnixSeconds);
         result["model"] = identity.model;
         result["choices"] = Json::arrayValue;
         if (chunk && includeUsage) result["usage"] = Json::nullValue;
         return result;
+    }
+
+    void AddCompletionChunk(std::string_view text, std::vector<std::string>& frames, const char* finishReason = nullptr) {
+        if (!stream) return;
+        auto value = Envelope(true);
+        Json::Value choice(Json::objectValue);
+        choice["text"] = std::string(text);
+        choice["index"] = 0;
+        choice["logprobs"] = Json::nullValue;
+        if (finishReason) choice["finish_reason"] = finishReason;
+        else choice["finish_reason"] = Json::nullValue;
+        value["choices"].append(std::move(choice));
+        AddFrame(value, frames);
+    }
+
+    void EmitCompletionText(std::string_view text, std::vector<std::string>& frames) {
+        if (text.empty()) return;
+        for (size_t offset = 0; offset < text.size();) {
+            size_t end = offset;
+            while (end < text.size()) {
+                const int length = ScalarLength(text, end);
+                if (length <= 0) break;
+                const size_t step = static_cast<size_t>(length);
+                if (end > offset && end + step - offset > kMaxTextDeltaBytes) break;
+                end += step;
+            }
+            if (end == offset) end = std::min(text.size(), offset + kMaxTextDeltaBytes);
+            AddCompletionChunk(text.substr(offset, end - offset), frames);
+            offset = end;
+        }
     }
 
     void AddFrame(const Json::Value& value, std::vector<std::string>& frames) {
@@ -1862,12 +2169,23 @@ struct ChatOutput::State {
         frames.push_back(std::move(frame));
     }
 
-    void AddDelta(const Json::Value& delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
+    void AddDelta(Json::Value delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
         if (!stream) return;
+        if (!roleEmitted) {
+            if (finishReason) {
+                Json::Value roleDelta(Json::objectValue);
+                roleDelta["role"] = "assistant";
+                roleDelta["content"] = "";
+                AddDelta(std::move(roleDelta), frames);
+            } else {
+                delta["role"] = "assistant";
+                roleEmitted = true;
+            }
+        }
         auto value = Envelope(true);
         Json::Value choice(Json::objectValue);
         choice["index"] = 0;
-        choice["delta"] = delta;
+        choice["delta"] = std::move(delta);
         if (finishReason) choice["finish_reason"] = finishReason;
         else choice["finish_reason"] = Json::nullValue;
         value["choices"].append(std::move(choice));
@@ -1878,10 +2196,16 @@ struct ChatOutput::State {
         std::vector<std::string> frames;
         if (begun || finished) return frames;
         if (failure) throw *failure;
-        Json::Value delta(Json::objectValue);
-        delta["role"] = "assistant";
-        delta["content"] = "";
-        AddDelta(delta, frames);
+        if (isTextCompletion) {
+            if (stream && echoPrompt && !rawPromptText.empty()) {
+                EmitCompletionText(rawPromptText, frames);
+            }
+            begun = true;
+            return frames;
+        }
+        // #52: Defer assistant role to the first real content/reasoning/tool delta so
+        // prefill latency is not masked by an immediate role-only SSE chunk. Empty
+        // completions emit the role frame immediately before the terminal delta.
         begun = true;
         return frames;
     }
@@ -2427,6 +2751,24 @@ struct ChatOutput::State {
         pendingUtf8.clear();
         if (!bytes.empty()) input.append(bytes.data(), bytes.size());
         auto frames = Begin();
+        if (isTextCompletion) {
+            std::string validChunk;
+            for (size_t offset = 0; offset < input.size();) {
+                const int length = ScalarLength(input, offset);
+                if (length < 0) throw ApiError(502, "invalid_utf8_output", "Model output contains invalid UTF-8");
+                if (length == 0) { pendingUtf8.assign(input, offset, std::string::npos); break; }
+                validChunk.append(input, offset, static_cast<size_t>(length));
+                offset += static_cast<size_t>(length);
+            }
+            if (!validChunk.empty()) {
+                const std::string emitted = stopMatcher.Push(validChunk);
+                if (!emitted.empty()) {
+                    content += emitted;
+                    if (stream) EmitCompletionText(emitted, frames);
+                }
+            }
+            return frames;
+        }
         std::vector<chat::StructuredStreamEvent> events;
         std::string deltaText;
         std::string deltaField;
@@ -2540,6 +2882,56 @@ struct ChatOutput::State {
         try {
             auto frames = Begin();
             bool truncatedStreamedToolCall = false;
+            if (isTextCompletion) {
+                if (!stopMatcher.Matched() && !pendingUtf8.empty()) {
+                    rawText.resize(rawText.size() - pendingUtf8.size());
+                    pendingUtf8.clear();
+                    auto replacementFrames = Push("\xef\xbf\xbd");
+                    for (auto& frame : replacementFrames) frames.push_back(std::move(frame));
+                }
+                if (!stopMatcher.Matched()) {
+                    const std::string tail = stopMatcher.Flush();
+                    if (!tail.empty()) {
+                        content += tail;
+                        if (stream) EmitCompletionText(tail, frames);
+                    }
+                }
+                const char* reason = stopMatcher.Matched() ? "stop"
+                    : summary.endReason == wire::EndReason::Length ? "length" : "stop";
+                auto value = Envelope(false);
+                Json::Value choice(Json::objectValue);
+                choice["text"] = echoPrompt ? (rawPromptText + content) : content;
+                choice["index"] = 0;
+                choice["logprobs"] = Json::nullValue;
+                choice["finish_reason"] = reason;
+                value["choices"].append(std::move(choice));
+                value["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, 0);
+                ChatCompletion result;
+                result.json = JsonText(value);
+                if (!stream && result.json.size() > normalLimit) {
+                    throw ApiError(502, "output_limit_exceeded", "Serialized completion output exceeds the configured byte limit");
+                }
+                if (stream) {
+                    AddCompletionChunk("", frames, reason);
+                    if (includeUsage) {
+                        auto usageChunk = Envelope(true);
+                        usageChunk["usage"] = Usage(effectivePromptTokens, summary.generatedTokens, cachedPromptTokens, 0);
+                        AddFrame(usageChunk, frames);
+                    }
+                    const size_t doneBytes = std::char_traits<char>::length(kDoneFrame);
+                    if (doneBytes > normalLimit - emittedBytes) {
+                        throw ApiError(502, "output_limit_exceeded", "Serialized completion output exceeds the configured byte limit");
+                    }
+                    emittedBytes += doneBytes;
+                    frames.emplace_back(kDoneFrame);
+                }
+                result.sseFrames = std::move(frames);
+                result.warnings = warnings;
+                finished = true;
+                finalResult = result;
+                finalResult.sseFrames.clear();
+                return result;
+            }
             if (!stopMatcher.Matched()) {
                 if (!pendingUtf8.empty()) {
                     // A token limit can stop byte-level BPE halfway through a
