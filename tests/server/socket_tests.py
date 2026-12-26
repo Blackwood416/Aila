@@ -41,7 +41,8 @@ COMMON_CASES = (
     "serial_turn_handoff",
 )
 FAKE_CASES = (
-    "slow_reader_resume_and_peer", "slow_reader_stall_cleanup", "admission_429_and_slot_reuse",
+    "slow_reader_resume_and_peer", "slow_reader_stall_cleanup", "sse_burst_queue_fifo_and_telemetry",
+    "admission_429_and_slot_reuse",
     "prefix_cache_lru", "single_stream_prefix_cache", "prefix_cache_lock_and_eviction", "worker_fault_error_terminal",
 )
 OUTPUT_LIMIT = 1048576
@@ -1321,6 +1322,111 @@ class Runner:
                 "independent_reference": reference_stats, "independent_peer": peer_stats,
                 "scope": "Trantor queued plaintext payload and one handoff frame, excluding kernel buffers and total RSS."}
 
+    def sse_burst_queue_fifo_and_telemetry(self):
+        prompt = "Burst queue deterministic FIFO verification prompt."
+        reference, ref_stats = self.completion("burst_fifo_ref", self.chat(prompt, LONG_FAKE_TOKENS, seed=211))
+        self.idle()
+
+        def fetch_telemetry():
+            value, _ = self.json_call("telemetry", "/api/telemetry", timeout=5.0, save=False)
+            return value
+
+        telem_before = fetch_telemetry()
+        tokens_before = integer(telem_before["speed"].get("total_tokens_generated"), "telemetry.total_tokens_generated")
+
+        # 1. Pause reading on a slow-receive socket so Pump stalls on pendingWriteBytes and
+        # RequestRun::Offer enqueues multiple SSE frames into the bounded FIFO queue without
+        # blocking until the high-water mark is reached.
+        burst_stream = self.stream(
+            "burst_queue_fifo",
+            self.chat(prompt, LONG_FAKE_TOKENS, stream=True, seed=211),
+            receive_buffer=SLOW_RECEIVE_BUFFER,
+        )
+        burst_stream.first_role()
+        queued = self.wait_health(
+            lambda item: item["transport"]["peak_handoff_bytes"] > 8192 and item["transport"]["pause_ticks"] > 0,
+            timeout=5.0,
+            description="bounded SSE queue buffering multiple frames above single-frame size",
+        )
+        check(
+            queued["transport"]["peak_handoff_bytes"] <= FRAME_LIMIT,
+            f"Bounded queue exceeded frame limit: {queued['transport']['peak_handoff_bytes']}",
+        )
+        check(
+            queued["transport"]["peak_pending_bytes"] <= STREAM_LIMIT,
+            f"Pending bytes exceeded stream limit: {queued['transport']['peak_pending_bytes']}",
+        )
+        burst_summary = burst_stream.complete()
+        self.remember_id(burst_summary["id"])
+        check(
+            burst_stream.semantic() == reference,
+            "Burst-queued SSE stream violated FIFO ordering or content parity after resuming",
+        )
+        burst_stream.close()
+        self.idle()
+
+        # 2. Run 4 concurrent SSE streams while continuously polling /api/telemetry and /health.
+        stop_poll = threading.Event()
+        poll_errors = []
+        poll_samples = []
+
+        def poll_loop():
+            while not stop_poll.is_set():
+                try:
+                    t = fetch_telemetry()
+                    poll_samples.append({
+                        "total_tokens": t["speed"]["total_tokens_generated"],
+                        "decode_tps": t["speed"]["decode_tok_per_s"],
+                        "active_tokens": t["state"]["active_tokens_generated"],
+                    })
+                except BaseException as exc:
+                    poll_errors.append(f"{type(exc).__name__}: {exc}")
+                    break
+
+        poller = threading.Thread(target=poll_loop, daemon=True)
+        poller.start()
+        try:
+            def run_stream(idx):
+                s = self.stream(f"burst_concurrent_{idx}", self.chat(prompt, LONG_FAKE_TOKENS, stream=True, seed=211))
+                try:
+                    summary = s.complete()
+                    return summary, s.semantic()
+                finally:
+                    s.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(run_stream, idx) for idx in range(4)]
+                results = [f.result() for f in futures]
+        finally:
+            stop_poll.set()
+            poller.join(timeout=5.0)
+
+        check(not poll_errors, f"Telemetry polling failed during concurrent SSE streaming: {poll_errors}")
+        check(len(poll_samples) >= 1, "No telemetry samples collected during concurrent streaming")
+        for idx, (summary, semantic) in enumerate(results):
+            self.remember_id(summary["id"])
+            check(semantic == reference, f"Concurrent SSE stream {idx} violated FIFO content parity")
+
+        end_health = self.idle()
+        telem_after = fetch_telemetry()
+        tokens_after = integer(telem_after["speed"].get("total_tokens_generated"), "telemetry.total_tokens_generated")
+        expected_delta = ref_stats["usage"]["completion_tokens"] * 5
+        check(
+            tokens_after >= tokens_before + expected_delta,
+            f"Atomic total_tokens_generated undercounted: before={tokens_before}, after={tokens_after}, expected_delta={expected_delta}",
+        )
+        check(
+            telem_after["speed"]["last_decode_tok_per_s"] > 0.0,
+            f"Expected positive last_decode_tok_per_s, got {telem_after['speed']['last_decode_tok_per_s']}",
+        )
+        return {
+            "peak_handoff_bytes": end_health["transport"]["peak_handoff_bytes"],
+            "peak_pending_bytes": end_health["transport"]["peak_pending_bytes"],
+            "pause_ticks": end_health["transport"]["pause_ticks"],
+            "telemetry_polls": len(poll_samples),
+            "tokens_delta": tokens_after - tokens_before,
+        }
+
     def slow_stall(self):
         self.idle()
         before = self.health()
@@ -1849,6 +1955,7 @@ def main():
             planned.extend([
                 ("slow_reader_resume_and_peer", runner.slow_resume),
                 ("slow_reader_stall_cleanup", runner.slow_stall),
+                ("sse_burst_queue_fifo_and_telemetry", runner.sse_burst_queue_fifo_and_telemetry),
                 ("admission_429_and_slot_reuse", runner.admission),
                 ("prefix_cache_lru", runner.prefix_cache_lru),
             ])
