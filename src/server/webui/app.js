@@ -516,18 +516,97 @@
     };
   }
 
+  function createThinkState() {
+    return { phase: 'none', openIdx: -1, closeIdx: -1 };
+  }
+
+  function advanceThinkState(msg, prevLen) {
+    let ts = msg._thinkState;
+    if (!ts) {
+      ts = createThinkState();
+      msg._thinkState = ts;
+    }
+    const content = msg.content || '';
+    const wasNone = ts.phase === 'none';
+    if (ts.phase === 'none') {
+      const openIdx = content.indexOf('<think>', Math.max(0, prevLen - 6));
+      if (openIdx !== -1) {
+        ts.openIdx = openIdx;
+        ts.phase = 'open';
+      }
+    }
+    if (ts.phase === 'open') {
+      const closeIdx = content.indexOf('</think>', Math.max(ts.openIdx + 7, prevLen - 7));
+      if (closeIdx !== -1) {
+        ts.closeIdx = closeIdx;
+        ts.phase = 'closed';
+      }
+    }
+    return { phase: ts.phase, openedAndClosedInChunk: wasNone && ts.phase === 'closed' };
+  }
+
   function getMessageParts(msg, isLive) {
     let reasoning = msg.reasoning || '';
     let content = msg.content || '';
     let inlineOpen = false;
-    if (!reasoning && content.includes('<think>')) {
-      const split = splitInlineThink(content);
-      reasoning = split.reasoning;
-      content = split.answer;
-      inlineOpen = split.thinkingOpen;
+    if (!reasoning) {
+      if (isLive && msg._thinkState) {
+        const ts = msg._thinkState;
+        if (ts.phase === 'open') {
+          reasoning = content.slice(ts.openIdx + 7);
+          content = content.slice(0, ts.openIdx);
+          inlineOpen = true;
+        } else if (ts.phase === 'closed') {
+          reasoning = content.slice(ts.openIdx + 7, ts.closeIdx);
+          const before = ts.openIdx > 0 ? content.slice(0, ts.openIdx) : '';
+          const after = content.slice(ts.closeIdx + 8);
+          content = (before + after).replace(/^\n+/, '');
+        }
+      } else if (content.includes('<think>')) {
+        const split = splitInlineThink(content);
+        reasoning = split.reasoning;
+        content = split.answer;
+        inlineOpen = split.thinkingOpen;
+      }
     }
     const thinkingActive = Boolean(isLive && (msg.thinkingActive || inlineOpen));
     return { reasoning, content, thinkingActive };
+  }
+
+  function normalizeLiveContent(contentEl, content, canReuse) {
+    if (!canReuse) {
+      const hasCr = content.includes('\r');
+      contentEl._liveNorm = hasCr ? content.replace(/\r\n?/g, '\n') : content;
+      contentEl._liveRawLen = content.length;
+      contentEl._liveRawHead = content.slice(0, Math.min(64, content.length));
+      contentEl._liveRawTail = content.slice(Math.max(0, content.length - 16));
+      contentEl._liveEndsWithCr = hasCr && content.endsWith('\r');
+      contentEl._liveHasCr = hasCr;
+      return contentEl._liveNorm;
+    }
+    const prevRawLen = contentEl._liveRawLen || 0;
+    if (content.length > prevRawLen) {
+      let rawDelta = content.slice(prevRawLen);
+      const deltaEndsWithCr = rawDelta.endsWith('\r');
+      if (contentEl._liveEndsWithCr && rawDelta.charCodeAt(0) === 10) {
+        rawDelta = rawDelta.slice(1);
+      }
+      const deltaHasCr = rawDelta.includes('\r');
+      if (deltaHasCr) contentEl._liveHasCr = true;
+      if (contentEl._liveHasCr) {
+        const normDelta = deltaHasCr ? rawDelta.replace(/\r\n?/g, '\n') : rawDelta;
+        contentEl._liveNorm += normDelta;
+      } else {
+        contentEl._liveNorm = content;
+      }
+      contentEl._liveRawLen = content.length;
+      if (prevRawLen < 64) {
+        contentEl._liveRawHead = content.slice(0, Math.min(64, content.length));
+      }
+      contentEl._liveRawTail = content.slice(Math.max(0, content.length - 16));
+      contentEl._liveEndsWithCr = deltaEndsWithCr;
+    }
+    return contentEl._liveNorm;
   }
 
   function translateStatus(raw) {
@@ -704,16 +783,16 @@
     const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
     const mdApi = window.AilaMarkdown;
     if (isLive && content && mdApi && typeof mdApi.splitStableBoundary === 'function' && typeof mdApi.renderBlocksHtml === 'function') {
-      const norm = content.includes('\r') ? content.replace(/\r\n?/g, '\n') : content;
-      const splitPos = mdApi.splitStableBoundary(norm);
-      const prevLen = contentEl._liveCommittedLen || 0;
-      const headSample = norm.slice(0, Math.min(64, prevLen));
-      const canReuse = (
+      const prevRawLen = contentEl._liveRawLen || 0;
+      const rawHeadSample = content.slice(0, Math.min(64, prevRawLen));
+      const rawTailSample = content.slice(Math.max(0, prevRawLen - 16), prevRawLen);
+      const canReuse = Boolean(
         contentEl._liveMdBody &&
         contentEl._liveLang === lang &&
         contentEl._liveMsgId === msg.id &&
-        norm.length >= prevLen &&
-        headSample === (contentEl._liveCommittedHead || '')
+        content.length >= prevRawLen &&
+        rawHeadSample === (contentEl._liveRawHead || '') &&
+        rawTailSample === (contentEl._liveRawTail || '')
       );
       if (!canReuse) {
         contentEl.className = 'msg-content';
@@ -723,9 +802,15 @@
         contentEl._liveCommittedLen = 0;
         contentEl._liveCommittedHead = '';
         contentEl._liveTailKey = '';
+        contentEl._liveBoundaryState = { scanPos: 0, fence: null, mathFence: null, hasContent: false, lastSafe: 0 };
         contentEl._liveLang = lang;
         contentEl._liveMsgId = msg.id;
+      } else if (!contentEl._liveBoundaryState) {
+        const seeded = contentEl._liveCommittedLen || 0;
+        contentEl._liveBoundaryState = { scanPos: seeded, fence: null, mathFence: null, hasContent: false, lastSafe: seeded };
       }
+      const norm = normalizeLiveContent(contentEl, content, canReuse);
+      const splitPos = mdApi.splitStableBoundary(norm, contentEl._liveBoundaryState);
       const tailEl = contentEl._liveTailEl;
       const committedSoFar = contentEl._liveCommittedLen || 0;
       if (splitPos > committedSoFar) {
@@ -745,7 +830,15 @@
       contentEl._liveMdBody = null;
       contentEl._liveTailEl = null;
       contentEl._liveCommittedLen = 0;
+      contentEl._liveCommittedHead = '';
       contentEl._liveTailKey = '';
+      contentEl._liveBoundaryState = null;
+      contentEl._liveNorm = '';
+      contentEl._liveRawLen = 0;
+      contentEl._liveRawHead = '';
+      contentEl._liveRawTail = '';
+      contentEl._liveEndsWithCr = false;
+      contentEl._liveHasCr = false;
       const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
       if (contentEl._contentKey !== contentKey) {
         contentEl._contentKey = contentKey;
@@ -1588,6 +1681,7 @@
       usage: null,
       error: null,
       stopped: false,
+      _thinkState: createThinkState(),
     };
     session.messages.push(assistantMsg);
     session.updatedAt = Date.now();
@@ -1708,15 +1802,19 @@
             batchDirty = true;
           }
           if (delta.content) {
-            if (!assistantMsg.reasoning && (assistantMsg.content + delta.content).includes('<think>')) {
-              assistantMsg.streamPhase = 'thinking';
-              ensureThinkTimer();
-            } else {
-              assistantMsg.streamPhase = 'answering';
-              finishThinking();
-            }
+            const prevLen = assistantMsg.content.length;
             assistantMsg.content += delta.content;
-            if (!assistantMsg.reasoning && assistantMsg.content.includes('</think>')) {
+            if (!assistantMsg.reasoning) {
+              const { phase, openedAndClosedInChunk } = advanceThinkState(assistantMsg, prevLen);
+              if (phase === 'open') {
+                assistantMsg.streamPhase = 'thinking';
+                ensureThinkTimer();
+              } else {
+                if (openedAndClosedInChunk) ensureThinkTimer();
+                assistantMsg.streamPhase = 'answering';
+                finishThinking();
+              }
+            } else {
               assistantMsg.streamPhase = 'answering';
               finishThinking();
             }
@@ -1758,6 +1856,7 @@
       delete assistantMsg.firstTokenAtPerf;
       delete assistantMsg.streamStartAt;
       delete assistantMsg.streamPhase;
+      delete assistantMsg._thinkState;
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
       saveState();

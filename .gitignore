@@ -10,8 +10,6 @@ build/
 build*/
 bitsandbytes/
 /models/
-*.txt
-!VERSION.txt
 *.png
 !assets/*.png
 tmp/
@@ -50,3 +48,18 @@ test_think3.py
 
 # local worktrees
 .worktrees/
+
+# Local IDE & tooling configs
+.clangd
+.vscode/*
+!.vscode/*.example
+compile_commands.json
+
+# Python & test caches
+.pytest_cache/
+.venv/
+
+# Logs & model weights
+*.log
+*.safetensors
+*.gguf
