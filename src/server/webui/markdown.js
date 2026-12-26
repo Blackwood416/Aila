@@ -315,23 +315,40 @@
 
   // Returns character offset inside LF-normalized `text` where all preceding
   // blocks are top-level complete (outside any open fenced code block).
-  function splitStableBoundary(text) {
-    if (!text) return 0;
-    let pos = 0;
-    let fence = null;
-    let hasContent = false;
-    let lastSafe = 0;
+  // When `state` ({ scanPos, fence, hasContent, lastSafe }) is provided,
+  // scanning resumes from `state.scanPos` and persists progress only across
+  // complete newline-terminated lines.
+  function splitStableBoundary(text, state) {
+    if (!text) {
+      if (state) {
+        state.scanPos = 0;
+        state.fence = null;
+        state.hasContent = false;
+        state.lastSafe = 0;
+      }
+      return 0;
+    }
     const len = text.length;
+    let pos = state ? (state.scanPos || 0) : 0;
+    let fence = state ? (state.fence || null) : null;
+    let hasContent = state ? Boolean(state.hasContent) : false;
+    let lastSafe = state ? (state.lastSafe || 0) : 0;
+    if (pos > len) {
+      pos = 0;
+      fence = null;
+      hasContent = false;
+      lastSafe = 0;
+    }
     while (pos < len) {
       const nl = text.indexOf('\n', pos);
-      const lineEnd = (nl === -1) ? len : nl;
-      const nextPos = (nl === -1) ? len : (nl + 1);
-      const line = text.slice(pos, lineEnd);
+      if (nl === -1) break;
+      const nextPos = nl + 1;
+      const line = text.slice(pos, nl);
       if (fence) {
         if (isFenceClose(line, fence)) {
           fence = null;
           hasContent = false;
-          if (nl !== -1) lastSafe = nextPos;
+          lastSafe = nextPos;
         }
       } else {
         const open = matchFenceOpen(line);
@@ -339,7 +356,7 @@
           fence = open;
           hasContent = true;
         } else if (/^\s*$/.test(line)) {
-          if (hasContent && nl !== -1) {
+          if (hasContent) {
             lastSafe = nextPos;
             hasContent = false;
           }
@@ -348,6 +365,12 @@
         }
       }
       pos = nextPos;
+    }
+    if (state) {
+      state.scanPos = pos;
+      state.fence = fence;
+      state.hasContent = hasContent;
+      state.lastSafe = lastSafe;
     }
     return lastSafe;
   }
