@@ -127,6 +127,7 @@
   > [!IMPORTANT]
   > 自 **v0.4.0** 起，官方 Windows 预编译发行包采用 **DG2 AOT（`-device dg2`）**、**Aurex ESIMD XMX（`dpasw`）** 与 **原生 Level Zero** 队列/解码图编译。非 DG2 架构显卡（如旧款 Xe-LP / UHD 核显，或 Xe2 / Battlemage B580）**无法直接二进制运行 DG2 AOT 预编译包**；其他具备 XMX 的 Intel GPU 需从源码开启 JIT（`-Profile Dev`）或指定对应目标设备自行编译。Aurex ESIMD/L0 图路径不再支持 OpenCL 后端。
 - **操作系统**：Windows 10 22H2+ / Windows 11 x64。
+  如果 Windows 10 上加载 Qwen4 NF4 失败，可尝试[对齐权重副本并设置 Worker 环境变量](docs/Qwen4Exp_A770.md#windows-10-checkpoint-loading)。
 - **显卡驱动**：最新 [Intel Arc 显卡驱动](https://www.intel.cn/content/www/cn/zh/products/docs/discrete-gpus/arc/software/drivers.html)（含 Level Zero 运行时）。
 - **依赖运行库**：`Aila-vX.Y.Z-win64.zip` 已完整内置所需 oneAPI 2026.2、SYCL、oneDNN、TBB 与 MSVC CRT DLL。
 
