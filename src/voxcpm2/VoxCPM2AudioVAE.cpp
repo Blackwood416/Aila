@@ -147,6 +147,15 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
   Tensor x = Tensor::allocate(ctx, {64, latent_frames}, aila::DType::f32);
   std::vector<Tensor> retired;
   retired.reserve(128);
+  // The decoder is a long chain of asynchronous kernels. Retiring every
+  // intermediate until the whole decode finished made memory grow with the
+  // output length (tens of GiB for a long utterance). Wait and retire after
+  // each dependent block instead: this keeps the numerical path unchanged
+  // while bounding the live set to the current block.
+  auto release_retired = [&]() {
+    ctx.synchronize();
+    retired.clear();
+  };
   copy_f32(ctx, z, x, 64 * latent_frames);
 
   // decoder.model.0: depthwise causal conv 64->64, k=7, left pad 6.
@@ -156,6 +165,7 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
                weights_.get("decoder.model.0.bias"), out,
                64, 64, latent_frames, latent_frames, 7, 1, 1, 64, 6);
     retired.push_back(std::move(x)); x = std::move(out);
+    release_retired();
   }
   // decoder.model.1: 64->2048 pointwise.
   {
@@ -164,6 +174,7 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
                weights_.get("decoder.model.1.bias"), out,
                64, 2048, latent_frames, latent_frames, 1, 1, 1, 1, 0);
     retired.push_back(std::move(x)); x = std::move(out);
+    release_retired();
   }
 
   const int rates[6] = {8, 6, 5, 2, 2, 2};
@@ -190,6 +201,7 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
                            in_ch, out_ch, len, new_len, 2 * stride, stride, retired);
       retired.push_back(std::move(x)); x = std::move(out);
       len = new_len;
+      release_retired();
     }
     for (int r = 0; r < 3; ++r) {
       const int dilation = (r == 0 ? 1 : (r == 1 ? 3 : 9));
@@ -202,6 +214,7 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
         conv1d_f32(ctx, x, weights_.get(rb + "1.weight"), weights_.get(rb + "1.bias"),
                    out, out_ch, out_ch, len, len, 7, 1, dilation, out_ch, 6 * dilation);
         retired.push_back(std::move(x)); x = std::move(out);
+        release_retired();
       }
       snake_f32(ctx, x, weights_.get(rb + "2.alpha"), out_ch, len);
       {
@@ -209,9 +222,11 @@ void AudioVAE::decode(Context& ctx, const Tensor& z, int latent_frames,
         conv1d_f32(ctx, x, weights_.get(rb + "3.weight"), weights_.get(rb + "3.bias"),
                    out, out_ch, out_ch, len, len, 1, 1, 1, 1, 0);
         retired.push_back(std::move(x)); x = std::move(out);
+        release_retired();
       }
       add_f32_inplace(ctx, x, residual, out_ch * len);
       retired.push_back(std::move(residual));
+      release_retired();
     }
   }
   snake_f32(ctx, x, weights_.get("decoder.model.8.alpha"), 32, len);

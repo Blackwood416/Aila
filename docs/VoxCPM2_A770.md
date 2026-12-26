@@ -176,6 +176,7 @@ Cold reference encoding was RTF 0.718 for the short clone and 0.630 for the cont
 - `AilaVoxCPM2LayerTests` and `AilaVoxCPM2EngineTests` passed (parity numbers above; `dit_graph_ready=1`).
 - Block vs stream: zero-shot and reference-clone samples are identical (`max_abs=0`); CLI `--stream-tts` and blocking WAVs have the same SHA-256.
 - HTTP: zero-shot, ultimate clone, and controllable clone returned HTTP 200 and 48 kHz WAV; VoxCPM2 `inference_timesteps`, `cfg_value`, and `max_patches` changes were observable in the output; the default graph path was preserved.
+- Long-form zero-shot (`seed=42`): a 1066-character / 741-token prompt (2000-patch allowance) returned 193.12 s of 48 kHz audio in 85.21 s, RTF 0.441. AudioVAE decode now retires its intermediates per dependent block instead of retaining every intermediate until the whole waveform is decoded.
 - WebUI with Edge headless/CDP: auto-detected VoxCPM2 fields, no Qwen-only fields, reference player present, reference audio persisted over two consecutive generations, blank seed produced different hashes, fixed seed produced identical hashes, and all VoxCPM2 advanced fields reached the request.
 - Qwen3TTS-12Hz-0.6B regression: `/v1/audio/speech` still returns 24 kHz WAV; WebUI still renders the Qwen fields.
 - `AilaTokenizerRegressionTests` passed.
@@ -187,6 +188,7 @@ Cold reference encoding was RTF 0.718 for the short clone and 0.630 for the cont
 - English/Chinese mixed text is handled by the VoxCPM2 tokenizer; normalization follows the official whitespace handling.
 - Reference and output local paths in the standalone CLI should be ASCII because of existing narrow-path audio I/O in Aila. HTTP upload via base64 is unaffected.
 - Non-default timesteps/CFG bypass the captured graph. The fastest measured path is the default 10-step/CFG-2.0 path.
+- The `max_patches` default is capped at 2000; prompts whose text tokens reach the 4096-token context limit are rejected instead of being truncated.
 - VoxCPM2 can produce speech that sounds breathy or slightly noisy on some takes; try another random seed and/or a cleaner reference. The parity results show the native engine follows the official model closely under fixed noise.
 
 ## Files
