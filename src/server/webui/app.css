@@ -2280,7 +2280,14 @@ html, body {
 .concurrent-pane .pane-header { border-bottom-color: var(--border-strong); }
 .concurrent-pane.is-streaming { border-color: var(--live-edge); }
 .pulse-dot { background: var(--live); }
-@media (prefers-reduced-motion: reduce) { .pulse-dot { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot,
+  .session-live-dot,
+  #mic-btn.is-recording,
+  #media-asr-mic-btn.is-recording {
+    animation: none;
+  }
+}
 
 /* Logs: same columns for the header and each row; only the log body scrolls. */
 #logs-modal .modal-card { --log-columns: 23ch 9ch minmax(12ch, 20ch) minmax(0, 1fr); }

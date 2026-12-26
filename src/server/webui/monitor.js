@@ -232,6 +232,15 @@
 
     const vramPctStr = (vramRatio * 100).toFixed(1);
     const ramPctStr = (ramRatio * 100).toFixed(1);
+    const hexLabel = t('monHexCanvasLabelFmt', {
+      vram: fmtInt(vramCount),
+      vramPct: vramPctStr,
+      ram: fmtInt(ramCount),
+      ramPct: ramPctStr,
+      total: fmtInt(total),
+    });
+    canvas.setAttribute('aria-label', hexLabel);
+    canvas.textContent = hexLabel;
     if ($('mon-hex-vram-pct')) $('mon-hex-vram-pct').textContent = vramPctStr + '%';
     if ($('mon-hex-ram-pct')) $('mon-hex-ram-pct').textContent = ramPctStr + '%';
     if ($('mon-hex-caption')) {

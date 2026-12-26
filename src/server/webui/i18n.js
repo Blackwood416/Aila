@@ -435,6 +435,9 @@
       ttsLangPresetsLabel: 'Language presets:',
       yoloDropHint: 'Drag & drop an image here, click to choose, or press Ctrl+V to paste from clipboard',
       yoloDownloadPng: 'Download Annotated Image',
+      yoloCanvasLabel: 'YOLO object detection preview',
+      yoloCanvasLabelEmpty: 'YOLO object detection preview (no objects detected)',
+      yoloCanvasLabelCount: 'YOLO object detection preview ({count} detected)',
       streamWaitPrefillFmt: 'Processing prompt (Prefill)... {sec}s',
       streamWaitQueuedFmt: 'Queued (slots busy)... {sec}s',
       confirmClearAllSessions: 'Clear all chat sessions? This action cannot be undone.',
@@ -614,6 +617,8 @@
       monHexRamLegend: 'Host RAM · CPU',
       monHexCaptionFmt: 'Aggregate residency · {total} experts',
       monHexHitRateFmt: 'Hit rate {hit}%',
+      monHexCanvasLabel: 'MoE Expert Residency Grid',
+      monHexCanvasLabelFmt: 'MoE Expert Residency Grid: {vram} in VRAM ({vramPct}%), {ram} in Host RAM ({ramPct}%), {total} total experts',
       monSlotsTitle: 'Slots',
       monSlotsBusyFmt: '{busy}/{total} busy',
       monWorkersTitle: 'Multi-GPU topology',
@@ -1106,6 +1111,9 @@
       ttsLangPresetsLabel: '语言预设：',
       yoloDropHint: '拖拽图片到此处、点击选择文件，或按 Ctrl+V 直接粘贴剪贴板图片',
       yoloDownloadPng: '下载标注图',
+      yoloCanvasLabel: 'YOLO 目标检测预览',
+      yoloCanvasLabelEmpty: 'YOLO 目标检测预览（未检测到目标）',
+      yoloCanvasLabelCount: 'YOLO 目标检测预览（检测到 {count} 个目标）',
       streamWaitPrefillFmt: '正在处理上下文 (Prefill)... {sec}s',
       streamWaitQueuedFmt: '推理槽位繁忙，排队等待中... {sec}s',
       confirmClearAllSessions: '确定要清空所有会话吗？该操作不可撤销。',
@@ -1285,6 +1293,8 @@
       monHexRamLegend: '主机内存 · CPU',
       monHexCaptionFmt: '驻留比例示意 · 共 {total} 个专家',
       monHexHitRateFmt: '显存命中率 {hit}%',
+      monHexCanvasLabel: 'MoE 专家驻留网格',
+      monHexCanvasLabelFmt: 'MoE 专家驻留网格：{vram} 个在 VRAM 显存（{vramPct}%），{ram} 个在主机内存（{ramPct}%），共 {total} 个专家',
       monSlotsTitle: '推理槽位',
       monSlotsBusyFmt: '{busy}/{total} 活跃',
       monWorkersTitle: '多卡拓扑',
@@ -1379,6 +1389,9 @@
     }
     for (const el of document.querySelectorAll('[data-i18n-title]')) {
       el.setAttribute('title', t(el.dataset.i18nTitle));
+    }
+    for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
+      el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel));
     }
     for (const el of document.querySelectorAll('[data-i18n-prompt]')) {
       el.dataset.prompt = t(el.dataset.i18nPrompt);
