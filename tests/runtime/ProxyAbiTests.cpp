@@ -425,6 +425,7 @@ struct LogCapture {
     std::mutex mutex;
     std::condition_variable condition;
     std::vector<std::pair<int, std::string>> entries;
+    size_t callbacks_in_flight = 0;
     const Api* api = nullptr;
     AilaEngine* engine = nullptr;
     bool reenter = false;
@@ -480,6 +481,10 @@ void reentrant_destroy_log(int, const char*, void* user_data) {
 
 void capture_log(int level, const char* message, void* user_data) {
     auto& capture = *static_cast<LogCapture*>(user_data);
+    {
+        std::lock_guard<std::mutex> lock(capture.mutex);
+        ++capture.callbacks_in_flight;
+    }
     if (capture.delay_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(capture.delay_ms));
     }
@@ -491,6 +496,9 @@ void capture_log(int level, const char* message, void* user_data) {
     {
         std::lock_guard<std::mutex> lock(capture.mutex);
         capture.entries.emplace_back(level, message ? message : "");
+        if (capture.callbacks_in_flight != 0) {
+            --capture.callbacks_in_flight;
+        }
     }
     capture.condition.notify_all();
 }
@@ -501,6 +509,38 @@ void wait_for_logs(LogCapture& capture, size_t count, const char* context) {
     std::unique_lock<std::mutex> lock(capture.mutex);
     expect(capture.condition.wait_for(lock, 2s, [&] { return capture.entries.size() >= count; }),
            std::string(context) + " timed out waiting for logs");
+}
+
+void wait_for_callbacks_drained(LogCapture& capture,
+                                std::chrono::milliseconds timeout,
+                                const char* context) {
+    std::unique_lock<std::mutex> lock(capture.mutex);
+    expect(capture.condition.wait_for(lock, timeout, [&] { return capture.callbacks_in_flight == 0; }),
+           std::string(context) + " timed out waiting for callbacks to drain");
+}
+
+void wait_for_log_quiescence(LogCapture& capture,
+                             std::chrono::milliseconds quiet_window,
+                             std::chrono::milliseconds max_wait,
+                             const char* context) {
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    std::unique_lock<std::mutex> lock(capture.mutex);
+    expect(capture.condition.wait_until(lock, deadline, [&] { return !capture.entries.empty(); }),
+           std::string(context) + " timed out waiting for initial log entry");
+    for (;;) {
+        const size_t seen = capture.entries.size();
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const auto wait_end = (std::min)(deadline, now + quiet_window);
+        const bool updated = capture.condition.wait_until(lock, wait_end, [&] {
+            return capture.entries.size() != seen;
+        });
+        if (!updated && capture.callbacks_in_flight == 0) {
+            break;
+        }
+    }
 }
 
 void verify_proxy_logging(const Api& api, AilaEngine* engine) {
@@ -567,7 +607,7 @@ void verify_proxy_logging(const Api& api, AilaEngine* engine) {
 
     api.set_log_callback(nullptr, nullptr);
     capture.delay_ms = 0;
-    std::this_thread::sleep_for(600ms);
+    wait_for_callbacks_drained(capture, 2s, "NULL log callback teardown");
     size_t before = 0;
     {
         std::lock_guard<std::mutex> lock(capture.mutex);
@@ -576,10 +616,11 @@ void verify_proxy_logging(const Api& api, AilaEngine* engine) {
     generated = api.generate(engine, "__aila_logs__", nullptr);
     expect(generated != nullptr, "generation after callback removal failed");
     api.free_string(generated);
-    std::this_thread::sleep_for(100ms);
     {
-        std::lock_guard<std::mutex> lock(capture.mutex);
-        expect(capture.entries.size() == before,
+        std::unique_lock<std::mutex> lock(capture.mutex);
+        const bool unexpected_delivery = capture.condition.wait_for(
+            lock, 100ms, [&] { return capture.entries.size() != before; });
+        expect(!unexpected_delivery && capture.entries.size() == before,
                "NULL log callback did not disable user dispatch");
     }
 
@@ -589,7 +630,7 @@ void verify_proxy_logging(const Api& api, AilaEngine* engine) {
     generated = api.generate(engine, "__aila_log_flood__", nullptr);
     expect(generated != nullptr, "log flood generation failed");
     api.free_string(generated);
-    std::this_thread::sleep_for(3200ms);
+    wait_for_log_quiescence(flood, 150ms, 5s, "log flood");
     {
         std::lock_guard<std::mutex> lock(flood.mutex);
         expect(!flood.entries.empty(), "log flood delivered no entries");
@@ -597,7 +638,7 @@ void verify_proxy_logging(const Api& api, AilaEngine* engine) {
                "bounded log queue did not deterministically drop newest flood entries");
     }
     api.set_log_callback(discard_log, nullptr);
-    std::this_thread::sleep_for(100ms);
+    wait_for_callbacks_drained(flood, 2s, "flood callback replacement");
     api.set_log_callback(nullptr, nullptr);
 }
 

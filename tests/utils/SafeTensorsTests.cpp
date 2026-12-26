@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "utils/SafeTensors.hpp"
 #include "core/Context.hpp"
 
@@ -179,23 +180,15 @@ void test_lazy_loading_synthetic(TestResults& results) {
     fs::remove_all(temp_dir);
 }
 
-static std::string resolve_qwen4exp_model_dir() {
-    const char* env_dir = std::getenv("AILA_QWEN4EXP_MODEL_DIR");
-    if (env_dir && fs::exists(env_dir)) return env_dir;
-    const std::string candidate_d = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (std::filesystem::exists(candidate_d)) return candidate_d;
-    const std::string candidate_c = "C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_c)) return candidate_c;
-    const std::string candidate_f = "F:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_f)) return candidate_f;
-    return candidate_c;
+static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
+    return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
 
-void test_lazy_loading_real_qwen4exp_if_present(TestResults& results) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
+bool test_lazy_loading_real_qwen4exp_if_present(TestResults& results, const std::string& cli_model_dir) {
+    const std::string model_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
         std::cout << "[SafeTensorsTests] Real model directory not found, skipping real model lazy load\n";
-        return;
+        return false;
     }
 
     ModelWeights weights = LoadModelWeightsLazy(model_dir);
@@ -220,6 +213,7 @@ void test_lazy_loading_real_qwen4exp_if_present(TestResults& results) {
 
     std::cout << "[SafeTensorsTests] Real Qwen4Exp lazy loading verified: 131 shards, "
               << weights.host_size() << " tensors indexed without uploading to GPU.\n";
+    return true;
 }
 
 struct ScopedTempDir {
@@ -672,18 +666,40 @@ void test_shard_path_containment(TestResults& results) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_model_dir;
+    bool real_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model_dir = argv[++i];
+        } else if (arg == "--real-only") {
+            real_only = true;
+        }
+    }
+
     TestResults results;
-    erase_with_prefix_removes_only_matching_weights(results);
-    erase_with_prefix_ignores_empty_prefix(results);
-    test_lazy_loading_synthetic(results);
-    test_parse_header_validation(results);
-    test_header_bounds_validation(results);
-    test_tensor_span_and_shape_validation(results);
-    test_shard_path_containment(results);
-    test_lazy_loading_real_qwen4exp_if_present(results);
+    bool ran_real = false;
+    if (real_only) {
+        ran_real = test_lazy_loading_real_qwen4exp_if_present(results, cli_model_dir);
+    } else {
+        erase_with_prefix_removes_only_matching_weights(results);
+        erase_with_prefix_ignores_empty_prefix(results);
+        test_lazy_loading_synthetic(results);
+        test_parse_header_validation(results);
+        test_header_bounds_validation(results);
+        test_tensor_span_and_shape_validation(results);
+        test_shard_path_containment(results);
+        ran_real = test_lazy_loading_real_qwen4exp_if_present(results, cli_model_dir);
+    }
 
     std::cout << "AilaSafeTensorsTests: " << results.passed
               << " passed, " << results.failed << " failed\n";
-    return results.failed == 0 ? 0 : 1;
+    if (results.failed > 0) {
+        return 1;
+    }
+    if (real_only && !ran_real) {
+        return aila::test::kSkipReturnCode;
+    }
+    return 0;
 }

@@ -982,7 +982,7 @@ target_compile_definitions(AilaQwen4ExpPpTests PRIVATE NOMINMAX WIN32_LEAN_AND_M
 target_link_libraries(AilaQwen4ExpPpTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpPpTests COMMAND AilaQwen4ExpPpTests)
 set_tests_properties(AilaQwen4ExpPpTests PROPERTIES
-    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference;qwen4_exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
@@ -1107,6 +1107,9 @@ target_link_libraries(AilaInterGpuTransportTests PRIVATE
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaLevelZero)
 endif()
+add_test(NAME AilaInterGpuTransportTests COMMAND AilaInterGpuTransportTests)
+set_tests_properties(AilaInterGpuTransportTests PROPERTIES
+    LABELS "gpu;core" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
     src/core/ContextAurex.cpp
@@ -1291,7 +1294,7 @@ target_include_directories(AilaDFlash2DraftTests PRIVATE
 target_link_libraries(AilaDFlash2DraftTests PRIVATE AilaCoreOps)
 add_test(NAME AilaDFlash2DraftTests COMMAND AilaDFlash2DraftTests)
 set_tests_properties(AilaDFlash2DraftTests PROPERTIES
-    LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaDFlash2Qwen35E2ETests
     tests/models/DFlash2Qwen35E2ETests.cpp
@@ -1552,7 +1555,7 @@ target_include_directories(AilaDiffusionGemmaVisionTests PRIVATE
 target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaModelDiffusion)
 add_test(NAME AilaDiffusionGemmaVisionTests COMMAND AilaDiffusionGemmaVisionTests)
 set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
-    LABELS "gpu;vision" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+    LABELS "gpu;vision" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaYolo26ModelSpecTests
     tests/vision/Yolo26ModelSpecTests.cpp
@@ -1634,7 +1637,7 @@ target_include_directories(AilaMimiEncoderTests PRIVATE
 target_link_libraries(AilaMimiEncoderTests PRIVATE AilaModelAudio simdjson)
 add_test(NAME AilaMimiEncoderTests COMMAND AilaMimiEncoderTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaMimiEncoderTests PROPERTIES
-    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaTTSVoiceCloneAlignmentTests tests/audio/TTSVoiceCloneAlignmentTests.cpp)
 target_compile_definitions(AilaTTSVoiceCloneAlignmentTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1645,7 +1648,7 @@ target_include_directories(AilaTTSVoiceCloneAlignmentTests PRIVATE
 target_link_libraries(AilaTTSVoiceCloneAlignmentTests PRIVATE AilaLib simdjson)
 add_test(NAME AilaTTSVoiceCloneAlignmentTests COMMAND AilaTTSVoiceCloneAlignmentTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaTTSVoiceCloneAlignmentTests PROPERTIES
-    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaLoraLoaderTests tests/lora/LoraLoaderTests.cpp)
 target_compile_definitions(AilaLoraLoaderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

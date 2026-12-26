@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "../TestEnvUtils.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2Runtime.hpp"
@@ -137,6 +138,8 @@ int main(int argc, char** argv) {
     bool bf16_scales = false;
     int reserve_mb_override = -1;
     bool freeze_experts = false;
+    std::string cli_target_dir;
+    std::string cli_draft_dir;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--gpu-codebooks") codebooks_on_host = false;
@@ -146,15 +149,20 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-scales") bf16_scales = true;
         else if (a == "--reserve-mb" && i + 1 < argc) reserve_mb_override = std::atoi(argv[++i]);
         else if (a == "--freeze-experts") freeze_experts = true;
+        else if ((a == "--target-model" || a == "--model") && i + 1 < argc) cli_target_dir = argv[++i];
+        else if (a == "--draft-model" && i + 1 < argc) cli_draft_dir = argv[++i];
     }
 
-    const std::string target_dir = "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4";
-    const char* home = std::getenv("HOME");
-    const std::string draft_dir = std::string(home ? home : "/home/axis") + "/models/Qwen4-35B-A3B-Dflash2";
+    const std::string target_dir = aila::test::resolve_fixture_path(
+        cli_target_dir, {"AILA_DFLASH2_Q4_TARGET_DIR", "AILA_QWEN4EXP_MODEL_DIR"});
+    const std::string draft_dir = aila::test::resolve_fixture_path(
+        cli_draft_dir, {"AILA_DFLASH2_Q4_MODEL_DIR", "AILA_DFLASH2_Q4_DRAFT_DIR"});
 
-    if (!fs::exists(target_dir) || !fs::exists(draft_dir)) {
-        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found.\n";
-        return 77;
+    if (target_dir.empty() || draft_dir.empty() || !fs::exists(target_dir) || !fs::exists(draft_dir)) {
+        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found "
+                     "(set AILA_QWEN4EXP_MODEL_DIR and AILA_DFLASH2_Q4_MODEL_DIR, "
+                     "or pass --target-model <dir> --draft-model <dir>).\n";
+        return aila::test::kSkipReturnCode;
     }
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.
