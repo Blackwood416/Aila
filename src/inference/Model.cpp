@@ -1278,6 +1278,12 @@ private:
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
                             static_cast<int>(tokenIds.size()), options);
+                    } else if constexpr (std::is_same_v<Backend, Qwen3Backend>) {
+                        ForwardOptions options;
+                        options.host_token_ids = tokenIds.data();
+                        forwardedLogits = &ModelBackend().Forward(
+                            context, *cache, slot.tokenIds.data_as<int>(),
+                            static_cast<int>(tokenIds.size()), options);
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
