@@ -119,6 +119,33 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
             ctx_->free_device(dev_out);
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         }
+        if (auto* ml5_bench = dynamic_cast<MistralLarge5Backend*>(backend_.get());
+            ml5_bench != nullptr && !bench_gen_cfg.do_sample && !bench_gen_cfg.has_penalties()) {
+            int cur_tok = benchmark_seed_token_;
+            int* dev_tok = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
+            int* dev_out = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
+            auto& sess = ml5_bench->DefaultSession(*ctx_);
+            for (int i = 0; i < num_tokens; ++i) {
+                ForwardOptions opts;
+                opts.need_logits = true;
+                opts.host_token_ids = &cur_tok;
+                opts.skip_logits_d2d_if_l0_argmax = true;
+                Tensor& logits = ml5_bench->Forward(*ctx_, sess, dev_tok, 1, opts);
+                int next_tok = -1;
+                if (!ml5_bench->ConsumeLastL0Argmax(&next_tok)) {
+                    ops::argmax(*ctx_, logits, config_.vocab_size, dev_out);
+                    ctx_->memcpy_d2h(&next_tok, dev_out, sizeof(int));
+                }
+                cur_tok = next_tok;
+            }
+            ctx_->synchronize();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            benchmark_seed_token_ = cur_tok;
+            benchmark_seed_ready_ = true;
+            ctx_->free_device(dev_tok);
+            ctx_->free_device(dev_out);
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
         bool can_use_device_sample = ops::can_use_device_sampling(config_.vocab_size, bench_gen_cfg);
         bool use_fast_device_chain = (!bench_gen_cfg.has_penalties()) &&
                                      (!bench_gen_cfg.do_sample || can_use_device_sample);

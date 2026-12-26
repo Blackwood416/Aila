@@ -25,11 +25,14 @@ struct Mxfp4SlotGeometry {
     size_t w1_weight_bytes = 0;
     size_t w1_scales_offset = 0;
     size_t w1_scales_bytes = 0;
+    size_t w1_slot_bytes = 0;          // W1-only GPU/Host slot size (page-aligned)
     size_t w2_weight_offset = 0;
     size_t w2_weight_bytes = 0;
     size_t w2_scales_offset = 0;
     size_t w2_scales_bytes = 0;
-    size_t slot_bytes = 0;
+    size_t w2_local_scales_offset = 0; // scales offset inside a standalone W2 slot
+    size_t w2_slot_bytes = 0;          // standalone W2 slot size (page-aligned)
+    size_t slot_bytes = 0;             // combined W1+W2 staging slot size (page-aligned)
 
     static Mxfp4SlotGeometry Make(int L, int Eh);
 };
@@ -43,13 +46,13 @@ struct MistralLarge5CacheConfig {
     float clamp_scale = 16.0f;
     int num_gpu_slots = -1;            // -1 => auto from DXGI VRAM
     int staging_slots = 16;            // per ping-pong bank
-    int vram_reserve_mb = 1400;
+    int vram_reserve_mb = 950;
     size_t session_and_scratch_est_bytes = 0; // 0 => fallback 384 MiB
     bool use_large_pages = true;       // Windows 2MB large pages for Host Arena
     bool enable_cpu_overlap = true;    // AVX2 CPU cold-expert overlap via CpuTilePool
     int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount() - 2, 1, 16)
     bool cpu_exact_f32 = false;        // false => Q8-AVX2, true => FP32-AVX2
-    int prefill_cpu_max_rows = 3;      // cold-expert buckets <= this route to CPU during prefill (0=off)
+    int prefill_cpu_max_rows = 6;      // cold-expert buckets <= this route to CPU during prefill (0=off)
     bool enable_adaptive_swap = true;  // online hysteresis cache replacement
     int adaptive_swap_freq = 8;        // token interval
     int adaptive_max_swaps = 4;        // total swaps per interval
@@ -57,6 +60,7 @@ struct MistralLarge5CacheConfig {
     float adaptive_swap_decay = 0.85f; // usage decay factor per interval
     float hysteresis_threshold = 1.5f;
     float candidate_min_usage = 2.0f;
+    std::vector<std::vector<float>> init_router_biases; // optional per-layer biases: descending init order when provided
 };
 
 struct MistralLarge5SwapPlan {
@@ -152,6 +156,15 @@ public:
                                      int top_k,
                                      float* out_rank_host);
 
+    // Direct synchronous column-sparse W2-only execution on CPU for GPU-resident W1 hits.
+    uint64_t RunCpuW2ColDirect(int moe_idx,
+                               const bf16* h_rank_host,
+                               const int32_t* hit_eids,
+                               const int32_t* hit_ranks,
+                               int hit_count,
+                               int top_k,
+                               float* out_rank_host);
+
     // -------------------------------------------------------------------------
     // Adaptive hotset tracking & intra-layer replacement
     // -------------------------------------------------------------------------
@@ -205,8 +218,13 @@ private:
     void EnsureDispatchScratch(Context& ctx, int max_dispatches);
     void EnsureGroupedScratch(Context& ctx, int max_rows);
     aurex::MoeMxfp4SlotDesc MakeDesc(uint8_t* slot_base) const noexcept;
-    uint8_t* HostExpertPtr(int moe_idx, int expert_id) const noexcept;
-    void ExchangeHostOwner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept;
+    aurex::MoeMxfp4SlotDesc MakeW1Desc(uint8_t* w1_base) const noexcept;
+    aurex::MoeMxfp4SlotDesc MakeW2Desc(uint8_t* w2_base) const noexcept;
+    uint8_t* HostW1Ptr(int moe_idx, int expert_id) const noexcept;
+    uint8_t* HostW2Ptr(int moe_idx, int expert_id) const noexcept;
+    void ExchangeHostW1Owner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept;
+    void PackHostExpertToRowMajor(uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const;
+    void PackHostW2ToRowMajor(uint8_t* dst_w2_row, const uint8_t* src_w2_col) const;
 
     Context* ctx_ = nullptr;
     MistralLarge5CacheConfig cfg_{};
@@ -239,16 +257,21 @@ private:
     aurex::MoeMxfp4SlotDesc* resident_descs_dev_ = nullptr;
 
     // Complementary Host RAM arena (2MB large pages preferred, fallback _aligned_malloc)
+    // w1_host_ptrs_: nullptr for GPU-resident W1 slots; w2_host_ptrs_: always valid col-major W2_col.
     std::vector<uint8_t*> host_chunks_;
     std::vector<bool> host_chunk_large_;
-    std::vector<uint8_t*> host_expert_ptrs_;
+    std::vector<uint8_t*> w1_host_ptrs_;
+    std::vector<uint8_t*> w2_host_ptrs_;
 
     // Double-buffered staging (2 banks) + dedicated in-order copy queue
     std::unique_ptr<sycl::queue> copy_q_;
+    int staging_w2_slots_ = 0;
     uint8_t* staging_dev_[2] = {nullptr, nullptr};
     uint8_t* pinned_host_[2] = {nullptr, nullptr};
     aurex::MoeMxfp4SlotDesc* staging_descs_dev_[2] = {nullptr, nullptr};
     std::vector<aurex::MoeMxfp4SlotDesc> staging_descs_h_[2];
+    aurex::MoeMxfp4SlotDesc* staging_w2_descs_dev_[2] = {nullptr, nullptr};
+    std::vector<aurex::MoeMxfp4SlotDesc> staging_w2_descs_h_[2];
     sycl::event bank_compute_ev_[2]{};
     bool bank_compute_pending_[2] = {false, false};
 
@@ -276,6 +299,9 @@ private:
     int active_out_bank_ = 0;
     int32_t* pinned_ids_h_ = nullptr;
     bf16* pinned_z_h_ = nullptr;
+    bf16* pinned_hit_h_ = nullptr; // [kMaxAsyncPairs * intermediate_size]
+    sycl::event hit_w1_ev_{};
+    bool hit_w1_pending_ = false;
     float* pinned_cpu_out_h_[2] = {nullptr, nullptr};
     sycl::event cpu_out_reader_ev_[2]{};
     bool cpu_out_reader_pending_[2] = {false, false};
@@ -285,24 +311,33 @@ private:
     int* pinned_disp_toks_h_ = nullptr;
 
     std::vector<int> hit_slots_h_;
+    std::vector<int> hit_eids_h_;
     std::vector<int> hit_ranks_h_;
     std::vector<int> hit_toks_h_;
+    std::vector<int> hit_flat_h_;
     std::vector<int> miss_flat_h_;
     std::vector<ops::cpu::Mxfp4CpuTask> miss_tasks_h_;
+    std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> async_w2_tasks_h_;
     std::vector<float> cpu_tmp_out_h_;
     std::vector<ops::cpu::Mxfp4CpuTask> direct_tasks_h_;
+    std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> direct_w2_tasks_h_;
     std::vector<float> direct_tmp_out_h_;
     uint64_t cpu_rank_mask_ = 0;
 
     // Reusable sync/fallback host vectors
     std::vector<int32_t> sync_ids_h_;
-    std::vector<int> sync_hit_slots_, sync_hit_ranks_, sync_hit_toks_;
+    std::vector<int> sync_hit_slots_, sync_hit_eids_, sync_hit_ranks_, sync_hit_toks_;
     std::vector<int> sync_miss_eids_, sync_miss_ranks_, sync_miss_toks_;
     std::vector<bf16> prefill_lat_h_;
+    std::vector<bf16> prefill_hit_h_h_;
     std::vector<ops::cpu::Mxfp4CpuTask> prefill_cpu_tasks_;
     std::vector<int32_t> prefill_cpu_toks_;
     std::vector<int32_t> prefill_cpu_ranks_;
     std::vector<float> prefill_cpu_out_h_;
+    std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> prefill_cpu_w2_tasks_;
+    std::vector<int32_t> prefill_cpu_w2_toks_;
+    std::vector<int32_t> prefill_cpu_w2_ranks_;
+    std::vector<float> prefill_cpu_w2_out_h_;
 
     // Reusable execution scratch
     int disp_cap_ = 0;

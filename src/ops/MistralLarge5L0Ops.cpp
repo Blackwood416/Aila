@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -93,6 +94,20 @@ inline float ml5_tanh_safe_f32(float x) {
     const float e = sycl::exp(-2.0f * ax);
     const float t = (1.0f - e) / (1.0f + e);
     return (x >= 0.0f) ? t : -t;
+}
+
+inline float ml5_u32_as_f32(uint32_t u) noexcept {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline float ml5_bf16_pair_dot_f32(uint32_t xv, uint32_t wv) noexcept {
+    const float x0 = ml5_u32_as_f32(xv << 16);
+    const float x1 = ml5_u32_as_f32(xv & 0xFFFF0000u);
+    const float w0 = ml5_u32_as_f32(wv << 16);
+    const float w1 = ml5_u32_as_f32(wv & 0xFFFF0000u);
+    return x0 * w0 + x1 * w1;
 }
 
 // --- 1. Wide Residual Init (T=1) ---
@@ -203,6 +218,142 @@ struct Ml5AddWideWriteInplaceKernel {
     }
 };
 
+// --- 4b. Fused Wide Write (+ Optional Add) + Single/Dual Wide Read RMSNorm (T=1) ---
+template <bool FuseAdd, bool DualRead>
+struct Ml5WideWriteReadRmsNormKernel {
+    bf16* st;
+    const bf16* a;
+    const bf16* b;
+    const bf16* wl;
+    const bf16* retl;
+    const bf16* rl0;
+    const bf16* nw0;
+    bf16* out0;
+    const bf16* rl1;
+    const bf16* nw1;
+    bf16* out1;
+    int num_streams;
+    int hidden;
+    float max_forget;
+    float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        constexpr int kWg = 256;
+        constexpr int kSgs = kWg / 16;
+        auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[DualRead ? (2 * kSgs) : kSgs]>(it.get_group());
+        const int lid = static_cast<int>(it.get_local_id(0));
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        float wf[8], retf[8], rf0[8], rf1[8];
+        for (int s = 0; s < num_streams; ++s) {
+            wf[s] = 2.0f * ml5_sigmoid_f32(static_cast<float>(wl[s]));
+            retf[s] = 1.0f - max_forget * ml5_sigmoid_f32(-static_cast<float>(retl[s]));
+            rf0[s] = static_cast<float>(bf16(ml5_sigmoid_f32(static_cast<float>(rl0[s]))));
+            if constexpr (DualRead) {
+                rf1[s] = static_cast<float>(bf16(ml5_sigmoid_f32(static_cast<float>(rl1[s]))));
+            }
+        }
+        float sq0 = 0.0f;
+        float sq1 = 0.0f;
+        for (int d = lid; d < hidden; d += kWg) {
+            const float u = FuseAdd
+                ? static_cast<float>(bf16(static_cast<float>(a[d]) + static_cast<float>(b[d])))
+                : static_cast<float>(a[d]);
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            for (int s = 0; s < num_streams; ++s) {
+                const int idx = s * hidden + d;
+                const bf16 new_st = bf16(static_cast<float>(st[idx]) * retf[s] + u * wf[s]);
+                st[idx] = new_st;
+                const float nsf = static_cast<float>(new_st);
+                acc0 += nsf * rf0[s];
+                if constexpr (DualRead) acc1 += nsf * rf1[s];
+            }
+            const bf16 m0b = bf16(acc0);
+            out0[d] = m0b;
+            const float m0 = static_cast<float>(m0b);
+            sq0 += m0 * m0;
+            if constexpr (DualRead) {
+                const bf16 m1b = bf16(acc1);
+                out1[d] = m1b;
+                const float m1 = static_cast<float>(m1b);
+                sq1 += m1 * m1;
+            }
+        }
+        const float sg0 = sycl::reduce_over_group(sg, sq0, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = sg0;
+        if constexpr (DualRead) {
+            const float sg1 = sycl::reduce_over_group(sg, sq1, sycl::plus<float>());
+            if (lane == 0) smem[kSgs + sg_id] = sg1;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id == 0) {
+            const float v0 = (lane < kSgs) ? smem[lane] : 0.0f;
+            const float t0 = sycl::reduce_over_group(sg, v0, sycl::plus<float>());
+            if (lane == 0) smem[0] = sycl::rsqrt(t0 / static_cast<float>(hidden) + eps);
+            if constexpr (DualRead) {
+                const float v1 = (lane < kSgs) ? smem[kSgs + lane] : 0.0f;
+                const float t1 = sycl::reduce_over_group(sg, v1, sycl::plus<float>());
+                if (lane == 0) smem[kSgs] = sycl::rsqrt(t1 / static_cast<float>(hidden) + eps);
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const float inv0 = smem[0];
+        const float inv1 = DualRead ? smem[kSgs] : 0.0f;
+        for (int d = lid; d < hidden; d += kWg) {
+            out0[d] = bf16(static_cast<float>(out0[d]) * inv0 * static_cast<float>(nw0[d]));
+            if constexpr (DualRead) {
+                out1[d] = bf16(static_cast<float>(out1[d]) * inv1 * static_cast<float>(nw1[d]));
+            }
+        }
+    }
+};
+
+// Separate explicit-arg wrappers so L0 numKernelArgs matches the exact active parameter list.
+struct Ml5WwRnKernel {
+    bf16* st; const bf16* upd; const bf16* wl; const bf16* retl;
+    const bf16* rl0; const bf16* nw0; bf16* out0;
+    int num_streams; int hidden; float max_forget; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        Ml5WideWriteReadRmsNormKernel<false, false>{
+            st, upd, nullptr, wl, retl, rl0, nw0, out0, nullptr, nullptr, nullptr,
+            num_streams, hidden, max_forget, eps}(it);
+    }
+};
+struct Ml5AwwRnKernel {
+    bf16* st; const bf16* a; const bf16* b; const bf16* wl; const bf16* retl;
+    const bf16* rl0; const bf16* nw0; bf16* out0;
+    int num_streams; int hidden; float max_forget; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        Ml5WideWriteReadRmsNormKernel<true, false>{
+            st, a, b, wl, retl, rl0, nw0, out0, nullptr, nullptr, nullptr,
+            num_streams, hidden, max_forget, eps}(it);
+    }
+};
+struct Ml5WwDrnKernel {
+    bf16* st; const bf16* upd; const bf16* wl; const bf16* retl;
+    const bf16* rl0; const bf16* nw0; bf16* out0;
+    const bf16* rl1; const bf16* nw1; bf16* out1;
+    int num_streams; int hidden; float max_forget; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        Ml5WideWriteReadRmsNormKernel<false, true>{
+            st, upd, nullptr, wl, retl, rl0, nw0, out0, rl1, nw1, out1,
+            num_streams, hidden, max_forget, eps}(it);
+    }
+};
+struct Ml5AwwDrnKernel {
+    bf16* st; const bf16* a; const bf16* b; const bf16* wl; const bf16* retl;
+    const bf16* rl0; const bf16* nw0; bf16* out0;
+    const bf16* rl1; const bf16* nw1; bf16* out1;
+    int num_streams; int hidden; float max_forget; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        Ml5WideWriteReadRmsNormKernel<true, true>{
+            st, a, b, wl, retl, rl0, nw0, out0, rl1, nw1, out1,
+            num_streams, hidden, max_forget, eps}(it);
+    }
+};
+
 // --- 5. Clamped ReLU2 BF16 ---
 struct Ml5ClampedRelu2Kernel {
     const bf16* src;
@@ -223,7 +374,7 @@ struct Ml5ClampedRelu2Kernel {
     }
 };
 
-// --- 6. BF16 Linear Projection (T=1, separate OutF32 functors for clean ABI) ---
+// --- 6. BF16 Linear Projection (T=1, 1 row/WG x 8 SGs, 128-bit vec loads when in_dim % 8 == 0) ---
 template <bool OutF32>
 struct Ml5LinearBf16WKernel {
     const bf16* x;
@@ -233,20 +384,42 @@ struct Ml5LinearBf16WKernel {
     int out_dim;
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         constexpr int kSgsPerWg = 8;
-        auto sg = it.get_sub_group();
-        const int n = static_cast<int>(it.get_group(0)) * kSgsPerWg +
-                      static_cast<int>(sg.get_group_linear_id());
+        auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgsPerWg]>(it.get_group());
+        const int n = static_cast<int>(it.get_group(0));
         if (n >= out_dim) return;
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int tid = sg_id * 16 + lane;
         const bf16* wr = w + static_cast<size_t>(n) * in_dim;
         float acc = 0.0f;
-        for (int k = lane; k < in_dim; k += 16) {
-            acc += static_cast<float>(x[k]) * static_cast<float>(wr[k]);
+        if ((in_dim & 7) == 0) {
+            const int n_vec = in_dim >> 3;
+            const auto* xv = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(x);
+            const auto* wv = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr);
+            for (int i = tid; i < n_vec; i += (kSgsPerWg * 16)) {
+                const auto ax = xv[i];
+                const auto aw = wv[i];
+                acc += ml5_bf16_pair_dot_f32(ax[0], aw[0]) +
+                       ml5_bf16_pair_dot_f32(ax[1], aw[1]) +
+                       ml5_bf16_pair_dot_f32(ax[2], aw[2]) +
+                       ml5_bf16_pair_dot_f32(ax[3], aw[3]);
+            }
+        } else {
+            for (int k = tid; k < in_dim; k += (kSgsPerWg * 16)) {
+                acc += static_cast<float>(x[k]) * static_cast<float>(wr[k]);
+            }
         }
-        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-        if (lane == 0) {
-            if constexpr (OutF32) static_cast<float*>(y)[n] = sum;
-            else static_cast<bf16*>(y)[n] = bf16(sum);
+        const float sg_sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = sg_sum;
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id == 0) {
+            const float v = (lane < kSgsPerWg) ? smem[lane] : 0.0f;
+            const float sum = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+            if (lane == 0) {
+                if constexpr (OutF32) static_cast<float*>(y)[n] = sum;
+                else static_cast<bf16*>(y)[n] = bf16(sum);
+            }
         }
     }
 };
@@ -263,12 +436,77 @@ struct Ml5MoeRouterTopkKernel {
     int bias_on_logits;
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         constexpr int kWg = 256;
+        constexpr int kSgs = kWg / 16;
         auto& s_keys = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(it.get_group());
         auto& s_scores = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(it.get_group());
+        auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs]>(it.get_group());
+        auto& smem_e = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kSgs]>(it.get_group());
+        auto& smem_win = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[1]>(it.get_group());
         const int lid = static_cast<int>(it.get_local_id(0));
         auto sg = it.get_sub_group();
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        if (num_experts <= 512) {
+            // Fast 256-thread all-register path (<= 2 experts/thread, zero SLM key scans).
+            const int e0 = lid;
+            const int e1 = lid + kWg;
+            float k0 = -1e38f, k1 = -1e38f;
+            if (e0 < num_experts) {
+                const float lg = lp[e0];
+                const float sc = ml5_sigmoid_f32(lg);
+                s_scores[e0] = sc;
+                k0 = bias_on_logits ? (lg + bp[e0]) : (sc + bp[e0]);
+            }
+            if (e1 < num_experts) {
+                const float lg = lp[e1];
+                const float sc = ml5_sigmoid_f32(lg);
+                s_scores[e1] = sc;
+                k1 = bias_on_logits ? (lg + bp[e1]) : (sc + bp[e1]);
+            }
+            float w_sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                float best_k = k0;
+                int best_e = (k0 > -1e37f) ? e0 : 0x7FFFFFFF;
+                if (k1 > best_k) {
+                    best_k = k1;
+                    best_e = e1;
+                }
+                const float sg_max = sycl::reduce_over_group(sg, best_k, sycl::maximum<float>());
+                const int sg_cand = (best_k == sg_max) ? best_e : 0x7FFFFFFF;
+                const int sg_win = sycl::reduce_over_group(sg, sg_cand, sycl::minimum<int>());
+                if (lane == 0) {
+                    smem_k[sg_id] = sg_max;
+                    smem_e[sg_id] = sg_win;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (sg_id == 0) {
+                    const float mk = smem_k[lane];
+                    const int me = smem_e[lane];
+                    const float g_max = sycl::reduce_over_group(sg, mk, sycl::maximum<float>());
+                    const int g_cand = (mk == g_max) ? me : 0x7FFFFFFF;
+                    int win_e = sycl::reduce_over_group(sg, g_cand, sycl::minimum<int>());
+                    if (win_e == 0x7FFFFFFF) win_e = 0;
+                    if (lane == 0) {
+                        smem_win[0] = win_e;
+                        id_out[k] = win_e;
+                        const float sc = s_scores[win_e];
+                        w_out[k] = sc;
+                        w_sum += sc;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int win_e = smem_win[0];
+                if (e0 == win_e) k0 = -1e38f;
+                if (e1 == win_e) k1 = -1e38f;
+            }
+            if (sg_id == 0 && lane == 0) {
+                const float inv_s = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+                for (int k = 0; k < top_k; ++k) w_out[k] *= inv_s;
+            }
+            return;
+        }
+
         for (int e = lid; e < num_experts; e += kWg) {
             const float lg = lp[e];
             const float sc = ml5_sigmoid_f32(lg);
@@ -391,14 +629,77 @@ struct Ml5GdpScanKernel {
 
         float s_reg[16];
         float* s_row = state + (static_cast<size_t>(h) * vd + v_idx) * kd;
-        for (int j = 0; j < kd_per_lane; ++j) s_reg[j] = s_row[j * 16 + lane];
-
         const float neg_exp_a = -sycl::exp(static_cast<float>(ap[h]));
         const float dtb = static_cast<float>(dtp[h]);
         float g = neg_exp_a * ml5_softplus_f32(decay_p[h] + dtb);
         if (has_decay_lb && g < decay_lb) g = decay_lb;
         const float exp_g = sycl::exp(g);
-        for (int j = 0; j < kd_per_lane; ++j) s_reg[j] *= exp_g;
+
+        if ((kd & 63) == 0) {
+            const int n_vec = kd >> 6; // 16 lanes * float4 = 64 floats
+            auto* s_vec = reinterpret_cast<sycl::vec<float, 4>*>(s_row);
+            for (int j = 0; j < n_vec; ++j) {
+                const auto sv = s_vec[j * 16 + lane];
+                s_reg[j * 4 + 0] = sv[0] * exp_g;
+                s_reg[j * 4 + 1] = sv[1] * exp_g;
+                s_reg[j * 4 + 2] = sv[2] * exp_g;
+                s_reg[j * 4 + 3] = sv[3] * exp_g;
+            }
+            for (int u = 0; u < nh; ++u) {
+                const auto* ku_vec = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(
+                    kp + (static_cast<size_t>(h) * nh + u) * kd);
+                float k_reg[16];
+                float k_sq = 0.0f;
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto kv2 = ku_vec[j * 16 + lane];
+                    const float k0 = ml5_u32_as_f32(kv2[0] << 16);
+                    const float k1 = ml5_u32_as_f32(kv2[0] & 0xFFFF0000u);
+                    const float k2 = ml5_u32_as_f32(kv2[1] << 16);
+                    const float k3 = ml5_u32_as_f32(kv2[1] & 0xFFFF0000u);
+                    k_reg[j * 4 + 0] = k0; k_reg[j * 4 + 1] = k1;
+                    k_reg[j * 4 + 2] = k2; k_reg[j * 4 + 3] = k3;
+                    k_sq += k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+                }
+                const float k_inv = sycl::rsqrt(sycl::reduce_over_group(sg, k_sq, sycl::plus<float>()) + 1e-12f);
+                float pred_part = 0.0f;
+                for (int j = 0; j < kd_per_lane; ++j) {
+                    k_reg[j] *= k_inv;
+                    pred_part += s_reg[j] * k_reg[j];
+                }
+                const float pred = sycl::reduce_over_group(sg, pred_part, sycl::plus<float>());
+                const bf16* vu_ptr = vp + (static_cast<size_t>(h) * nh + u) * vd;
+                const float vu = static_cast<float>(vu_ptr[v_idx]);
+                const float br = beta_p[static_cast<size_t>(h) * nh + u];
+                const float delta = (vu - pred) * ml5_sigmoid_f32(br);
+                for (int j = 0; j < kd_per_lane; ++j) s_reg[j] += delta * k_reg[j];
+            }
+            const auto* q_vec = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(
+                qp + static_cast<size_t>(h) * kd);
+            float q_reg[16];
+            float q_sq = 0.0f;
+            for (int j = 0; j < n_vec; ++j) {
+                const auto qv2 = q_vec[j * 16 + lane];
+                const float q0 = ml5_u32_as_f32(qv2[0] << 16);
+                const float q1 = ml5_u32_as_f32(qv2[0] & 0xFFFF0000u);
+                const float q2 = ml5_u32_as_f32(qv2[1] << 16);
+                const float q3 = ml5_u32_as_f32(qv2[1] & 0xFFFF0000u);
+                q_reg[j * 4 + 0] = q0; q_reg[j * 4 + 1] = q1;
+                q_reg[j * 4 + 2] = q2; q_reg[j * 4 + 3] = q3;
+                q_sq += q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+            }
+            const float q_inv = sycl::rsqrt(sycl::reduce_over_group(sg, q_sq, sycl::plus<float>()) + 1e-12f);
+            float o_part = 0.0f;
+            for (int j = 0; j < kd_per_lane; ++j) o_part += s_reg[j] * (q_reg[j] * q_inv);
+            const float o_val = sycl::reduce_over_group(sg, o_part, sycl::plus<float>()) * q_scale;
+            if (lane == 0) out[static_cast<size_t>(h) * vd + v_idx] = bf16(o_val);
+            for (int j = 0; j < n_vec; ++j) {
+                s_vec[j * 16 + lane] = sycl::vec<float, 4>{
+                    s_reg[j * 4 + 0], s_reg[j * 4 + 1], s_reg[j * 4 + 2], s_reg[j * 4 + 3]};
+            }
+            return;
+        }
+
+        for (int j = 0; j < kd_per_lane; ++j) s_reg[j] = s_row[j * 16 + lane] * exp_g;
 
         for (int u = 0; u < nh; ++u) {
             const bf16* ku_ptr = kp + (static_cast<size_t>(h) * nh + u) * kd;
@@ -467,6 +768,174 @@ struct Ml5RmsNormGatedKernel {
         for (int i = lane; i < vd; i += 16) {
             const float xf = static_cast<float>(op[base + i]) * ml5_silu_f32(static_cast<float>(gp[base + i]));
             out[base + i] = bf16(xf * inv * static_cast<float>(wp[base + i]));
+        }
+    }
+};
+
+// --- 10b. Fused GDP Householder Scan + Gated Group RMSNorm (T=1, 1 WG per head, kSgs=32) ---
+struct Ml5GdpScanGatedNormKernel {
+    const bf16* qp;
+    const bf16* kp;
+    const bf16* vp;
+    const float* decay_p;
+    const float* beta_p;
+    const bf16* ap;
+    const bf16* dtp;
+    const bf16* gate_p;
+    const bf16* onw_p;
+    float* state;
+    bf16* out_norm;
+    int H;
+    int nh;
+    int kd;
+    int vd;
+    int has_decay_lb;
+    float decay_lb;
+    float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        constexpr int kSgs = 32;
+        auto& smem_xf = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[128]>(it.get_group());
+        const int h = static_cast<int>(it.get_group(0));
+        if (h >= H) return;
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int kd_per_lane = kd / 16;
+        const float q_scale = sycl::rsqrt(static_cast<float>(kd));
+        const float neg_exp_a = -sycl::exp(static_cast<float>(ap[h]));
+        const float dtb = static_cast<float>(dtp[h]);
+        float g = neg_exp_a * ml5_softplus_f32(decay_p[h] + dtb);
+        if (has_decay_lb && g < decay_lb) g = decay_lb;
+        const float exp_g = sycl::exp(g);
+
+        const int rows_per_sg = (vd + kSgs - 1) / kSgs; // 2 for vd=64, 1 for vd=32
+        const size_t base_v = static_cast<size_t>(h) * vd;
+        const bool fast64 = ((kd & 63) == 0);
+        const int n_vec = kd >> 6;
+
+        // Pre-compute row count handled by this SG (max 4 when vd=128, kSgs=32).
+        int v_idxs[4];
+        int active_rows = 0;
+        for (int r = 0; r < rows_per_sg; ++r) {
+            const int vi = sg_id + r * kSgs;
+            if (vi < vd) v_idxs[active_rows++] = vi;
+        }
+
+        if (active_rows > 0) {
+            float s_reg[4][16];
+            for (int r = 0; r < active_rows; ++r) {
+                float* s_row = state + (static_cast<size_t>(h) * vd + v_idxs[r]) * kd;
+                if (fast64) {
+                    auto* s_vec = reinterpret_cast<const sycl::vec<float, 4>*>(s_row);
+                    for (int j = 0; j < n_vec; ++j) {
+                        const auto sv = s_vec[j * 16 + lane];
+                        s_reg[r][j * 4 + 0] = sv[0] * exp_g;
+                        s_reg[r][j * 4 + 1] = sv[1] * exp_g;
+                        s_reg[r][j * 4 + 2] = sv[2] * exp_g;
+                        s_reg[r][j * 4 + 3] = sv[3] * exp_g;
+                    }
+                } else {
+                    for (int j = 0; j < kd_per_lane; ++j) s_reg[r][j] = s_row[j * 16 + lane] * exp_g;
+                }
+            }
+
+            // Share each k_u load & L2 normalization across all active_rows in this SG!
+            for (int u = 0; u < nh; ++u) {
+                float k_reg[16];
+                float k_sq = 0.0f;
+                const bf16* ku_ptr = kp + (static_cast<size_t>(h) * nh + u) * kd;
+                if (fast64) {
+                    const auto* ku_vec = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(ku_ptr);
+                    for (int j = 0; j < n_vec; ++j) {
+                        const auto kv2 = ku_vec[j * 16 + lane];
+                        const float k0 = ml5_u32_as_f32(kv2[0] << 16);
+                        const float k1 = ml5_u32_as_f32(kv2[0] & 0xFFFF0000u);
+                        const float k2 = ml5_u32_as_f32(kv2[1] << 16);
+                        const float k3 = ml5_u32_as_f32(kv2[1] & 0xFFFF0000u);
+                        k_reg[j * 4 + 0] = k0; k_reg[j * 4 + 1] = k1;
+                        k_reg[j * 4 + 2] = k2; k_reg[j * 4 + 3] = k3;
+                        k_sq += k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+                    }
+                } else {
+                    for (int j = 0; j < kd_per_lane; ++j) {
+                        const float kv = static_cast<float>(ku_ptr[j * 16 + lane]);
+                        k_reg[j] = kv;
+                        k_sq += kv * kv;
+                    }
+                }
+                const float k_inv = sycl::rsqrt(sycl::reduce_over_group(sg, k_sq, sycl::plus<float>()) + 1e-12f);
+                for (int j = 0; j < kd_per_lane; ++j) k_reg[j] *= k_inv;
+                const bf16* vu_ptr = vp + (static_cast<size_t>(h) * nh + u) * vd;
+                const float beta_sig = ml5_sigmoid_f32(beta_p[static_cast<size_t>(h) * nh + u]);
+                for (int r = 0; r < active_rows; ++r) {
+                    float pred_part = 0.0f;
+                    for (int j = 0; j < kd_per_lane; ++j) pred_part += s_reg[r][j] * k_reg[j];
+                    const float pred = sycl::reduce_over_group(sg, pred_part, sycl::plus<float>());
+                    const float delta = (static_cast<float>(vu_ptr[v_idxs[r]]) - pred) * beta_sig;
+                    for (int j = 0; j < kd_per_lane; ++j) s_reg[r][j] += delta * k_reg[j];
+                }
+            }
+
+            // Share q load & L2 normalization across all active_rows in this SG!
+            float q_reg[16];
+            float q_sq = 0.0f;
+            const bf16* q_ptr = qp + static_cast<size_t>(h) * kd;
+            if (fast64) {
+                const auto* q_vec = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(q_ptr);
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto qv2 = q_vec[j * 16 + lane];
+                    const float q0 = ml5_u32_as_f32(qv2[0] << 16);
+                    const float q1 = ml5_u32_as_f32(qv2[0] & 0xFFFF0000u);
+                    const float q2 = ml5_u32_as_f32(qv2[1] << 16);
+                    const float q3 = ml5_u32_as_f32(qv2[1] & 0xFFFF0000u);
+                    q_reg[j * 4 + 0] = q0; q_reg[j * 4 + 1] = q1;
+                    q_reg[j * 4 + 2] = q2; q_reg[j * 4 + 3] = q3;
+                    q_sq += q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+                }
+            } else {
+                for (int j = 0; j < kd_per_lane; ++j) {
+                    const float qv = static_cast<float>(q_ptr[j * 16 + lane]);
+                    q_reg[j] = qv;
+                    q_sq += qv * qv;
+                }
+            }
+            const float q_inv = sycl::rsqrt(sycl::reduce_over_group(sg, q_sq, sycl::plus<float>()) + 1e-12f);
+            for (int j = 0; j < kd_per_lane; ++j) q_reg[j] *= q_inv;
+
+            for (int r = 0; r < active_rows; ++r) {
+                const int vi = v_idxs[r];
+                float o_part = 0.0f;
+                for (int j = 0; j < kd_per_lane; ++j) o_part += s_reg[r][j] * q_reg[j];
+                const float o_val = sycl::reduce_over_group(sg, o_part, sycl::plus<float>()) * q_scale;
+                if (lane == 0) {
+                    const float ob = static_cast<float>(bf16(o_val));
+                    smem_xf[vi] = ob * ml5_silu_f32(static_cast<float>(gate_p[base_v + vi]));
+                }
+                float* s_row = state + (static_cast<size_t>(h) * vd + vi) * kd;
+                if (fast64) {
+                    auto* s_vec = reinterpret_cast<sycl::vec<float, 4>*>(s_row);
+                    for (int j = 0; j < n_vec; ++j) {
+                        s_vec[j * 16 + lane] = sycl::vec<float, 4>{
+                            s_reg[r][j * 4 + 0], s_reg[r][j * 4 + 1],
+                            s_reg[r][j * 4 + 2], s_reg[r][j * 4 + 3]};
+                    }
+                } else {
+                    for (int j = 0; j < kd_per_lane; ++j) s_row[j * 16 + lane] = s_reg[r][j];
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id == 0) {
+            float sum_sq = 0.0f;
+            for (int i = lane; i < vd; i += 16) {
+                const float xf = smem_xf[i];
+                sum_sq += xf * xf;
+            }
+            const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>()) /
+                                          static_cast<float>(vd) + eps);
+            for (int i = lane; i < vd; i += 16) {
+                out_norm[base_v + i] = bf16(smem_xf[i] * inv * static_cast<float>(onw_p[base_v + i]));
+            }
         }
     }
 };
@@ -557,7 +1026,7 @@ struct Ml5DsaKvWriteCtrlKernel {
     }
 };
 
-// --- 14. Indirect DSA NoPE Dense MQA 8-SG Split-K Attention (T=1) ---
+// --- 14. Indirect DSA NoPE Dense MQA 16-SG Split-K Vectorized Attention (T=1) ---
 struct Ml5DsaAttnSplitK8CtrlKernel {
     const bf16* qp;
     const bf16* kc;
@@ -569,7 +1038,7 @@ struct Ml5DsaAttnSplitK8CtrlKernel {
     int hd;
     int max_seq_len;
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-        constexpr int kSgs = 8;
+        constexpr int kSgs = 16;
         auto& smem_m = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs]>(it.get_group());
         auto& smem_l = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs]>(it.get_group());
         auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs * 256]>(it.get_group());
@@ -584,6 +1053,95 @@ struct Ml5DsaAttnSplitK8CtrlKernel {
         const int kv_len = (*d_kv_pos) + 1;
 
         const bf16* q_row = qp + static_cast<size_t>(h) * hd;
+        const bf16* k_base = kc + static_cast<size_t>(kh) * max_seq_len * hd;
+        const bf16* v_base = vc + static_cast<size_t>(kh) * max_seq_len * hd;
+
+        if ((hd & 127) == 0) {
+            const int n_vec = hd >> 7; // 16 lanes * uint4 (8 bf16) = 128 bf16
+            const auto* q_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(q_row);
+            float q_reg[16];
+            float o_reg[16];
+            for (int j = 0; j < n_vec; ++j) {
+                const auto qv = q_vec[j * 16 + lane];
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    q_reg[j * 8 + w * 2 + 0] = ml5_u32_as_f32(qv[w] << 16) * scale;
+                    q_reg[j * 8 + w * 2 + 1] = ml5_u32_as_f32(qv[w] & 0xFFFF0000u) * scale;
+                    o_reg[j * 8 + w * 2 + 0] = 0.0f;
+                    o_reg[j * 8 + w * 2 + 1] = 0.0f;
+                }
+            }
+            float m_i = -1e30f;
+            float l_i = 0.0f;
+            for (int s = sg_id; s < kv_len; s += kSgs) {
+                const auto* k_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(k_base + static_cast<size_t>(s) * hd);
+                const auto* v_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(v_base + static_cast<size_t>(s) * hd);
+                float dot_part = 0.0f;
+                sycl::vec<uint32_t, 4> vv_buf[2];
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto kv = k_vec[j * 16 + lane];
+                    vv_buf[j] = v_vec[j * 16 + lane];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        dot_part += q_reg[j * 8 + w * 2 + 0] * ml5_u32_as_f32(kv[w] << 16);
+                        dot_part += q_reg[j * 8 + w * 2 + 1] * ml5_u32_as_f32(kv[w] & 0xFFFF0000u);
+                    }
+                }
+                const float score = sycl::reduce_over_group(sg, dot_part, sycl::plus<float>());
+                const float m_new = sycl::fmax(m_i, score);
+                const float alpha = (l_i == 0.0f) ? 0.0f : sycl::exp(m_i - m_new);
+                const float p = sycl::exp(score - m_new);
+                l_i = l_i * alpha + p;
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto vv = vv_buf[j];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        o_reg[j * 8 + w * 2 + 0] = o_reg[j * 8 + w * 2 + 0] * alpha + p * ml5_u32_as_f32(vv[w] << 16);
+                        o_reg[j * 8 + w * 2 + 1] = o_reg[j * 8 + w * 2 + 1] * alpha + p * ml5_u32_as_f32(vv[w] & 0xFFFF0000u);
+                    }
+                }
+                m_i = m_new;
+            }
+            if (lane == 0) {
+                smem_m[sg_id] = m_i;
+                smem_l[sg_id] = l_i;
+            }
+            for (int j = 0; j < n_vec; ++j) {
+                const int d_base = j * 128 + lane * 8;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    smem_o[sg_id * 256 + d_base + w] = o_reg[j * 8 + w];
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            if (sg_id == 0) {
+                float m_tot = -1e30f;
+                for (int u = 0; u < kSgs; ++u) {
+                    if (smem_l[u] > 0.0f && smem_m[u] > m_tot) m_tot = smem_m[u];
+                }
+                float l_tot = 0.0f;
+                float w_u[kSgs];
+                for (int u = 0; u < kSgs; ++u) {
+                    w_u[u] = (smem_l[u] > 0.0f) ? sycl::exp(smem_m[u] - m_tot) : 0.0f;
+                    l_tot += smem_l[u] * w_u[u];
+                }
+                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                bf16* o_dst = out + static_cast<size_t>(h) * hd;
+                for (int j = 0; j < n_vec; ++j) {
+                    const int d_base = j * 128 + lane * 8;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        const int d = d_base + w;
+                        float acc = 0.0f;
+                        for (int u = 0; u < kSgs; ++u) acc += smem_o[u * 256 + d] * w_u[u];
+                        o_dst[d] = bf16(acc * inv_l);
+                    }
+                }
+            }
+            return;
+        }
+
         float q_reg[16];
         float o_reg[16];
         for (int j = 0; j < d_per_lane; ++j) {
@@ -592,8 +1150,6 @@ struct Ml5DsaAttnSplitK8CtrlKernel {
         }
         float m_i = -1e30f;
         float l_i = 0.0f;
-        const bf16* k_base = kc + static_cast<size_t>(kh) * max_seq_len * hd;
-        const bf16* v_base = vc + static_cast<size_t>(kh) * max_seq_len * hd;
 
         for (int s = sg_id; s < kv_len; s += kSgs) {
             const bf16* k_row = k_base + static_cast<size_t>(s) * hd;
@@ -792,6 +1348,134 @@ void append_ml5_add_wide_write_inplace_l0(
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(awwi)");
 }
 
+void append_ml5_wide_write_and_read_rms_norm_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* streams, const bf16* upd,
+    const bf16* write_logit, const bf16* ret_logit,
+    const bf16* read_logit, const bf16* norm_w, bf16* out,
+    int num_streams, int hidden, float max_forget, float eps) {
+    if (num_streams > 8) throw std::invalid_argument("ml5 ww_rn num_streams > 8");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5WwRnKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 0.1f, 1e-5f});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5WwRnKernel>(actx, "ml5_ww_rn", 11);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(streams), &streams), "wwrn arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(upd), &upd), "wwrn arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(write_logit), &write_logit), "wwrn arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(ret_logit), &ret_logit), "wwrn arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(read_logit), &read_logit), "wwrn arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(norm_w), &norm_w), "wwrn arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(out), &out), "wwrn arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(num_streams), &num_streams), "wwrn arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(hidden), &hidden), "wwrn arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(max_forget), &max_forget), "wwrn arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(eps), &eps), "wwrn arg10");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(wwrn)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(wwrn)");
+}
+
+void append_ml5_add_wide_write_and_read_rms_norm_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* streams, const bf16* a, const bf16* b,
+    const bf16* write_logit, const bf16* ret_logit,
+    const bf16* read_logit, const bf16* norm_w, bf16* out,
+    int num_streams, int hidden, float max_forget, float eps) {
+    if (num_streams > 8) throw std::invalid_argument("ml5 aww_rn num_streams > 8");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5AwwRnKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 0.1f, 1e-5f});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5AwwRnKernel>(actx, "ml5_aww_rn", 12);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(streams), &streams), "awwrn arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(a), &a), "awwrn arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(b), &b), "awwrn arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(write_logit), &write_logit), "awwrn arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(ret_logit), &ret_logit), "awwrn arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(read_logit), &read_logit), "awwrn arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(norm_w), &norm_w), "awwrn arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "awwrn arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_streams), &num_streams), "awwrn arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(hidden), &hidden), "awwrn arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(max_forget), &max_forget), "awwrn arg10");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(eps), &eps), "awwrn arg11");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(awwrn)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(awwrn)");
+}
+
+void append_ml5_wide_write_and_dual_read_rms_norm_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* streams, const bf16* upd,
+    const bf16* write_logit, const bf16* ret_logit,
+    const bf16* read_logit0, const bf16* norm_w0, bf16* out0,
+    const bf16* read_logit1, const bf16* norm_w1, bf16* out1,
+    int num_streams, int hidden, float max_forget, float eps) {
+    if (num_streams > 8) throw std::invalid_argument("ml5 ww_drn num_streams > 8");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5WwDrnKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, nullptr, 1, 1, 0.1f, 1e-5f});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5WwDrnKernel>(actx, "ml5_ww_drn", 14);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(streams), &streams), "wwdrn arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(upd), &upd), "wwdrn arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(write_logit), &write_logit), "wwdrn arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(ret_logit), &ret_logit), "wwdrn arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(read_logit0), &read_logit0), "wwdrn arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(norm_w0), &norm_w0), "wwdrn arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(out0), &out0), "wwdrn arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(read_logit1), &read_logit1), "wwdrn arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(norm_w1), &norm_w1), "wwdrn arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(out1), &out1), "wwdrn arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(num_streams), &num_streams), "wwdrn arg10");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(hidden), &hidden), "wwdrn arg11");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(max_forget), &max_forget), "wwdrn arg12");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(eps), &eps), "wwdrn arg13");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(wwdrn)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(wwdrn)");
+}
+
+void append_ml5_add_wide_write_and_dual_read_rms_norm_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* streams, const bf16* a, const bf16* b,
+    const bf16* write_logit, const bf16* ret_logit,
+    const bf16* read_logit0, const bf16* norm_w0, bf16* out0,
+    const bf16* read_logit1, const bf16* norm_w1, bf16* out1,
+    int num_streams, int hidden, float max_forget, float eps) {
+    if (num_streams > 8) throw std::invalid_argument("ml5 aww_drn num_streams > 8");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5AwwDrnKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, 1, 1, 0.1f, 1e-5f});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5AwwDrnKernel>(actx, "ml5_aww_drn", 15);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(streams), &streams), "awwdrn arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(a), &a), "awwdrn arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(b), &b), "awwdrn arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(write_logit), &write_logit), "awwdrn arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(ret_logit), &ret_logit), "awwdrn arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(read_logit0), &read_logit0), "awwdrn arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(norm_w0), &norm_w0), "awwdrn arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(out0), &out0), "awwdrn arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(read_logit1), &read_logit1), "awwdrn arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(norm_w1), &norm_w1), "awwdrn arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(out1), &out1), "awwdrn arg10");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(num_streams), &num_streams), "awwdrn arg11");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(hidden), &hidden), "awwdrn arg12");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(max_forget), &max_forget), "awwdrn arg13");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 14, sizeof(eps), &eps), "awwdrn arg14");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(awwdrn)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(awwdrn)");
+}
+
 void append_ml5_clamped_relu2_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* x, bf16* out, int numel, float clamp_scale) {
@@ -839,7 +1523,7 @@ void append_ml5_linear_bf16_w_out_l0(
     ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(out_dim), &out_dim), "lin arg4");
     constexpr uint32_t kSgs = 8;
     constexpr uint32_t wg = kSgs * 16;
-    const uint32_t wgs = static_cast<uint32_t>((out_dim + kSgs - 1) / kSgs);
+    const uint32_t wgs = static_cast<uint32_t>(out_dim);
     ml5_l0_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(lin)");
     ze_group_count_t d{wgs, 1, 1};
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(lin)");
@@ -976,6 +1660,50 @@ void append_ml5_rms_norm_gated_group_bf16_l0(
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(rng)");
 }
 
+void append_ml5_gdp_householder_scan_gated_norm_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_c, const bf16* k_c, const bf16* v_c,
+    const float* decay_f32, const float* beta_f32,
+    const bf16* A_log, const bf16* dt_bias,
+    const bf16* gate, const bf16* o_norm_w,
+    float* ssm_state_f32, bf16* out_norm_bf16,
+    int H, int nh, int kd, int vd,
+    bool has_decay_lb, float decay_lb, float eps) {
+    if ((kd % 16) != 0 || kd > 256 || (vd % 16) != 0 || vd > 128 || nh > 8 ||
+        !((vd <= 64 && kd <= 256) || (vd <= 128 && kd <= 128))) {
+        throw std::invalid_argument("ml5 gdp_scan_gated_norm invalid dims");
+    }
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(512), sycl::range<1>(512)),
+            Ml5GdpScanGatedNormKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr, 0, 0, 16, 16, 0, 0.0f, 1e-5f});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5GdpScanGatedNormKernel>(actx, "ml5_gdp_scan_gn", 18);
+    const int hdlb = has_decay_lb ? 1 : 0;
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_c), &q_c), "scangn arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_c), &k_c), "scangn arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_c), &v_c), "scangn arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(decay_f32), &decay_f32), "scangn arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(beta_f32), &beta_f32), "scangn arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(A_log), &A_log), "scangn arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(dt_bias), &dt_bias), "scangn arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(gate), &gate), "scangn arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(o_norm_w), &o_norm_w), "scangn arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(ssm_state_f32), &ssm_state_f32), "scangn arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(out_norm_bf16), &out_norm_bf16), "scangn arg10");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(H), &H), "scangn arg11");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(nh), &nh), "scangn arg12");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(kd), &kd), "scangn arg13");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 14, sizeof(vd), &vd), "scangn arg14");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 15, sizeof(hdlb), &hdlb), "scangn arg15");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 16, sizeof(decay_lb), &decay_lb), "scangn arg16");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 17, sizeof(eps), &eps), "scangn arg17");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 512, 1, 1), "setGroupSize(scangn)");
+    ze_group_count_t d{static_cast<uint32_t>(H), 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(scangn)");
+}
+
 void append_ml5_layer_norm_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* x, const bf16* weight, const bf16* bias,
@@ -1018,20 +1746,16 @@ void append_ml5_dsa_idx_k_write_ctrl_l0(
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(idxkw)");
 }
 
-void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
+void append_ml5_dsa_kv_write_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
-    const bf16* q, const bf16* k_new, const bf16* v_new,
-    bf16* k_cache, bf16* v_cache, bf16* out,
+    const bf16* k_new, const bf16* v_new,
+    bf16* k_cache, bf16* v_cache,
     const int32_t* d_kv_pos,
-    int nh, int nkv, int hd, int max_seq_len) {
-    if (hd > 256 || (hd % 16) != 0) throw std::invalid_argument("ml5 dsa_attn invalid hd");
+    int nkv, int hd, int max_seq_len) {
     if (false) {
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
             Ml5DsaKvWriteCtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0});
-        actx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
-            Ml5DsaAttnSplitK8CtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1, 16, 0});
     }
     ze_kernel_handle_t zk_w = get_or_load_ml5_kernel<Ml5DsaKvWriteCtrlKernel>(actx, "ml5_dsa_kv_write", 8);
     ml5_l0_check(zeKernelSetArgumentValue(zk_w, 0, sizeof(k_new), &k_new), "kvw arg0");
@@ -1047,9 +1771,20 @@ void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
     ml5_l0_check(zeKernelSetGroupSize(zk_w, wg_w, 1, 1), "setGroupSize(kvw)");
     ze_group_count_t dw{wgs_w, 1, 1};
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk_w, &dw, nullptr, 0, nullptr), "append(kvw)");
-    ml5_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier(kvw->attn)");
+}
 
-    ze_kernel_handle_t zk_a = get_or_load_ml5_kernel<Ml5DsaAttnSplitK8CtrlKernel>(actx, "ml5_dsa_attn_sk8", 9);
+void append_ml5_dsa_attn_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, bf16* k_cache, bf16* v_cache, bf16* out,
+    const int32_t* d_kv_pos,
+    int nh, int nkv, int hd, int max_seq_len) {
+    if (hd > 256 || (hd % 16) != 0) throw std::invalid_argument("ml5 dsa_attn invalid hd");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5DsaAttnSplitK8CtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1, 16, 0});
+    }
+    ze_kernel_handle_t zk_a = get_or_load_ml5_kernel<Ml5DsaAttnSplitK8CtrlKernel>(actx, "ml5_dsa_attn_sk16", 9);
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 0, sizeof(q), &q), "dsaa arg0");
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 1, sizeof(k_cache), &k_cache), "dsaa arg1");
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 2, sizeof(v_cache), &v_cache), "dsaa arg2");
@@ -1059,9 +1794,20 @@ void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 6, sizeof(nkv), &nkv), "dsaa arg6");
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 7, sizeof(hd), &hd), "dsaa arg7");
     ml5_l0_check(zeKernelSetArgumentValue(zk_a, 8, sizeof(max_seq_len), &max_seq_len), "dsaa arg8");
-    ml5_l0_check(zeKernelSetGroupSize(zk_a, 128, 1, 1), "setGroupSize(dsaa)");
+    ml5_l0_check(zeKernelSetGroupSize(zk_a, 256, 1, 1), "setGroupSize(dsaa)");
     ze_group_count_t da{static_cast<uint32_t>(nh), 1, 1};
     ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk_a, &da, nullptr, 0, nullptr), "append(dsaa)");
+}
+
+void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_new, const bf16* v_new,
+    bf16* k_cache, bf16* v_cache, bf16* out,
+    const int32_t* d_kv_pos,
+    int nh, int nkv, int hd, int max_seq_len) {
+    append_ml5_dsa_kv_write_ctrl_l0(actx, cl, k_new, v_new, k_cache, v_cache, d_kv_pos, nkv, hd, max_seq_len);
+    ml5_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier(kvw->attn)");
+    append_ml5_dsa_attn_ctrl_l0(actx, cl, q, k_cache, v_cache, out, d_kv_pos, nh, nkv, hd, max_seq_len);
 }
 
 void append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(

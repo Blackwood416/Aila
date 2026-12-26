@@ -9,6 +9,7 @@
 
 #include <aurex/context.hpp>
 #include <aurex/memory.hpp>
+#include <aurex/ops_hc_moe.hpp>
 #include <level_zero/ze_api.h>
 
 #include <cstddef>
@@ -89,6 +90,7 @@ public:
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
     void SetAdaptiveEnabled(bool enabled) noexcept { expert_cache_.SetAdaptiveEnabled(enabled); }
+    bool ConsumeLastL0Argmax(int* out_token);
     const MistralLarge5TextConfig& TextConfig() const noexcept { return cfg_; }
     const aila::MistralLarge5ExpertCache& ExpertCache() const noexcept { return expert_cache_; }
     size_t BackboneGpuBytes() const noexcept { return backbone_gpu_bytes_; }
@@ -176,17 +178,22 @@ private:
         int num_moe_layers = 0;
         int top_k = 0;
         int latent_size = 0;
+        int intermediate_size = 0;
 
         ze_command_list_handle_t sync_slots_cl = nullptr;
         ze_command_list_handle_t full_cl = nullptr;
 
         int32_t* d_kv_pos = nullptr;
         int32_t* h_kv_pos = nullptr;
+        int32_t* d_argmax_scratch = nullptr;
+        aurex::ArgmaxMarginResult* d_argmax_out = nullptr;
+        aurex::ArgmaxMarginResult* h_argmax_out = nullptr;
         int32_t* h_slot_table = nullptr;
         size_t slot_table_bytes = 0;
         bf16* h_embed_pinned = nullptr;
         int32_t* h_topk_ids = nullptr;   // [num_moe_layers * kMaxTopK]
         bf16* h_moe_z = nullptr;         // [num_moe_layers * latent_size]
+        bf16* h_gpu_w1_h = nullptr;      // [num_moe_layers * top_k * intermediate_size]
         float* h_cpu_out = nullptr;      // [num_moe_layers * top_k * latent_size]
         uint64_t* h_cpu_mask = nullptr;  // [num_moe_layers]
 
@@ -194,8 +201,9 @@ private:
         static constexpr int kMaxTopK = 32;
 
         ze_event_handle_t ev_route(int m) const { return events->event(static_cast<uint32_t>(m)); }
-        ze_event_handle_t ev_cpu_done(int m) const { return events->event(static_cast<uint32_t>(num_moe_layers + m)); }
-        ze_event_handle_t ev_head_done() const { return events->event(static_cast<uint32_t>(2 * num_moe_layers)); }
+        ze_event_handle_t ev_w1_done(int m) const { return events->event(static_cast<uint32_t>(num_moe_layers + m)); }
+        ze_event_handle_t ev_cpu_done(int m) const { return events->event(static_cast<uint32_t>(2 * num_moe_layers + m)); }
+        ze_event_handle_t ev_head_done() const { return events->event(static_cast<uint32_t>(3 * num_moe_layers)); }
 
         void destroy() noexcept;
         ~L0DecodePlan() { destroy(); }
@@ -210,6 +218,8 @@ private:
     int prefill_chunk_ = 128;
     bool l0_decode_enabled_ = true;
     bool last_step_was_l0_ = false;
+    bool last_l0_argmax_valid_ = false;
+    aurex::ArgmaxMarginResult last_l0_argmax_{};
     bool host_thread_pinned_ = false;
     size_t backbone_gpu_bytes_ = 0;
     uint64_t scratch_gen_ = 1;

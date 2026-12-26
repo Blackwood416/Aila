@@ -7,6 +7,7 @@
 #include "ops/MlxAffineLinear.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
+#include <aurex/ops_hc_moe.hpp>
 #include <aurex/ops_mlx_quant.hpp>
 #include <aurex/ops_mxfp4.hpp>
 
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
@@ -637,6 +639,67 @@ void test_mxfp4_cpu_vs_gpu(Context& ctx) {
         std::printf("[PASS] mxfp4_cpu_q8_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_q8, max_q8);
     }
 
+    // 2. Column-major W2 transpose roundtrip (bit-exact) + exact sparse CPU vs GPU parity
+    bool rt_ok = true;
+    std::vector<ops::cpu::Mxfp4CpuTask> col_tasks = tasks;
+    std::vector<std::vector<uint8_t>> w2_col_w(count), w2_col_s(count);
+    for (int i = 0; i < count; ++i) {
+        const auto* sw = reinterpret_cast<const uint8_t*>(p2s[i].data());
+        const size_t wb = p2s[i].size() * 4;
+        const size_t sb = s2s[i].size();
+        w2_col_w[i].resize(wb);
+        w2_col_s[i].resize(sb);
+        ops::cpu::transpose_mxfp4_w2_row_to_col(sw, s2s[i].data(), w2_col_w[i].data(), w2_col_s[i].data(), L, Eh);
+        std::vector<uint8_t> rt_w(wb), rt_s(sb);
+        ops::cpu::transpose_mxfp4_w2_col_to_row(w2_col_w[i].data(), w2_col_s[i].data(), rt_w.data(), rt_s.data(), L, Eh);
+        if (std::memcmp(sw, rt_w.data(), wb) != 0 || std::memcmp(s2s[i].data(), rt_s.data(), sb) != 0) {
+            rt_ok = false;
+        }
+        col_tasks[i].slot.w2_weight = reinterpret_cast<const uint32_t*>(w2_col_w[i].data());
+        col_tasks[i].slot.w2_scales = w2_col_s[i].data();
+        col_tasks[i].slot.w2_col_major = true;
+    }
+    if (!rt_ok) {
+        std::printf("[FAIL] mxfp4_w2_transpose_roundtrip\n");
+        ++g_failures;
+    } else {
+        std::printf("[PASS] mxfp4_w2_transpose_roundtrip: bit-exact\n");
+    }
+    std::vector<float> cpu_col(count * L);
+    ops::cpu::mxfp4_cpu_expert_batch_forward(
+        col_tasks.data(), count, x.data(), tokens, cpu_col.data(), L, Eh, clamp_scale, &pool, /*exact_f32=*/false);
+    const float cos_col = cosine_sim(cpu_col, gpu_ref);
+    float max_col = 0.0f;
+    for (size_t i = 0; i < gpu_ref.size(); ++i) max_col = std::max(max_col, std::abs(cpu_col[i] - gpu_ref[i]));
+    if (cos_col < 0.9999f) {
+        std::printf("[FAIL] mxfp4_cpu_col_sparse_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_col, max_col);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] mxfp4_cpu_col_sparse_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_col, max_col);
+    }
+
+    // 3. Standalone CPU W2_col-only from GPU W1 BF16 h vs GPU W2
+    std::vector<bf16> gpu_h(static_cast<size_t>(count) * Eh);
+    ctx.memcpy_d2h(gpu_h.data(), t_h.data(), gpu_h.size() * 2);
+    std::vector<float> cpu_w2_only(static_cast<size_t>(count) * L, 0.0f);
+    std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> w2_tasks(count);
+    for (int i = 0; i < count; ++i) {
+        w2_tasks[i].w2_weight = reinterpret_cast<const uint32_t*>(w2_col_w[i].data());
+        w2_tasks[i].w2_scales = w2_col_s[i].data();
+        w2_tasks[i].h_bf16 = gpu_h.data() + static_cast<size_t>(i) * Eh;
+        w2_tasks[i].out_ptr = cpu_w2_only.data() + static_cast<size_t>(i) * L;
+    }
+    ops::cpu::mxfp4_cpu_w2_col_batch_forward(w2_tasks.data(), count, nullptr, L, Eh, &pool);
+    const float cos_w2 = cosine_sim(cpu_w2_only, gpu_ref);
+    float max_w2 = 0.0f;
+    for (size_t i = 0; i < gpu_ref.size(); ++i) max_w2 = std::max(max_w2, std::abs(cpu_w2_only[i] - gpu_ref[i]));
+    if (cos_w2 < 0.9999f) {
+        std::printf("[FAIL] mxfp4_cpu_w2_col_only_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_w2, max_w2);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] mxfp4_cpu_w2_col_only_vs_gpu: cos=%.6f max_abs=%.6f\n", cos_w2, max_w2);
+    }
+
     for (void* p : dev_allocs) ctx.free_device(p);
 }
 
@@ -713,12 +776,12 @@ void test_adaptive_swap_roundtrip(Context& ctx) {
         return;
     }
 
-    const auto after01 = run_pair(0, 1); // evicted victims now served from Host Arena
+    const auto after01 = run_pair(0, 1); // evicted victims now served via full GPU staging
     const auto after23 = run_pair(2, 3);
-    const auto after45 = run_pair(4, 5); // promoted candidates now served from GPU pool
-    check_close("adaptive_swap_roundtrip_01", after01, base01, 0.0f, 0.0f);
-    check_close("adaptive_swap_roundtrip_23", after23, base23, 0.0f, 0.0f);
-    check_close("adaptive_swap_roundtrip_45", after45, base45, 0.0f, 0.0f);
+    const auto after45 = run_pair(4, 5); // promoted W1 hits served via GPU W1 + CPU W2_col
+    check_close("adaptive_swap_roundtrip_01", after01, base01, 1e-4f, 1e-4f);
+    check_close("adaptive_swap_roundtrip_23", after23, base23, 1e-4f, 1e-4f);
+    check_close("adaptive_swap_roundtrip_45", after45, base45, 1e-4f, 1e-4f);
 }
 
 void test_hetero_async_vs_sync_parity(Context& ctx) {
@@ -1005,6 +1068,21 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
     ctx.memcpy_h2d(d_pos, &pos, sizeof(int32_t));
     ops::dsa_nope_mqa_attention(ctx, t_dq, t_dk, t_dv, dkc_e, dvc_e, do_e, pos, 1, d_nh, d_nkv, d_hd, max_seq, nullptr, 2048);
 
+    // 4b. DSA ctrl KV write + split-K16 vectorized uint4 attn (nh=16, nkv=1, hd=256, pos=37)
+    const int d2_nh = 16, d2_nkv = 1, d2_hd = 256, max_seq2 = 64, pos2 = 37;
+    Tensor t_dq2 = up_bf16(make_rand_bf16(d2_nh * d2_hd, 141), {1, d2_nh * d2_hd});
+    Tensor t_dk2 = up_bf16(make_rand_bf16(d2_nkv * d2_hd, 142), {1, d2_nkv * d2_hd});
+    Tensor t_dv2 = up_bf16(make_rand_bf16(d2_nkv * d2_hd, 143), {1, d2_nkv * d2_hd});
+    const auto kc02 = make_rand_bf16(d2_nkv * max_seq2 * d2_hd, 144);
+    const auto vc02 = make_rand_bf16(d2_nkv * max_seq2 * d2_hd, 145);
+    Tensor dkc2_e = up_bf16(kc02, {d2_nkv, max_seq2, d2_hd}), dkc2_l = up_bf16(kc02, {d2_nkv, max_seq2, d2_hd});
+    Tensor dvc2_e = up_bf16(vc02, {d2_nkv, max_seq2, d2_hd}), dvc2_l = up_bf16(vc02, {d2_nkv, max_seq2, d2_hd});
+    Tensor do2_e = Tensor::allocate(ctx, {1, d2_nh * d2_hd}, aila::DType::bf16);
+    Tensor do2_l = Tensor::allocate(ctx, {1, d2_nh * d2_hd}, aila::DType::bf16);
+    int32_t* d_pos2 = static_cast<int32_t*>(ctx.alloc_device(sizeof(int32_t)));
+    ctx.memcpy_h2d(d_pos2, &pos2, sizeof(int32_t));
+    ops::dsa_nope_mqa_attention(ctx, t_dq2, t_dk2, t_dv2, dkc2_e, dvc2_e, do2_e, pos2, 1, d2_nh, d2_nkv, d2_hd, max_seq2, nullptr, 2048);
+
     // 5. Indirect hetero weighted sum + RMSNorm
     const int L = 64;
     std::mt19937 rng5(55);
@@ -1029,6 +1107,26 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
     Tensor ms_l = Tensor::allocate(ctx, {1, L}, aila::DType::bf16);
     ops::moe_weighted_sum_rmsnorm_bf16(ctx, t_acc_m, tw_e, t_rnw, ms_e, 1, TK, L, eps);
     ctx.synchronize();
+
+    // 6. L0 inline argmax (262144 vocab)
+    const int vocab = 262144;
+    std::mt19937 rng6(66);
+    std::uniform_real_distribution<float> dist6(-5.0f, 5.0f);
+    std::vector<bf16> logits_h(vocab);
+    int ref_idx = 0;
+    float ref_max = -1e30f;
+    for (int i = 0; i < vocab; ++i) {
+        logits_h[i] = bf16(dist6(rng6));
+        if (i == 198765) logits_h[i] = bf16(12.5f);
+        const float v = static_cast<float>(logits_h[i]);
+        if (v > ref_max) { ref_max = v; ref_idx = i; }
+    }
+    Tensor t_logits = up_bf16(logits_h, {1, vocab});
+    int32_t* d_am_scratch = static_cast<int32_t*>(ctx.alloc_device(320 * sizeof(int32_t)));
+    auto* d_am_out = static_cast<aurex::ArgmaxMarginResult*>(
+        ctx.alloc_device(sizeof(aurex::ArgmaxMarginResult)));
+    auto* h_am_out = static_cast<aurex::ArgmaxMarginResult*>(
+        sycl::malloc_host(sizeof(aurex::ArgmaxMarginResult), actx.sycl_queue()));
 
     // Record and execute all L0 kernels in one command list.
     ops::append_ml5_wide_residual_init_l0(actx, cl, t_emb.data_as<bf16>(), st_l.data_as<bf16>(), S, D);
@@ -1066,9 +1164,87 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
         dkc_l.data_as<bf16>(), dvc_l.data_as<bf16>(), do_l.data_as<bf16>(),
         d_pos, d_nh, d_nkv, d_hd, max_seq);
     bar();
+    ops::append_ml5_dsa_kv_write_ctrl_l0(
+        actx, cl, t_dk2.data_as<bf16>(), t_dv2.data_as<bf16>(),
+        dkc2_l.data_as<bf16>(), dvc2_l.data_as<bf16>(), d_pos2, d2_nkv, d2_hd, max_seq2);
+    bar();
+    ops::append_ml5_dsa_attn_ctrl_l0(
+        actx, cl, t_dq2.data_as<bf16>(),
+        dkc2_l.data_as<bf16>(), dvc2_l.data_as<bf16>(), do2_l.data_as<bf16>(),
+        d_pos2, d2_nh, d2_nkv, d2_hd, max_seq2);
+    bar();
     ops::append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(
         actx, cl, t_acc_g.data_as<float>(), h_cpu_out, h_cpu_mask,
         tw_l.data_as<float>(), t_rnw.data_as<bf16>(), ms_l.data_as<bf16>(), TK, L, eps);
+    bar();
+    (void)aurex::detail::append_argmax_margin_rows_bf16_l0(
+        actx, cl, t_logits.data_as<bf16>(), d_am_scratch, d_am_out, h_am_out, 1, vocab);
+    bar();
+
+    // 7. Fused wide write + single/dual read RMSNorm, fused GDP scan+gated_norm, 512-expert register TopK
+    Tensor t_rl2 = up_bf16(make_rand_bf16(S, 112), {S});
+    Tensor t_nw2 = up_bf16(make_rand_bf16(D, 115, 0.3f), {D});
+    Tensor fw_st_e = up_bf16(make_rand_bf16(S * D, 116), {S, D});
+    Tensor fw_st_l = Tensor::allocate(ctx, {S, D}, aila::DType::bf16);
+    ctx.queue().memcpy(fw_st_l.data(), fw_st_e.data(), S * D * 2).wait();
+    Tensor fw_o0_e = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor fw_o0_l = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor fw_o1_e = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor fw_o1_l = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    ops::wide_write_inplace(ctx, fw_st_e, t_a, t_wl, t_ret, 1, S, D, mf);
+    ops::wide_read_rms_norm(ctx, fw_st_e, t_rl, t_nw, fw_o0_e, 1, S, D, eps);
+    ops::bf16_add_out(ctx, t_a, t_b, ab_e, D);
+    ops::wide_write_inplace(ctx, fw_st_e, ab_e, t_wl, t_ret, 1, S, D, mf);
+    ops::wide_read_rms_norm(ctx, fw_st_e, t_rl, t_nw, fw_o0_e, 1, S, D, eps);
+    ops::wide_read_rms_norm(ctx, fw_st_e, t_rl2, t_nw2, fw_o1_e, 1, S, D, eps);
+
+    ops::append_ml5_wide_write_and_read_rms_norm_l0(
+        actx, cl, fw_st_l.data_as<bf16>(), t_a.data_as<bf16>(), t_wl.data_as<bf16>(), t_ret.data_as<bf16>(),
+        t_rl.data_as<bf16>(), t_nw.data_as<bf16>(), fw_o0_l.data_as<bf16>(), S, D, mf, eps);
+    bar();
+    ops::append_ml5_add_wide_write_and_dual_read_rms_norm_l0(
+        actx, cl, fw_st_l.data_as<bf16>(), t_a.data_as<bf16>(), t_b.data_as<bf16>(),
+        t_wl.data_as<bf16>(), t_ret.data_as<bf16>(),
+        t_rl.data_as<bf16>(), t_nw.data_as<bf16>(), fw_o0_l.data_as<bf16>(),
+        t_rl2.data_as<bf16>(), t_nw2.data_as<bf16>(), fw_o1_l.data_as<bf16>(),
+        S, D, mf, eps);
+    bar();
+
+    Tensor ssm_gn_e = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    Tensor ssm_gn_l = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    ctx.queue().memset(ssm_gn_e.data(), 0, ssm_gn_e.size_bytes());
+    ctx.queue().memset(ssm_gn_l.data(), 0, ssm_gn_l.size_bytes());
+    Tensor gno_e = Tensor::allocate(ctx, {1, od}, aila::DType::bf16);
+    Tensor gnon_e = Tensor::allocate(ctx, {1, od}, aila::DType::bf16);
+    Tensor gnon_l = Tensor::allocate(ctx, {1, od}, aila::DType::bf16);
+    ops::gdp_householder_scan(ctx, qc_e, kc_e, vc_e, decv, betv, t_alog, t_dtb, ssm_gn_e, gno_e,
+                              1, H, nh, kd, vd, false, 0.0f);
+    ops::rms_norm_gated_group_bf16(ctx, gno_e, gv, t_onw, gnon_e, 1, H, vd, eps);
+    ops::append_ml5_gdp_householder_scan_gated_norm_l0(
+        actx, cl, qc_l.data_as<bf16>(), kc_l.data_as<bf16>(), vc_l.data_as<bf16>(),
+        t_db.data_as<float>(), t_db.data_as<float>() + H, t_alog.data_as<bf16>(), t_dtb.data_as<bf16>(),
+        t_qkvg.data_as<bf16>() + qd + k_dim + v_dim, t_onw.data_as<bf16>(),
+        ssm_gn_l.data_as<float>(), gnon_l.data_as<bf16>(), H, nh, kd, vd, false, 0.0f, eps);
+    bar();
+
+    const int E512 = 512, TK10 = 10;
+    std::mt19937 rng512(512);
+    std::uniform_real_distribution<float> d512(-2.0f, 2.0f);
+    std::vector<float> rl512_h(E512), rb512_h(E512);
+    for (int i = 0; i < E512; ++i) { rl512_h[i] = d512(rng512); rb512_h[i] = d512(rng512) * 0.25f; }
+    // Force exact tie between two experts across low/high register halves
+    rl512_h[17] = 9.0f; rb512_h[17] = 0.0f;
+    rl512_h[273] = 9.0f; rb512_h[273] = 0.0f;
+    Tensor t_rl512 = up_f32(rl512_h, {1, E512});
+    Tensor t_rb512 = up_f32(rb512_h, {E512});
+    Tensor tid512_e = Tensor::allocate(ctx, {1, TK10}, aila::DType::s32);
+    Tensor tid512_l = Tensor::allocate(ctx, {1, TK10}, aila::DType::s32);
+    Tensor tw512_e = Tensor::allocate(ctx, {1, TK10}, aila::DType::f32);
+    Tensor tw512_l = Tensor::allocate(ctx, {1, TK10}, aila::DType::f32);
+    ops::moe_router_sigmoid_topk_f32(ctx, t_rl512, t_rb512, tid512_e, tw512_e, 1, E512, TK10, 3.16f, false);
+    ops::append_ml5_moe_router_sigmoid_topk_f32_l0(
+        actx, cl, t_rl512.data_as<float>(), t_rb512.data_as<float>(),
+        tid512_l.data_as<int32_t>(), tw512_l.data_as<float>(), E512, TK10, 3.16f, false);
     bar();
     zeCommandListClose(cl);
     actx.execute_command_list(cl, true);
@@ -1076,6 +1252,21 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
 
     compare_t_bf16("l0_wide_read_rms_norm", rn_l, rn_e, 1e-2f);
     compare_t_bf16("l0_add_wide_write", st_l, st_e, 1e-2f);
+    compare_t_bf16("l0_add_wide_write_dual_read_st", fw_st_l, fw_st_e, 1e-2f);
+    compare_t_bf16("l0_add_wide_write_dual_read_0", fw_o0_l, fw_o0_e, 1e-2f);
+    compare_t_bf16("l0_add_wide_write_dual_read_1", fw_o1_l, fw_o1_e, 1e-2f);
+    compare_t_bf16("l0_gdp_scan_gated_norm", gnon_l, gnon_e, 1e-2f);
+    compare_t_f32("l0_gdp_scan_gated_norm_ssm", ssm_gn_l, ssm_gn_e, 1e-4f);
+    compare_t_f32("l0_router_topk_512_w", tw512_l, tw512_e, 1e-4f);
+    std::vector<int32_t> id512_e(TK10), id512_l(TK10);
+    ctx.memcpy_d2h(id512_e.data(), tid512_e.data(), TK10 * 4);
+    ctx.memcpy_d2h(id512_l.data(), tid512_l.data(), TK10 * 4);
+    if (id512_e != id512_l) {
+        std::printf("[FAIL] l0_router_topk_512_ids mismatch\n");
+        ++g_failures;
+    } else {
+        std::printf("[PASS] l0_router_topk_512_ids exact match\n");
+    }
     compare_t_bf16("l0_clamped_relu2", cr_l, cr_e, 1e-2f);
     compare_t_bf16("l0_gdp_qkv_conv_q", qc_l, qc_e, 1e-2f);
     compare_t_bf16("l0_gdp_qkv_conv_k", kc_l, kc_e, 1e-2f);
@@ -1086,6 +1277,7 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
     compare_t_f32("l0_linear_bf16_f32", rl_l, rl_e, 1e-4f);
     compare_t_f32("l0_router_weights", tw_l, tw_e, 1e-4f);
     compare_t_bf16("l0_dsa_kv_write_attn_ctrl", do_l, do_e, 2e-2f);
+    compare_t_bf16("l0_dsa_kv_write_attn_ctrl_hd256", do2_l, do2_e, 2e-2f);
     compare_t_bf16("l0_moe_sum_norm_hetero_ind", ms_l, ms_e, 1e-2f);
 
     std::vector<int32_t> id_e(TK), id_l(TK);
@@ -1097,8 +1289,19 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
     } else {
         std::printf("[PASS] l0_router_ids exact match\n");
     }
+    if (h_am_out->nonfinite != 0 || h_am_out->index != ref_idx) {
+        std::printf("[FAIL] l0_argmax_262k: got=%d nonfinite=%d ref=%d\n",
+                    h_am_out->index, h_am_out->nonfinite, ref_idx);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] l0_argmax_262k: index=%d top1=%.4f\n", h_am_out->index, h_am_out->top1);
+    }
 
     ctx.free_device(d_pos);
+    ctx.free_device(d_pos2);
+    ctx.free_device(d_am_scratch);
+    ctx.free_device(d_am_out);
+    sycl::free(h_am_out, actx.sycl_queue());
     sycl::free(h_cpu_out, actx.sycl_queue());
     sycl::free(h_cpu_mask, actx.sycl_queue());
 }

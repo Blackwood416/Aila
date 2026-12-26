@@ -90,9 +90,12 @@ Mxfp4SlotGeometry Mxfp4SlotGeometry::Make(int L, int Eh) {
     size_t off = 0;
     g.w1_weight_offset = off; off = align_up(off + g.w1_weight_bytes, 64);
     g.w1_scales_offset = off; off = align_up(off + g.w1_scales_bytes, 64);
+    g.w1_slot_bytes = align_up(off, 4096);
     g.w2_weight_offset = off; off = align_up(off + g.w2_weight_bytes, 64);
     g.w2_scales_offset = off; off = align_up(off + g.w2_scales_bytes, 64);
     g.slot_bytes = align_up(off, 4096);
+    g.w2_local_scales_offset = align_up(g.w2_weight_bytes, 64);
+    g.w2_slot_bytes = align_up(g.w2_local_scales_offset + g.w2_scales_bytes, 4096);
     return g;
 }
 
@@ -174,8 +177,10 @@ void MistralLarge5ExpertCache::CpuCoordinatorLoop() {
         ObserveRouting(moe_idx, pinned_ids_h_, total_pairs, 1.0f);
 
         hit_slots_h_.clear();
+        hit_eids_h_.clear();
         hit_ranks_h_.clear();
         hit_toks_h_.clear();
+        hit_flat_h_.clear();
         miss_flat_h_.clear();
         miss_tasks_h_.clear();
         uint64_t mask = 0ULL;
@@ -189,17 +194,21 @@ void MistralLarge5ExpertCache::CpuCoordinatorLoop() {
                 const int32_t slot = slot_table_[layer_off + static_cast<size_t>(e)];
                 if (slot >= 0) {
                     hit_slots_h_.push_back(slot);
+                    hit_eids_h_.push_back(e);
                     hit_ranks_h_.push_back(r);
                     hit_toks_h_.push_back(t);
+                    hit_flat_h_.push_back(flat);
                     ++stats_.cache_hits;
                 } else {
-                    const uint8_t* base = host_expert_ptrs_[layer_off + static_cast<size_t>(e)];
-                    if (!base) continue;
+                    const uint8_t* w1_base = w1_host_ptrs_[layer_off + static_cast<size_t>(e)];
+                    const uint8_t* w2_base = w2_host_ptrs_[layer_off + static_cast<size_t>(e)];
+                    if (!w1_base || !w2_base) continue;
                     ops::cpu::Mxfp4CpuTask task{};
-                    task.slot.w1_weight = reinterpret_cast<const uint32_t*>(base + geom_.w1_weight_offset);
-                    task.slot.w1_scales = base + geom_.w1_scales_offset;
-                    task.slot.w2_weight = reinterpret_cast<const uint32_t*>(base + geom_.w2_weight_offset);
-                    task.slot.w2_scales = base + geom_.w2_scales_offset;
+                    task.slot.w1_weight = reinterpret_cast<const uint32_t*>(w1_base + geom_.w1_weight_offset);
+                    task.slot.w1_scales = w1_base + geom_.w1_scales_offset;
+                    task.slot.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+                    task.slot.w2_scales = w2_base + geom_.w2_local_scales_offset;
+                    task.slot.w2_col_major = true;
                     task.token = t;
                     miss_tasks_h_.push_back(task);
                     miss_flat_h_.push_back(flat);
@@ -268,6 +277,10 @@ void MistralLarge5ExpertCache::Release() noexcept {
         swap_in_flight_ = false;
         pending_swaps_.clear();
     }
+    if (hit_w1_pending_) {
+        try { hit_w1_ev_.wait(); } catch (...) {}
+        hit_w1_pending_ = false;
+    }
     WaitPrefillBankCompute(0);
     WaitPrefillBankCompute(1);
     for (int b = 0; b < 2; ++b) {
@@ -310,6 +323,10 @@ void MistralLarge5ExpertCache::Release() noexcept {
                 ctx_->free_device(staging_descs_dev_[b]);
                 staging_descs_dev_[b] = nullptr;
             }
+            if (staging_w2_descs_dev_[b]) {
+                ctx_->free_device(staging_w2_descs_dev_[b]);
+                staging_w2_descs_dev_[b] = nullptr;
+            }
             if (pinned_host_[b]) {
                 sycl::free(pinned_host_[b], ctx_->queue());
                 pinned_host_[b] = nullptr;
@@ -319,9 +336,11 @@ void MistralLarge5ExpertCache::Release() noexcept {
                 pinned_cpu_out_h_[b] = nullptr;
             }
             staging_descs_h_[b].clear();
+            staging_w2_descs_h_[b].clear();
         }
         if (pinned_ids_h_) { sycl::free(pinned_ids_h_, ctx_->queue()); pinned_ids_h_ = nullptr; }
         if (pinned_z_h_) { sycl::free(pinned_z_h_, ctx_->queue()); pinned_z_h_ = nullptr; }
+        if (pinned_hit_h_) { sycl::free(pinned_hit_h_, ctx_->queue()); pinned_hit_h_ = nullptr; }
         if (pinned_disp_sel_h_) { sycl::free(pinned_disp_sel_h_, ctx_->queue()); pinned_disp_sel_h_ = nullptr; }
         if (pinned_disp_ranks_h_) { sycl::free(pinned_disp_ranks_h_, ctx_->queue()); pinned_disp_ranks_h_ = nullptr; }
         if (pinned_disp_toks_h_) { sycl::free(pinned_disp_toks_h_, ctx_->queue()); pinned_disp_toks_h_ = nullptr; }
@@ -351,7 +370,9 @@ void MistralLarge5ExpertCache::Release() noexcept {
     }
     host_chunks_.clear();
     host_chunk_large_.clear();
-    host_expert_ptrs_.clear();
+    w1_host_ptrs_.clear();
+    w2_host_ptrs_.clear();
+    staging_w2_slots_ = 0;
     resident_descs_h_.clear();
     slot_table_.clear();
     slot_to_expert_.clear();
@@ -379,6 +400,20 @@ aurex::MoeMxfp4SlotDesc MistralLarge5ExpertCache::MakeDesc(uint8_t* base) const 
     return d;
 }
 
+aurex::MoeMxfp4SlotDesc MistralLarge5ExpertCache::MakeW1Desc(uint8_t* w1_base) const noexcept {
+    aurex::MoeMxfp4SlotDesc d{};
+    d.w1_weight = reinterpret_cast<const uint32_t*>(w1_base + geom_.w1_weight_offset);
+    d.w1_scales = w1_base + geom_.w1_scales_offset;
+    return d;
+}
+
+aurex::MoeMxfp4SlotDesc MistralLarge5ExpertCache::MakeW2Desc(uint8_t* w2_base) const noexcept {
+    aurex::MoeMxfp4SlotDesc d{};
+    d.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+    d.w2_scales = w2_base + geom_.w2_local_scales_offset;
+    return d;
+}
+
 int32_t MistralLarge5ExpertCache::GetSlot(int moe_idx, int expert_id) const noexcept {
     if (moe_idx < 0 || moe_idx >= cfg_.num_moe_layers ||
         expert_id < 0 || expert_id >= cfg_.num_experts_per_layer) {
@@ -388,17 +423,40 @@ int32_t MistralLarge5ExpertCache::GetSlot(int moe_idx, int expert_id) const noex
     return (idx < slot_table_.size()) ? slot_table_[idx] : -1;
 }
 
-uint8_t* MistralLarge5ExpertCache::HostExpertPtr(int moe_idx, int expert_id) const noexcept {
+uint8_t* MistralLarge5ExpertCache::HostW1Ptr(int moe_idx, int expert_id) const noexcept {
     const size_t idx = static_cast<size_t>(moe_idx) * cfg_.num_experts_per_layer + expert_id;
-    return (idx < host_expert_ptrs_.size()) ? host_expert_ptrs_[idx] : nullptr;
+    return (idx < w1_host_ptrs_.size()) ? w1_host_ptrs_[idx] : nullptr;
 }
 
-void MistralLarge5ExpertCache::ExchangeHostOwner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept {
+uint8_t* MistralLarge5ExpertCache::HostW2Ptr(int moe_idx, int expert_id) const noexcept {
+    const size_t idx = static_cast<size_t>(moe_idx) * cfg_.num_experts_per_layer + expert_id;
+    return (idx < w2_host_ptrs_.size()) ? w2_host_ptrs_[idx] : nullptr;
+}
+
+void MistralLarge5ExpertCache::ExchangeHostW1Owner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept {
     const size_t base = static_cast<size_t>(moe_idx) * cfg_.num_experts_per_layer;
     const size_t in_idx = base + static_cast<size_t>(incoming_expert);
     const size_t out_idx = base + static_cast<size_t>(outgoing_expert);
-    host_expert_ptrs_[out_idx] = host_expert_ptrs_[in_idx];
-    host_expert_ptrs_[in_idx] = nullptr;
+    w1_host_ptrs_[out_idx] = w1_host_ptrs_[in_idx];
+    w1_host_ptrs_[in_idx] = nullptr;
+}
+
+void MistralLarge5ExpertCache::PackHostExpertToRowMajor(
+    uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const {
+    std::memcpy(dst_full_slot + geom_.w1_weight_offset, src_w1 + geom_.w1_weight_offset, geom_.w1_weight_bytes);
+    std::memcpy(dst_full_slot + geom_.w1_scales_offset, src_w1 + geom_.w1_scales_offset, geom_.w1_scales_bytes);
+    ops::cpu::transpose_mxfp4_w2_col_to_row(
+        src_w2_col, src_w2_col + geom_.w2_local_scales_offset,
+        dst_full_slot + geom_.w2_weight_offset, dst_full_slot + geom_.w2_scales_offset,
+        cfg_.latent_size, cfg_.intermediate_size);
+}
+
+void MistralLarge5ExpertCache::PackHostW2ToRowMajor(
+    uint8_t* dst_w2_row, const uint8_t* src_w2_col) const {
+    ops::cpu::transpose_mxfp4_w2_col_to_row(
+        src_w2_col, src_w2_col + geom_.w2_local_scales_offset,
+        dst_w2_row, dst_w2_row + geom_.w2_local_scales_offset,
+        cfg_.latent_size, cfg_.intermediate_size);
 }
 
 bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, std::string* error_message) {
@@ -413,16 +471,30 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
     layer_slot_begin_.assign(static_cast<size_t>(cfg_.num_moe_layers), 0);
     layer_slot_end_.assign(static_cast<size_t>(cfg_.num_moe_layers), 0);
 
-    // 1. Evenly assign initial GPU resident experts across MoE layers (contiguous per layer).
+    // 1. Evenly assign initial GPU resident experts across MoE layers (contiguous slot span per layer).
     int assigned = 0;
     if (num_gpu_slots_ > 0) {
         const int base_per_layer = num_gpu_slots_ / cfg_.num_moe_layers;
         const int rem = num_gpu_slots_ % cfg_.num_moe_layers;
+        std::vector<int> order(static_cast<size_t>(cfg_.num_experts_per_layer));
         for (int l = 0; l < cfg_.num_moe_layers; ++l) {
+            for (int e = 0; e < cfg_.num_experts_per_layer; ++e) order[static_cast<size_t>(e)] = e;
+            if (static_cast<size_t>(l) < cfg_.init_router_biases.size() &&
+                cfg_.init_router_biases[static_cast<size_t>(l)].size() ==
+                    static_cast<size_t>(cfg_.num_experts_per_layer)) {
+                const auto& rb = cfg_.init_router_biases[static_cast<size_t>(l)];
+                std::sort(order.begin(), order.end(), [&](int a, int b) {
+                    const float ba = rb[static_cast<size_t>(a)];
+                    const float bb = rb[static_cast<size_t>(b)];
+                    if (ba != bb) return ba > bb;
+                    return a < b;
+                });
+            }
             const int take = std::min(cfg_.num_experts_per_layer,
                                       base_per_layer + (l < rem ? 1 : 0));
             layer_slot_begin_[static_cast<size_t>(l)] = assigned;
-            for (int e = 0; e < take; ++e) {
+            for (int i = 0; i < take; ++i) {
+                const int e = order[static_cast<size_t>(i)];
                 slot_table_[static_cast<size_t>(l) * cfg_.num_experts_per_layer + e] = assigned++;
             }
             layer_slot_end_[static_cast<size_t>(l)] = assigned;
@@ -437,26 +509,26 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
         }
     }
 
-    // 2. Allocate GPU resident pool in chunks of <= 64 slots (~204 MB each).
-    constexpr int kGpuSlotsPerChunk = 64;
+    // 2. Allocate W1-only GPU resident pool in chunks of <= 128 slots (~204 MB each).
+    constexpr int kGpuSlotsPerChunk = 128;
     gpu_slot_ptrs_.reserve(static_cast<size_t>(num_gpu_slots_));
     resident_descs_h_.reserve(static_cast<size_t>(num_gpu_slots_));
     int left = num_gpu_slots_;
     while (left > 0) {
         const int take = std::min(left, kGpuSlotsPerChunk);
-        const size_t bytes = static_cast<size_t>(take) * geom_.slot_bytes;
+        const size_t bytes = static_cast<size_t>(take) * geom_.w1_slot_bytes;
         auto* chunk = static_cast<uint8_t*>(ctx.alloc_device(bytes));
         if (!chunk) {
             Release();
-            set_err(error_message, "MistralLarge5ExpertCache: failed to allocate GPU resident chunk");
+            set_err(error_message, "MistralLarge5ExpertCache: failed to allocate GPU resident W1 chunk");
             return false;
         }
         gpu_chunks_.push_back(chunk);
         gpu_pool_bytes_ += bytes;
         for (int i = 0; i < take; ++i) {
-            uint8_t* ptr = chunk + static_cast<size_t>(i) * geom_.slot_bytes;
+            uint8_t* ptr = chunk + static_cast<size_t>(i) * geom_.w1_slot_bytes;
             gpu_slot_ptrs_.push_back(ptr);
-            resident_descs_h_.push_back(MakeDesc(ptr));
+            resident_descs_h_.push_back(MakeW1Desc(ptr));
         }
         left -= take;
     }
@@ -482,6 +554,9 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
     const int s_slots = std::max(1, cfg_.staging_slots);
     cfg_.staging_slots = s_slots;
     const size_t bank_bytes = static_cast<size_t>(s_slots) * geom_.slot_bytes;
+    staging_w2_slots_ = std::max(1, std::min(
+        static_cast<int>(bank_bytes / geom_.w2_slot_bytes),
+        std::max(1, cfg_.num_experts_per_layer)));
     copy_q_ = std::make_unique<sycl::queue>(
         ctx.queue().get_context(), ctx.queue().get_device(),
         sycl::property_list{sycl::property::queue::in_order()});
@@ -490,106 +565,131 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
         pinned_host_[b] = static_cast<uint8_t*>(sycl::malloc_host(bank_bytes, ctx.queue()));
         staging_descs_dev_[b] = static_cast<aurex::MoeMxfp4SlotDesc*>(
             ctx.alloc_device(static_cast<size_t>(s_slots) * sizeof(aurex::MoeMxfp4SlotDesc)));
+        staging_w2_descs_dev_[b] = static_cast<aurex::MoeMxfp4SlotDesc*>(
+            ctx.alloc_device(static_cast<size_t>(staging_w2_slots_) * sizeof(aurex::MoeMxfp4SlotDesc)));
         pinned_cpu_out_h_[b] = static_cast<float*>(
             sycl::malloc_host(static_cast<size_t>(kMaxAsyncPairs) * cfg_.latent_size * sizeof(float), ctx.queue()));
-        if (!staging_dev_[b] || !pinned_host_[b] || !staging_descs_dev_[b] || !pinned_cpu_out_h_[b]) {
+        if (!staging_dev_[b] || !pinned_host_[b] || !staging_descs_dev_[b] ||
+            !staging_w2_descs_dev_[b] || !pinned_cpu_out_h_[b]) {
             Release();
             set_err(error_message, "MistralLarge5ExpertCache: failed to allocate staging buffers");
             return false;
         }
-        staging_vram_bytes_ += bank_bytes + static_cast<size_t>(s_slots) * sizeof(aurex::MoeMxfp4SlotDesc);
+        staging_vram_bytes_ += bank_bytes +
+            (static_cast<size_t>(s_slots) + static_cast<size_t>(staging_w2_slots_)) * sizeof(aurex::MoeMxfp4SlotDesc);
         staging_descs_h_[b].resize(static_cast<size_t>(s_slots));
         for (int s = 0; s < s_slots; ++s) {
             staging_descs_h_[b][s] = MakeDesc(staging_dev_[b] + static_cast<size_t>(s) * geom_.slot_bytes);
         }
         ctx.memcpy_h2d(staging_descs_dev_[b], staging_descs_h_[b].data(),
                        staging_descs_h_[b].size() * sizeof(aurex::MoeMxfp4SlotDesc));
+        staging_w2_descs_h_[b].resize(static_cast<size_t>(staging_w2_slots_));
+        for (int s = 0; s < staging_w2_slots_; ++s) {
+            staging_w2_descs_h_[b][s] = MakeW2Desc(staging_dev_[b] + static_cast<size_t>(s) * geom_.w2_slot_bytes);
+        }
+        ctx.memcpy_h2d(staging_w2_descs_dev_[b], staging_w2_descs_h_[b].data(),
+                       staging_w2_descs_h_[b].size() * sizeof(aurex::MoeMxfp4SlotDesc));
     }
 
     const size_t disp_ring_elems = static_cast<size_t>(cfg_.num_moe_layers) * kMaxAsyncPairs;
     pinned_ids_h_ = static_cast<int32_t*>(sycl::malloc_host(kMaxAsyncPairs * sizeof(int32_t), ctx.queue()));
     pinned_z_h_ = static_cast<bf16*>(sycl::malloc_host(4ULL * cfg_.latent_size * sizeof(bf16), ctx.queue()));
+    pinned_hit_h_ = static_cast<bf16*>(
+        sycl::malloc_host(static_cast<size_t>(kMaxAsyncPairs) * cfg_.intermediate_size * sizeof(bf16), ctx.queue()));
     pinned_disp_sel_h_ = static_cast<int*>(sycl::malloc_host(disp_ring_elems * sizeof(int), ctx.queue()));
     pinned_disp_ranks_h_ = static_cast<int*>(sycl::malloc_host(disp_ring_elems * sizeof(int), ctx.queue()));
     pinned_disp_toks_h_ = static_cast<int*>(sycl::malloc_host(disp_ring_elems * sizeof(int), ctx.queue()));
-    if (!pinned_ids_h_ || !pinned_z_h_ || !pinned_disp_sel_h_ || !pinned_disp_ranks_h_ || !pinned_disp_toks_h_) {
+    if (!pinned_ids_h_ || !pinned_z_h_ || !pinned_hit_h_ ||
+        !pinned_disp_sel_h_ || !pinned_disp_ranks_h_ || !pinned_disp_toks_h_) {
         Release();
         set_err(error_message, "MistralLarge5ExpertCache: failed to allocate async pinned buffers");
         return false;
     }
 
     hit_slots_h_.reserve(kMaxAsyncPairs);
+    hit_eids_h_.reserve(kMaxAsyncPairs);
     hit_ranks_h_.reserve(kMaxAsyncPairs);
     hit_toks_h_.reserve(kMaxAsyncPairs);
+    hit_flat_h_.reserve(kMaxAsyncPairs);
     miss_flat_h_.reserve(kMaxAsyncPairs);
     miss_tasks_h_.reserve(kMaxAsyncPairs);
+    async_w2_tasks_h_.reserve(kMaxAsyncPairs);
     cpu_tmp_out_h_.resize(static_cast<size_t>(kMaxAsyncPairs) * cfg_.latent_size);
     direct_tasks_h_.reserve(kMaxAsyncPairs);
+    direct_w2_tasks_h_.reserve(kMaxAsyncPairs);
     direct_tmp_out_h_.resize(static_cast<size_t>(kMaxAsyncPairs) * cfg_.latent_size);
 
-    // 4. Allocate complementary Host RAM arena (2MB large pages preferred to prevent paging/WorkingSet bloat).
-    const int num_host = total_experts_ - num_gpu_slots_;
-    host_expert_ptrs_.assign(static_cast<size_t>(total_experts_), nullptr);
-    constexpr int kHostSlotsPerChunk = 64; // ~204 MiB per chunk (fits <= 256 MiB large-page chunking)
-    int h_left = num_host;
+    // 4. Allocate Host RAM arena (2MB large pages preferred):
+    //    - complementary W1 slots for host-only experts
+    //    - full W2_col slots for ALL experts (never moved during decode swaps)
+    w1_host_ptrs_.assign(static_cast<size_t>(total_experts_), nullptr);
+    w2_host_ptrs_.assign(static_cast<size_t>(total_experts_), nullptr);
     bool try_large = cfg_.use_large_pages;
     bool large_warned = false;
     size_t large_chunks = 0;
     size_t pageable_chunks = 0;
-    std::vector<uint8_t*> free_host_slots;
-    free_host_slots.reserve(static_cast<size_t>(num_host));
-    while (h_left > 0) {
-        const int take = std::min(h_left, kHostSlotsPerChunk);
-        const size_t raw_bytes = static_cast<size_t>(take) * geom_.slot_bytes;
-        uint8_t* hc = nullptr;
-        size_t alloc_bytes = raw_bytes;
-        bool is_large = false;
-        if (try_large) {
-            try {
-                const size_t rounded = memory::LargePageAllocationSize(raw_bytes);
-                hc = static_cast<uint8_t*>(ctx.alloc_large_host(rounded));
-                if (hc) {
-                    alloc_bytes = rounded;
-                    is_large = true;
-                    ++large_chunks;
+    auto alloc_host_slots = [&](int count, size_t slot_sz, int per_chunk, std::vector<uint8_t*>& out_ptrs) -> bool {
+        out_ptrs.clear();
+        out_ptrs.reserve(static_cast<size_t>(count));
+        int h_left = count;
+        while (h_left > 0) {
+            const int take = std::min(h_left, per_chunk);
+            const size_t raw_bytes = static_cast<size_t>(take) * slot_sz;
+            uint8_t* hc = nullptr;
+            size_t alloc_bytes = raw_bytes;
+            bool is_large = false;
+            if (try_large) {
+                try {
+                    const size_t rounded = memory::LargePageAllocationSize(raw_bytes);
+                    hc = static_cast<uint8_t*>(ctx.alloc_large_host(rounded));
+                    if (hc) {
+                        alloc_bytes = rounded;
+                        is_large = true;
+                        ++large_chunks;
+                    }
+                } catch (const std::exception& e) {
+                    if (!large_warned) {
+                        AILA_LOG_WARN("[ML5 ExpertCache] Large-page Host Arena unavailable (%s); falling back to _aligned_malloc", e.what());
+                        large_warned = true;
+                    }
+                    try_large = false;
                 }
-            } catch (const std::exception& e) {
-                if (!large_warned) {
-                    AILA_LOG_WARN("[ML5 ExpertCache] Large-page Host Arena unavailable (%s); falling back to _aligned_malloc", e.what());
-                    large_warned = true;
-                }
-                try_large = false;
             }
-        }
-        if (!hc) {
-            hc = static_cast<uint8_t*>(_aligned_malloc(raw_bytes, 64));
             if (!hc) {
-                Release();
-                set_err(error_message, "MistralLarge5ExpertCache: Host RAM allocation failed");
-                return false;
+                hc = static_cast<uint8_t*>(_aligned_malloc(raw_bytes, 64));
+                if (!hc) return false;
+                alloc_bytes = raw_bytes;
+                is_large = false;
+                ++pageable_chunks;
             }
-            alloc_bytes = raw_bytes;
-            is_large = false;
-            ++pageable_chunks;
+            host_chunks_.push_back(hc);
+            host_chunk_large_.push_back(is_large);
+            host_arena_bytes_ += alloc_bytes;
+            for (int i = 0; i < take; ++i) {
+                out_ptrs.push_back(hc + static_cast<size_t>(i) * slot_sz);
+            }
+            h_left -= take;
         }
-        host_chunks_.push_back(hc);
-        host_chunk_large_.push_back(is_large);
-        host_arena_bytes_ += alloc_bytes;
-        for (int i = 0; i < take; ++i) {
-            free_host_slots.push_back(hc + static_cast<size_t>(i) * geom_.slot_bytes);
-        }
-        h_left -= take;
+        return true;
+    };
+    const int num_host_w1 = total_experts_ - num_gpu_slots_;
+    std::vector<uint8_t*> free_w1_slots, free_w2_slots;
+    if (!alloc_host_slots(num_host_w1, geom_.w1_slot_bytes, 128, free_w1_slots) ||
+        !alloc_host_slots(total_experts_, geom_.w2_slot_bytes, 128, free_w2_slots)) {
+        Release();
+        set_err(error_message, "MistralLarge5ExpertCache: Host RAM allocation failed");
+        return false;
     }
     using_large_pages_ = (large_chunks > 0 && pageable_chunks == 0);
-    if (num_host > 0) {
-        AILA_LOG_INFO("[ML5 ExpertCache] Host Arena allocated: %.2f GiB (%zu large-page chunk(s), %zu pageable chunk(s))",
-                      host_arena_bytes_ / (1024.0 * 1024.0 * 1024.0), large_chunks, pageable_chunks);
-    }
-    size_t h_cursor = 0;
+    AILA_LOG_INFO("[ML5 ExpertCache] Host Arena allocated: %.2f GiB (%zu large-page chunk(s), %zu pageable chunk(s); %d host W1 + %d full W2_col)",
+                  host_arena_bytes_ / (1024.0 * 1024.0 * 1024.0), large_chunks, pageable_chunks,
+                  num_host_w1, total_experts_);
+    size_t w1_cursor = 0;
     for (int idx = 0; idx < total_experts_; ++idx) {
         if (slot_table_[idx] < 0) {
-            host_expert_ptrs_[idx] = free_host_slots[h_cursor++];
+            w1_host_ptrs_[idx] = free_w1_slots[w1_cursor++];
         }
+        w2_host_ptrs_[idx] = free_w2_slots[static_cast<size_t>(idx)];
     }
 
     // 5. Start CPU cold-expert overlap coordinator if requested.
@@ -679,14 +779,16 @@ bool MistralLarge5ExpertCache::LoadFromModelWeights(
                                      (static_cast<size_t>(2) * cfg_.staging_slots * g.slot_bytes) +
                                      est_extra;
         const size_t budget = (avail > reserve_bytes) ? (avail - reserve_bytes) : 0;
-        target_gpu_slots = std::min(total, static_cast<int>(budget / g.slot_bytes));
-        AILA_LOG_INFO("[ML5 ExpertCache] avail=%.1fMB reserve=%dMB staging=%.1fMB slot=%.2fMB -> gpu_slots=%d/%d (%.2fGB GPU, %.2fGB Host)",
+        target_gpu_slots = std::min(total, static_cast<int>(budget / g.w1_slot_bytes));
+        const double host_gb = (static_cast<double>(total - target_gpu_slots) * g.w1_slot_bytes +
+                                static_cast<double>(total) * g.w2_slot_bytes) / (1024.0 * 1024.0 * 1024.0);
+        AILA_LOG_INFO("[ML5 ExpertCache] W1-only GPU: avail=%.1fMB reserve=%dMB staging=%.1fMB w1_slot=%.2fMB -> gpu_slots=%d/%d (%.2fGB GPU, %.2fGB Host)",
                       avail / (1024.0 * 1024.0), cfg_.vram_reserve_mb,
                       (2.0 * cfg_.staging_slots * g.slot_bytes) / (1024.0 * 1024.0),
-                      g.slot_bytes / (1024.0 * 1024.0),
+                      g.w1_slot_bytes / (1024.0 * 1024.0),
                       target_gpu_slots, total,
-                      (target_gpu_slots * g.slot_bytes) / (1024.0 * 1024.0 * 1024.0),
-                      ((total - target_gpu_slots) * g.slot_bytes) / (1024.0 * 1024.0 * 1024.0));
+                      (target_gpu_slots * g.w1_slot_bytes) / (1024.0 * 1024.0 * 1024.0),
+                      host_gb);
     }
 
     if (!AllocatePools(ctx, target_gpu_slots, error_message)) {
@@ -712,25 +814,29 @@ bool MistralLarge5ExpertCache::LoadFromModelWeights(
             prefetch_source_range(lv.w2_s.ptr, lv.w2_s.bytes);
         }
 
-        auto pack_and_validate = [&](uint8_t* dst, int e) {
-            const uint8_t* w1s_src = lv.w1_s.ptr + static_cast<size_t>(e) * geom_.w1_scales_bytes;
-            const uint8_t* w2s_src = lv.w2_s.ptr + static_cast<size_t>(e) * geom_.w2_scales_bytes;
-            if (!ValidateNoE8m0NaN(w1s_src, geom_.w1_scales_bytes) ||
-                !ValidateNoE8m0NaN(w2s_src, geom_.w2_scales_bytes)) {
-                nan_ok.store(false, std::memory_order_relaxed);
-            }
-            std::memcpy(dst + geom_.w1_weight_offset, lv.w1_w.ptr + static_cast<size_t>(e) * geom_.w1_weight_bytes, geom_.w1_weight_bytes);
-            std::memcpy(dst + geom_.w1_scales_offset, w1s_src, geom_.w1_scales_bytes);
-            std::memcpy(dst + geom_.w2_weight_offset, lv.w2_w.ptr + static_cast<size_t>(e) * geom_.w2_weight_bytes, geom_.w2_weight_bytes);
-            std::memcpy(dst + geom_.w2_scales_offset, w2s_src, geom_.w2_scales_bytes);
-        };
-
-        // 1. Fill Host Arena experts in parallel across fill_threads.
+        // 1. Validate E8M0 scales, transpose ALL W2 to col-major Host Arena, and fill host-only W1 slots.
         auto fill_host_range = [&](int begin, int end) {
             for (int e = begin; e < end; ++e) {
+                const uint8_t* w1s_src = lv.w1_s.ptr + static_cast<size_t>(e) * geom_.w1_scales_bytes;
+                const uint8_t* w2s_src = lv.w2_s.ptr + static_cast<size_t>(e) * geom_.w2_scales_bytes;
+                if (!ValidateNoE8m0NaN(w1s_src, geom_.w1_scales_bytes) ||
+                    !ValidateNoE8m0NaN(w2s_src, geom_.w2_scales_bytes)) {
+                    nan_ok.store(false, std::memory_order_relaxed);
+                }
                 const size_t flat = static_cast<size_t>(l) * E + e;
+                uint8_t* w2_dst = w2_host_ptrs_[flat];
+                ops::cpu::transpose_mxfp4_w2_row_to_col(
+                    lv.w2_w.ptr + static_cast<size_t>(e) * geom_.w2_weight_bytes,
+                    w2s_src,
+                    w2_dst,
+                    w2_dst + geom_.w2_local_scales_offset,
+                    cfg_.latent_size, cfg_.intermediate_size);
                 if (slot_table_[flat] < 0) {
-                    pack_and_validate(host_expert_ptrs_[flat], e);
+                    uint8_t* w1_dst = w1_host_ptrs_[flat];
+                    std::memcpy(w1_dst + geom_.w1_weight_offset,
+                                lv.w1_w.ptr + static_cast<size_t>(e) * geom_.w1_weight_bytes,
+                                geom_.w1_weight_bytes);
+                    std::memcpy(w1_dst + geom_.w1_scales_offset, w1s_src, geom_.w1_scales_bytes);
                 }
             }
         };
@@ -748,16 +854,18 @@ bool MistralLarge5ExpertCache::LoadFromModelWeights(
             fill_host_range(0, E);
         }
 
-        // 2. Pack GPU-resident experts through pinned_host_[0] in batches.
+        // 2. Pack GPU-resident W1-only slots through pinned_host_[0] in batches.
+        const int gpu_batch_cap = std::max(1, static_cast<int>(
+            (static_cast<size_t>(cfg_.staging_slots) * geom_.slot_bytes) / geom_.w1_slot_bytes));
         int gpu_staged = 0;
         std::vector<uint8_t*> gpu_dsts;
-        gpu_dsts.reserve(static_cast<size_t>(cfg_.staging_slots));
+        gpu_dsts.reserve(static_cast<size_t>(gpu_batch_cap));
         auto flush_gpu_batch = [&]() {
             if (gpu_staged == 0) return;
             for (int i = 0; i < gpu_staged; ++i) {
                 copy_q_->memcpy(gpu_dsts[i],
-                                pinned_host_[0] + static_cast<size_t>(i) * geom_.slot_bytes,
-                                geom_.slot_bytes);
+                                pinned_host_[0] + static_cast<size_t>(i) * geom_.w1_slot_bytes,
+                                geom_.w1_slot_bytes);
             }
             copy_q_->wait();
             gpu_staged = 0;
@@ -767,10 +875,16 @@ bool MistralLarge5ExpertCache::LoadFromModelWeights(
             const size_t flat = static_cast<size_t>(l) * E + e;
             const int32_t gpu_slot = slot_table_[flat];
             if (gpu_slot >= 0) {
-                pack_and_validate(pinned_host_[0] + static_cast<size_t>(gpu_staged) * geom_.slot_bytes, e);
+                uint8_t* dst = pinned_host_[0] + static_cast<size_t>(gpu_staged) * geom_.w1_slot_bytes;
+                std::memcpy(dst + geom_.w1_weight_offset,
+                            lv.w1_w.ptr + static_cast<size_t>(e) * geom_.w1_weight_bytes,
+                            geom_.w1_weight_bytes);
+                std::memcpy(dst + geom_.w1_scales_offset,
+                            lv.w1_s.ptr + static_cast<size_t>(e) * geom_.w1_scales_bytes,
+                            geom_.w1_scales_bytes);
                 gpu_dsts.push_back(gpu_slot_ptrs_[gpu_slot]);
                 ++gpu_staged;
-                if (gpu_staged == cfg_.staging_slots) flush_gpu_batch();
+                if (gpu_staged == gpu_batch_cap) flush_gpu_batch();
             }
         }
         flush_gpu_batch();
@@ -825,18 +939,21 @@ void MistralLarge5ExpertCache::WriteSyntheticExpert(
         throw std::runtime_error("WriteSyntheticExpert: invalid E8M0 scale 0xFF (NaN)");
     }
     const size_t flat = static_cast<size_t>(moe_idx) * cfg_.num_experts_per_layer + expert_id;
+    // W2 is always stored column-major in the Host Arena.
+    uint8_t* w2_dst = w2_host_ptrs_[flat];
+    ops::cpu::transpose_mxfp4_w2_row_to_col(
+        reinterpret_cast<const uint8_t*>(w2_w), w2_s,
+        w2_dst, w2_dst + geom_.w2_local_scales_offset,
+        cfg_.latent_size, cfg_.intermediate_size);
     const int32_t gpu_slot = slot_table_[flat];
-    auto pack = [&](uint8_t* dst) {
-        std::memcpy(dst + geom_.w1_weight_offset, w1_w, geom_.w1_weight_bytes);
-        std::memcpy(dst + geom_.w1_scales_offset, w1_s, geom_.w1_scales_bytes);
-        std::memcpy(dst + geom_.w2_weight_offset, w2_w, geom_.w2_weight_bytes);
-        std::memcpy(dst + geom_.w2_scales_offset, w2_s, geom_.w2_scales_bytes);
-    };
     if (gpu_slot >= 0) {
-        pack(pinned_host_[0]);
-        copy_q_->memcpy(gpu_slot_ptrs_[gpu_slot], pinned_host_[0], geom_.slot_bytes).wait();
+        std::memcpy(pinned_host_[0] + geom_.w1_weight_offset, w1_w, geom_.w1_weight_bytes);
+        std::memcpy(pinned_host_[0] + geom_.w1_scales_offset, w1_s, geom_.w1_scales_bytes);
+        copy_q_->memcpy(gpu_slot_ptrs_[gpu_slot], pinned_host_[0], geom_.w1_slot_bytes).wait();
     } else {
-        pack(host_expert_ptrs_[flat]);
+        uint8_t* w1_dst = w1_host_ptrs_[flat];
+        std::memcpy(w1_dst + geom_.w1_weight_offset, w1_w, geom_.w1_weight_bytes);
+        std::memcpy(w1_dst + geom_.w1_scales_offset, w1_s, geom_.w1_scales_bytes);
     }
 }
 
@@ -967,25 +1084,29 @@ void MistralLarge5ExpertCache::BeginSwapsAsync(int max_per_layer, int max_total,
 
     for (size_t i = 0; i < count; ++i) {
         const auto& p = pending_swaps_[i];
+        const uint8_t* cand_w1 = HostW1Ptr(p.moe_idx, p.candidate_expert);
+        if (!cand_w1) {
+            throw std::logic_error("MistralLarge5ExpertCache::BeginSwapsAsync: candidate W1 missing from host arena");
+        }
+        std::memcpy(pinned_host_[0] + i * geom_.w1_slot_bytes, cand_w1, geom_.w1_slot_bytes);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto& p = pending_swaps_[i];
         uint8_t* gpu_slot = gpu_slot_ptrs_[static_cast<size_t>(p.victim_slot)];
-        uint8_t* stage_dev = staging_dev_[0] + i * geom_.slot_bytes;
-        uint8_t* cand_host = HostExpertPtr(p.moe_idx, p.candidate_expert);
-        uint8_t* stage_h_in = pinned_host_[0] + i * geom_.slot_bytes;
-        uint8_t* stage_h_out = pinned_host_[1] + i * geom_.slot_bytes;
-        if (!cand_host) {
-            throw std::logic_error("MistralLarge5ExpertCache::BeginSwapsAsync: candidate missing from host arena");
-        }
-        // 1. Preserve GPU victim payload in staging_dev_[0]
+        uint8_t* stage_dev = staging_dev_[0] + i * geom_.w1_slot_bytes;
+        uint8_t* stage_h_in = pinned_host_[0] + i * geom_.w1_slot_bytes;
+        uint8_t* stage_h_out = pinned_host_[1] + i * geom_.w1_slot_bytes;
+        // 1. Preserve GPU victim W1 payload in staging_dev_[0] (zero W2 movement/transpose!)
         if (i == 0 && compute_dep != nullptr) {
-            copy_q_->memcpy(stage_dev, gpu_slot, geom_.slot_bytes, *compute_dep);
+            copy_q_->memcpy(stage_dev, gpu_slot, geom_.w1_slot_bytes, *compute_dep);
         } else {
-            copy_q_->memcpy(stage_dev, gpu_slot, geom_.slot_bytes);
+            copy_q_->memcpy(stage_dev, gpu_slot, geom_.w1_slot_bytes);
         }
-        // 2. Stage incoming candidate into pinned_host_[0] and upload to GPU slot (after D2D completes on in-order copy_q_)
-        std::memcpy(stage_h_in, cand_host, geom_.slot_bytes);
-        copy_q_->memcpy(gpu_slot, stage_h_in, geom_.slot_bytes);
-        // 3. Download preserved victim payload into pinned_host_[1]
-        swap_d2h_ev_ = copy_q_->memcpy(stage_h_out, stage_dev, geom_.slot_bytes);
+        // 2. Upload candidate W1 from pinned_host_[0] to GPU slot
+        copy_q_->memcpy(gpu_slot, stage_h_in, geom_.w1_slot_bytes);
+        // 3. Download preserved victim W1 payload into pinned_host_[1]
+        swap_d2h_ev_ = copy_q_->memcpy(stage_h_out, stage_dev, geom_.w1_slot_bytes);
     }
     swap_in_flight_ = true;
 }
@@ -994,11 +1115,12 @@ void MistralLarge5ExpertCache::CompletePendingSwaps() {
     if (!swap_in_flight_) return;
     swap_d2h_ev_.wait();
     const int E = cfg_.num_experts_per_layer;
-    for (size_t i = 0; i < pending_swaps_.size(); ++i) {
+    const size_t n_sw = pending_swaps_.size();
+    for (size_t i = 0; i < n_sw; ++i) {
         const auto& p = pending_swaps_[i];
-        uint8_t* cand_host = HostExpertPtr(p.moe_idx, p.candidate_expert);
-        std::memcpy(cand_host, pinned_host_[1] + i * geom_.slot_bytes, geom_.slot_bytes);
-        ExchangeHostOwner(p.moe_idx, p.candidate_expert, p.victim_expert);
+        uint8_t* cand_host = HostW1Ptr(p.moe_idx, p.candidate_expert);
+        std::memcpy(cand_host, pinned_host_[1] + i * geom_.w1_slot_bytes, geom_.w1_slot_bytes);
+        ExchangeHostW1Owner(p.moe_idx, p.candidate_expert, p.victim_expert);
         const size_t base = static_cast<size_t>(p.moe_idx) * E;
         slot_table_[base + static_cast<size_t>(p.victim_expert)] = -1;
         slot_table_[base + static_cast<size_t>(p.candidate_expert)] = p.victim_slot;
@@ -1037,13 +1159,15 @@ uint64_t MistralLarge5ExpertCache::RunCpuColdExpertsDirect(
         const int e = miss_eids[i];
         const int rk = miss_ranks[i];
         if (e < 0 || e >= E || rk < 0 || rk >= top_k || rk >= 64) continue;
-        const uint8_t* base = host_expert_ptrs_[layer_off + static_cast<size_t>(e)];
-        if (!base) continue;
+        const uint8_t* w1_base = w1_host_ptrs_[layer_off + static_cast<size_t>(e)];
+        const uint8_t* w2_base = w2_host_ptrs_[layer_off + static_cast<size_t>(e)];
+        if (!w1_base || !w2_base) continue;
         ops::cpu::Mxfp4CpuTask task{};
-        task.slot.w1_weight = reinterpret_cast<const uint32_t*>(base + geom_.w1_weight_offset);
-        task.slot.w1_scales = base + geom_.w1_scales_offset;
-        task.slot.w2_weight = reinterpret_cast<const uint32_t*>(base + geom_.w2_weight_offset);
-        task.slot.w2_scales = base + geom_.w2_scales_offset;
+        task.slot.w1_weight = reinterpret_cast<const uint32_t*>(w1_base + geom_.w1_weight_offset);
+        task.slot.w1_scales = w1_base + geom_.w1_scales_offset;
+        task.slot.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+        task.slot.w2_scales = w2_base + geom_.w2_local_scales_offset;
+        task.slot.w2_col_major = true;
         task.token = 0;
         direct_tasks_h_.push_back(task);
         mask |= (1ULL << rk);
@@ -1066,11 +1190,52 @@ uint64_t MistralLarge5ExpertCache::RunCpuColdExpertsDirect(
         const int e = miss_eids[i];
         const int rk = miss_ranks[i];
         if (e < 0 || e >= E || rk < 0 || rk >= top_k || rk >= 64) continue;
-        if (!host_expert_ptrs_[layer_off + static_cast<size_t>(e)]) continue;
+        if (!w1_host_ptrs_[layer_off + static_cast<size_t>(e)] ||
+            !w2_host_ptrs_[layer_off + static_cast<size_t>(e)]) continue;
         std::memcpy(out_rank_host + static_cast<size_t>(rk) * L,
                     direct_tmp_out_h_.data() + static_cast<size_t>(out_idx++) * L,
                     static_cast<size_t>(L) * sizeof(float));
     }
+    return mask;
+}
+
+uint64_t MistralLarge5ExpertCache::RunCpuW2ColDirect(
+    int moe_idx,
+    const bf16* h_rank_host,
+    const int32_t* hit_eids,
+    const int32_t* hit_ranks,
+    int hit_count,
+    int top_k,
+    float* out_rank_host) {
+    if (hit_count <= 0 || !h_rank_host || !hit_eids || !hit_ranks || !out_rank_host) {
+        return 0ULL;
+    }
+    const int E = cfg_.num_experts_per_layer;
+    const int L = cfg_.latent_size;
+    const int Eh = cfg_.intermediate_size;
+    const size_t layer_off = static_cast<size_t>(moe_idx) * static_cast<size_t>(E);
+
+    direct_w2_tasks_h_.clear();
+    uint64_t mask = 0ULL;
+    for (int i = 0; i < hit_count; ++i) {
+        const int e = hit_eids[i];
+        const int rk = hit_ranks[i];
+        if (e < 0 || e >= E || rk < 0 || rk >= top_k || rk >= 64) continue;
+        const uint8_t* w2_base = w2_host_ptrs_[layer_off + static_cast<size_t>(e)];
+        if (!w2_base) continue;
+        ops::cpu::Mxfp4CpuW2OnlyTask task{};
+        task.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+        task.w2_scales = w2_base + geom_.w2_local_scales_offset;
+        task.h_bf16 = h_rank_host + static_cast<size_t>(rk) * Eh;
+        task.out_ptr = out_rank_host + static_cast<size_t>(rk) * L;
+        direct_w2_tasks_h_.push_back(task);
+        mask |= (1ULL << rk);
+    }
+    const int valid_n = static_cast<int>(direct_w2_tasks_h_.size());
+    if (valid_n <= 0) return 0ULL;
+
+    ops::cpu::mxfp4_cpu_w2_col_batch_forward(
+        direct_w2_tasks_h_.data(), valid_n, nullptr, L, Eh, cpu_pool_.get());
     return mask;
 }
 
@@ -1125,42 +1290,76 @@ void MistralLarge5ExpertCache::SubmitDecodeGpuHits(
     Context& ctx,
     int moe_idx,
     const bf16* latent_in_bf16,
-    float* rank_acc_f32) {
+    float* /*rank_acc_f32*/) {
     {
         std::unique_lock<std::mutex> lock(coord_mutex_);
         coord_cv_.wait(lock, [&]() { return route_parsed_; });
     }
     const int n = static_cast<int>(hit_slots_h_.size());
-    if (n <= 0) return;
+    if (n <= 0) {
+        hit_w1_pending_ = false;
+        return;
+    }
 
     const size_t ring_off = static_cast<size_t>(moe_idx) * kMaxAsyncPairs;
     int* h_sel = pinned_disp_sel_h_ + ring_off;
-    int* h_ranks = pinned_disp_ranks_h_ + ring_off;
     int* h_toks = pinned_disp_toks_h_ + ring_off;
     std::memcpy(h_sel, hit_slots_h_.data(), static_cast<size_t>(n) * sizeof(int));
-    std::memcpy(h_ranks, hit_ranks_h_.data(), static_cast<size_t>(n) * sizeof(int));
     std::memcpy(h_toks, hit_toks_h_.data(), static_cast<size_t>(n) * sizeof(int));
 
     ctx.queue().memcpy(disp_sel_dev_, h_sel, static_cast<size_t>(n) * sizeof(int));
-    ctx.queue().memcpy(disp_ranks_dev_, h_ranks, static_cast<size_t>(n) * sizeof(int));
     ctx.queue().memcpy(disp_toks_dev_, h_toks, static_cast<size_t>(n) * sizeof(int));
     aurex::moe_mxfp4_w1_clamped_relu2_bf16(
         ctx.aurex(), resident_descs_dev_, disp_sel_dev_, disp_toks_dev_,
         latent_in_bf16, disp_h_dev_, n, cfg_.latent_size, cfg_.intermediate_size, cfg_.clamp_scale);
-    aurex::moe_mxfp4_w2_to_rank_f32(
-        ctx.aurex(), resident_descs_dev_, disp_sel_dev_, disp_ranks_dev_, disp_toks_dev_,
-        disp_h_dev_, rank_acc_f32, n, cfg_.top_k, cfg_.intermediate_size, cfg_.latent_size);
+    hit_w1_ev_ = ctx.queue().memcpy(
+        pinned_hit_h_, disp_h_dev_, static_cast<size_t>(n) * cfg_.intermediate_size * sizeof(bf16));
+    hit_w1_pending_ = true;
 }
 
 uint64_t MistralLarge5ExpertCache::JoinDecodeCpuCold(const float** out_cpu_host_ptr) {
     uint64_t mask = 0ULL;
     int bank = active_out_bank_;
+    int moe_idx = job_moe_idx_;
     if (job_in_flight_) {
         std::unique_lock<std::mutex> lock(coord_mutex_);
         coord_cv_.wait(lock, [&]() { return job_done_; });
         mask = cpu_rank_mask_;
         bank = job_bank_;
+        moe_idx = job_moe_idx_;
         job_in_flight_ = false;
+    }
+    if (hit_w1_pending_) {
+        hit_w1_ev_.wait();
+        hit_w1_pending_ = false;
+        if (cpu_out_reader_pending_[bank]) {
+            try { cpu_out_reader_ev_[bank].wait(); } catch (...) {}
+            cpu_out_reader_pending_[bank] = false;
+        }
+        const int n = static_cast<int>(hit_eids_h_.size());
+        const int L = cfg_.latent_size;
+        const int Eh = cfg_.intermediate_size;
+        const size_t layer_off = static_cast<size_t>(moe_idx) * cfg_.num_experts_per_layer;
+        float* dst_bank = pinned_cpu_out_h_[bank];
+        async_w2_tasks_h_.clear();
+        for (int i = 0; i < n; ++i) {
+            const int e = hit_eids_h_[static_cast<size_t>(i)];
+            const int flat = hit_flat_h_[static_cast<size_t>(i)];
+            const uint8_t* w2_base = w2_host_ptrs_[layer_off + static_cast<size_t>(e)];
+            if (!w2_base || flat < 0 || flat >= kMaxAsyncPairs) continue;
+            ops::cpu::Mxfp4CpuW2OnlyTask task{};
+            task.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+            task.w2_scales = w2_base + geom_.w2_local_scales_offset;
+            task.h_bf16 = pinned_hit_h_ + static_cast<size_t>(i) * Eh;
+            task.out_ptr = dst_bank + static_cast<size_t>(flat) * L;
+            async_w2_tasks_h_.push_back(task);
+            if (flat < 64) mask |= (1ULL << flat);
+        }
+        if (!async_w2_tasks_h_.empty()) {
+            ops::cpu::mxfp4_cpu_w2_col_batch_forward(
+                async_w2_tasks_h_.data(), static_cast<int>(async_w2_tasks_h_.size()),
+                nullptr, L, Eh, cpu_pool_.get());
+        }
     }
     if (out_cpu_host_ptr) {
         *out_cpu_host_ptr = (mask != 0ULL) ? pinned_cpu_out_h_[bank] : nullptr;
@@ -1207,7 +1406,7 @@ void MistralLarge5ExpertCache::ForwardLayer(
     if (tokens <= 4) {
         WaitPrefillBankCompute(0);
         WaitPrefillBankCompute(1);
-        sync_hit_slots_.clear(); sync_hit_ranks_.clear(); sync_hit_toks_.clear();
+        sync_hit_slots_.clear(); sync_hit_eids_.clear(); sync_hit_ranks_.clear(); sync_hit_toks_.clear();
         sync_miss_eids_.clear(); sync_miss_ranks_.clear(); sync_miss_toks_.clear();
         const size_t layer_off = static_cast<size_t>(moe_idx) * E;
         for (int t = 0; t < tokens; ++t) {
@@ -1217,6 +1416,7 @@ void MistralLarge5ExpertCache::ForwardLayer(
                 const int32_t slot = slot_table_[layer_off + static_cast<size_t>(e)];
                 if (slot >= 0) {
                     sync_hit_slots_.push_back(slot);
+                    sync_hit_eids_.push_back(e);
                     sync_hit_ranks_.push_back(r);
                     sync_hit_toks_.push_back(t);
                     ++stats_.cache_hits;
@@ -1230,21 +1430,41 @@ void MistralLarge5ExpertCache::ForwardLayer(
         }
         EnsureDispatchScratch(ctx, std::max(total_pairs, 1));
 
-        // 1. Resident hits (zero PCIe DMA)
+        // 1. Resident W1 hits on GPU -> D2H h -> sparse W2_col on CPU -> H2D rank_acc_f32
         if (!sync_hit_slots_.empty()) {
             const int n = static_cast<int>(sync_hit_slots_.size());
             ctx.memcpy_h2d(disp_sel_dev_, sync_hit_slots_.data(), static_cast<size_t>(n) * sizeof(int));
-            ctx.memcpy_h2d(disp_ranks_dev_, sync_hit_ranks_.data(), static_cast<size_t>(n) * sizeof(int));
             ctx.memcpy_h2d(disp_toks_dev_, sync_hit_toks_.data(), static_cast<size_t>(n) * sizeof(int));
             aurex::moe_mxfp4_w1_clamped_relu2_bf16(
                 ctx.aurex(), resident_descs_dev_, disp_sel_dev_, disp_toks_dev_,
                 latent_in_bf16, disp_h_dev_, n, L, Eh, cfg_.clamp_scale);
-            aurex::moe_mxfp4_w2_to_rank_f32(
-                ctx.aurex(), resident_descs_dev_, disp_sel_dev_, disp_ranks_dev_, disp_toks_dev_,
-                disp_h_dev_, rank_acc_f32, n, K, Eh, L);
+            const size_t h_elems = static_cast<size_t>(n) * Eh;
+            prefill_hit_h_h_.resize(h_elems);
+            ctx.memcpy_d2h(prefill_hit_h_h_.data(), disp_h_dev_, h_elems * sizeof(bf16));
+
+            direct_w2_tasks_h_.clear();
+            direct_tmp_out_h_.resize(static_cast<size_t>(n) * L);
+            for (int i = 0; i < n; ++i) {
+                const uint8_t* w2_base = w2_host_ptrs_[layer_off + static_cast<size_t>(sync_hit_eids_[static_cast<size_t>(i)])];
+                ops::cpu::Mxfp4CpuW2OnlyTask task{};
+                task.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+                task.w2_scales = w2_base + geom_.w2_local_scales_offset;
+                task.h_bf16 = prefill_hit_h_h_.data() + static_cast<size_t>(i) * Eh;
+                task.out_ptr = direct_tmp_out_h_.data() + static_cast<size_t>(i) * L;
+                direct_w2_tasks_h_.push_back(task);
+            }
+            ops::cpu::mxfp4_cpu_w2_col_batch_forward(
+                direct_w2_tasks_h_.data(), n, nullptr, L, Eh, cpu_pool_.get());
+            for (int i = 0; i < n; ++i) {
+                const size_t dst_off = (static_cast<size_t>(sync_hit_toks_[static_cast<size_t>(i)]) * K +
+                                        sync_hit_ranks_[static_cast<size_t>(i)]) * L;
+                ctx.memcpy_h2d(rank_acc_f32 + dst_off,
+                               direct_tmp_out_h_.data() + static_cast<size_t>(i) * L,
+                               static_cast<size_t>(L) * sizeof(float));
+            }
         }
 
-        // 2. Cold misses via double-buffered H2D staging
+        // 2. Cold misses via double-buffered H2D staging (full row-major W1+W2)
         if (!sync_miss_eids_.empty()) {
             std::vector<int> unique_eids;
             std::unordered_map<int, int> eid_to_local;
@@ -1263,8 +1483,9 @@ void MistralLarge5ExpertCache::ForwardLayer(
                 for (int i = 0; i < cnt; ++i) {
                     const int e = unique_eids[start + i];
                     local_slot[e] = i;
-                    std::memcpy(pinned_host_[bank] + static_cast<size_t>(i) * geom_.slot_bytes,
-                                HostExpertPtr(moe_idx, e), geom_.slot_bytes);
+                    PackHostExpertToRowMajor(
+                        pinned_host_[bank] + static_cast<size_t>(i) * geom_.slot_bytes,
+                        HostW1Ptr(moe_idx, e), HostW2Ptr(moe_idx, e));
                 }
                 const size_t xfer_bytes = static_cast<size_t>(cnt) * geom_.slot_bytes;
                 stats_.cold_bytes_h2d += xfer_bytes;
@@ -1346,15 +1567,78 @@ void MistralLarge5ExpertCache::ForwardLayer(
         ops::mxfp4_scatter_rank_f32(ctx, grp_o_dev_, grp_tok_dev_, grp_rank_dev_, rank_acc_f32, rows, K, L);
     };
 
-    // 2. Cold experts: optionally split tiny cold buckets (<= prefill_cpu_max_rows)
-    //    to AVX2 CPU in parallel with GPU resident + large-bucket double-buffered XMX GEMM.
+    // Split W1-hit buckets into small (GPU W1 -> D2H -> CPU sparse W2_col)
+    // and large (GPU W1 -> double-buffered W2-only H2D staging -> GPU XMX W2).
+    // W2_col reads only ~0.17 MB/row (10x cheaper than cold W1+W2_col), so use a higher threshold
+    // to avoid single-threaded W2 transpose & H2D staging during pp128.
+    const int cpu_max_rows = cpu_overlap_active_ ? std::max(0, cfg_.prefill_cpu_max_rows) : 0;
+    const int hit_w2_cpu_max_rows = (cpu_max_rows > 0) ? std::max(cpu_max_rows * 4, 24) : 0;
+    std::vector<int> small_hit_locals;
+    std::vector<int> large_hit_locals;
+    for (int i = 0; i < span; ++i) {
+        const auto& b = hit_buckets[static_cast<size_t>(i)];
+        if (b.empty()) continue;
+        if (hit_w2_cpu_max_rows > 0 && b.size() <= static_cast<size_t>(hit_w2_cpu_max_rows)) {
+            small_hit_locals.push_back(i);
+        } else {
+            large_hit_locals.push_back(i);
+        }
+    }
+
+    // 1a. Compute small W1-hit buckets on GPU and D2H h for async CPU sparse W2_col.
+    prefill_cpu_w2_tasks_.clear();
+    prefill_cpu_w2_toks_.clear();
+    prefill_cpu_w2_ranks_.clear();
+    prefill_cpu_w2_out_h_.clear();
+    if (!small_hit_locals.empty()) {
+        std::vector<int32_t> s_off(static_cast<size_t>(span + 1), 0);
+        std::vector<int32_t> s_toks, s_ranks;
+        std::vector<int> s_eids;
+        for (int i = 0; i < span; ++i) {
+            s_off[static_cast<size_t>(i)] = static_cast<int32_t>(s_toks.size());
+            const auto& b = hit_buckets[static_cast<size_t>(i)];
+            if (!b.empty() && b.size() <= static_cast<size_t>(hit_w2_cpu_max_rows)) {
+                const int eid = slot_to_expert_[static_cast<size_t>(slot_begin + i)].expert_id;
+                for (const auto& [tok, rk] : b) {
+                    s_toks.push_back(tok);
+                    s_ranks.push_back(rk);
+                    s_eids.push_back(eid);
+                }
+            }
+        }
+        s_off[static_cast<size_t>(span)] = static_cast<int32_t>(s_toks.size());
+        const int s_rows = static_cast<int>(s_toks.size());
+        ctx.memcpy_h2d(grp_off_dev_, s_off.data(), s_off.size() * sizeof(int32_t));
+        ctx.memcpy_h2d(grp_tok_dev_, s_toks.data(), s_toks.size() * sizeof(int32_t));
+        ops::mxfp4_gather_rows_bf16(ctx, latent_in_bf16, grp_tok_dev_, grp_a_dev_, s_rows, L);
+        aurex::grouped_mxfp4_w1_clamped_relu2_bf16(
+            ctx.aurex(), grp_a_dev_, resident_descs_dev_ + slot_begin, grp_off_dev_, grp_h_dev_,
+            span, s_rows, Eh, L, cfg_.clamp_scale, nullptr);
+        prefill_hit_h_h_.resize(static_cast<size_t>(s_rows) * Eh);
+        ctx.memcpy_d2h(prefill_hit_h_h_.data(), grp_h_dev_, prefill_hit_h_h_.size() * sizeof(bf16));
+
+        prefill_cpu_w2_out_h_.resize(static_cast<size_t>(s_rows) * L);
+        prefill_cpu_w2_toks_ = std::move(s_toks);
+        prefill_cpu_w2_ranks_ = std::move(s_ranks);
+        prefill_cpu_w2_tasks_.reserve(static_cast<size_t>(s_rows));
+        for (int r = 0; r < s_rows; ++r) {
+            const uint8_t* w2_base = HostW2Ptr(moe_idx, s_eids[static_cast<size_t>(r)]);
+            ops::cpu::Mxfp4CpuW2OnlyTask task{};
+            task.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+            task.w2_scales = w2_base + geom_.w2_local_scales_offset;
+            task.h_bf16 = prefill_hit_h_h_.data() + static_cast<size_t>(r) * Eh;
+            task.out_ptr = prefill_cpu_w2_out_h_.data() + static_cast<size_t>(r) * L;
+            prefill_cpu_w2_tasks_.push_back(task);
+        }
+    }
+
+    // 2. Cold experts: split tiny cold buckets (<= prefill_cpu_max_rows) to AVX2 CPU.
     std::vector<int> cold_eids;
     std::vector<int> small_cpu_eids;
-    const int cpu_max_rows = cpu_overlap_active_ ? std::max(0, cfg_.prefill_cpu_max_rows) : 0;
     if (!miss_buckets.empty()) {
         cold_eids.reserve(miss_buckets.size());
         for (const auto& [e, b] : miss_buckets) {
-            if (cpu_max_rows > 0 && b.size() <= static_cast<size_t>(cpu_max_rows) && HostExpertPtr(moe_idx, e)) {
+            if (cpu_max_rows > 0 && b.size() <= static_cast<size_t>(cpu_max_rows) && HostW1Ptr(moe_idx, e)) {
                 small_cpu_eids.push_back(e);
             } else {
                 cold_eids.push_back(e);
@@ -1366,21 +1650,23 @@ void MistralLarge5ExpertCache::ForwardLayer(
 
     std::thread cpu_th;
     std::exception_ptr cpu_err;
+    prefill_cpu_tasks_.clear();
+    prefill_cpu_toks_.clear();
+    prefill_cpu_ranks_.clear();
     if (!small_cpu_eids.empty()) {
         prefill_lat_h_.resize(static_cast<size_t>(tokens) * L);
         ctx.memcpy_d2h(prefill_lat_h_.data(), latent_in_bf16, prefill_lat_h_.size() * sizeof(bf16));
 
-        prefill_cpu_tasks_.clear();
-        prefill_cpu_toks_.clear();
-        prefill_cpu_ranks_.clear();
         for (int e : small_cpu_eids) {
-            const uint8_t* base = HostExpertPtr(moe_idx, e);
+            const uint8_t* w1_base = HostW1Ptr(moe_idx, e);
+            const uint8_t* w2_base = HostW2Ptr(moe_idx, e);
             for (const auto& [tok, rk] : miss_buckets[e]) {
                 ops::cpu::Mxfp4CpuTask task{};
-                task.slot.w1_weight = reinterpret_cast<const uint32_t*>(base + geom_.w1_weight_offset);
-                task.slot.w1_scales = base + geom_.w1_scales_offset;
-                task.slot.w2_weight = reinterpret_cast<const uint32_t*>(base + geom_.w2_weight_offset);
-                task.slot.w2_scales = base + geom_.w2_scales_offset;
+                task.slot.w1_weight = reinterpret_cast<const uint32_t*>(w1_base + geom_.w1_weight_offset);
+                task.slot.w1_scales = w1_base + geom_.w1_scales_offset;
+                task.slot.w2_weight = reinterpret_cast<const uint32_t*>(w2_base);
+                task.slot.w2_scales = w2_base + geom_.w2_local_scales_offset;
+                task.slot.w2_col_major = true;
                 task.token = tok;
                 prefill_cpu_tasks_.push_back(task);
                 prefill_cpu_toks_.push_back(tok);
@@ -1390,19 +1676,30 @@ void MistralLarge5ExpertCache::ForwardLayer(
         const int cpu_rows = static_cast<int>(prefill_cpu_tasks_.size());
         prefill_cpu_out_h_.resize(static_cast<size_t>(cpu_rows) * L);
         stats_.cpu_cold_experts += static_cast<uint64_t>(cpu_rows);
+    }
 
-        cpu_th = std::thread([this, cpu_rows, tokens, L, Eh, &cpu_err]() {
+    const int cpu_cold_rows = static_cast<int>(prefill_cpu_tasks_.size());
+    const int cpu_w2_rows = static_cast<int>(prefill_cpu_w2_tasks_.size());
+    if (cpu_cold_rows > 0 || cpu_w2_rows > 0) {
+        cpu_th = std::thread([this, cpu_cold_rows, cpu_w2_rows, tokens, L, Eh, &cpu_err]() {
             try {
                 if (ops::cpu::TilePoolPinningEnabled()) {
                     ops::cpu::PinCurrentThreadToCore(ops::cpu::CpuWorkerCore());
                 }
-                ops::cpu::mxfp4_cpu_expert_batch_forward(
-                    prefill_cpu_tasks_.data(), cpu_rows,
-                    prefill_lat_h_.data(), tokens,
-                    prefill_cpu_out_h_.data(),
-                    L, Eh, cfg_.clamp_scale,
-                    cpu_pool_.get(),
-                    cfg_.cpu_exact_f32);
+                if (cpu_cold_rows > 0) {
+                    ops::cpu::mxfp4_cpu_expert_batch_forward(
+                        prefill_cpu_tasks_.data(), cpu_cold_rows,
+                        prefill_lat_h_.data(), tokens,
+                        prefill_cpu_out_h_.data(),
+                        L, Eh, cfg_.clamp_scale,
+                        cpu_pool_.get(),
+                        cfg_.cpu_exact_f32);
+                }
+                if (cpu_w2_rows > 0) {
+                    ops::cpu::mxfp4_cpu_w2_col_batch_forward(
+                        prefill_cpu_w2_tasks_.data(), cpu_w2_rows,
+                        nullptr, L, Eh, cpu_pool_.get());
+                }
             } catch (...) {
                 cpu_err = std::current_exception();
             }
@@ -1414,23 +1711,111 @@ void MistralLarge5ExpertCache::ForwardLayer(
         ~ThreadJoinGuard() { if (t.joinable()) t.join(); }
     } join_guard{cpu_th};
 
-    // 1. Resident experts (GPU-only, zero H2D)
-    if (span > 0) {
-        std::vector<int32_t> offsets(static_cast<size_t>(span + 1), 0);
-        std::vector<int32_t> row_toks, row_ranks;
+    // 1b. Large W1-hit buckets: compute W1 on GPU once, then stream W2-only via double-buffered staging (50% PCIe).
+    if (!large_hit_locals.empty()) {
+        std::vector<int32_t> lh_off(static_cast<size_t>(span + 1), 0);
+        std::vector<int32_t> lh_toks, lh_ranks;
+        struct LhEntry { int eid; int32_t row_start; int32_t row_cnt; };
+        std::vector<LhEntry> lh_entries;
+        lh_entries.reserve(large_hit_locals.size());
+        std::vector<uint8_t> is_lh(static_cast<size_t>(span), 0);
+        for (int loc : large_hit_locals) is_lh[static_cast<size_t>(loc)] = 1;
         for (int i = 0; i < span; ++i) {
-            const auto& b = hit_buckets[static_cast<size_t>(i)];
-            offsets[static_cast<size_t>(i)] = static_cast<int32_t>(row_toks.size());
-            for (const auto& [tok, rk] : b) {
-                row_toks.push_back(tok);
-                row_ranks.push_back(rk);
+            lh_off[static_cast<size_t>(i)] = static_cast<int32_t>(lh_toks.size());
+            if (is_lh[static_cast<size_t>(i)]) {
+                const auto& b = hit_buckets[static_cast<size_t>(i)];
+                const int32_t start = static_cast<int32_t>(lh_toks.size());
+                for (const auto& [tok, rk] : b) {
+                    lh_toks.push_back(tok);
+                    lh_ranks.push_back(rk);
+                }
+                lh_entries.push_back(LhEntry{
+                    slot_to_expert_[static_cast<size_t>(slot_begin + i)].expert_id,
+                    start,
+                    static_cast<int32_t>(b.size())
+                });
             }
         }
-        offsets[static_cast<size_t>(span)] = static_cast<int32_t>(row_toks.size());
-        run_grouped_gpu(resident_descs_dev_ + slot_begin, offsets, row_toks, row_ranks, span, nullptr);
+        lh_off[static_cast<size_t>(span)] = static_cast<int32_t>(lh_toks.size());
+        const int lh_total_rows = static_cast<int>(lh_toks.size());
+        ctx.memcpy_h2d(grp_off_dev_, lh_off.data(), lh_off.size() * sizeof(int32_t));
+        ctx.memcpy_h2d(grp_tok_dev_, lh_toks.data(), lh_toks.size() * sizeof(int32_t));
+        ops::mxfp4_gather_rows_bf16(ctx, latent_in_bf16, grp_tok_dev_, grp_a_dev_, lh_total_rows, L);
+        aurex::grouped_mxfp4_w1_clamped_relu2_bf16(
+            ctx.aurex(), grp_a_dev_, resident_descs_dev_ + slot_begin, grp_off_dev_, grp_h_dev_,
+            span, lh_total_rows, Eh, L, cfg_.clamp_scale, nullptr);
+
+        const size_t n_w2_batches = (lh_entries.size() + static_cast<size_t>(staging_w2_slots_) - 1) /
+                                    static_cast<size_t>(staging_w2_slots_);
+        struct W2BatchPlan {
+            int cnt = 0;
+            int row_start = 0;
+            int batch_rows = 0;
+            std::vector<int32_t> offsets;
+            std::vector<int32_t> row_toks;
+            std::vector<int32_t> row_ranks;
+            sycl::event dma_ev{};
+        };
+        auto stage_w2_batch = [&](size_t b_idx, W2BatchPlan& bp) {
+            const int bank = static_cast<int>(b_idx & 1u);
+            const size_t start = b_idx * static_cast<size_t>(staging_w2_slots_);
+            bp.cnt = static_cast<int>(std::min(static_cast<size_t>(staging_w2_slots_), lh_entries.size() - start));
+            bp.row_start = lh_entries[start].row_start;
+            bp.offsets.assign(static_cast<size_t>(bp.cnt + 1), 0);
+            bp.row_toks.clear();
+            bp.row_ranks.clear();
+            WaitPrefillBankCompute(bank);
+            auto pack_w2 = [&](int i) {
+                const int e = lh_entries[start + static_cast<size_t>(i)].eid;
+                PackHostW2ToRowMajor(
+                    pinned_host_[bank] + static_cast<size_t>(i) * geom_.w2_slot_bytes,
+                    HostW2Ptr(moe_idx, e));
+            };
+            if (!cpu_th.joinable() && cpu_pool_ && bp.cnt >= 2) {
+                cpu_pool_->ParallelFor(bp.cnt, [&](int first, int last) {
+                    for (int i = first; i < last; ++i) pack_w2(i);
+                });
+            } else {
+                for (int i = 0; i < bp.cnt; ++i) pack_w2(i);
+            }
+            for (int i = 0; i < bp.cnt; ++i) {
+                const auto& ent = lh_entries[start + static_cast<size_t>(i)];
+                bp.offsets[static_cast<size_t>(i)] = static_cast<int32_t>(bp.row_toks.size());
+                for (int r = 0; r < ent.row_cnt; ++r) {
+                    bp.row_toks.push_back(lh_toks[static_cast<size_t>(ent.row_start + r)]);
+                    bp.row_ranks.push_back(lh_ranks[static_cast<size_t>(ent.row_start + r)]);
+                }
+            }
+            bp.batch_rows = static_cast<int>(bp.row_toks.size());
+            bp.offsets[static_cast<size_t>(bp.cnt)] = bp.batch_rows;
+            const size_t xfer_bytes = static_cast<size_t>(bp.cnt) * geom_.w2_slot_bytes;
+            stats_.cold_bytes_h2d += xfer_bytes;
+            bp.dma_ev = copy_q_->memcpy(staging_dev_[bank], pinned_host_[bank], xfer_bytes);
+        };
+        W2BatchPlan wbp_cur, wbp_next;
+        stage_w2_batch(0, wbp_cur);
+        for (size_t b_idx = 0; b_idx < n_w2_batches; ++b_idx) {
+            const int bank = static_cast<int>(b_idx & 1u);
+            ctx.memcpy_h2d(grp_off_dev_, wbp_cur.offsets.data(), wbp_cur.offsets.size() * sizeof(int32_t));
+            ctx.memcpy_h2d(grp_tok_dev_, wbp_cur.row_toks.data(), wbp_cur.row_toks.size() * sizeof(int32_t));
+            ctx.memcpy_h2d(grp_rank_dev_, wbp_cur.row_ranks.data(), wbp_cur.row_ranks.size() * sizeof(int32_t));
+            aurex::grouped_mxfp4_w2_f32(
+                ctx.aurex(),
+                grp_h_dev_ + static_cast<size_t>(wbp_cur.row_start) * Eh,
+                staging_w2_descs_dev_[bank], grp_off_dev_, grp_o_dev_,
+                wbp_cur.cnt, wbp_cur.batch_rows, L, Eh, &wbp_cur.dma_ev);
+            ops::mxfp4_scatter_rank_f32(ctx, grp_o_dev_, grp_tok_dev_, grp_rank_dev_,
+                                        rank_acc_f32, wbp_cur.batch_rows, K, L);
+            bank_compute_ev_[bank] = ctx.queue().ext_oneapi_submit_barrier();
+            bank_compute_pending_[bank] = true;
+            if (b_idx + 1 < n_w2_batches) {
+                stage_w2_batch(b_idx + 1, wbp_next);
+                std::swap(wbp_cur, wbp_next);
+            }
+        }
     }
 
-    // 2b. Large cold-expert buckets with overlapped A/B double-buffered H2D staging
+    // 2b. Large cold-expert buckets with overlapped A/B double-buffered H2D staging (full W1+W2)
     if (!cold_eids.empty()) {
         const size_t n_batches = (cold_eids.size() + static_cast<size_t>(cfg_.staging_slots) - 1) /
                                  static_cast<size_t>(cfg_.staging_slots);
@@ -1449,10 +1834,21 @@ void MistralLarge5ExpertCache::ForwardLayer(
             bp.row_toks.clear();
             bp.row_ranks.clear();
             WaitPrefillBankCompute(bank);
+            auto pack_cold = [&](int i) {
+                const int e = cold_eids[start + static_cast<size_t>(i)];
+                PackHostExpertToRowMajor(
+                    pinned_host_[bank] + static_cast<size_t>(i) * geom_.slot_bytes,
+                    HostW1Ptr(moe_idx, e), HostW2Ptr(moe_idx, e));
+            };
+            if (!cpu_th.joinable() && cpu_pool_ && bp.cnt >= 2) {
+                cpu_pool_->ParallelFor(bp.cnt, [&](int first, int last) {
+                    for (int i = first; i < last; ++i) pack_cold(i);
+                });
+            } else {
+                for (int i = 0; i < bp.cnt; ++i) pack_cold(i);
+            }
             for (int i = 0; i < bp.cnt; ++i) {
                 const int e = cold_eids[start + static_cast<size_t>(i)];
-                std::memcpy(pinned_host_[bank] + static_cast<size_t>(i) * geom_.slot_bytes,
-                            HostExpertPtr(moe_idx, e), geom_.slot_bytes);
                 bp.offsets[static_cast<size_t>(i)] = static_cast<int32_t>(bp.row_toks.size());
                 for (const auto& [tok, rk] : miss_buckets[e]) {
                     bp.row_toks.push_back(tok);
@@ -1480,15 +1876,22 @@ void MistralLarge5ExpertCache::ForwardLayer(
         }
     }
 
-    // 3. Join async CPU small-bucket cold experts and scatter into rank_acc_f32 (disjoint rows).
+    // 3. Join async CPU cold + small W1-hit W2_col experts and scatter into rank_acc_f32 (disjoint rows).
     if (cpu_th.joinable()) {
         cpu_th.join();
         if (cpu_err) std::rethrow_exception(cpu_err);
-        const int cpu_rows = static_cast<int>(prefill_cpu_tasks_.size());
-        ctx.memcpy_h2d(grp_o_dev_, prefill_cpu_out_h_.data(), static_cast<size_t>(cpu_rows) * L * sizeof(float));
-        ctx.memcpy_h2d(grp_tok_dev_, prefill_cpu_toks_.data(), static_cast<size_t>(cpu_rows) * sizeof(int32_t));
-        ctx.memcpy_h2d(grp_rank_dev_, prefill_cpu_ranks_.data(), static_cast<size_t>(cpu_rows) * sizeof(int32_t));
-        ops::mxfp4_scatter_rank_f32(ctx, grp_o_dev_, grp_tok_dev_, grp_rank_dev_, rank_acc_f32, cpu_rows, K, L);
+        if (cpu_cold_rows > 0) {
+            ctx.memcpy_h2d(grp_o_dev_, prefill_cpu_out_h_.data(), static_cast<size_t>(cpu_cold_rows) * L * sizeof(float));
+            ctx.memcpy_h2d(grp_tok_dev_, prefill_cpu_toks_.data(), static_cast<size_t>(cpu_cold_rows) * sizeof(int32_t));
+            ctx.memcpy_h2d(grp_rank_dev_, prefill_cpu_ranks_.data(), static_cast<size_t>(cpu_cold_rows) * sizeof(int32_t));
+            ops::mxfp4_scatter_rank_f32(ctx, grp_o_dev_, grp_tok_dev_, grp_rank_dev_, rank_acc_f32, cpu_cold_rows, K, L);
+        }
+        if (cpu_w2_rows > 0) {
+            ctx.memcpy_h2d(grp_o_dev_, prefill_cpu_w2_out_h_.data(), static_cast<size_t>(cpu_w2_rows) * L * sizeof(float));
+            ctx.memcpy_h2d(grp_tok_dev_, prefill_cpu_w2_toks_.data(), static_cast<size_t>(cpu_w2_rows) * sizeof(int32_t));
+            ctx.memcpy_h2d(grp_rank_dev_, prefill_cpu_w2_ranks_.data(), static_cast<size_t>(cpu_w2_rows) * sizeof(int32_t));
+            ops::mxfp4_scatter_rank_f32(ctx, grp_o_dev_, grp_tok_dev_, grp_rank_dev_, rank_acc_f32, cpu_w2_rows, K, L);
+        }
     }
 }
 
