@@ -186,6 +186,7 @@ private:
     std::atomic<bool> shuttingDown_{false};
     std::atomic<int> pendingLogLevel_{-1};
     uint64_t nextRequestId_ = 1;
+    bool voxcpm2Model_ = false;
 };
 
 } // namespace aila::server

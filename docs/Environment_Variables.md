@@ -457,7 +457,7 @@ The legacy optional disk cache remains for cross-process embedding reuse.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_VOXCPM2_DISABLE_WARMUP` | flag | unset | When set (to any value), skip the one-time VoxCPM2 load-time warmup (one zero-shot patch through CFM + AudioVAE decode, plus a silent VAE encode). Keep it unset for production; it is only for cold-start diagnostics. |
+| `AILA_VOXCPM2_DISABLE_WARMUP` | bool | `0` | Set to `1` to skip the one-time VoxCPM2 load-time warmup (one zero-shot patch through CFM + AudioVAE decode, plus a silent VAE encode). Keep it at `0` for production; it is only for cold-start diagnostics. |
 
 ---
 

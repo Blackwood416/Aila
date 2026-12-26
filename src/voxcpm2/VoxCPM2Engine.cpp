@@ -2,6 +2,7 @@
 
 #include "audio/AudioPreprocessor.hpp"
 #include "ops/Ops.hpp"
+#include "utils/EnvUtils.hpp"
 #include "utils/Sha256.hpp"
 
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <iostream>
 #include <random>
 #include <chrono>
-#include <cstdlib>
 #include <stdexcept>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -185,7 +185,7 @@ bool Engine::load(Context& ctx, const std::string& model_dir, std::string* error
     loaded_ = true;
     // JIT/AOT kernel bundles for the one-token LM step and the codec are
     // first-use compiled. Warm those paths once at load, not in user latency.
-    if (std::getenv("AILA_VOXCPM2_DISABLE_WARMUP") == nullptr) {
+    if (!aila::env::read_flag("AILA_VOXCPM2_DISABLE_WARMUP", false)) {
       std::string warm_error;
       std::vector<std::vector<float>> noises(1, std::vector<float>(64 * 4, 0.0f));
       std::vector<float> warm_latent;

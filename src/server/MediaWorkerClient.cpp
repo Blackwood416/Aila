@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -465,6 +466,20 @@ std::vector<AlignedItem> ParseAlignmentResultPayload(std::string_view payloadJso
     return out;
 }
 
+namespace {
+bool IsVoxCpm2ModelDirectory(const std::filesystem::path& directory) {
+    std::ifstream file(directory / "config.json", std::ios::binary);
+    if (!file) return false;
+    std::ostringstream text;
+    text << file.rdbuf();
+    std::string value = text.str();
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value.find("\"architecture\"") != std::string::npos &&
+           value.find("\"voxcpm2\"") != std::string::npos;
+}
+}  // namespace
+
 MediaWorkerClient::MediaWorkerClient(std::string modality,
                                      std::filesystem::path workerExecutable,
                                      std::filesystem::path modelDirectory,
@@ -477,7 +492,9 @@ MediaWorkerClient::MediaWorkerClient(std::string modality,
       modelDirectory_(std::move(modelDirectory)),
       expectedBuildId_(std::move(expectedBuildId)),
       maxSeqLen_(std::max(1, maxSeqLen)),
-      logger_(logger) {}
+      logger_(logger) {
+    voxcpm2Model_ = IsVoxCpm2ModelDirectory(modelDirectory_);
+}
 
 MediaWorkerClient::~MediaWorkerClient() noexcept {
     Shutdown();
@@ -781,9 +798,14 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
     ApplyPendingLogLevelLocked();
 
     const bool rawPcm = (params.format == "pcm");
-    // Always use the file path: the in-memory result has no sample-rate field,
-    // and VoxCPM2 correctly emits 48 kHz audio only through the WAV result.
-    const bool useSimpleInMemory = false;
+    // VoxCPM2 emits 48 kHz and needs the WAV result path (the in-memory result
+    // has no sample-rate field). Keep the original fast path for Qwen TTS.
+    const bool useSimpleInMemory =
+        !voxcpm2Model_ && params.voice.empty() && params.instruct.empty() &&
+        params.language.empty() && params.referenceAudioBytes.empty() &&
+        params.referenceText.empty() && params.voiceCloneMode == 0 &&
+        !params.useFixedSeed && !params.inferenceTimesteps &&
+        !params.cfgValue && !params.maxPatches;
 
     const std::string configJson = BuildLegacyConfigJson(
         params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens);
