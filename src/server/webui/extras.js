@@ -858,9 +858,23 @@
     }
   }
 
+  function formatYoloCanvasLabel(detections) {
+    if (!Array.isArray(detections)) {
+      return t('yoloCanvasLabel');
+    }
+    if (!detections.length) {
+      return t('yoloCanvasLabelEmpty');
+    }
+    return t('yoloCanvasLabelCount', { count: detections.length });
+  }
+
   function renderYoloCanvas(imgUrl, detections) {
     const canvas = $('yolo-preview-canvas');
     if (!canvas || !imgUrl) return;
+    const canvasLabel = formatYoloCanvasLabel(detections);
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', canvasLabel);
+    canvas.textContent = canvasLabel;
     const img = new Image();
     img.onload = () => {
       canvas.width = img.naturalWidth || img.width;
@@ -1160,7 +1174,9 @@
       html += '<div class="config-banner err">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
     }
     if (mediaState.yoloImageUrl) {
-      html += '<div class="yolo-canvas-wrap"><canvas id="yolo-preview-canvas"></canvas></div>';
+      const yoloLabel = formatYoloCanvasLabel(mediaState.yoloDetections);
+      html += '<div class="yolo-canvas-wrap"><canvas id="yolo-preview-canvas" role="img" aria-label="' +
+        esc(yoloLabel) + '">' + esc(yoloLabel) + '</canvas></div>';
     }
     if (Array.isArray(mediaState.yoloDetections)) {
       if (!mediaState.yoloDetections.length) {
@@ -1181,7 +1197,7 @@
     html += '</section></div>';
     body.innerHTML = html;
     if (mediaState.yoloImageUrl) {
-      renderYoloCanvas(mediaState.yoloImageUrl, mediaState.yoloDetections || []);
+      renderYoloCanvas(mediaState.yoloImageUrl, mediaState.yoloDetections);
     }
   }
 
