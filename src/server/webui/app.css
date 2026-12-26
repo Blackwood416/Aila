@@ -166,13 +166,26 @@ html, body {
   border: 1px solid transparent;
   transition: background 0.12s, border-color 0.12s;
 }
-.session-item:hover { background: var(--surface-alt); }
+.session-item:hover, .session-item:focus-within { background: var(--surface-alt); }
 .session-item.active { background: var(--surface-alt); border-color: var(--border-strong); }
+.session-select-btn {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .session-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sem-ok); flex-shrink: 0; animation: pulse 1.2s infinite ease-in-out; }
 .session-actions { display: none; gap: 2px; flex-shrink: 0; }
 .session-actions .btn-xs { padding: 1px 5px; font-size: 10.5px; }
-.session-item:hover .session-actions, .session-item.active .session-actions { display: flex; }
+.session-item:hover .session-actions,
+.session-item:focus-within .session-actions,
+.session-item.active .session-actions { display: flex; }
 .sidebar-footer { padding: 8px 10px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .sidebar-footer-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
 .sidebar-footer-row .btn-sm { padding: 4px 6px; font-size: 11.5px; }
@@ -1616,6 +1629,7 @@ html, body {
 }
 
 .media-dropzone {
+  display: block;
   position: relative;
   border: 1.5px dashed var(--border-strong);
   border-radius: 8px;
@@ -1628,8 +1642,27 @@ html, body {
   transition: border-color 0.15s, background 0.15s;
 }
 .media-dropzone:hover, .media-dropzone.drag-over { border-color: var(--sem-info); background: var(--sem-info-soft); color: var(--text); }
-.media-drop-input { display: none; }
-.media-dropzone-file { margin-top: 6px; font-size: 12px; color: var(--text); font-weight: 600; }
+.media-dropzone:focus-within {
+  border-color: var(--sem-info);
+  background: var(--sem-info-soft);
+  color: var(--text);
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.media-drop-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.media-dropzone-text { display: block; }
+.media-dropzone-file { display: block; margin-top: 6px; font-size: 12px; color: var(--text); font-weight: 600; }
 
 .preset-chips-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .preset-chip { border: 1px solid var(--border); background: var(--surface-alt); font-size: 11px; }

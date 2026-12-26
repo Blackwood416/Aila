@@ -934,11 +934,11 @@
       }
       const asrFileName = mediaState.asrFile ? mediaState.asrFile.name : '';
       html += mediaDeckStart() +
-        '<div id="media-asr-dropzone" class="media-dropzone" tabindex="0">' +
-        '<div>' + esc(t('asrDropHint')) + '</div>' +
-        (asrFileName ? '<div class="media-dropzone-file mono">' + esc(asrFileName) + '</div>' : '') +
+        '<label id="media-asr-dropzone" class="media-dropzone">' +
+        '<span class="media-dropzone-text">' + esc(t('asrDropHint')) + '</span>' +
+        (asrFileName ? '<span class="media-dropzone-file mono">' + esc(asrFileName) + '</span>' : '') +
         '<input id="media-asr-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
-        '</div>' +
+        '</label>' +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrLanguageLabel')) + '</span></div>' +
         '<input id="media-asr-lang" type="text" value="' + esc(mediaState.asrLang) + '" placeholder="e.g. Chinese / English"></div>' +
@@ -988,11 +988,11 @@
         '" data-align-lang="' + esc(lg) + '">' + esc(lg) + '</button>'
       ).join('');
       html += mediaDeckStart() +
-        '<div id="media-align-dropzone" class="media-dropzone" tabindex="0">' +
-        '<div>' + esc(t('alignDropHint')) + '</div>' +
-        (alignFileName ? '<div class="media-dropzone-file mono">' + esc(alignFileName) + '</div>' : '') +
+        '<label id="media-align-dropzone" class="media-dropzone">' +
+        '<span class="media-dropzone-text">' + esc(t('alignDropHint')) + '</span>' +
+        (alignFileName ? '<span class="media-dropzone-file mono">' + esc(alignFileName) + '</span>' : '') +
         '<input id="media-align-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
-        '</div>' +
+        '</label>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignTextLabel')) + '</span></div>' +
         '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignLangLabel')) + '</span></div>' +
@@ -1136,11 +1136,11 @@
     }
     const yoloFileName = mediaState.yoloFile ? mediaState.yoloFile.name : '';
     html += mediaDeckStart() +
-      '<div id="media-yolo-dropzone" class="media-dropzone" tabindex="0">' +
-      '<div>' + esc(t('yoloDropHint')) + '</div>' +
-      (yoloFileName ? '<div class="media-dropzone-file mono">' + esc(yoloFileName) + '</div>' : '') +
+      '<label id="media-yolo-dropzone" class="media-dropzone">' +
+      '<span class="media-dropzone-text">' + esc(t('yoloDropHint')) + '</span>' +
+      (yoloFileName ? '<span class="media-dropzone-file mono">' + esc(yoloFileName) + '</span>' : '') +
       '<input id="media-yolo-file" class="media-drop-input" type="file" accept="image/*">' +
-      '</div>' +
+      '</label>' +
       '<div class="config-grid">' +
       '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloConfLabel')) + '</span><span id="yolo-conf-val" class="mono">' +
       esc(Number(mediaState.yoloConf || 0.25).toFixed(2)) + '</span></div>' +
@@ -1675,11 +1675,6 @@
         if (e.target.closest('#media-tts-run')) { runTtsLab(); return; }
         if (e.target.closest('#media-yolo-run')) { runYoloLab(); return; }
         if (e.target.closest('#media-yolo-download')) { downloadYoloAnnotatedPng(); return; }
-        const dropZone = e.target.closest('.media-dropzone');
-        if (dropZone && !e.target.classList.contains('media-drop-input')) {
-          const inp = dropZone.querySelector('input[type="file"]');
-          if (inp) inp.click();
-        }
       });
       $('media-modal').addEventListener('change', (e) => {
         if (e.target.id === 'media-asr-file' && e.target.files && e.target.files[0]) {

@@ -884,17 +884,20 @@
     for (const s of visible) {
       const item = document.createElement('div');
       const live = isSessionStreaming(s.id);
-      item.className = 'session-item' + (s.id === state.activeId ? ' active' : '');
+      const active = s.id === state.activeId;
+      item.className = 'session-item' + (active ? ' active' : '');
       item.dataset.id = s.id;
       item.setAttribute('role', 'listitem');
       const displayTitle = isDefaultTitle(s.title) ? t('newChatSessionTitle') : s.title;
       item.innerHTML =
         (live ? '<span class="session-live-dot" title="' + esc(t('streamingBadge')) + '"></span>' : '') +
-        '<span class="session-name">' + esc(displayTitle) + '</span>' +
+        '<button class="session-select-btn session-name" type="button"' +
+        (active ? ' aria-current="true"' : '') +
+        '>' + esc(displayTitle) + '</button>' +
         '<span class="session-actions">' +
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
-        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
+        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
         '</span>';
       list.appendChild(item);
     }
@@ -2145,7 +2148,7 @@
     if (mediaOnly) {
       const drawer = $('params-drawer');
       if (drawer && !drawer.classList.contains('collapsed')) {
-        drawer.classList.add('collapsed');
+        setDrawerCollapsed(drawer, paramsToggle, true);
       }
       if (state.viewMode === 'grid') {
         state.viewMode = 'single';
@@ -3328,30 +3331,55 @@
     }
   }
 
+  function setDrawerCollapsed(drawerEl, toggleBtn, collapsed) {
+    if (!drawerEl) return;
+    const isCollapsed = Boolean(collapsed);
+    const activeEl = document.activeElement;
+    const shouldRestoreFocus = isCollapsed && activeEl && drawerEl.contains(activeEl);
+    drawerEl.classList.toggle('collapsed', isCollapsed);
+    drawerEl.inert = isCollapsed;
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+    }
+    if (shouldRestoreFocus && toggleBtn && !toggleBtn.classList.contains('hidden') && !toggleBtn.disabled) {
+      toggleBtn.focus();
+    }
+  }
+
   function bindEvents() {
+    const sidebarEl = $('sidebar');
+    const sidebarToggle = $('sidebar-toggle');
+    const paramsDrawerEl = $('params-drawer');
+    const paramsToggle = $('params-toggle');
+
     const updateBackdrop = () => {
       const mobile = window.innerWidth <= 960;
-      const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
+      const open = mobile && (!sidebarEl.classList.contains('collapsed') || !paramsDrawerEl.classList.contains('collapsed'));
       $('backdrop').classList.toggle('hidden', !open);
     };
 
-    $('sidebar-toggle').addEventListener('click', () => {
-      $('sidebar').classList.toggle('collapsed');
+    sidebarToggle.addEventListener('click', () => {
+      setDrawerCollapsed(sidebarEl, sidebarToggle, !sidebarEl.classList.contains('collapsed'));
       updateBackdrop();
     });
-    $('params-toggle').addEventListener('click', () => {
-      $('params-drawer').classList.toggle('collapsed');
+    paramsToggle.addEventListener('click', () => {
+      setDrawerCollapsed(paramsDrawerEl, paramsToggle, !paramsDrawerEl.classList.contains('collapsed'));
       updateBackdrop();
     });
     $('backdrop').addEventListener('click', () => {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
+      const restoreBtn = !sidebarEl.classList.contains('collapsed')
+        ? sidebarToggle
+        : (!paramsDrawerEl.classList.contains('collapsed') ? paramsToggle : null);
+      setDrawerCollapsed(sidebarEl, sidebarToggle, true);
+      setDrawerCollapsed(paramsDrawerEl, paramsToggle, true);
       updateBackdrop();
+      if (restoreBtn && !restoreBtn.classList.contains('hidden') && !restoreBtn.disabled && document.activeElement === document.body) {
+        restoreBtn.focus();
+      }
     });
-    if (window.innerWidth <= 960) {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
-    }
+    const initialCollapsed = window.innerWidth <= 960;
+    setDrawerCollapsed(sidebarEl, sidebarToggle, initialCollapsed);
+    setDrawerCollapsed(paramsDrawerEl, paramsToggle, initialCollapsed);
 
     const closeTopbarMoreMenu = () => {
       const menu = $('topbar-more-menu');
@@ -3608,11 +3636,20 @@
         }
         return;
       }
+      const restoreSelectFocus = Boolean(
+        e.target.closest('.session-select-btn') &&
+        document.activeElement &&
+        item.contains(document.activeElement)
+      );
       state.activeId = id;
       state.editIndex = null;
       if (state.viewMode === 'grid') state.viewMode = 'single';
       saveState();
       renderAll();
+      if (restoreSelectFocus) {
+        const nextBtn = $('session-list').querySelector('.session-item.active .session-select-btn');
+        if (nextBtn) nextBtn.focus();
+      }
     });
 
     $('chat-messages').addEventListener('click', async (e) => {
@@ -3911,8 +3948,8 @@
       const backdrop = $('backdrop');
       if (backdrop && !backdrop.classList.contains('hidden')) {
         e.preventDefault();
-        $('sidebar').classList.add('collapsed');
-        $('params-drawer').classList.add('collapsed');
+        setDrawerCollapsed(sidebarEl, sidebarToggle, true);
+        setDrawerCollapsed(paramsDrawerEl, paramsToggle, true);
         updateBackdrop();
         return;
       }
