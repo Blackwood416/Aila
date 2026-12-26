@@ -3,7 +3,10 @@
 #include "utils/DeviceException.hpp"
 #include <stdexcept>
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <limits>
+#include <system_error>
 #include <unordered_set>
 #include <fstream>
 #include <iterator>
@@ -158,6 +161,222 @@ aila::DType to_aila_dtype(DataType dt) {
     }
 }
 
+namespace {
+
+constexpr uint64_t kMaxSafetensorsHeaderBytes = 100ULL * 1024ULL * 1024ULL;
+
+struct SafetensorsHeaderView {
+    uint64_t header_size = 0;
+    const uint8_t* tensor_data_start = nullptr;
+    uint64_t tensor_data_offset = 0;
+    size_t remaining_file_bytes = 0;
+    std::string json_str;
+};
+
+SafetensorsHeaderView parse_safetensors_header_view(const uint8_t* raw_ptr,
+                                                    size_t mmap_size,
+                                                    const std::string& path) {
+    if (raw_ptr == nullptr || mmap_size < 8) {
+        throw std::runtime_error("Invalid or truncated safetensors file: " + path);
+    }
+
+    uint64_t header_size = 0;
+    std::memcpy(&header_size, raw_ptr, sizeof(header_size));
+
+    if (header_size > kMaxSafetensorsHeaderBytes) {
+        throw std::runtime_error(
+            "Safetensors header exceeds maximum allowed size (" +
+            std::to_string(kMaxSafetensorsHeaderBytes) + " bytes) in: " + path);
+    }
+
+    const size_t max_header_in_file = mmap_size - 8;
+    if (header_size > static_cast<uint64_t>(max_header_in_file)) {
+        throw std::runtime_error("Corrupted safetensors header size in: " + path);
+    }
+
+    const size_t header_bytes = static_cast<size_t>(header_size);
+    SafetensorsHeaderView view;
+    view.header_size = header_size;
+    view.tensor_data_offset = 8 + header_size;
+    view.tensor_data_start = raw_ptr + 8 + header_bytes;
+    view.remaining_file_bytes = max_header_in_file - header_bytes;
+    view.json_str.assign(reinterpret_cast<const char*>(raw_ptr + 8), header_bytes);
+    return view;
+}
+
+size_t safetensors_dtype_size(DataType dt) {
+    switch (dt) {
+        case DT_F16:
+        case DT_BF16:
+            return 2;
+        case DT_F32:
+        case DT_I32:
+            return 4;
+        case DT_F64:
+        case DT_I64:
+            return 8;
+        case DT_U8:
+        case DT_S8:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+size_t compute_expected_tensor_bytes(const TensorMeta& meta, const std::string& name) {
+    if (meta.shape.ndims < 0 || meta.shape.ndims > TensorShape::MAX_DIMS) {
+        throw std::runtime_error("Invalid tensor rank for '" + name + "'");
+    }
+
+    if (meta.shape.ndims == 0) {
+        return 0;
+    }
+
+    bool has_zero = false;
+    for (int i = 0; i < meta.shape.ndims; ++i) {
+        const int64_t dim = meta.shape.dims[i];
+        if (dim < 0) {
+            throw std::runtime_error("Negative tensor dimension for '" + name + "'");
+        }
+        if (dim == 0) {
+            has_zero = true;
+        }
+    }
+    if (has_zero) {
+        return 0;
+    }
+
+    size_t numel = 1;
+    for (int i = 0; i < meta.shape.ndims; ++i) {
+        const size_t udim = static_cast<size_t>(meta.shape.dims[i]);
+        if (numel > std::numeric_limits<size_t>::max() / udim) {
+            throw std::runtime_error("Tensor element count overflow for '" + name + "'");
+        }
+        numel *= udim;
+    }
+    if (numel > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::runtime_error("Tensor element count exceeds int64_t range for '" + name + "'");
+    }
+
+    const size_t elem_size = safetensors_dtype_size(meta.dtype);
+    if (elem_size == 0) {
+        throw std::runtime_error("Unsupported or unknown dtype for tensor '" + name + "'");
+    }
+    if (numel > std::numeric_limits<size_t>::max() / elem_size) {
+        throw std::runtime_error("Tensor byte size overflow for '" + name + "'");
+    }
+    return numel * elem_size;
+}
+
+void validate_tensor_meta(const std::string& name,
+                          const TensorMeta& meta,
+                          size_t remaining_file_bytes) {
+    if (meta.byte_offset_start > meta.byte_offset_end) {
+        throw std::runtime_error("Invalid data_offsets (start > end) for tensor '" + name + "'");
+    }
+    if (meta.byte_offset_end > remaining_file_bytes) {
+        throw std::runtime_error("Tensor data_offsets exceed mapped file size for '" + name + "'");
+    }
+    const size_t span_bytes = meta.byte_offset_end - meta.byte_offset_start;
+    const size_t expected_bytes = compute_expected_tensor_bytes(meta, name);
+    if (span_bytes != expected_bytes) {
+        throw std::runtime_error(
+            "Tensor byte size mismatch for '" + name + "': span is " +
+            std::to_string(span_bytes) + " bytes, expected " +
+            std::to_string(expected_bytes) + " bytes");
+    }
+}
+
+void validate_shard_name_lexical(std::string_view shard_name) {
+    namespace fs = std::filesystem;
+
+    if (shard_name.empty()) {
+        throw std::runtime_error("Invalid safetensors index: empty shard name");
+    }
+    if (shard_name.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("Invalid safetensors index: shard name contains NUL byte");
+    }
+    if (shard_name.front() == '/' || shard_name.front() == '\\' ||
+        (shard_name.size() >= 2 && shard_name[1] == ':')) {
+        throw std::runtime_error(
+            "Invalid safetensors index: absolute shard path is not allowed: " +
+            std::string(shard_name));
+    }
+
+    const fs::path shard_path(shard_name);
+    if (shard_path.is_absolute() || shard_path.has_root_name() || shard_path.has_root_directory()) {
+        throw std::runtime_error(
+            "Invalid safetensors index: absolute shard path is not allowed: " +
+            std::string(shard_name));
+    }
+
+    size_t pos = 0;
+    while (pos <= shard_name.size()) {
+        const size_t next = shard_name.find_first_of("/\\", pos);
+        const std::string_view segment =
+            (next == std::string_view::npos)
+                ? shard_name.substr(pos)
+                : shard_name.substr(pos, next - pos);
+        if (segment == "..") {
+            throw std::runtime_error(
+                "Invalid safetensors index: parent directory traversal in shard path: " +
+                std::string(shard_name));
+        }
+        if (next == std::string_view::npos) {
+            break;
+        }
+        pos = next + 1;
+    }
+}
+
+bool is_strictly_inside_dir(const std::filesystem::path& base_dir,
+                            const std::filesystem::path& target) {
+    auto base_it = base_dir.begin();
+    auto base_end = base_dir.end();
+    auto target_it = target.begin();
+    auto target_end = target.end();
+    for (; base_it != base_end; ++base_it, ++target_it) {
+        if (target_it == target_end || *base_it != *target_it) {
+            return false;
+        }
+    }
+    return target_it != target_end;
+}
+
+std::filesystem::path canonicalize_model_dir(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path canonical_base = fs::canonical(dir, ec);
+    if (ec || !fs::is_directory(canonical_base, ec)) {
+        throw std::runtime_error("Invalid model directory: " + dir.string());
+    }
+    return canonical_base;
+}
+
+std::filesystem::path resolve_contained_shard_path(const std::filesystem::path& canonical_base_dir,
+                                                   const std::string& shard_name) {
+    namespace fs = std::filesystem;
+    validate_shard_name_lexical(shard_name);
+
+    const fs::path candidate = canonical_base_dir / fs::path(shard_name);
+    std::error_code ec;
+    fs::path resolved_shard = fs::canonical(candidate, ec);
+    if (ec) {
+        throw std::runtime_error("Missing safetensors shard: " + candidate.string());
+    }
+    if (!is_strictly_inside_dir(canonical_base_dir, resolved_shard)) {
+        throw std::runtime_error(
+            "Safetensors shard escapes model directory: " + shard_name);
+    }
+    if (!fs::is_regular_file(resolved_shard, ec) || ec) {
+        throw std::runtime_error(
+            "Safetensors shard is not a regular file: " + resolved_shard.string());
+    }
+    return resolved_shard;
+}
+
+} // namespace
+
 // ============================================================
 // 解析 safetensors JSON header
 // ============================================================
@@ -174,10 +393,11 @@ std::vector<std::string> ParseHeader(const std::string& header,
             std::string_view key = field.unescaped_key();
             if (key == "__metadata__") continue;
 
+            std::string layer_name(key);
             simdjson::ondemand::object tensor_info = field.value().get_object();
             std::string_view dtype = tensor_info["dtype"];
 
-            TensorMeta meta;
+            TensorMeta meta{};
             meta.shape.ndims = 0;
 
             // dtype 转换
@@ -202,22 +422,56 @@ std::vector<std::string> ParseHeader(const std::string& header,
                 AILA_LOG_WARN("Unknown dtype: %.*s", (int)dtype.size(), dtype.data());
             }
 
-            for (int64_t dim : tensor_info["shape"].get_array()) {
+            for (auto dim_val : tensor_info["shape"].get_array()) {
+                int64_t dim = 0;
+                if (dim_val.get_int64().get(dim) != simdjson::SUCCESS || dim < 0) {
+                    throw std::runtime_error(
+                        "Invalid shape dimension for tensor '" + layer_name + "'");
+                }
+                if (meta.shape.ndims >= TensorShape::MAX_DIMS) {
+                    throw std::runtime_error(
+                        "Tensor rank exceeds MAX_DIMS (" +
+                        std::to_string(TensorShape::MAX_DIMS) + ") for '" + layer_name + "'");
+                }
                 meta.shape.push_back(dim);
             }
 
-            auto offsets = tensor_info["data_offsets"].get_array();
-            auto it = offsets.begin();
-            meta.byte_offset_start = static_cast<size_t>(int64_t(*it));
-            ++it;
-            meta.byte_offset_end = static_cast<size_t>(int64_t(*it));
+            uint64_t offset_values[2] = {0, 0};
+            size_t offset_count = 0;
+            for (auto offset_val : tensor_info["data_offsets"].get_array()) {
+                if (offset_count >= 2) {
+                    throw std::runtime_error(
+                        "data_offsets must contain exactly 2 entries for tensor '" +
+                        layer_name + "'");
+                }
+                uint64_t raw_offset = 0;
+                if (offset_val.get_uint64().get(raw_offset) != simdjson::SUCCESS ||
+                    raw_offset > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    throw std::runtime_error(
+                        "Invalid data_offsets entry for tensor '" + layer_name + "'");
+                }
+                offset_values[offset_count++] = raw_offset;
+            }
+            if (offset_count != 2) {
+                throw std::runtime_error(
+                    "data_offsets must contain exactly 2 entries for tensor '" +
+                    layer_name + "'");
+            }
+            if (offset_values[0] > offset_values[1]) {
+                throw std::runtime_error(
+                    "Invalid data_offsets (start > end) for tensor '" + layer_name + "'");
+            }
 
-            std::string layer_name(key);
+            meta.byte_offset_start = static_cast<size_t>(offset_values[0]);
+            meta.byte_offset_end = static_cast<size_t>(offset_values[1]);
+
             metadata[layer_name] = meta;
-            layer_names.push_back(layer_name);
+            layer_names.push_back(std::move(layer_name));
         }
     } catch (const std::exception& e) {
+        metadata.clear();
         AILA_LOG_ERROR("[ParseHeader] Failed: %s", e.what());
+        throw std::runtime_error(std::string("Failed to parse safetensors header: ") + e.what());
     }
     return layer_names;
 }
@@ -229,7 +483,17 @@ std::vector<std::string> ParseHeader(const std::string& header,
 static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
                                const TensorMeta& meta,
                                Context& ctx) {
-    size_t size_in_bytes = meta.byte_offset_end - meta.byte_offset_start;
+    if (meta.byte_offset_start > meta.byte_offset_end) {
+        throw std::runtime_error("Invalid tensor data_offsets (start > end)");
+    }
+    const size_t size_in_bytes = meta.byte_offset_end - meta.byte_offset_start;
+    const size_t expected_bytes = compute_expected_tensor_bytes(meta, "<tensor>");
+    if (size_in_bytes != expected_bytes) {
+        throw std::runtime_error(
+            "Tensor byte size mismatch: span is " + std::to_string(size_in_bytes) +
+            " bytes, expected " + std::to_string(expected_bytes) + " bytes");
+    }
+
     const void* host_src_ptr = mmap_base_ptr + meta.byte_offset_start;
 
     // 构造 shape vector
@@ -237,6 +501,12 @@ static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
     aila::DType dnnl_dtype = to_aila_dtype(meta.dtype);
     // Use owning tensor so replacement/free lifecycle is correct.
     Tensor t = Tensor::allocate(ctx, shape, dnnl_dtype);
+    if (t.size_bytes() != size_in_bytes) {
+        throw std::runtime_error(
+            "Allocated tensor byte size mismatch: allocated " +
+            std::to_string(t.size_bytes()) + " bytes, span is " +
+            std::to_string(size_in_bytes) + " bytes");
+    }
     ctx.memcpy_h2d(t.data(), host_src_ptr, size_in_bytes);
 
     return t;
@@ -282,18 +552,23 @@ ModelWeights LoadSafetensors(const std::string& path, Context& ctx) {
         // 打开 mmap 文件
         weights.mmap_file_ = std::make_unique<MemoryMappedFile>(path);
         weights.shard_paths_.push_back(path);
-        const uint8_t* raw_ptr = weights.mmap_file_->data();
 
-        // 解析 header
-        uint64_t header_size = *reinterpret_cast<const uint64_t*>(raw_ptr);
-        std::string json_str(reinterpret_cast<const char*>(raw_ptr + 8), header_size);
-        AILA_LOG_INFO("[SafeTensors] Header size: %llu bytes", (unsigned long long)header_size);
+        // 解析并校验 header 边界
+        const SafetensorsHeaderView header = parse_safetensors_header_view(
+            weights.mmap_file_->data(), weights.mmap_file_->size(), path);
+        AILA_LOG_INFO("[SafeTensors] Header size: %llu bytes",
+                      (unsigned long long)header.header_size);
 
-        const uint8_t* tensor_data_start = raw_ptr + 8 + header_size;
+        const uint8_t* tensor_data_start = header.tensor_data_start;
 
         std::unordered_map<std::string, TensorMeta> metadata;
-        auto layer_names = ParseHeader(json_str, metadata);
+        auto layer_names = ParseHeader(header.json_str, metadata);
         AILA_LOG_INFO("[SafeTensors] Found %zu tensors", layer_names.size());
+
+        // 在分配/拷贝 GPU 内存前校验所有 tensor 的偏移与字节大小
+        for (const auto& name : layer_names) {
+            validate_tensor_meta(name, metadata[name], header.remaining_file_bytes);
+        }
 
         // 加载所有 tensor 到 GPU
         size_t total_bytes = 0;
@@ -514,9 +789,11 @@ std::vector<std::string> parse_sharded_safetensors_index(const std::string& inde
     std::unordered_set<std::string> unique_shards;
     for (auto field : weight_map) {
         std::string_view shard_sv;
-        if (field.value.get_string().get(shard_sv) == simdjson::SUCCESS) {
-            unique_shards.emplace(shard_sv);
+        if (field.value.get_string().get(shard_sv) != simdjson::SUCCESS) {
+            throw std::runtime_error("Invalid safetensors index: shard name is not a string");
         }
+        validate_shard_name_lexical(shard_sv);
+        unique_shards.emplace(shard_sv);
     }
 
     std::vector<std::string> shards(unique_shards.begin(), unique_shards.end());
@@ -873,14 +1150,13 @@ ModelWeights LoadModelWeightsFromDir(const std::string& model_dir, Context& ctx)
         throw std::runtime_error("No shard entries found in: " + index.string());
     }
 
+    const fs::path canonical_base_dir = canonicalize_model_dir(dir);
+
     AILA_LOG_INFO("[SafeTensors] Loading sharded weights from %zu shard(s)", shards.size());
 
     ModelWeights merged;
     for (const auto& shard_name : shards) {
-        fs::path shard_path = dir / shard_name;
-        if (!fs::exists(shard_path)) {
-            throw std::runtime_error("Missing safetensors shard: " + shard_path.string());
-        }
+        const fs::path shard_path = resolve_contained_shard_path(canonical_base_dir, shard_name);
 
         AILA_LOG_INFO("[SafeTensors] Loading shard: %s", shard_path.string().c_str());
         ModelWeights shard_weights = LoadSafetensors(shard_path.string(), ctx);
@@ -912,26 +1188,20 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
 
     auto load_shard = [&](const fs::path& shard_path, size_t shard_idx) {
         auto mmap = std::make_unique<MemoryMappedFile>(shard_path.string());
-        const uint8_t* raw_ptr = mmap->data();
-        if (!raw_ptr || mmap->size() < 8) {
-            throw std::runtime_error("Invalid or empty safetensors file: " + shard_path.string());
-        }
-        uint64_t header_size = *reinterpret_cast<const uint64_t*>(raw_ptr);
-        if (8 + header_size > mmap->size()) {
-            throw std::runtime_error("Corrupted safetensors header size in: " + shard_path.string());
-        }
-        std::string json_str(reinterpret_cast<const char*>(raw_ptr + 8), header_size);
-        const uint8_t* tensor_data_start = raw_ptr + 8 + header_size;
-        const uint64_t tensor_data_offset = 8 + header_size;
+        const SafetensorsHeaderView header = parse_safetensors_header_view(
+            mmap->data(), mmap->size(), shard_path.string());
+        const uint8_t* tensor_data_start = header.tensor_data_start;
+        const uint64_t tensor_data_offset = header.tensor_data_offset;
 
         std::unordered_map<std::string, TensorMeta> metadata;
-        auto layer_names = ParseHeader(json_str, metadata);
+        auto layer_names = ParseHeader(header.json_str, metadata);
 
         for (const auto& name : layer_names) {
+            const auto& meta = metadata[name];
+            validate_tensor_meta(name, meta, header.remaining_file_bytes);
             if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0)) {
                 continue;
             }
-            const auto& meta = metadata[name];
             HostTensorEntry entry;
             entry.shard_index = shard_idx;
             entry.meta = meta;
@@ -966,12 +1236,11 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
         throw std::runtime_error("No shard entries found in: " + index.string());
     }
 
+    const fs::path canonical_base_dir = canonicalize_model_dir(dir);
+
     AILA_LOG_INFO("[SafeTensors] Lazily indexing sharded weights from %zu shard(s)", shards.size());
     for (size_t i = 0; i < shards.size(); ++i) {
-        fs::path shard_path = dir / shards[i];
-        if (!fs::exists(shard_path)) {
-            throw std::runtime_error("Missing safetensors shard: " + shard_path.string());
-        }
+        const fs::path shard_path = resolve_contained_shard_path(canonical_base_dir, shards[i]);
         load_shard(shard_path, weights.shard_paths_.size());
     }
 

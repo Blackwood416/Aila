@@ -4,6 +4,10 @@
 #include <iostream>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include <cstring>
 
@@ -218,6 +222,454 @@ void test_lazy_loading_real_qwen4exp_if_present(TestResults& results) {
               << weights.host_size() << " tensors indexed without uploading to GPU.\n";
 }
 
+struct ScopedTempDir {
+    fs::path path;
+    explicit ScopedTempDir(const std::string& name)
+        : path(fs::temp_directory_path() / name) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+void write_raw_file(const fs::path& file_path, const void* data, size_t size) {
+    std::ofstream out(file_path, std::ios::binary);
+    if (size > 0) {
+        out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+}
+
+void write_safetensors_file(const fs::path& file_path,
+                            const std::string& header_json,
+                            const std::vector<uint8_t>& payload,
+                            uint64_t* header_size_override = nullptr) {
+    const uint64_t header_len =
+        header_size_override ? *header_size_override : static_cast<uint64_t>(header_json.size());
+    std::ofstream out(file_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&header_len), sizeof(header_len));
+    if (!header_json.empty()) {
+        out.write(header_json.data(), static_cast<std::streamsize>(header_json.size()));
+    }
+    if (!payload.empty()) {
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    }
+}
+
+std::string json_escape_string(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (char c : input) {
+        if (c == '\\') {
+            out += "\\\\";
+        } else if (c == '"') {
+            out += "\\\"";
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+template <typename Fn>
+bool throws_runtime_error(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+std::unique_ptr<Context> try_create_context() {
+    try {
+        return std::make_unique<Context>();
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+void test_parse_header_validation(TestResults& results) {
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader("{\"w\":{\"dtype\":\"F32\",\"shape\":[-1,4],\"data_offsets\":[0,16]}}",
+                        meta);
+        }));
+        AILA_EXPECT_EQ_SIZE(results, meta.size(), 0);
+    }
+
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader(
+                "{\"w\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}",
+                meta);
+        }));
+        AILA_EXPECT_EQ_SIZE(results, meta.size(), 0);
+    }
+
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader("{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[-4,0]}}", meta);
+        }));
+    }
+
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader("{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,4]}}", meta);
+        }));
+    }
+
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader("{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0]}}", meta);
+        }));
+    }
+
+    {
+        std::unordered_map<std::string, TensorMeta> meta;
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            ParseHeader("{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4,8]}}", meta);
+        }));
+    }
+}
+
+void test_header_bounds_validation(TestResults& results) {
+    auto ctx = try_create_context();
+
+    // 1. Zero-byte (empty) file
+    {
+        ScopedTempDir dir("aila_st_empty_file");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_raw_file(st_path, nullptr, 0);
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 2. Truncated (< 8 bytes) file
+    {
+        ScopedTempDir dir("aila_st_truncated_file");
+        const fs::path st_path = dir.path / "model.safetensors";
+        const uint8_t bytes[4] = {1, 2, 3, 4};
+        write_raw_file(st_path, bytes, sizeof(bytes));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 3. Unsigned wrap header_size (UINT64_MAX - 3)
+    {
+        ScopedTempDir dir("aila_st_wrap_header");
+        const fs::path st_path = dir.path / "model.safetensors";
+        uint64_t bad_size = std::numeric_limits<uint64_t>::max() - 3ULL;
+        write_safetensors_file(st_path, "{}", {}, &bad_size);
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 4. header_size larger than remaining file bytes
+    {
+        ScopedTempDir dir("aila_st_oob_header");
+        const fs::path st_path = dir.path / "model.safetensors";
+        uint64_t bad_size = 4096;
+        write_safetensors_file(st_path, "{}", {}, &bad_size);
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 5. header_size exceeding maximum allowed cap (100 MiB)
+    {
+        ScopedTempDir dir("aila_st_huge_header");
+        const fs::path st_path = dir.path / "model.safetensors";
+        uint64_t bad_size = 100ULL * 1024ULL * 1024ULL + 1ULL;
+        write_safetensors_file(st_path, "{}", {}, &bad_size);
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+}
+
+void test_tensor_span_and_shape_validation(TestResults& results) {
+    auto ctx = try_create_context();
+
+    // 1. data_offsets end beyond mapped file size
+    {
+        ScopedTempDir dir("aila_st_oob_offsets");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}",
+            std::vector<uint8_t>(8, 0));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 2. Shape-to-offset byte mismatch (span larger than shape * dtype)
+    {
+        ScopedTempDir dir("aila_st_mismatch_larger");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,16]}}",
+            std::vector<uint8_t>(16, 0));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 3. Shape-to-offset byte mismatch (span smaller than shape * dtype)
+    {
+        ScopedTempDir dir("aila_st_mismatch_smaller");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}",
+            std::vector<uint8_t>(16, 0));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 4. Shape product overflow
+    {
+        ScopedTempDir dir("aila_st_shape_overflow");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{\"w\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,16]}}",
+            std::vector<uint8_t>(16, 0));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 5. Over-rank shape (> MAX_DIMS)
+    {
+        ScopedTempDir dir("aila_st_over_rank");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{\"w\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}",
+            std::vector<uint8_t>(4, 0));
+
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(dir.path.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadSafetensors(st_path.string(), *ctx);
+            }));
+        }
+    }
+
+    // 6. Zero-byte metadata tensors (shape [0] and shape []) remain supported
+    {
+        ScopedTempDir dir("aila_st_zero_byte_meta");
+        const fs::path st_path = dir.path / "model.safetensors";
+        write_safetensors_file(
+            st_path,
+            "{"
+            "\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},"
+            "\"w.quant_state.bitsandbytes__nf4\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[8,8]},"
+            "\"w.empty_marker\":{\"dtype\":\"U8\",\"shape\":[],\"data_offsets\":[8,8]}"
+            "}",
+            std::vector<uint8_t>(8, 0));
+
+        ModelWeights lazy = LoadModelWeightsLazy(dir.path.string());
+        AILA_EXPECT_EQ_SIZE(results, lazy.host_size(), 3);
+        AILA_EXPECT_EQ_SIZE(results, lazy.host_view("w").bytes, 8);
+        AILA_EXPECT_EQ_SIZE(results, lazy.host_view("w.quant_state.bitsandbytes__nf4").bytes, 0);
+        AILA_EXPECT_EQ_SIZE(results, lazy.host_view("w.empty_marker").bytes, 0);
+
+        if (ctx) {
+            ModelWeights eager = LoadSafetensors(st_path.string(), *ctx);
+            AILA_EXPECT_EQ_SIZE(results, eager.size(), 1);
+            AILA_EXPECT_TRUE(results, eager.has("w"));
+        }
+    }
+}
+
+void test_shard_path_containment(TestResults& results) {
+    auto ctx = try_create_context();
+
+    ScopedTempDir root("aila_st_shard_containment");
+    const fs::path model_dir = root.path / "model";
+    fs::create_directories(model_dir);
+
+    const std::string valid_header =
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    const std::vector<uint8_t> valid_payload(8, 0);
+
+    const fs::path outside_shard = root.path / "outside.safetensors";
+    write_safetensors_file(outside_shard, valid_header, valid_payload);
+
+    const fs::path inside_shard = model_dir / "model-00001-of-00001.safetensors";
+    write_safetensors_file(inside_shard, valid_header, valid_payload);
+
+    auto write_index = [&](const std::string& shard_entry) {
+        const std::string index_json =
+            "{\"weight_map\":{\"w\":\"" + json_escape_string(shard_entry) + "\"}}";
+        const fs::path index_path = model_dir / "model.safetensors.index.json";
+        write_raw_file(index_path, index_json.data(), index_json.size());
+    };
+
+    // 1. Parent directory traversal (../outside.safetensors)
+    {
+        write_index("../outside.safetensors");
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(model_dir.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadModelWeightsFromDir(model_dir.string(), *ctx);
+            }));
+        }
+    }
+
+    // 2. Absolute shard path
+    {
+        write_index(outside_shard.string());
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(model_dir.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadModelWeightsFromDir(model_dir.string(), *ctx);
+            }));
+        }
+    }
+
+    // 3. Empty shard name
+    {
+        write_index("");
+        AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+            (void)LoadModelWeightsLazy(model_dir.string());
+        }));
+        if (ctx) {
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadModelWeightsFromDir(model_dir.string(), *ctx);
+            }));
+        }
+    }
+
+    // 4. Symlink inside model_dir pointing outside model_dir
+    {
+        const fs::path escape_link = model_dir / "escape_link.safetensors";
+        std::error_code ec;
+        fs::create_symlink(outside_shard, escape_link, ec);
+        if (!ec) {
+            write_index("escape_link.safetensors");
+            AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                (void)LoadModelWeightsLazy(model_dir.string());
+            }));
+            if (ctx) {
+                AILA_EXPECT_TRUE(results, throws_runtime_error([&] {
+                    (void)LoadModelWeightsFromDir(model_dir.string(), *ctx);
+                }));
+            }
+            fs::remove(escape_link, ec);
+        }
+    }
+
+    // 5. Valid sharded model inside model_dir (absolute and relative model_dir)
+    {
+        write_index("model-00001-of-00001.safetensors");
+        ModelWeights lazy_abs = LoadModelWeightsLazy(model_dir.string());
+        AILA_EXPECT_EQ_SIZE(results, lazy_abs.host_size(), 1);
+        AILA_EXPECT_TRUE(results, lazy_abs.has_host("w"));
+
+        if (ctx) {
+            ModelWeights eager_abs = LoadModelWeightsFromDir(model_dir.string(), *ctx);
+            AILA_EXPECT_EQ_SIZE(results, eager_abs.size(), 1);
+            AILA_EXPECT_TRUE(results, eager_abs.has("w"));
+        }
+
+        // Relative model_dir path
+        const fs::path orig_cwd = fs::current_path();
+        fs::current_path(root.path);
+        try {
+            ModelWeights lazy_rel = LoadModelWeightsLazy("model");
+            AILA_EXPECT_EQ_SIZE(results, lazy_rel.host_size(), 1);
+            AILA_EXPECT_TRUE(results, lazy_rel.has_host("w"));
+            if (ctx) {
+                ModelWeights eager_rel = LoadModelWeightsFromDir("model", *ctx);
+                AILA_EXPECT_EQ_SIZE(results, eager_rel.size(), 1);
+                AILA_EXPECT_TRUE(results, eager_rel.has("w"));
+            }
+        } catch (...) {
+            fs::current_path(orig_cwd);
+            throw;
+        }
+        fs::current_path(orig_cwd);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -225,6 +677,10 @@ int main() {
     erase_with_prefix_removes_only_matching_weights(results);
     erase_with_prefix_ignores_empty_prefix(results);
     test_lazy_loading_synthetic(results);
+    test_parse_header_validation(results);
+    test_header_bounds_validation(results);
+    test_tensor_span_and_shape_validation(results);
+    test_shard_path_containment(results);
     test_lazy_loading_real_qwen4exp_if_present(results);
 
     std::cout << "AilaSafeTensorsTests: " << results.passed
