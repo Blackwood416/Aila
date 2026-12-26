@@ -33,7 +33,11 @@ def default_worker_dir(profile: str) -> str:
             "dev-aot": "build-aot",
             "release": "build-release",
         }[profile]
-    return "build-dg2"
+    return {
+        "dev": "build-dg2",
+        "dev-aot": "build-dg2",
+        "release": "build-dg2-release",
+    }[profile]
 
 
 def default_server_dir(worker_dir: str) -> str:

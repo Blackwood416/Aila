@@ -33,7 +33,7 @@ python tests/server/socket_tests.py --server build-server/AilaServer.exe --worke
 
 For `Qwen4Exp` or GPU kernel changes, also run the relevant GPU unit tests (never disable warmup during real-model validation unless specifically diagnosing warmup itself):
 ```powershell
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
+pwsh -NoProfile -File tools/verify-q4e.ps1 -BuildDir build-aot -Tier fast
 ```
 
 ### Linux

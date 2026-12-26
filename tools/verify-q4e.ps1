@@ -105,30 +105,23 @@ $fastTargets = @(
     "AilaQwen4ExpExpertReaderTests"
 )
 
-$ctestTargets = $fastTargets + @(
+$realTargets = @(
     "Aila",
-    "AilaQwen4ExpKernelTests",
     "AilaQwen4ExpModuleTests",
-    "AilaQwen4ExpGenerationTests",
-    "AilaQwen4ExpToleranceTests",
-    "AilaQwen4ExpAdaptiveCacheTests",
-    "AilaFakeInferenceWorker",
-    "AilaShared",
-    "AilaInference",
-    "AilaInferencePipeTests"
+    "AilaQwen4ExpToleranceTests"
 )
 
 if (-not $SkipBuild) {
     if ($Targets.Count -gt 0) {
         Invoke-IncrementalBuild -BuildTargets $Targets
-    } elseif ($Tier -eq "build") {
+    } elseif ($Tier -in @("build", "ctest", "all")) {
         Invoke-IncrementalBuild -BuildTargets @()
     } elseif ($Tier -eq "fast") {
         Invoke-IncrementalBuild -BuildTargets $fastTargets
+    } elseif ($Tier -eq "real") {
+        Invoke-IncrementalBuild -BuildTargets $realTargets
     } elseif ($Tier -eq "decode") {
         Invoke-IncrementalBuild -BuildTargets @("Aila")
-    } else {
-        Invoke-IncrementalBuild -BuildTargets $ctestTargets
     }
 }
 
@@ -161,12 +154,6 @@ if ($Tier -in @("ctest", "all")) {
     $results += Invoke-Step "Bnb4BitLinear Kernel Tests" {
         & ".\$BuildDir\AilaBnb4BitLinearKernelTests.exe"
     }
-    $results += Invoke-Step "MoE Expert XMX Pipeline Tests" {
-        & ".\$BuildDir\AilaMoeExpertXmxTests.exe"
-    }
-    $results += Invoke-Step "Qwen4Exp Operator Kernel Suite" {
-        & ".\$BuildDir\AilaQwen4ExpKernelTests.exe"
-    }
     $results += Invoke-Step "CTest qwen4_exp Suite" {
         ctest --test-dir $BuildDir -L qwen4_exp -j $CpuJobs --output-on-failure
     }
@@ -193,30 +180,10 @@ if ($Tier -in @("real", "all")) {
         }
     }
     $results += Invoke-Step "Real-Model Tolerance & E2E Generation (--model)" {
-        $prevWarmup = $env:AILA_INIT_WARMUP
-        try {
-            $env:AILA_INIT_WARMUP = "0"
-            & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --model $Model
-        } finally {
-            if ($null -eq $prevWarmup) {
-                Remove-Item Env:\AILA_INIT_WARMUP -ErrorAction SilentlyContinue
-            } else {
-                $env:AILA_INIT_WARMUP = $prevWarmup
-            }
-        }
+        & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --model $Model
     }
     $results += Invoke-Step "Real-Model Preset & Interior Checkpoint (--preset-model)" {
-        $prevWarmup = $env:AILA_INIT_WARMUP
-        try {
-            $env:AILA_INIT_WARMUP = "0"
-            & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --preset-model $Model
-        } finally {
-            if ($null -eq $prevWarmup) {
-                Remove-Item Env:\AILA_INIT_WARMUP -ErrorAction SilentlyContinue
-            } else {
-                $env:AILA_INIT_WARMUP = $prevWarmup
-            }
-        }
+        & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --preset-model $Model
     }
     $results += Invoke-Step "Real-Model Prefill Benchmark (7764 tokens, chunk 8192)" {
         pwsh -NoProfile -File "$RepoRoot\tools\prefill-bench.ps1" -Tokens @(7878) -Chunk 8192 -Model $Model -Exe "$BuildDir\Aila.exe"

@@ -142,7 +142,7 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier build -Targets Aila,AilaQwen4Ex
 # Tier 1 (Fast Inner Loop, ~2 min): Operator & kernel unit suites (Bnb4BitLinear, GDN, MoeExpertXmx, HostArena, ArenaVerify, ExpertReader)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
 
-# Tier 2 (Pre-Commit Gate, ~6 min): Tier 1 + Qwen4ExpKernelTests + CTest 'qwen4_exp' (11 suites) + CTest 'cpu|abi' (20 suites)
+# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (17 suites) + CTest 'cpu|abi' (32 suites)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
 
 # Tier 3 (Real-Model & Preset Promotion Gate, ~5 min): Real-model E2E tolerance (--model), preset interior-checkpoint parity (--preset-model), and 8K prefill benchmark
