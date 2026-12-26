@@ -81,15 +81,32 @@ struct PreparedChat {
     bool autoMaxNewTokens = false;
     // True when B3-3 auto answer-room thinking reserve populated options.thinkingBudget.
     bool autoThinkingReserve = false;
+    // True when this request originated from POST /v1/completions (legacy raw text completion).
+    bool isTextCompletion = false;
+    // True when /v1/completions requested echo=true (prepend rawPromptText to completion output).
+    bool echoPrompt = false;
+    std::string rawPromptText;
+    // OpenAI / client compatibility fields that were accepted and ignored rather than rejected.
+    std::vector<std::string> ignoredFields;
     uint64_t cachedPromptTokens = 0; // Server-owned exact prefix reuse, not a request field.
+    // OpenAI / llama.cpp-style cache_prompt (default true). When false, disables
+    // server-owned prefix cache lookup and retention for this request.
+    bool cachePrompt = true;
 };
 
-// Strict text and function-tool OpenAI-style input (plus data-URI image parts when
-// settings.allowVision is true). Unknown fields and unsupported features
-// are rejected before template rendering or inference admission. The full
-// prompt + requested generation must fit the Session, including reused tokens.
+// OpenAI-compatible chat request preparation (text, function tools, and
+// optional data-URI image parts when settings.allowVision is true).
+// Unsupported OpenAI compatibility fields and unknown client extension fields
+// are ignored (and recorded in prepared.ignoredFields) rather than rejected,
+// while template overrides are never forwarded to the template engine.
 PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer,
                          const ChatSettings& settings);
+
+// OpenAI-compatible legacy text completion request preparation (/v1/completions).
+// Tokenizes raw prompt text (or accepts token ID arrays) without applying any
+// chat template or reasoning/tool output splitting.
+PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer,
+                               const ChatSettings& settings);
 
 // Prepare an OpenAI-style chat request (text and optional data-URI images) for
 // an IPC v1 external chat backend such as DiffusionGemma, where template

@@ -142,7 +142,7 @@
     const fetchInit = (init && typeof init === 'object') ? { ...init } : {};
     const skipAuthPrompt = Boolean(fetchInit.skipAuthPrompt);
     delete fetchInit.skipAuthPrompt;
-    const isProtectedUrl = typeof url === 'string' && (url.startsWith('/v1/') || url.startsWith('/api/'));
+    const isProtectedUrl = typeof url === 'string' && (url.startsWith('/v1/') || url.startsWith('/api/') || url === '/health');
     if (isProtectedUrl && state.apiKey) {
       const headers = new Headers(fetchInit.headers || {});
       if (!headers.has('Authorization')) {
@@ -802,12 +802,12 @@
         contentEl._liveCommittedLen = 0;
         contentEl._liveCommittedHead = '';
         contentEl._liveTailKey = '';
-        contentEl._liveBoundaryState = { scanPos: 0, fence: null, hasContent: false, lastSafe: 0 };
+        contentEl._liveBoundaryState = { scanPos: 0, fence: null, mathFence: null, hasContent: false, lastSafe: 0 };
         contentEl._liveLang = lang;
         contentEl._liveMsgId = msg.id;
       } else if (!contentEl._liveBoundaryState) {
         const seeded = contentEl._liveCommittedLen || 0;
-        contentEl._liveBoundaryState = { scanPos: seeded, fence: null, hasContent: false, lastSafe: seeded };
+        contentEl._liveBoundaryState = { scanPos: seeded, fence: null, mathFence: null, hasContent: false, lastSafe: seeded };
       }
       const norm = normalizeLiveContent(contentEl, content, canReuse);
       const splitPos = mdApi.splitStableBoundary(norm, contentEl._liveBoundaryState);
@@ -987,7 +987,8 @@
         '<span class="session-actions">' +
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
-        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
+        '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
         '</span>';
       list.appendChild(item);
     }
@@ -2261,7 +2262,10 @@
     const tel = state.lastTelemetry;
     pill.classList.remove('ok', 'err', 'is-generating', 'is-reading', 'is-queued');
 
-    if (!state.healthReachable || !h) {
+    if (state.server.status === 'auth_required') {
+      pill.classList.add('err');
+      textEl.textContent = t('healthAuthRequired');
+    } else if (!state.healthReachable || !h) {
       pill.classList.add('err');
       textEl.textContent = state.lastHealth === null && state.server.status === 'connecting'
         ? t('healthConnecting')
@@ -2537,7 +2541,38 @@
 
   async function refreshHealth() {
     try {
-      const resp = await fetch('/health');
+      const resp = await apiFetch('/health', { skipAuthPrompt: true });
+      if (resp.status === 401) {
+        state.healthReachable = true;
+        state.server.authRequired = true;
+        let isInit = false;
+        try {
+          const zResp = await fetch('/healthz', { cache: 'no-store' });
+          const zData = await zResp.json().catch(() => null);
+          if (zData && (zData.initializing === true || zData.status === 'initializing')) {
+            isInit = true;
+            state.server.status = 'initializing';
+            state.lastHealth = zData;
+            if (!state.initUi.restarting && !state.initUi.active) showInitOverlay(true);
+            else if (state.initUi.active) renderInitOverlay(zData);
+          }
+        } catch { /* ignore /healthz probe errors */ }
+        if (!isInit) {
+          if (state.initUi.active && !state.initUi.restarting) showInitOverlay(false);
+          state.server.status = 'auth_required';
+          updateAuthUi();
+          if (
+            !state.authPromptDismissed &&
+            !state.initUi.restarting &&
+            $('auth-modal') &&
+            $('auth-modal').classList.contains('hidden')
+          ) {
+            openAuthModal(true, { reason: state.apiKey ? 'unauthorized' : 'required' });
+          }
+        }
+        updateModelUi();
+        return;
+      }
       const data = await resp.json();
       applyHealthSnapshot(data, resp.ok && data.status === 'ok');
       updateModelUi();
@@ -2964,14 +2999,14 @@
       while (Date.now() < deadline) {
         try {
           if (sameOrigin) {
-            const hResp = await fetch('/health', { cache: 'no-store' });
+            const hResp = await fetch('/healthz', { cache: 'no-store' });
             const hData = await hResp.json().catch(() => null);
             if (hData && (hResp.ok || hData.initializing === true || hData.status === 'initializing' || hData.status === 'ok')) {
               window.location.reload();
               return;
             }
           } else {
-            await fetch(targetUrl + '/health', { mode: 'no-cors', cache: 'no-store' });
+            await fetch(targetUrl + '/healthz', { mode: 'no-cors', cache: 'no-store' });
             window.location.href = targetUrl + '/';
             return;
           }
@@ -3038,7 +3073,7 @@
 
     const curlCode =
       '# 1. Health & telemetry check\n' +
-      'curl -s "' + baseUrl + '/health"\n\n' +
+      'curl -s "' + baseUrl + '/health"' + (authReq ? ' \\\n' + curlAuth.trimEnd() : '') + '\n\n' +
       '# 2. Non-streaming chat completion\n' +
       'curl -s "' + baseUrl + '/v1/chat/completions" \\\n' +
       curlAuth +
@@ -3181,8 +3216,10 @@
       '<h3>' + esc(t('apiEndpointsTitle')) + '</h3>' +
       '<div class="api-endpoints">' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/health</span><span class="muted">' + esc(t('apiEpHealthDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/healthz</span><span class="muted">' + esc(t('apiEpHealthzDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/v1/models</span><span class="muted">' + esc(t('apiEpModelsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/chat/completions</span><span class="muted">' + esc(t('apiEpChatDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/completions</span><span class="muted">' + esc(t('apiEpCompletionsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/transcriptions</span><span class="muted">' + esc(t('apiEpAsrDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/alignments</span><span class="muted">' + esc(t('apiEpAlignDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/speech</span><span class="muted">' + esc(t('apiEpTtsDesc')) + '</span></div>' +
@@ -3626,6 +3663,56 @@
       });
     }
 
+    function deleteSessionById(id) {
+      const targetSession = getSessionById(id);
+      if (!targetSession) return;
+      const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
+      const live = isSessionStreaming(id);
+      if (live) {
+        if (!window.confirm(t('confirmDeleteStreamingSession', { title }))) return;
+        const streamCtx = state.activeStreams.get(id);
+        if (streamCtx && streamCtx.abortController) {
+          try { streamCtx.abortController.abort(); } catch { /* ignore */ }
+        }
+        state.activeStreams.delete(id);
+      } else if (Array.isArray(targetSession.messages) && targetSession.messages.length > 0) {
+        if (!window.confirm(t('confirmDeleteSession', { title }))) return;
+      }
+      revokeTtsForSession(targetSession);
+      state.sessions = state.sessions.filter((s) => s.id !== id);
+      state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
+      if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+      if (!state.sessions.length) {
+        state.paneEditIndex.clear();
+        createSession(true);
+      } else if (state.viewMode === 'grid') {
+        ensurePaneSessions();
+        saveState();
+        renderSessions();
+        for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
+          const pIdx = Number(pane.dataset.paneIdx);
+          if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
+            state.paneEditIndex.delete(pIdx);
+            syncConcurrentPane(pIdx, { clearInput: true });
+          }
+        }
+        refreshPaneSelectOptions();
+        updateModelUi();
+      } else {
+        saveState();
+        renderAll();
+      }
+      showToast(t('toastDeletedSession', { title }), 'info');
+    }
+
+    const topbarDelBtn = $('delete-current-session-btn');
+    if (topbarDelBtn) {
+      topbarDelBtn.addEventListener('click', () => {
+        const cur = getActiveSession();
+        if (cur) deleteSessionById(cur.id);
+      });
+    }
+
     $('clear-sessions-btn').addEventListener('click', () => {
       if (anyStreaming()) return;
       if (!window.confirm(t('confirmClearAllSessions'))) return;
@@ -3658,36 +3745,7 @@
         return;
       }
       if (e.target.closest('.delete-session-btn')) {
-        if (isSessionStreaming(id)) return;
-        const targetSession = getSessionById(id);
-        if (targetSession && Array.isArray(targetSession.messages) && targetSession.messages.length > 0) {
-          const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
-          if (!window.confirm(t('confirmDeleteSession', { title }))) return;
-        }
-        if (targetSession) revokeTtsForSession(targetSession);
-        state.sessions = state.sessions.filter((s) => s.id !== id);
-        state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
-        if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
-        if (!state.sessions.length) {
-          state.paneEditIndex.clear();
-          createSession(true);
-        } else if (state.viewMode === 'grid') {
-          ensurePaneSessions();
-          saveState();
-          renderSessions();
-          for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
-            const pIdx = Number(pane.dataset.paneIdx);
-            if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
-              state.paneEditIndex.delete(pIdx);
-              syncConcurrentPane(pIdx, { clearInput: true });
-            }
-          }
-          refreshPaneSelectOptions();
-          updateModelUi();
-        } else {
-          saveState();
-          renderAll();
-        }
+        deleteSessionById(id);
         return;
       }
       if (e.target.closest('.rename-session-btn')) {

@@ -218,11 +218,18 @@ function runBoundaryScannerEquivalenceTests() {
     'Header\n\n```cpp\nint main() {\n\n  return 0;\n}',
     // Blank lines with spaces and tabs
     'Line 1\n   \t  \nLine 2\n\nLine 3\n',
+    // Multiline and single-line LaTeX math blocks ($$ and \[)
+    'Intro\n\n$$\nE = mc^2\n\nF = ma\n$$\n\nAfter math.\n',
+    'Single line math:\n$$a^2 + b^2 = c^2$$\nNext paragraph.\n',
+    'Bracket math:\n\\[\n\\int_0^1 x^2 dx = \\frac{1}{3}\n\\]\nDone.\n',
+    'Single bracket:\n\\[x + y = z\\]\nTail',
+    // Open math block never closed
+    'Header\n\n$$\n\\sum_{i=1}^n i\n\nstill open',
   ];
 
   for (const doc of docs) {
     // 1-char streaming steps
-    const state1 = { scanPos: 0, fence: null, hasContent: false, lastSafe: 0 };
+    const state1 = { scanPos: 0, fence: null, mathFence: null, hasContent: false, lastSafe: 0 };
     for (let i = 1; i <= doc.length; i++) {
       const prefix = doc.slice(0, i);
       const inc = mdApi.splitStableBoundary(prefix, state1);
@@ -234,7 +241,7 @@ function runBoundaryScannerEquivalenceTests() {
     }
 
     // Variable chunk steps
-    const state2 = { scanPos: 0, fence: null, hasContent: false, lastSafe: 0 };
+    const state2 = { scanPos: 0, fence: null, mathFence: null, hasContent: false, lastSafe: 0 };
     for (let i = 7; i <= doc.length + 7; i += 7) {
       const prefix = doc.slice(0, Math.min(i, doc.length));
       const inc = mdApi.splitStableBoundary(prefix, state2);
@@ -245,11 +252,12 @@ function runBoundaryScannerEquivalenceTests() {
 
   // Defensive reset if state.scanPos > text.length
   {
-    const state = { scanPos: 500, fence: { ch: '`', len: 3, lang: 'js' }, hasContent: true, lastSafe: 400 };
+    const state = { scanPos: 500, fence: { ch: '`', len: 3, lang: 'js' }, mathFence: '$$', hasContent: true, lastSafe: 400 };
     const res = mdApi.splitStableBoundary('Short\n\nText', state);
     assert.equal(res, 7);
     assert.equal(state.scanPos, 7);
     assert.equal(state.fence, null);
+    assert.equal(state.mathFence, null);
   }
 }
 
