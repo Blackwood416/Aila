@@ -671,6 +671,24 @@ bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expe
     return ConstantTimeEqual(*token, expectedApiKey);
 }
 
+bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHeader, std::string_view expectedApiKey) noexcept {
+    if (expectedApiKey.empty()) return true;
+    // If Authorization header is present, validate it strictly so a wrong Bearer token
+    // is never silently overridden by another header.
+    if (!authHeader.empty()) {
+        return IsAuthorizedBearerHeader(authHeader, expectedApiKey);
+    }
+    if (!xApiKeyHeader.empty()) {
+        size_t begin = 0;
+        size_t end = xApiKeyHeader.size();
+        while (begin < end && (xApiKeyHeader[begin] == ' ' || xApiKeyHeader[begin] == '	')) ++begin;
+        while (end > begin && (xApiKeyHeader[end - 1] == ' ' || xApiKeyHeader[end - 1] == '	')) --end;
+        const std::string_view key = xApiKeyHeader.substr(begin, end - begin);
+        if (!key.empty()) return ConstantTimeEqual(key, expectedApiKey);
+    }
+    return false;
+}
+
 bool IsAuthorizedAdminBearerHeader(std::string_view authHeader, std::string_view expectedToken) noexcept {
     if (expectedToken.empty()) return false;
     const auto token = ExtractBearerToken(authHeader);
