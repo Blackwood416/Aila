@@ -161,6 +161,7 @@ bool IsValidApiKey(std::string_view value) noexcept;
 bool ConstantTimeEqual(std::string_view a, std::string_view b) noexcept;
 std::optional<std::string_view> ExtractBearerToken(std::string_view authHeader) noexcept;
 bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expectedApiKey) noexcept;
+bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHeader, std::string_view expectedApiKey) noexcept;
 
 Json::Value ParseStrictConfigJson(std::string_view body);
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);
