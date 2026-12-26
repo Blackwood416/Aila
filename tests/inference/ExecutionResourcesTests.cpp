@@ -285,7 +285,7 @@ void RunSampling(Context& context, Tensor& logits, Tensor& result, int vocab, in
     context.memcpy_h2d(logits.data(), hostLogits.data(), hostLogits.size() * sizeof(bf16));
     auto hostConfig = SamplingConfig(1);
     std::mt19937 rng(12345);
-    Expect(ops::sample_with_config(context, logits, vocab, hostConfig, {}, rng) == winner,
+    Expect(ops::sample_with_config(context, logits, vocab, hostConfig, std::vector<int>{}, rng) == winner,
            "Host sampling returned stale logits");
     Expect(ops::topk_sample(context, logits, vocab, 1.0f, 1) == winner,
            "Legacy top-k sampling did not reuse the correct host buffer");

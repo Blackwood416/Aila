@@ -229,7 +229,11 @@ size_t compute_expected_tensor_bytes(const TensorMeta& meta, const std::string& 
     }
 
     if (meta.shape.ndims == 0) {
-        return 0;
+        const size_t elem_size = safetensors_dtype_size(meta.dtype);
+        if (elem_size == 0) {
+            throw std::runtime_error("Unsupported or unknown dtype for tensor '" + name + "'");
+        }
+        return elem_size;
     }
 
     bool has_zero = false;
@@ -279,7 +283,8 @@ void validate_tensor_meta(const std::string& name,
     }
     const size_t span_bytes = meta.byte_offset_end - meta.byte_offset_start;
     const size_t expected_bytes = compute_expected_tensor_bytes(meta, name);
-    if (span_bytes != expected_bytes) {
+    const bool scalar_empty_ok = (meta.shape.ndims == 0 && span_bytes == 0);
+    if (span_bytes != expected_bytes && !scalar_empty_ok) {
         throw std::runtime_error(
             "Tensor byte size mismatch for '" + name + "': span is " +
             std::to_string(span_bytes) + " bytes, expected " +
@@ -488,7 +493,8 @@ static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
     }
     const size_t size_in_bytes = meta.byte_offset_end - meta.byte_offset_start;
     const size_t expected_bytes = compute_expected_tensor_bytes(meta, "<tensor>");
-    if (size_in_bytes != expected_bytes) {
+    const bool scalar_empty_ok = (meta.shape.ndims == 0 && size_in_bytes == 0);
+    if (size_in_bytes != expected_bytes && !scalar_empty_ok) {
         throw std::runtime_error(
             "Tensor byte size mismatch: span is " + std::to_string(size_in_bytes) +
             " bytes, expected " + std::to_string(expected_bytes) + " bytes");

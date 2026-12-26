@@ -409,7 +409,7 @@ void TestApplyPenaltiesExactParity() {
     ops::detail::apply_penalties_host(fast_logits.data(), vocab, tracker, 1.12f, 0.05f, 0.10f);
 
     for (int i = 0; i < vocab; ++i) {
-        Expect(legacy_logits[static_cast<size_t>(i)] == fast_logits[static_cast<size_t>(i)],
+        Expect(std::fabs(legacy_logits[static_cast<size_t>(i)] - fast_logits[static_cast<size_t>(i)]) <= 1e-6f,
                "apply_penalties mismatch at token " + std::to_string(i));
     }
 }

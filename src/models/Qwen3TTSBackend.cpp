@@ -954,7 +954,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     suppress_special_tokens(t_buf_.logits);
 
     // 采样得到首码 (codebook 0)
-    int first_token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, gen_config, {});
+    int first_token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, gen_config, std::vector<int>{});
     talker_kv_cache_.advance(total_prefill_len);
     current_talker_len_ = total_prefill_len;
 
@@ -1081,7 +1081,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         ops::rms_norm(ctx, final_hidden_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
 
         predictor_lm_heads_[0].forward(ctx, final_normed_pred, p_buf_.logits, 1);
-        int tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, gen_config, {});
+        int tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, gen_config, std::vector<int>{});
         frame_codes[1] = tok;
 
         predictor_kv_cache_.advance(2);
@@ -1149,7 +1149,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ops::rms_norm(ctx, emb_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
             predictor_lm_heads_[cb_idx].forward(ctx, final_normed_pred, p_buf_.logits, 1);
             
-            tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, tts_gen, {});
+            tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, tts_gen, std::vector<int>{});
             frame_codes[cb_idx + 1] = tok;
 
             predictor_kv_cache_.advance(1);
