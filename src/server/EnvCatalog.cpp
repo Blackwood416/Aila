@@ -340,19 +340,15 @@ Json::Value EnvCatalogToJson() {
     return arr;
 }
 
-Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& activeEnv,
-                                        const std::map<std::string, std::string>& savedEnv) {
-    std::set<std::string> keys;
-    for (const auto& spec : GetEnvCatalog()) {
-        keys.emplace(spec.key);
-    }
-    for (const auto& [k, _] : activeEnv) keys.insert(k);
-    for (const auto& [k, _] : savedEnv) keys.insert(k);
-
+Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& /*activeEnv*/,
+                                        const std::map<std::string, std::string>& /*savedEnv*/) {
+    // Only expose live host process values for cataloged environment variables.
+    // Uncataloged keys in activeEnv/savedEnv must not be looked up in the host
+    // environment, as they could otherwise be used to read arbitrary process secrets.
     Json::Value obj(Json::objectValue);
-    for (const auto& k : keys) {
-        if (const auto val = ReadProcessEnvUtf8(k)) {
-            obj[k] = *val;
+    for (const auto& spec : GetEnvCatalog()) {
+        if (const auto val = ReadProcessEnvUtf8(spec.key)) {
+            obj[std::string(spec.key)] = *val;
         }
     }
     return obj;

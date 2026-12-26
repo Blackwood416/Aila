@@ -495,6 +495,91 @@ void TestCorsAndApiKeyAuth() {
                  "Control chars in restart_required.api_key must fail");
 }
 
+void TestActiveEnvEffectiveCatalogAllowlist() {
+    using namespace aila::server;
+
+    struct ScopedEnvRestore {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit ScopedEnvRestore(std::string k) : key(std::move(k)), prev(ReadProcessEnvUtf8(key)) {}
+        ~ScopedEnvRestore() {
+            if (prev.has_value()) {
+                SetProcessEnvUtf8(key, *prev);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    };
+
+    const ScopedEnvRestore restoreSecret("AILA_TEST_HOST_SECRET");
+    const ScopedEnvRestore restoreActiveSecret("AILA_TEST_ACTIVE_HOST_SECRET");
+    const ScopedEnvRestore restoreApiKey("AILA_SERVER_API_KEY");
+    const ScopedEnvRestore restoreCataloged("AILA_LOG_LEVEL");
+
+    Expect(SetProcessEnvUtf8("AILA_TEST_HOST_SECRET", "host-secret-value-42"),
+           "Set uncataloged host secret env var");
+    Expect(SetProcessEnvUtf8("AILA_TEST_ACTIVE_HOST_SECRET", "active-host-secret-84"),
+           "Set active uncataloged host secret env var");
+    Expect(SetProcessEnvUtf8("AILA_SERVER_API_KEY", "env-api-key-secret-99"),
+           "Set AILA_SERVER_API_KEY host env var");
+    Expect(SetProcessEnvUtf8("AILA_LOG_LEVEL", "debug"),
+           "Set cataloged AILA_LOG_LEVEL host env var");
+
+    PersistentServerConfig active;
+    active.restartRequired.model = "models/qwen3";
+    active.restartRequired.env["AILA_TEST_ACTIVE_HOST_SECRET"] = "configured-active-placeholder";
+    PersistentServerConfig saved = active;
+
+    const Json::Value customEnvPatch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "env": {
+                "AILA_TEST_HOST_SECRET": "configured-saved-placeholder",
+                "AILA_LOG_LEVEL": "warning"
+            }
+        }
+    })");
+    ApplyConfigPatch(customEnvPatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.env.at("AILA_TEST_HOST_SECRET") == "configured-saved-placeholder",
+           "Custom non-reserved env key remains editable in saved config");
+
+    const Json::Value apiPayload = BuildApiConfigPayload(
+        TestPath(L"C:\\Aila\\aila-server.json"),
+        true, true, active, saved, 32768, 4096);
+    const Json::Value& effective = apiPayload["active_env_effective"];
+    Expect(effective.isObject(), "active_env_effective must be a JSON object");
+    Expect(!effective.isMember("AILA_TEST_HOST_SECRET"),
+           "active_env_effective must omit uncataloged saved env key");
+    Expect(!effective.isMember("AILA_TEST_ACTIVE_HOST_SECRET"),
+           "active_env_effective must omit uncataloged active env key");
+    Expect(!effective.isMember("AILA_SERVER_API_KEY"),
+           "active_env_effective must omit AILA_SERVER_API_KEY");
+    Expect(effective.isMember("AILA_LOG_LEVEL") && effective["AILA_LOG_LEVEL"].asString() == "debug",
+           "active_env_effective must still return live value for cataloged keys");
+
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string apiJsonText = Json::writeString(writer, apiPayload);
+    Expect(apiJsonText.find("host-secret-value-42") == std::string::npos,
+           "BuildApiConfigPayload must never emit uncataloged saved host env secret");
+    Expect(apiJsonText.find("active-host-secret-84") == std::string::npos,
+           "BuildApiConfigPayload must never emit uncataloged active host env secret");
+    Expect(apiJsonText.find("env-api-key-secret-99") == std::string::npos,
+           "BuildApiConfigPayload must never emit AILA_SERVER_API_KEY host env secret");
+
+    // Reserved auth key must be rejected case-insensitively in ApplyConfigPatch and ValidateRestartRequiredConfig.
+    for (const char* reservedKey : {"AILA_SERVER_API_KEY", "aila_server_api_key", "Aila_Server_Api_Key"}) {
+        const Json::Value reservedPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"env":{")") + reservedKey + R"(":"override"}}})");
+        ExpectThrows([&] { ApplyConfigPatch(reservedPatch, saved, 4096, false, nullptr); },
+                     std::string("ApplyConfigPatch must reject reserved env key ") + reservedKey);
+
+        RestartRequiredConfig directCfg = saved.restartRequired;
+        directCfg.env[reservedKey] = "override";
+        ExpectThrows([&] { ValidateRestartRequiredConfig(directCfg, false); },
+                     std::string("ValidateRestartRequiredConfig must reject reserved env key ") + reservedKey);
+    }
+}
+
 void TestForcedAlignerConfigAndPayload() {
     using namespace aila::server;
 
@@ -2256,6 +2341,7 @@ int main() {
         TestMediaHelpers();
         TestCliOpenAndRestartHelpers();
         TestCorsAndApiKeyAuth();
+        TestActiveEnvEffectiveCatalogAllowlist();
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
