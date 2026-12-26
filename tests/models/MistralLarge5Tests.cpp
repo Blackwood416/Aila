@@ -12,11 +12,13 @@
 #include <aurex/ops_mxfp4.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <malloc.h>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1842,12 +1844,324 @@ void test_l0_dsa_sparse_pipeline_ctrl(Context& ctx) {
     check_close_bf16("l0_dsa_sparse_pipeline_attn", ho_l, ref_o, 2e-2f, 2e-2f);
 }
 
+void test_grouped_cpu_w2_and_ce_direct_prefill(Context& ctx) {
+    // 1. Grouped column-sparse CPU W2_col vs single-row CPU W2_col (exact parity across row_counts 1, 5, 16, 25)
+    {
+        const int L = 768, Eh = 256;
+        const int row_counts[4] = {1, 5, 16, 25};
+        int total_rows = 0;
+        for (int rc : row_counts) total_rows += rc;
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<std::vector<uint8_t>> w_cols(4), s_cols(4);
+        std::vector<bf16> h_all(static_cast<size_t>(total_rows) * Eh);
+        for (auto& v : h_all) {
+            const float x = dist(rng);
+            v = (x > 0.25f) ? bf16(x * 4.0f) : bf16(0.0f); // ~25% sparse non-negative
+        }
+        std::vector<float> out_ref(static_cast<size_t>(total_rows) * L, 0.0f);
+        std::vector<float> out_grp(static_cast<size_t>(total_rows) * L, 0.0f);
+        std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> single_tasks;
+        std::vector<ops::cpu::Mxfp4CpuGroupedW2Expert> grp_experts;
+
+        int row_off = 0;
+        for (int e = 0; e < 4; ++e) {
+            std::vector<float> w2(static_cast<size_t>(L) * Eh);
+            for (auto& v : w2) v = dist(rng);
+            std::vector<uint32_t> p2;
+            std::vector<uint8_t> s2;
+            aurex::quantize_mxfp4_host(w2.data(), L, Eh, p2, s2);
+            w_cols[e].resize(p2.size() * 4);
+            s_cols[e].resize(s2.size());
+            ops::cpu::transpose_mxfp4_w2_row_to_col(
+                reinterpret_cast<const uint8_t*>(p2.data()), s2.data(),
+                w_cols[e].data(), s_cols[e].data(), L, Eh);
+
+            ops::cpu::Mxfp4CpuGroupedW2Expert ge{};
+            ge.w2_weight = reinterpret_cast<const uint32_t*>(w_cols[e].data());
+            ge.w2_scales = s_cols[e].data();
+            ge.h_bf16 = h_all.data() + static_cast<size_t>(row_off) * Eh;
+            ge.out_ptr = out_grp.data() + static_cast<size_t>(row_off) * L;
+            ge.row_count = row_counts[e];
+            grp_experts.push_back(ge);
+
+            for (int r = 0; r < row_counts[e]; ++r) {
+                ops::cpu::Mxfp4CpuW2OnlyTask t{};
+                t.w2_weight = ge.w2_weight;
+                t.w2_scales = ge.w2_scales;
+                t.h_bf16 = ge.h_bf16 + static_cast<size_t>(r) * Eh;
+                t.out_ptr = out_ref.data() + static_cast<size_t>(row_off + r) * L;
+                single_tasks.push_back(t);
+            }
+            row_off += row_counts[e];
+        }
+        ops::cpu::CpuTilePool pool(4, 3);
+        ops::cpu::mxfp4_cpu_w2_col_batch_forward(single_tasks.data(), total_rows, nullptr, L, Eh, &pool);
+        ops::cpu::mxfp4_cpu_grouped_w2_col_batch_forward(grp_experts.data(), 4, L, Eh, &pool);
+        check_close("mxfp4_cpu_grouped_w2_vs_single", out_grp, out_ref, 1e-4f, 1e-4f);
+    }
+
+    // 2. ExpertCache prefill with large_pages=true (ordinal-1 Copy Engine direct DMA + overlapped grouped cpu_w2)
+    //    over 2 back-to-back layers vs pure-GPU reference.
+    {
+        const int L = 128, Eh = 128, E = 8, K = 2, T = 20;
+        std::mt19937 rng(888);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+        aila::MistralLarge5CacheConfig cfg_ref{};
+        cfg_ref.num_moe_layers = 2;
+        cfg_ref.num_experts_per_layer = E;
+        cfg_ref.latent_size = L;
+        cfg_ref.intermediate_size = Eh;
+        cfg_ref.top_k = K;
+        cfg_ref.staging_slots = 2;
+        cfg_ref.use_large_pages = false;
+        cfg_ref.enable_cpu_overlap = false;
+        cfg_ref.prefill_cpu_max_rows = 0;
+        cfg_ref.enable_adaptive_swap = false;
+
+        aila::MistralLarge5CacheConfig cfg_ce = cfg_ref;
+        cfg_ce.use_large_pages = true; // exercises ordinal-1 CE direct DMA if large pages available!
+        cfg_ce.enable_cpu_overlap = true;
+        cfg_ce.cpu_threads = 4;
+        cfg_ce.cpu_exact_f32 = true;
+        cfg_ce.prefill_cpu_max_rows = 4;
+
+        aila::MistralLarge5ExpertCache cache_ref, cache_ce;
+        std::string err;
+        if (!cache_ref.AllocateSynthetic(ctx, cfg_ref, /*num_gpu_slots=*/4, &err) ||
+            !cache_ce.AllocateSynthetic(ctx, cfg_ce, /*num_gpu_slots=*/4, &err)) {
+            std::printf("[FAIL] ce_direct_prefill alloc: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        for (int l = 0; l < 2; ++l) {
+            for (int e = 0; e < E; ++e) {
+                std::vector<float> w1(static_cast<size_t>(Eh) * L), w2(static_cast<size_t>(L) * Eh);
+                for (auto& v : w1) v = dist(rng);
+                for (auto& v : w2) v = dist(rng);
+                std::vector<uint32_t> p1, p2;
+                std::vector<uint8_t> s1, s2;
+                aurex::quantize_mxfp4_host(w1.data(), Eh, L, p1, s1);
+                aurex::quantize_mxfp4_host(w2.data(), L, Eh, p2, s2);
+                cache_ref.WriteSyntheticExpert(l, e, p1.data(), s1.data(), p2.data(), s2.data());
+                cache_ce.WriteSyntheticExpert(l, e, p1.data(), s1.data(), p2.data(), s2.data());
+            }
+        }
+
+        std::vector<bf16> lat(static_cast<size_t>(T) * L);
+        for (auto& v : lat) v = bf16(dist(rng) * 3.0f);
+        // Mix small-hit, large-hit, small-cold (CPU), and large-cold (CE direct DMA + GPU XMX) across 2 layers!
+        std::vector<int32_t> ids(static_cast<size_t>(T) * K);
+        for (int t = 0; t < T; ++t) {
+            ids[t * K + 0] = (t < 10) ? 0 : ((t < 15) ? 1 : (2 + (t % 2))); // hits (0,1) + small cold (2,3)
+            ids[t * K + 1] = (t < 12) ? 4 : (5 + (t % 3));                  // large cold (4) + small cold (5,6,7)
+        }
+        Tensor t_lat = Tensor::allocate(ctx, {T, L}, aila::DType::bf16);
+        Tensor t_ids = Tensor::allocate(ctx, {T, K}, aila::DType::s32);
+        Tensor out_r = Tensor::allocate(ctx, {T, K, L}, aila::DType::f32);
+        Tensor out_c = Tensor::allocate(ctx, {T, K, L}, aila::DType::f32);
+        ctx.memcpy_h2d(t_lat.data(), lat.data(), lat.size() * 2);
+        ctx.memcpy_h2d(t_ids.data(), ids.data(), ids.size() * 4);
+
+        for (int l = 0; l < 2; ++l) {
+            ctx.queue().memset(out_r.data(), 0, out_r.size_bytes());
+            ctx.queue().memset(out_c.data(), 0, out_c.size_bytes());
+            cache_ref.ForwardLayer(ctx, l, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), out_r.data_as<float>(), T);
+            cache_ce.BeginPrefillLayerAsync(ctx, l, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), T);
+            cache_ce.FinishPrefillLayer(ctx, l, t_lat.data_as<bf16>(), out_c.data_as<float>(), T);
+            ctx.synchronize();
+            std::vector<float> hr(static_cast<size_t>(T) * K * L), hc(static_cast<size_t>(T) * K * L);
+            ctx.memcpy_d2h(hr.data(), out_r.data(), hr.size() * 4);
+            ctx.memcpy_d2h(hc.data(), out_c.data(), hc.size() * 4);
+            std::string label = "prefill_ce_direct_overlapped_L" + std::to_string(l) +
+                                (cache_ce.UsingLargePages() ? "_lp1" : "_lp0");
+            check_close(label.c_str(), hc, hr, 5e-3f, 5e-3f);
+        }
+    }
+}
+
+void run_prefill_microbench(Context& ctx) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::printf("=== ML5 Prefill Microbench (T=1024) ===\n");
+    const int T = 1024, H = 24, nh = 4, kd = 128, vd = 64, S = 3, D = 3072;
+    const int q_dim = H * kd, k_dim = H * nh * kd, v_dim = H * nh * vd, o_dim = H * vd;
+
+    // 1. GDP scan_gated_norm vs gdp_householder_scan
+    {
+        Tensor qc = Tensor::allocate(ctx, {T, q_dim}, aila::DType::bf16);
+        Tensor kc = Tensor::allocate(ctx, {T, k_dim}, aila::DType::bf16);
+        Tensor vc = Tensor::allocate(ctx, {T, v_dim}, aila::DType::bf16);
+        Tensor db = Tensor::allocate(ctx, {T, H + H * nh}, aila::DType::f32);
+        Tensor dec = Tensor::allocate(ctx, {T, H}, aila::DType::f32);
+        Tensor bet = Tensor::allocate(ctx, {T, H * nh}, aila::DType::f32);
+        Tensor qkvg = Tensor::allocate(ctx, {T, q_dim + k_dim + v_dim + o_dim}, aila::DType::bf16);
+        Tensor alog = Tensor::allocate(ctx, {H}, aila::DType::bf16);
+        Tensor dtb = Tensor::allocate(ctx, {H}, aila::DType::bf16);
+        Tensor onw = Tensor::allocate(ctx, {o_dim}, aila::DType::bf16);
+        Tensor st = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+        Tensor out = Tensor::allocate(ctx, {T, o_dim}, aila::DType::bf16);
+        ctx.queue().memset(qc.data(), 0, qc.size_bytes());
+        ctx.queue().memset(kc.data(), 0, kc.size_bytes());
+        ctx.queue().memset(vc.data(), 0, vc.size_bytes());
+        ctx.queue().memset(db.data(), 0, db.size_bytes());
+        ctx.queue().memset(dec.data(), 0, dec.size_bytes());
+        ctx.queue().memset(bet.data(), 0, bet.size_bytes());
+        ctx.queue().memset(qkvg.data(), 0, qkvg.size_bytes());
+        ctx.queue().memset(alog.data(), 0, alog.size_bytes());
+        ctx.queue().memset(dtb.data(), 0, dtb.size_bytes());
+        ctx.queue().memset(onw.data(), 0, onw.size_bytes());
+        ctx.queue().memset(st.data(), 0, st.size_bytes());
+        ctx.synchronize();
+
+        // Warmup
+        ops::gdp_householder_scan_gated_norm(
+            ctx, qc, kc, vc, db, alog, dtb, qkvg, q_dim + k_dim + v_dim + o_dim, q_dim + k_dim + v_dim,
+            onw, st, out, T, H, nh, kd, vd, false, -10.0f, 1e-5f);
+        ctx.synchronize();
+
+        auto t0 = clk::now();
+        for (int i = 0; i < 32; ++i) {
+            ops::gdp_householder_scan_gated_norm(
+                ctx, qc, kc, vc, db, alog, dtb, qkvg, q_dim + k_dim + v_dim + o_dim, q_dim + k_dim + v_dim,
+                onw, st, out, T, H, nh, kd, vd, false, -10.0f, 1e-5f);
+        }
+        ctx.synchronize();
+        const double fused_ms = ms(t0, clk::now());
+
+        ops::gdp_householder_scan(ctx, qc, kc, vc, dec, bet, alog, dtb, st, out, T, H, nh, kd, vd, false, -10.0f);
+        ctx.synchronize();
+        t0 = clk::now();
+        for (int i = 0; i < 32; ++i) {
+            ops::gdp_householder_scan(ctx, qc, kc, vc, dec, bet, alog, dtb, st, out, T, H, nh, kd, vd, false, -10.0f);
+        }
+        ctx.synchronize();
+        const double unfused_ms = ms(t0, clk::now());
+        std::printf("[Bench] GDP scan 32x (T=1024): fused_slm=%.2f ms (%.2f ms/L), unfused_1sg=%.2f ms (%.2f ms/L)\n",
+                    fused_ms, fused_ms / 32.0, unfused_ms, unfused_ms / 32.0);
+    }
+
+    // 2. wide_read_rms_norm & wide_write_inplace
+    {
+        Tensor streams = Tensor::allocate(ctx, {T, S, D}, aila::DType::bf16);
+        Tensor upd = Tensor::allocate(ctx, {T, D}, aila::DType::bf16);
+        Tensor rl = Tensor::allocate(ctx, {S}, aila::DType::bf16);
+        Tensor nw = Tensor::allocate(ctx, {D}, aila::DType::bf16);
+        ctx.queue().memset(streams.data(), 0, streams.size_bytes());
+        ctx.queue().memset(upd.data(), 0, upd.size_bytes());
+        ctx.queue().memset(rl.data(), 0, rl.size_bytes());
+        ctx.queue().memset(nw.data(), 0, nw.size_bytes());
+        ctx.synchronize();
+        ops::wide_read_rms_norm(ctx, streams, rl, nw, upd, T, S, D, 1e-5f);
+        ops::wide_write_inplace(ctx, streams, upd, rl, rl, T, S, D, 0.5f);
+        ctx.synchronize();
+        auto t0 = clk::now();
+        for (int i = 0; i < 100; ++i) ops::wide_read_rms_norm(ctx, streams, rl, nw, upd, T, S, D, 1e-5f);
+        ctx.synchronize();
+        const double r_ms = ms(t0, clk::now());
+        t0 = clk::now();
+        for (int i = 0; i < 72; ++i) ops::wide_write_inplace(ctx, streams, upd, rl, rl, T, S, D, 0.5f);
+        ctx.synchronize();
+        const double w_ms = ms(t0, clk::now());
+        std::printf("[Bench] wide_read 100x=%.2f ms, wide_write 72x=%.2f ms\n", r_ms, w_ms);
+    }
+
+    // 3. Copy Engine DMA bandwidth: sycl::malloc_host vs alloc_large_host vs memcpy
+    {
+        const size_t bytes = 50ULL << 20; // 50 MiB (~16 cold experts)
+        void* dev_buf = ctx.alloc_device(bytes);
+        void* pin_buf = sycl::malloc_host(bytes, ctx.queue());
+        void* large_buf = nullptr;
+        bool is_large = false;
+        try {
+            large_buf = ctx.alloc_large_host(bytes);
+            is_large = (large_buf != nullptr);
+        } catch (...) {}
+        if (!large_buf) large_buf = _aligned_malloc(bytes, 4096);
+        std::memset(pin_buf, 1, bytes);
+        std::memset(large_buf, 2, bytes);
+
+        auto& actx = ctx.aurex();
+        const int iters = 20;
+        // 3a. SYCL queue memcpy from pinned
+        ctx.queue().memcpy(dev_buf, pin_buf, bytes).wait();
+        auto t0 = clk::now();
+        for (int i = 0; i < iters; ++i) ctx.queue().memcpy(dev_buf, pin_buf, bytes);
+        ctx.queue().wait();
+        double sycl_pin_ms = ms(t0, clk::now());
+
+        // 3b. Aurex Copy Engine (ordinal 1) from pinned
+        actx.copy_sync(dev_buf, pin_buf, bytes);
+        t0 = clk::now();
+        for (int i = 0; i < iters; ++i) actx.copy_async(dev_buf, pin_buf, bytes);
+        actx.sync_copy();
+        double ce_pin_ms = ms(t0, clk::now());
+
+        // 3c. Aurex Copy Engine (ordinal 1) DIRECTLY from large-page / pageable host!
+        double ce_direct_ms = -1.0;
+        try {
+            actx.copy_sync(dev_buf, large_buf, bytes);
+            t0 = clk::now();
+            for (int i = 0; i < iters; ++i) actx.copy_async(dev_buf, large_buf, bytes);
+            actx.sync_copy();
+            ce_direct_ms = ms(t0, clk::now());
+        } catch (const std::exception& e) {
+            std::printf("[Bench] CE direct from large_host failed: %s\n", e.what());
+        }
+
+        // 3d. Single-thread vs 8-thread memcpy large_buf -> pin_buf
+        std::memcpy(pin_buf, large_buf, bytes);
+        t0 = clk::now();
+        for (int i = 0; i < iters; ++i) std::memcpy(pin_buf, large_buf, bytes);
+        double mc1_ms = ms(t0, clk::now());
+
+        ops::cpu::CpuTilePool pool(8, 3);
+        t0 = clk::now();
+        for (int i = 0; i < iters; ++i) {
+            pool.ParallelFor(16, [&](int first, int last) {
+                const size_t chunk = bytes / 16;
+                for (int c = first; c < last; ++c) {
+                    std::memcpy(static_cast<uint8_t*>(pin_buf) + c * chunk,
+                                static_cast<const uint8_t*>(large_buf) + c * chunk, chunk);
+                }
+            });
+        }
+        double mc8_ms = ms(t0, clk::now());
+
+        const double total_gb = (static_cast<double>(bytes) * iters) / (1024.0 * 1024.0 * 1024.0);
+        std::printf("[Bench] H2D 1.0 GiB (large_pages=%d, has_ce=%d): sycl_pin=%.2f GB/s (%.1fms), ce_pin=%.2f GB/s (%.1fms), ce_direct=%.2f GB/s (%.1fms), memcpy1T=%.2f GB/s, memcpy8T=%.2f GB/s\n",
+                    is_large ? 1 : 0, actx.device_info().has_dedicated_copy_engine ? 1 : 0,
+                    total_gb / (sycl_pin_ms / 1000.0), sycl_pin_ms,
+                    total_gb / (ce_pin_ms / 1000.0), ce_pin_ms,
+                    (ce_direct_ms > 0.0) ? (total_gb / (ce_direct_ms / 1000.0)) : 0.0, ce_direct_ms,
+                    total_gb / (mc1_ms / 1000.0),
+                    total_gb / (mc8_ms / 1000.0));
+
+        ctx.free_device(dev_buf);
+        sycl::free(pin_buf, ctx.queue());
+        if (is_large) ctx.free_host(large_buf);
+        else _aligned_free(large_buf);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bool bench_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench") bench_only = true;
+    }
     try {
         auto ctx = Context::make_primary_context();
+        if (bench_only) {
+            run_prefill_microbench(*ctx);
+            return 0;
+        }
         test_wide_and_clamped_relu2(*ctx);
         test_gdp_conv_and_scan(*ctx);
         test_dsa_and_router(*ctx);
@@ -1865,6 +2179,7 @@ int main() {
         test_gpu_dsa_indexer_topk_exact(*ctx);
         test_prefill_dsa_mqa_slm_vs_ref(*ctx);
         test_l0_dsa_sparse_pipeline_ctrl(*ctx);
+        test_grouped_cpu_w2_and_ce_direct_prefill(*ctx);
         test_real_metadata_and_tokenizer();
         if (g_failures > 0) {
             std::printf("[FAILED] %d failures\n", g_failures);

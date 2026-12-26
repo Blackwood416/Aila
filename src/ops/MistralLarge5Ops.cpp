@@ -1,4 +1,5 @@
 #include "MistralLarge5Ops.hpp"
+#include <aurex/ops_llm_ext.hpp>
 
 #include <sycl/sycl.hpp>
 #include <algorithm>
@@ -348,6 +349,17 @@ void gdp_householder_scan_gated_norm(Context& ctx,
                                      float decay_lb,
                                      float eps) {
     if (tokens <= 0 || H <= 0 || nh <= 0 || kd <= 0 || vd <= 0) return;
+    if (aurex::gdp_householder_scan_gated_norm_bf16(
+            ctx.aurex(),
+            q_c.data_as<bf16>(), k_c.data_as<bf16>(), v_c.data_as<bf16>(),
+            decay_beta_f32.data_as<float>(),
+            A_log.data_as<bf16>(), dt_bias.data_as<bf16>(),
+            gate_src_bf16.data_as<bf16>(), gate_row_stride, gate_col_offset,
+            o_norm_w.data_as<bf16>(),
+            ssm_state_f32.data_as<float>(), out_norm_bf16.data_as<bf16>(),
+            tokens, H, nh, kd, vd, has_decay_lb, decay_lb, eps)) {
+        return;
+    }
     const bool fast_ok = (nh <= 8) && (kd <= 256) && (vd <= 128) &&
                          ((kd % 16) == 0) && ((vd % 16) == 0) && (nh * kd <= 2048);
     if (!fast_ok) {

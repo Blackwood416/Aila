@@ -557,7 +557,7 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_ML5_GPU_SLOTS` | int | `-1` (auto) | GPU-resident W1-only MXFP4 expert slots (`-1` sizes automatically from live DXGI VRAM; full column-major `W2_col` stays permanently in the Host RAM arena, initialized in descending `router_biases` order). |
-| `AILA_ML5_STAGING_SLOTS` | int | `16` | Expert slots per ping-pong H2D staging bank (2 banks). |
+| `AILA_ML5_STAGING_SLOTS` | int | `6` | Expert slots per ping-pong H2D staging bank (2 banks). |
 | `AILA_ML5_VRAM_RESERVE_MB` | int | `950` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
 | `AILA_ML5_PREFILL_CHUNK` | int | `1024` | Maximum prompt tokens processed per prefill chunk. |
 | `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
@@ -567,13 +567,13 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_ML5_CPU_OVERLAP` | bool | `1` | Overlap AVX2 CPU cold-expert execution with GPU `self_attn` + shared expert via pre-mixer routing and pinned host output readback (`0` uses pure GPU PCIe staging). |
 | `AILA_ML5_CPU_THREADS` | int | `clamp(cores - 2, 1, 16)` | `CpuTilePool` threads for cold MXFP4 experts (`16` on an 18-core host: caller pinned to core 2, 15 workers on cores 3..17, cores 0..1 reserved for OS/WDDM). |
 | `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8/U8-AVX2 sparse-block dot products (`0`). |
-| `AILA_ML5_PREFILL_CPU_MAX_ROWS` | int | `24` | Cold-expert prefill buckets with `rows <= threshold` run asynchronously on grouped AVX2 CPU in parallel with GPU mixer/shared and zero-transpose `W2_col` XMX grouped GEMM (`0` disables). W1-hit prefill buckets automatically route sparse `W2_col` to CPU up to `max(threshold * 4, 24)` rows. |
+| `AILA_ML5_PREFILL_CPU_MAX_ROWS` | int | `36` | Cold-expert prefill buckets with `rows <= threshold` run asynchronously on grouped AVX2 CPU in parallel with GPU mixer/shared and zero-transpose `W2_col` XMX grouped GEMM (`0` disables). W1-hit prefill buckets automatically route sparse `W2_col` to CPU up to `max(threshold * 4, 24)` rows. |
 | `AILA_ML5_L0_DECODE` | bool | `1` | Enable monolithic single-submit native Level Zero Regular Command List decode graph (`full_cl` for `pos < index_topk`, lazily constructed pure-GPU Radix Top-K `sparse_cl` for `pos >= index_topk`) with hardware event sync (`0` falls back to Eager SYCL path). |
 | `AILA_ML5_ADAPTIVE_SWAP_FREQ` | int | `8` | Decode token interval for intra-layer hysteresis adaptive hot-expert replacement. |
 | `AILA_ML5_MAX_SWAPS` | int | `4` | Maximum total expert swaps per adaptive swap interval. |
 | `AILA_ML5_ADAPTIVE_SWAP_MIN_POS` | int | `16` | Minimum sequence length before adaptive expert swaps trigger. |
 | `AILA_ML5_ADAPTIVE_SWAP_DECAY` | float | `0.85` | Usage counter decay factor applied after each adaptive swap interval. |
-| `AILA_ML5_PROFILE` | bool | `0` | Print decode timing breakdown (`router_down`, `attn_shared`, `gpu_moe`, `cpu_join`, `up_add`, `lm_head`), hit rate, and swap count every 32 tokens and at shutdown. |
+| `AILA_ML5_PROFILE` | int | `0` | Print decode/prefill timing breakdown (`0` off, `1` summary per chunk / every 32 decode tokens and at shutdown, `2` detailed per-stage synchronized prefill breakdown). |
 | `AILA_MISTRAL_REASONING_EFFORT` | string | `low` | Value written to `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` in the Tekken v15 chat template. |
 
 ---

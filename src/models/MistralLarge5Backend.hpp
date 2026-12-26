@@ -270,8 +270,9 @@ private:
     std::vector<int> host_ids_buf_;
     std::vector<bf16> host_embed_buf_;
 
-    // Optional profiling accumulators (enabled by AILA_ML5_PROFILE=1)
+    // Optional profiling accumulators (enabled by AILA_ML5_PROFILE=1 or 2)
     bool profile_enabled_ = false;
+    int profile_level_ = 0;
     uint64_t prof_decode_steps_ = 0;
     double prof_router_down_ms_ = 0.0;
     double prof_attn_shared_ms_ = 0.0;

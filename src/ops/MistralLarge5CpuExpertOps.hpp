@@ -36,6 +36,14 @@ struct Mxfp4CpuW2OnlyTask {
     float*          out_ptr = nullptr;   // optional [L] direct output destination (fallback: out + e * L)
 };
 
+struct Mxfp4CpuGroupedW2Expert {
+    const uint32_t* w2_weight = nullptr; // col-major [Eh, L/8] u32
+    const uint8_t*  w2_scales = nullptr; // col-major [Eh/32, L] u8
+    const bf16*     h_bf16 = nullptr;    // [row_count, Eh] contiguous BF16 post-clamped_relu2
+    float*          out_ptr = nullptr;   // [row_count, L] contiguous F32 output
+    int             row_count = 0;
+};
+
 // Exact lossless cache-blocked 2x2 nibble transpose between GPU row-major W2
 // (w:[L, Eh/2] bytes, s:[L, Eh/32] bytes) and Host Arena column-major W2_col
 // (w:[Eh, L/2] bytes, s:[Eh/32, L] bytes). Requires L % 32 == 0, Eh % 32 == 0.
@@ -96,6 +104,16 @@ void mxfp4_cpu_w2_col_batch_forward(
     const Mxfp4CpuW2OnlyTask* tasks,
     int count,
     float* out,
+    int L,
+    int Eh,
+    CpuTilePool* pool = nullptr);
+
+// Grouped column-major sparse MXFP4 W2-only execution with multi-row weight reuse
+// (up to 16 rows share each W2_col cache line & E8M0/FP4 decode in L1).
+// Requires L % 32 == 0, Eh % 32 == 0.
+void mxfp4_cpu_grouped_w2_col_batch_forward(
+    const Mxfp4CpuGroupedW2Expert* experts,
+    int num_experts,
     int L,
     int Eh,
     CpuTilePool* pool = nullptr);

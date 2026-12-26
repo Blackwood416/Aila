@@ -723,13 +723,367 @@ struct BatchScratch {
         tok_prepared.assign(static_cast<size_t>(tokens), 0);
 
         h_f32.resize(static_cast<size_t>(total_rows) * Eh);
-        h_nz_idx.resize(static_cast<size_t>(total_rows) * Eh);
-        h_nz_val_half.resize(static_cast<size_t>(total_rows) * Eh);
-        h_n_active.assign(static_cast<size_t>(total_rows), 0);
     }
 };
 
 constexpr int kW2ColTileL = 256;
+constexpr int kGroupedW2RowBlock = 16;
+constexpr int kGroupedW2TileL = 128;
+
+struct GroupedW2SparseChunk {
+    const uint8_t* w2_weight = nullptr;
+    const uint8_t* w2_scales = nullptr;
+    float* out_base = nullptr; // [r_cnt, L]
+    int r_cnt = 0;
+    int col_start = 0;  // index into active_cols / col_counts
+    int n_act = 0;
+    int nz_start = 0;   // index into nz_rows / nz_vals
+};
+
+template <bool InputBf16>
+inline void build_grouped_w2_chunk_sparse(
+    const void* h_base,
+    int r_cnt,
+    int Eh,
+    uint16_t* active_cols_dst,
+    uint8_t* col_counts_dst,
+    uint8_t* nz_rows_dst,
+    float* nz_vals_dst,
+    int& out_n_act,
+    int& out_n_nz) noexcept {
+    // Fast path for r_cnt == 1: avoid 8 KB col_mask memset + second scan!
+    if (r_cnt == 1) {
+        int n_act = 0;
+        if constexpr (InputBf16) {
+            const bf16* h = static_cast<const bf16*>(h_base);
+#if defined(__AVX2__)
+            const __m256 zero = _mm256_setzero_ps();
+            alignas(32) float tmp[8];
+            for (int j = 0; j < Eh; j += 8) {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + j));
+                const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+                if (m) {
+                    _mm256_store_ps(tmp, v);
+                    do {
+                        unsigned long bit = 0;
+                        _BitScanForward(&bit, m);
+                        active_cols_dst[n_act] = static_cast<uint16_t>(j + static_cast<int>(bit));
+                        col_counts_dst[n_act] = 1u;
+                        nz_rows_dst[n_act] = 0u;
+                        nz_vals_dst[n_act] = 0.5f * tmp[bit];
+                        ++n_act;
+                        m &= (m - 1u);
+                    } while (m);
+                }
+            }
+#else
+            for (int j = 0; j < Eh; ++j) {
+                const float v = static_cast<float>(h[j]);
+                if (v > 0.0f) {
+                    active_cols_dst[n_act] = static_cast<uint16_t>(j);
+                    col_counts_dst[n_act] = 1u;
+                    nz_rows_dst[n_act] = 0u;
+                    nz_vals_dst[n_act] = 0.5f * v;
+                    ++n_act;
+                }
+            }
+#endif
+        } else {
+            const float* h = static_cast<const float*>(h_base);
+#if defined(__AVX2__)
+            const __m256 zero = _mm256_setzero_ps();
+            for (int j = 0; j < Eh; j += 8) {
+                const __m256 v = _mm256_loadu_ps(h + j);
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+                while (m) {
+                    unsigned long bit = 0;
+                    _BitScanForward(&bit, m);
+                    const int col = j + static_cast<int>(bit);
+                    active_cols_dst[n_act] = static_cast<uint16_t>(col);
+                    col_counts_dst[n_act] = 1u;
+                    nz_rows_dst[n_act] = 0u;
+                    nz_vals_dst[n_act] = 0.5f * h[col];
+                    ++n_act;
+                    m &= (m - 1u);
+                }
+            }
+#else
+            for (int j = 0; j < Eh; ++j) {
+                if (h[j] > 0.0f) {
+                    active_cols_dst[n_act] = static_cast<uint16_t>(j);
+                    col_counts_dst[n_act] = 1u;
+                    nz_rows_dst[n_act] = 0u;
+                    nz_vals_dst[n_act] = 0.5f * h[j];
+                    ++n_act;
+                }
+            }
+#endif
+        }
+        out_n_act = n_act;
+        out_n_nz = n_act;
+        return;
+    }
+
+    // Small stack bitmask per column (4096 * 2 B = 8 KB; fallback vector if Eh > 8192).
+    alignas(32) uint16_t mask_stack[8192];
+    std::vector<uint16_t> mask_heap;
+    uint16_t* col_mask = mask_stack;
+    if (Eh <= 8192) {
+        std::memset(mask_stack, 0, static_cast<size_t>(Eh) * sizeof(uint16_t));
+    } else {
+        mask_heap.assign(static_cast<size_t>(Eh), 0u);
+        col_mask = mask_heap.data();
+    }
+
+    for (int r = 0; r < r_cnt; ++r) {
+        const uint16_t bit_r = static_cast<uint16_t>(1u << r);
+        if constexpr (InputBf16) {
+            const bf16* h = static_cast<const bf16*>(h_base) + static_cast<size_t>(r) * Eh;
+#if defined(__AVX2__)
+            const __m256 zero = _mm256_setzero_ps();
+            for (int j = 0; j < Eh; j += 8) {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + j));
+                const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+                while (m) {
+                    unsigned long bit = 0;
+                    _BitScanForward(&bit, m);
+                    col_mask[j + static_cast<int>(bit)] |= bit_r;
+                    m &= (m - 1u);
+                }
+            }
+#else
+            for (int j = 0; j < Eh; ++j) {
+                if (static_cast<float>(h[j]) > 0.0f) col_mask[j] |= bit_r;
+            }
+#endif
+        } else {
+            const float* h = static_cast<const float*>(h_base) + static_cast<size_t>(r) * Eh;
+#if defined(__AVX2__)
+            const __m256 zero = _mm256_setzero_ps();
+            for (int j = 0; j < Eh; j += 8) {
+                const __m256 v = _mm256_loadu_ps(h + j);
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+                while (m) {
+                    unsigned long bit = 0;
+                    _BitScanForward(&bit, m);
+                    col_mask[j + static_cast<int>(bit)] |= bit_r;
+                    m &= (m - 1u);
+                }
+            }
+#else
+            for (int j = 0; j < Eh; ++j) {
+                if (h[j] > 0.0f) col_mask[j] |= bit_r;
+            }
+#endif
+        }
+    }
+
+    int n_act = 0;
+    int n_nz = 0;
+    auto emit_col = [&](int j, unsigned m) {
+        active_cols_dst[n_act] = static_cast<uint16_t>(j);
+        uint8_t rc = 0;
+        while (m) {
+            unsigned long r = 0;
+#if defined(_MSC_VER)
+            _BitScanForward(&r, m);
+#else
+            r = static_cast<unsigned long>(__builtin_ctz(m));
+#endif
+            float val = 0.0f;
+            if constexpr (InputBf16) {
+                const uint16_t u16 = reinterpret_cast<const uint16_t*>(h_base)[static_cast<size_t>(r) * Eh + j];
+                const uint32_t u32 = static_cast<uint32_t>(u16) << 16;
+                std::memcpy(&val, &u32, sizeof(float));
+            } else {
+                val = static_cast<const float*>(h_base)[static_cast<size_t>(r) * Eh + j];
+            }
+            nz_rows_dst[n_nz] = static_cast<uint8_t>(r);
+            nz_vals_dst[n_nz] = 0.5f * val;
+            ++n_nz;
+            ++rc;
+            m &= (m - 1u);
+        }
+        col_counts_dst[n_act++] = rc;
+    };
+#if defined(__AVX2__)
+    const __m256i z256 = _mm256_setzero_si256();
+    int j = 0;
+    for (; j + 16 <= Eh; j += 16) {
+        const __m256i mv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col_mask + j));
+        const unsigned eq = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi16(mv, z256)));
+        unsigned nz_even = (~eq) & 0x55555555u;
+        while (nz_even) {
+            unsigned long bit = 0;
+            _BitScanForward(&bit, nz_even);
+            const int col = j + static_cast<int>(bit >> 1);
+            emit_col(col, col_mask[col]);
+            nz_even &= (nz_even - 1u);
+        }
+    }
+    for (; j < Eh; ++j) {
+        if (col_mask[j]) emit_col(j, col_mask[j]);
+    }
+#else
+    for (int j = 0; j < Eh; ++j) {
+        if (col_mask[j]) emit_col(j, col_mask[j]);
+    }
+#endif
+    out_n_act = n_act;
+    out_n_nz = n_nz;
+}
+
+inline void run_w2_col_grouped_tile(
+    const uint8_t* w_base,
+    const uint8_t* s_base,
+    const uint16_t* active_cols,
+    const uint8_t* col_counts,
+    int n_act,
+    const uint8_t* nz_rows,
+    const float* nz_vals,
+    float* out_base,
+    int r_cnt,
+    int L,
+    int tile_idx) noexcept {
+    const int l_begin = tile_idx * kGroupedW2TileL;
+    const int l_end = std::min(L, l_begin + kGroupedW2TileL);
+    const int l_len = l_end - l_begin;
+    if (n_act == 0) {
+        for (int r = 0; r < r_cnt; ++r) {
+            std::memset(out_base + static_cast<size_t>(r) * L + l_begin, 0, static_cast<size_t>(l_len) * sizeof(float));
+        }
+        return;
+    }
+    const size_t w_col_stride = static_cast<size_t>(L) >> 1;
+    const size_t w_off_l = static_cast<size_t>(l_begin) >> 1;
+#if defined(__AVX2__)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(kE2m1Times2)));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    alignas(32) float acc[kGroupedW2RowBlock][kGroupedW2TileL];
+    alignas(32) float sc_buf[kGroupedW2TileL];
+    for (int r = 0; r < r_cnt; ++r) {
+        for (int off = 0; off < l_len; off += 8) {
+            _mm256_store_ps(acc[r] + off, _mm256_setzero_ps());
+        }
+    }
+    int cur_g = -1;
+    int p = 0;
+    for (int k = 0; k < n_act; ++k) {
+        const int j = static_cast<int>(active_cols[k]);
+        const int rc = static_cast<int>(col_counts[k]);
+        if (k + 6 < n_act) {
+            const int j_pf = static_cast<int>(active_cols[k + 6]);
+            _mm_prefetch(reinterpret_cast<const char*>(
+                w_base + static_cast<size_t>(j_pf) * w_col_stride + w_off_l), _MM_HINT_T0);
+        }
+        const int g = j >> 5;
+        if (g != cur_g) {
+            cur_g = g;
+            const uint8_t* sp_g = s_base + static_cast<size_t>(g) * L + l_begin;
+            for (int off = 0; off < l_len; off += 32) {
+                decode_e8m0_32_f32_avx2(sp_g + off, sc_buf + off);
+            }
+        }
+        const uint8_t* wp = w_base + static_cast<size_t>(j) * w_col_stride + w_off_l;
+        int h_off = 0;
+        for (; h_off + 64 <= l_len; h_off += 64) {
+            const __m256i wa = decode_mxfp4_32_i8(wp + (h_off >> 1), lut256, mask0f);
+            const __m256i wb = decode_mxfp4_32_i8(wp + ((h_off + 32) >> 1), lut256, mask0f);
+            const __m128i a0 = _mm256_castsi256_si128(wa);
+            const __m128i a1 = _mm256_extracti128_si256(wa, 1);
+            const __m128i b0 = _mm256_castsi256_si128(wb);
+            const __m128i b1 = _mm256_extracti128_si256(wb, 1);
+
+            const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a0)), _mm256_load_ps(sc_buf + h_off + 0));
+            const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a0, 8))), _mm256_load_ps(sc_buf + h_off + 8));
+            const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a1)), _mm256_load_ps(sc_buf + h_off + 16));
+            const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a1, 8))), _mm256_load_ps(sc_buf + h_off + 24));
+            const __m256 w4 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0)), _mm256_load_ps(sc_buf + h_off + 32));
+            const __m256 w5 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8))), _mm256_load_ps(sc_buf + h_off + 40));
+            const __m256 w6 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1)), _mm256_load_ps(sc_buf + h_off + 48));
+            const __m256 w7 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8))), _mm256_load_ps(sc_buf + h_off + 56));
+
+            for (int u = 0; u < rc; ++u) {
+                const int r = nz_rows[p + u];
+                const __m256 hv = _mm256_set1_ps(nz_vals[p + u]);
+                float* dst = acc[r] + h_off;
+                _mm256_store_ps(dst + 0,  _mm256_fmadd_ps(w0, hv, _mm256_load_ps(dst + 0)));
+                _mm256_store_ps(dst + 8,  _mm256_fmadd_ps(w1, hv, _mm256_load_ps(dst + 8)));
+                _mm256_store_ps(dst + 16, _mm256_fmadd_ps(w2, hv, _mm256_load_ps(dst + 16)));
+                _mm256_store_ps(dst + 24, _mm256_fmadd_ps(w3, hv, _mm256_load_ps(dst + 24)));
+                _mm256_store_ps(dst + 32, _mm256_fmadd_ps(w4, hv, _mm256_load_ps(dst + 32)));
+                _mm256_store_ps(dst + 40, _mm256_fmadd_ps(w5, hv, _mm256_load_ps(dst + 40)));
+                _mm256_store_ps(dst + 48, _mm256_fmadd_ps(w6, hv, _mm256_load_ps(dst + 48)));
+                _mm256_store_ps(dst + 56, _mm256_fmadd_ps(w7, hv, _mm256_load_ps(dst + 56)));
+            }
+        }
+        for (; h_off < l_len; h_off += 32) {
+            const __m256i wa = decode_mxfp4_32_i8(wp + (h_off >> 1), lut256, mask0f);
+            const __m128i a0 = _mm256_castsi256_si128(wa);
+            const __m128i a1 = _mm256_extracti128_si256(wa, 1);
+            const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a0)), _mm256_load_ps(sc_buf + h_off + 0));
+            const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a0, 8))), _mm256_load_ps(sc_buf + h_off + 8));
+            const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a1)), _mm256_load_ps(sc_buf + h_off + 16));
+            const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a1, 8))), _mm256_load_ps(sc_buf + h_off + 24));
+            for (int u = 0; u < rc; ++u) {
+                const int r = nz_rows[p + u];
+                const __m256 hv = _mm256_set1_ps(nz_vals[p + u]);
+                float* dst = acc[r] + h_off;
+                _mm256_store_ps(dst + 0,  _mm256_fmadd_ps(w0, hv, _mm256_load_ps(dst + 0)));
+                _mm256_store_ps(dst + 8,  _mm256_fmadd_ps(w1, hv, _mm256_load_ps(dst + 8)));
+                _mm256_store_ps(dst + 16, _mm256_fmadd_ps(w2, hv, _mm256_load_ps(dst + 16)));
+                _mm256_store_ps(dst + 24, _mm256_fmadd_ps(w3, hv, _mm256_load_ps(dst + 24)));
+            }
+        }
+        p += rc;
+    }
+    for (int r = 0; r < r_cnt; ++r) {
+        std::memcpy(out_base + static_cast<size_t>(r) * L + l_begin, acc[r], static_cast<size_t>(l_len) * sizeof(float));
+    }
+#else
+    float acc[kGroupedW2RowBlock][kGroupedW2TileL];
+    for (int r = 0; r < r_cnt; ++r) std::memset(acc[r], 0, static_cast<size_t>(l_len) * sizeof(float));
+    int p = 0;
+    for (int k = 0; k < n_act; ++k) {
+        const int j = static_cast<int>(active_cols[k]);
+        const int rc = static_cast<int>(col_counts[k]);
+        const uint8_t* wp = w_base + static_cast<size_t>(j) * w_col_stride + w_off_l;
+        const uint8_t* sp_g = s_base + static_cast<size_t>(j >> 5) * L + l_begin;
+        for (int u = 0; u < rc; ++u) {
+            const int r = nz_rows[p + u];
+            const float hv = nz_vals[p + u] * 2.0f;
+            for (int off = 0; off < l_len; off += 2) {
+                const uint8_t b = wp[off >> 1];
+                acc[r][off + 0] += hv * (kE2m1F32[b & 0x0Fu] * e8m0_to_f32(sp_g[off + 0]));
+                acc[r][off + 1] += hv * (kE2m1F32[b >> 4]    * e8m0_to_f32(sp_g[off + 1]));
+            }
+        }
+        p += rc;
+    }
+    for (int r = 0; r < r_cnt; ++r) {
+        std::memcpy(out_base + static_cast<size_t>(r) * L + l_begin, acc[r], static_cast<size_t>(l_len) * sizeof(float));
+    }
+#endif
+}
+
+struct GroupedW2Scratch {
+    std::vector<GroupedW2SparseChunk> chunks;
+    std::vector<uint16_t> active_cols;
+    std::vector<uint8_t> col_counts;
+    std::vector<uint8_t> nz_rows;
+    std::vector<float> nz_vals;
+
+    void Ensure(int num_chunks, int total_rows, int Eh) {
+        chunks.resize(static_cast<size_t>(num_chunks));
+        active_cols.resize(static_cast<size_t>(num_chunks) * Eh);
+        col_counts.resize(static_cast<size_t>(num_chunks) * Eh);
+        nz_rows.resize(static_cast<size_t>(total_rows) * Eh);
+        nz_vals.resize(static_cast<size_t>(total_rows) * Eh);
+    }
+};
 
 inline void run_w2_col_tile(const uint8_t* w_base,
                             const uint8_t* s_base,
@@ -1242,7 +1596,6 @@ void mxfp4_cpu_grouped_expert_batch_forward(
 
     constexpr int kW1TileRows = 64;
     const int w1_tiles = (Eh + kW1TileRows - 1) / kW1TileRows;
-    const int w2_tiles = (L + kW2ColTileL - 1) / kW2ColTileL;
     const float inv_clamp_scale = 1.0f / clamp_scale;
 
     auto run_chunk_w1_tile = [&, sp](int c_idx, int tile_idx) {
@@ -1370,113 +1723,186 @@ void mxfp4_cpu_grouped_expert_batch_forward(
 #endif
     };
 
-    auto finalize_row = [Eh, sp](int row_i) {
-        const float* hf = sp->h_f32.data() + static_cast<size_t>(row_i) * Eh;
-        uint16_t* nz_idx = sp->h_nz_idx.data() + static_cast<size_t>(row_i) * Eh;
-        float* nz_val_h = sp->h_nz_val_half.data() + static_cast<size_t>(row_i) * Eh;
-        int n_nz = 0;
-#if defined(__AVX2__)
-        const __m256 zero = _mm256_setzero_ps();
-        for (int j = 0; j < Eh; j += 8) {
-            const __m256 v = _mm256_loadu_ps(hf + j);
-            unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
-            while (mask) {
-                unsigned bit = 0;
-#if defined(_MSC_VER)
-                unsigned long idx = 0;
-                _BitScanForward(&idx, mask);
-                bit = static_cast<unsigned>(idx);
-#else
-                bit = static_cast<unsigned>(__builtin_ctz(mask));
-#endif
-                const int col = j + static_cast<int>(bit);
-                nz_idx[n_nz] = static_cast<uint16_t>(col);
-                nz_val_h[n_nz] = 0.5f * hf[col];
-                ++n_nz;
-                mask &= (mask - 1u);
-            }
-        }
-#else
-        for (int j = 0; j < Eh; ++j) {
-            if (hf[j] > 0.0f) {
-                nz_idx[n_nz] = static_cast<uint16_t>(j);
-                nz_val_h[n_nz] = 0.5f * hf[j];
-                ++n_nz;
-            }
-        }
-#endif
-        sp->h_n_active[static_cast<size_t>(row_i)] = n_nz;
-    };
-
-    auto run_row_w2_tile = [&, sp](int row_i, int tile_idx) {
-        const auto& exp = experts[static_cast<size_t>(row_to_exp[static_cast<size_t>(row_i)])];
-        run_w2_col_tile(
-            reinterpret_cast<const uint8_t*>(exp.slot.w2_weight),
-            exp.slot.w2_scales,
-            sp->h_nz_idx.data() + static_cast<size_t>(row_i) * Eh,
-            sp->h_nz_val_half.data() + static_cast<size_t>(row_i) * Eh,
-            sp->h_n_active[static_cast<size_t>(row_i)],
-            out + static_cast<size_t>(row_i) * L,
-            L, tile_idx);
-    };
-
+    // Run grouped W1 across CpuTilePool first, then grouped multi-row column-sparse W2_col!
     const int total_w1 = num_chunks * w1_tiles;
-    const int total_units = total_w1 + total_rows * w2_tiles;
-    if (!pool || total_units <= 2) {
+    if (!pool || total_w1 <= 2) {
         for (int c = 0; c < num_chunks; ++c) {
             for (int t = 0; t < w1_tiles; ++t) run_chunk_w1_tile(c, t);
-            for (int m = 0; m < chunks[static_cast<size_t>(c)].mr; ++m) {
-                const int ri = chunks[static_cast<size_t>(c)].row_start + m;
-                finalize_row(ri);
-                for (int t = 0; t < w2_tiles; ++t) run_row_w2_tile(ri, t);
-            }
         }
-        return;
-    }
-
-    for (int c = 0; c < num_chunks; ++c) {
-        s.w1_remaining[static_cast<size_t>(c)].store(w1_tiles, std::memory_order_relaxed);
-    }
-    for (int r = 0; r < total_rows; ++r) {
-        s.ready_queue[static_cast<size_t>(r)].store(-1, std::memory_order_relaxed);
-        s.w2_next_tile[static_cast<size_t>(r)].store(0, std::memory_order_relaxed);
-    }
-    std::atomic<int> ready_written{0};
-
-    pool->ParallelFor(total_units, [&, sp](int first, int last) {
-        for (int unit = first; unit < last; ++unit) {
-            if (unit < total_w1) {
+    } else {
+        pool->ParallelFor(total_w1, [&, sp](int first, int last) {
+            for (int unit = first; unit < last; ++unit) {
                 const int c = unit / w1_tiles;
                 const int rt = unit - c * w1_tiles;
                 run_chunk_w1_tile(c, rt);
-                if (sp->w1_remaining[static_cast<size_t>(c)].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    const GroupChunk ch = chunks[static_cast<size_t>(c)];
-                    for (int m = 0; m < ch.mr; ++m) {
-                        const int ri = ch.row_start + m;
-                        finalize_row(ri);
-                        const int pos = ready_written.fetch_add(1, std::memory_order_acq_rel);
-                        sp->ready_queue[static_cast<size_t>(pos)].store(ri, std::memory_order_release);
-                    }
-                }
-            } else {
-                bool done = false;
-                while (!done) {
-                    const int w_cnt = std::min(total_rows, ready_written.load(std::memory_order_acquire));
-                    for (int idx = 0; idx < w_cnt; ++idx) {
-                        const int ri = sp->ready_queue[static_cast<size_t>(idx)].load(std::memory_order_acquire);
-                        if (ri < 0) continue;
-                        const int rt = sp->w2_next_tile[static_cast<size_t>(ri)].fetch_add(1, std::memory_order_relaxed);
-                        if (rt < w2_tiles) {
-                            run_row_w2_tile(ri, rt);
-                            done = true;
-                            break;
-                        }
-                    }
-                    if (!done) _mm_pause();
-                }
             }
+        });
+    }
+
+    // Build up-to-16-row grouped W2_col chunks per expert so W2_col weights are loaded & decoded ONCE!
+    thread_local GroupedW2Scratch gw2_tls;
+    GroupedW2Scratch* const gsp = &gw2_tls;
+    int num_w2_chunks = 0;
+    for (int ei = 0; ei < num_experts; ++ei) {
+        num_w2_chunks += (experts[ei].row_count + kGroupedW2RowBlock - 1) / kGroupedW2RowBlock;
+    }
+    gsp->Ensure(num_w2_chunks, total_rows, Eh);
+    int w2c_idx = 0;
+    for (int ei = 0; ei < num_experts; ++ei) {
+        int cur = experts[ei].row_start;
+        int rem = experts[ei].row_count;
+        while (rem > 0) {
+            const int rc = std::min(kGroupedW2RowBlock, rem);
+            auto& ch = gsp->chunks[static_cast<size_t>(w2c_idx)];
+            ch.w2_weight = reinterpret_cast<const uint8_t*>(experts[ei].slot.w2_weight);
+            ch.w2_scales = experts[ei].slot.w2_scales;
+            ch.out_base = out + static_cast<size_t>(cur) * L;
+            ch.r_cnt = rc;
+            ch.col_start = w2c_idx * Eh;
+            ch.nz_start = cur * Eh;
+            ch.n_act = 0;
+            ++w2c_idx;
+            cur += rc;
+            rem -= rc;
         }
-    });
+    }
+    auto scan_w2_chunk = [&, sp, gsp](int ci) {
+        auto& ch = gsp->chunks[static_cast<size_t>(ci)];
+        const int row0 = ch.nz_start / Eh;
+        int n_act = 0, n_nz = 0;
+        build_grouped_w2_chunk_sparse<false>(
+            sp->h_f32.data() + static_cast<size_t>(row0) * Eh,
+            ch.r_cnt, Eh,
+            gsp->active_cols.data() + ch.col_start,
+            gsp->col_counts.data() + ch.col_start,
+            gsp->nz_rows.data() + ch.nz_start,
+            gsp->nz_vals.data() + ch.nz_start,
+            n_act, n_nz);
+        ch.n_act = n_act;
+    };
+    if (pool && num_w2_chunks > 4) {
+        pool->ParallelFor(num_w2_chunks, [&](int first, int last) {
+            for (int ci = first; ci < last; ++ci) scan_w2_chunk(ci);
+        });
+    } else {
+        for (int ci = 0; ci < num_w2_chunks; ++ci) scan_w2_chunk(ci);
+    }
+
+    const int gw2_tiles = (L + kGroupedW2TileL - 1) / kGroupedW2TileL;
+    const int total_w2 = num_w2_chunks * gw2_tiles;
+    auto run_gw2 = [gsp, L, gw2_tiles](int unit) {
+        const int ci = unit / gw2_tiles;
+        const int ti = unit - ci * gw2_tiles;
+        const auto& ch = gsp->chunks[static_cast<size_t>(ci)];
+        run_w2_col_grouped_tile(
+            ch.w2_weight, ch.w2_scales,
+            gsp->active_cols.data() + ch.col_start,
+            gsp->col_counts.data() + ch.col_start,
+            ch.n_act,
+            gsp->nz_rows.data() + ch.nz_start,
+            gsp->nz_vals.data() + ch.nz_start,
+            ch.out_base, ch.r_cnt, L, ti);
+    };
+    if (!pool || total_w2 <= 2) {
+        for (int u = 0; u < total_w2; ++u) run_gw2(u);
+    } else {
+        pool->ParallelFor(total_w2, [&](int first, int last) {
+            for (int u = first; u < last; ++u) run_gw2(u);
+        });
+    }
+}
+
+void mxfp4_cpu_grouped_w2_col_batch_forward(
+    const Mxfp4CpuGroupedW2Expert* experts,
+    int num_experts,
+    int L,
+    int Eh,
+    CpuTilePool* pool) {
+    if (!experts || num_experts <= 0) return;
+    if (L <= 0 || Eh <= 0 || (L % 32) != 0 || (Eh % 32) != 0) {
+        throw std::invalid_argument("mxfp4_cpu_grouped_w2_col_batch_forward: L and Eh must be positive multiples of 32");
+    }
+    int total_rows = 0;
+    int num_chunks = 0;
+    for (int ei = 0; ei < num_experts; ++ei) {
+        if (experts[ei].row_count <= 0) continue;
+        total_rows += experts[ei].row_count;
+        num_chunks += (experts[ei].row_count + kGroupedW2RowBlock - 1) / kGroupedW2RowBlock;
+    }
+    if (num_chunks <= 0) return;
+
+    thread_local GroupedW2Scratch gw2_tls;
+    GroupedW2Scratch* const gsp = &gw2_tls;
+    gsp->Ensure(num_chunks, total_rows, Eh);
+    std::vector<const bf16*> chunk_h_ptrs(static_cast<size_t>(num_chunks), nullptr);
+
+    int ci = 0;
+    int row_cursor = 0;
+    for (int ei = 0; ei < num_experts; ++ei) {
+        const auto& exp = experts[ei];
+        int loc = 0;
+        int rem = exp.row_count;
+        while (rem > 0) {
+            const int rc = std::min(kGroupedW2RowBlock, rem);
+            auto& ch = gsp->chunks[static_cast<size_t>(ci)];
+            ch.w2_weight = reinterpret_cast<const uint8_t*>(exp.w2_weight);
+            ch.w2_scales = exp.w2_scales;
+            ch.out_base = exp.out_ptr + static_cast<size_t>(loc) * L;
+            ch.r_cnt = rc;
+            ch.col_start = ci * Eh;
+            ch.nz_start = row_cursor * Eh;
+            ch.n_act = 0;
+            chunk_h_ptrs[static_cast<size_t>(ci)] = exp.h_bf16 + static_cast<size_t>(loc) * Eh;
+            ++ci;
+            loc += rc;
+            row_cursor += rc;
+            rem -= rc;
+        }
+    }
+
+    auto scan_chunk = [&, gsp](int c_idx) {
+        auto& ch = gsp->chunks[static_cast<size_t>(c_idx)];
+        int n_act = 0, n_nz = 0;
+        build_grouped_w2_chunk_sparse<true>(
+            chunk_h_ptrs[static_cast<size_t>(c_idx)],
+            ch.r_cnt, Eh,
+            gsp->active_cols.data() + ch.col_start,
+            gsp->col_counts.data() + ch.col_start,
+            gsp->nz_rows.data() + ch.nz_start,
+            gsp->nz_vals.data() + ch.nz_start,
+            n_act, n_nz);
+        ch.n_act = n_act;
+    };
+    if (pool && num_chunks > 4) {
+        pool->ParallelFor(num_chunks, [&](int first, int last) {
+            for (int c_idx = first; c_idx < last; ++c_idx) scan_chunk(c_idx);
+        });
+    } else {
+        for (int c_idx = 0; c_idx < num_chunks; ++c_idx) scan_chunk(c_idx);
+    }
+
+    const int gw2_tiles = (L + kGroupedW2TileL - 1) / kGroupedW2TileL;
+    const int total_units = num_chunks * gw2_tiles;
+    auto run_unit = [gsp, L, gw2_tiles](int unit) {
+        const int c_idx = unit / gw2_tiles;
+        const int t_idx = unit - c_idx * gw2_tiles;
+        const auto& ch = gsp->chunks[static_cast<size_t>(c_idx)];
+        run_w2_col_grouped_tile(
+            ch.w2_weight, ch.w2_scales,
+            gsp->active_cols.data() + ch.col_start,
+            gsp->col_counts.data() + ch.col_start,
+            ch.n_act,
+            gsp->nz_rows.data() + ch.nz_start,
+            gsp->nz_vals.data() + ch.nz_start,
+            ch.out_base, ch.r_cnt, L, t_idx);
+    };
+    if (!pool || total_units <= 2) {
+        for (int u = 0; u < total_units; ++u) run_unit(u);
+    } else {
+        pool->ParallelFor(total_units, [&](int first, int last) {
+            for (int u = first; u < last; ++u) run_unit(u);
+        });
+    }
 }
 
 void mxfp4_cpu_w2_col_batch_forward(

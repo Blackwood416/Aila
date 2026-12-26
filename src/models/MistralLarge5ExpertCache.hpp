@@ -3,6 +3,7 @@
 #include "../core/Context.hpp"
 #include "../ops/MistralLarge5CpuExpertOps.hpp"
 #include "../utils/SafeTensors.hpp"
+#include <aurex/memory.hpp>
 #include <aurex/ops_mxfp4.hpp>
 
 #include <atomic>
@@ -45,14 +46,14 @@ struct MistralLarge5CacheConfig {
     int top_k = 10;
     float clamp_scale = 16.0f;
     int num_gpu_slots = -1;            // -1 => auto from DXGI VRAM
-    int staging_slots = 16;            // per ping-pong bank
+    int staging_slots = 6;             // per ping-pong bank
     int vram_reserve_mb = 950;
     size_t session_and_scratch_est_bytes = 0; // 0 => fallback 384 MiB
     bool use_large_pages = true;       // Windows 2MB large pages for Host Arena
     bool enable_cpu_overlap = true;    // AVX2 CPU cold-expert overlap via CpuTilePool
     int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount() - 2, 1, 16)
     bool cpu_exact_f32 = false;        // false => Q8-AVX2, true => FP32-AVX2
-    int prefill_cpu_max_rows = 24;     // cold-expert buckets <= this route to CPU during prefill (0=off)
+    int prefill_cpu_max_rows = 36;     // cold-expert buckets <= this route to CPU during prefill (0=off)
     bool enable_adaptive_swap = true;  // online hysteresis cache replacement
     int adaptive_swap_freq = 8;        // token interval
     int adaptive_max_swaps = 4;        // total swaps per interval
@@ -159,6 +160,7 @@ public:
                             float* rank_acc_f32,
                             int tokens);
     void SetProfileEnabled(bool enabled) noexcept { profile_enabled_ = enabled; }
+    void SetProfileLevel(int level) noexcept { profile_enabled_ = (level > 0); profile_level_ = level; }
     void LogPrefillProfile(const char* tag) const;
     void ResetPrefillProfile() noexcept;
 
@@ -231,9 +233,13 @@ private:
     void StopCpuCoordinator() noexcept;
     void CpuCoordinatorLoop();
     void WaitPrefillBankCompute(int bank);
+    void WaitPrefillW1Idx(int slot);
     void EnsureDispatchScratch(Context& ctx, int max_dispatches);
     void EnsureGroupedScratch(Context& ctx, int max_rows);
     void EnsurePrefillPinned(Context& ctx, int max_tokens, int max_rows);
+    void StartPrefillWorker();
+    void StopPrefillWorker() noexcept;
+    void PrefillWorkerLoop();
     void StopPrefillAsync() noexcept;
     void RunPrefillAsyncBucketAndCpu();
     void FinishPrefillImpl(Context& ctx,
@@ -288,8 +294,9 @@ private:
     std::vector<uint8_t*> w1_host_ptrs_;
     std::vector<uint8_t*> w2_host_ptrs_;
 
-    // Double-buffered staging (2 banks) + dedicated in-order copy queue
+    // Double-buffered staging (2 banks) + dedicated in-order copy queue + L0 Copy Engine events
     std::unique_ptr<sycl::queue> copy_q_;
+    std::unique_ptr<aurex::EventPool> prefill_ce_events_;
     int staging_w2_slots_ = 0;
     uint8_t* staging_dev_[2] = {nullptr, nullptr};
     uint8_t* pinned_host_[2] = {nullptr, nullptr};
@@ -357,34 +364,47 @@ private:
     std::vector<ops::cpu::Mxfp4CpuGroupedExpert> prefill_cpu_grp_experts_;
     std::vector<int32_t> prefill_cpu_toks_;
     std::vector<int32_t> prefill_cpu_ranks_;
-    std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> prefill_cpu_w2_tasks_;
+    std::vector<ops::cpu::Mxfp4CpuGroupedW2Expert> prefill_cpu_w2_grp_experts_;
     std::vector<int32_t> prefill_cpu_w2_toks_;
     std::vector<int32_t> prefill_cpu_w2_ranks_;
 
-    // Pinned host staging buffers for zero-stall prefill D2H/H2D
+    // Pinned host staging buffers for zero-stall prefill D2H/H2D (double-buffered scatter banks)
     int prefill_pin_tok_cap_ = 0;
     int prefill_pin_row_cap_ = 0;
+    int prefill_scatter_bank_ = 0;
     int32_t* prefill_ids_pinned_ = nullptr;
     bf16* prefill_lat_pinned_ = nullptr;
     bf16* prefill_hit_h_pinned_ = nullptr;
-    float* prefill_cpu_out_pinned_ = nullptr;
-    float* prefill_cpu_w2_out_pinned_ = nullptr;
-    int32_t* prefill_cpu_toks_pinned_ = nullptr;
-    int32_t* prefill_cpu_ranks_pinned_ = nullptr;
+    float* prefill_cpu_out_pinned_[2] = {nullptr, nullptr};
+    float* prefill_cpu_w2_out_pinned_[2] = {nullptr, nullptr};
+    int32_t* prefill_cpu_toks_pinned_[2] = {nullptr, nullptr};
+    int32_t* prefill_cpu_ranks_pinned_[2] = {nullptr, nullptr};
+    sycl::event prefill_scatter_ev_[2]{};
+    bool prefill_scatter_pending_[2] = {false, false};
+    void WaitPrefillScatterBank(int bank);
 
-    // Async prefill overlap state
+    // Persistent async prefill worker (overlaps cpu_cold AND cpu_w2 with GPU backbone + PCIe/XMX;
+    // stays alive across layers so thread_local BatchScratch / GroupedW2Scratch suffer zero page faults)
     std::thread prefill_cpu_th_;
     std::mutex prefill_mu_;
     std::condition_variable prefill_cv_;
     std::exception_ptr prefill_cpu_err_;
+    bool prefill_worker_stop_ = false;
+    bool prefill_job_pending_ = false;
+    bool prefill_job_done_ = true;
     bool prefill_async_active_ = false;
     bool prefill_route_ready_ = false;
+    bool prefill_w2_ready_ = false;
+    bool prefill_w2_has_work_ = false;
     int prefill_async_moe_idx_ = 0;
     int prefill_async_tokens_ = 0;
+    int prefill_async_scatter_bank_ = 0;
     sycl::event prefill_route_ev_{};
     sycl::event prefill_lat_ev_{};
+    sycl::event prefill_small_hit_w1_ev_{};
     std::vector<std::vector<std::pair<int, int>>> prefill_hit_buckets_;
-    std::vector<std::pair<int, std::vector<std::pair<int, int>>>> prefill_miss_buckets_;
+    std::vector<std::vector<std::pair<int, int>>> prefill_miss_buckets_;
+    std::vector<int> prefill_touched_miss_eids_;
     std::vector<int> prefill_small_hit_locals_;
     std::vector<int> prefill_large_hit_locals_;
     std::vector<int> prefill_cold_eids_;
@@ -407,17 +427,29 @@ private:
     int32_t* grp_off_pinned_[2] = {nullptr, nullptr};
     int32_t* grp_tok_pinned_[2] = {nullptr, nullptr};
     int32_t* grp_rank_pinned_[2] = {nullptr, nullptr};
+    int32_t* grp_w1_off_pinned_[2] = {nullptr, nullptr};
+    int32_t* grp_w1_tok_pinned_[2] = {nullptr, nullptr};
+    sycl::event grp_w1_idx_ev_[2]{};
+    bool grp_w1_idx_pending_[2] = {false, false};
     aurex::MoeMxfp4SlotDesc* grp_active_descs_dev_ = nullptr;
     aurex::MoeMxfp4SlotDesc* grp_active_descs_pinned_ = nullptr;
 
-    // Optional prefill profile counters (AILA_ML5_PROFILE=1)
+    // Optional prefill profile counters (AILA_ML5_PROFILE=1 or 2)
     bool profile_enabled_ = false;
+    int profile_level_ = 0;
     uint64_t pf_layers_ = 0;
     double pf_route_wait_ms_ = 0.0;
     double pf_gpu_w1_ms_ = 0.0;
     double pf_pcie_xmx_ms_ = 0.0;
     double pf_cpu_wait_ms_ = 0.0;
     double pf_cpu_w2_ms_ = 0.0;
+    double pf_cpu_cold_exec_ms_ = 0.0;
+    double pf_small_w1_sync_ms_ = 0.0;
+    double pf_large_w1_sync_ms_ = 0.0;
+    double pf_lh_pack_ms_ = 0.0;
+    double pf_lh_dma_xmx_ms_ = 0.0;
+    double pf_cold_pack_ms_ = 0.0;
+    double pf_cold_dma_xmx_ms_ = 0.0;
     uint64_t pf_cpu_cold_exp_ = 0;
     uint64_t pf_gpu_cold_exp_ = 0;
     uint64_t pf_cpu_w2_exp_ = 0;
