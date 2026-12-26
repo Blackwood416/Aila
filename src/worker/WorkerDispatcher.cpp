@@ -416,6 +416,27 @@ bool parse_tts_text_request(simdjson::dom::object object, AudioRequest& audio) {
     if (object["voiceCloneMode"].get_int64().get(mode_val) == simdjson::SUCCESS) {
         audio.voice_clone_mode = static_cast<int>(mode_val);
     }
+    simdjson::dom::element seed_el;
+    if (object["seed"].get(seed_el) == simdjson::SUCCESS) {
+        uint64_t seed_val = 0;
+        if (seed_el.get_uint64().get(seed_val) != simdjson::SUCCESS) return false;
+        audio.has_sampling_seed = true;
+        audio.sampling_seed = seed_val;
+    }
+    int64_t iv = 0;
+    if (object["inferenceTimesteps"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 1 || iv > 100) return false;
+        audio.inference_timesteps = static_cast<int>(iv);
+    }
+    double dv = 0.0;
+    if (object["cfgValue"].get_double().get(dv) == simdjson::SUCCESS) {
+        if (!(dv > 0.0 && dv <= 10.0)) return false;
+        audio.cfg_value = static_cast<float>(dv);
+    }
+    if (object["maxPatches"].get_int64().get(iv) == simdjson::SUCCESS) {
+        if (iv < 0 || iv > 2000) return false;
+        audio.max_patches = static_cast<int>(iv);
+    }
     audio.text.assign(text.data(), text.size());
     return true;
 }

@@ -10,6 +10,9 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <chrono>
+#include <list>
+#include <unordered_map>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -103,6 +106,32 @@ public:
                            std::vector<float>& out_samples);
 
 private:
+    using VoiceCacheClock = std::chrono::steady_clock;
+    struct VoiceDeviceEntry {
+        std::string key;
+        Tensor codec_embed_full; // [1 + frames, H_talker], BF16 on device
+        int frames = 0;
+        int hidden = 0;
+        size_t bytes = 0;
+        uint32_t pins = 0;
+        VoiceCacheClock::time_point lastUsed{};
+    };
+    struct VoiceCacheLease {
+        Qwen3TTSBackend* owner = nullptr;
+        std::string key;
+        VoiceCacheLease() = default;
+        VoiceCacheLease(const VoiceCacheLease&) = delete;
+        VoiceCacheLease& operator=(const VoiceCacheLease&) = delete;
+        ~VoiceCacheLease();
+    };
+
+    Tensor* AcquireVoiceCache(const std::string& key, int frames, int hidden,
+                              VoiceCacheLease& lease);
+    Tensor* InsertVoiceCache(const std::string& key, Tensor&& codes, int frames,
+                             int hidden, VoiceCacheLease& lease);
+    void ReleaseVoiceCachePin(const std::string& key);
+    void TrimVoiceCache();
+
     // Conv stages of Mimi decoder (shared by full and incremental paths).
     // Takes pre-transformer output [n_frames, 1024], produces float PCM audio.
     bool mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_frames,
@@ -237,4 +266,18 @@ private:
     Tensor precomputed_tts_pad_; // [1, H_talker]
     Tensor precomputed_codec_pad_; // [1, H_talker]
     Tensor precomputed_codec_bos_; // [1, H_talker]
+
+    // Bounded, content-addressed cache of prepared reference codec embeddings.
+    // Only immutable voice-prompt tensors live here; talker/predictor KV caches
+    // remain per-request scratch and are reset by synthesize_codes().
+    bool voice_cache_enabled_ = true;
+    size_t voice_cache_limit_bytes_ = size_t{16} * 1024 * 1024;
+    size_t voice_cache_limit_entries_ = 4;
+    std::chrono::milliseconds voice_cache_ttl_{300000};
+    size_t voice_cache_bytes_ = 0;
+    uint64_t voice_cache_hits_ = 0;
+    uint64_t voice_cache_misses_ = 0;
+    uint64_t voice_cache_evictions_ = 0;
+    std::list<VoiceDeviceEntry> voice_cache_;
+    std::unordered_map<std::string, std::list<VoiceDeviceEntry>::iterator> voice_cache_index_;
 };

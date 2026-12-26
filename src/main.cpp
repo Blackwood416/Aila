@@ -502,10 +502,12 @@ int main(int argc, char** argv) {
 
     // TTS synthesis mode
     if (!opts.tts_text.empty()) {
-        if (engine.model_spec().family != ModelFamily::Qwen3TTS) {
-            AILA_LOG_ERROR("The loaded model does not support TTS! Please load a Qwen3-TTS model.");
+        if (engine.model_spec().family != ModelFamily::Qwen3TTS &&
+            engine.model_spec().family != ModelFamily::VoxCPM2) {
+            AILA_LOG_ERROR("The loaded model does not support TTS! Please load a Qwen3-TTS or VoxCPM2 model.");
             return 2;
         }
+        const int tts_sample_rate = engine.tts_sample_rate();
 
         std::string input_text = trim(normalize_input_for_model(opts.tts_text));
         if (input_text.empty()) {
@@ -558,13 +560,13 @@ int main(int argc, char** argv) {
             // Save WAV if requested
             std::string output_path = opts.tts_output_path;
             if (!output_path.empty() && !all_samples.empty()) {
-                if (!save_wav(output_path, all_samples, 24000)) {
+                if (!save_wav(output_path, all_samples, static_cast<unsigned int>(tts_sample_rate))) {
                     AILA_LOG_ERROR("Failed to write WAV file to: %s", output_path.c_str());
                     return 2;
                 }
                 AILA_LOG_INFO("Streaming audio saved to: %s (%.2fs)",
                               output_path.c_str(),
-                              static_cast<double>(all_samples.size()) / 24000.0);
+                              static_cast<double>(all_samples.size()) / tts_sample_rate);
             }
             AILA_LOG_INFO("TTS streaming complete");
             return 0;
@@ -589,13 +591,13 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        if (!save_wav(output_path, samples, 24000)) {
+        if (!save_wav(output_path, samples, static_cast<unsigned int>(tts_sample_rate))) {
             AILA_LOG_ERROR("Failed to write WAV file to: %s", output_path.c_str());
             return 2;
         }
 
         AILA_LOG_INFO("TTS synthesis succeeded! Output saved to: %s (Samples: %zu, Duration: %.2fs)",
-                      output_path.c_str(), samples.size(), static_cast<double>(samples.size()) / 24000.0);
+                      output_path.c_str(), samples.size(), static_cast<double>(samples.size()) / tts_sample_rate);
         return 0;
     }
 

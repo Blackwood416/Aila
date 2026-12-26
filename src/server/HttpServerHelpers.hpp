@@ -421,7 +421,9 @@ public:
     bool Post(std::function<void()> job) {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (stopping || jobs.size() >= limit) return false;
+            // Capacity covers both waiting and executing jobs. Counting only
+            // the queue let a pool of N workers accept up to 2N jobs.
+            if (stopping || jobs.size() + runningJobs >= limit) return false;
             jobs.push_back(std::move(job));
         }
         changed.notify_one();
@@ -443,8 +445,13 @@ private:
                 if (jobs.empty()) return;
                 job = std::move(jobs.front());
                 jobs.pop_front();
+                ++runningJobs;
             }
             try { job(); } catch (...) { /* Each admitted job owns its cleanup. */ }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (runningJobs > 0) --runningJobs;
+            }
         }
     }
     const size_t limit;
@@ -453,6 +460,7 @@ private:
     std::deque<std::function<void()>> jobs;
     std::vector<std::thread> threads;
     bool stopping = false;
+    size_t runningJobs = 0;
 };
 
 

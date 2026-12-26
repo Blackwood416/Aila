@@ -1,4 +1,21 @@
 #include "engine/Engine.hpp"
+#include "utils/Sha256.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <random>
+
+namespace {
+uint64_t random_vox_seed() {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t clock = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    std::random_device rd;
+    const uint64_t entropy = (static_cast<uint64_t>(rd()) << 32) ^
+                             static_cast<uint64_t>(rd());
+    return clock ^ entropy ^ (counter.fetch_add(1) * 0x9E3779B97F4A7C15ull);
+}
+}  // namespace
 
 int InferenceEngine::find_split_point(const float* samples, int n_samples, int target_sample, float search_sec) {
         int search_half = static_cast<int>(search_sec * 16000);
@@ -326,6 +343,39 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                           VoiceCloneMode clone_mode) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
+        if (model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!voxcpm2_engine_) {
+                set_error(EngineErrorCode::RuntimeError, "VoxCPM2 engine not initialized");
+                return false;
+            }
+            const uint64_t seed = gen_config.use_fixed_seed ? gen_config.sampling_seed
+                                                            : random_vox_seed();
+            if (!gen_config.use_fixed_seed) {
+                AILA_LOG_INFO("[VoxCPM2] random seed=%llu",
+                              static_cast<unsigned long long>(seed));
+            }
+            std::string vox_error;
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            voxcpm2::Engine::SynthesisOptions options;
+            options.seed = seed;
+            options.inference_timesteps = gen_config.vox_inference_timesteps;
+            options.cfg_value = gen_config.vox_cfg_value;
+            options.max_patches = gen_config.vox_max_patches;
+            bool ok = voxcpm2_engine_->synthesize(
+                *ctx_, text, reference_audio_path, reference_text, instruct_text,
+                options, out_samples, nullptr, &vox_error);
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            if (!ok) {
+                set_error(EngineErrorCode::RuntimeError,
+                          vox_error.empty() ? "VoxCPM2 synthesis failed" : vox_error);
+                return false;
+            }
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double audio_s = static_cast<double>(out_samples.size()) / 48000.0;
+            AILA_LOG_INFO("[VoxCPM2] synthesis complete: %.0f ms, %.2f s audio, RTF=%.3f",
+                          elapsed_ms, audio_s, audio_s > 0 ? elapsed_ms / 1000.0 / audio_s : 0.0);
+            return true;
+        }
         if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
@@ -392,6 +442,15 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                 clone_prompt.reference_text = reference_text;
                 if (!reference_text.empty()) {
                     clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
+                }
+                bool audio_hash_ok = false;
+                const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
+                if (audio_hash_ok && !audio_digest.empty()) {
+                    clone_prompt.voice_cache_key =
+                        "v1:audio=" + audio_digest +
+                        ":text=" + aila::crypto::Sha256Hex(reference_text) +
+                        ":mode=" + std::to_string(static_cast<int>(clone_mode)) +
+                        ":frames=" + std::to_string(clone_prompt.reference_codes.frames);
                 }
                 p_clone_prompt = &clone_prompt;
                 AILA_LOG_INFO("[TTS] ICL mode active: %d ref codes frames, %zu ref text tokens",
@@ -494,6 +553,39 @@ std::thread InferenceEngine::synthesizeSpeechStream(
             if (status_out) status_out->store(static_cast<int>(EngineErrorCode::ModelCapability));
             return {};
         }
+        if (model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!voxcpm2_engine_) {
+                if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
+                if (err_msg_out) *err_msg_out = "VoxCPM2 engine not initialized";
+                return {};
+            }
+            return std::thread([this, text, reference_audio_path, instruct_text,
+                                gen_config, callback, reference_text,
+                                status_out, err_msg_out]() {
+                voxcpm2::Engine::SynthesisOptions options;
+                options.seed = gen_config.use_fixed_seed ? gen_config.sampling_seed
+                                                         : random_vox_seed();
+                if (!gen_config.use_fixed_seed) {
+                    AILA_LOG_INFO("[VoxCPM2] random seed=%llu",
+                                  static_cast<unsigned long long>(options.seed));
+                }
+                options.inference_timesteps = gen_config.vox_inference_timesteps;
+                options.cfg_value = gen_config.vox_cfg_value;
+                options.max_patches = gen_config.vox_max_patches;
+                options.on_audio = callback;
+                std::vector<float> pcm;
+                std::string vox_error;
+                const bool ok = voxcpm2_engine_->synthesize(
+                    *ctx_, text, reference_audio_path, reference_text, instruct_text,
+                    options, pcm, nullptr, &vox_error);
+                if (!ok) {
+                    if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
+                    if (err_msg_out) {
+                        *err_msg_out = vox_error.empty() ? "VoxCPM2 streaming synthesis failed" : vox_error;
+                    }
+                }
+            });
+        }
 
         if (clone_mode == VoiceCloneMode::Icl) {
             if (reference_audio_path.empty()) {
@@ -557,6 +649,15 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                     clone_prompt.reference_text = reference_text;
                     if (!reference_text.empty()) {
                         clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
+                    }
+                    bool audio_hash_ok = false;
+                    const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
+                    if (audio_hash_ok && !audio_digest.empty()) {
+                        clone_prompt.voice_cache_key =
+                            "v1:audio=" + audio_digest +
+                            ":text=" + aila::crypto::Sha256Hex(reference_text) +
+                            ":mode=" + std::to_string(static_cast<int>(clone_mode)) +
+                            ":frames=" + std::to_string(clone_prompt.reference_codes.frames);
                     }
                     p_clone_prompt = &clone_prompt;
                 }

@@ -72,6 +72,11 @@ struct TtsRequestParams {
     std::optional<int> topK;
     std::optional<double> repetitionPenalty;
     std::optional<int> maxTokens;
+    std::optional<int> inferenceTimesteps;
+    std::optional<double> cfgValue;
+    std::optional<int> maxPatches;
+    uint64_t samplingSeed = 0;
+    bool useFixedSeed = false;
 };
 
 struct TtsResult {
@@ -181,6 +186,7 @@ private:
     std::atomic<bool> shuttingDown_{false};
     std::atomic<int> pendingLogLevel_{-1};
     uint64_t nextRequestId_ = 1;
+    bool voxcpm2Model_ = false;
 };
 
 } // namespace aila::server

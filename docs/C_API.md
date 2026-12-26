@@ -611,6 +611,8 @@ int rc = aila_synthesize_ex(engine, "Hello!", ref_wav, NULL, NULL, "english",
 
 - `AILA_VOICE_CLONE_ICL` requires both `reference_audio_path` and non-empty `options->reference_text`.
 - `aila_synthesize_stream_ex` accepts the same `const AilaTTSOptions* options` parameter alongside `callback` and `user_data`.
+- Set `options->use_fixed_seed = 1` and `options->sampling_seed = <uint64>` to reproduce the TTS sampling stream; leave `use_fixed_seed = 0` for the engine default.
+- For VoxCPM2, `use_fixed_seed = 0` selects a fresh random seed (the worker logs it). Optional trailing fields `inference_timesteps`, `cfg_value`, and `max_patches` select CFM steps (default 10), CFG scale (default 2.0), and the auto-length patch cap (0 = automatic); zero leaves each default unchanged. Qwen3TTS ignores these three fields. VoxCPM2 output is 48 kHz mono.
 
 #### Low-Level APIs
 

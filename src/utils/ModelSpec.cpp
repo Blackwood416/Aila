@@ -801,6 +801,14 @@ bool load_from_dir(const std::string& model_dir,
         simdjson::dom::parser parser;
         simdjson::dom::element root = parser.parse(text);
 
+        std::string_view architecture;
+        if (root.at_key("architecture").get(architecture) == simdjson::SUCCESS &&
+            architecture == "voxcpm2") {
+            spec.model_type = "voxcpm2";
+            spec.family = ModelFamily::VoxCPM2;
+            return true;
+        }
+
         spec.model_type = read_string(root, "model_type", "qwen3");
         parse_quantization(root, spec);
         if (spec.model_type == "yolo26") {

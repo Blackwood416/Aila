@@ -255,7 +255,7 @@ Options:
   --asr-past               Enable past-text conditioning history for ASR segments
   --no-asr-past            Disable past-text conditioning for ASR segments (default)
   --transcribe <path>      Offline audio transcription (ASR) file path
-  --synthesize <prompt>    TTS voice synthesis from text prompt (Qwen3-TTS only)
+  --synthesize <prompt>    TTS voice synthesis from text prompt (Qwen3-TTS / VoxCPM2)
   --output-wav <path>      Output path for synthesized WAV file (default: output.wav)
   --ref <path>             Reference audio for TTS voice cloning (Base model)
   --ref-text <text>        Reference transcript for ICL voice clone (Base model)
@@ -981,7 +981,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
             return true;
         }
         if (engine->model_spec().family != ModelFamily::Qwen3TTS) {
-            std::cout << "[TTS] Current loaded model does not support TTS! Please specify a Qwen3-TTS model." << std::endl;
+        std::cout << "[TTS] Current loaded model does not support TTS! Please specify a Qwen3-TTS or VoxCPM2 model." << std::endl;
             return true;
         }
 

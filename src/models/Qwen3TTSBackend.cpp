@@ -2,6 +2,7 @@
 #include "../ops/ConvOps.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include "utils/TtsSamplingRng.hpp"
 #include <aurex/aurex.hpp>
 #include <string>
 #include <cassert>
@@ -115,6 +116,112 @@ void Qwen3TTSBackend::ensure_talker_incr_prefill_scores(Context& ctx, int seq_le
     talker_incr_prefill_seq_cap_ = sc; talker_incr_prefill_total_cap_ = tc;
 }
 
+Qwen3TTSBackend::VoiceCacheLease::~VoiceCacheLease() {
+    if (owner && !key.empty()) owner->ReleaseVoiceCachePin(key);
+}
+
+void Qwen3TTSBackend::TrimVoiceCache() {
+    const auto now = VoiceCacheClock::now();
+    for (auto it = voice_cache_.begin(); it != voice_cache_.end();) {
+        const bool expired = voice_cache_ttl_.count() > 0 && it->pins == 0 &&
+            now - it->lastUsed > voice_cache_ttl_;
+        if (!expired) {
+            ++it;
+            continue;
+        }
+        voice_cache_bytes_ -= it->bytes;
+        voice_cache_index_.erase(it->key);
+        it = voice_cache_.erase(it);
+        ++voice_cache_evictions_;
+    }
+}
+
+Tensor* Qwen3TTSBackend::AcquireVoiceCache(const std::string& key, int frames,
+                                           int hidden, VoiceCacheLease& lease) {
+    if (!voice_cache_enabled_ || key.empty()) return nullptr;
+    TrimVoiceCache();
+    auto found = voice_cache_index_.find(key);
+    if (found == voice_cache_index_.end() || found->second->frames != frames ||
+        found->second->hidden != hidden) {
+        ++voice_cache_misses_;
+        AILA_LOG_INFO("[TTS-VoiceCache] miss key=%.12s frames=%d (entries=%zu bytes=%zu)",
+                      key.c_str(), frames, voice_cache_.size(), voice_cache_bytes_);
+        return nullptr;
+    }
+    auto& entry = *found->second;
+    ++entry.pins;
+    entry.lastUsed = VoiceCacheClock::now();
+    ++voice_cache_hits_;
+    lease.owner = this;
+    lease.key = key;
+    AILA_LOG_INFO("[TTS-VoiceCache] hit key=%.12s frames=%d bytes=%zu entries=%zu",
+                  key.c_str(), entry.frames, voice_cache_bytes_, voice_cache_.size());
+    return &entry.codec_embed_full;
+}
+
+Tensor* Qwen3TTSBackend::InsertVoiceCache(const std::string& key, Tensor&& codes,
+                                          int frames, int hidden,
+                                          VoiceCacheLease& lease) {
+    if (!voice_cache_enabled_ || key.empty() || !codes.valid() ||
+        voice_cache_limit_entries_ == 0) {
+        return nullptr;
+    }
+    const size_t bytes = codes.size_bytes();
+    if (bytes == 0 || bytes > voice_cache_limit_bytes_) {
+        AILA_LOG_INFO("[TTS-VoiceCache] skip cache: entry_bytes=%zu limit=%zu",
+                      bytes, voice_cache_limit_bytes_);
+        return nullptr;
+    }
+    TrimVoiceCache();
+    while (voice_cache_.size() >= voice_cache_limit_entries_ ||
+           voice_cache_bytes_ + bytes > voice_cache_limit_bytes_) {
+        auto oldest = voice_cache_.end();
+        for (auto it = voice_cache_.begin(); it != voice_cache_.end(); ++it) {
+            if (it->pins != 0) continue;
+            if (oldest == voice_cache_.end() || it->lastUsed < oldest->lastUsed) oldest = it;
+        }
+        if (oldest == voice_cache_.end()) {
+            AILA_LOG_INFO("[TTS-VoiceCache] skip cache: all slots pinned (entries=%zu)",
+                          voice_cache_.size());
+            return nullptr;
+        }
+        voice_cache_bytes_ -= oldest->bytes;
+        voice_cache_index_.erase(oldest->key);
+        voice_cache_.erase(oldest);
+        ++voice_cache_evictions_;
+    }
+    VoiceDeviceEntry entry;
+    entry.key = key;
+    entry.codec_embed_full = std::move(codes);
+    entry.frames = frames;
+    entry.hidden = hidden;
+    entry.bytes = bytes;
+    entry.pins = 1;
+    entry.lastUsed = VoiceCacheClock::now();
+    voice_cache_.push_back(std::move(entry));
+    auto inserted = std::prev(voice_cache_.end());
+    voice_cache_index_[key] = inserted;
+    voice_cache_bytes_ += bytes;
+    lease.owner = this;
+    lease.key = key;
+    AILA_LOG_INFO("[TTS-VoiceCache] stored key=%.12s frames=%d bytes=%zu entries=%zu total=%zu",
+                  key.c_str(), frames, bytes, voice_cache_.size(), voice_cache_bytes_);
+    return &inserted->codec_embed_full;
+}
+
+void Qwen3TTSBackend::ReleaseVoiceCachePin(const std::string& key) {
+    auto found = voice_cache_index_.find(key);
+    if (found != voice_cache_index_.end() && found->second->pins > 0) {
+        --found->second->pins;
+        if (found->second->pins == 0) {
+            // Idle TTL starts when the last request releases the entry, not
+            // when it was first inserted (synthesis can take longer than TTL).
+            found->second->lastUsed = VoiceCacheClock::now();
+        }
+    }
+    TrimVoiceCache();
+}
+
 // ---- load ----
 bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
                            int max_seq_len, std::string* error_message) {
@@ -127,6 +234,20 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
     predictor_cfg_ = spec.code_predictor;
     max_seq_len_ = max_seq_len;
     tts_model_type_ = talker_cfg_.tts_model_type;
+    voice_cache_.clear();
+    voice_cache_index_.clear();
+    voice_cache_bytes_ = 0;
+    voice_cache_enabled_ = aila::env::read_flag("AILA_TTS_VOICE_CACHE", true);
+    voice_cache_limit_bytes_ = static_cast<size_t>(std::clamp(
+        aila::env::read_int_raw("AILA_TTS_VOICE_CACHE_BYTES", 16 * 1024 * 1024),
+        0, 1024 * 1024 * 1024));
+    voice_cache_limit_entries_ = static_cast<size_t>(std::clamp(
+        aila::env::read_int_raw("AILA_TTS_VOICE_CACHE_ENTRIES", 4), 0, 256));
+    const int ttl_ms = aila::env::read_int_raw("AILA_TTS_VOICE_CACHE_TTL_MS", 300000);
+    voice_cache_ttl_ = std::chrono::milliseconds(ttl_ms <= 0 ? 0 : std::max(ttl_ms, 1000));
+    AILA_LOG_INFO("[TTS-VoiceCache] enabled=%d entries=%zu bytes=%zu ttl_ms=%lld",
+                  voice_cache_enabled_ ? 1 : 0, voice_cache_limit_entries_,
+                  voice_cache_limit_bytes_, static_cast<long long>(voice_cache_ttl_.count()));
     AILA_LOG_INFO("[TTS] Model type: %s",
         tts_model_type_ == Qwen3TTSModelType::Base ? "Base" :
         tts_model_type_ == Qwen3TTSModelType::CustomVoice ? "CustomVoice" : "VoiceDesign");
@@ -474,9 +595,13 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     out_codes.clear();
     out_n_frames = 0;
     reset();
-    if (gen_config.use_fixed_seed) {
-        ops::set_sampling_seed(gen_config.sampling_seed);
-    }
+    // TTS owns its RNG for the lifetime of this request. Do not mutate the
+    // legacy thread-local LLM sampling state: concurrent/interleaved requests
+    // must not advance each other's random stream. For unfixed requests keep
+    // the previous "fresh randomness" behavior with a process-independent seed.
+    std::mt19937 request_rng = gen_config.use_fixed_seed
+        ? aila::tts::make_sampling_rng(gen_config.sampling_seed)
+        : std::mt19937(std::random_device{}());
 
     static const bool tts_profile = aila::env::read_flag("AILA_TTS_PROFILE", false);
 
@@ -766,26 +891,30 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             std::memcpy(text_embed_cpu.data() + N_text * H_talker, eos_cpu.data(), H_talker * sizeof(bf16));
         }
 
-        // 构建 codec_embed (T2 x H_talker)
-        Tensor codec_embed_full = Tensor::allocate(ctx, {T2_frames, H_talker});
-        {
+        // 构建/复用 codec_embed (T2 x H_talker)。命中时直接使用显存里的
+        // 预计算张量，避免每个 reference frame 的 16 次 H2D + lookup。
+        Tensor owned_codec_embed;
+        Tensor* codec_embed_ptr = nullptr;
+        VoiceCacheLease voiceLease;
+        if (voice_cache_enabled_ && clone_prompt && !clone_prompt->voice_cache_key.empty()) {
+            codec_embed_ptr = AcquireVoiceCache(
+                clone_prompt->voice_cache_key, T2_frames, H_talker, voiceLease);
+        }
+        if (!codec_embed_ptr) {
+            owned_codec_embed = Tensor::allocate(ctx, {T2_frames, H_talker});
             // t = 0: embed_codec_bos
-            ctx.queue().memcpy(codec_embed_full.data_as<bf16>(), embed_codec_bos.data(), H_talker * sizeof(bf16)).wait();
+            ctx.queue().memcpy(owned_codec_embed.data_as<bf16>(), embed_codec_bos.data(), H_talker * sizeof(bf16)).wait();
 
             // t = 1..R: 逐帧提取 codebooks
             const auto& ref_codes_vec = clone_prompt->reference_codes.codes;
             Tensor frame_tokens_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             Tensor single_emb = Tensor::allocate(ctx, {1, H_talker});
-
             for (int r = 0; r < R_frames; ++r) {
-                bf16* dst_r = codec_embed_full.data_as<bf16>() + (1 + r) * H_talker;
-                // cb 0
+                bf16* dst_r = owned_codec_embed.data_as<bf16>() + (1 + r) * H_talker;
                 int c0 = ref_codes_vec[r * 16 + 0];
                 ctx.memcpy_h2d(frame_tokens_dev.data(), &c0, sizeof(int));
                 ops::embedding_lookup(ctx, *talker_codec_embed_weight_, frame_tokens_dev.data_as<int>(), 1, single_emb, H_talker);
                 ctx.queue().memcpy(dst_r, single_emb.data(), H_talker * sizeof(bf16)).wait();
-
-                // cb 1..15
                 for (int c = 1; c < 16; ++c) {
                     int cc = ref_codes_vec[r * 16 + c];
                     ctx.memcpy_h2d(frame_tokens_dev.data(), &cc, sizeof(int));
@@ -793,6 +922,13 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                     add_bf16_vec(ctx, dst_r, single_emb.data_as<bf16>(), dst_r, H_talker);
                     ctx.queue().wait();
                 }
+            }
+            codec_embed_ptr = &owned_codec_embed;
+            if (voice_cache_enabled_ && clone_prompt && !clone_prompt->voice_cache_key.empty()) {
+                Tensor* stored = InsertVoiceCache(
+                    clone_prompt->voice_cache_key, std::move(owned_codec_embed),
+                    T2_frames, H_talker, voiceLease);
+                if (stored) codec_embed_ptr = stored;
             }
         }
 
@@ -802,7 +938,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         // 若 T1 > T2: 前 T2 帧相加，剩余 T1 - T2 帧作为 trailing_text_hidden
         {
             bf16* dst_prefill = prefill_embeds.data_as<bf16>() + (instruct_offset + icl_start_idx) * H_talker;
-            bf16* c_embed = codec_embed_full.data_as<bf16>();
+            bf16* c_embed = codec_embed_ptr->data_as<bf16>();
             bf16* p_pad = tts_pad_embed.data_as<bf16>();
 
             Tensor text_embed_dev = Tensor::allocate(ctx, {T1, H_talker});
@@ -954,7 +1090,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     suppress_special_tokens(t_buf_.logits);
 
     // 采样得到首码 (codebook 0)
-    int first_token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, gen_config, std::vector<int>{});
+    int first_token = ops::sample_with_config(
+        ctx, t_buf_.logits, talker_cfg_.vocab_size, gen_config,
+        std::vector<int>{}, request_rng);
     talker_kv_cache_.advance(total_prefill_len);
     current_talker_len_ = total_prefill_len;
 
@@ -1081,7 +1219,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         ops::rms_norm(ctx, final_hidden_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
 
         predictor_lm_heads_[0].forward(ctx, final_normed_pred, p_buf_.logits, 1);
-        int tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, gen_config, std::vector<int>{});
+        int tok = ops::sample_with_config(
+            ctx, p_buf_.logits, predictor_cfg_.vocab_size, gen_config,
+            std::vector<int>{}, request_rng);
         frame_codes[1] = tok;
 
         predictor_kv_cache_.advance(2);
@@ -1149,7 +1289,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ops::rms_norm(ctx, emb_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
             predictor_lm_heads_[cb_idx].forward(ctx, final_normed_pred, p_buf_.logits, 1);
             
-            tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, tts_gen, std::vector<int>{});
+            tok = ops::sample_with_config(
+                ctx, p_buf_.logits, predictor_cfg_.vocab_size, tts_gen,
+                std::vector<int>{}, request_rng);
             frame_codes[cb_idx + 1] = tok;
 
             predictor_kv_cache_.advance(1);
@@ -1258,7 +1400,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         talker_codec_head_.forward(ctx, final_normed_talker, t_buf_.logits, 1);
         suppress_special_tokens(t_buf_.logits);
-        token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, tts_gen, cb0_frequencies);
+        token = ops::sample_with_config(
+            ctx, t_buf_.logits, talker_cfg_.vocab_size, tts_gen,
+            cb0_frequencies, request_rng);
 
         if (token != eos_id) {
             generated_cb0_tokens.push_back(token);

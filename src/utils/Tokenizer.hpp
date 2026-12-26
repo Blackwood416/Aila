@@ -59,6 +59,10 @@ public:
     }
 
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
+    int token_id(const std::string& token) const {
+        auto it = token_to_id_.find(token);
+        return it != token_to_id_.end() ? it->second : -1;
+    }
     int im_start_id() const { return im_start_id_; }
     int im_end_id() const { return im_end_id_; }
     int eos_id() const { return eos_id_; }

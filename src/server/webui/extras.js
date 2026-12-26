@@ -799,6 +799,13 @@
     ttsFormat: 'wav',
     ttsCloneMode: '0',
     ttsRefText: '',
+    ttsRefFile: null,
+    ttsRefAudioUrl: '',
+    ttsSeed: '',
+    ttsTimesteps: '',
+    ttsCfg: '',
+    ttsMaxPatches: '',
+    ttsEngine: 'qwen3_tts',
     ttsTemp: '',
     ttsTopP: '',
     ttsTopK: '',
@@ -837,6 +844,10 @@
     if ($('media-tts-top-k')) mediaState.ttsTopK = $('media-tts-top-k').value;
     if ($('media-tts-rep')) mediaState.ttsRepPenalty = $('media-tts-rep').value;
     if ($('media-tts-max-tokens')) mediaState.ttsMaxTokens = $('media-tts-max-tokens').value;
+    if ($('media-tts-seed')) mediaState.ttsSeed = $('media-tts-seed').value;
+    if ($('media-tts-timesteps')) mediaState.ttsTimesteps = $('media-tts-timesteps').value;
+    if ($('media-tts-cfg')) mediaState.ttsCfg = $('media-tts-cfg').value;
+    if ($('media-tts-max-patches')) mediaState.ttsMaxPatches = $('media-tts-max-patches').value;
     if ($('media-yolo-conf')) mediaState.yoloConf = $('media-yolo-conf').value;
     if ($('media-yolo-max')) mediaState.yoloMaxDet = $('media-yolo-max').value;
   }
@@ -917,6 +928,10 @@
       '<section class="media-deck media-deck-input" aria-labelledby="media-input-heading">' +
       '<h3 id="media-input-heading" class="console-kicker"><span aria-hidden="true">01 / </span>' +
       esc(t('mediaInputHeading')) + '</h3>';
+  }
+
+  function isVoxCpmTts() {
+    return mediaState.ttsEngine === 'voxcpm2';
   }
 
   function mediaDeckOutput(hasContent) {
@@ -1066,6 +1081,7 @@
 
     if (mediaState.tab === 'tts') {
       const loaded = Boolean(mods.tts);
+      const vox = isVoxCpmTts();
       let html = '';
       if (!loaded) {
         html += '<div class="config-banner warn">' + esc(t('ttsNotLoadedHint')) + '</div>';
@@ -1080,10 +1096,58 @@
       ).join('');
       const speakerOpts = TTS_SPEAKER_PRESETS.map((sp) => '<option value="' + esc(sp) + '">').join('');
       const langOpts = TTS_LANG_PRESETS.map((lg) => '<option value="' + esc(lg) + '">').join('');
+      const refFileName = mediaState.ttsRefFile ? mediaState.ttsRefFile.name : '';
+      const refAudioField =
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefAudioLabel')) + '</span></div>' +
+        '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac">' +
+        (refFileName
+          ? '<div class="muted mono" style="margin-top:4px;">' + esc(t('ttsRefSelected')) + esc(refFileName) +
+            ' <button id="media-tts-ref-clear" class="btn btn-xs btn-ghost" type="button">' + esc(t('ttsRefClear')) + '</button></div>' +
+            (mediaState.ttsRefAudioUrl
+              ? '<audio data-tts-ref-audio controls src="' + esc(mediaState.ttsRefAudioUrl) + '" style="width:100%;margin-top:6px;"></audio>'
+              : '')
+          : '') +
+        '</div>';
+      const formatField =
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsFormatLabel')) + '</span></div>' +
+        '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
+        '>wav (PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
+        '>pcm (raw PCM16, model sample rate)</option></select></div>';
+      const actionsRow =
+        '<div class="media-actions-row">' +
+        '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
+        esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
 
+      if (vox) {
+        html += mediaDeckStart() +
+          '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
+          '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+          actionsRow +
+          '<div class="config-grid">' +
+          refAudioField +
+          '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoxRefTextLabel')) + '</span></div>' +
+          '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
+          '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoxInstructLabel')) + '</span></div>' +
+          '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder="slightly faster, cheerful tone"></div>' +
+          '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsSeedLabel')) + '</span></div>' +
+          '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="random"></div>' +
+          formatField +
+          '</div>' +
+          '<div class="config-banner">' + esc(t('ttsVoxHint')) + '</div>' +
+          '<details class="tts-adv-details"><summary>' + esc(t('ttsVoxAdvanced')) + '</summary>' +
+          '<div class="config-grid" style="margin-top:8px;">' +
+          '<div class="config-field"><div class="config-field-head"><span>inference_timesteps</span></div>' +
+          '<input id="media-tts-timesteps" type="number" min="1" max="100" step="1" value="' + esc(mediaState.ttsTimesteps) + '" placeholder="10"></div>' +
+          '<div class="config-field"><div class="config-field-head"><span>cfg_value</span></div>' +
+          '<input id="media-tts-cfg" type="number" min="0.1" max="10" step="0.1" value="' + esc(mediaState.ttsCfg) + '" placeholder="2.0"></div>' +
+          '<div class="config-field"><div class="config-field-head"><span>max_patches</span></div>' +
+          '<input id="media-tts-max-patches" type="number" min="0" max="2000" step="1" value="' + esc(mediaState.ttsMaxPatches) + '" placeholder="auto"></div>' +
+          '</div></details>';
+      } else {
       html += mediaDeckStart() +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
         '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+        actionsRow +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoiceLabel')) + '</span></div>' +
         '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">' +
@@ -1095,12 +1159,8 @@
         '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + langChips + '</div></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsInstructLabel')) + '</span></div>' +
         '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder=""></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsFormatLabel')) + '</span></div>' +
-        '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
-        '>wav (24kHz PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
-        '>pcm (raw 24kHz PCM16)</option></select></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefAudioLabel')) + '</span></div>' +
-        '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac"></div>' +
+        formatField +
+        refAudioField +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsRefTextLabel')) + '</span></div>' +
         '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsCloneModeLabel')) + '</span></div>' +
@@ -1122,10 +1182,10 @@
         '<input id="media-tts-rep" type="number" min="0.1" max="10" step="0.05" value="' + esc(mediaState.ttsRepPenalty) + '" placeholder="default"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>max_tokens</span></div>' +
         '<input id="media-tts-max-tokens" type="number" min="1" max="32768" step="16" value="' + esc(mediaState.ttsMaxTokens) + '" placeholder="default"></div>' +
-        '</div></details>' +
-        '<div class="media-actions-row">' +
-        '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
-        esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsSeedLabel')) + '</span></div>' +
+        '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="random"></div>' +
+        '</div></details>';
+      }
       html += mediaDeckOutput(mediaState.ttsError || mediaState.ttsAudioUrl);
       if (mediaState.ttsError) {
         html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
@@ -1408,28 +1468,39 @@
     const instruct = (mediaState.ttsInstruct || '').trim();
     const lang = (mediaState.ttsLang || '').trim();
     const refText = (mediaState.ttsRefText || '').trim();
-    if (voice) payload.voice = voice;
+    const vox = isVoxCpmTts();
+    if (!vox && voice) payload.voice = voice;
     if (instruct) payload.instruct = instruct;
-    if (lang) payload.language = lang;
+    if (!vox && lang) payload.language = lang;
     if (refText) payload.reference_text = refText;
-    const cloneMode = Number(mediaState.ttsCloneMode || '0');
-    if (Number.isInteger(cloneMode) && cloneMode >= 0 && cloneMode <= 2 && cloneMode !== 0) {
-      payload.voice_clone_mode = cloneMode;
-    }
     const maybeAddNum = (raw, key, isInt) => {
       const s = String(raw || '').trim();
       if (!s) return;
       const v = isInt ? parseInt(s, 10) : parseFloat(s);
       if (Number.isFinite(v)) payload[key] = v;
     };
-    maybeAddNum(mediaState.ttsTemp, 'temperature', false);
-    maybeAddNum(mediaState.ttsTopP, 'top_p', false);
-    maybeAddNum(mediaState.ttsTopK, 'top_k', true);
-    maybeAddNum(mediaState.ttsRepPenalty, 'repetition_penalty', false);
-    maybeAddNum(mediaState.ttsMaxTokens, 'max_tokens', true);
+    if (vox) {
+      maybeAddNum(mediaState.ttsTimesteps, 'inference_timesteps', true);
+      maybeAddNum(mediaState.ttsCfg, 'cfg_value', false);
+      maybeAddNum(mediaState.ttsMaxPatches, 'max_patches', true);
+    } else {
+      const cloneMode = Number(mediaState.ttsCloneMode || '0');
+      if (Number.isInteger(cloneMode) && cloneMode >= 0 && cloneMode <= 2 && cloneMode !== 0) {
+        payload.voice_clone_mode = cloneMode;
+      }
+      maybeAddNum(mediaState.ttsTemp, 'temperature', false);
+      maybeAddNum(mediaState.ttsTopP, 'top_p', false);
+      maybeAddNum(mediaState.ttsTopK, 'top_k', true);
+      maybeAddNum(mediaState.ttsRepPenalty, 'repetition_penalty', false);
+      maybeAddNum(mediaState.ttsMaxTokens, 'max_tokens', true);
+    }
+    const seed = parseInt(String(mediaState.ttsSeed || '').trim(), 10);
+    if (Number.isFinite(seed) && seed >= 0) payload.seed = seed;
 
-    const refFile = $('media-tts-ref-file') && $('media-tts-ref-file').files && $('media-tts-ref-file').files[0];
+    const refFile = mediaState.ttsRefFile ||
+      ($('media-tts-ref-file') && $('media-tts-ref-file').files && $('media-tts-ref-file').files[0]);
     if (refFile) {
+      mediaState.ttsRefFile = refFile;
       payload.reference_audio_base64 = await readFileAsBase64(refFile);
       const dot = refFile.name.lastIndexOf('.');
       if (dot >= 0) payload.reference_audio_ext = refFile.name.slice(dot);
@@ -1688,6 +1759,14 @@
         if (e.target.closest('#media-asr-run')) { runAsrLab(); return; }
         if (e.target.closest('#media-align-mic-btn')) { toggleAlignLabMic(); return; }
         if (e.target.closest('#media-align-run')) { runAlignLab(); return; }
+        if (e.target.closest('#media-tts-ref-clear')) {
+          captureMediaInputsBeforeRender();
+          mediaState.ttsRefFile = null;
+          if (mediaState.ttsRefAudioUrl) URL.revokeObjectURL(mediaState.ttsRefAudioUrl);
+          mediaState.ttsRefAudioUrl = '';
+          renderMediaLab();
+          return;
+        }
         if (e.target.closest('#media-tts-run')) { runTtsLab(); return; }
         if (e.target.closest('#media-yolo-run')) { runYoloLab(); return; }
         if (e.target.closest('#media-yolo-download')) { downloadYoloAnnotatedPng(); return; }
@@ -1706,6 +1785,11 @@
           setAlignAudioFile(e.target.files[0]);
         } else if (e.target.id === 'media-yolo-file' && e.target.files && e.target.files[0]) {
           setYoloPreviewFile(e.target.files[0]);
+        } else if (e.target.id === 'media-tts-ref-file' && e.target.files && e.target.files[0]) {
+          mediaState.ttsRefFile = e.target.files[0];
+          if (mediaState.ttsRefAudioUrl) URL.revokeObjectURL(mediaState.ttsRefAudioUrl);
+          mediaState.ttsRefAudioUrl = URL.createObjectURL(mediaState.ttsRefFile);
+          renderMediaLab(true);
         }
       });
       $('media-modal').addEventListener('dragover', (e) => {
@@ -1810,7 +1894,14 @@
     onHealthUpdate(h) {
       if (h && h.modalities) {
         mediaState.modalities = h.modalities;
+        const ttsPath = (h.modality_models && h.modality_models.tts) || '';
+        const prevEngine = mediaState.ttsEngine;
+        mediaState.ttsEngine = /voxcpm/i.test(ttsPath + ' ' + (h.model || ''))
+          ? 'voxcpm2' : 'qwen3_tts';
         updateMediaStatusPills();
+        if (prevEngine !== mediaState.ttsEngine && $('media-modal') && !$('media-modal').classList.contains('hidden')) {
+          renderMediaLab(true);
+        }
         if ($('media-modal') && !$('media-modal').classList.contains('hidden')) {
           // Refresh loaded/unloaded badges without wiping user file inputs unless empty.
           updateMediaStatusPills();
