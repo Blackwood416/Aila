@@ -674,6 +674,12 @@
       monDenseLayersFmt: '{layers} layers',
       monUnavailable: 'Unavailable',
       monFallbackBanner: 'Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.',
+      skipToMain: 'Skip to main content',
+      workspaceStatusLabel: 'Workspace status',
+      monitorPageTitle: 'Engine Telemetry Monitor',
+      mdTableRegionLabel: 'Data table',
+      alignTableRegionLabel: 'Alignment timestamps',
+      yoloTableRegionLabel: 'Object detections',
     },
     zh: {
       pageTitle: 'Aila 推理工作台',
@@ -1345,6 +1351,12 @@
       monDenseLayersFmt: '{layers} 层',
       monUnavailable: '不可用',
       monFallbackBanner: '遥测接口 (/api/telemetry) 暂不可用 — 当前显示 /health 实时回退数据。',
+      skipToMain: '跳至主要内容',
+      workspaceStatusLabel: '工作区状态',
+      monitorPageTitle: '引擎遥测监控',
+      mdTableRegionLabel: '数据表格',
+      alignTableRegionLabel: '对齐时间戳',
+      yoloTableRegionLabel: '目标检测结果',
     },
   };
 
@@ -1382,6 +1394,9 @@
     }
     for (const el of document.querySelectorAll('[data-i18n-prompt]')) {
       el.dataset.prompt = t(el.dataset.i18nPrompt);
+    }
+    for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
+      el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel));
     }
   }
 

@@ -1024,9 +1024,8 @@
   function renderSingleMessages(preserveScroll = false) {
     const session = getActiveSession();
     const msgs = session ? session.messages : [];
-    const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
     const mediaOnly = isMediaOnlyMode();
-    $('session-title').textContent = title;
+    updatePageHeading();
     $('empty-state').classList.toggle('hidden', !mediaOnly && msgs.length > 0);
     $('chat-messages').classList.toggle('hidden', mediaOnly);
     const scrollEl = $('chat-scroll');
@@ -1329,6 +1328,25 @@
     $('broadcast-stop-btn').classList.toggle('hidden', !anyStreaming());
   }
 
+  function updatePageHeading() {
+    const titleEl = $('session-title');
+    if (!titleEl) return;
+    if (state.workspace === 'monitor') {
+      titleEl.textContent = t('monitorPageTitle');
+    } else if (state.viewMode === 'grid') {
+      titleEl.textContent = t('concurrentTitle');
+    } else {
+      const session = getActiveSession();
+      titleEl.textContent = session
+        ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title)
+        : t('newChatSessionTitle');
+    }
+    const titleGroup = titleEl.closest('.title-group');
+    if (titleGroup) {
+      titleGroup.classList.toggle('sr-only', state.workspace === 'monitor');
+    }
+  }
+
   function renderViewToggle() {
     const isMonitor = state.workspace === 'monitor';
     const isGrid = state.viewMode === 'grid';
@@ -1341,6 +1359,7 @@
     $('view-mode-label').textContent = t(isGrid ? 'viewSingle' : 'viewConcurrent');
     if ($('nav-chat-btn')) $('nav-chat-btn').classList.toggle('is-active', !isMonitor);
     if ($('nav-monitor-btn')) $('nav-monitor-btn').classList.toggle('is-active', isMonitor);
+    updatePageHeading();
   }
 
   function setWorkspace(ws) {
@@ -1935,9 +1954,9 @@
 
     const activeDetail = Array.isArray(h.active_requests_detail) ? h.active_requests_detail : [];
     html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('activeRequestsTitle')) + '</h3>';
-    html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th class="num">' + esc(t('colCachedPrompt')) +
-      '</th><th class="num">' + esc(t('colPeakPending')) + '</th><th class="num">' + esc(t('colPauses')) + '</th>' +
+    html += '<div class="req-table-wrap" tabindex="0" role="region" aria-label="' + esc(t('activeRequestsTitle')) + '"><table class="req-table"><thead><tr>' +
+      '<th scope="col">' + esc(t('colReqId')) + '</th><th scope="col">' + esc(t('colStatus')) + '</th><th scope="col" class="num">' + esc(t('colCachedPrompt')) +
+      '</th><th scope="col" class="num">' + esc(t('colPeakPending')) + '</th><th scope="col" class="num">' + esc(t('colPauses')) + '</th>' +
       '</tr></thead><tbody>';
     if (!activeDetail.length) {
       html += '<tr><td colspan="5" class="muted">' + esc(t('noActiveRequests')) + '</td></tr>';
@@ -1952,9 +1971,9 @@
 
     const recent = Array.isArray(h.recent_requests) ? h.recent_requests.slice().reverse() : [];
     html += '<h3 class="muted" style="margin:2px 0 0;">' + esc(t('recentRequestsTitle')) + '</h3>';
-    html += '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-      '<th>' + esc(t('colReqId')) + '</th><th>' + esc(t('colStatus')) + '</th><th class="num">' + esc(t('colGenerated')) +
-      '</th><th class="num">' + esc(t('colCachedPrompt')) + '</th><th class="num">' + esc(t('colPeakPending')) + '</th><th class="num">' + esc(t('colPauses')) + '</th>' +
+    html += '<div class="req-table-wrap" tabindex="0" role="region" aria-label="' + esc(t('recentRequestsTitle')) + '"><table class="req-table"><thead><tr>' +
+      '<th scope="col">' + esc(t('colReqId')) + '</th><th scope="col">' + esc(t('colStatus')) + '</th><th scope="col" class="num">' + esc(t('colGenerated')) +
+      '</th><th scope="col" class="num">' + esc(t('colCachedPrompt')) + '</th><th scope="col" class="num">' + esc(t('colPeakPending')) + '</th><th scope="col" class="num">' + esc(t('colPauses')) + '</th>' +
       '</tr></thead><tbody>';
     if (!recent.length) {
       html += '<tr><td colspan="6" class="muted">' + esc(t('noCompletedRequests')) + '</td></tr>';
@@ -3329,10 +3348,18 @@
   }
 
   function bindEvents() {
+    const syncShellDrawerState = () => {
+      const appEl = $('app');
+      const sidebar = $('sidebar');
+      if (appEl && sidebar) {
+        appEl.classList.toggle('is-sidebar-collapsed', sidebar.classList.contains('collapsed'));
+      }
+    };
     const updateBackdrop = () => {
       const mobile = window.innerWidth <= 960;
       const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
       $('backdrop').classList.toggle('hidden', !open);
+      syncShellDrawerState();
     };
 
     $('sidebar-toggle').addEventListener('click', () => {
@@ -3352,6 +3379,7 @@
       $('sidebar').classList.add('collapsed');
       $('params-drawer').classList.add('collapsed');
     }
+    syncShellDrawerState();
 
     const closeTopbarMoreMenu = () => {
       const menu = $('topbar-more-menu');

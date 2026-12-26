@@ -245,8 +245,8 @@
         const checked = task[1].toLowerCase() === 'x';
         return {
           isTask: true,
-          html: '<input class="task-checkbox" type="checkbox" disabled' +
-            (checked ? ' checked' : '') + '> <span>' + formatInline(task[2]) + '</span>',
+          html: '<label class="task-label"><input class="task-checkbox" type="checkbox" disabled' +
+            (checked ? ' checked' : '') + '> <span>' + formatInline(task[2]) + '</span></label>',
         };
       }
     }
@@ -302,6 +302,13 @@
       return escapeHtml(window.AilaI18n.t('copy'));
     }
     return 'Copy';
+  }
+
+  function mdTableRegionLabel() {
+    if (typeof window !== 'undefined' && window.AilaI18n && typeof window.AilaI18n.t === 'function') {
+      return escapeHtml(window.AilaI18n.t('mdTableRegionLabel'));
+    }
+    return 'Data table';
   }
 
   function renderCodeBlock(lang, lines, skipHighlight) {
@@ -383,8 +390,9 @@
 
       const heading = line.match(/^(#{1,6})\s+(.*)$/);
       if (heading) {
-        const lvl = heading[1].length;
-        out.push('<h' + lvl + '>' + formatInline(heading[2]) + '</h' + lvl + '>');
+        const mdLvl = heading[1].length;
+        const tagLvl = Math.min(6, mdLvl + 2);
+        out.push('<h' + tagLvl + ' class="md-h' + mdLvl + '">' + formatInline(heading[2]) + '</h' + tagLvl + '>');
         i++;
         continue;
       }
@@ -406,8 +414,8 @@
           i++;
         }
         const alignAttr = (idx) => (aligns[idx] ? ' style="text-align:' + aligns[idx] + '"' : '');
-        let tbl = '<div class="md-table-wrap"><table><thead><tr>' +
-          headers.map((h, idx) => '<th' + alignAttr(idx) + '>' + formatInline(h) + '</th>').join('') +
+        let tbl = '<div class="md-table-wrap" tabindex="0" role="region" aria-label="' + mdTableRegionLabel() + '"><table><thead><tr>' +
+          headers.map((h, idx) => '<th scope="col"' + alignAttr(idx) + '>' + formatInline(h) + '</th>').join('') +
           '</tr></thead><tbody>';
         for (const r of rows) {
           tbl += '<tr>' +

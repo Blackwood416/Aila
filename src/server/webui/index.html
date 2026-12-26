@@ -13,6 +13,7 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
+  <a id="skip-to-main" class="skip-link" href="#main-content" data-i18n="skipToMain">Skip to main content</a>
   <div id="app" class="app-shell">
     <div id="backdrop" class="backdrop hidden"></div>
 
@@ -52,7 +53,7 @@
       </div>
     </aside>
 
-    <main class="main-pane">
+    <div class="topbar-shell">
       <header class="topbar">
         <div class="topbar-left">
           <button id="sidebar-toggle" class="icon-btn" type="button" data-i18n-title="toggleSessions">
@@ -168,7 +169,9 @@
           </button>
         </div>
       </header>
+    </div>
 
+    <main id="main-content" class="main-pane" tabindex="-1">
       <div id="single-view" class="single-view">
         <section id="chat-scroll" class="chat-scroll">
           <div id="empty-state" class="empty-state">
@@ -203,7 +206,7 @@
           <div id="chat-messages" class="chat-messages"></div>
         </section>
 
-        <footer class="composer-wrap">
+        <div class="composer-wrap">
           <div id="edit-banner" class="edit-banner hidden">
             <span data-i18n="editBanner">Editing message — sending will branch from here</span>
             <button id="cancel-edit-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="cancel">Cancel</button>
@@ -233,12 +236,7 @@
               <button id="send-btn" class="btn btn-primary btn-sm" type="button" data-i18n="send">Send</button>
             </div>
           </div>
-          <div class="composer-meta">
-            <span id="context-hint" class="muted">Context: --</span>
-            <span id="composer-key-hint" class="muted"></span>
-            <span class="muted" data-i18n="offlineBadge">100% offline &middot; localStorage persisted</span>
-          </div>
-        </footer>
+        </div>
       </div>
 
       <section id="concurrent-view" class="concurrent-view hidden">
@@ -416,19 +414,19 @@
                       <h3 data-i18n="monRecentTitle">Recent requests</h3>
                       <button id="mon-recent-toggle" class="btn btn-xs hidden" type="button">Show all (0)</button>
                     </div>
-                    <div class="mon-table-wrap">
+                    <div class="mon-table-wrap" tabindex="0" role="region" aria-label="Recent requests" data-i18n-aria-label="monRecentTitle">
                       <table class="mon-table">
                         <thead>
                           <tr>
-                            <th data-i18n="monColTime">TIME</th>
-                            <th data-i18n="monColStatus">STATUS</th>
-                            <th class="num" data-i18n="monColPrompt">PROMPT</th>
-                            <th class="num" data-i18n="monColReused">REUSED</th>
-                            <th class="num" data-i18n="monColOutput">OUTPUT</th>
-                            <th class="num" data-i18n="monColPrefill">PREFILL</th>
-                            <th class="num" data-i18n="monColTtft">TTFT</th>
-                            <th class="num" data-i18n="monColDecodeTps">DECODE TOK/S</th>
-                            <th class="num" data-i18n="monColDuration">DURATION</th>
+                            <th scope="col" data-i18n="monColTime">TIME</th>
+                            <th scope="col" data-i18n="monColStatus">STATUS</th>
+                            <th scope="col" class="num" data-i18n="monColPrompt">PROMPT</th>
+                            <th scope="col" class="num" data-i18n="monColReused">REUSED</th>
+                            <th scope="col" class="num" data-i18n="monColOutput">OUTPUT</th>
+                            <th scope="col" class="num" data-i18n="monColPrefill">PREFILL</th>
+                            <th scope="col" class="num" data-i18n="monColTtft">TTFT</th>
+                            <th scope="col" class="num" data-i18n="monColDecodeTps">DECODE TOK/S</th>
+                            <th scope="col" class="num" data-i18n="monColDuration">DURATION</th>
                           </tr>
                         </thead>
                         <tbody id="mon-recent-tbody"></tbody>
@@ -560,6 +558,14 @@
       </section>
     </main>
 
+    <footer class="app-footer" aria-label="Workspace status" data-i18n-aria-label="workspaceStatusLabel">
+      <div class="composer-meta">
+        <span id="context-hint" class="muted">Context: --</span>
+        <span id="composer-key-hint" class="muted"></span>
+        <span class="muted" data-i18n="offlineBadge">100% offline &middot; localStorage persisted</span>
+      </div>
+    </footer>
+
     <aside id="params-drawer" class="params-drawer" aria-label="Generation parameters">
       <div class="drawer-header">
         <div>
@@ -630,7 +636,7 @@
           <button id="health-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
         </div>
       </div>
-      <div id="health-body" class="modal-body"></div>
+      <div id="health-body" class="modal-body" tabindex="0" role="region" aria-label="Server Health &amp; Telemetry" data-i18n-aria-label="healthModalTitle"></div>
     </div>
   </div>
 

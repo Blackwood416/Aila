@@ -1033,8 +1033,8 @@
               '</button>'
             ).join('') +
             '</div>' +
-            '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-            '<th class="num">#</th><th>' + esc(t('alignColWord')) + '</th><th class="num">' + esc(t('alignColStart')) + '</th><th class="num">' + esc(t('alignColEnd')) + '</th><th class="num">' + esc(t('alignColDur')) + '</th>' +
+            '<div class="req-table-wrap" tabindex="0" role="region" aria-label="' + esc(t('alignTableRegionLabel')) + '"><table class="req-table"><thead><tr>' +
+            '<th scope="col" class="num">#</th><th scope="col">' + esc(t('alignColWord')) + '</th><th scope="col" class="num">' + esc(t('alignColStart')) + '</th><th scope="col" class="num">' + esc(t('alignColEnd')) + '</th><th scope="col" class="num">' + esc(t('alignColDur')) + '</th>' +
             '</tr></thead><tbody>' +
             items.map((it, idx) =>
               '<tr><td class="num mono">' + (idx + 1) + '</td><td>' + esc(it.text) + '</td><td class="num mono">' +
@@ -1167,8 +1167,8 @@
         html += '<div class="muted">' + esc(t('yoloEmptyDetections')) + ' (' + esc(mediaState.yoloDurationMs) + ' ms)</div>';
       } else {
         html += '<div class="muted mono" style="font-size:12px;">count=' + mediaState.yoloDetections.length + ' · ' + mediaState.yoloDurationMs + ' ms</div>' +
-          '<div class="req-table-wrap"><table class="req-table"><thead><tr>' +
-          '<th>' + esc(t('yoloColClass')) + '</th><th class="num">' + esc(t('yoloColConf')) + '</th><th class="num">' + esc(t('yoloColBox')) + '</th>' +
+          '<div class="req-table-wrap" tabindex="0" role="region" aria-label="' + esc(t('yoloTableRegionLabel')) + '"><table class="req-table"><thead><tr>' +
+          '<th scope="col">' + esc(t('yoloColClass')) + '</th><th scope="col" class="num">' + esc(t('yoloColConf')) + '</th><th scope="col" class="num">' + esc(t('yoloColBox')) + '</th>' +
           '</tr></thead><tbody>' +
           mediaState.yoloDetections.map((d) =>
             '<tr><td>' + esc(d.class_name) + ' (' + esc(d.class_id) + ')</td><td class="num">' +
