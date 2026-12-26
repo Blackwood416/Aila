@@ -227,16 +227,13 @@ LegacyTextSession::Generated LegacyTextSession::GenerateChat(const chat::ChatReq
     const bool restoreThink = hybrid && (EndsWith(rendered.text, "<think>\n") || EndsWith(rendered.text, "<think>\r\n") || EndsWith(rendered.text, "<think>"));
     size_t anchor = 0;
     if (hybrid) {
-        chat::ChatFormatTextResult stable;
-        if (formatter.render_text(FormatInput(renderedRequest), false, stable, &error)) {
-            const auto stableIds = tokenizer.encode(stable.text);
-            if (!stableIds.empty() && stableIds.size() < full.size() && std::equal(stableIds.begin(), stableIds.end(), full.begin())) {
-                anchor = stableIds.size();
-                auto header = tokenizer.encode("assistant\n");
-                header.insert(header.begin(), tokenizer.im_start_id());
-                if (anchor + header.size() < full.size() && std::equal(header.begin(), header.end(), full.begin() + anchor)) anchor += header.size();
-            }
-        }
+        anchor = chat::resolve_recurrent_prefill_anchor(
+            formatter,
+            FormatInput(renderedRequest),
+            rendered,
+            full,
+            tokenizer.im_start_id(),
+            [&](const std::string& text) { return tokenizer.encode(text); }).anchor;
     }
     AilaInferenceRequestOptions options{};
     options.struct_size = sizeof(options);
