@@ -110,18 +110,23 @@
     }
   }
 
+  function getModalFocusManager() {
+    return (window.AilaExtras && window.AilaExtras.ModalFocusManager) || null;
+  }
+
   function openAuthModal(open, opts = {}) {
     const modal = $('auth-modal');
     if (!modal) return;
-    modal.classList.toggle('hidden', !open);
+    const fm = getModalFocusManager();
     if (!open) {
       if (opts.dismissed) state.authPromptDismissed = true;
+      if (fm) fm.close(modal);
+      else modal.classList.add('hidden');
       return;
     }
     const input = $('auth-key-input');
     if (input) {
       input.value = state.apiKey || '';
-      setTimeout(() => { input.focus(); input.select(); }, 20);
     }
     const banner = $('auth-modal-banner');
     if (banner) {
@@ -136,6 +141,18 @@
         banner.textContent = t('authNotRequiredBanner');
       }
     }
+    if (fm) {
+      fm.open(modal, {
+        initialFocus: '#auth-key-input',
+        dismissible: true,
+        trigger: opts.trigger,
+        onClose: () => openAuthModal(false, { dismissed: true }),
+      });
+    } else {
+      modal.classList.remove('hidden');
+      if (input) input.focus();
+    }
+    if (input) input.select();
   }
 
   async function apiFetch(url, init = {}) {
@@ -2331,20 +2348,31 @@
   function showInitOverlay(show, opts = {}) {
     const overlay = $('init-overlay');
     if (!overlay) return;
+    const fm = getModalFocusManager();
     state.initUi.active = Boolean(show);
     state.initUi.restarting = Boolean(opts.restarting);
     if (opts.targetUrl !== undefined) state.initUi.targetUrl = opts.targetUrl;
-    overlay.classList.toggle('hidden', !show);
     if (state.initUi.logTimer) {
       clearInterval(state.initUi.logTimer);
       state.initUi.logTimer = null;
     }
     if (show) {
       renderInitOverlay(state.lastHealth);
+      if (fm) {
+        fm.open(overlay, {
+          initialFocus: overlay,
+          dismissible: false,
+        });
+      } else {
+        overlay.classList.remove('hidden');
+      }
       if (!state.initUi.restarting) {
         pollInitLogs();
         state.initUi.logTimer = setInterval(pollInitLogs, 800);
       }
+    } else {
+      if (fm) fm.close(overlay);
+      else overlay.classList.add('hidden');
     }
   }
 
@@ -2505,8 +2533,22 @@
 
   function openHealthModal(open) {
     const modal = $('health-modal');
-    modal.classList.toggle('hidden', !open);
-    if (open) refreshHealth();
+    if (!modal) return;
+    const fm = getModalFocusManager();
+    if (open) {
+      if (fm) {
+        fm.open(modal, {
+          dismissible: true,
+          onClose: () => openHealthModal(false),
+        });
+      } else {
+        modal.classList.remove('hidden');
+      }
+      refreshHealth();
+    } else {
+      if (fm) fm.close(modal);
+      else modal.classList.add('hidden');
+    }
     scheduleHealthPoll();
   }
 
@@ -2728,10 +2770,22 @@
 
   function openConfigModal(open) {
     const modal = $('config-modal');
-    modal.classList.toggle('hidden', !open);
+    if (!modal) return;
+    const fm = getModalFocusManager();
     if (open) {
+      if (fm) {
+        fm.open(modal, {
+          dismissible: true,
+          onClose: () => openConfigModal(false),
+        });
+      } else {
+        modal.classList.remove('hidden');
+      }
       showConfigBanner(null, '');
       loadServerConfig(true);
+    } else {
+      if (fm) fm.close(modal);
+      else modal.classList.add('hidden');
     }
   }
 
@@ -3094,16 +3148,30 @@
       '</div>' +
       '</section>';
 
+    const activeApiTab = (state.apiTab === 'python' || state.apiTab === 'js') ? state.apiTab : 'curl';
+    const apiTabs = [
+      { key: 'curl', id: 'api-tab-curl', label: t('apiTabCurl') },
+      { key: 'python', id: 'api-tab-python', label: t('apiTabPython') },
+      { key: 'js', id: 'api-tab-js', label: t('apiTabJs') },
+    ];
+    const activeApiTabId = 'api-tab-' + activeApiTab;
+
     html += '<section class="api-section">' +
       '<h3>' + esc(t('apiExamplesTitle')) + '</h3>' +
-      '<div class="api-tabs" role="tablist">' +
-      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'curl' ? ' btn-active' : '') + '" type="button" data-api-tab="curl">' + esc(t('apiTabCurl')) + '</button>' +
-      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'python' ? ' btn-active' : '') + '" type="button" data-api-tab="python">' + esc(t('apiTabPython')) + '</button>' +
-      '<button class="btn btn-sm api-tab-btn' + (state.apiTab === 'js' ? ' btn-active' : '') + '" type="button" data-api-tab="js">' + esc(t('apiTabJs')) + '</button>' +
+      '<div class="api-tabs" role="tablist" aria-label="' + esc(t('apiExamplesTitle')) + '">' +
+      apiTabs.map((tab) => {
+        const isSelected = tab.key === activeApiTab;
+        return '<button id="' + tab.id + '" class="btn btn-sm api-tab-btn' + (isSelected ? ' btn-active' : '') +
+          '" type="button" role="tab" aria-selected="' + String(isSelected) +
+          '" aria-controls="api-code-panel" tabindex="' + (isSelected ? '0' : '-1') +
+          '" data-api-tab="' + tab.key + '">' + esc(tab.label) + '</button>';
+      }).join('') +
       '</div>' +
+      '<div id="api-code-panel" role="tabpanel" tabindex="0" aria-labelledby="' + activeApiTabId + '">' +
       '<div class="code-block"><div class="code-header"><span>' + esc(activeLangLabel) +
       '</span><button class="btn btn-ghost btn-xs copy-code-btn" type="button">' + esc(t('copy')) + '</button></div>' +
       '<pre><code>' + window.AilaMarkdown.highlightCode(activeCode) + '</code></pre></div>' +
+      '</div>' +
       '</section>';
 
     html += '<section class="api-section">' +
@@ -3117,14 +3185,39 @@
       '</ul>' +
       '</section>';
 
+    const prevActive = document.activeElement;
+    const prevWasInside = Boolean(prevActive && bodyEl.contains(prevActive));
+    const prevWasTab = Boolean(prevWasInside && prevActive.classList && prevActive.classList.contains('api-tab-btn'));
+    const prevId = (prevWasInside && prevActive.id) ? prevActive.id : '';
+
     bodyEl.innerHTML = html;
+
+    if (prevWasTab) {
+      const nextActiveTab = $(activeApiTabId);
+      if (nextActiveTab) nextActiveTab.focus({ preventScroll: true });
+    } else if (prevId) {
+      const nextSameEl = $(prevId);
+      if (nextSameEl && bodyEl.contains(nextSameEl)) nextSameEl.focus({ preventScroll: true });
+    }
   }
 
   function openApiModal(open) {
     const modal = $('api-modal');
-    modal.classList.toggle('hidden', !open);
+    if (!modal) return;
+    const fm = getModalFocusManager();
     if (open) {
       renderApiModal();
+      if (fm) {
+        fm.open(modal, {
+          dismissible: true,
+          onClose: () => openApiModal(false),
+        });
+      } else {
+        modal.classList.remove('hidden');
+      }
+    } else {
+      if (fm) fm.close(modal);
+      else modal.classList.add('hidden');
     }
   }
 
@@ -3760,6 +3853,8 @@
       if (tabBtn) {
         state.apiTab = tabBtn.dataset.apiTab || 'curl';
         renderApiModal();
+        const nextTab = $('api-tab-' + state.apiTab);
+        if (nextTab) nextTab.focus({ preventScroll: true });
         return;
       }
       const copyBaseBtn = e.target.closest('#api-copy-base-btn');
@@ -3770,8 +3865,9 @@
         setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
         return;
       }
-      if (e.target.closest('#api-open-auth-btn')) {
-        openAuthModal(true, { reason: state.server.authRequired ? 'required' : 'manual' });
+      const openAuthBtn = e.target.closest('#api-open-auth-btn');
+      if (openAuthBtn) {
+        openAuthModal(true, { reason: state.server.authRequired ? 'required' : 'manual', trigger: openAuthBtn });
         return;
       }
       const copyCodeBtn = e.target.closest('.copy-code-btn');
@@ -3783,6 +3879,18 @@
         setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
       }
     });
+    if (window.AilaExtras && typeof window.AilaExtras.bindTablist === 'function') {
+      window.AilaExtras.bindTablist($('api-body'), {
+        tabSelector: '.api-tab-btn',
+        tablistSelector: '.api-tabs',
+        onSelect: (tab) => {
+          state.apiTab = tab.dataset.apiTab || 'curl';
+          renderApiModal();
+          const nextTab = $('api-tab-' + state.apiTab);
+          if (nextTab) nextTab.focus({ preventScroll: true });
+        },
+      });
+    }
 
     $('config-btn').addEventListener('click', () => openConfigModal(true));
     $('config-close-btn').addEventListener('click', () => openConfigModal(false));
@@ -3876,31 +3984,13 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.isComposing) return;
-      const initOverlay = $('init-overlay');
-      const restartOverlay = $('restart-overlay');
-      if (
-        state.initUi.active ||
-        state.initUi.restarting ||
-        (initOverlay && !initOverlay.classList.contains('hidden')) ||
-        (restartOverlay && !restartOverlay.classList.contains('hidden'))
-      ) {
+      const fm = getModalFocusManager();
+      if (fm && fm.handleEscape()) {
+        e.preventDefault();
         return;
       }
-      const openModals = [
-        { id: 'auth-modal', close: () => openAuthModal(false, { dismissed: true }) },
-        { id: 'media-modal', close: () => window.AilaExtras && window.AilaExtras.openMediaModal(false) },
-        { id: 'logs-modal', close: () => window.AilaExtras && window.AilaExtras.openLogsModal(false) },
-        { id: 'api-modal', close: () => openApiModal(false) },
-        { id: 'config-modal', close: () => openConfigModal(false) },
-        { id: 'health-modal', close: () => openHealthModal(false) },
-      ];
-      for (const m of openModals) {
-        const el = $(m.id);
-        if (el && !el.classList.contains('hidden')) {
-          e.preventDefault();
-          m.close();
-          return;
-        }
+      if (state.initUi.active || state.initUi.restarting) {
+        return;
       }
       const moreMenu = $('topbar-more-menu');
       if (moreMenu && moreMenu.classList.contains('is-open')) {
