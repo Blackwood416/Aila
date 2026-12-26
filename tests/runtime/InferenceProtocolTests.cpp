@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -1453,6 +1454,190 @@ void TestStateTransferExtension() {
     poolWriter.Close();
 }
 
+void TestDirectValidationErrorParityAndTokenBenchmark() {
+    wire::ValidationError error;
+    const wire::Limits limits = wire::hard_limits();
+
+    // 1. make_event direct validation error parity
+    wire::Event token;
+    token.kind = wire::EventKind::Token;
+    token.epoch = Epoch;
+    token.identity = {21, 3, 7};
+    token.eventOrdinal = 5;
+    token.sequence = 1;
+    token.tokenId = 42;
+    token.summary.status = wire::RequestStatus::Decode;
+    token.summary.promptTokensProcessed = 3;
+    token.summary.generatedTokens = 1;
+
+    Frame frame;
+    {
+        auto bad = token;
+        bad.tokenId = -1;
+        Expect(!wire::make_event(bad, frame, error, limits) && error.code == wire::ErrorCode::InvalidArgument,
+               "Negative tokenId must fail with InvalidArgument");
+    }
+    {
+        auto bad = token;
+        bad.epoch = "INVALID";
+        Expect(!wire::make_event(bad, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Invalid event epoch must fail with ProtocolError");
+    }
+    {
+        auto bad = token;
+        bad.eventOrdinal = 0;
+        Expect(!wire::make_event(bad, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Zero eventOrdinal must fail with ProtocolError");
+    }
+    {
+        auto bad = token;
+        bad.identity.inferenceId = 0;
+        Expect(!wire::make_event(bad, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Zero inferenceId must fail with ProtocolError");
+    }
+    {
+        auto bad = token;
+        bad.summary.status = wire::RequestStatus::Completed;
+        Expect(!wire::make_event(bad, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Non-decode token status must fail with ProtocolError");
+    }
+    {
+        auto tight = limits;
+        tight.maxTokenFrameBytes = 128;
+        Expect(!wire::make_event(token, frame, error, tight) && error.code == wire::ErrorCode::ProtocolError,
+               "Token frame exceeding maxTokenFrameBytes must fail with ProtocolError");
+    }
+    {
+        wire::Event logEvent;
+        logEvent.kind = wire::EventKind::Log;
+        logEvent.epoch = Epoch;
+        logEvent.eventOrdinal = 1;
+        logEvent.logLevel = -1;
+        Expect(!wire::make_event(logEvent, frame, error, limits) && error.code == wire::ErrorCode::InvalidArgument,
+               "Negative logLevel must fail with InvalidArgument");
+        logEvent.logLevel = 4;
+        Expect(!wire::make_event(logEvent, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Out-of-range logLevel must fail with ProtocolError");
+        logEvent.logLevel = 1;
+        logEvent.message = std::string("\xc0\xaf", 2);
+        Expect(!wire::make_event(logEvent, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Invalid UTF-8 log message must fail with ProtocolError");
+    }
+    {
+        wire::Event fault;
+        fault.kind = wire::EventKind::DomainFault;
+        fault.epoch = Epoch;
+        fault.eventOrdinal = 1;
+        fault.errorCode = wire::ErrorCode::InvalidArgument;
+        Expect(!wire::make_event(fault, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "DomainFault with non-RuntimeFault code must fail with ProtocolError");
+    }
+
+    // 2. make_command direct validation error parity
+    {
+        wire::Command cmd;
+        cmd.method = wire::Method::RequestSubmit;
+        cmd.rpcId = 0;
+        cmd.epoch = Epoch;
+        cmd.sessionId = 1;
+        cmd.promptIds = {1, 2};
+        Expect(!wire::make_command(cmd, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Zero command rpcId must fail with ProtocolError");
+
+        cmd.rpcId = 1;
+        cmd.epoch = "not-hex";
+        Expect(!wire::make_command(cmd, frame, error, limits) && error.code == wire::ErrorCode::InvalidArgument,
+               "Invalid command epoch must fail with InvalidArgument");
+
+        cmd.epoch = Epoch;
+        cmd.stopTokenIds = {-5};
+        Expect(!wire::make_command(cmd, frame, error, limits) && error.code == wire::ErrorCode::InvalidArgument,
+               "Negative stopTokenId must fail with InvalidArgument");
+
+        cmd.stopTokenIds.clear();
+        cmd.generation.maxNewTokens = limits.maxGeneratedTokens + 1;
+        Expect(!wire::make_command(cmd, frame, error, limits) && error.code == wire::ErrorCode::ResourceLimit,
+               "Exceeding maxGeneratedTokens must fail with ResourceLimit");
+
+        wire::Command load;
+        load.method = wire::Method::ModelLoad;
+        load.rpcId = 2;
+        load.epoch = Epoch;
+        load.backend = "unknown_backend";
+        load.modelDirectory = "models/test";
+        Expect(!wire::make_command(load, frame, error, limits) && error.code == wire::ErrorCode::UnsupportedModel,
+               "Unsupported backend must fail with UnsupportedModel");
+    }
+
+    // 3. make_response and make_hello direct validation error parity
+    {
+        wire::Response resp;
+        resp.method = wire::Method::HandleRelease;
+        resp.rpcId = 1;
+        resp.epoch = Epoch;
+        resp.kind = wire::ResponseKind::Result;
+        resp.releaseAccepted = false;
+        Expect(!wire::make_response(resp, frame, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "HandleRelease with releaseAccepted=false must fail with ProtocolError");
+
+        wire::Hello hello;
+        hello.epoch = Epoch;
+        hello.buildId = "";
+        hello.executable = "AilaWorker.exe";
+        hello.runtimeDirectory = "runtime";
+        hello.currentDirectory = "cwd";
+        hello.path = "path";
+        hello.capabilities = wire::default_capabilities();
+        Expect(!wire::make_hello(hello, frame, error) && error.code == wire::ErrorCode::ProtocolError,
+               "Empty hello buildId must fail with ProtocolError");
+        hello.buildId = "build-1";
+        hello.supportedProtocols = {1};
+        Expect(!wire::make_hello(hello, frame, error) && error.code == wire::ErrorCode::UnsupportedProtocol,
+               "Unsupported protocol in hello must fail with UnsupportedProtocol");
+    }
+
+    // 4. Duplicate keys, unknown fields, and invalid UTF-8 on parse_event / decode_frame
+    {
+        Success(wire::make_event(token, frame, error, limits), error);
+        Frame dup = frame;
+        Replace(dup.header.payload_json, "\"tokenId\":42", "\"tokenId\":42,\"tokenId\":42");
+        wire::Event parsed;
+        Expect(!wire::parse_event(dup, parsed, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Duplicate key in event payload must fail with ProtocolError");
+
+        Frame unknown = frame;
+        Replace(unknown.header.payload_json, "}", ",\"extra\":1}");
+        Expect(!wire::parse_event(unknown, parsed, error, limits) && error.code == wire::ErrorCode::ProtocolError,
+               "Unknown field in event payload must fail with ProtocolError");
+    }
+
+    // 5. 10,000 streamed token event round-trip microbenchmark & wire parity check
+    const wire::FrameBounds eventBounds = wire::frame_bounds(wire::Channel::Event, limits);
+    constexpr int kTokenCount = 10000;
+    std::vector<std::byte> encoded;
+    Frame decodedFrame;
+    wire::Event parsedEvent;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kTokenCount; ++i) {
+        token.eventOrdinal = static_cast<uint64_t>(i + 1);
+        token.sequence = static_cast<uint64_t>((i % limits.maxGeneratedTokens) + 1);
+        token.summary.generatedTokens = token.sequence;
+        token.tokenId = i % 32000;
+        Success(wire::make_event(token, frame, error, limits), error);
+        Success(wire::encode_frame(frame, encoded, error, eventBounds), error);
+        Success(wire::decode_frame(encoded, decodedFrame, error, eventBounds), error);
+        Success(wire::parse_event(decodedFrame, parsedEvent, error, limits), error);
+        Expect(parsedEvent.tokenId == token.tokenId &&
+               parsedEvent.sequence == token.sequence &&
+               parsedEvent.eventOrdinal == token.eventOrdinal,
+               "Streamed token round-trip value mismatch");
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsedUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    std::cout << "  [bench] 10000 token round-trips: " << (elapsedUs / 1000.0)
+              << " ms (" << (elapsedUs / kTokenCount) << " us/tok)\n";
+}
+
 int main() {
     const std::pair<const char*, void (*)()> tests[]{
         {"versions and stable names", TestVersionsAndNames},
@@ -1480,6 +1665,7 @@ int main() {
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
         {"optional state transfer protocol and shm round-trip", TestStateTransferExtension},
         {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
+        {"direct validation error parity and 10k token benchmark", TestDirectValidationErrorParityAndTokenBenchmark},
     };
     for (const auto& test : tests) {
         try {
