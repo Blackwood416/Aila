@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2Runtime.hpp"
 #include "models/Qwen35HybridBackend.hpp"
@@ -111,19 +112,26 @@ int main(int argc, char** argv) {
     aila::DFlash2QuantMode quant_mode = aila::DFlash2QuantMode::BF16;
     bool bf16_scales = false;
     bool host_codebooks = false;
+    std::string cli_target_dir;
+    std::string cli_draft_dir;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--quant" && i + 1 < argc) quant_mode = aila::ParseDFlash2QuantMode(argv[++i]);
         else if (a == "--bf16-scales") bf16_scales = true;
         else if (a == "--host-codebooks") host_codebooks = true;
+        else if ((a == "--target-model" || a == "--model") && i + 1 < argc) cli_target_dir = argv[++i];
+        else if (a == "--draft-model" && i + 1 < argc) cli_draft_dir = argv[++i];
     }
-    const std::string target_dir = "/mnt/win-thinkplus/RiderProjects/Aila/models/qwen3.5-4B-bnb-nf4-offline-visiondense";
-    const char* home = std::getenv("HOME");
-    const std::string draft_dir = std::string(home ? home : "/home/axis") + "/models/Qwen3.5-4B-DFlash2";
+    const std::string target_dir = aila::test::resolve_fixture_path(
+        cli_target_dir, {"AILA_DFLASH2_Q35_TARGET_DIR", "AILA_QWEN35_MODEL_DIR"});
+    const std::string draft_dir = aila::test::resolve_fixture_path(
+        cli_draft_dir, {"AILA_DFLASH2_Q35_MODEL_DIR", "AILA_DFLASH2_Q35_DRAFT_DIR"});
 
-    if (!fs::exists(target_dir) || !fs::exists(draft_dir)) {
-        std::cout << "[SKIP] Qwen3.5-4B target or DFlash2 draft not found.\n";
-        return 77;
+    if (target_dir.empty() || draft_dir.empty() || !fs::exists(target_dir) || !fs::exists(draft_dir)) {
+        std::cout << "[SKIP] Qwen3.5-4B target or DFlash2 draft not found "
+                     "(set AILA_QWEN35_MODEL_DIR and AILA_DFLASH2_Q35_MODEL_DIR, "
+                     "or pass --target-model <dir> --draft-model <dir>).\n";
+        return aila::test::kSkipReturnCode;
     }
 
     Context ctx;
