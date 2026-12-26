@@ -1,6 +1,22 @@
 #include "engine/Engine.hpp"
 #include "utils/Sha256.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <random>
+
+namespace {
+uint64_t random_vox_seed() {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t clock = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    std::random_device rd;
+    const uint64_t entropy = (static_cast<uint64_t>(rd()) << 32) ^
+                             static_cast<uint64_t>(rd());
+    return clock ^ entropy ^ (counter.fetch_add(1) * 0x9E3779B97F4A7C15ull);
+}
+}  // namespace
+
 int InferenceEngine::find_split_point(const float* samples, int n_samples, int target_sample, float search_sec) {
         int search_half = static_cast<int>(search_sec * 16000);
         int lo = target_sample - search_half;
@@ -332,7 +348,12 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                 set_error(EngineErrorCode::RuntimeError, "VoxCPM2 engine not initialized");
                 return false;
             }
-            const uint64_t seed = gen_config.use_fixed_seed ? gen_config.sampling_seed : 42;
+            const uint64_t seed = gen_config.use_fixed_seed ? gen_config.sampling_seed
+                                                            : random_vox_seed();
+            if (!gen_config.use_fixed_seed) {
+                AILA_LOG_INFO("[VoxCPM2] random seed=%llu",
+                              static_cast<unsigned long long>(seed));
+            }
             std::string vox_error;
             const auto t0 = std::chrono::high_resolution_clock::now();
             voxcpm2::Engine::SynthesisOptions options;
@@ -542,7 +563,12 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                                 gen_config, callback, reference_text,
                                 status_out, err_msg_out]() {
                 voxcpm2::Engine::SynthesisOptions options;
-                options.seed = gen_config.use_fixed_seed ? gen_config.sampling_seed : 42;
+                options.seed = gen_config.use_fixed_seed ? gen_config.sampling_seed
+                                                         : random_vox_seed();
+                if (!gen_config.use_fixed_seed) {
+                    AILA_LOG_INFO("[VoxCPM2] random seed=%llu",
+                                  static_cast<unsigned long long>(options.seed));
+                }
                 options.inference_timesteps = gen_config.vox_inference_timesteps;
                 options.cfg_value = gen_config.vox_cfg_value;
                 options.max_patches = gen_config.vox_max_patches;

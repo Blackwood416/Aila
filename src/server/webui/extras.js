@@ -800,6 +800,7 @@
     ttsCloneMode: '0',
     ttsRefText: '',
     ttsRefFile: null,
+    ttsRefAudioUrl: '',
     ttsSeed: '',
     ttsTimesteps: '',
     ttsCfg: '',
@@ -1101,7 +1102,10 @@
         '<input id="media-tts-ref-file" type="file" accept="audio/*,.wav,.mp3,.flac">' +
         (refFileName
           ? '<div class="muted mono" style="margin-top:4px;">' + esc(t('ttsRefSelected')) + esc(refFileName) +
-            ' <button id="media-tts-ref-clear" class="btn btn-xs btn-ghost" type="button">' + esc(t('ttsRefClear')) + '</button></div>'
+            ' <button id="media-tts-ref-clear" class="btn btn-xs btn-ghost" type="button">' + esc(t('ttsRefClear')) + '</button></div>' +
+            (mediaState.ttsRefAudioUrl
+              ? '<audio data-tts-ref-audio controls src="' + esc(mediaState.ttsRefAudioUrl) + '" style="width:100%;margin-top:6px;"></audio>'
+              : '')
           : '') +
         '</div>';
       const formatField =
@@ -1109,19 +1113,24 @@
         '<select id="media-tts-format"><option value="wav"' + (mediaState.ttsFormat === 'wav' ? ' selected' : '') +
         '>wav (PCM16)</option><option value="pcm"' + (mediaState.ttsFormat === 'pcm' ? ' selected' : '') +
         '>pcm (raw PCM16, model sample rate)</option></select></div>';
+      const actionsRow =
+        '<div class="media-actions-row">' +
+        '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
+        esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
 
       if (vox) {
         html += mediaDeckStart() +
           '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
           '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+          actionsRow +
           '<div class="config-grid">' +
           refAudioField +
           '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoxRefTextLabel')) + '</span></div>' +
           '<input id="media-tts-ref-text" type="text" value="' + esc(mediaState.ttsRefText) + '" placeholder=""></div>' +
           '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoxInstructLabel')) + '</span></div>' +
           '<input id="media-tts-instruct" type="text" value="' + esc(mediaState.ttsInstruct) + '" placeholder="slightly faster, cheerful tone"></div>' +
-          '<div class="config-field"><div class="config-field-head"><span>seed</span></div>' +
-          '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="42"></div>' +
+          '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsSeedLabel')) + '</span></div>' +
+          '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="random"></div>' +
           formatField +
           '</div>' +
           '<div class="config-banner">' + esc(t('ttsVoxHint')) + '</div>' +
@@ -1133,14 +1142,12 @@
           '<input id="media-tts-cfg" type="number" min="0.1" max="10" step="0.1" value="' + esc(mediaState.ttsCfg) + '" placeholder="2.0"></div>' +
           '<div class="config-field"><div class="config-field-head"><span>max_patches</span></div>' +
           '<input id="media-tts-max-patches" type="number" min="0" max="2000" step="1" value="' + esc(mediaState.ttsMaxPatches) + '" placeholder="auto"></div>' +
-          '</div></details>' +
-          '<div class="media-actions-row">' +
-          '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
-          esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
+          '</div></details>';
       } else {
       html += mediaDeckStart() +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
         '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+        actionsRow +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoiceLabel')) + '</span></div>' +
         '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">' +
@@ -1175,12 +1182,9 @@
         '<input id="media-tts-rep" type="number" min="0.1" max="10" step="0.05" value="' + esc(mediaState.ttsRepPenalty) + '" placeholder="default"></div>' +
         '<div class="config-field"><div class="config-field-head"><span>max_tokens</span></div>' +
         '<input id="media-tts-max-tokens" type="number" min="1" max="32768" step="16" value="' + esc(mediaState.ttsMaxTokens) + '" placeholder="default"></div>' +
-        '<div class="config-field"><div class="config-field-head"><span>seed</span></div>' +
-        '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="42"></div>' +
-        '</div></details>' +
-        '<div class="media-actions-row">' +
-        '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
-        esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
+        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsSeedLabel')) + '</span></div>' +
+        '<input id="media-tts-seed" type="number" min="0" max="4294967295" step="1" value="' + esc(mediaState.ttsSeed) + '" placeholder="random"></div>' +
+        '</div></details>';
       }
       html += mediaDeckOutput(mediaState.ttsError || mediaState.ttsAudioUrl);
       if (mediaState.ttsError) {
@@ -1758,6 +1762,8 @@
         if (e.target.closest('#media-tts-ref-clear')) {
           captureMediaInputsBeforeRender();
           mediaState.ttsRefFile = null;
+          if (mediaState.ttsRefAudioUrl) URL.revokeObjectURL(mediaState.ttsRefAudioUrl);
+          mediaState.ttsRefAudioUrl = '';
           renderMediaLab();
           return;
         }
@@ -1781,6 +1787,8 @@
           setYoloPreviewFile(e.target.files[0]);
         } else if (e.target.id === 'media-tts-ref-file' && e.target.files && e.target.files[0]) {
           mediaState.ttsRefFile = e.target.files[0];
+          if (mediaState.ttsRefAudioUrl) URL.revokeObjectURL(mediaState.ttsRefAudioUrl);
+          mediaState.ttsRefAudioUrl = URL.createObjectURL(mediaState.ttsRefFile);
           renderMediaLab(true);
         }
       });

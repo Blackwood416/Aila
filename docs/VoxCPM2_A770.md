@@ -8,7 +8,7 @@
 - 零样本合成（Voice Design）。
 - 参考克隆：仅参考音频（reference-only）以及参考音频 + 原文 + prompt continuation（ultimate cloning，同一参考同时作为 reference 和 prompt）。
 - VoxCPM2 的括号内联风格前缀；由调用方传入 `--control`，引擎按官方用法包成 `(...)` 接到目标文本前。
-- 48 kHz 输出、固定 seed、参考内容寻址缓存、可选 `--repeat` 基准。
+- 48 kHz 输出、可选固定 seed（不指定时随机）、参考内容寻址缓存、可选 `--repeat` 基准。
 - `AilaServer --tts-model F:\LLM_Model\aila\VoxCPM2` 自动识别 `architecture: voxcpm2`；`/v1/audio/speech` 的 WAV 路径保留 48 kHz 头，C API 文件输出也按模型采样率写 WAV。HTTP 端已禁用“无采样率字段的 24 kHz 内存快路径”，统一走能保留采样率的 WAV 文件路径。
 - 逐 patch 流式输出：`VoxCPM2::Engine::SynthesisOptions::on_audio`、`InferenceEngine::synthesizeSpeechStream`、`aila_synthesize_stream_ex` 和 `Aila.exe --stream-tts` 都已支持。流式非默认参数（`inference_timesteps != 10` 或 `cfg_value != 2.0`）走 eager；默认 10 步 / 2.0 仍走命令图。
 - 连续流匹配生成参数：`inference_timesteps`（1..100，默认 10）、`cfg_value`（(0,10]，默认 2.0）、`max_patches`（0=自动，上限 2000）。HTTP 字段名与 C API `AilaTTSOptions` 字段同名。Qwen 的 `temperature / top_p / top_k / repetition_penalty / max_tokens` 是离散 token 采样参数，**不适用于 VoxCPM2**。
@@ -89,13 +89,16 @@ pwsh tools/server/build.ps1 -BuildRoot build-server-out -DependencyRoot ../build
 
 有 `instruct` 时按下面的规则走 reference-only 可控克隆，返回的音频不再朗读风格前缀；`response_format=pcm` 时是 48 kHz 单声道 16-bit PCM。
 
-`seed`、`inference_timesteps`、`cfg_value`、`max_patches` 可省略；省略时分别为 42、10、2.0、自动。`max_patches=0` 表示按目标 token 数自动估计（最多 2000）。`temperature / top_p / top_k / repetition_penalty / max_tokens` 仍由 Qwen3TTS 使用。
+`seed`、`inference_timesteps`、`cfg_value`、`max_patches` 可省略；省略时 seed 随机（日志会打印 `[VoxCPM2] random seed=...`，填回即可复现），其余分别为 10、2.0、自动。`max_patches=0` 表示按目标 token 数自动估计（最多 2000）。`temperature / top_p / top_k / repetition_penalty / max_tokens` 仍由 Qwen3TTS 使用。
 
 ### WebUI（多模态实验室 → TTS 语音合成）
 
 - WebUI 根据 `/health` 里 `modality_models.tts` 的已加载模型自动切换 TTS 面板；没有改 Qwen3TTS 的字段逻辑。
 - **VoxCPM2 面板**只显示它实际支持的字段：文本、参考音频、参考原文、风格/音色描述、seed、输出格式；高级区是 `inference_timesteps / cfg_value / max_patches` 与模式提示。
 - **Qwen3TTS 面板**保持原来的 `voice / language / clone mode / temperature / top_p / top_k / repetition_penalty / max_tokens`，并补上 seed 字段。
+- seed 留空时每次随机生成不同 take；填入整数则固定 seed、结果可复现。界面标签与 placeholder 都明确提示“留空 = 随机”。
+- 选择参考音频后面板内立即出现 `<audio controls>` 试听播放器；切换文件或清除时释放旧 object URL。
+- “开始合成”按钮已移到左侧文本输入框下方、参数区之前，与右侧结果区同一屏可见，不用在弹窗里上下滚动找按钮。
 - 参考音频 `File` 现在存进前端 `mediaState.ttsRefFile`，面板重渲染或再次生成后仍显示已选文件名并可继续复用；有独立的“清除”按钮。刷新页面后仍会清空（与其它表单字段一致）。
 
 ## 风格指令的模式规则
@@ -155,9 +158,11 @@ VoxCPM2 2.0.3 的内联括号风格前缀只在 **reference-only / controllable 
 - `AilaVoxCPM2LayerTests <model> <oracle>`：embedding、base_lm prefill、DiT、time table、首步 estimator。
 - `AilaVoxCPM2EngineTests <model> <oracle>`：zero-shot latent、official latent 的 VAE 解码、引擎 latent 的 VAE 解码、VAE 参考编码、ultimate clone latent/PCM、DiT graph=1。两个目标均通过。
 - 固定 seed 重复运行，输出 WAV SHA-256 相同。
+- 不传 seed 的两次 WebUI 生成 hash 不同；固定 `seed=7` 的两次生成 hash 相同；服务日志分别打印了两次随机 seed（10599712880351669292 / 12117440316549835161）。
 - 流式自检（零样本）与 CLI 流式/阻塞对照（零样本、参考音频）均为逐样本 `max_abs=0`；CLI 流式/阻塞 WAV 的 SHA-256 相同，已验证 48 kHz、46080 / 69120 样本。`--stream-tts` 的原始 stdout 是 48 kHz float32 mono。
 - HTTP 参数生效：同一输入下 `inference_timesteps=5` 与 10、`cfg_value=1.0` 与 2.0 的输出 hash/波形均不同；`max_patches=6` 将输出限制在 6 个 patch（0.96 s）。
-- WebUI 自动化（Edge headless + CDP，端口 9096）：VoxCPM2 面板出现 Vox 字段且无 Qwen 专有字段；选参考音频后连续两次生成，两次请求都带 `reference_audio_base64`（690084 chars），第二次无需重新选文件；一次带 `seed=7 / inference_timesteps=5 / cfg_value=1.5 / max_patches=6 / instruct` 的请求字段完整写入、无错误。
+- WebUI 自动化（Edge headless + CDP，端口 9096）：VoxCPM2 面板出现 Vox 字段且无 Qwen 专有字段；选参考音频后出现播放器且连续生成时两次请求都带 `reference_audio_base64`（690084 chars），第二次无需重新选文件；按钮位于参考音频输入之前；一次带 `seed=7 / inference_timesteps=5 / cfg_value=1.5 / max_patches=6 / instruct` 的请求字段完整写入、无错误。
+- 音质审计（详见 `_work\tts\voxcpm2-engine-20261225\audio_quality_audit.md`）：HTTP PCM16 相对 CLI float32 的最大差 ≤4.0e-5、rel L2 ≤0.000244；48 kHz、无削波、DC 正常。官方与本地相同固定噪声对齐保持；多个 seed 下官方与本地的高频占比/响度都随 take 波动，没有发现引擎系统性偏噪。已知模型侧参考噪声放大、偶发气声/尖刺属于模型/runtime 采样风险。
 - Qwen3TTS 0.6B 回归：新 server/worker 的无参考无 seed 请求仍然 HTTP 200、24 kHz、80640 样本；Qwen WebUI 面板仍显示原字段。
 - 用本机 Aila Qwen3-ASR 对样本转写：零样本中句、clone 短句「你好。」转写正确；修正后的带 `slightly faster, cheerful tone` 可控克隆只转写出“今天先到这里，明天我们继续。”，不再出现风格前缀。HTTP 的 zero-shot / ultimate clone / controllable clone 三个请求均为 HTTP 200 且返回 48 kHz WAV。
 - Qwen3-TTS 0.6B 回归：同一新 server/worker 的 `/v1/audio/speech` 无参考、无 seed 请求仍为 HTTP 200、24 kHz、2.8 s，说明采样率/文件路径改动未破坏旧 TTS。
