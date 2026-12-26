@@ -52,7 +52,7 @@ struct MistralLarge5CacheConfig {
     bool enable_cpu_overlap = true;    // AVX2 CPU cold-expert overlap via CpuTilePool
     int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount() - 2, 1, 16)
     bool cpu_exact_f32 = false;        // false => Q8-AVX2, true => FP32-AVX2
-    int prefill_cpu_max_rows = 6;      // cold-expert buckets <= this route to CPU during prefill (0=off)
+    int prefill_cpu_max_rows = 24;     // cold-expert buckets <= this route to CPU during prefill (0=off)
     bool enable_adaptive_swap = true;  // online hysteresis cache replacement
     int adaptive_swap_freq = 8;        // token interval
     int adaptive_max_swaps = 4;        // total swaps per interval
@@ -146,6 +146,22 @@ public:
                       float* rank_acc_f32,
                       int tokens);
 
+    // Overlapped prefill MoE API (T > 4): submits non-blocking pinned D2H of topk_ids + latent z
+    // and starts CPU small-cold-expert execution while GPU runs GDP/DSA + shared expert.
+    void BeginPrefillLayerAsync(Context& ctx,
+                                int moe_idx,
+                                const bf16* latent_in_bf16,
+                                const int32_t* topk_ids_dev,
+                                int tokens);
+    void FinishPrefillLayer(Context& ctx,
+                            int moe_idx,
+                            const bf16* latent_in_bf16,
+                            float* rank_acc_f32,
+                            int tokens);
+    void SetProfileEnabled(bool enabled) noexcept { profile_enabled_ = enabled; }
+    void LogPrefillProfile(const char* tag) const;
+    void ResetPrefillProfile() noexcept;
+
     // Direct synchronous cold-expert execution on the caller thread using cpu_pool_
     // (zero mutex/cv wakeup latency for monolithic L0 decode).
     uint64_t RunCpuColdExpertsDirect(int moe_idx,
@@ -217,6 +233,15 @@ private:
     void WaitPrefillBankCompute(int bank);
     void EnsureDispatchScratch(Context& ctx, int max_dispatches);
     void EnsureGroupedScratch(Context& ctx, int max_rows);
+    void EnsurePrefillPinned(Context& ctx, int max_tokens, int max_rows);
+    void StopPrefillAsync() noexcept;
+    void RunPrefillAsyncBucketAndCpu();
+    void FinishPrefillImpl(Context& ctx,
+                           int moe_idx,
+                           const bf16* latent_in_bf16,
+                           float* rank_acc_f32,
+                           int tokens,
+                           bool from_async);
     aurex::MoeMxfp4SlotDesc MakeDesc(uint8_t* slot_base) const noexcept;
     aurex::MoeMxfp4SlotDesc MakeW1Desc(uint8_t* w1_base) const noexcept;
     aurex::MoeMxfp4SlotDesc MakeW2Desc(uint8_t* w2_base) const noexcept;
@@ -224,7 +249,7 @@ private:
     uint8_t* HostW2Ptr(int moe_idx, int expert_id) const noexcept;
     void ExchangeHostW1Owner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept;
     void PackHostExpertToRowMajor(uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const;
-    void PackHostW2ToRowMajor(uint8_t* dst_w2_row, const uint8_t* src_w2_col) const;
+    void PackHostExpertToColMajorStaging(uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const;
 
     Context* ctx_ = nullptr;
     MistralLarge5CacheConfig cfg_{};
@@ -328,16 +353,42 @@ private:
     std::vector<int32_t> sync_ids_h_;
     std::vector<int> sync_hit_slots_, sync_hit_eids_, sync_hit_ranks_, sync_hit_toks_;
     std::vector<int> sync_miss_eids_, sync_miss_ranks_, sync_miss_toks_;
-    std::vector<bf16> prefill_lat_h_;
     std::vector<bf16> prefill_hit_h_h_;
-    std::vector<ops::cpu::Mxfp4CpuTask> prefill_cpu_tasks_;
+    std::vector<ops::cpu::Mxfp4CpuGroupedExpert> prefill_cpu_grp_experts_;
     std::vector<int32_t> prefill_cpu_toks_;
     std::vector<int32_t> prefill_cpu_ranks_;
-    std::vector<float> prefill_cpu_out_h_;
     std::vector<ops::cpu::Mxfp4CpuW2OnlyTask> prefill_cpu_w2_tasks_;
     std::vector<int32_t> prefill_cpu_w2_toks_;
     std::vector<int32_t> prefill_cpu_w2_ranks_;
-    std::vector<float> prefill_cpu_w2_out_h_;
+
+    // Pinned host staging buffers for zero-stall prefill D2H/H2D
+    int prefill_pin_tok_cap_ = 0;
+    int prefill_pin_row_cap_ = 0;
+    int32_t* prefill_ids_pinned_ = nullptr;
+    bf16* prefill_lat_pinned_ = nullptr;
+    bf16* prefill_hit_h_pinned_ = nullptr;
+    float* prefill_cpu_out_pinned_ = nullptr;
+    float* prefill_cpu_w2_out_pinned_ = nullptr;
+    int32_t* prefill_cpu_toks_pinned_ = nullptr;
+    int32_t* prefill_cpu_ranks_pinned_ = nullptr;
+
+    // Async prefill overlap state
+    std::thread prefill_cpu_th_;
+    std::mutex prefill_mu_;
+    std::condition_variable prefill_cv_;
+    std::exception_ptr prefill_cpu_err_;
+    bool prefill_async_active_ = false;
+    bool prefill_route_ready_ = false;
+    int prefill_async_moe_idx_ = 0;
+    int prefill_async_tokens_ = 0;
+    sycl::event prefill_route_ev_{};
+    sycl::event prefill_lat_ev_{};
+    std::vector<std::vector<std::pair<int, int>>> prefill_hit_buckets_;
+    std::vector<std::pair<int, std::vector<std::pair<int, int>>>> prefill_miss_buckets_;
+    std::vector<int> prefill_small_hit_locals_;
+    std::vector<int> prefill_large_hit_locals_;
+    std::vector<int> prefill_cold_eids_;
+    std::vector<int> prefill_small_cpu_eids_;
 
     // Reusable execution scratch
     int disp_cap_ = 0;
@@ -353,6 +404,24 @@ private:
     int32_t* grp_off_dev_ = nullptr;
     int32_t* grp_tok_dev_ = nullptr;
     int32_t* grp_rank_dev_ = nullptr;
+    int32_t* grp_off_pinned_[2] = {nullptr, nullptr};
+    int32_t* grp_tok_pinned_[2] = {nullptr, nullptr};
+    int32_t* grp_rank_pinned_[2] = {nullptr, nullptr};
+    aurex::MoeMxfp4SlotDesc* grp_active_descs_dev_ = nullptr;
+    aurex::MoeMxfp4SlotDesc* grp_active_descs_pinned_ = nullptr;
+
+    // Optional prefill profile counters (AILA_ML5_PROFILE=1)
+    bool profile_enabled_ = false;
+    uint64_t pf_layers_ = 0;
+    double pf_route_wait_ms_ = 0.0;
+    double pf_gpu_w1_ms_ = 0.0;
+    double pf_pcie_xmx_ms_ = 0.0;
+    double pf_cpu_wait_ms_ = 0.0;
+    double pf_cpu_w2_ms_ = 0.0;
+    uint64_t pf_cpu_cold_exp_ = 0;
+    uint64_t pf_gpu_cold_exp_ = 0;
+    uint64_t pf_cpu_w2_exp_ = 0;
+    uint64_t pf_gpu_w2_exp_ = 0;
 
     MistralLarge5CacheStats stats_{};
 };

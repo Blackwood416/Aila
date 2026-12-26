@@ -110,6 +110,14 @@ inline float ml5_bf16_pair_dot_f32(uint32_t xv, uint32_t wv) noexcept {
     return x0 * w0 + x1 * w1;
 }
 
+inline uint32_t ml5_float_to_ordered_u32(float f) noexcept {
+    if (f == 0.0f) f = 0.0f;
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
 // --- 1. Wide Residual Init (T=1) ---
 struct Ml5WideResInitKernel {
     const bf16* src;
@@ -1200,6 +1208,321 @@ struct Ml5DsaAttnSplitK8CtrlKernel {
     }
 };
 
+// --- 14b. Indirect DSA Indexer Score (T=1, 16-SG uint4 vectorized) ---
+struct Ml5DsaIdxScoreCtrlKernel {
+    const bf16* q_idx;
+    const bf16* k_cache;
+    const float* weights_idx;
+    float* scores_out;
+    const int32_t* d_kv_pos;
+    int n_heads;
+    int head_dim;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        constexpr int kSgs = 16;
+        auto& smem_q = *sycl::ext::oneapi::group_local_memory_for_overwrite<bf16[1024]>(it.get_group());
+        auto& smem_w = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(it.get_group());
+        const int lid = static_cast<int>(it.get_local_id(0));
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int kv_len = (*d_kv_pos) + 1;
+        const int nh_hd = n_heads * head_dim;
+        const float w_scale = sycl::rsqrt(static_cast<float>(head_dim) * static_cast<float>(n_heads));
+        const bool fast = ((head_dim & 127) == 0) && (n_heads <= 8) && (head_dim <= 256) && (nh_hd <= 1024);
+
+        if (fast) {
+            for (int i = lid; i < nh_hd; i += (kSgs * 16)) smem_q[i] = q_idx[i];
+            if (lid < n_heads) smem_w[lid] = weights_idx[lid] * w_scale;
+            it.barrier(sycl::access::fence_space::local_space);
+            const int n_vec = head_dim >> 7;
+            for (int s = sg_id; s < kv_len; s += kSgs) {
+                const auto* k_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(
+                    k_cache + static_cast<size_t>(s) * head_dim);
+                sycl::vec<uint32_t, 4> kv_buf[2];
+                for (int j = 0; j < n_vec; ++j) kv_buf[j] = k_vec[j * 16 + lane];
+                float acc = 0.0f;
+                for (int h = 0; h < n_heads; ++h) {
+                    const auto* q_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(&smem_q[h * head_dim]);
+                    float dot = 0.0f;
+                    for (int j = 0; j < n_vec; ++j) {
+                        const auto qv = q_vec[j * 16 + lane];
+                        const auto kv = kv_buf[j];
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            dot += ml5_u32_as_f32(qv[w] << 16) * ml5_u32_as_f32(kv[w] << 16) +
+                                   ml5_u32_as_f32(qv[w] & 0xFFFF0000u) * ml5_u32_as_f32(kv[w] & 0xFFFF0000u);
+                        }
+                    }
+                    const float dsum = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                    if (dsum > 0.0f) acc += dsum * smem_w[h];
+                }
+                if (lane == 0) scores_out[s] = acc;
+            }
+            return;
+        }
+        for (int s = sg_id; s < kv_len; s += kSgs) {
+            const bf16* ks = k_cache + static_cast<size_t>(s) * head_dim;
+            float acc = 0.0f;
+            for (int h = 0; h < n_heads; ++h) {
+                const bf16* qh = q_idx + static_cast<size_t>(h) * head_dim;
+                float dot = 0.0f;
+                for (int d = lane; d < head_dim; d += 16) {
+                    dot += static_cast<float>(qh[d]) * static_cast<float>(ks[d]);
+                }
+                const float dsum = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                if (dsum > 0.0f) acc += dsum * weights_idx[h] * w_scale;
+            }
+            if (lane == 0) scores_out[s] = acc;
+        }
+    }
+};
+
+// --- 14c. Indirect DSA Exact 4-Pass 8-bit Radix-Histogram Top-K (T=1, 1 WG = 256 threads) ---
+struct Ml5DsaIdxTopkCtrlKernel {
+    const float* scores;
+    int32_t* dst;
+    const int32_t* d_kv_pos;
+    int index_topk;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        constexpr int kWg = 256;
+        constexpr int kSgs = kWg / 16;
+        auto& smem_hist = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[256]>(it.get_group());
+        auto& smem_state = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[4]>(it.get_group());
+        const int lid = static_cast<int>(it.get_local_id(0));
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int valid = (*d_kv_pos) + 1;
+
+        if (valid <= index_topk) {
+            for (int i = lid; i < index_topk; i += kWg) dst[i] = (i < valid) ? i : -1;
+            return;
+        }
+
+        uint32_t prefix = 0u;
+        uint32_t prefix_mask = 0u;
+        uint32_t gt_count = 0u;
+        for (int pass = 0; pass < 4; ++pass) {
+            const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+            smem_hist[lid] = 0u;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int s = lid; s < valid; s += kWg) {
+                const uint32_t key = ml5_float_to_ordered_u32(scores[s]);
+                if ((key & prefix_mask) == prefix) {
+                    const uint32_t bin = (key >> shift) & 0xFFu;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                     sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(smem_hist[bin]).fetch_add(1u);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (lid == 0) {
+                const uint32_t need = static_cast<uint32_t>(index_topk) - gt_count;
+                uint32_t running = 0u;
+                uint32_t win_b = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    const uint32_t c = smem_hist[b];
+                    if (running + c >= need) { win_b = static_cast<uint32_t>(b); break; }
+                    running += c;
+                }
+                smem_state[0] = prefix | (win_b << shift);
+                smem_state[1] = gt_count + running;
+                smem_state[2] = 0u;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            prefix = smem_state[0];
+            gt_count = smem_state[1];
+            prefix_mask |= (0xFFu << shift);
+        }
+
+        const uint32_t thresh = prefix;
+        const uint32_t eq_need = static_cast<uint32_t>(index_topk) - gt_count;
+        for (int s = lid; s < valid; s += kWg) {
+            if (ml5_float_to_ordered_u32(scores[s]) > thresh) {
+                const uint32_t pos = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                    sycl::memory_scope::work_group,
+                    sycl::access::address_space::local_space>(smem_state[2]).fetch_add(1u);
+                if (pos < static_cast<uint32_t>(index_topk)) dst[pos] = s;
+            }
+        }
+
+        uint32_t eq_taken = 0u;
+        for (int base = 0; base < valid; base += kWg) {
+            if (eq_taken >= eq_need) break;
+            const int s = base + lid;
+            const uint32_t is_eq = (s < valid && ml5_float_to_ordered_u32(scores[s]) == thresh) ? 1u : 0u;
+            const uint32_t sg_ex = sycl::exclusive_scan_over_group(sg, is_eq, sycl::plus<uint32_t>());
+            const uint32_t sg_tot = sycl::reduce_over_group(sg, is_eq, sycl::plus<uint32_t>());
+            if (lane == 0) smem_hist[sg_id] = sg_tot;
+            it.barrier(sycl::access::fence_space::local_space);
+            uint32_t sg_off = 0u;
+            uint32_t tile_tot = 0u;
+            for (int u = 0; u < kSgs; ++u) {
+                if (u < sg_id) sg_off += smem_hist[u];
+                tile_tot += smem_hist[u];
+            }
+            const uint32_t rank_in_tile = sg_off + sg_ex;
+            if (is_eq && rank_in_tile < (eq_need - eq_taken)) {
+                dst[gt_count + eq_taken + rank_in_tile] = s;
+            }
+            eq_taken += tile_tot;
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+    }
+};
+
+// --- 14d. Indirect DSA NoPE Sparse MQA 16-SG Split-K Vectorized Attention (T=1) ---
+struct Ml5DsaSparseAttnSplitK16CtrlKernel {
+    const bf16* qp;
+    const bf16* kc;
+    const bf16* vc;
+    const int32_t* topk_ids;
+    bf16* out;
+    const int32_t* d_kv_pos;
+    int nh;
+    int nkv;
+    int hd;
+    int max_seq_len;
+    int index_topk;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        constexpr int kSgs = 16;
+        auto& smem_m = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs]>(it.get_group());
+        auto& smem_l = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs]>(it.get_group());
+        auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSgs * 256]>(it.get_group());
+        const int h = static_cast<int>(it.get_group(0));
+        const int kh = h / (nh / nkv);
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int d_per_lane = hd / 16;
+        const float scale = sycl::rsqrt(static_cast<float>(hd));
+        const int q_abs = *d_kv_pos;
+        const bf16* q_row = qp + static_cast<size_t>(h) * hd;
+        const bf16* k_base = kc + static_cast<size_t>(kh) * max_seq_len * hd;
+        const bf16* v_base = vc + static_cast<size_t>(kh) * max_seq_len * hd;
+
+        if ((hd & 127) == 0) {
+            const int n_vec = hd >> 7;
+            const auto* q_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(q_row);
+            float q_reg[16];
+            float o_reg[16];
+            for (int j = 0; j < n_vec; ++j) {
+                const auto qv = q_vec[j * 16 + lane];
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    q_reg[j * 8 + w * 2 + 0] = ml5_u32_as_f32(qv[w] << 16) * scale;
+                    q_reg[j * 8 + w * 2 + 1] = ml5_u32_as_f32(qv[w] & 0xFFFF0000u) * scale;
+                    o_reg[j * 8 + w * 2 + 0] = 0.0f;
+                    o_reg[j * 8 + w * 2 + 1] = 0.0f;
+                }
+            }
+            float m_i = -1e30f;
+            float l_i = 0.0f;
+            for (int idx = sg_id; idx < index_topk; idx += kSgs) {
+                const int s = topk_ids[idx];
+                if (s < 0 || s > q_abs) continue;
+                const auto* k_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(k_base + static_cast<size_t>(s) * hd);
+                const auto* v_vec = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(v_base + static_cast<size_t>(s) * hd);
+                float dot_part = 0.0f;
+                sycl::vec<uint32_t, 4> vv_buf[2];
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto kv = k_vec[j * 16 + lane];
+                    vv_buf[j] = v_vec[j * 16 + lane];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        dot_part += q_reg[j * 8 + w * 2 + 0] * ml5_u32_as_f32(kv[w] << 16);
+                        dot_part += q_reg[j * 8 + w * 2 + 1] * ml5_u32_as_f32(kv[w] & 0xFFFF0000u);
+                    }
+                }
+                const float score = sycl::reduce_over_group(sg, dot_part, sycl::plus<float>());
+                const float m_new = sycl::fmax(m_i, score);
+                const float alpha = (l_i == 0.0f) ? 0.0f : sycl::exp(m_i - m_new);
+                const float p = sycl::exp(score - m_new);
+                l_i = l_i * alpha + p;
+                for (int j = 0; j < n_vec; ++j) {
+                    const auto vv = vv_buf[j];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        o_reg[j * 8 + w * 2 + 0] = o_reg[j * 8 + w * 2 + 0] * alpha + p * ml5_u32_as_f32(vv[w] << 16);
+                        o_reg[j * 8 + w * 2 + 1] = o_reg[j * 8 + w * 2 + 1] * alpha + p * ml5_u32_as_f32(vv[w] & 0xFFFF0000u);
+                    }
+                }
+                m_i = m_new;
+            }
+            if (lane == 0) { smem_m[sg_id] = m_i; smem_l[sg_id] = l_i; }
+            for (int j = 0; j < n_vec; ++j) {
+                const int d_base = j * 128 + lane * 8;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) smem_o[sg_id * 256 + d_base + w] = o_reg[j * 8 + w];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (sg_id == 0) {
+                float m_tot = -1e30f;
+                for (int u = 0; u < kSgs; ++u) if (smem_l[u] > 0.0f && smem_m[u] > m_tot) m_tot = smem_m[u];
+                float l_tot = 0.0f;
+                float w_u[kSgs];
+                for (int u = 0; u < kSgs; ++u) {
+                    w_u[u] = (smem_l[u] > 0.0f) ? sycl::exp(smem_m[u] - m_tot) : 0.0f;
+                    l_tot += smem_l[u] * w_u[u];
+                }
+                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                bf16* o_dst = out + static_cast<size_t>(h) * hd;
+                for (int j = 0; j < n_vec; ++j) {
+                    const int d_base = j * 128 + lane * 8;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        const int d = d_base + w;
+                        float acc = 0.0f;
+                        for (int u = 0; u < kSgs; ++u) acc += smem_o[u * 256 + d] * w_u[u];
+                        o_dst[d] = bf16(acc * inv_l);
+                    }
+                }
+            }
+            return;
+        }
+
+        float q_reg[16], o_reg[16];
+        for (int j = 0; j < d_per_lane; ++j) { q_reg[j] = static_cast<float>(q_row[j * 16 + lane]) * scale; o_reg[j] = 0.0f; }
+        float m_i = -1e30f, l_i = 0.0f;
+        for (int idx = sg_id; idx < index_topk; idx += kSgs) {
+            const int s = topk_ids[idx];
+            if (s < 0 || s > q_abs) continue;
+            const bf16* k_row = k_base + static_cast<size_t>(s) * hd;
+            const bf16* v_row = v_base + static_cast<size_t>(s) * hd;
+            float dot_part = 0.0f;
+            for (int j = 0; j < d_per_lane; ++j) dot_part += q_reg[j] * static_cast<float>(k_row[j * 16 + lane]);
+            const float score = sycl::reduce_over_group(sg, dot_part, sycl::plus<float>());
+            const float m_new = sycl::fmax(m_i, score);
+            const float alpha = (l_i == 0.0f) ? 0.0f : sycl::exp(m_i - m_new);
+            const float p = sycl::exp(score - m_new);
+            l_i = l_i * alpha + p;
+            for (int j = 0; j < d_per_lane; ++j) o_reg[j] = o_reg[j] * alpha + p * static_cast<float>(v_row[j * 16 + lane]);
+            m_i = m_new;
+        }
+        if (lane == 0) { smem_m[sg_id] = m_i; smem_l[sg_id] = l_i; }
+        for (int j = 0; j < d_per_lane; ++j) smem_o[sg_id * 256 + j * 16 + lane] = o_reg[j];
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id == 0) {
+            float m_tot = -1e30f;
+            for (int u = 0; u < kSgs; ++u) if (smem_l[u] > 0.0f && smem_m[u] > m_tot) m_tot = smem_m[u];
+            float l_tot = 0.0f;
+            float w_u[kSgs];
+            for (int u = 0; u < kSgs; ++u) {
+                w_u[u] = (smem_l[u] > 0.0f) ? sycl::exp(smem_m[u] - m_tot) : 0.0f;
+                l_tot += smem_l[u] * w_u[u];
+            }
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            bf16* o_dst = out + static_cast<size_t>(h) * hd;
+            for (int j = 0; j < d_per_lane; ++j) {
+                const int d = j * 16 + lane;
+                float acc = 0.0f;
+                for (int u = 0; u < kSgs; ++u) acc += smem_o[u * 256 + d] * w_u[u];
+                o_dst[d] = bf16(acc * inv_l);
+            }
+        }
+    }
+};
+
 // --- 15. Indirect Heterogeneous MoE Weighted Sum + RMSNorm (T=1, top_k <= 64) ---
 struct Ml5MoeWeightedSumRmsNormHeteroIndirectKernel {
     const float* acc_p;
@@ -1808,6 +2131,79 @@ void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
     append_ml5_dsa_kv_write_ctrl_l0(actx, cl, k_new, v_new, k_cache, v_cache, d_kv_pos, nkv, hd, max_seq_len);
     ml5_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier(kvw->attn)");
     append_ml5_dsa_attn_ctrl_l0(actx, cl, q, k_cache, v_cache, out, d_kv_pos, nh, nkv, hd, max_seq_len);
+}
+
+void append_ml5_dsa_idx_score_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_idx, const bf16* k_cache, const float* weights_idx,
+    float* scores_out, const int32_t* d_kv_pos,
+    int n_heads, int head_dim) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5DsaIdxScoreCtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 1, 16});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5DsaIdxScoreCtrlKernel>(actx, "ml5_dsa_idx_score", 7);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_idx), &q_idx), "idxs arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_cache), &k_cache), "idxs arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(weights_idx), &weights_idx), "idxs arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(scores_out), &scores_out), "idxs arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(d_kv_pos), &d_kv_pos), "idxs arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(n_heads), &n_heads), "idxs arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(head_dim), &head_dim), "idxs arg6");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(idxs)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(idxs)");
+}
+
+void append_ml5_dsa_idx_topk_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const float* scores, int32_t* topk_out,
+    const int32_t* d_kv_pos, int index_topk) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5DsaIdxTopkCtrlKernel{nullptr, nullptr, nullptr, 1});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5DsaIdxTopkCtrlKernel>(actx, "ml5_dsa_idx_topk", 4);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(scores), &scores), "idxtk arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(topk_out), &topk_out), "idxtk arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(d_kv_pos), &d_kv_pos), "idxtk arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(index_topk), &index_topk), "idxtk arg3");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(idxtk)");
+    ze_group_count_t d{1, 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(idxtk)");
+}
+
+void append_ml5_dsa_sparse_attn_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, bf16* k_cache, bf16* v_cache,
+    const int32_t* topk_ids, bf16* out,
+    const int32_t* d_kv_pos,
+    int nh, int nkv, int hd, int max_seq_len, int index_topk) {
+    if (hd > 256 || (hd % 16) != 0) throw std::invalid_argument("ml5 dsa_sparse_attn invalid hd");
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            Ml5DsaSparseAttnSplitK16CtrlKernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                               0, 1, 16, 0, 1});
+    }
+    ze_kernel_handle_t zk = get_or_load_ml5_kernel<Ml5DsaSparseAttnSplitK16CtrlKernel>(
+        actx, "ml5_dsa_sparse_attn_sk16", 11);
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q), &q), "dsas arg0");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_cache), &k_cache), "dsas arg1");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_cache), &v_cache), "dsas arg2");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(topk_ids), &topk_ids), "dsas arg3");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(out), &out), "dsas arg4");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(d_kv_pos), &d_kv_pos), "dsas arg5");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(nh), &nh), "dsas arg6");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(nkv), &nkv), "dsas arg7");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(hd), &hd), "dsas arg8");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(max_seq_len), &max_seq_len), "dsas arg9");
+    ml5_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(index_topk), &index_topk), "dsas arg10");
+    ml5_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(dsas)");
+    ze_group_count_t d{static_cast<uint32_t>(nh), 1, 1};
+    ml5_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(dsas)");
 }
 
 void append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(

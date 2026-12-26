@@ -159,6 +159,30 @@ void append_ml5_dsa_kv_write_and_attn_ctrl_l0(
     const int32_t* d_kv_pos,
     int nh, int nkv, int hd, int max_seq_len);
 
+// Indirect DSA lightning indexer score computation (T = 1, reads *d_kv_pos).
+// Writes ReLU weighted MQA dot products to scores_out[0..*d_kv_pos].
+void append_ml5_dsa_idx_score_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_idx, const bf16* k_cache, const float* weights_idx,
+    float* scores_out, const int32_t* d_kv_pos,
+    int n_heads, int head_dim);
+
+// Indirect DSA exact 4-pass 8-bit radix histogram top-k (T = 1, reads *d_kv_pos).
+// Selects exactly index_topk indices (or 0..*d_kv_pos with -1 pad) into topk_out.
+void append_ml5_dsa_idx_topk_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const float* scores, int32_t* topk_out,
+    const int32_t* d_kv_pos, int index_topk);
+
+// Indirect DSA NoPE sparse MQA 16-SG Split-K attention (T = 1, hd % 16 == 0, hd <= 256).
+// Attends strictly to topk_ids[0..index_topk-1] masked by <= *d_kv_pos.
+void append_ml5_dsa_sparse_attn_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, bf16* k_cache, bf16* v_cache,
+    const int32_t* topk_ids, bf16* out,
+    const int32_t* d_kv_pos,
+    int nh, int nkv, int hd, int max_seq_len, int index_topk);
+
 // Indirect heterogeneous weighted sum over top_k ranks + RMSNorm -> BF16 (T = 1, top_k <= 64).
 // Reads bitmask dynamically from *cpu_rank_mask_ptr (pinned host or device USM).
 void append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(

@@ -23,6 +23,12 @@ struct Mxfp4CpuTask {
     int token = 0; // index into x[tokens, L]
 };
 
+struct Mxfp4CpuGroupedExpert {
+    Mxfp4CpuExpertSlot slot{}; // requires slot.w2_col_major == true
+    int row_start = 0;         // start index inside row_tokens / out
+    int row_count = 0;         // number of tokens routed to this expert
+};
+
 struct Mxfp4CpuW2OnlyTask {
     const uint32_t* w2_weight = nullptr; // col-major [Eh, L/8] u32
     const uint8_t*  w2_scales = nullptr; // col-major [Eh/32, L] u8
@@ -53,6 +59,26 @@ void transpose_mxfp4_w2_col_to_row(
 void mxfp4_cpu_expert_batch_forward(
     const Mxfp4CpuTask* tasks,
     int count,
+    const bf16* x,
+    int tokens,
+    float* out,
+    int L,
+    int Eh,
+    float clamp_scale,
+    CpuTilePool* pool = nullptr,
+    bool exact_f32 = false);
+
+// Executes grouped OCP MXFP4 routed experts (slot.w2_col_major == true) with multi-row
+// AVX2 W1 weight reuse (chunks up to 4 rows: 2 W1-rows x 4 tokens = 8 YMM accumulators)
+// followed by column-sparse W2_col execution.
+//   row_tokens : [total_rows] indices into x[tokens, L]
+//   out        : [total_rows, L] F32 (host, overwritten per row)
+// Requires L % 32 == 0, Eh % 32 == 0.
+void mxfp4_cpu_grouped_expert_batch_forward(
+    const Mxfp4CpuGroupedExpert* experts,
+    int num_experts,
+    const int* row_tokens,
+    int total_rows,
     const bf16* x,
     int tokens,
     float* out,

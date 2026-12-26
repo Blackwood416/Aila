@@ -182,6 +182,7 @@ private:
 
         ze_command_list_handle_t sync_slots_cl = nullptr;
         ze_command_list_handle_t full_cl = nullptr;
+        ze_command_list_handle_t sparse_cl = nullptr;
 
         int32_t* d_kv_pos = nullptr;
         int32_t* h_kv_pos = nullptr;
@@ -209,8 +210,9 @@ private:
         ~L0DecodePlan() { destroy(); }
     };
 
-    bool EnsureL0DecodePlan(Context& ctx, Session& session, std::string* error_message = nullptr);
-    void ExecuteL0Decode(Context& ctx, Session& session, const int* host_token_ids);
+    bool EnsureL0DecodePlan(Context& ctx, Session& session, bool use_sparse, std::string* error_message = nullptr);
+    bool RecordL0DecodeCL(Context& ctx, Session& session, L0DecodePlan& plan, bool use_sparse, std::string* error_message);
+    void ExecuteL0Decode(Context& ctx, Session& session, const int* host_token_ids, bool use_sparse);
 
     MistralLarge5TextConfig cfg_{};
     aila::ExecutionPolicy policy_{};
@@ -252,9 +254,11 @@ private:
     Tensor gdp_decay_, gdp_beta_, gdp_o_, gdp_o_norm_;
 
     // DSA scratch
+    static constexpr int kIdxScoreBatch = 64;
     Tensor dsa_qkv_idxk_;
     Tensor dsa_q_, dsa_k_, dsa_v_, dsa_o_;
     Tensor idx_qn_, idx_q_, idx_k_, idx_kn_, idx_w_, idx_topk_;
+    Tensor idx_scores_;
 
     // FFN / MoE scratch
     Tensor dense_h_, dense_act_;

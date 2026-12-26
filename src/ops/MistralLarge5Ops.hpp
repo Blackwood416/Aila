@@ -64,6 +64,49 @@ void gdp_conv1d_silu(Context& ctx,
                      int C,
                      int K);
 
+// 3-in-1 fused Q+K+V causal depthwise conv1d + SiLU directly from contiguous qkvg [T, q+k+v+o].
+void gdp_qkv_conv1d_silu_prefill(Context& ctx,
+                                 const Tensor& qkvg_bf16,
+                                 const Tensor& qw_bf16,
+                                 const Tensor& kw_bf16,
+                                 const Tensor& vw_bf16,
+                                 Tensor& q_state_bf16,
+                                 Tensor& k_state_bf16,
+                                 Tensor& v_state_bf16,
+                                 Tensor& q_out_bf16,
+                                 Tensor& k_out_bf16,
+                                 Tensor& v_out_bf16,
+                                 int tokens,
+                                 int q_dim,
+                                 int k_dim,
+                                 int v_dim,
+                                 int o_dim,
+                                 int K);
+
+// Fused SLM-shared GDP Householder scan + gated group RMSNorm directly from qkvg gate slice
+// and contiguous decay_beta_f32 [T, H + H*nh]. Falls back cleanly for unusual geometry.
+void gdp_householder_scan_gated_norm(Context& ctx,
+                                     const Tensor& q_c,
+                                     const Tensor& k_c,
+                                     const Tensor& v_c,
+                                     const Tensor& decay_beta_f32,
+                                     const Tensor& A_log,
+                                     const Tensor& dt_bias,
+                                     const Tensor& gate_src_bf16,
+                                     int gate_row_stride,
+                                     int gate_col_offset,
+                                     const Tensor& o_norm_w,
+                                     Tensor& ssm_state_f32,
+                                     Tensor& out_norm_bf16,
+                                     int tokens,
+                                     int H,
+                                     int nh,
+                                     int kd,
+                                     int vd,
+                                     bool has_decay_lb,
+                                     float decay_lb,
+                                     float eps);
+
 // Gated DeltaProduct (GDP) Householder recurrent scan (nh = 1..4, kd=128, vd=64):
 //   q_c:       [T, H * kd] BF16
 //   k_c:       [T, H * nh * kd] BF16
@@ -116,14 +159,16 @@ void layer_norm_bf16(Context& ctx,
                      float eps);
 
 // DSA lightning indexer: appends k_idx [tokens, hd] into k_cache [max_seq_len, hd] at kv_pos.
-// When kv_pos + tokens > index_topk, computes causal MQA ReLU dot-product scores
-// weighted by weights_idx * (hd^-0.5 * n_heads^-0.5) and writes topk_indices [tokens, index_topk] (I32).
+// When kv_pos + tokens > index_topk, computes causal MQA ReLU dot-product scores on GPU using
+// the pre-allocated scores_scratch_f32 [batch, max_seq_len] (no host sort or dynamic alloc)
+// and writes topk_indices [tokens, index_topk] (I32) via exact 4-pass radix histogram top-k.
 void dsa_indexer_cache_and_topk(Context& ctx,
                                 const Tensor& q_idx_bf16,
                                 const Tensor& k_idx_bf16,
                                 const Tensor& weights_idx_f32,
                                 Tensor& k_cache_bf16,
                                 Tensor& topk_indices_i32,
+                                Tensor& scores_scratch_f32,
                                 int kv_pos,
                                 int tokens,
                                 int n_heads,

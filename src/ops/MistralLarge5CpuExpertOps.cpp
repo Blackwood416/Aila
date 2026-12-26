@@ -246,6 +246,71 @@ inline void mxfp4_q8_dot_rows4(const uint8_t* w_base,
     out4[3] = hsum256_ps(acc3);
 }
 
+// Multi-row weight-reuse AVX2 Q8 W1 kernel: 2 W1 rows x MR tokens (MR in 2..4).
+// Uses 2*MR <= 8 YMM accumulators + temporaries (fits cleanly in 16 YMM with zero spills).
+template <int MR>
+inline void mxfp4_q8_dot_rows2_mr(const uint8_t* w_base,
+                                  const uint8_t* s_base,
+                                  size_t row_w_bytes,
+                                  size_t row_s_bytes,
+                                  const int8_t* const act_q[MR],
+                                  const uint8_t* const act_abs[MR],
+                                  const float* const act_sc_half[MR],
+                                  int groups,
+                                  float out2[MR][2]) noexcept {
+    const __m256i lut256 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(kE2m1Times2)));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    const uint8_t* w0_ptr = w_base;
+    const uint8_t* w1_ptr = w_base + row_w_bytes;
+    const uint8_t* s0_ptr = s_base;
+    const uint8_t* s1_ptr = s_base + row_s_bytes;
+
+    __m256 acc0[MR];
+    __m256 acc1[MR];
+    for (int m = 0; m < MR; ++m) {
+        acc0[m] = _mm256_setzero_ps();
+        acc1[m] = _mm256_setzero_ps();
+    }
+
+    for (int g = 0; g < groups; ++g) {
+        bool any_nz = false;
+        for (int m = 0; m < MR; ++m) {
+            if (act_sc_half[m][g] != 0.0f) { any_nz = true; break; }
+        }
+        if (!any_nz) continue;
+        const int off = g * 16;
+        if (g + 4 < groups) {
+            _mm_prefetch(reinterpret_cast<const char*>(w0_ptr + off + 64), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w1_ptr + off + 64), _MM_HINT_T0);
+        }
+        const __m256i w0 = decode_mxfp4_32_i8(w0_ptr + off, lut256, mask0f);
+        const __m256i w1 = decode_mxfp4_32_i8(w1_ptr + off, lut256, mask0f);
+        const float sc0 = e8m0_to_f32(s0_ptr[g]);
+        const float sc1 = e8m0_to_f32(s1_ptr[g]);
+        const int act_off = g * 32;
+        for (int m = 0; m < MR; ++m) {
+            const float ash = act_sc_half[m][g];
+            if (ash == 0.0f) continue;
+            const __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(act_q[m] + act_off));
+            const __m256i aa = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(act_abs[m] + act_off));
+            const __m256i p0 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w0, aq));
+            const __m256i p1 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w1, aq));
+            const __m256i d0 = _mm256_madd_epi16(p0, ones);
+            const __m256i d1 = _mm256_madd_epi16(p1, ones);
+            acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(sc0 * ash), _mm256_cvtepi32_ps(d0), acc0[m]);
+            acc1[m] = _mm256_fmadd_ps(_mm256_set1_ps(sc1 * ash), _mm256_cvtepi32_ps(d1), acc1[m]);
+        }
+    }
+
+    for (int m = 0; m < MR; ++m) {
+        out2[m][0] = hsum256_ps(acc0[m]);
+        out2[m][1] = hsum256_ps(acc1[m]);
+    }
+}
+
 // Unsigned uint8 (0..255) W2 dot product: no sign_epi8 and no h_abs buffer!
 // Max pair product sum = 2 * 255 * 12 = 6120 << 32767 (never saturates).
 inline void mxfp4_u8_dot_rows4_sparse(const uint8_t* w_base,
@@ -636,6 +701,31 @@ struct BatchScratch {
         h_nz_idx.resize(static_cast<size_t>(count) * Eh);
         h_nz_val_half.resize(static_cast<size_t>(count) * Eh);
         h_n_active.assign(static_cast<size_t>(count), 0);
+    }
+
+    void EnsureGrouped(int total_rows, int num_chunks, int tokens, int L, int Eh) {
+        const int gL = L / 32;
+        if (num_chunks > cap_tasks || total_rows > cap_tasks) {
+            const int new_cap = std::max(num_chunks, total_rows);
+            w1_remaining = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(new_cap));
+            ready_queue = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(new_cap));
+            w2_next_tile = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(new_cap));
+            cap_tasks = new_cap;
+        }
+        cap_tokens = std::max(cap_tokens, tokens);
+        cap_L = std::max(cap_L, L);
+        cap_Eh = std::max(cap_Eh, Eh);
+
+        x_q.resize(static_cast<size_t>(tokens) * L);
+        x_abs.resize(static_cast<size_t>(tokens) * L);
+        x_sc_half.resize(static_cast<size_t>(tokens) * gL);
+        x_f32.resize(static_cast<size_t>(tokens) * L);
+        tok_prepared.assign(static_cast<size_t>(tokens), 0);
+
+        h_f32.resize(static_cast<size_t>(total_rows) * Eh);
+        h_nz_idx.resize(static_cast<size_t>(total_rows) * Eh);
+        h_nz_val_half.resize(static_cast<size_t>(total_rows) * Eh);
+        h_n_active.assign(static_cast<size_t>(total_rows), 0);
     }
 };
 
@@ -1063,6 +1153,321 @@ void mxfp4_cpu_expert_batch_forward(
                         const int rt = sp->w2_next_tile[static_cast<size_t>(e)].fetch_add(1, std::memory_order_relaxed);
                         if (rt < w2_tiles) {
                             run_w2_tile(e, rt);
+                            done = true;
+                            break;
+                        }
+                    }
+                    if (!done) _mm_pause();
+                }
+            }
+        }
+    });
+}
+
+void mxfp4_cpu_grouped_expert_batch_forward(
+    const Mxfp4CpuGroupedExpert* experts,
+    int num_experts,
+    const int* row_tokens,
+    int total_rows,
+    const bf16* x,
+    int tokens,
+    float* out,
+    int L,
+    int Eh,
+    float clamp_scale,
+    CpuTilePool* pool,
+    bool exact_f32) {
+    if (!experts || num_experts <= 0 || !row_tokens || total_rows <= 0 || !x || tokens <= 0 || !out) return;
+    if (L <= 0 || Eh <= 0 || (L % 32) != 0 || (Eh % 32) != 0) {
+        throw std::invalid_argument("mxfp4_cpu_grouped_expert_batch_forward: L and Eh must be positive multiples of 32");
+    }
+
+    struct GroupChunk {
+        int exp_idx = 0;
+        int row_start = 0;
+        int mr = 0;
+    };
+    std::vector<GroupChunk> chunks;
+    chunks.reserve(static_cast<size_t>(total_rows));
+    std::vector<int> row_to_exp(static_cast<size_t>(total_rows), 0);
+    for (int ei = 0; ei < num_experts; ++ei) {
+        if (!experts[ei].slot.w2_col_major) {
+            throw std::invalid_argument("mxfp4_cpu_grouped_expert_batch_forward: requires w2_col_major == true");
+        }
+        int cur = experts[ei].row_start;
+        int rem = experts[ei].row_count;
+        while (rem > 0) {
+            const int mr = std::min(4, rem);
+            chunks.push_back(GroupChunk{ei, cur, mr});
+            for (int m = 0; m < mr; ++m) row_to_exp[static_cast<size_t>(cur + m)] = ei;
+            cur += mr;
+            rem -= mr;
+        }
+    }
+    const int num_chunks = static_cast<int>(chunks.size());
+    if (num_chunks <= 0) return;
+
+    thread_local BatchScratch s_tls;
+    BatchScratch* const sp = &s_tls;
+    BatchScratch& s = *sp;
+    s.EnsureGrouped(total_rows, num_chunks, tokens, L, Eh);
+
+    const int gL = L / 32;
+    const size_t w1_row_bytes = static_cast<size_t>(L) / 2;
+    const size_t w1_s_bytes = static_cast<size_t>(gL);
+#if !defined(__AVX2__)
+    const bool use_f32 = true;
+#else
+    const bool use_f32 = exact_f32;
+#endif
+    for (int r = 0; r < total_rows; ++r) {
+        const int tok = row_tokens[r];
+        if (tok < 0 || tok >= tokens || s.tok_prepared[static_cast<size_t>(tok)]) continue;
+        s.tok_prepared[static_cast<size_t>(tok)] = 1;
+        const bf16* src = x + static_cast<size_t>(tok) * L;
+        if (use_f32) {
+            float* dst = s.x_f32.data() + static_cast<size_t>(tok) * L;
+            for (int d = 0; d < L; ++d) dst[d] = static_cast<float>(src[d]);
+        }
+#if defined(__AVX2__)
+        else {
+            quantize_bf16_q8_g32(
+                src, L,
+                s.x_q.data() + static_cast<size_t>(tok) * L,
+                s.x_abs.data() + static_cast<size_t>(tok) * L,
+                s.x_sc_half.data() + static_cast<size_t>(tok) * gL);
+        }
+#endif
+    }
+
+    constexpr int kW1TileRows = 64;
+    const int w1_tiles = (Eh + kW1TileRows - 1) / kW1TileRows;
+    const int w2_tiles = (L + kW2ColTileL - 1) / kW2ColTileL;
+    const float inv_clamp_scale = 1.0f / clamp_scale;
+
+    auto run_chunk_w1_tile = [&, sp](int c_idx, int tile_idx) {
+        const GroupChunk ch = chunks[static_cast<size_t>(c_idx)];
+        const auto& exp = experts[static_cast<size_t>(ch.exp_idx)];
+        const auto* w_base = reinterpret_cast<const uint8_t*>(exp.slot.w1_weight);
+        const auto* s_base = exp.slot.w1_scales;
+        const int r_begin = tile_idx * kW1TileRows;
+        const int r_end = std::min(Eh, r_begin + kW1TileRows);
+        const int tile_len = r_end - r_begin;
+
+        if (use_f32) {
+            for (int m = 0; m < ch.mr; ++m) {
+                const int row_i = ch.row_start + m;
+                const int tok = row_tokens[row_i];
+                const float* act = sp->x_f32.data() + static_cast<size_t>(tok) * L;
+                float* h_dst = sp->h_f32.data() + static_cast<size_t>(row_i) * Eh;
+                for (int r = r_begin; r < r_end; ++r) {
+#if defined(__AVX2__)
+                    const float dot = mxfp4_f32_dot_row(
+                        w_base + static_cast<size_t>(r) * w1_row_bytes,
+                        s_base + static_cast<size_t>(r) * w1_s_bytes,
+                        act, gL);
+#else
+                    const float dot = mxfp4_scalar_dot_row(
+                        w_base + static_cast<size_t>(r) * w1_row_bytes,
+                        s_base + static_cast<size_t>(r) * w1_s_bytes,
+                        act, gL);
+#endif
+                    h_dst[r] = clamped_relu2_scalar(dot, clamp_scale);
+                }
+            }
+            return;
+        }
+#if defined(__AVX2__)
+        if (ch.mr == 1) {
+            const int row_i = ch.row_start;
+            const int tok = row_tokens[row_i];
+            const int8_t* aq = sp->x_q.data() + static_cast<size_t>(tok) * L;
+            const uint8_t* aa = sp->x_abs.data() + static_cast<size_t>(tok) * L;
+            const float* ash = sp->x_sc_half.data() + static_cast<size_t>(tok) * gL;
+            alignas(32) float h_tile[kW1TileRows];
+            int local = 0;
+            int r = r_begin;
+            for (; r + 8 <= r_end; r += 8, local += 8) {
+                float out4a[4], out4b[4];
+                mxfp4_q8_dot_rows4(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                   s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                   w1_row_bytes, w1_s_bytes, aq, aa, ash, gL, out4a);
+                mxfp4_q8_dot_rows4(w_base + static_cast<size_t>(r + 4) * w1_row_bytes,
+                                   s_base + static_cast<size_t>(r + 4) * w1_s_bytes,
+                                   w1_row_bytes, w1_s_bytes, aq, aa, ash, gL, out4b);
+                const __m256 v8 = _mm256_insertf128_ps(
+                    _mm256_castps128_ps256(_mm_loadu_ps(out4a)), _mm_loadu_ps(out4b), 1);
+                _mm256_store_ps(h_tile + local, clamped_relu2_8_ps(v8, clamp_scale, inv_clamp_scale));
+            }
+            for (; r + 4 <= r_end; r += 4, local += 4) {
+                float out4[4];
+                mxfp4_q8_dot_rows4(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                   s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                   w1_row_bytes, w1_s_bytes, aq, aa, ash, gL, out4);
+                for (int j = 0; j < 4; ++j) h_tile[local + j] = clamped_relu2_scalar(out4[j], clamp_scale);
+            }
+            for (; r < r_end; ++r, ++local) {
+                h_tile[local] = clamped_relu2_scalar(
+                    mxfp4_q8_dot_row1(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                      s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                      aq, aa, ash, nullptr, 0, gL),
+                    clamp_scale);
+            }
+            std::memcpy(sp->h_f32.data() + static_cast<size_t>(row_i) * Eh + r_begin,
+                        h_tile, static_cast<size_t>(tile_len) * sizeof(float));
+            return;
+        }
+
+        alignas(32) float h_raw[4][kW1TileRows];
+        const int8_t* aq_ptrs[4]{};
+        const uint8_t* aa_ptrs[4]{};
+        const float* ash_ptrs[4]{};
+        for (int m = 0; m < ch.mr; ++m) {
+            const int tok = row_tokens[ch.row_start + m];
+            aq_ptrs[m] = sp->x_q.data() + static_cast<size_t>(tok) * L;
+            aa_ptrs[m] = sp->x_abs.data() + static_cast<size_t>(tok) * L;
+            ash_ptrs[m] = sp->x_sc_half.data() + static_cast<size_t>(tok) * gL;
+        }
+        int local = 0;
+        int r = r_begin;
+        for (; r + 2 <= r_end; r += 2, local += 2) {
+            if (ch.mr == 4) {
+                float o[4][2];
+                mxfp4_q8_dot_rows2_mr<4>(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                         s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                         w1_row_bytes, w1_s_bytes, aq_ptrs, aa_ptrs, ash_ptrs, gL, o);
+                for (int m = 0; m < 4; ++m) { h_raw[m][local] = o[m][0]; h_raw[m][local + 1] = o[m][1]; }
+            } else if (ch.mr == 3) {
+                float o[3][2];
+                mxfp4_q8_dot_rows2_mr<3>(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                         s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                         w1_row_bytes, w1_s_bytes, aq_ptrs, aa_ptrs, ash_ptrs, gL, o);
+                for (int m = 0; m < 3; ++m) { h_raw[m][local] = o[m][0]; h_raw[m][local + 1] = o[m][1]; }
+            } else {
+                float o[2][2];
+                mxfp4_q8_dot_rows2_mr<2>(w_base + static_cast<size_t>(r) * w1_row_bytes,
+                                         s_base + static_cast<size_t>(r) * w1_s_bytes,
+                                         w1_row_bytes, w1_s_bytes, aq_ptrs, aa_ptrs, ash_ptrs, gL, o);
+                for (int m = 0; m < 2; ++m) { h_raw[m][local] = o[m][0]; h_raw[m][local + 1] = o[m][1]; }
+            }
+        }
+        for (; r < r_end; ++r, ++local) {
+            for (int m = 0; m < ch.mr; ++m) {
+                h_raw[m][local] = mxfp4_q8_dot_row1(
+                    w_base + static_cast<size_t>(r) * w1_row_bytes,
+                    s_base + static_cast<size_t>(r) * w1_s_bytes,
+                    aq_ptrs[m], aa_ptrs[m], ash_ptrs[m], nullptr, 0, gL);
+            }
+        }
+        for (int m = 0; m < ch.mr; ++m) {
+            float* dst = sp->h_f32.data() + static_cast<size_t>(ch.row_start + m) * Eh + r_begin;
+            int off = 0;
+            for (; off + 8 <= tile_len; off += 8) {
+                _mm256_storeu_ps(dst + off, clamped_relu2_8_ps(_mm256_load_ps(h_raw[m] + off), clamp_scale, inv_clamp_scale));
+            }
+            for (; off < tile_len; ++off) dst[off] = clamped_relu2_scalar(h_raw[m][off], clamp_scale);
+        }
+#endif
+    };
+
+    auto finalize_row = [Eh, sp](int row_i) {
+        const float* hf = sp->h_f32.data() + static_cast<size_t>(row_i) * Eh;
+        uint16_t* nz_idx = sp->h_nz_idx.data() + static_cast<size_t>(row_i) * Eh;
+        float* nz_val_h = sp->h_nz_val_half.data() + static_cast<size_t>(row_i) * Eh;
+        int n_nz = 0;
+#if defined(__AVX2__)
+        const __m256 zero = _mm256_setzero_ps();
+        for (int j = 0; j < Eh; j += 8) {
+            const __m256 v = _mm256_loadu_ps(hf + j);
+            unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+            while (mask) {
+                unsigned bit = 0;
+#if defined(_MSC_VER)
+                unsigned long idx = 0;
+                _BitScanForward(&idx, mask);
+                bit = static_cast<unsigned>(idx);
+#else
+                bit = static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+                const int col = j + static_cast<int>(bit);
+                nz_idx[n_nz] = static_cast<uint16_t>(col);
+                nz_val_h[n_nz] = 0.5f * hf[col];
+                ++n_nz;
+                mask &= (mask - 1u);
+            }
+        }
+#else
+        for (int j = 0; j < Eh; ++j) {
+            if (hf[j] > 0.0f) {
+                nz_idx[n_nz] = static_cast<uint16_t>(j);
+                nz_val_h[n_nz] = 0.5f * hf[j];
+                ++n_nz;
+            }
+        }
+#endif
+        sp->h_n_active[static_cast<size_t>(row_i)] = n_nz;
+    };
+
+    auto run_row_w2_tile = [&, sp](int row_i, int tile_idx) {
+        const auto& exp = experts[static_cast<size_t>(row_to_exp[static_cast<size_t>(row_i)])];
+        run_w2_col_tile(
+            reinterpret_cast<const uint8_t*>(exp.slot.w2_weight),
+            exp.slot.w2_scales,
+            sp->h_nz_idx.data() + static_cast<size_t>(row_i) * Eh,
+            sp->h_nz_val_half.data() + static_cast<size_t>(row_i) * Eh,
+            sp->h_n_active[static_cast<size_t>(row_i)],
+            out + static_cast<size_t>(row_i) * L,
+            L, tile_idx);
+    };
+
+    const int total_w1 = num_chunks * w1_tiles;
+    const int total_units = total_w1 + total_rows * w2_tiles;
+    if (!pool || total_units <= 2) {
+        for (int c = 0; c < num_chunks; ++c) {
+            for (int t = 0; t < w1_tiles; ++t) run_chunk_w1_tile(c, t);
+            for (int m = 0; m < chunks[static_cast<size_t>(c)].mr; ++m) {
+                const int ri = chunks[static_cast<size_t>(c)].row_start + m;
+                finalize_row(ri);
+                for (int t = 0; t < w2_tiles; ++t) run_row_w2_tile(ri, t);
+            }
+        }
+        return;
+    }
+
+    for (int c = 0; c < num_chunks; ++c) {
+        s.w1_remaining[static_cast<size_t>(c)].store(w1_tiles, std::memory_order_relaxed);
+    }
+    for (int r = 0; r < total_rows; ++r) {
+        s.ready_queue[static_cast<size_t>(r)].store(-1, std::memory_order_relaxed);
+        s.w2_next_tile[static_cast<size_t>(r)].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<int> ready_written{0};
+
+    pool->ParallelFor(total_units, [&, sp](int first, int last) {
+        for (int unit = first; unit < last; ++unit) {
+            if (unit < total_w1) {
+                const int c = unit / w1_tiles;
+                const int rt = unit - c * w1_tiles;
+                run_chunk_w1_tile(c, rt);
+                if (sp->w1_remaining[static_cast<size_t>(c)].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    const GroupChunk ch = chunks[static_cast<size_t>(c)];
+                    for (int m = 0; m < ch.mr; ++m) {
+                        const int ri = ch.row_start + m;
+                        finalize_row(ri);
+                        const int pos = ready_written.fetch_add(1, std::memory_order_acq_rel);
+                        sp->ready_queue[static_cast<size_t>(pos)].store(ri, std::memory_order_release);
+                    }
+                }
+            } else {
+                bool done = false;
+                while (!done) {
+                    const int w_cnt = std::min(total_rows, ready_written.load(std::memory_order_acquire));
+                    for (int idx = 0; idx < w_cnt; ++idx) {
+                        const int ri = sp->ready_queue[static_cast<size_t>(idx)].load(std::memory_order_acquire);
+                        if (ri < 0) continue;
+                        const int rt = sp->w2_next_tile[static_cast<size_t>(ri)].fetch_add(1, std::memory_order_relaxed);
+                        if (rt < w2_tiles) {
+                            run_row_w2_tile(ri, rt);
                             done = true;
                             break;
                         }

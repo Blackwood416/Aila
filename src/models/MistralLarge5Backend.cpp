@@ -22,6 +22,14 @@ inline void set_err(std::string* err, const std::string& msg) {
     if (err) *err = msg;
 }
 
+inline int read_nonneg_env_int(const char* name, int default_val) {
+    const std::string s = aila::env::read_string(name, "");
+    if (s.empty()) return default_val;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    return (end != s.c_str() && v >= 0) ? static_cast<int>(v) : default_val;
+}
+
 inline void ml5_l0_check(ze_result_t res, const char* what) {
     if (res != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(std::string("MistralLarge5 L0 error at ") + what +
@@ -120,6 +128,10 @@ void MistralLarge5Backend::L0DecodePlan::destroy() noexcept {
     if (sync_slots_cl) {
         (void)zeCommandListDestroy(sync_slots_cl);
         sync_slots_cl = nullptr;
+    }
+    if (sparse_cl) {
+        (void)zeCommandListDestroy(sparse_cl);
+        sparse_cl = nullptr;
     }
     if (full_cl) {
         (void)zeCommandListDestroy(full_cl);
@@ -438,13 +450,14 @@ bool MistralLarge5Backend::load(Context& ctx,
     cfg_ = spec.mistral_large5;
     max_seq_len_ = max_seq_len;
     backbone_gpu_bytes_ = 0;
-    prefill_chunk_ = std::max(1, aila::env::read_int("AILA_ML5_PREFILL_CHUNK", 128));
+    prefill_chunk_ = std::max(1, aila::env::read_int("AILA_ML5_PREFILL_CHUNK", 1024));
     l0_decode_enabled_ = aila::env::read_flag("AILA_ML5_L0_DECODE", true);
     last_step_was_l0_ = false;
     last_l0_argmax_valid_ = false;
     last_l0_argmax_ = {};
     host_thread_pinned_ = false;
     profile_enabled_ = aila::env::read_flag("AILA_ML5_PROFILE", false);
+    expert_cache_.SetProfileEnabled(profile_enabled_);
     prof_decode_steps_ = 0;
     prof_router_down_ms_ = prof_attn_shared_ms_ = prof_gpu_moe_ms_ = 0.0;
     prof_cpu_join_ms_ = prof_up_add_ms_ = prof_lm_head_ms_ = prof_total_ms_ = 0.0;
@@ -590,7 +603,33 @@ bool MistralLarge5Backend::load(Context& ctx,
                 est_session_bytes += (blk.mixer_type == "linear_attention") ? lin_bytes : full_bytes;
             }
         }
-        const size_t est_scratch_l0_bytes = 96ULL << 20;
+        const int init_chunk = std::min(prefill_chunk_, max_seq_len_);
+        const size_t t_sz = static_cast<size_t>(init_chunk);
+        const size_t D_sz = static_cast<size_t>(cfg_.hidden_size);
+        const size_t S_sz = static_cast<size_t>(cfg_.num_residual_streams);
+        const size_t q_dim = static_cast<size_t>(cfg_.linear_num_key_heads) * cfg_.linear_key_head_dim;
+        const size_t k_dim = q_dim * cfg_.linear_num_householder;
+        const size_t v_dim = static_cast<size_t>(cfg_.linear_num_key_heads) * cfg_.linear_num_householder * cfg_.linear_value_head_dim;
+        const size_t o_dim = static_cast<size_t>(cfg_.linear_num_key_heads) * cfg_.linear_value_head_dim;
+        const size_t mqa_q = static_cast<size_t>(cfg_.num_attention_heads) * cfg_.head_dim;
+        const size_t mqa_kv = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
+        const size_t L_sz = static_cast<size_t>(cfg_.moe_latent_size);
+        const size_t Eh_sz = static_cast<size_t>(cfg_.moe_intermediate_size);
+        const size_t K_sz = static_cast<size_t>(cfg_.num_experts_per_tok);
+        const size_t est_act_bf16 = t_sz * (
+            D_sz * (8 + S_sz) +
+            2 * (q_dim + k_dim + v_dim + o_dim) +
+            2 * (mqa_q + 2 * mqa_kv) + 3 * static_cast<size_t>(cfg_.index_head_dim) +
+            static_cast<size_t>(cfg_.index_n_heads) * cfg_.index_head_dim +
+            2 * static_cast<size_t>(cfg_.intermediate_size) +
+            2 * Eh_sz + L_sz * 2);
+        const size_t est_act_f32 = t_sz * (
+            2 * (static_cast<size_t>(cfg_.linear_num_key_heads) * (1 + cfg_.linear_num_householder)) +
+            static_cast<size_t>(cfg_.index_n_heads) + static_cast<size_t>(cfg_.index_topk) +
+            static_cast<size_t>(cfg_.n_routed_experts) + 2 * K_sz + K_sz * L_sz);
+        const size_t est_grp = t_sz * K_sz * (L_sz * 6 + Eh_sz * 2 + 8);
+        const size_t est_idx_scores = static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(max_seq_len) * sizeof(float);
+        const size_t est_scratch_l0_bytes = est_act_bf16 * 2 + est_act_f32 * 4 + est_grp + est_idx_scores + (40ULL << 20);
 
         // 4. Load routed MXFP4 experts into GPU pool + complementary Host RAM arena.
         aila::MistralLarge5CacheConfig ccfg{};
@@ -608,7 +647,7 @@ bool MistralLarge5Backend::load(Context& ctx,
         ccfg.enable_cpu_overlap = aila::env::read_flag("AILA_ML5_CPU_OVERLAP", true);
         ccfg.cpu_threads = aila::env::read_int("AILA_ML5_CPU_THREADS", -1);
         ccfg.cpu_exact_f32 = aila::env::read_flag("AILA_ML5_CPU_EXACT_F32", false);
-        ccfg.prefill_cpu_max_rows = std::max(0, aila::env::read_int("AILA_ML5_PREFILL_CPU_MAX_ROWS", 6));
+        ccfg.prefill_cpu_max_rows = read_nonneg_env_int("AILA_ML5_PREFILL_CPU_MAX_ROWS", 24);
         ccfg.adaptive_swap_freq = aila::env::read_int("AILA_ML5_ADAPTIVE_SWAP_FREQ", 8);
         ccfg.adaptive_max_swaps = aila::env::read_int("AILA_ML5_MAX_SWAPS", 4);
         ccfg.adaptive_swap_min_pos = aila::env::read_int("AILA_ML5_ADAPTIVE_SWAP_MIN_POS", 16);
@@ -726,6 +765,7 @@ void MistralLarge5Backend::EnsureScratch(Context& ctx, int max_chunk) {
     idx_kn_ = Tensor::allocate(ctx, {T, cfg_.index_head_dim}, aila::DType::bf16);
     idx_w_ = Tensor::allocate(ctx, {T, cfg_.index_n_heads}, aila::DType::f32);
     idx_topk_ = Tensor::allocate(ctx, {T, cfg_.index_topk}, aila::DType::s32);
+    idx_scores_ = Tensor::allocate(ctx, {kIdxScoreBatch, max_seq_len_}, aila::DType::f32);
 
     dense_h_ = Tensor::allocate(ctx, {T, cfg_.intermediate_size}, aila::DType::bf16);
     dense_act_ = Tensor::allocate(ctx, {T, cfg_.intermediate_size}, aila::DType::bf16);
@@ -784,7 +824,7 @@ void MistralLarge5Backend::EmbedTokensHost(Context& ctx,
     ctx.memcpy_h2d(dst.data(), host_embed_buf_.data(), host_embed_buf_.size() * sizeof(bf16));
 }
 
-bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, std::string* error_message) {
+bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, bool use_sparse, std::string* error_message) {
     const int S = cfg_.num_residual_streams;
     const int D = cfg_.hidden_size;
     const int H = cfg_.linear_num_key_heads;
@@ -813,12 +853,18 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
     for (const auto& lw : layers_) {
         if (lw.spec.ffn_type == "moe") ++num_moe_layers;
     }
-    if (l0_plan_ &&
+    const bool plan_matches = l0_plan_ &&
         l0_plan_->session_id == session.session_id_ &&
         l0_plan_->session_gen == session.buffer_gen_ &&
         l0_plan_->scratch_gen == scratch_gen_ &&
-        l0_plan_->num_moe_layers == num_moe_layers &&
-        l0_plan_->full_cl != nullptr) {
+        l0_plan_->num_moe_layers == num_moe_layers;
+    if (plan_matches) {
+        if (use_sparse && !l0_plan_->sparse_cl) {
+            return RecordL0DecodeCL(ctx, session, *l0_plan_, /*use_sparse=*/true, error_message);
+        }
+        if (!use_sparse && !l0_plan_->full_cl) {
+            return RecordL0DecodeCL(ctx, session, *l0_plan_, /*use_sparse=*/false, error_message);
+        }
         return true;
     }
 
@@ -889,9 +935,38 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
         ml5_l0_barrier(plan->sync_slots_cl);
         ml5_l0_check(zeCommandListClose(plan->sync_slots_cl), "close sync_slots_cl");
 
-        // 2. Monolithic single-submit full_cl (T = 1).
+        if (!RecordL0DecodeCL(ctx, session, *plan, use_sparse, error_message)) {
+            plan.reset();
+            return false;
+        }
+        l0_plan_ = std::move(plan);
+        return true;
+    } catch (const std::exception& e) {
+        set_err(error_message, std::string("MistralLarge5 L0 plan build failed: ") + e.what());
+        plan.reset();
+        return false;
+    }
+}
+
+bool MistralLarge5Backend::RecordL0DecodeCL(Context& /*ctx*/, Session& session, L0DecodePlan& plan,
+                                            bool use_sparse, std::string* error_message) {
+    try {
+        auto& actx = *plan.actx;
+        const int S = cfg_.num_residual_streams;
+        const int D = cfg_.hidden_size;
+        const int H = cfg_.linear_num_key_heads;
+        const int nh_h = cfg_.linear_num_householder;
+        const int kd = cfg_.linear_key_head_dim;
+        const int vd = cfg_.linear_value_head_dim;
+        const int K_conv = cfg_.linear_conv_kernel_dim;
+        const int top_k = cfg_.num_experts_per_tok;
+        const int L = cfg_.moe_latent_size;
+        const int Eh = cfg_.moe_intermediate_size;
+        const int E = cfg_.n_routed_experts;
+
         ze_command_list_handle_t cl = create_regular_cl(actx);
-        plan->full_cl = cl;
+        if (use_sparse) plan.sparse_cl = cl;
+        else plan.full_cl = cl;
 
         const int q_dim = H * kd;
         const int k_dim = H * nh_h * kd;
@@ -955,10 +1030,10 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
         };
 
         // Copy token embedding & indirect kv_pos from pinned host mirrors.
-        ml5_l0_check(zeCommandListAppendMemoryCopy(cl, plan->d_kv_pos, plan->h_kv_pos,
+        ml5_l0_check(zeCommandListAppendMemoryCopy(cl, plan.d_kv_pos, plan.h_kv_pos,
                                                    sizeof(int32_t), nullptr, 0, nullptr),
                      "copy d_kv_pos");
-        ml5_l0_check(zeCommandListAppendMemoryCopy(cl, embed_buf_.data(), plan->h_embed_pinned,
+        ml5_l0_check(zeCommandListAppendMemoryCopy(cl, embed_buf_.data(), plan.h_embed_pinned,
                                                    static_cast<size_t>(D) * sizeof(bf16), nullptr, 0, nullptr),
                      "copy embed_buf");
         ml5_l0_barrier(cl);
@@ -967,7 +1042,6 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
             actx, cl, embed_buf_.data_as<bf16>(), streams_.data_as<bf16>(), S, D);
         ml5_l0_barrier(cl);
 
-        // Initial read(s) for layer 0 (subsequent layers are fused into previous layer's wide_write).
         if (!layers_.empty()) {
             const auto& l0 = layers_[0];
             if (l0.spec.ffn_type == "moe") {
@@ -1008,20 +1082,19 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                     E, top_k, cfg_.routed_scaling_factor, bias_on_logits);
                 ml5_l0_check(zeCommandListAppendMemoryCopy(
                                  cl,
-                                 plan->h_moe_z + static_cast<size_t>(m) * L,
+                                 plan.h_moe_z + static_cast<size_t>(m) * L,
                                  moe_z_.data(),
                                  static_cast<size_t>(L) * sizeof(bf16),
                                  nullptr, 0, nullptr),
                              "copy moe_z d2h");
                 ml5_l0_barrier(cl);
 
-                // Overlap topk_ids D2H (ev_route directly!) with GPU-resident W1-only MoE hits.
                 ml5_l0_check(zeCommandListAppendMemoryCopy(
                                  cl,
-                                 plan->h_topk_ids + static_cast<size_t>(m) * L0DecodePlan::kMaxTopK,
+                                 plan.h_topk_ids + static_cast<size_t>(m) * L0DecodePlan::kMaxTopK,
                                  topk_ids_.data(),
                                  static_cast<size_t>(top_k) * sizeof(int32_t),
-                                 plan->ev_route(m), 0, nullptr),
+                                 plan.ev_route(m), 0, nullptr),
                              "copy topk_ids d2h");
                 const int* layer_slot_map = slot_table_dev + static_cast<size_t>(m) * E;
                 (void)aurex::detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(
@@ -1030,13 +1103,12 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                     /*num_tokens=*/1, top_k, L, Eh, cfg_.activation_tanh_clamp_scale);
                 ml5_l0_barrier(cl);
 
-                // Signal ev_w1_done(m) directly on the 80 KB D2H copy, running concurrently with GDP/DSA below.
                 ml5_l0_check(zeCommandListAppendMemoryCopy(
                                  cl,
-                                 plan->h_gpu_w1_h + static_cast<size_t>(m) * top_k * Eh,
+                                 plan.h_gpu_w1_h + static_cast<size_t>(m) * top_k * Eh,
                                  disp_h_dev,
                                  static_cast<size_t>(top_k) * Eh * sizeof(bf16),
-                                 plan->ev_w1_done(m), 0, nullptr),
+                                 plan.ev_w1_done(m), 0, nullptr),
                              "copy gpu w1 h d2h");
             }
 
@@ -1092,6 +1164,15 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                 ml5_l0_barrier(cl);
             } else {
                 append_mlx_gemv_l0(actx, cl, lw.qkv_idxk.lin, x_mix_.data(), dsa_qkv_idxk_.data());
+                if (use_sparse) {
+                    ops::append_ml5_layer_norm_bf16_l0(
+                        actx, cl, x_mix_.data_as<bf16>(),
+                        lw.idx_q_norm_w.data_as<bf16>(), lw.idx_q_norm_b.data_as<bf16>(),
+                        idx_qn_.data_as<bf16>(), D, cfg_.indexer_norm_eps);
+                    ops::append_ml5_linear_bf16_w_out_l0(
+                        actx, cl, x_mix_.data_as<bf16>(), lw.idx_weights_proj_w.data_as<bf16>(),
+                        idx_w_.data(), D, cfg_.index_n_heads, /*out_f32=*/true);
+                }
                 ml5_l0_barrier(cl);
 
                 bf16* dsa_q_p = dsa_qkv_idxk_.data_as<bf16>();
@@ -1099,7 +1180,6 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                 bf16* dsa_v_p = dsa_k_p + mqa_kv_dim;
                 bf16* idx_k_p = dsa_v_p + mqa_kv_dim;
 
-                // Keep idx_k_cache exact for later >index_topk transitions; overlap idx_k_norm with kv_write.
                 ops::append_ml5_layer_norm_bf16_l0(
                     actx, cl, idx_k_p,
                     lw.idx_k_norm_w.data_as<bf16>(), lw.idx_k_norm_b.data_as<bf16>(),
@@ -1107,19 +1187,43 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                 ops::append_ml5_dsa_kv_write_ctrl_l0(
                     actx, cl, dsa_k_p, dsa_v_p,
                     ls.k_cache.data_as<bf16>(), ls.v_cache.data_as<bf16>(),
-                    plan->d_kv_pos,
+                    plan.d_kv_pos,
                     cfg_.num_key_value_heads, cfg_.head_dim, session.max_seq_len_);
+                if (use_sparse) {
+                    append_mlx_gemv_l0(actx, cl, lw.idx_wq_b.lin, idx_qn_.data(), idx_q_.data());
+                }
                 ml5_l0_barrier(cl);
 
                 ops::append_ml5_dsa_idx_k_write_ctrl_l0(
                     actx, cl, idx_kn_.data_as<bf16>(), ls.idx_k_cache.data_as<bf16>(),
-                    plan->d_kv_pos, cfg_.index_head_dim);
-                ops::append_ml5_dsa_attn_ctrl_l0(
-                    actx, cl, dsa_q_p,
-                    ls.k_cache.data_as<bf16>(), ls.v_cache.data_as<bf16>(), dsa_o_.data_as<bf16>(),
-                    plan->d_kv_pos,
-                    cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, session.max_seq_len_);
-                ml5_l0_barrier(cl);
+                    plan.d_kv_pos, cfg_.index_head_dim);
+                if (!use_sparse) {
+                    ops::append_ml5_dsa_attn_ctrl_l0(
+                        actx, cl, dsa_q_p,
+                        ls.k_cache.data_as<bf16>(), ls.v_cache.data_as<bf16>(), dsa_o_.data_as<bf16>(),
+                        plan.d_kv_pos,
+                        cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, session.max_seq_len_);
+                    ml5_l0_barrier(cl);
+                } else {
+                    ml5_l0_barrier(cl);
+                    ops::append_ml5_dsa_idx_score_ctrl_l0(
+                        actx, cl, idx_q_.data_as<bf16>(), ls.idx_k_cache.data_as<bf16>(),
+                        idx_w_.data_as<float>(), idx_scores_.data_as<float>(),
+                        plan.d_kv_pos, cfg_.index_n_heads, cfg_.index_head_dim);
+                    ml5_l0_barrier(cl);
+                    ops::append_ml5_dsa_idx_topk_ctrl_l0(
+                        actx, cl, idx_scores_.data_as<float>(), idx_topk_.data_as<int32_t>(),
+                        plan.d_kv_pos, cfg_.index_topk);
+                    ml5_l0_barrier(cl);
+                    ops::append_ml5_dsa_sparse_attn_ctrl_l0(
+                        actx, cl, dsa_q_p,
+                        ls.k_cache.data_as<bf16>(), ls.v_cache.data_as<bf16>(),
+                        idx_topk_.data_as<int32_t>(), dsa_o_.data_as<bf16>(),
+                        plan.d_kv_pos,
+                        cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                        session.max_seq_len_, cfg_.index_topk);
+                    ml5_l0_barrier(cl);
+                }
 
                 append_mlx_gemv_l0(actx, cl, lw.wo.lin, dsa_o_.data(), u_mix_.data());
                 ml5_l0_barrier(cl);
@@ -1160,14 +1264,14 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
                     ml5_l0_barrier(cl);
 
                     append_mlx_gemv_l0(actx, cl, lw.shared_w2.lin, shared_act_.data(), shared_out_.data());
-                    ze_event_handle_t ev_cpu = plan->ev_cpu_done(m);
+                    ze_event_handle_t ev_cpu = plan.ev_cpu_done(m);
                     ml5_l0_check(zeCommandListAppendWaitOnEvents(cl, 1, &ev_cpu), "WaitOnEvents(ev_cpu_done)");
 
                     ops::append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(
                         actx, cl,
                         moe_rank_acc_.data_as<float>(),
-                        plan->h_cpu_out + static_cast<size_t>(m) * top_k * L,
-                        plan->h_cpu_mask + m,
+                        plan.h_cpu_out + static_cast<size_t>(m) * top_k * L,
+                        plan.h_cpu_mask + m,
                         topk_weights_.data_as<float>(),
                         lw.routed_norm_w.data_as<bf16>(),
                         moe_y_lat_.data_as<bf16>(),
@@ -1184,30 +1288,27 @@ bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, st
             }
         }
 
-        // Tail: 8-bit lm_head (h_out_ already computed by final layer's fused write+read)
         append_mlx_gemv_l0(actx, cl, lm_head_.lin, h_out_.data(), logits_.data());
         ml5_l0_barrier(cl);
         (void)aurex::detail::append_argmax_margin_rows_bf16_l0(
             actx, cl,
             logits_.data_as<bf16>(),
-            plan->d_argmax_scratch,
-            plan->d_argmax_out,
-            plan->h_argmax_out,
+            plan.d_argmax_scratch,
+            plan.d_argmax_out,
+            plan.h_argmax_out,
             /*rows=*/1,
             cfg_.vocab_size);
-        ml5_l0_barrier(cl, plan->ev_head_done());
-        ml5_l0_check(zeCommandListClose(cl), "close full_cl");
-
-        l0_plan_ = std::move(plan);
+        ml5_l0_barrier(cl, plan.ev_head_done());
+        ml5_l0_check(zeCommandListClose(cl), use_sparse ? "close sparse_cl" : "close full_cl");
         return true;
     } catch (const std::exception& e) {
-        set_err(error_message, std::string("MistralLarge5 L0 plan build failed: ") + e.what());
-        plan.reset();
+        set_err(error_message, std::string("MistralLarge5 L0 CL record failed: ") + e.what());
         return false;
     }
 }
 
-void MistralLarge5Backend::ExecuteL0Decode(Context& ctx, Session& session, const int* host_token_ids) {
+void MistralLarge5Backend::ExecuteL0Decode(Context& ctx, Session& session,
+                                           const int* host_token_ids, bool use_sparse) {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a, clk::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
@@ -1262,9 +1363,9 @@ void MistralLarge5Backend::ExecuteL0Decode(Context& ctx, Session& session, const
     ze_command_list_handle_t batch[2]{};
     uint32_t batch_n = 0;
     if (need_sync_slots) batch[batch_n++] = plan.sync_slots_cl;
-    batch[batch_n++] = plan.full_cl;
+    batch[batch_n++] = use_sparse ? plan.sparse_cl : plan.full_cl;
     ml5_l0_check(zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), batch_n, batch, nullptr),
-                 "ExecuteCommandLists(full_cl)");
+                 use_sparse ? "ExecuteCommandLists(sparse_cl)" : "ExecuteCommandLists(full_cl)");
     mono_guard.active = true;
 
     double route_wait_ms = 0.0;
@@ -1375,20 +1476,20 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
     // Ensure any adaptive swap from the previous step finishes before touching expert slots.
     expert_cache_.CompletePendingSwaps();
 
-    // Fast path: monolithic single-submit native Level Zero decode graph (T = 1, dense DSA window).
+    // Fast path: monolithic single-submit native Level Zero decode graph (T = 1, dense or sparse DSA).
     if (count == 1 && options.need_logits &&
-        (session.current_len_ + 1 <= cfg_.index_topk) &&
         expert_cache_.CpuOverlapEnabled() &&
         l0_decode_enabled_) {
+        const bool use_sparse = (session.current_len_ + 1 > cfg_.index_topk);
         std::string l0_err;
-        if (EnsureL0DecodePlan(ctx, session, &l0_err)) {
+        if (EnsureL0DecodePlan(ctx, session, use_sparse, &l0_err)) {
             const int* ids_host = options.host_token_ids;
             if (!ids_host) {
                 host_ids_buf_.resize(1);
                 ctx.memcpy_d2h(host_ids_buf_.data(), token_ids_device, sizeof(int));
                 ids_host = host_ids_buf_.data();
             }
-            ExecuteL0Decode(ctx, session, ids_host);
+            ExecuteL0Decode(ctx, session, ids_host, use_sparse);
             return logits_;
         }
         AILA_LOG_WARN("[MistralLarge5] L0 decode disabled for this step, falling back to Eager: %s", l0_err.c_str());
@@ -1432,13 +1533,19 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
 
         // 2. Run 40 hybrid layers
         const bool bias_on_logits = (cfg_.router_bias_space == "logit");
+        const bool is_prefill_chunk = (T > 4);
+        if (profile_enabled_ && is_prefill_chunk) expert_cache_.ResetPrefillProfile();
+        double pf_attn_shared_ms = 0.0;
+        const auto t_pf_total0 = (profile_enabled_ && is_prefill_chunk) ? clk::now() : clk::time_point{};
+
         for (size_t li = 0; li < layers_.size(); ++li) {
             auto& lw = layers_[li];
             auto& ls = session.layers_[li];
             const bool use_async_moe = (lw.spec.ffn_type == "moe") && (T <= 4) &&
                                        expert_cache_.CpuOverlapEnabled();
+            const bool use_prefill_async_moe = (lw.spec.ffn_type == "moe") && (T > 4);
 
-            clk::time_point t_rd0{}, t_rd1{}, t_as1{}, t_gm1{}, t_cj1{}, t_ua1{};
+            clk::time_point t_rd0{}, t_rd1{}, t_as1{}, t_gm1{}, t_cj1{}, t_ua1{}, t_pf_as0{};
             if (use_async_moe) {
                 if (prof) t_rd0 = clk::now();
                 ops::wide_read_rms_norm(ctx, streams_, lw.shortcut_read_logit, lw.shortcut_norm_w,
@@ -1453,11 +1560,24 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                 expert_cache_.StartDecodeLayerAsync(
                     ctx, lw.moe_idx, moe_z_.data_as<bf16>(), topk_ids_.data_as<int32_t>(), T);
                 if (prof) t_rd1 = clk::now();
+            } else if (use_prefill_async_moe) {
+                ops::wide_read_rms_norm(ctx, streams_, lw.shortcut_read_logit, lw.shortcut_norm_w,
+                                        x_sc_, T, S, D, cfg_.rms_norm_eps);
+                ops::linear_bf16_w_out(ctx, x_sc_, lw.gate_weight, router_logits_,
+                                       T, D, cfg_.n_routed_experts);
+                ops::moe_router_sigmoid_topk_f32(
+                    ctx, router_logits_, lw.router_biases, topk_ids_, topk_weights_,
+                    T, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
+                    cfg_.routed_scaling_factor, bias_on_logits);
+                lw.down_proj.lin.forward(ctx, x_sc_, moe_z_, T);
+                expert_cache_.BeginPrefillLayerAsync(
+                    ctx, lw.moe_idx, moe_z_.data_as<bf16>(), topk_ids_.data_as<int32_t>(), T);
+                if (profile_enabled_) t_pf_as0 = clk::now();
             }
 
             ops::wide_read_rms_norm(ctx, streams_, lw.attn_read_logit, lw.input_ln_w,
                                     x_mix_, T, S, D, cfg_.rms_norm_eps);
-            if (lw.spec.ffn_type == "moe" && !use_async_moe) {
+            if (lw.spec.ffn_type == "moe" && !use_async_moe && !use_prefill_async_moe) {
                 ops::wide_read_rms_norm(ctx, streams_, lw.shortcut_read_logit, lw.shortcut_norm_w,
                                         x_sc_, T, S, D, cfg_.rms_norm_eps);
             }
@@ -1466,37 +1586,38 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                 lw.qkvg.lin.forward(ctx, x_mix_, gdp_qkvg_, T);
                 ops::linear_bf16_w_out(ctx, x_mix_, lw.w_decay_beta_w, gdp_decay_beta_, T, D, H + H * nh_h);
 
-                Tensor q_v, k_v, v_v, g_v, dec_v, bet_v;
                 if (T == 1) {
                     auto* qp = gdp_qkvg_.data_as<bf16>();
-                    q_v = Tensor::view(ctx, qp, {1, q_dim}, aila::DType::bf16);
-                    k_v = Tensor::view(ctx, qp + q_dim, {1, k_dim}, aila::DType::bf16);
-                    v_v = Tensor::view(ctx, qp + q_dim + k_dim, {1, v_dim}, aila::DType::bf16);
-                    g_v = Tensor::view(ctx, qp + q_dim + k_dim + v_dim, {1, o_dim}, aila::DType::bf16);
+                    Tensor q_v = Tensor::view(ctx, qp, {1, q_dim}, aila::DType::bf16);
+                    Tensor k_v = Tensor::view(ctx, qp + q_dim, {1, k_dim}, aila::DType::bf16);
+                    Tensor v_v = Tensor::view(ctx, qp + q_dim + k_dim, {1, v_dim}, aila::DType::bf16);
+                    Tensor g_v = Tensor::view(ctx, qp + q_dim + k_dim + v_dim, {1, o_dim}, aila::DType::bf16);
                     auto* dbp = gdp_decay_beta_.data_as<float>();
-                    dec_v = Tensor::view(ctx, dbp, {1, H}, aila::DType::f32);
-                    bet_v = Tensor::view(ctx, dbp + H, {1, H * nh_h}, aila::DType::f32);
+                    Tensor dec_v = Tensor::view(ctx, dbp, {1, H}, aila::DType::f32);
+                    Tensor bet_v = Tensor::view(ctx, dbp + H, {1, H * nh_h}, aila::DType::f32);
+                    ops::gdp_conv1d_silu(ctx, q_v, lw.q_conv_w, ls.q_conv_state, gdp_qc_, 1, q_dim, K_conv);
+                    ops::gdp_conv1d_silu(ctx, k_v, lw.k_conv_w, ls.k_conv_state, gdp_kc_, 1, k_dim, K_conv);
+                    ops::gdp_conv1d_silu(ctx, v_v, lw.v_conv_w, ls.v_conv_state, gdp_vc_, 1, v_dim, K_conv);
+                    ops::gdp_householder_scan(
+                        ctx, gdp_qc_, gdp_kc_, gdp_vc_, dec_v, bet_v,
+                        lw.a_log, lw.dt_bias, ls.ssm_state, gdp_o_,
+                        1, H, nh_h, kd, vd, cfg_.has_linear_decay_lower_bound, cfg_.linear_decay_lower_bound);
+                    ops::rms_norm_gated_group_bf16(
+                        ctx, gdp_o_, g_v, lw.o_norm_w, gdp_o_norm_, 1, H, vd, cfg_.rms_norm_eps);
                 } else {
-                    ops::split_4way_bf16(ctx, gdp_qkvg_, gdp_q_, q_dim, gdp_k_, k_dim, gdp_v_, v_dim, gdp_gate_, o_dim, T);
-                    ops::split_2way_f32(ctx, gdp_decay_beta_, gdp_decay_, H, gdp_beta_, H * nh_h, T);
-                    q_v = Tensor::view(ctx, gdp_q_.data(), {T, q_dim}, aila::DType::bf16);
-                    k_v = Tensor::view(ctx, gdp_k_.data(), {T, k_dim}, aila::DType::bf16);
-                    v_v = Tensor::view(ctx, gdp_v_.data(), {T, v_dim}, aila::DType::bf16);
-                    g_v = Tensor::view(ctx, gdp_gate_.data(), {T, o_dim}, aila::DType::bf16);
-                    dec_v = Tensor::view(ctx, gdp_decay_.data(), {T, H}, aila::DType::f32);
-                    bet_v = Tensor::view(ctx, gdp_beta_.data(), {T, H * nh_h}, aila::DType::f32);
+                    ops::gdp_qkv_conv1d_silu_prefill(
+                        ctx, gdp_qkvg_, lw.q_conv_w, lw.k_conv_w, lw.v_conv_w,
+                        ls.q_conv_state, ls.k_conv_state, ls.v_conv_state,
+                        gdp_qc_, gdp_kc_, gdp_vc_,
+                        T, q_dim, k_dim, v_dim, o_dim, K_conv);
+                    ops::gdp_householder_scan_gated_norm(
+                        ctx, gdp_qc_, gdp_kc_, gdp_vc_, gdp_decay_beta_,
+                        lw.a_log, lw.dt_bias,
+                        gdp_qkvg_, q_dim + k_dim + v_dim + o_dim, q_dim + k_dim + v_dim,
+                        lw.o_norm_w, ls.ssm_state, gdp_o_norm_,
+                        T, H, nh_h, kd, vd, cfg_.has_linear_decay_lower_bound, cfg_.linear_decay_lower_bound,
+                        cfg_.rms_norm_eps);
                 }
-
-                ops::gdp_conv1d_silu(ctx, q_v, lw.q_conv_w, ls.q_conv_state, gdp_qc_, T, q_dim, K_conv);
-                ops::gdp_conv1d_silu(ctx, k_v, lw.k_conv_w, ls.k_conv_state, gdp_kc_, T, k_dim, K_conv);
-                ops::gdp_conv1d_silu(ctx, v_v, lw.v_conv_w, ls.v_conv_state, gdp_vc_, T, v_dim, K_conv);
-
-                ops::gdp_householder_scan(
-                    ctx, gdp_qc_, gdp_kc_, gdp_vc_, dec_v, bet_v,
-                    lw.a_log, lw.dt_bias, ls.ssm_state, gdp_o_,
-                    T, H, nh_h, kd, vd, cfg_.has_linear_decay_lower_bound, cfg_.linear_decay_lower_bound);
-                ops::rms_norm_gated_group_bf16(
-                    ctx, gdp_o_, g_v, lw.o_norm_w, gdp_o_norm_, T, H, vd, cfg_.rms_norm_eps);
                 lw.wo.lin.forward(ctx, gdp_o_norm_, u_mix_, T);
             } else {
                 lw.qkv_idxk.lin.forward(ctx, x_mix_, dsa_qkv_idxk_, T);
@@ -1525,7 +1646,7 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                 ops::linear_bf16_w_out(ctx, x_mix_, lw.idx_weights_proj_w, idx_w_, T, D, cfg_.index_n_heads);
 
                 ops::dsa_indexer_cache_and_topk(
-                    ctx, idx_q_, idx_kn_, idx_w_, ls.idx_k_cache, idx_topk_,
+                    ctx, idx_q_, idx_kn_, idx_w_, ls.idx_k_cache, idx_topk_, idx_scores_,
                     kv_pos, T, cfg_.index_n_heads, cfg_.index_head_dim,
                     session.max_seq_len_, cfg_.index_topk);
 
@@ -1571,6 +1692,13 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                         if (cpu_mask != 0ULL) {
                             expert_cache_.RecordCpuOutConsumer(ctx);
                         }
+                    } else if (use_prefill_async_moe) {
+                        if (profile_enabled_) pf_attn_shared_ms += ms_since(t_pf_as0, clk::now());
+                        expert_cache_.FinishPrefillLayer(
+                            ctx, lw.moe_idx, moe_z_.data_as<bf16>(), moe_rank_acc_.data_as<float>(), T);
+                        ops::moe_weighted_sum_rmsnorm_bf16(
+                            ctx, moe_rank_acc_, topk_weights_, lw.routed_norm_w, moe_y_lat_,
+                            T, cfg_.num_experts_per_tok, cfg_.moe_latent_size, cfg_.rms_norm_eps);
                     } else {
                         ops::linear_bf16_w_out(ctx, x_sc_, lw.gate_weight, router_logits_,
                                                T, D, cfg_.n_routed_experts);
@@ -1604,6 +1732,13 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                 ops::wide_write_inplace(ctx, streams_, u_ffn_, lw.ffn_write_logit, lw.ffn_ret_logit,
                                         T, S, D, cfg_.wide_residual_max_forget);
             }
+        }
+        if (profile_enabled_ && is_prefill_chunk) {
+            ctx.synchronize();
+            const double pf_tot = ms_since(t_pf_total0, clk::now());
+            AILA_LOG_INFO("[ML5 PrefillChunk] T=%d pos=%d total=%.2fms attn_shared_submit=%.2fms",
+                          T, kv_pos, pf_tot, pf_attn_shared_ms);
+            expert_cache_.LogPrefillProfile("chunk");
         }
 
         session.current_len_ += T;

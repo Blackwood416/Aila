@@ -279,12 +279,13 @@ void test_dsa_and_router(Context& ctx) {
     Tensor idx_w = Tensor::allocate(ctx, {T, 4}, aila::DType::f32);
     Tensor idx_kc = Tensor::allocate(ctx, {max_seq, 128}, aila::DType::bf16);
     Tensor idx_tk = Tensor::allocate(ctx, {T, 4}, aila::DType::s32);
+    Tensor idx_sc = Tensor::allocate(ctx, {T, max_seq}, aila::DType::f32);
     std::vector<bf16> iq(T * 512, bf16(0.2f)), ik(T * 128, bf16(0.1f));
     std::vector<float> iw(T * 4, 1.0f);
     ctx.memcpy_h2d(idx_q.data(), iq.data(), iq.size() * 2);
     ctx.memcpy_h2d(idx_k.data(), ik.data(), ik.size() * 2);
     ctx.memcpy_h2d(idx_w.data(), iw.data(), iw.size() * 4);
-    ops::dsa_indexer_cache_and_topk(ctx, idx_q, idx_k, idx_w, idx_kc, idx_tk, 0, T, 4, 128, max_seq, 4);
+    ops::dsa_indexer_cache_and_topk(ctx, idx_q, idx_k, idx_w, idx_kc, idx_tk, idx_sc, 0, T, 4, 128, max_seq, 4);
     ops::dsa_nope_mqa_attention(ctx, tq, tk, tv, kc, vc, op, 0, T, nh, nkv, hd, max_seq, &idx_tk, 4);
     ctx.synchronize();
     std::printf("[PASS] dsa_sparse_indexer_and_mqa\n");
@@ -1374,6 +1375,473 @@ void test_prefill_cold_hetero_split(Context& ctx) {
     check_close("prefill_cold_hetero_vs_gpu", hh, hg, 2e-3f, 2e-3f);
 }
 
+void test_mxfp4_cpu_grouped_vs_single(Context& /*ctx*/) {
+    const int L = 128, Eh = 192;
+    const float clamp_scale = 16.0f;
+    const std::vector<int> row_counts = {1, 2, 3, 4, 5, 8, 13};
+    const int num_exp = static_cast<int>(row_counts.size());
+
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<float> wdist(-0.3f, 0.3f);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+
+    std::vector<std::vector<uint32_t>> p1(num_exp), p2(num_exp);
+    std::vector<std::vector<uint8_t>> s1(num_exp), s2(num_exp);
+    std::vector<std::vector<uint8_t>> w2_col_w(num_exp), w2_col_s(num_exp);
+    std::vector<ops::cpu::Mxfp4CpuGroupedExpert> grp(num_exp);
+    std::vector<int> row_tokens;
+    std::vector<ops::cpu::Mxfp4CpuTask> single_tasks;
+
+    int total_rows = 0;
+    for (int e = 0; e < num_exp; ++e) {
+        std::vector<float> wf1(static_cast<size_t>(Eh) * L), wf2(static_cast<size_t>(L) * Eh);
+        for (auto& v : wf1) v = wdist(rng);
+        for (auto& v : wf2) v = wdist(rng);
+        aurex::quantize_mxfp4_host(wf1.data(), Eh, L, p1[e], s1[e]);
+        aurex::quantize_mxfp4_host(wf2.data(), L, Eh, p2[e], s2[e]);
+        w2_col_w[e].resize(p2[e].size() * 4);
+        w2_col_s[e].resize(s2[e].size());
+        ops::cpu::transpose_mxfp4_w2_row_to_col(
+            reinterpret_cast<const uint8_t*>(p2[e].data()), s2[e].data(),
+            w2_col_w[e].data(), w2_col_s[e].data(), L, Eh);
+
+        grp[e].slot.w1_weight = p1[e].data();
+        grp[e].slot.w1_scales = s1[e].data();
+        grp[e].slot.w2_weight = reinterpret_cast<const uint32_t*>(w2_col_w[e].data());
+        grp[e].slot.w2_scales = w2_col_s[e].data();
+        grp[e].slot.w2_col_major = true;
+        grp[e].row_start = total_rows;
+        grp[e].row_count = row_counts[e];
+        for (int r = 0; r < row_counts[e]; ++r) {
+            const int tok = (e * 7 + r * 3) % 17;
+            row_tokens.push_back(tok);
+            ops::cpu::Mxfp4CpuTask tk{};
+            tk.slot = grp[e].slot;
+            tk.token = tok;
+            single_tasks.push_back(tk);
+        }
+        total_rows += row_counts[e];
+    }
+
+    const int tokens = 17;
+    std::vector<bf16> x(static_cast<size_t>(tokens) * L);
+    for (auto& v : x) v = bf16(xdist(rng));
+
+    ops::cpu::CpuTilePool pool(4, 3);
+    for (bool exact_f32 : {false, true}) {
+        std::vector<float> o_grp(static_cast<size_t>(total_rows) * L, 0.0f);
+        std::vector<float> o_sng(static_cast<size_t>(total_rows) * L, 0.0f);
+        ops::cpu::mxfp4_cpu_grouped_expert_batch_forward(
+            grp.data(), num_exp, row_tokens.data(), total_rows,
+            x.data(), tokens, o_grp.data(), L, Eh, clamp_scale, &pool, exact_f32);
+        ops::cpu::mxfp4_cpu_expert_batch_forward(
+            single_tasks.data(), total_rows,
+            x.data(), tokens, o_sng.data(), L, Eh, clamp_scale, &pool, exact_f32);
+        check_close(exact_f32 ? "mxfp4_cpu_grouped_vs_single_f32" : "mxfp4_cpu_grouped_vs_single_q8",
+                    o_grp, o_sng, 1e-4f, 1e-4f);
+    }
+}
+
+void test_prefill_linear_bf16_vec_vs_ref(Context& ctx) {
+    const int T = 19, in_dim = 768, out_dim = 64;
+    std::mt19937 rng(1001);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::vector<bf16> x(static_cast<size_t>(T) * in_dim), w(static_cast<size_t>(out_dim) * in_dim);
+    for (auto& v : x) v = bf16(dist(rng));
+    for (auto& v : w) v = bf16(dist(rng));
+    Tensor tx = Tensor::allocate(ctx, {T, in_dim}, aila::DType::bf16);
+    Tensor tw = Tensor::allocate(ctx, {out_dim, in_dim}, aila::DType::bf16);
+    Tensor y_vec_f = Tensor::allocate(ctx, {T, out_dim}, aila::DType::f32);
+    Tensor y_ref_f = Tensor::allocate(ctx, {T, out_dim}, aila::DType::f32);
+    Tensor y_vec_b = Tensor::allocate(ctx, {T, out_dim}, aila::DType::bf16);
+    Tensor y_ref_b = Tensor::allocate(ctx, {T, out_dim}, aila::DType::bf16);
+    ctx.memcpy_h2d(tx.data(), x.data(), x.size() * 2);
+    ctx.memcpy_h2d(tw.data(), w.data(), w.size() * 2);
+
+    ops::linear_bf16_w_out(ctx, tx, tw, y_vec_f, T, in_dim, out_dim);
+    ops::linear_bf16_w_out(ctx, tx, tw, y_vec_b, T, in_dim, out_dim);
+    for (int t = 0; t < T; ++t) {
+        Tensor xt = Tensor::view(ctx, tx.data_as<bf16>() + t * in_dim, {1, in_dim}, aila::DType::bf16);
+        Tensor yft = Tensor::view(ctx, y_ref_f.data_as<float>() + t * out_dim, {1, out_dim}, aila::DType::f32);
+        Tensor ybt = Tensor::view(ctx, y_ref_b.data_as<bf16>() + t * out_dim, {1, out_dim}, aila::DType::bf16);
+        ops::linear_bf16_w_out(ctx, xt, tw, yft, 1, in_dim, out_dim);
+        ops::linear_bf16_w_out(ctx, xt, tw, ybt, 1, in_dim, out_dim);
+    }
+    ctx.synchronize();
+    std::vector<float> hvf(T * out_dim), hrf(T * out_dim), hrb_f(T * out_dim);
+    std::vector<bf16> hvb(T * out_dim), hrb(T * out_dim);
+    ctx.memcpy_d2h(hvf.data(), y_vec_f.data(), hvf.size() * 4);
+    ctx.memcpy_d2h(hrf.data(), y_ref_f.data(), hrf.size() * 4);
+    ctx.memcpy_d2h(hvb.data(), y_vec_b.data(), hvb.size() * 2);
+    ctx.memcpy_d2h(hrb.data(), y_ref_b.data(), hrb.size() * 2);
+    for (size_t i = 0; i < hrb.size(); ++i) hrb_f[i] = static_cast<float>(hrb[i]);
+    check_close("prefill_linear_bf16_vec_f32", hvf, hrf, 1e-4f, 1e-4f);
+    check_close_bf16("prefill_linear_bf16_vec_bf16", hvb, hrb_f, 1e-2f, 1e-2f);
+}
+
+void test_prefill_gdp_scan_gn_vs_ref(Context& ctx) {
+    const int T = 64, H = 4, nh = 2, kd = 128, vd = 64, K = 4;
+    const int qd = H * kd, k_dim = H * nh * kd, v_dim = H * nh * vd, od = H * vd;
+    const int qkvg_dim = qd + k_dim + v_dim + od;
+    const float eps = 1e-5f;
+    std::mt19937 rng(1002);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    auto rand_bf16 = [&](size_t n) {
+        std::vector<bf16> v(n);
+        for (auto& x : v) x = bf16(dist(rng));
+        return v;
+    };
+    auto up_bf16 = [&](const std::vector<bf16>& h, std::vector<int64_t> sh) {
+        Tensor t = Tensor::allocate(ctx, sh, aila::DType::bf16);
+        ctx.memcpy_h2d(t.data(), h.data(), h.size() * 2);
+        return t;
+    };
+
+    const auto qkvg_h = rand_bf16(static_cast<size_t>(T) * qkvg_dim);
+    std::vector<float> db_h(static_cast<size_t>(T) * (H + H * nh));
+    for (auto& v : db_h) v = dist(rng);
+    Tensor t_qkvg = up_bf16(qkvg_h, {T, qkvg_dim});
+    Tensor t_qw = up_bf16(rand_bf16(qd * K), {qd, K});
+    Tensor t_kw = up_bf16(rand_bf16(k_dim * K), {k_dim, K});
+    Tensor t_vw = up_bf16(rand_bf16(v_dim * K), {v_dim, K});
+    Tensor t_db = Tensor::allocate(ctx, {T, H + H * nh}, aila::DType::f32);
+    ctx.memcpy_h2d(t_db.data(), db_h.data(), db_h.size() * 4);
+    Tensor t_alog = up_bf16(rand_bf16(H), {H});
+    Tensor t_dtb = up_bf16(rand_bf16(H), {H});
+    Tensor t_onw = up_bf16(rand_bf16(od), {od});
+
+    // Reference: split + separate conv1d + scan + gated norm
+    Tensor q_r = Tensor::allocate(ctx, {T, qd}, aila::DType::bf16);
+    Tensor k_r = Tensor::allocate(ctx, {T, k_dim}, aila::DType::bf16);
+    Tensor v_r = Tensor::allocate(ctx, {T, v_dim}, aila::DType::bf16);
+    Tensor g_r = Tensor::allocate(ctx, {T, od}, aila::DType::bf16);
+    Tensor dec_r = Tensor::allocate(ctx, {T, H}, aila::DType::f32);
+    Tensor bet_r = Tensor::allocate(ctx, {T, H * nh}, aila::DType::f32);
+    ops::split_4way_bf16(ctx, t_qkvg, q_r, qd, k_r, k_dim, v_r, v_dim, g_r, od, T);
+    ops::split_2way_f32(ctx, t_db, dec_r, H, bet_r, H * nh, T);
+
+    Tensor sq_r = Tensor::allocate(ctx, {K - 1, qd}, aila::DType::bf16);
+    Tensor sk_r = Tensor::allocate(ctx, {K - 1, k_dim}, aila::DType::bf16);
+    Tensor sv_r = Tensor::allocate(ctx, {K - 1, v_dim}, aila::DType::bf16);
+    Tensor sq_f = Tensor::allocate(ctx, {K - 1, qd}, aila::DType::bf16);
+    Tensor sk_f = Tensor::allocate(ctx, {K - 1, k_dim}, aila::DType::bf16);
+    Tensor sv_f = Tensor::allocate(ctx, {K - 1, v_dim}, aila::DType::bf16);
+    Tensor ssm_r = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    Tensor ssm_f = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    for (Tensor* z : {&sq_r, &sk_r, &sv_r, &sq_f, &sk_f, &sv_f, &ssm_r, &ssm_f}) {
+        ctx.queue().memset(z->data(), 0, z->size_bytes());
+    }
+    Tensor qc_r = Tensor::allocate(ctx, {T, qd}, aila::DType::bf16), qc_f = Tensor::allocate(ctx, {T, qd}, aila::DType::bf16);
+    Tensor kc_r = Tensor::allocate(ctx, {T, k_dim}, aila::DType::bf16), kc_f = Tensor::allocate(ctx, {T, k_dim}, aila::DType::bf16);
+    Tensor vc_r = Tensor::allocate(ctx, {T, v_dim}, aila::DType::bf16), vc_f = Tensor::allocate(ctx, {T, v_dim}, aila::DType::bf16);
+    Tensor go_r = Tensor::allocate(ctx, {T, od}, aila::DType::bf16);
+    Tensor gon_r = Tensor::allocate(ctx, {T, od}, aila::DType::bf16);
+    Tensor gon_f = Tensor::allocate(ctx, {T, od}, aila::DType::bf16);
+
+    ops::gdp_conv1d_silu(ctx, q_r, t_qw, sq_r, qc_r, T, qd, K);
+    ops::gdp_conv1d_silu(ctx, k_r, t_kw, sk_r, kc_r, T, k_dim, K);
+    ops::gdp_conv1d_silu(ctx, v_r, t_vw, sv_r, vc_r, T, v_dim, K);
+    ops::gdp_householder_scan(ctx, qc_r, kc_r, vc_r, dec_r, bet_r, t_alog, t_dtb, ssm_r, go_r,
+                              T, H, nh, kd, vd, false, 0.0f);
+    ops::rms_norm_gated_group_bf16(ctx, go_r, g_r, t_onw, gon_r, T, H, vd, eps);
+
+    // Fused prefill 3-in-1 conv + SLM scan_gated_norm
+    ops::gdp_qkv_conv1d_silu_prefill(ctx, t_qkvg, t_qw, t_kw, t_vw, sq_f, sk_f, sv_f,
+                                     qc_f, kc_f, vc_f, T, qd, k_dim, v_dim, od, K);
+    ops::gdp_householder_scan_gated_norm(ctx, qc_f, kc_f, vc_f, t_db, t_alog, t_dtb,
+                                         t_qkvg, qkvg_dim, qd + k_dim + v_dim, t_onw,
+                                         ssm_f, gon_f, T, H, nh, kd, vd, false, 0.0f, eps);
+    ctx.synchronize();
+
+    std::vector<bf16> hr(T * od), hf(T * od);
+    std::vector<float> hrf(T * od), sr(H * vd * kd), sf(H * vd * kd);
+    ctx.memcpy_d2h(hr.data(), gon_r.data(), hr.size() * 2);
+    ctx.memcpy_d2h(hf.data(), gon_f.data(), hf.size() * 2);
+    ctx.memcpy_d2h(sr.data(), ssm_r.data(), sr.size() * 4);
+    ctx.memcpy_d2h(sf.data(), ssm_f.data(), sf.size() * 4);
+    for (size_t i = 0; i < hr.size(); ++i) hrf[i] = static_cast<float>(hr[i]);
+    check_close_bf16("prefill_gdp_scan_gn_out", hf, hrf, 2e-2f, 2e-2f);
+    check_close("prefill_gdp_scan_gn_ssm", sf, sr, 2e-4f, 2e-4f);
+}
+
+void test_gpu_dsa_indexer_topk_exact(Context& ctx) {
+    const int n_heads = 4, hd = 64, max_seq = 8192, index_topk = 2048;
+    const std::vector<int> seq_lens = {2048, 2049, 4096, 8192};
+    std::mt19937 rng(1003);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    std::vector<bf16> kc_h(static_cast<size_t>(max_seq) * hd);
+    for (auto& v : kc_h) v = bf16(dist(rng));
+    // Force exact ties across distinct positions (and equal quantized values).
+    for (int p : {7, 313, 1024, 2047, 2048, 3500, 6000}) {
+        for (int d = 0; d < hd; ++d) kc_h[static_cast<size_t>(p) * hd + d] = bf16(0.25f);
+    }
+    Tensor t_kc = Tensor::allocate(ctx, {max_seq, hd}, aila::DType::bf16);
+    ctx.memcpy_h2d(t_kc.data(), kc_h.data(), kc_h.size() * 2);
+    Tensor t_sc = Tensor::allocate(ctx, {4, max_seq}, aila::DType::f32);
+
+    for (int seq_len : seq_lens) {
+        const int T = 3;
+        const int kv_pos = seq_len - T;
+        std::vector<bf16> q_h(static_cast<size_t>(T) * n_heads * hd);
+        std::vector<bf16> k_new_h(static_cast<size_t>(T) * hd);
+        std::vector<float> w_h(static_cast<size_t>(T) * n_heads);
+        for (auto& v : q_h) v = bf16(dist(rng));
+        for (int t = 0; t < T; ++t) {
+            std::copy(kc_h.begin() + static_cast<size_t>(kv_pos + t) * hd,
+                      kc_h.begin() + static_cast<size_t>(kv_pos + t + 1) * hd,
+                      k_new_h.begin() + static_cast<size_t>(t) * hd);
+        }
+        for (auto& v : w_h) v = 0.5f + dist(rng);
+
+        Tensor t_q = Tensor::allocate(ctx, {T, n_heads * hd}, aila::DType::bf16);
+        Tensor t_kn = Tensor::allocate(ctx, {T, hd}, aila::DType::bf16);
+        Tensor t_w = Tensor::allocate(ctx, {T, n_heads}, aila::DType::f32);
+        Tensor t_tk = Tensor::allocate(ctx, {T, index_topk}, aila::DType::s32);
+        ctx.memcpy_h2d(t_q.data(), q_h.data(), q_h.size() * 2);
+        ctx.memcpy_h2d(t_kn.data(), k_new_h.data(), k_new_h.size() * 2);
+        ctx.memcpy_h2d(t_w.data(), w_h.data(), w_h.size() * 4);
+
+        ops::dsa_indexer_cache_and_topk(ctx, t_q, t_kn, t_w, t_kc, t_tk, t_sc,
+                                        kv_pos, T, n_heads, hd, max_seq, index_topk);
+        ctx.synchronize();
+
+        if (kv_pos + T <= index_topk) {
+            std::printf("[PASS] gpu_dsa_indexer_topk_exact_s%d (dense skip)\n", seq_len);
+            continue;
+        }
+
+        std::vector<int32_t> got_tk(static_cast<size_t>(T) * index_topk);
+        ctx.memcpy_d2h(got_tk.data(), t_tk.data(), got_tk.size() * 4);
+
+        bool all_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const int cur_len = kv_pos + t + 1;
+            std::vector<float> scores(cur_len, 0.0f);
+            for (int s = 0; s < cur_len; ++s) {
+                float sum = 0.0f;
+                for (int h = 0; h < n_heads; ++h) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; ++d) {
+                        dot += static_cast<float>(q_h[(static_cast<size_t>(t) * n_heads + h) * hd + d]) *
+                               static_cast<float>(kc_h[static_cast<size_t>(s) * hd + d]);
+                    }
+                    if (dot > 0.0f) sum += dot * w_h[static_cast<size_t>(t) * n_heads + h];
+                }
+                scores[s] = sum;
+            }
+            if (cur_len <= index_topk) {
+                for (int k = 0; k < index_topk; ++k) {
+                    const int exp_id = (k < cur_len) ? k : -1;
+                    if (got_tk[static_cast<size_t>(t) * index_topk + k] != exp_id) all_ok = false;
+                }
+                continue;
+            }
+            std::vector<int32_t> order(cur_len);
+            for (int s = 0; s < cur_len; ++s) order[s] = s;
+            std::partial_sort(order.begin(), order.begin() + index_topk, order.end(),
+                              [&](int32_t a, int32_t b) {
+                                  if (scores[a] != scores[b]) return scores[a] > scores[b];
+                                  return a < b;
+                              });
+            std::vector<int32_t> ref_set(order.begin(), order.begin() + index_topk);
+            std::vector<int32_t> got_set(got_tk.begin() + static_cast<size_t>(t) * index_topk,
+                                         got_tk.begin() + static_cast<size_t>(t + 1) * index_topk);
+            std::sort(ref_set.begin(), ref_set.end());
+            std::sort(got_set.begin(), got_set.end());
+            if (got_set != ref_set) {
+                // Allow boundary tie tolerance only for floating-point rounding across dot-product sums.
+                const float kth = scores[order[index_topk - 1]];
+                size_t bad = 0;
+                for (int32_t g : got_set) {
+                    if (g < 0 || g >= cur_len || scores[g] < kth - 1e-4f) ++bad;
+                }
+                if (bad > 0 || std::unique(got_set.begin(), got_set.end()) != got_set.end()) {
+                    all_ok = false;
+                    std::printf("[FAIL] gpu_dsa_topk_s%d_t%d bad=%zu kth=%.6f\n", seq_len, t, bad, kth);
+                }
+            }
+        }
+        if (!all_ok) {
+            std::printf("[FAIL] gpu_dsa_indexer_topk_exact_s%d\n", seq_len);
+            ++g_failures;
+        } else {
+            std::printf("[PASS] gpu_dsa_indexer_topk_exact_s%d\n", seq_len);
+        }
+    }
+}
+
+void test_prefill_dsa_mqa_slm_vs_ref(Context& ctx) {
+    const int nh = 16, nkv = 1, hd = 256, max_seq = 64, T = 32, index_topk = 16;
+    std::mt19937 rng(1004);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::vector<bf16> q(T * nh * hd), k(T * nkv * hd), v(T * nkv * hd);
+    for (auto& x : q) x = bf16(dist(rng));
+    for (auto& x : k) x = bf16(dist(rng));
+    for (auto& x : v) x = bf16(dist(rng));
+
+    Tensor tq = Tensor::allocate(ctx, {T, nh * hd}, aila::DType::bf16);
+    Tensor tk = Tensor::allocate(ctx, {T, nkv * hd}, aila::DType::bf16);
+    Tensor tv = Tensor::allocate(ctx, {T, nkv * hd}, aila::DType::bf16);
+    Tensor kc_p = Tensor::allocate(ctx, {nkv, max_seq, hd}, aila::DType::bf16);
+    Tensor vc_p = Tensor::allocate(ctx, {nkv, max_seq, hd}, aila::DType::bf16);
+    Tensor kc_d = Tensor::allocate(ctx, {nkv, max_seq, hd}, aila::DType::bf16);
+    Tensor vc_d = Tensor::allocate(ctx, {nkv, max_seq, hd}, aila::DType::bf16);
+    Tensor op_dense = Tensor::allocate(ctx, {T, nh * hd}, aila::DType::bf16);
+    Tensor od_dense = Tensor::allocate(ctx, {T, nh * hd}, aila::DType::bf16);
+    ctx.memcpy_h2d(tq.data(), q.data(), q.size() * 2);
+    ctx.memcpy_h2d(tk.data(), k.data(), k.size() * 2);
+    ctx.memcpy_h2d(tv.data(), v.data(), v.size() * 2);
+
+    // Dense prefill vs step-by-step decode
+    ops::dsa_nope_mqa_attention(ctx, tq, tk, tv, kc_p, vc_p, op_dense, 0, T, nh, nkv, hd, max_seq, nullptr, 2048);
+    for (int t = 0; t < T; ++t) {
+        Tensor qt = Tensor::view(ctx, tq.data_as<bf16>() + t * nh * hd, {1, nh * hd}, aila::DType::bf16);
+        Tensor kt = Tensor::view(ctx, tk.data_as<bf16>() + t * nkv * hd, {1, nkv * hd}, aila::DType::bf16);
+        Tensor vt = Tensor::view(ctx, tv.data_as<bf16>() + t * nkv * hd, {1, nkv * hd}, aila::DType::bf16);
+        Tensor ot = Tensor::view(ctx, od_dense.data_as<bf16>() + t * nh * hd, {1, nh * hd}, aila::DType::bf16);
+        ops::dsa_nope_mqa_attention(ctx, qt, kt, vt, kc_d, vc_d, ot, t, 1, nh, nkv, hd, max_seq, nullptr, 2048);
+    }
+
+    // Sparse prefill vs step-by-step sparse decode.
+    // Match dsa_indexer_cache_and_topk contract: for cur_len <= index_topk write [0..cur_len-1, -1..].
+    std::vector<int32_t> topk_h(static_cast<size_t>(T) * index_topk, -1);
+    for (int t = 0; t < T; ++t) {
+        const int lim = t + 1;
+        for (int j = 0; j < index_topk; ++j) {
+            if (lim <= index_topk) {
+                topk_h[static_cast<size_t>(t) * index_topk + j] = (j < lim) ? j : -1;
+            } else {
+                topk_h[static_cast<size_t>(t) * index_topk + j] = (j * 2) % lim;
+            }
+        }
+    }
+    Tensor t_tk = Tensor::allocate(ctx, {T, index_topk}, aila::DType::s32);
+    Tensor op_sp = Tensor::allocate(ctx, {T, nh * hd}, aila::DType::bf16);
+    Tensor od_sp = Tensor::allocate(ctx, {T, nh * hd}, aila::DType::bf16);
+    ctx.memcpy_h2d(t_tk.data(), topk_h.data(), topk_h.size() * 4);
+    ops::dsa_nope_mqa_attention(ctx, tq, tk, tv, kc_p, vc_p, op_sp, 0, T, nh, nkv, hd, max_seq, &t_tk, index_topk);
+    for (int t = 0; t < T; ++t) {
+        Tensor qt = Tensor::view(ctx, tq.data_as<bf16>() + t * nh * hd, {1, nh * hd}, aila::DType::bf16);
+        Tensor kt = Tensor::view(ctx, tk.data_as<bf16>() + t * nkv * hd, {1, nkv * hd}, aila::DType::bf16);
+        Tensor vt = Tensor::view(ctx, tv.data_as<bf16>() + t * nkv * hd, {1, nkv * hd}, aila::DType::bf16);
+        Tensor ot = Tensor::view(ctx, od_sp.data_as<bf16>() + t * nh * hd, {1, nh * hd}, aila::DType::bf16);
+        Tensor tkt = Tensor::view(ctx, t_tk.data_as<int32_t>() + t * index_topk, {1, index_topk}, aila::DType::s32);
+        ops::dsa_nope_mqa_attention(ctx, qt, kt, vt, kc_d, vc_d, ot, t, 1, nh, nkv, hd, max_seq, &tkt, index_topk);
+    }
+    ctx.synchronize();
+
+    std::vector<bf16> hpd(T * nh * hd), hdd(T * nh * hd), hps(T * nh * hd), hds(T * nh * hd);
+    std::vector<float> r_d(T * nh * hd), r_s(T * nh * hd);
+    ctx.memcpy_d2h(hpd.data(), op_dense.data(), hpd.size() * 2);
+    ctx.memcpy_d2h(hdd.data(), od_dense.data(), hdd.size() * 2);
+    ctx.memcpy_d2h(hps.data(), op_sp.data(), hps.size() * 2);
+    ctx.memcpy_d2h(hds.data(), od_sp.data(), hds.size() * 2);
+    for (size_t i = 0; i < r_d.size(); ++i) {
+        r_d[i] = static_cast<float>(hdd[i]);
+        r_s[i] = static_cast<float>(hds[i]);
+    }
+    check_close_bf16("prefill_dsa_mqa_slm_dense", hpd, r_d, 2e-2f, 2e-2f);
+    check_close_bf16("prefill_dsa_mqa_slm_sparse", hps, r_s, 2e-2f, 2e-2f);
+}
+
+void test_l0_dsa_sparse_pipeline_ctrl(Context& ctx) {
+    auto& actx = ctx.aurex();
+    const int nh = 16, nkv = 1, hd = 256, idx_nh = 4, idx_hd = 128;
+    const int max_seq = 2560, index_topk = 2048, pos = 2299;
+    std::mt19937 rng(1005);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    auto make_bf16 = [&](size_t n) {
+        std::vector<bf16> v(n);
+        for (auto& x : v) x = bf16(dist(rng));
+        return v;
+    };
+    auto up_bf16 = [&](const std::vector<bf16>& h, std::vector<int64_t> sh) {
+        Tensor t = Tensor::allocate(ctx, sh, aila::DType::bf16);
+        ctx.memcpy_h2d(t.data(), h.data(), h.size() * 2);
+        return t;
+    };
+
+    const auto kc0 = make_bf16(static_cast<size_t>(nkv) * max_seq * hd);
+    const auto vc0 = make_bf16(static_cast<size_t>(nkv) * max_seq * hd);
+    const auto ikc0 = make_bf16(static_cast<size_t>(max_seq) * idx_hd);
+    Tensor kc_e = up_bf16(kc0, {nkv, max_seq, hd}), kc_l = up_bf16(kc0, {nkv, max_seq, hd});
+    Tensor vc_e = up_bf16(vc0, {nkv, max_seq, hd}), vc_l = up_bf16(vc0, {nkv, max_seq, hd});
+    Tensor ikc_e = up_bf16(ikc0, {max_seq, idx_hd}), ikc_l = up_bf16(ikc0, {max_seq, idx_hd});
+    Tensor t_q = up_bf16(make_bf16(nh * hd), {1, nh * hd});
+    Tensor t_kn = up_bf16(make_bf16(nkv * hd), {1, nkv * hd});
+    Tensor t_vn = up_bf16(make_bf16(nkv * hd), {1, nkv * hd});
+    Tensor t_iq = up_bf16(make_bf16(idx_nh * idx_hd), {1, idx_nh * idx_hd});
+    Tensor t_ikn = up_bf16(make_bf16(idx_hd), {1, idx_hd});
+    std::vector<float> iw_h(idx_nh);
+    for (auto& v : iw_h) v = 0.5f + dist(rng);
+    Tensor t_iw = Tensor::allocate(ctx, {1, idx_nh}, aila::DType::f32);
+    ctx.memcpy_h2d(t_iw.data(), iw_h.data(), iw_h.size() * 4);
+
+    Tensor sc_e = Tensor::allocate(ctx, {1, max_seq}, aila::DType::f32);
+    Tensor sc_l = Tensor::allocate(ctx, {1, max_seq}, aila::DType::f32);
+    Tensor tk_e = Tensor::allocate(ctx, {1, index_topk}, aila::DType::s32);
+    Tensor tk_l = Tensor::allocate(ctx, {1, index_topk}, aila::DType::s32);
+    Tensor o_e = Tensor::allocate(ctx, {1, nh * hd}, aila::DType::bf16);
+    Tensor o_l = Tensor::allocate(ctx, {1, nh * hd}, aila::DType::bf16);
+
+    ops::dsa_indexer_cache_and_topk(ctx, t_iq, t_ikn, t_iw, ikc_e, tk_e, sc_e,
+                                    pos, 1, idx_nh, idx_hd, max_seq, index_topk);
+    ops::dsa_nope_mqa_attention(ctx, t_q, t_kn, t_vn, kc_e, vc_e, o_e,
+                                pos, 1, nh, nkv, hd, max_seq, &tk_e, index_topk);
+    ctx.synchronize();
+
+    int32_t* d_pos = static_cast<int32_t*>(ctx.alloc_device(sizeof(int32_t)));
+    ctx.memcpy_h2d(d_pos, &pos, sizeof(int32_t));
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+    cl_desc.commandQueueGroupOrdinal = actx.compute_ordinal();
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cl_desc, &cl) != ZE_RESULT_SUCCESS) {
+        std::printf("[FAIL] l0_dsa_sparse_pipeline: zeCommandListCreate failed\n");
+        ctx.free_device(d_pos);
+        ++g_failures;
+        return;
+    }
+    auto bar = [&]() { zeCommandListAppendBarrier(cl, nullptr, 0, nullptr); };
+    ops::append_ml5_dsa_idx_k_write_ctrl_l0(actx, cl, t_ikn.data_as<bf16>(), ikc_l.data_as<bf16>(), d_pos, idx_hd);
+    bar();
+    ops::append_ml5_dsa_idx_score_ctrl_l0(actx, cl, t_iq.data_as<bf16>(), ikc_l.data_as<bf16>(),
+                                          t_iw.data_as<float>(), sc_l.data_as<float>(), d_pos, idx_nh, idx_hd);
+    bar();
+    ops::append_ml5_dsa_idx_topk_ctrl_l0(actx, cl, sc_l.data_as<float>(), tk_l.data_as<int32_t>(), d_pos, index_topk);
+    bar();
+    ops::append_ml5_dsa_kv_write_ctrl_l0(actx, cl, t_kn.data_as<bf16>(), t_vn.data_as<bf16>(),
+                                         kc_l.data_as<bf16>(), vc_l.data_as<bf16>(), d_pos, nkv, hd, max_seq);
+    bar();
+    ops::append_ml5_dsa_sparse_attn_ctrl_l0(actx, cl, t_q.data_as<bf16>(), kc_l.data_as<bf16>(), vc_l.data_as<bf16>(),
+                                            tk_l.data_as<int32_t>(), o_l.data_as<bf16>(), d_pos,
+                                            nh, nkv, hd, max_seq, index_topk);
+    bar();
+    zeCommandListClose(cl);
+    actx.execute_command_list(cl, true);
+    zeCommandListDestroy(cl);
+    ctx.free_device(d_pos);
+
+    std::vector<int32_t> htk_e(index_topk), htk_l(index_topk);
+    ctx.memcpy_d2h(htk_e.data(), tk_e.data(), index_topk * 4);
+    ctx.memcpy_d2h(htk_l.data(), tk_l.data(), index_topk * 4);
+    std::sort(htk_e.begin(), htk_e.end());
+    std::sort(htk_l.begin(), htk_l.end());
+    if (htk_e != htk_l) {
+        std::printf("[FAIL] l0_dsa_sparse_pipeline_topk_ids mismatch\n");
+        ++g_failures;
+    } else {
+        std::printf("[PASS] l0_dsa_sparse_pipeline_topk_ids exact match\n");
+    }
+
+    std::vector<bf16> ho_e(nh * hd), ho_l(nh * hd);
+    std::vector<float> ref_o(nh * hd);
+    ctx.memcpy_d2h(ho_e.data(), o_e.data(), ho_e.size() * 2);
+    ctx.memcpy_d2h(ho_l.data(), o_l.data(), ho_l.size() * 2);
+    for (size_t i = 0; i < ref_o.size(); ++i) ref_o[i] = static_cast<float>(ho_e[i]);
+    check_close_bf16("l0_dsa_sparse_pipeline_attn", ho_l, ref_o, 2e-2f, 2e-2f);
+}
+
 } // namespace
 
 int main() {
@@ -1391,6 +1859,12 @@ int main() {
         test_mlx8_f16_vs_f32(*ctx);
         test_ml5_l0_ops_vs_eager(*ctx);
         test_prefill_cold_hetero_split(*ctx);
+        test_mxfp4_cpu_grouped_vs_single(*ctx);
+        test_prefill_linear_bf16_vec_vs_ref(*ctx);
+        test_prefill_gdp_scan_gn_vs_ref(*ctx);
+        test_gpu_dsa_indexer_topk_exact(*ctx);
+        test_prefill_dsa_mqa_slm_vs_ref(*ctx);
+        test_l0_dsa_sparse_pipeline_ctrl(*ctx);
         test_real_metadata_and_tokenizer();
         if (g_failures > 0) {
             std::printf("[FAILED] %d failures\n", g_failures);
