@@ -1,0 +1,15 @@
+{
+    "files.exclude": {
+        "**/build": true,
+        "**/node_modules": true,
+        "**/.git": true,
+        "**/llama.cpp": true,
+        "**/oneDNN": true
+    },
+    "search.exclude": {
+        "**/build": true,
+        "**/*.log": true,
+        "**/llama.cpp": true,
+        "**/oneDNN": true
+    }
+}
