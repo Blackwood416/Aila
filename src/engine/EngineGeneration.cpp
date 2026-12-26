@@ -623,25 +623,16 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             gen_config.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
             total_vision_tokens == 0 && total_audio_tokens == 0) {
             std::string stable_err;
-            aila::chat::ChatFormatTextResult stable_rendered;
-            if (chat_formatter_.render_text(make_chat_format_input(chat_request), false, stable_rendered, &stable_err)) {
-                std::vector<int> stable_ids = tokenizer_.encode(stable_rendered.text);
-                if (!stable_ids.empty() && stable_ids.size() < full_ids.size() &&
-                    std::equal(stable_ids.begin(), stable_ids.end(), full_ids.begin())) {
-                    recurrent_prefill_anchor = static_cast<int>(stable_ids.size());
-                    std::vector<int> assistant_header;
-                    assistant_header.push_back(tokenizer_.im_start_id());
-                    auto assistant_header_text = tokenizer_.encode("assistant\n");
-                    assistant_header.insert(assistant_header.end(),
-                                            assistant_header_text.begin(),
-                                            assistant_header_text.end());
-                    if (stable_ids.size() + assistant_header.size() < full_ids.size() &&
-                        std::equal(assistant_header.begin(), assistant_header.end(),
-                                   full_ids.begin() + static_cast<std::ptrdiff_t>(stable_ids.size()))) {
-                        recurrent_prefill_anchor += static_cast<int>(assistant_header.size());
-                    }
-                }
-            } else {
+            const auto anchor_result = aila::chat::resolve_recurrent_prefill_anchor(
+                chat_formatter_,
+                make_chat_format_input(chat_request),
+                rendered,
+                full_ids,
+                tokenizer_.im_start_id(),
+                [&](const std::string& text) { return tokenizer_.encode(text); },
+                &stable_err);
+            recurrent_prefill_anchor = static_cast<int>(anchor_result.anchor);
+            if (!stable_err.empty()) {
                 AILA_LOG_WARN("[GenerateMessages] Stable-prefix render failed; skipping recurrent prefill anchor: %s",
                               stable_err.c_str());
             }

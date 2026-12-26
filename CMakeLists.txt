@@ -404,6 +404,7 @@ set(CHAT_TEST_SOURCES
     tests/chat/ChatStreamJsonTests.cpp
     tests/chat/ChatTemplateEngineTests.cpp
     tests/chat/ChatFormatterTests.cpp
+    tests/chat/ChatCacheAndAnchorTests.cpp
     tests/chat/ThinkingBudgetControllerTests.cpp
     tests/chat/StructuredStreamParserTests.cpp
     tests/chat/ToolPolicyTests.cpp
@@ -762,7 +763,7 @@ target_include_directories(AilaChatTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/chat
 )
-target_link_libraries(AilaChatTests PRIVATE simdjson)
+target_link_libraries(AilaChatTests PRIVATE simdjson Threads::Threads)
 enable_testing()
 add_test(NAME AilaChatTests COMMAND AilaChatTests)
 set_tests_properties(AilaChatTests PROPERTIES LABELS "cpu;chat" TIMEOUT 60)
