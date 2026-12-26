@@ -24,8 +24,10 @@ bool MlxAffineLinear::init(Context& /*ctx*/, const MlxAffineWeightRef& weight,
     }
     if (weight.scales->dtype() != weight.biases->dtype() ||
         (weight.scales->dtype() != aila::DType::bf16 &&
-         weight.scales->dtype() != aila::DType::f32)) {
-        set_error(error_message, "MlxAffineLinear::init: scales/biases must share BF16 or F32");
+         weight.scales->dtype() != aila::DType::f32 &&
+         !(weight.scales->dtype() == aila::DType::f16 && weight.bits == 8))) {
+        set_error(error_message,
+                  "MlxAffineLinear::init: scales/biases must share BF16, F32, or (8-bit) F16");
         return false;
     }
     owned_packed_weight_ = Tensor{};

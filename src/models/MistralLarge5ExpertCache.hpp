@@ -43,11 +43,13 @@ struct MistralLarge5CacheConfig {
     float clamp_scale = 16.0f;
     int num_gpu_slots = -1;            // -1 => auto from DXGI VRAM
     int staging_slots = 16;            // per ping-pong bank
-    int vram_reserve_mb = 1500;
+    int vram_reserve_mb = 1400;
+    size_t session_and_scratch_est_bytes = 0; // 0 => fallback 384 MiB
     bool use_large_pages = true;       // Windows 2MB large pages for Host Arena
     bool enable_cpu_overlap = true;    // AVX2 CPU cold-expert overlap via CpuTilePool
-    int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount()*2/3, 1, 12)
+    int cpu_threads = -1;              // -1 => clamp(PhysicalCoreCount() - 2, 1, 16)
     bool cpu_exact_f32 = false;        // false => Q8-AVX2, true => FP32-AVX2
+    int prefill_cpu_max_rows = 3;      // cold-expert buckets <= this route to CPU during prefill (0=off)
     bool enable_adaptive_swap = true;  // online hysteresis cache replacement
     int adaptive_swap_freq = 8;        // token interval
     int adaptive_max_swaps = 4;        // total swaps per interval
@@ -140,6 +142,16 @@ public:
                       float* rank_acc_f32,
                       int tokens);
 
+    // Direct synchronous cold-expert execution on the caller thread using cpu_pool_
+    // (zero mutex/cv wakeup latency for monolithic L0 decode).
+    uint64_t RunCpuColdExpertsDirect(int moe_idx,
+                                     const bf16* latent_host,
+                                     const int32_t* miss_eids,
+                                     const int32_t* miss_ranks,
+                                     int miss_count,
+                                     int top_k,
+                                     float* out_rank_host);
+
     // -------------------------------------------------------------------------
     // Adaptive hotset tracking & intra-layer replacement
     // -------------------------------------------------------------------------
@@ -151,6 +163,11 @@ public:
     void BeginSwapsAsync(int max_per_layer, int max_total, const sycl::event* compute_dep = nullptr);
     void CompletePendingSwaps();
     void AdaptiveSwapIfDue(int current_seq_len, const sycl::event* compute_dep = nullptr);
+    void SyncSlotTableToDevice(Context& ctx);
+    void RecordDirectRouteStats(uint64_t queries, uint64_t hits) noexcept {
+        stats_.route_queries += queries;
+        stats_.cache_hits += hits;
+    }
 
     void Release() noexcept;
 
@@ -162,6 +179,12 @@ public:
     size_t StagingVramBytes() const noexcept { return staging_vram_bytes_; }
     size_t HostArenaBytes() const noexcept { return host_arena_bytes_; }
     int32_t GetSlot(int moe_idx, int expert_id) const noexcept;
+    const int32_t* SlotTableDevicePtr() const noexcept { return slot_table_dev_; }
+    const int32_t* SlotTableHostPtr() const noexcept { return slot_table_.data(); }
+    size_t SlotTableBytes() const noexcept { return slot_table_.size() * sizeof(int32_t); }
+    uint64_t SlotTableGen() const noexcept { return slot_table_gen_; }
+    const aurex::MoeMxfp4SlotDesc* ResidentDescsDevicePtr() const noexcept { return resident_descs_dev_; }
+    bf16* DispatchHDevicePtr() const noexcept { return disp_h_dev_; }
     const Mxfp4SlotGeometry& Geometry() const noexcept { return geom_; }
     const MistralLarge5CacheStats& Stats() const noexcept { return stats_; }
     void ResetStats() noexcept { stats_ = {}; }
@@ -200,6 +223,8 @@ private:
 
     // Flat table [num_moe_layers * num_experts_per_layer]: >= 0 GPU slot, -1 host arena
     std::vector<int32_t> slot_table_;
+    int32_t* slot_table_dev_ = nullptr;
+    uint64_t slot_table_gen_ = 1;
     std::vector<ResidentEntry> slot_to_expert_;
     std::vector<int> layer_slot_begin_;
     std::vector<int> layer_slot_end_;
@@ -265,12 +290,19 @@ private:
     std::vector<int> miss_flat_h_;
     std::vector<ops::cpu::Mxfp4CpuTask> miss_tasks_h_;
     std::vector<float> cpu_tmp_out_h_;
+    std::vector<ops::cpu::Mxfp4CpuTask> direct_tasks_h_;
+    std::vector<float> direct_tmp_out_h_;
     uint64_t cpu_rank_mask_ = 0;
 
     // Reusable sync/fallback host vectors
     std::vector<int32_t> sync_ids_h_;
     std::vector<int> sync_hit_slots_, sync_hit_ranks_, sync_hit_toks_;
     std::vector<int> sync_miss_eids_, sync_miss_ranks_, sync_miss_toks_;
+    std::vector<bf16> prefill_lat_h_;
+    std::vector<ops::cpu::Mxfp4CpuTask> prefill_cpu_tasks_;
+    std::vector<int32_t> prefill_cpu_toks_;
+    std::vector<int32_t> prefill_cpu_ranks_;
+    std::vector<float> prefill_cpu_out_h_;
 
     // Reusable execution scratch
     int disp_cap_ = 0;

@@ -218,6 +218,22 @@ void bf16_add_out(Context& ctx,
                   Tensor& out_bf16,
                   int64_t numel);
 
+// Split contiguous [tokens, d0 + d1 + d2 + d3] BF16 -> 4 contiguous row-major outputs.
+void split_4way_bf16(Context& ctx,
+                     const Tensor& src_bf16,
+                     Tensor& out0, int d0,
+                     Tensor& out1, int d1,
+                     Tensor& out2, int d2,
+                     Tensor& out3, int d3,
+                     int tokens);
+
+// Split contiguous [tokens, d0 + d1] F32 -> 2 contiguous row-major outputs.
+void split_2way_f32(Context& ctx,
+                    const Tensor& src_f32,
+                    Tensor& out0, int d0,
+                    Tensor& out1, int d1,
+                    int tokens);
+
 // Linear projection with BF16 input & BF16 weight [out_dim, in_dim] -> BF16 or F32 output.
 // Used for small non-quantized projections (w_decay, w_beta, idx_weights_proj, router gate_weight).
 void linear_bf16_w_out(Context& ctx,

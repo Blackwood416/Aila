@@ -1002,6 +1002,66 @@ void bf16_add_out(Context& ctx,
         });
 }
 
+void split_4way_bf16(Context& ctx,
+                     const Tensor& src_bf16,
+                     Tensor& out0, int d0,
+                     Tensor& out1, int d1,
+                     Tensor& out2, int d2,
+                     Tensor& out3, int d3,
+                     int tokens) {
+    if (tokens <= 0) return;
+    const int total_d = d0 + d1 + d2 + d3;
+    const auto* src = src_bf16.data_as<bf16>();
+    auto* p0 = out0.data_as<bf16>();
+    auto* p1 = out1.data_as<bf16>();
+    auto* p2 = out2.data_as<bf16>();
+    auto* p3 = out3.data_as<bf16>();
+    const int b0 = d0;
+    const int b1 = d0 + d1;
+    const int b2 = d0 + d1 + d2;
+    const size_t total = static_cast<size_t>(tokens) * static_cast<size_t>(total_d);
+    constexpr size_t wg = 256;
+    const size_t global = ((total + wg - 1) / wg) * wg;
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(wg)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = static_cast<size_t>(it.get_global_linear_id());
+            if (idx >= total) return;
+            const int t = static_cast<int>(idx / static_cast<size_t>(total_d));
+            const int c = static_cast<int>(idx - static_cast<size_t>(t) * static_cast<size_t>(total_d));
+            const bf16 v = src[idx];
+            if (c < b0) p0[static_cast<size_t>(t) * d0 + c] = v;
+            else if (c < b1) p1[static_cast<size_t>(t) * d1 + (c - b0)] = v;
+            else if (c < b2) p2[static_cast<size_t>(t) * d2 + (c - b1)] = v;
+            else p3[static_cast<size_t>(t) * d3 + (c - b2)] = v;
+        });
+}
+
+void split_2way_f32(Context& ctx,
+                    const Tensor& src_f32,
+                    Tensor& out0, int d0,
+                    Tensor& out1, int d1,
+                    int tokens) {
+    if (tokens <= 0) return;
+    const int total_d = d0 + d1;
+    const auto* src = src_f32.data_as<float>();
+    auto* p0 = out0.data_as<float>();
+    auto* p1 = out1.data_as<float>();
+    const size_t total = static_cast<size_t>(tokens) * static_cast<size_t>(total_d);
+    constexpr size_t wg = 256;
+    const size_t global = ((total + wg - 1) / wg) * wg;
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(wg)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = static_cast<size_t>(it.get_global_linear_id());
+            if (idx >= total) return;
+            const int t = static_cast<int>(idx / static_cast<size_t>(total_d));
+            const int c = static_cast<int>(idx - static_cast<size_t>(t) * static_cast<size_t>(total_d));
+            if (c < d0) p0[static_cast<size_t>(t) * d0 + c] = src[idx];
+            else p1[static_cast<size_t>(t) * d1 + (c - d0)] = src[idx];
+        });
+}
+
 void linear_bf16_w_out(Context& ctx,
                        const Tensor& x_bf16,
                        const Tensor& w_bf16,

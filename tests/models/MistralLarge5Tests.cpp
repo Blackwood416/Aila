@@ -2,9 +2,12 @@
 #include "core/Tensor.hpp"
 #include "models/MistralLarge5ExpertCache.hpp"
 #include "ops/MistralLarge5CpuExpertOps.hpp"
+#include "ops/MistralLarge5L0Ops.hpp"
 #include "ops/MistralLarge5Ops.hpp"
+#include "ops/MlxAffineLinear.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
+#include <aurex/ops_mlx_quant.hpp>
 #include <aurex/ops_mxfp4.hpp>
 
 #include <algorithm>
@@ -334,6 +337,8 @@ void test_expert_cache_synthetic(Context& ctx) {
     cfg.top_k = 2;
     cfg.clamp_scale = 16.0f;
     cfg.staging_slots = 2;
+    cfg.enable_cpu_overlap = false;
+    cfg.prefill_cpu_max_rows = 0;
 
     aila::MistralLarge5ExpertCache cache;
     std::string err;
@@ -797,6 +802,375 @@ void test_hetero_async_vs_sync_parity(Context& ctx) {
     }
 }
 
+void test_mlx8_f16_vs_f32(Context& ctx) {
+    const int N = 128, K = 256, gs = 64;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> w_f(static_cast<size_t>(N) * K);
+    for (auto& v : w_f) v = dist(rng);
+
+    std::vector<uint32_t> w_pack;
+    std::vector<float> s_f32, b_f32;
+    aurex::quantize_mlx_affine_host(w_f.data(), N, K, 8, gs, w_pack, s_f32, b_f32);
+
+    std::vector<sycl::half> s_f16(s_f32.size()), b_f16(b_f32.size());
+    std::vector<float> s_ref(s_f32.size()), b_ref(b_f32.size());
+    for (size_t i = 0; i < s_f32.size(); ++i) {
+        s_f16[i] = sycl::half(s_f32[i]);
+        b_f16[i] = sycl::half(b_f32[i]);
+        s_ref[i] = static_cast<float>(s_f16[i]);
+        b_ref[i] = static_cast<float>(b_f16[i]);
+    }
+
+    const int k_words = K / 4;
+    const int g_cols = K / gs;
+    Tensor tw = Tensor::allocate(ctx, {N, k_words}, aila::DType::u32);
+    Tensor ts16 = Tensor::allocate(ctx, {N, g_cols}, aila::DType::f16);
+    Tensor tb16 = Tensor::allocate(ctx, {N, g_cols}, aila::DType::f16);
+    Tensor ts32 = Tensor::allocate(ctx, {N, g_cols}, aila::DType::f32);
+    Tensor tb32 = Tensor::allocate(ctx, {N, g_cols}, aila::DType::f32);
+    ctx.memcpy_h2d(tw.data(), w_pack.data(), w_pack.size() * 4);
+    ctx.memcpy_h2d(ts16.data(), s_f16.data(), s_f16.size() * 2);
+    ctx.memcpy_h2d(tb16.data(), b_f16.data(), b_f16.size() * 2);
+    ctx.memcpy_h2d(ts32.data(), s_ref.data(), s_ref.size() * 4);
+    ctx.memcpy_h2d(tb32.data(), b_ref.data(), b_ref.size() * 4);
+
+    MlxAffineWeightRef r16{"test_f16", &tw, &ts16, &tb16, 8, gs, N, K};
+    MlxAffineWeightRef r32{"test_f32", &tw, &ts32, &tb32, 8, gs, N, K};
+    MlxAffineLinear lin16, lin32;
+    std::string err;
+    if (!lin16.init(ctx, r16, &err) || !lin32.init(ctx, r32, &err)) {
+        std::printf("[FAIL] mlx8_f16_init: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+
+    for (int T : {1, 4, 32}) {
+        std::vector<bf16> x(static_cast<size_t>(T) * K);
+        for (auto& v : x) v = bf16(dist(rng));
+        Tensor tx = Tensor::allocate(ctx, {T, K}, aila::DType::bf16);
+        Tensor ty16 = Tensor::allocate(ctx, {T, N}, aila::DType::bf16);
+        Tensor ty32 = Tensor::allocate(ctx, {T, N}, aila::DType::bf16);
+        ctx.memcpy_h2d(tx.data(), x.data(), x.size() * 2);
+        lin16.forward(ctx, tx, ty16, T);
+        lin32.forward(ctx, tx, ty32, T);
+        ctx.synchronize();
+        std::vector<bf16> h16(static_cast<size_t>(T) * N), h32(static_cast<size_t>(T) * N);
+        ctx.memcpy_d2h(h16.data(), ty16.data(), h16.size() * 2);
+        ctx.memcpy_d2h(h32.data(), ty32.data(), h32.size() * 2);
+        std::vector<float> ref(h32.size());
+        for (size_t i = 0; i < h32.size(); ++i) ref[i] = static_cast<float>(h32[i]);
+        char label[64];
+        std::snprintf(label, sizeof(label), "mlx8_f16_vs_f32_T%d", T);
+        check_close_bf16(label, h16, ref, 1e-3f, 1e-3f);
+    }
+}
+
+void test_ml5_l0_ops_vs_eager(Context& ctx) {
+    auto& actx = ctx.aurex();
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+    cl_desc.commandQueueGroupOrdinal = actx.compute_ordinal();
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cl_desc, &cl) != ZE_RESULT_SUCCESS) {
+        std::printf("[FAIL] ml5_l0_ops: zeCommandListCreate failed\n");
+        ++g_failures;
+        return;
+    }
+
+    auto make_rand_bf16 = [](size_t n, uint32_t seed, float amp = 0.5f) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> d(-amp, amp);
+        std::vector<bf16> v(n);
+        for (auto& x : v) x = bf16(d(rng));
+        return v;
+    };
+    auto up_bf16 = [&](const std::vector<bf16>& h, std::vector<int64_t> sh) {
+        Tensor t = Tensor::allocate(ctx, sh, aila::DType::bf16);
+        ctx.memcpy_h2d(t.data(), h.data(), h.size() * 2);
+        return t;
+    };
+    auto up_f32 = [&](const std::vector<float>& h, std::vector<int64_t> sh) {
+        Tensor t = Tensor::allocate(ctx, sh, aila::DType::f32);
+        ctx.memcpy_h2d(t.data(), h.data(), h.size() * 4);
+        return t;
+    };
+    auto compare_t_bf16 = [&](const char* name, Tensor& got, Tensor& ref, float tol = 2e-2f) {
+        const size_t n = static_cast<size_t>(ref.numel());
+        std::vector<bf16> hg(n), hr(n);
+        ctx.memcpy_d2h(hg.data(), got.data(), n * 2);
+        ctx.memcpy_d2h(hr.data(), ref.data(), n * 2);
+        std::vector<float> rf(n);
+        for (size_t i = 0; i < n; ++i) rf[i] = static_cast<float>(hr[i]);
+        check_close_bf16(name, hg, rf, tol, tol);
+    };
+    auto compare_t_f32 = [&](const char* name, Tensor& got, Tensor& ref, float tol = 1e-4f) {
+        const size_t n = static_cast<size_t>(ref.numel());
+        std::vector<float> hg(n), hr(n);
+        ctx.memcpy_d2h(hg.data(), got.data(), n * 4);
+        ctx.memcpy_d2h(hr.data(), ref.data(), n * 4);
+        check_close(name, hg, hr, tol, tol);
+    };
+    auto bar = [&]() { zeCommandListAppendBarrier(cl, nullptr, 0, nullptr); };
+
+    // 1. Wide residual init / read_rms_norm / write / add_wide_write / clamped_relu2
+    const int S = 3, D = 128;
+    const float eps = 1e-5f, mf = 0.1f, clamp_scale = 16.0f;
+    Tensor t_emb = up_bf16(make_rand_bf16(D, 11), {1, D});
+    Tensor t_rl = up_bf16(make_rand_bf16(S, 12), {S});
+    Tensor t_wl = up_bf16(make_rand_bf16(S, 13), {S});
+    Tensor t_ret = up_bf16(make_rand_bf16(S, 14), {S});
+    Tensor t_nw = up_bf16(make_rand_bf16(D, 15, 0.3f), {D});
+    Tensor t_a = up_bf16(make_rand_bf16(D, 16), {1, D});
+    Tensor t_b = up_bf16(make_rand_bf16(D, 17), {1, D});
+    Tensor st_e = Tensor::allocate(ctx, {1, S, D}, aila::DType::bf16);
+    Tensor st_l = Tensor::allocate(ctx, {1, S, D}, aila::DType::bf16);
+    Tensor rn_e = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor rn_l = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor ab_e = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor cr_e = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+    Tensor cr_l = Tensor::allocate(ctx, {1, D}, aila::DType::bf16);
+
+    ops::wide_residual_init(ctx, t_emb, st_e, 1, S, D);
+    ops::wide_read_rms_norm(ctx, st_e, t_rl, t_nw, rn_e, 1, S, D, eps);
+    ops::wide_write_inplace(ctx, st_e, t_a, t_wl, t_ret, 1, S, D, mf);
+    ops::bf16_add_out(ctx, t_a, t_b, ab_e, D);
+    ops::wide_write_inplace(ctx, st_e, ab_e, t_wl, t_ret, 1, S, D, mf);
+    ops::clamped_relu2_bf16(ctx, t_a, cr_e, D, clamp_scale);
+
+    // 2. GDP 3-in-1 qkv conv1d + scan + rms_norm_gated
+    const int H = 4, nh = 2, kd = 64, vd = 32, K = 4;
+    const int qd = H * kd, k_dim = H * nh * kd, v_dim = H * nh * vd, od = H * vd;
+    const auto qkvg_h = make_rand_bf16(qd + k_dim + v_dim + od, 21);
+    Tensor t_qkvg = up_bf16(qkvg_h, {1, qd + k_dim + v_dim + od});
+    Tensor t_qw = up_bf16(make_rand_bf16(qd * K, 22), {qd, K});
+    Tensor t_kw = up_bf16(make_rand_bf16(k_dim * K, 23), {k_dim, K});
+    Tensor t_vw = up_bf16(make_rand_bf16(v_dim * K, 24), {v_dim, K});
+    const auto sq0 = make_rand_bf16((K - 1) * qd, 25);
+    const auto sk0 = make_rand_bf16((K - 1) * k_dim, 26);
+    const auto sv0 = make_rand_bf16((K - 1) * v_dim, 27);
+    Tensor sq_e = up_bf16(sq0, {K - 1, qd}), sq_l = up_bf16(sq0, {K - 1, qd});
+    Tensor sk_e = up_bf16(sk0, {K - 1, k_dim}), sk_l = up_bf16(sk0, {K - 1, k_dim});
+    Tensor sv_e = up_bf16(sv0, {K - 1, v_dim}), sv_l = up_bf16(sv0, {K - 1, v_dim});
+    Tensor qc_e = Tensor::allocate(ctx, {1, qd}, aila::DType::bf16), qc_l = Tensor::allocate(ctx, {1, qd}, aila::DType::bf16);
+    Tensor kc_e = Tensor::allocate(ctx, {1, k_dim}, aila::DType::bf16), kc_l = Tensor::allocate(ctx, {1, k_dim}, aila::DType::bf16);
+    Tensor vc_e = Tensor::allocate(ctx, {1, v_dim}, aila::DType::bf16), vc_l = Tensor::allocate(ctx, {1, v_dim}, aila::DType::bf16);
+    std::vector<float> db_h(H + H * nh);
+    for (size_t i = 0; i < db_h.size(); ++i) db_h[i] = -0.3f + 0.07f * static_cast<float>(i);
+    Tensor t_db = up_f32(db_h, {1, H + H * nh});
+    Tensor t_alog = up_bf16(make_rand_bf16(H, 28, 0.2f), {H});
+    Tensor t_dtb = up_bf16(make_rand_bf16(H, 29, 0.2f), {H});
+    Tensor t_onw = up_bf16(make_rand_bf16(od, 30, 0.3f), {od});
+    Tensor ssm_e = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    Tensor ssm_l = Tensor::allocate(ctx, {H, vd, kd}, aila::DType::f32);
+    ctx.queue().memset(ssm_e.data(), 0, ssm_e.size_bytes());
+    ctx.queue().memset(ssm_l.data(), 0, ssm_l.size_bytes());
+    Tensor go_e = Tensor::allocate(ctx, {1, od}, aila::DType::bf16), go_l = Tensor::allocate(ctx, {1, od}, aila::DType::bf16);
+    Tensor gon_e = Tensor::allocate(ctx, {1, od}, aila::DType::bf16), gon_l = Tensor::allocate(ctx, {1, od}, aila::DType::bf16);
+
+    Tensor qv = Tensor::view(ctx, t_qkvg.data_as<bf16>(), {1, qd}, aila::DType::bf16);
+    Tensor kv = Tensor::view(ctx, t_qkvg.data_as<bf16>() + qd, {1, k_dim}, aila::DType::bf16);
+    Tensor vv = Tensor::view(ctx, t_qkvg.data_as<bf16>() + qd + k_dim, {1, v_dim}, aila::DType::bf16);
+    Tensor gv = Tensor::view(ctx, t_qkvg.data_as<bf16>() + qd + k_dim + v_dim, {1, od}, aila::DType::bf16);
+    Tensor decv = Tensor::view(ctx, t_db.data_as<float>(), {1, H}, aila::DType::f32);
+    Tensor betv = Tensor::view(ctx, t_db.data_as<float>() + H, {1, H * nh}, aila::DType::f32);
+    ops::gdp_conv1d_silu(ctx, qv, t_qw, sq_e, qc_e, 1, qd, K);
+    ops::gdp_conv1d_silu(ctx, kv, t_kw, sk_e, kc_e, 1, k_dim, K);
+    ops::gdp_conv1d_silu(ctx, vv, t_vw, sv_e, vc_e, 1, v_dim, K);
+    ops::gdp_householder_scan(ctx, qc_e, kc_e, vc_e, decv, betv, t_alog, t_dtb, ssm_e, go_e,
+                              1, H, nh, kd, vd, false, 0.0f);
+    ops::rms_norm_gated_group_bf16(ctx, go_e, gv, t_onw, gon_e, 1, H, vd, eps);
+
+    // 3. Linear BF16 + Router TopK
+    const int E = 64, TK = 6;
+    Tensor t_lw = up_bf16(make_rand_bf16(E * D, 31, 0.2f), {E, D});
+    Tensor t_rb = up_f32(std::vector<float>(E, 0.05f), {E});
+    Tensor rl_e = Tensor::allocate(ctx, {1, E}, aila::DType::f32), rl_l = Tensor::allocate(ctx, {1, E}, aila::DType::f32);
+    Tensor tid_e = Tensor::allocate(ctx, {1, TK}, aila::DType::s32), tid_l = Tensor::allocate(ctx, {1, TK}, aila::DType::s32);
+    Tensor tw_e = Tensor::allocate(ctx, {1, TK}, aila::DType::f32), tw_l = Tensor::allocate(ctx, {1, TK}, aila::DType::f32);
+    ops::linear_bf16_w_out(ctx, t_a, t_lw, rl_e, 1, D, E);
+    ops::moe_router_sigmoid_topk_f32(ctx, rl_e, t_rb, tid_e, tw_e, 1, E, TK, 2.5f, true);
+
+    // 4. DSA ctrl KV write + split-K8 attn (pos = 9)
+    const int d_nh = 8, d_nkv = 1, d_hd = 64, max_seq = 16, pos = 9;
+    Tensor t_dq = up_bf16(make_rand_bf16(d_nh * d_hd, 41), {1, d_nh * d_hd});
+    Tensor t_dk = up_bf16(make_rand_bf16(d_nkv * d_hd, 42), {1, d_nkv * d_hd});
+    Tensor t_dv = up_bf16(make_rand_bf16(d_nkv * d_hd, 43), {1, d_nkv * d_hd});
+    const auto kc0 = make_rand_bf16(d_nkv * max_seq * d_hd, 44);
+    const auto vc0 = make_rand_bf16(d_nkv * max_seq * d_hd, 45);
+    Tensor dkc_e = up_bf16(kc0, {d_nkv, max_seq, d_hd}), dkc_l = up_bf16(kc0, {d_nkv, max_seq, d_hd});
+    Tensor dvc_e = up_bf16(vc0, {d_nkv, max_seq, d_hd}), dvc_l = up_bf16(vc0, {d_nkv, max_seq, d_hd});
+    Tensor do_e = Tensor::allocate(ctx, {1, d_nh * d_hd}, aila::DType::bf16);
+    Tensor do_l = Tensor::allocate(ctx, {1, d_nh * d_hd}, aila::DType::bf16);
+    int32_t* d_pos = static_cast<int32_t*>(ctx.alloc_device(sizeof(int32_t)));
+    ctx.memcpy_h2d(d_pos, &pos, sizeof(int32_t));
+    ops::dsa_nope_mqa_attention(ctx, t_dq, t_dk, t_dv, dkc_e, dvc_e, do_e, pos, 1, d_nh, d_nkv, d_hd, max_seq, nullptr, 2048);
+
+    // 5. Indirect hetero weighted sum + RMSNorm
+    const int L = 64;
+    std::mt19937 rng5(55);
+    std::uniform_real_distribution<float> dist5(-1.0f, 1.0f);
+    std::vector<float> gpu_acc(TK * L);
+    for (auto& v : gpu_acc) v = dist5(rng5);
+    float* h_cpu_out = static_cast<float*>(sycl::malloc_host(static_cast<size_t>(TK) * L * sizeof(float), actx.sycl_queue()));
+    uint64_t* h_cpu_mask = static_cast<uint64_t*>(sycl::malloc_host(sizeof(uint64_t), actx.sycl_queue()));
+    *h_cpu_mask = (1ULL << 1) | (1ULL << 4);
+    std::vector<float> merged_acc = gpu_acc;
+    for (int r = 0; r < TK; ++r) {
+        for (int l = 0; l < L; ++l) {
+            const float cv = dist5(rng5);
+            h_cpu_out[r * L + l] = cv;
+            if (((*h_cpu_mask) >> r) & 1ULL) merged_acc[r * L + l] = cv;
+        }
+    }
+    Tensor t_acc_g = up_f32(gpu_acc, {1, TK, L});
+    Tensor t_acc_m = up_f32(merged_acc, {1, TK, L});
+    Tensor t_rnw = up_bf16(make_rand_bf16(L, 56, 0.3f), {L});
+    Tensor ms_e = Tensor::allocate(ctx, {1, L}, aila::DType::bf16);
+    Tensor ms_l = Tensor::allocate(ctx, {1, L}, aila::DType::bf16);
+    ops::moe_weighted_sum_rmsnorm_bf16(ctx, t_acc_m, tw_e, t_rnw, ms_e, 1, TK, L, eps);
+    ctx.synchronize();
+
+    // Record and execute all L0 kernels in one command list.
+    ops::append_ml5_wide_residual_init_l0(actx, cl, t_emb.data_as<bf16>(), st_l.data_as<bf16>(), S, D);
+    bar();
+    ops::append_ml5_wide_read_rms_norm_l0(actx, cl, st_l.data_as<bf16>(), t_rl.data_as<bf16>(), t_nw.data_as<bf16>(), rn_l.data_as<bf16>(), S, D, eps);
+    bar();
+    ops::append_ml5_wide_write_inplace_l0(actx, cl, st_l.data_as<bf16>(), t_a.data_as<bf16>(), t_wl.data_as<bf16>(), t_ret.data_as<bf16>(), S, D, mf);
+    bar();
+    ops::append_ml5_add_wide_write_inplace_l0(actx, cl, st_l.data_as<bf16>(), t_a.data_as<bf16>(), t_b.data_as<bf16>(), t_wl.data_as<bf16>(), t_ret.data_as<bf16>(), S, D, mf);
+    bar();
+    ops::append_ml5_clamped_relu2_bf16_l0(actx, cl, t_a.data_as<bf16>(), cr_l.data_as<bf16>(), D, clamp_scale);
+    bar();
+    ops::append_ml5_gdp_qkv_conv1d_silu_l0(
+        actx, cl, t_qkvg.data_as<bf16>(), t_qw.data_as<bf16>(), t_kw.data_as<bf16>(), t_vw.data_as<bf16>(),
+        sq_l.data_as<bf16>(), sk_l.data_as<bf16>(), sv_l.data_as<bf16>(),
+        qc_l.data_as<bf16>(), kc_l.data_as<bf16>(), vc_l.data_as<bf16>(), qd, k_dim, v_dim, K);
+    bar();
+    ops::append_ml5_gdp_householder_scan_l0(
+        actx, cl, qc_l.data_as<bf16>(), kc_l.data_as<bf16>(), vc_l.data_as<bf16>(),
+        t_db.data_as<float>(), t_db.data_as<float>() + H, t_alog.data_as<bf16>(), t_dtb.data_as<bf16>(),
+        ssm_l.data_as<float>(), go_l.data_as<bf16>(), H, nh, kd, vd, false, 0.0f);
+    bar();
+    ops::append_ml5_rms_norm_gated_group_bf16_l0(
+        actx, cl, go_l.data_as<bf16>(), t_qkvg.data_as<bf16>() + qd + k_dim + v_dim, t_onw.data_as<bf16>(),
+        gon_l.data_as<bf16>(), H, vd, eps);
+    bar();
+    ops::append_ml5_linear_bf16_w_out_l0(actx, cl, t_a.data_as<bf16>(), t_lw.data_as<bf16>(), rl_l.data(), D, E, true);
+    bar();
+    ops::append_ml5_moe_router_sigmoid_topk_f32_l0(
+        actx, cl, rl_l.data_as<float>(), t_rb.data_as<float>(), tid_l.data_as<int32_t>(), tw_l.data_as<float>(),
+        E, TK, 2.5f, true);
+    bar();
+    ops::append_ml5_dsa_kv_write_and_attn_ctrl_l0(
+        actx, cl, t_dq.data_as<bf16>(), t_dk.data_as<bf16>(), t_dv.data_as<bf16>(),
+        dkc_l.data_as<bf16>(), dvc_l.data_as<bf16>(), do_l.data_as<bf16>(),
+        d_pos, d_nh, d_nkv, d_hd, max_seq);
+    bar();
+    ops::append_ml5_moe_weighted_sum_rmsnorm_hetero_indirect_bf16_l0(
+        actx, cl, t_acc_g.data_as<float>(), h_cpu_out, h_cpu_mask,
+        tw_l.data_as<float>(), t_rnw.data_as<bf16>(), ms_l.data_as<bf16>(), TK, L, eps);
+    bar();
+    zeCommandListClose(cl);
+    actx.execute_command_list(cl, true);
+    zeCommandListDestroy(cl);
+
+    compare_t_bf16("l0_wide_read_rms_norm", rn_l, rn_e, 1e-2f);
+    compare_t_bf16("l0_add_wide_write", st_l, st_e, 1e-2f);
+    compare_t_bf16("l0_clamped_relu2", cr_l, cr_e, 1e-2f);
+    compare_t_bf16("l0_gdp_qkv_conv_q", qc_l, qc_e, 1e-2f);
+    compare_t_bf16("l0_gdp_qkv_conv_k", kc_l, kc_e, 1e-2f);
+    compare_t_bf16("l0_gdp_qkv_conv_v", vc_l, vc_e, 1e-2f);
+    compare_t_bf16("l0_gdp_scan_o", go_l, go_e, 1e-2f);
+    compare_t_f32("l0_gdp_scan_ssm", ssm_l, ssm_e, 1e-4f);
+    compare_t_bf16("l0_rms_norm_gated", gon_l, gon_e, 1e-2f);
+    compare_t_f32("l0_linear_bf16_f32", rl_l, rl_e, 1e-4f);
+    compare_t_f32("l0_router_weights", tw_l, tw_e, 1e-4f);
+    compare_t_bf16("l0_dsa_kv_write_attn_ctrl", do_l, do_e, 2e-2f);
+    compare_t_bf16("l0_moe_sum_norm_hetero_ind", ms_l, ms_e, 1e-2f);
+
+    std::vector<int32_t> id_e(TK), id_l(TK);
+    ctx.memcpy_d2h(id_e.data(), tid_e.data(), TK * 4);
+    ctx.memcpy_d2h(id_l.data(), tid_l.data(), TK * 4);
+    if (id_e != id_l) {
+        std::printf("[FAIL] l0_router_ids mismatch\n");
+        ++g_failures;
+    } else {
+        std::printf("[PASS] l0_router_ids exact match\n");
+    }
+
+    ctx.free_device(d_pos);
+    sycl::free(h_cpu_out, actx.sycl_queue());
+    sycl::free(h_cpu_mask, actx.sycl_queue());
+}
+
+void test_prefill_cold_hetero_split(Context& ctx) {
+    aila::MistralLarge5CacheConfig cfg_gpu{};
+    cfg_gpu.num_moe_layers = 1;
+    cfg_gpu.num_experts_per_layer = 8;
+    cfg_gpu.latent_size = 64;
+    cfg_gpu.intermediate_size = 64;
+    cfg_gpu.top_k = 2;
+    cfg_gpu.clamp_scale = 16.0f;
+    cfg_gpu.staging_slots = 2;
+    cfg_gpu.use_large_pages = false;
+    cfg_gpu.enable_adaptive_swap = false;
+    cfg_gpu.enable_cpu_overlap = false;
+    cfg_gpu.prefill_cpu_max_rows = 0;
+
+    aila::MistralLarge5CacheConfig cfg_het = cfg_gpu;
+    cfg_het.enable_cpu_overlap = true;
+    cfg_het.cpu_threads = 2;
+    cfg_het.cpu_exact_f32 = true;
+    cfg_het.prefill_cpu_max_rows = 2;
+
+    aila::MistralLarge5ExpertCache c_gpu, c_het;
+    std::string err;
+    if (!c_gpu.AllocateSynthetic(ctx, cfg_gpu, 2, &err) ||
+        !c_het.AllocateSynthetic(ctx, cfg_het, 2, &err)) {
+        std::printf("[FAIL] prefill_hetero_alloc: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+
+    std::mt19937 rng(707);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    for (int e = 0; e < 8; ++e) {
+        std::vector<float> w1(64 * 64), w2(64 * 64);
+        for (auto& v : w1) v = dist(rng);
+        for (auto& v : w2) v = dist(rng);
+        std::vector<uint32_t> p1, p2;
+        std::vector<uint8_t> s1, s2;
+        aurex::quantize_mxfp4_host(w1.data(), 64, 64, p1, s1);
+        aurex::quantize_mxfp4_host(w2.data(), 64, 64, p2, s2);
+        c_gpu.WriteSyntheticExpert(0, e, p1.data(), s1.data(), p2.data(), s2.data());
+        c_het.WriteSyntheticExpert(0, e, p1.data(), s1.data(), p2.data(), s2.data());
+    }
+
+    const int T = 10;
+    std::vector<bf16> lat(T * 64);
+    for (auto& v : lat) v = bf16(dist(rng) * 2.0f);
+    // Mix GPU hits (0,1), small cold buckets (2:1, 3:2, 4:2, 6:1), and large cold bucket (5:4).
+    std::vector<int32_t> ids = {
+        0, 5,  1, 5,  2, 5,  3, 5,  3, 4,
+        4, 6,  0, 1,  7, 7,  7, 0,  1, 0
+    };
+    Tensor t_lat = Tensor::allocate(ctx, {T, 64}, aila::DType::bf16);
+    Tensor t_ids = Tensor::allocate(ctx, {T, 2}, aila::DType::s32);
+    Tensor o_gpu = Tensor::allocate(ctx, {T, 2, 64}, aila::DType::f32);
+    Tensor o_het = Tensor::allocate(ctx, {T, 2, 64}, aila::DType::f32);
+    ctx.memcpy_h2d(t_lat.data(), lat.data(), lat.size() * 2);
+    ctx.memcpy_h2d(t_ids.data(), ids.data(), ids.size() * 4);
+
+    c_gpu.ForwardLayer(ctx, 0, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), o_gpu.data_as<float>(), T);
+    c_het.ForwardLayer(ctx, 0, t_lat.data_as<bf16>(), t_ids.data_as<int32_t>(), o_het.data_as<float>(), T);
+    ctx.synchronize();
+
+    std::vector<float> hg(T * 2 * 64), hh(T * 2 * 64);
+    ctx.memcpy_d2h(hg.data(), o_gpu.data(), hg.size() * 4);
+    ctx.memcpy_d2h(hh.data(), o_het.data(), hh.size() * 4);
+    check_close("prefill_cold_hetero_vs_gpu", hh, hg, 2e-3f, 2e-3f);
+}
+
 } // namespace
 
 int main() {
@@ -811,6 +1185,9 @@ int main() {
         test_expert_cache_synthetic(*ctx);
         test_adaptive_swap_roundtrip(*ctx);
         test_hetero_async_vs_sync_parity(*ctx);
+        test_mlx8_f16_vs_f32(*ctx);
+        test_ml5_l0_ops_vs_eager(*ctx);
+        test_prefill_cold_hetero_split(*ctx);
         test_real_metadata_and_tokenizer();
         if (g_failures > 0) {
             std::printf("[FAILED] %d failures\n", g_failures);

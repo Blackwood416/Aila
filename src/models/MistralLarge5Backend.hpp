@@ -7,6 +7,10 @@
 #include "../ops/MlxAffineLinear.hpp"
 #include "engine/Types.hpp"
 
+#include <aurex/context.hpp>
+#include <aurex/memory.hpp>
+#include <level_zero/ze_api.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -52,6 +56,8 @@ public:
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         std::vector<LayerState> layers_;
+        uint64_t session_id_ = 0;
+        uint64_t buffer_gen_ = 1;
         int max_seq_len_ = 0;
         int current_len_ = 0;
         std::size_t cache_bytes_ = 0;
@@ -115,17 +121,17 @@ private:
         Tensor input_ln_w;
 
         // Shared attention projections
-        OwnedMlx wq, wk, wv, wo;
+        OwnedMlx wo;
 
-        // GDP linear attention extras
-        OwnedMlx wo_gate;
-        Tensor w_decay_w;
-        Tensor w_beta_w;
+        // GDP linear attention (fused qkvg = [wq; wk; wv; wo_gate], fused w_decay_beta_w = [w_decay; w_beta])
+        OwnedMlx qkvg;
+        Tensor w_decay_beta_w;
         Tensor q_conv_w, k_conv_w, v_conv_w;
         Tensor a_log, dt_bias, o_norm_w;
 
-        // DSA sparse MQA extras
-        OwnedMlx idx_wq_b, idx_wk;
+        // DSA sparse MQA (fused qkv_idxk = [wq; wk; wv; idx_wk])
+        OwnedMlx qkv_idxk;
+        OwnedMlx idx_wq_b;
         Tensor idx_weights_proj_w;
         Tensor idx_q_norm_w, idx_q_norm_b;
         Tensor idx_k_norm_w, idx_k_norm_b;
@@ -150,15 +156,64 @@ private:
 
     bool LoadOwnedMlxF16(Context& ctx, const ModelWeights& weights, const std::string& base_name,
                          int bits, int group_size, OwnedMlx& dst, std::string* error_message);
+    bool LoadOwnedMlxF16Fused(Context& ctx, const ModelWeights& weights,
+                              const std::vector<std::string>& base_names,
+                              int bits, int group_size, OwnedMlx& dst, std::string* error_message);
+    Tensor LoadFusedBf16Tensor(Context& ctx, const ModelWeights& weights,
+                               const std::vector<std::string>& names);
     void EnsureScratch(Context& ctx, int max_chunk);
     void EmbedTokensHost(Context& ctx, const int* token_ids_dev, int count,
                          const int* host_token_ids, Tensor& dst);
+    void EmbedTokensHostToPinned(const int* host_token_ids, int count, bf16* dst_host);
+
+    struct L0DecodePlan {
+        Context* owner_ctx = nullptr;
+        aurex::Context* actx = nullptr;
+        uint64_t session_id = 0;
+        uint64_t session_gen = 0;
+        uint64_t scratch_gen = 0;
+        uint64_t slot_table_gen = 0;
+        int num_moe_layers = 0;
+        int top_k = 0;
+        int latent_size = 0;
+
+        ze_command_list_handle_t sync_slots_cl = nullptr;
+        ze_command_list_handle_t full_cl = nullptr;
+
+        int32_t* d_kv_pos = nullptr;
+        int32_t* h_kv_pos = nullptr;
+        int32_t* h_slot_table = nullptr;
+        size_t slot_table_bytes = 0;
+        bf16* h_embed_pinned = nullptr;
+        int32_t* h_topk_ids = nullptr;   // [num_moe_layers * kMaxTopK]
+        bf16* h_moe_z = nullptr;         // [num_moe_layers * latent_size]
+        float* h_cpu_out = nullptr;      // [num_moe_layers * top_k * latent_size]
+        uint64_t* h_cpu_mask = nullptr;  // [num_moe_layers]
+
+        std::unique_ptr<aurex::EventPool> events;
+        static constexpr int kMaxTopK = 32;
+
+        ze_event_handle_t ev_route(int m) const { return events->event(static_cast<uint32_t>(m)); }
+        ze_event_handle_t ev_cpu_done(int m) const { return events->event(static_cast<uint32_t>(num_moe_layers + m)); }
+        ze_event_handle_t ev_head_done() const { return events->event(static_cast<uint32_t>(2 * num_moe_layers)); }
+
+        void destroy() noexcept;
+        ~L0DecodePlan() { destroy(); }
+    };
+
+    bool EnsureL0DecodePlan(Context& ctx, Session& session, std::string* error_message = nullptr);
+    void ExecuteL0Decode(Context& ctx, Session& session, const int* host_token_ids);
 
     MistralLarge5TextConfig cfg_{};
     aila::ExecutionPolicy policy_{};
     int max_seq_len_ = 0;
     int prefill_chunk_ = 128;
+    bool l0_decode_enabled_ = true;
+    bool last_step_was_l0_ = false;
+    bool host_thread_pinned_ = false;
     size_t backbone_gpu_bytes_ = 0;
+    uint64_t scratch_gen_ = 1;
+    std::unique_ptr<L0DecodePlan> l0_plan_;
 
     HostEmbed8 embed_host_{};
     Tensor wide_readout_logit_;
@@ -180,11 +235,14 @@ private:
     Tensor logits_;
 
     // GDP scratch
+    Tensor gdp_qkvg_;
     Tensor gdp_q_, gdp_k_, gdp_v_, gdp_gate_;
     Tensor gdp_qc_, gdp_kc_, gdp_vc_;
+    Tensor gdp_decay_beta_;
     Tensor gdp_decay_, gdp_beta_, gdp_o_, gdp_o_norm_;
 
     // DSA scratch
+    Tensor dsa_qkv_idxk_;
     Tensor dsa_q_, dsa_k_, dsa_v_, dsa_o_;
     Tensor idx_qn_, idx_q_, idx_k_, idx_kn_, idx_w_, idx_topk_;
 

@@ -558,15 +558,17 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 |----------|------|---------|-------------|
 | `AILA_ML5_GPU_SLOTS` | int | `-1` (auto) | GPU resident MXFP4 expert slots (`-1` sizes automatically from live DXGI VRAM). |
 | `AILA_ML5_STAGING_SLOTS` | int | `16` | Expert slots per ping-pong H2D staging bank (2 banks). |
-| `AILA_ML5_VRAM_RESERVE_MB` | int | `1500` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
+| `AILA_ML5_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
 | `AILA_ML5_PREFILL_CHUNK` | int | `128` | Maximum prompt tokens processed per prefill chunk. |
 | `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
 | `AILA_ML5_HOST_ARENA_PREFETCH` | bool | `1` | Issue advisory `PrefetchVirtualMemory` hints (1 MiB chunks) before copying each MoE layer from safetensors shards. |
 | `AILA_ML5_ARENA_FILL_THREADS` | int | `4` | Worker threads used to copy & validate cold experts into the Host RAM arena per layer (`1..16`). |
 | `AILA_ML5_ARENA_WORKING_SET_TRIM` | bool | `auto` (`1` when large pages active) | Call `SetProcessWorkingSetSize(-1, -1)` after each MoE layer finishes to release consumed mmap source pages. |
 | `AILA_ML5_CPU_OVERLAP` | bool | `1` | Overlap AVX2 CPU cold-expert execution with GPU `self_attn` + shared expert via pre-mixer routing and pinned host output readback (`0` uses pure GPU PCIe staging). |
-| `AILA_ML5_CPU_THREADS` | int | `clamp(cores * 2 / 3, 1, 12)` | `CpuTilePool` threads for cold MXFP4 experts (`12` on an 18-core host, `1..18`). |
-| `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8-AVX2 sparse-block dot products (`0`). |
+| `AILA_ML5_CPU_THREADS` | int | `clamp(cores - 2, 1, 16)` | `CpuTilePool` threads for cold MXFP4 experts (`16` on an 18-core host: caller pinned to core 2, 15 workers on cores 3..17, cores 0..1 reserved for OS/WDDM). |
+| `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8/U8-AVX2 sparse-block dot products (`0`). |
+| `AILA_ML5_PREFILL_CPU_MAX_ROWS` | int | `3` | Cold-expert prefill buckets with `rows <= threshold` run asynchronously on AVX2 CPU in parallel with GPU resident + large-bucket XMX grouped GEMM (`0` disables). |
+| `AILA_ML5_L0_DECODE` | bool | `1` | Enable monolithic single-submit native Level Zero Regular Command List decode graph (`full_cl`) with hardware event sync (`0` falls back to Eager SYCL path). |
 | `AILA_ML5_ADAPTIVE_SWAP_FREQ` | int | `8` | Decode token interval for intra-layer hysteresis adaptive hot-expert replacement. |
 | `AILA_ML5_MAX_SWAPS` | int | `4` | Maximum total expert swaps per adaptive swap interval. |
 | `AILA_ML5_ADAPTIVE_SWAP_MIN_POS` | int | `16` | Minimum sequence length before adaptive expert swaps trigger. |
