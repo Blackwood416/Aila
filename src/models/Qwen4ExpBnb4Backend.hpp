@@ -606,7 +606,7 @@ public:
     }
     void PatchExportedStateHeader(void* dst, size_t totalBytes,
                                   uint32_t extraFlags, uint64_t draftBytes) const override {
-        PatchExportedStateHeader(dst, totalBytes, extraFlags, draftBytes);
+        PatchExportedStateHeaderStatic(dst, totalBytes, extraFlags, draftBytes);
     }
     void ImportSessionState(Context& ctx, IBackendSession& session,
                             const void* src, size_t size,
@@ -667,7 +667,7 @@ public:
     bool UsesExtendedSharedWarmup() const noexcept override { return true; }
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
         (void)spec;
-        return 256;
+        return 8192;
     }
     bool PrefersHostTokenIds() const noexcept override { return true; }
     bool SupportsTokenwisePrefillDebug() const noexcept override { return true; }
@@ -699,7 +699,8 @@ public:
     static constexpr uint32_t kPdFlagHasMtpDraft     = 1u << 0;
     static constexpr uint32_t kPdFlagHasDFlash2Draft = 1u << 1;
 
-    static void PatchExportedStateHeader(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
+    static void PatchExportedStateHeaderStatic(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
+    Session& DefaultSessionForSpeculative(Context& ctx) { return DefaultSession(ctx); }
     size_t EstimateStateTransferBytes(const Session& session) const;
     size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
     void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size,

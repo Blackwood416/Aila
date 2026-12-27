@@ -495,7 +495,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             AILA_LOG_INFO("[Qwen4Exp] Context %d > 65536: auto-selecting INT8 KV cache", max_seq_len);
         }
         const auto exec_overrides = aila::lifecycle::BuildExecutionPolicyOverrides(kv_policy_cfg);
-        const auto exec_policy = aila::ExecutionPolicy::Resolve(exec_overrides);
+        const auto exec_policy = aila::ExecutionPolicy::Resolve(
+            exec_overrides, aila::lifecycle::KvQuantScopeEnvForFamily(kv_policy_cfg.family));
         impl_->backend_->SetExecutionPolicy(exec_policy);
 
         std::string backend_error;
@@ -549,7 +550,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
 
         if (vis_cap && !vis_cap->LoadVisionBeforeBackendWeights() &&
-            (impl_->model_spec_.vision.enabled || impl_->model_spec_.family == ModelFamily::DiffusionGemma)) {
+            (impl_->model_spec_.vision.enabled || vis_cap->AlwaysTryLoadVision())) {
             (void)vis_cap->LoadVisionEncoder(
                 *impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_,
                 "[Vision]", /*requireImageTokenId=*/false);

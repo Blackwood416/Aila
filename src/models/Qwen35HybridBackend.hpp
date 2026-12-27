@@ -288,8 +288,7 @@ public:
     size_t ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const override;
     bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override;
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
-        (void)spec;
-        return 512;
+        return spec.qwen35_text.hidden_size >= 4096 ? 256 : 512;
     }
     bool SupportsTokenwisePrefillDebug() const noexcept override { return true; }
     bool SupportsRecurrentPrefillAnchor() const noexcept override { return true; }

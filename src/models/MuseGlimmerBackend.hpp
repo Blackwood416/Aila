@@ -142,9 +142,13 @@ public:
     bool ShouldSkipSharedWarmup() const noexcept override { return true; }
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
         (void)spec;
-        return 64;
+        return 512;
     }
     bool PrefersHostTokenIds() const noexcept override { return true; }
+    const char* ThinkingCloseTag() const noexcept override {
+        return "<|eom|><|start|>assistant to=user<|message|>";
+    }
+    bool ThinkingCloseAppendsNewlines() const noexcept override { return false; }
     const char* FamilyLogTag(bool denseWeights) const noexcept override {
         (void)denseWeights;
         return "muse_glimmer";

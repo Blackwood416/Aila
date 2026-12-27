@@ -4,7 +4,7 @@
 #include "lifecycle/ModelLifecycle.hpp"
 
 #include "base/EnvUtils.hpp"
-#include "base/ExecutionPolicy.hpp"
+#include "core/ExecutionPolicy.hpp"
 #include "base/Profiling.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
@@ -389,21 +389,6 @@ public:
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         }
         try {
-            if (specCap->HasMtp()) {
-                const int effWidth = maxWidth > 0
-                    ? std::min(maxWidth, specCap->ConfiguredMtpWidth())
-                    : specCap->ConfiguredMtpWidth();
-                sessionCap->LogSessionBoundary(
-                    device.context, *cache, specState.get(), "win-pre", effWidth, -1, pending);
-                auto window = specCap->ForwardWindow(
-                    device.context, *cache, *specState, pending, selector, maxWidth, sampling,
-                    model->options.maxSequenceLength, !appliedVisionSpans.empty());
-                if (window.has_value()) {
-                    sessionCap->LogSessionBoundary(
-                        device.context, *cache, specState.get(), "win-post", effWidth, -1, window->tokenId);
-                }
-                return window;
-            }
             return specCap->ForwardWindow(
                 device.context, *cache, *specState, pending, selector, maxWidth, sampling,
                 model->options.maxSequenceLength, !appliedVisionSpans.empty());
@@ -1691,7 +1676,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     // Build explicit ExecutionPolicy from CLI/server flags + environment variables
     // (Env > Flag > Default) without mutating process environment.
     const auto execOverrides = aila::lifecycle::BuildExecutionPolicyOverrides(kvPolicyCfg);
-    const auto execPolicy = aila::ExecutionPolicy::Resolve(execOverrides);
+    const auto execPolicy = aila::ExecutionPolicy::Resolve(
+        execOverrides, aila::lifecycle::KvQuantScopeEnvForFamily(kvPolicyCfg.family));
 
     auto loaded = std::make_shared<detail::LoadedModelState>();
     loaded->device = runtime->state;

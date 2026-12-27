@@ -31,8 +31,8 @@ public:
 
 class RecordingSpeculativeCapability final : public ISpeculativeCapability {
 public:
-    RecordingSpeculativeCapability(std::vector<std::string>* log, std::string tag)
-        : log_(log), tag_(std::move(tag)) {}
+    RecordingSpeculativeCapability(std::vector<std::string>* log, std::string tag, int maxWidth)
+        : log_(log), tag_(std::move(tag)), maxWidth_(maxWidth) {}
 
     ~RecordingSpeculativeCapability() override {
         if (log_) {
@@ -40,26 +40,42 @@ public:
         }
     }
 
-    std::string ModeName() const override { return tag_; }
-    bool IsActive() const noexcept override { return active_; }
-    void SetEnabled(bool enabled) override { active_ = enabled; }
-    bool SupportsSessionMode() const noexcept override { return false; }
-    void Reset() override {
-        if (log_) {
-            log_->push_back("reset:" + tag_);
-        }
-    }
     void Shutdown() noexcept override {
-        active_ = false;
         if (log_) {
             log_->push_back("shutdown:" + tag_);
         }
     }
 
+    bool SupportsDecodeWindow() const noexcept override { return maxWidth_ > 1; }
+    int MaxDecodeWindowWidth() const noexcept override { return maxWidth_; }
+
+    std::unique_ptr<ISpeculativeSessionState> CreateSessionState(Context&, int) override {
+        return nullptr;
+    }
+    size_t SessionStateBytes(const ISpeculativeSessionState*) const noexcept override {
+        return 0;
+    }
+    void OnSessionReset(Context&, ISpeculativeSessionState&) override {}
+    void OnSessionTruncate(Context&, ISpeculativeSessionState&, int) override {}
+    void OnSessionDestroy(uint64_t, ISpeculativeSessionState*) noexcept override {}
+    bool BeginForwardHook(Context&, IBackendSession&, ISpeculativeSessionState&,
+                          const int*, int, int, bool, bool) override {
+        return false;
+    }
+    void EndForwardHook() noexcept override {}
+    void AfterForwardHook(Context&, IBackendSession&, ISpeculativeSessionState&,
+                          const std::vector<int>&, int, bool) override {}
+    std::optional<aila::inference::DecodeWindowResult> ForwardWindow(
+        Context&, IBackendSession&, ISpeculativeSessionState&,
+        int, const aila::inference::DecodeWindowSelector&, int,
+        const aila::inference::SamplingInput*, int, bool) override {
+        return std::nullopt;
+    }
+
 private:
     std::vector<std::string>* log_ = nullptr;
     std::string tag_;
-    bool active_ = true;
+    int maxWidth_ = 1;
 };
 
 class CapabilityAwareMockBackend final : public IModelBackend, public IVisionCapability {
@@ -74,19 +90,23 @@ public:
     IVisionCapability* AsVisionCapability() noexcept override { return this; }
     const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
 
-    bool HasVisionEncoder() const noexcept override { return vision_loaded_; }
-    bool LoadVisionEncoder(Context&, ModelWeights&, const ModelSpec&, std::string*) override {
+    bool LoadVisionEncoder(Context&, ModelWeights&, const ModelSpec&,
+                           const std::string&, const char*, bool) override {
         vision_loaded_ = true;
+        vision_image_token_id_ = 151655;
         return true;
     }
     void ReleaseVisionEncoder() noexcept override {
         vision_loaded_ = false;
+        vision_image_token_id_ = -1;
         if (log_) {
             log_->push_back("release:vision");
         }
     }
-    IVisionEncoder* GetVisionEncoder() noexcept override { return nullptr; }
-    const IVisionEncoder* GetVisionEncoder() const noexcept override { return nullptr; }
+    bool VisionEnabled() const noexcept override { return vision_loaded_; }
+    int VisionImageTokenId() const noexcept override { return vision_image_token_id_; }
+    aila::vision::IVisionEncoder* VisionEncoder() noexcept override { return nullptr; }
+    const aila::vision::IVisionEncoder* VisionEncoder() const noexcept override { return nullptr; }
 
     bool load(Context&, ModelWeights&, const ModelSpec&, int, std::string*) override {
         return true;
@@ -106,6 +126,7 @@ public:
 private:
     std::vector<std::string>* log_ = nullptr;
     bool vision_loaded_ = true;
+    int vision_image_token_id_ = 151655;
     bool policy_set_ = false;
     aila::ExecutionPolicy policy_{};
 };
@@ -139,22 +160,28 @@ void test_policy_and_reverse_teardown_order() {
     expect(backend.policy_set(), "SetExecutionPolicy should record policy");
     expect(backend.policy().kv_quant && backend.policy().kv_quant_int8,
            "SetExecutionPolicy should propagate kv_quant fields");
+    expect(backend.AsVisionCapability() == &backend, "AsVisionCapability must return backend");
+    expect(backend.VisionEnabled(), "vision must start enabled");
+    expect(backend.VisionImageTokenId() == 151655, "vision image token id mismatch");
+    expect(!backend.AlwaysTryLoadVision(), "default AlwaysTryLoadVision must be false");
 
     // Attach first speculative capability, then replace it and verify old one shuts down cleanly.
     backend.AttachSpeculativeCapability(
-        std::make_unique<RecordingSpeculativeCapability>(&log, "spec1"));
+        std::make_unique<RecordingSpeculativeCapability>(&log, "spec1", 2));
     expect(backend.AsSpeculativeCapability() != nullptr, "spec1 must be attached");
-    expect(backend.AsSpeculativeCapability()->ModeName() == "spec1", "spec1 ModeName mismatch");
+    expect(backend.AsSpeculativeCapability()->SupportsDecodeWindow(), "spec1 must support decode window");
+    expect(backend.AsSpeculativeCapability()->MaxDecodeWindowWidth() == 2, "spec1 width mismatch");
 
     backend.AttachSpeculativeCapability(
-        std::make_unique<RecordingSpeculativeCapability>(&log, "spec2"));
+        std::make_unique<RecordingSpeculativeCapability>(&log, "spec2", 4));
     expect(backend.AsSpeculativeCapability() != nullptr, "spec2 must be attached");
-    expect(backend.AsSpeculativeCapability()->ModeName() == "spec2", "spec2 ModeName mismatch");
+    expect(backend.AsSpeculativeCapability()->MaxDecodeWindowWidth() == 4, "spec2 width mismatch");
 
     // ReleaseAttachedCapabilities must shut down & destroy speculative before releasing vision.
     backend.ReleaseAttachedCapabilities();
     expect(backend.AsSpeculativeCapability() == nullptr, "speculative must be cleared after release");
-    expect(!backend.HasVisionEncoder(), "vision must be released after ReleaseAttachedCapabilities");
+    expect(!backend.VisionEnabled(), "vision must be released after ReleaseAttachedCapabilities");
+    expect(backend.VisionImageTokenId() == -1, "vision image token id must be reset after release");
 
     expect(log.size() == 5, "expected 5 lifecycle events");
     expect(log[0] == "shutdown:spec1", "event 0 must shutdown spec1");

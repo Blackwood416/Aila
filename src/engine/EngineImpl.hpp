@@ -30,7 +30,7 @@
 #include "chat/StructuredStreamParser.hpp"
 #include "chat/ThinkingBudgetController.hpp"
 #include "chat/ToolPolicy.hpp"
-#include "base/ExecutionPolicy.hpp"
+#include "core/ExecutionPolicy.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 #include "utils/JsonParser.hpp"

@@ -4596,8 +4596,7 @@ bool Qwen35HybridBackend::LoadVisionEncoder(
 }
 
 bool Qwen35HybridBackend::PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept {
-    (void)spec;
-    return !hasLora;
+    return spec.is_bitsandbytes_4bit() || spec.is_mlx_affine() || !hasLora;
 }
 
 bool Qwen35HybridBackend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {

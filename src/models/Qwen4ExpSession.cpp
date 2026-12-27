@@ -1506,7 +1506,7 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
     return writer.Pos();
 }
 
-void Qwen4ExpBnb4Backend::PatchExportedStateHeader(
+void Qwen4ExpBnb4Backend::PatchExportedStateHeaderStatic(
     void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes) {
     if (!dst || totalBytes < sizeof(PdTransferHeader)) {
         throw std::invalid_argument("PD state header patch buffer is invalid");

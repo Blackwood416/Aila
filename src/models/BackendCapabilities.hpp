@@ -560,6 +560,10 @@ public:
     // false for Qwen3.5 Hybrid / DiffusionGemma (load after backend->load()).
     virtual bool LoadVisionBeforeBackendWeights() const noexcept { return false; }
 
+    // True for backends whose vision encoder should be attempted even if
+    // spec.vision.enabled is not set (e.g. DiffusionGemma).
+    virtual bool AlwaysTryLoadVision() const noexcept { return false; }
+
     // Loads and takes ownership of the backend's vision encoder (or falls back to text-only).
     virtual bool LoadVisionEncoder(
         Context& ctx,

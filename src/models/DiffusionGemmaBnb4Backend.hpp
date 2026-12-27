@@ -120,6 +120,7 @@ public:
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
 
     // IVisionCapability
+    bool AlwaysTryLoadVision() const noexcept override { return true; }
     bool LoadVisionEncoder(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
                            const std::string& modelDir, const char* logPrefix,
                            bool requireImageTokenId) override;
@@ -134,9 +135,10 @@ public:
     bool UsesFlatMropePositions() const noexcept override { return true; }
 
     // IAuxiliaryModelCapability
+    void PrepareWeightsBeforeLoad(ModelWeights& weights, const ModelSpec& spec) const override;
     bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
         (void)spec;
-        return false;
+        return true;
     }
     const char* FamilyLogTag(bool denseWeights) const noexcept override {
         (void)denseWeights;

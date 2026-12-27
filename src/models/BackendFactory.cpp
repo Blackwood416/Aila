@@ -119,6 +119,26 @@ const aila::DFlash2DraftSamplingParams* BuildDFlash2SamplingParams(
     return (out.do_sample || out.banned_tokens) ? &out : nullptr;
 }
 
+const aila::DFlash2DraftSamplingParams* BuildLegacyDFlash2SamplingParams(
+    int vocabSize,
+    const GenerationConfig* samplingCfg,
+    std::mt19937* rng,
+    bool greedyFastPath,
+    aila::DFlash2DraftSamplingParams& out) {
+    if (greedyFastPath || !samplingCfg || !samplingCfg->do_sample ||
+        samplingCfg->has_penalties() ||
+        !ops::can_use_device_sampling(vocabSize, *samplingCfg)) {
+        return nullptr;
+    }
+    out = aila::DFlash2DraftSamplingParams{};
+    out.do_sample = true;
+    out.inv_temperature = 1.0f / std::max(samplingCfg->temperature, 1e-6f);
+    out.top_k = samplingCfg->top_k;
+    out.top_p = std::clamp(samplingCfg->top_p, 1e-6f, 1.0f);
+    out.rng = rng;
+    return &out;
+}
+
 aila::inference::DecodeWindowResult BuildWindowResultFromStep(
     const aila::DFlash2StepResult& step, int cacheLength) {
     const int m = static_cast<int>(step.emitted_tokens.size());
@@ -158,6 +178,7 @@ class Qwen4ExpSpecSessionState final : public ISpeculativeSessionState {
 public:
     std::unique_ptr<Qwen4ExpMtpRuntime::State> mtpState;
     std::unique_ptr<aila::DFlash2DraftModel::State> dflash2State;
+    size_t mtpDeviceBytes = 0;
     bool dflash2Valid = false;
 
     void Reset() override {
@@ -166,7 +187,7 @@ public:
         if (mtpState) mtpState->valid = false;
     }
     size_t DeviceBytes() const noexcept override {
-        return mtpState ? mtpState->deviceBytes : 0;
+        return mtpState ? mtpDeviceBytes : 0;
     }
     void Invalidate() noexcept override {
         dflash2Valid = false;
@@ -193,8 +214,8 @@ public:
 
     void Shutdown() noexcept override {
         if (!dflash2_) return;
-        dflash2_->SyncPendingL0NoThrow();
-        dflash2_->SyncDraftQueueNoThrow();
+        try { dflash2_->SyncPendingL0(); } catch (...) {}
+        try { dflash2_->SyncDraftQueue(); } catch (...) {}
         legacyState_.reset();
         dflash2_.reset();
     }
@@ -226,13 +247,17 @@ public:
         if (dflash2_) dflash2_->SyncPendingL0();
     }
     void SyncPendingL0NoThrow() noexcept override {
-        if (dflash2_) dflash2_->SyncPendingL0NoThrow();
+        if (dflash2_) {
+            try { dflash2_->SyncPendingL0(); } catch (...) {}
+        }
     }
     void SyncDraftQueue() override {
         if (dflash2_) dflash2_->SyncDraftQueue();
     }
     void SyncDraftQueueNoThrow() noexcept override {
-        if (dflash2_) dflash2_->SyncDraftQueueNoThrow();
+        if (dflash2_) {
+            try { dflash2_->SyncDraftQueue(); } catch (...) {}
+        }
     }
 
     void OnSessionReset(Context& ctx, ISpeculativeSessionState& state) override {
@@ -257,8 +282,8 @@ public:
     void OnSessionDestroy(uint64_t sessionId, ISpeculativeSessionState* state) noexcept override {
         (void)sessionId;
         if (dflash2_) {
-            dflash2_->SyncPendingL0NoThrow();
-            dflash2_->SyncDraftQueueNoThrow();
+            try { dflash2_->SyncPendingL0(); } catch (...) {}
+            try { dflash2_->SyncDraftQueue(); } catch (...) {}
         }
         if (state) {
             auto& ds = static_cast<DFlash2SessionState&>(*state);
@@ -360,10 +385,13 @@ public:
         if (!dflash2_) throw std::runtime_error("DFlash2 is not active");
         EnsureLegacyState(ctx);
         auto& sess = GetDefaultSession(ctx);
+        aila::DFlash2DraftSamplingParams dfSamp{};
+        const auto* dfSampPtr = BuildLegacyDFlash2SamplingParams(
+            backend_.vocab_size(), samplingCfg, rng, /*greedyFastPath=*/false, dfSamp);
         if constexpr (std::is_same_v<TargetBackend, Qwen35HybridBackend>) {
-            return dflash2_->PrefillQwen35(ctx, backend_, sess, *legacyState_, promptIds, samplingCfg, rng);
+            return dflash2_->PrefillQwen35(ctx, backend_, sess, *legacyState_, promptIds, dfSampPtr);
         } else {
-            return dflash2_->PrefillMuseGlimmer(ctx, backend_, sess, *legacyState_, promptIds, samplingCfg, rng);
+            return dflash2_->PrefillMuseGlimmer(ctx, backend_, sess, *legacyState_, promptIds, dfSampPtr);
         }
     }
 
@@ -376,17 +404,8 @@ public:
         EnsureLegacyState(ctx);
         auto& sess = GetDefaultSession(ctx);
         aila::DFlash2DraftSamplingParams dfSamp{};
-        const aila::DFlash2DraftSamplingParams* dfSampPtr = nullptr;
-        if (!greedyFastPath && samplingCfg && samplingCfg->do_sample &&
-            !samplingCfg->has_penalties() &&
-            ops::can_use_device_sampling(backend_.vocab_size(), *samplingCfg)) {
-            dfSamp.do_sample = true;
-            dfSamp.inv_temperature = 1.0f / std::max(samplingCfg->temperature, 1e-6f);
-            dfSamp.top_k = samplingCfg->top_k;
-            dfSamp.top_p = std::clamp(samplingCfg->top_p, 1e-6f, 1.0f);
-            dfSamp.rng = rng;
-            dfSampPtr = &dfSamp;
-        }
+        const auto* dfSampPtr = BuildLegacyDFlash2SamplingParams(
+            backend_.vocab_size(), samplingCfg, rng, greedyFastPath, dfSamp);
         aila::DFlash2StepResult step;
         if constexpr (std::is_same_v<TargetBackend, Qwen35HybridBackend>) {
             step = dflash2_->StepQwen35(ctx, backend_, sess, *legacyState_,
@@ -404,7 +423,7 @@ public:
     }
 
     std::string LegacyDFlash2StatsSummary() const override {
-        return dflash2_ ? dflash2_->StatsSummary() : std::string{};
+        return dflash2_ ? dflash2_->Stats().FormatSummary() : std::string{};
     }
 
 private:
@@ -450,11 +469,12 @@ public:
 
     void Shutdown() noexcept override {
         if (dflash2_) {
-            dflash2_->SyncPendingL0NoThrow();
-            dflash2_->SyncDraftQueueNoThrow();
+            try { dflash2_->SyncPendingL0(); } catch (...) {}
+            try { dflash2_->SyncDraftQueue(); } catch (...) {}
         }
         if (mtp_) {
-            mtp_->SyncDraftQueueNoThrow();
+            try { mtp_->SyncPendingL0(); } catch (...) {}
+            try { mtp_->SyncDraftQueue(); } catch (...) {}
         }
         legacyDfState_.reset();
         legacyMtpState_.reset();
@@ -487,6 +507,8 @@ public:
         auto s = std::make_unique<Qwen4ExpSpecSessionState>();
         if (mtp_) {
             s->mtpState = mtp_->CreateState();
+            s->mtpDeviceBytes = Qwen4ExpMtpRuntime::SessionBytes(
+                mtp_->Capacity(), backend_.KvQuantInt8());
         }
         if (dflash2_) {
             s->dflash2State = dflash2_->CreateState(ctx, maxSeqLen);
@@ -506,18 +528,28 @@ public:
     }
 
     void SyncPendingL0() override {
+        if (mtp_) mtp_->SyncPendingL0();
         if (dflash2_) dflash2_->SyncPendingL0();
     }
     void SyncPendingL0NoThrow() noexcept override {
-        if (dflash2_) dflash2_->SyncPendingL0NoThrow();
+        if (mtp_) {
+            try { mtp_->SyncPendingL0(); } catch (...) {}
+        }
+        if (dflash2_) {
+            try { dflash2_->SyncPendingL0(); } catch (...) {}
+        }
     }
     void SyncDraftQueue() override {
         if (mtp_) mtp_->SyncDraftQueue();
         if (dflash2_) dflash2_->SyncDraftQueue();
     }
     void SyncDraftQueueNoThrow() noexcept override {
-        if (mtp_) mtp_->SyncDraftQueueNoThrow();
-        if (dflash2_) dflash2_->SyncDraftQueueNoThrow();
+        if (mtp_) {
+            try { mtp_->SyncDraftQueue(); } catch (...) {}
+        }
+        if (dflash2_) {
+            try { dflash2_->SyncDraftQueue(); } catch (...) {}
+        }
     }
 
     void OnSessionReset(Context& ctx, ISpeculativeSessionState& state) override {
@@ -548,16 +580,19 @@ public:
     }
 
     void OnSessionDestroy(uint64_t sessionId, ISpeculativeSessionState* state) noexcept override {
-        (void)sessionId;
         if (dflash2_) {
-            dflash2_->SyncPendingL0NoThrow();
-            dflash2_->SyncDraftQueueNoThrow();
+            try { dflash2_->SyncPendingL0(); } catch (...) {}
+            try { dflash2_->SyncDraftQueue(); } catch (...) {}
         }
         if (mtp_) {
-            mtp_->SyncDraftQueueNoThrow();
+            try { mtp_->SyncPendingL0(); } catch (...) {}
+            try { mtp_->SyncDraftQueue(); } catch (...) {}
         }
         if (state) {
             auto& qs = static_cast<Qwen4ExpSpecSessionState&>(*state);
+            if (mtp_) {
+                mtp_->InvalidateSession(sessionId, qs.mtpState.get());
+            }
             qs.dflash2State.reset();
             qs.mtpState.reset();
         }
@@ -1241,9 +1276,13 @@ public:
     }
 
     void LegacyAfterForward(Context& ctx, int startPos, const std::vector<int>& sliceTokens) override {
-        (void)ctx;
         if (mtp_ && legacyMtpState_) {
             mtp_->AfterForward(*legacyMtpState_, startPos, sliceTokens);
+            if (legacyMtpState_->valid &&
+                backend_.DefaultSessionForSpeculative(ctx).HasSnapshotAt(legacyMtpState_->length)) {
+                mtp_->SaveSnapshot(*legacyMtpState_);
+            }
+            mtp_->SyncDraftQueue();
         }
     }
 
@@ -1273,7 +1312,10 @@ public:
         if (!dflash2_) throw std::runtime_error("DFlash2 is not active");
         EnsureLegacyDfState(ctx);
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
-        return dflash2_->PrefillQwen4Exp(ctx, backend_, sess, *legacyDfState_, promptIds, samplingCfg, rng);
+        aila::DFlash2DraftSamplingParams dfSamp{};
+        const auto* dfSampPtr = BuildLegacyDFlash2SamplingParams(
+            backend_.vocab_size(), samplingCfg, rng, /*greedyFastPath=*/false, dfSamp);
+        return dflash2_->PrefillQwen4Exp(ctx, backend_, sess, *legacyDfState_, promptIds, dfSampPtr);
     }
 
     LegacyDFlash2StepOutput LegacyDFlash2Step(
@@ -1285,17 +1327,8 @@ public:
         EnsureLegacyDfState(ctx);
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
         aila::DFlash2DraftSamplingParams dfSamp{};
-        const aila::DFlash2DraftSamplingParams* dfSampPtr = nullptr;
-        if (!greedyFastPath && samplingCfg && samplingCfg->do_sample &&
-            !samplingCfg->has_penalties() &&
-            ops::can_use_device_sampling(backend_.vocab_size(), *samplingCfg)) {
-            dfSamp.do_sample = true;
-            dfSamp.inv_temperature = 1.0f / std::max(samplingCfg->temperature, 1e-6f);
-            dfSamp.top_k = samplingCfg->top_k;
-            dfSamp.top_p = std::clamp(samplingCfg->top_p, 1e-6f, 1.0f);
-            dfSamp.rng = rng;
-            dfSampPtr = &dfSamp;
-        }
+        const auto* dfSampPtr = BuildLegacyDFlash2SamplingParams(
+            backend_.vocab_size(), samplingCfg, rng, greedyFastPath, dfSamp);
         const auto step = dflash2_->StepQwen4Exp(
             ctx, backend_, sess, *legacyDfState_,
             anchorToken, remainingBudget, isEos, dfSampPtr);
@@ -1308,12 +1341,12 @@ public:
     }
 
     std::string LegacyDFlash2StatsSummary() const override {
-        return dflash2_ ? dflash2_->StatsSummary() : std::string{};
+        return dflash2_ ? dflash2_->Stats().FormatSummary() : std::string{};
     }
 
     int LegacyMtpSelectFirstToken() override {
         if (!mtp_) return -1;
-        return mtp_->SelectFirstToken();
+        return static_cast<int>(mtp_->Select(1)[0].index);
     }
 
     bool LegacyMtpWindowReady(Context& ctx, int& outAvailWidth, int remainingTokens) override {
