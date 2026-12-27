@@ -2,8 +2,8 @@ param(
     [ValidateSet("build", "fast", "ctest", "real", "decode", "all")]
     [string]$Tier = "ctest",
     [string[]]$Targets = @(),
-    [string]$BuildDir = "build-refactor",
-    [string]$Model = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2",
+    [string]$BuildDir = "build-aot",
+    [string]$Model = "",
     [int]$CpuJobs = 8,
     [switch]$SkipBuild
 )
@@ -11,6 +11,30 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
+
+function Resolve-RepoPath {
+    param([string]$Path)
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    return (Join-Path $RepoRoot $Path)
+}
+
+function Resolve-RequiredModelDir {
+    param([string]$TierLabel)
+    $candidate = $Model
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        $candidate = $env:AILA_QWEN4EXP_MODEL_DIR
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        throw "$TierLabel tier requires a model directory. Pass -Model <path> or set AILA_QWEN4EXP_MODEL_DIR."
+    }
+    $resolved = Resolve-RepoPath $candidate
+    if (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
+        throw "$TierLabel tier requires model directory at '$resolved'"
+    }
+    return $resolved
+}
+
+$BuildDirPath = Resolve-RepoPath $BuildDir
 
 # ---------------------------------------------------------------------------
 # 1. Standardized SYCL / Level Zero Runtime Environment
@@ -66,7 +90,7 @@ function Invoke-IncrementalBuild {
 
     $BuildTargets = @($BuildTargets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     $targetArg = if ($BuildTargets.Count -gt 0) { "--target " + ($BuildTargets -join " ") } else { "" }
-    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$extraLibs;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
+    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$extraLibs;!LIB!`" && cmake --build `"$BuildDirPath`" $targetArg"
     Write-Host "[Verify] Building targets: $(if ($BuildTargets.Count -gt 0) { $BuildTargets -join ', ' } else { '<ALL>' })" -ForegroundColor Cyan
     cmd /v:on /c $cmdLine
     if ($LASTEXITCODE -ne 0) {
@@ -133,44 +157,42 @@ $results = @()
 
 if ($Tier -eq "fast") {
     $results += Invoke-Step "Bnb4BitLinear Kernel Tests" {
-        & ".\$BuildDir\AilaBnb4BitLinearKernelTests.exe"
+        & (Join-Path $BuildDirPath "AilaBnb4BitLinearKernelTests.exe")
     }
     $results += Invoke-Step "GDN Chunk Unit & Scan Parity Tests" {
-        & ".\$BuildDir\AilaGdnChunkTests.exe" --all
+        & (Join-Path $BuildDirPath "AilaGdnChunkTests.exe") --all
     }
     $results += Invoke-Step "MoE Expert XMX Pipeline Tests" {
-        & ".\$BuildDir\AilaMoeExpertXmxTests.exe"
+        & (Join-Path $BuildDirPath "AilaMoeExpertXmxTests.exe")
     }
     $results += Invoke-Step "HostArena & ArenaVerify & ExpertReader Tests" {
-        & ".\$BuildDir\AilaQwen4ExpHostArenaTests.exe"
+        & (Join-Path $BuildDirPath "AilaQwen4ExpHostArenaTests.exe")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & ".\$BuildDir\AilaQwen4ExpArenaVerifyTests.exe"
+        & (Join-Path $BuildDirPath "AilaQwen4ExpArenaVerifyTests.exe")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & ".\$BuildDir\AilaQwen4ExpExpertReaderTests.exe"
+        & (Join-Path $BuildDirPath "AilaQwen4ExpExpertReaderTests.exe")
     }
 }
 
 if ($Tier -in @("ctest", "all")) {
     $results += Invoke-Step "Bnb4BitLinear Kernel Tests" {
-        & ".\$BuildDir\AilaBnb4BitLinearKernelTests.exe"
+        & (Join-Path $BuildDirPath "AilaBnb4BitLinearKernelTests.exe")
     }
     $results += Invoke-Step "CTest qwen4_exp Suite" {
-        ctest --test-dir $BuildDir -L qwen4_exp -j $CpuJobs --output-on-failure
+        ctest --test-dir $BuildDirPath -L qwen4_exp -j $CpuJobs --output-on-failure
     }
     $results += Invoke-Step "CTest cpu|abi Fast CI Suite (-j $CpuJobs)" {
-        ctest --test-dir $BuildDir -L "cpu|abi" -j $CpuJobs --output-on-failure
+        ctest --test-dir $BuildDirPath -L "cpu|abi" -j $CpuJobs --output-on-failure
     }
 }
 
 if ($Tier -in @("real", "all")) {
-    if (-not (Test-Path $Model)) {
-        throw "Real-model tier requires model directory at '$Model'"
-    }
+    $resolvedModel = Resolve-RequiredModelDir -TierLabel "Real-model"
     $results += Invoke-Step "Real-Model Module Checks (--real-model)" {
         $prevModel = $env:AILA_QWEN4EXP_MODEL_DIR
         try {
-            $env:AILA_QWEN4EXP_MODEL_DIR = $Model
-            & ".\$BuildDir\AilaQwen4ExpModuleTests.exe" --real-model
+            $env:AILA_QWEN4EXP_MODEL_DIR = $resolvedModel
+            & (Join-Path $BuildDirPath "AilaQwen4ExpModuleTests.exe") --real-model
         } finally {
             if ($null -eq $prevModel) {
                 Remove-Item Env:\AILA_QWEN4EXP_MODEL_DIR -ErrorAction SilentlyContinue
@@ -180,22 +202,20 @@ if ($Tier -in @("real", "all")) {
         }
     }
     $results += Invoke-Step "Real-Model Tolerance & E2E Generation (--model)" {
-        & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --model $Model
+        & (Join-Path $BuildDirPath "AilaQwen4ExpToleranceTests.exe") --model $resolvedModel
     }
     $results += Invoke-Step "Real-Model Preset & Interior Checkpoint (--preset-model)" {
-        & ".\$BuildDir\AilaQwen4ExpToleranceTests.exe" --preset-model $Model
+        & (Join-Path $BuildDirPath "AilaQwen4ExpToleranceTests.exe") --preset-model $resolvedModel
     }
     $results += Invoke-Step "Real-Model Prefill Benchmark (7764 tokens, chunk 8192)" {
-        pwsh -NoProfile -File "$RepoRoot\tools\prefill-bench.ps1" -Tokens @(7878) -Chunk 8192 -Model $Model -Exe "$BuildDir\Aila.exe"
+        pwsh -NoProfile -File "$RepoRoot\tools\prefill-bench.ps1" -Tokens @(7878) -Chunk 8192 -Model $resolvedModel -Exe (Join-Path $BuildDirPath "Aila.exe")
     }
 }
 
 if ($Tier -in @("decode", "all")) {
-    if (-not (Test-Path $Model)) {
-        throw "Decode tier requires model directory at '$Model'"
-    }
+    $resolvedModel = Resolve-RequiredModelDir -TierLabel "Decode"
     $results += Invoke-Step "Real-Model Decode Benchmark (256 / 512 tokens, greedy)" {
-        pwsh -NoProfile -File "$RepoRoot\tools\decode-bench.ps1" -Model $Model -Exe "$BuildDir\Aila.exe" -MaxTokens "256,512"
+        pwsh -NoProfile -File "$RepoRoot\tools\decode-bench.ps1" -Model $resolvedModel -Exe (Join-Path $BuildDirPath "Aila.exe") -MaxTokens "256,512"
     }
 }
 

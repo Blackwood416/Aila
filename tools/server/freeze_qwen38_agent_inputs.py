@@ -10,10 +10,10 @@ SOURCES = [
     ("src/inference/Model.cpp", 130, 330),
     ("src/inference/Session.cpp", 0, 210),
     ("src/server/HttpServer.cpp", 420, 690),
-    ("src/models/Qwen4ExpExpertCache.cpp", 2010, 2220),
-    ("src/models/Qwen4ExpBnb4Backend.cpp", 1730, 1900),
-    ("docs/plans/qwen38-bottleneck-2026-10-07.md", 0, 120),
-    ("tmp/q4e-htoff-base-worker.log", 900, 950),
+    ("src/models/Qwen4ExpAdaptiveCache.cpp", 0, 260),
+    ("src/models/Qwen4ExpForward.cpp", 0, 300),
+    ("docs/Qwen4Exp_A770.md", 0, 180),
+    ("src/models/Qwen4ExpSession.cpp", 0, 260),
 ]
 TASK = "\nExplain how this inference server handles a long request and reuses state on the next turn. Identify the important validation and ownership constraints using the supplied code."
 MARKER = "AILA_FIXED_AGENT_READ_20261007"

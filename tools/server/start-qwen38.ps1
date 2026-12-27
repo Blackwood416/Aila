@@ -1,6 +1,9 @@
 [CmdletBinding()]
 param(
-    [string]$Model = 'D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2',
+    [string]$Model = '',
+    [string]$BuildDir = 'build-aot',
+    [string]$ServerExe = '',
+    [string]$WorkerExe = '',
     [int]$Port = 8080,
     [int]$Context = 32768,
     [int]$PrefillChunk = 8192,
@@ -18,16 +21,30 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+
+function Resolve-RepoPath {
+    param([string]$Path)
+    if ([IO.Path]::IsPathRooted($Path)) { return $Path }
+    return [IO.Path]::GetFullPath((Join-Path $repoRoot $Path))
+}
+
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    $Model = $env:AILA_QWEN4EXP_MODEL_DIR
+}
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    throw 'Model directory not specified. Pass -Model <path> or set AILA_QWEN4EXP_MODEL_DIR.'
+}
+$resolvedModel = Resolve-RepoPath $Model
+if (-not (Test-Path -LiteralPath $resolvedModel -PathType Container)) {
+    throw "Model directory not found: $resolvedModel"
+}
+
 $env:AILA_Q4E_VRAM_RESERVE_MB = [string]$VramReserveMb
 if ($Warmup -and -not (Test-Path Env:AILA_INIT_WARMUP)) {
     $env:AILA_INIT_WARMUP = '1'
 }
 if (-not [string]::IsNullOrWhiteSpace($HotsetProfile)) {
-    $resolvedProfile = if ([IO.Path]::IsPathRooted($HotsetProfile)) {
-        $HotsetProfile
-    } else {
-        Join-Path $repoRoot $HotsetProfile
-    }
+    $resolvedProfile = Resolve-RepoPath $HotsetProfile
     if (-not (Test-Path -LiteralPath $resolvedProfile)) {
         throw "Hotset profile not found: $resolvedProfile"
     }
@@ -42,11 +59,26 @@ $resolvedDefaultTemp = if ($DefaultTemperature -ne 'auto') {
     '0.6'
 }
 
-$serverPath = Join-Path $repoRoot 'build-refactor-server/AilaServer.exe'
-$workerPath = Join-Path $repoRoot 'build-refactor/AilaWorker.exe'
+$resolvedBuildDir = Resolve-RepoPath $BuildDir
+$serverPath = if (-not [string]::IsNullOrWhiteSpace($ServerExe)) {
+    Resolve-RepoPath $ServerExe
+} else {
+    Join-Path $resolvedBuildDir 'AilaServer.exe'
+}
+$workerPath = if (-not [string]::IsNullOrWhiteSpace($WorkerExe)) {
+    Resolve-RepoPath $WorkerExe
+} else {
+    Join-Path $resolvedBuildDir 'AilaWorker.exe'
+}
+if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) {
+    throw "Server executable not found: $serverPath (pass -BuildDir or -ServerExe to override)"
+}
+if (-not (Test-Path -LiteralPath $workerPath -PathType Leaf)) {
+    throw "Worker executable not found: $workerPath (pass -BuildDir or -WorkerExe to override)"
+}
 $serverArgs = @(
     '--worker', $workerPath,
-    '--model', $Model,
+    '--model', $resolvedModel,
     '--backend', 'qwen4exp_nf4',
     '--kv-type', $KvType,
     '--model-id', 'qwen4exp',

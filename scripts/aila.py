@@ -155,6 +155,7 @@ PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
     ("tools/diagnostics", "test_doc_hygiene.py"),
     ("tools/diagnostics", "test_execution_trace.py"),
     ("tools/server", "test_gpu_run_guard.py"),
+    ("tools/server", "test_script_defaults.py"),
     ("tools/server", "test_service_baseline.py"),
     ("tools/server", "test_service_benchmark.py"),
 )

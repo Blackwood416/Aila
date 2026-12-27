@@ -56,8 +56,8 @@ pwsh -NoProfile -File tools/decode-bench.ps1 -MaxTokens @(256, 512)
 #>
 param(
     [Alias('Binary')]
-    [string]$Exe = 'build-refactor/Aila.exe',
-    [string]$Model = 'D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2',
+    [string]$Exe = 'build-aot/Aila.exe',
+    [string]$Model = '',
     [string]$Prompt = 'perf/qwen4exp/prompts/essay.json',
     [Alias('Tokens')]
     [object[]]$MaxTokens = @(256, 512),
@@ -75,7 +75,21 @@ function Resolve-RepoPath {
     return (Join-Path $repo $Path)
 }
 
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    $Model = $env:AILA_QWEN4EXP_MODEL_DIR
+}
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    throw 'Model directory not specified. Pass -Model <path> or set AILA_QWEN4EXP_MODEL_DIR.'
+}
+$Model = Resolve-RepoPath $Model
+if (-not (Test-Path -LiteralPath $Model -PathType Container)) {
+    throw "Model directory not found: $Model"
+}
+
 $Exe = Resolve-RepoPath $Exe
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    throw "Executable not found: $Exe (pass -Exe to override)"
+}
 $Prompt = Resolve-RepoPath $Prompt
 $work = Resolve-RepoPath $OutDir
 New-Item -ItemType Directory -Force -Path $work | Out-Null
