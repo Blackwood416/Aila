@@ -59,6 +59,12 @@ public:
         rebuild_special_token_index();
     }
 
+    void register_eos_token(int id) {
+        if (id < 0) return;
+        if (eos_id_ < 0) eos_id_ = id;
+        extra_eos_ids_.insert(id);
+    }
+
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
     int token_id(const std::string& token) const {
         auto it = token_to_id_.find(token);
@@ -77,8 +83,13 @@ public:
 
 private:
     // tokenizer.json BPE dialect. Qwen uses GPT-2 byte-to-unicode, while
-    // Gemma uses a SentencePiece-style space marker plus byte fallback.
+    // Gemma uses a SentencePiece-style space marker plus byte fallback, and
+    // Mistral v15 uses Tekken byte-level rank BPE (tekken.json).
     bool sentencepiece_bpe_ = false;
+    bool tekken_bpe_ = false;
+    int tekken_num_special_tokens_ = 0;
+    std::unordered_map<std::string, int> tekken_bytes_to_rank_;
+    int bos_id_ = -1;
 
     // 词表
     std::unordered_map<std::string, int> token_to_id_;
@@ -106,6 +117,7 @@ private:
     int im_end_id_ = 151645;
     int eos_id_ = 151645;
     int eot_id_ = 151643;
+    std::unordered_set<int> extra_eos_ids_;
     std::string chat_template_;
     std::string bos_token_;
     std::string eos_token_;
@@ -144,6 +156,9 @@ private:
     void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
 
     std::vector<std::string> pretokenize_sentencepiece(const std::string& text) const;
+    std::vector<std::string> pretokenize_tekken(std::string_view text) const;
+    std::vector<int> tekken_bpe_encode(const std::string& piece) const;
+    bool load_tekken_json(const std::string& tekken_path);
 
     // Byte-to-unicode 映射 (GPT-2 / Qwen 风格)
     static std::unordered_map<uint8_t, std::string> byte_to_unicode();

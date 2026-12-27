@@ -14,9 +14,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AILA_API_H = REPO_ROOT / "include" / "aila_api.h"
 AILA_INFERENCE_H = REPO_ROOT / "include" / "aila_inference.h"
-C_API_MD = REPO_ROOT / "docs" / "C_API.md"
-ASYNC_C_API_MD = REPO_ROOT / "docs" / "async-c-api.md"
-CHAT_FORMATTING_MD = REPO_ROOT / "docs" / "Chat_Formatting.md"
+C_API_MD = REPO_ROOT / "docs" / "serving" / "C_API.md"
+ASYNC_C_API_MD = REPO_ROOT / "docs" / "serving" / "async-c-api.md"
+CHAT_FORMATTING_MD = REPO_ROOT / "docs" / "serving" / "Chat_Formatting.md"
 
 
 def strip_c_comments(source: str) -> str:
@@ -106,17 +106,17 @@ class CApiDocsDriftTests(unittest.TestCase):
         self.assertEqual(
             missing_funcs,
             [],
-            f"Undocumented AILA_API functions in docs/C_API.md: {missing_funcs}",
+            f"Undocumented AILA_API functions in docs/serving/C_API.md: {missing_funcs}",
         )
         self.assertEqual(
             missing_enums,
             [],
-            f"Undocumented enums from include/aila_api.h in docs/C_API.md: {missing_enums}",
+            f"Undocumented enums from include/aila_api.h in docs/serving/C_API.md: {missing_enums}",
         )
         self.assertEqual(
             missing_structs,
             [],
-            f"Undocumented structs from include/aila_api.h in docs/C_API.md: {missing_structs}",
+            f"Undocumented structs from include/aila_api.h in docs/serving/C_API.md: {missing_structs}",
         )
 
     def test_aila_inference_header_symbols_documented_in_async_c_api_md(self) -> None:
@@ -126,7 +126,7 @@ class CApiDocsDriftTests(unittest.TestCase):
         self.assertIn(
             "include/aila_inference.h",
             doc,
-            "docs/async-c-api.md must explicitly name include/aila_inference.h",
+            "docs/serving/async-c-api.md must explicitly name include/aila_inference.h",
         )
 
         functions = extract_exported_functions(header, "AILA_INFERENCE_API")
@@ -143,17 +143,17 @@ class CApiDocsDriftTests(unittest.TestCase):
         self.assertEqual(
             missing_funcs,
             [],
-            f"Undocumented AILA_INFERENCE_API functions in docs/async-c-api.md: {missing_funcs}",
+            f"Undocumented AILA_INFERENCE_API functions in docs/serving/async-c-api.md: {missing_funcs}",
         )
         self.assertEqual(
             missing_enums,
             [],
-            f"Undocumented enums from include/aila_inference.h in docs/async-c-api.md: {missing_enums}",
+            f"Undocumented enums from include/aila_inference.h in docs/serving/async-c-api.md: {missing_enums}",
         )
         self.assertEqual(
             missing_structs,
             [],
-            f"Undocumented structs from include/aila_inference.h in docs/async-c-api.md: {missing_structs}",
+            f"Undocumented structs from include/aila_inference.h in docs/serving/async-c-api.md: {missing_structs}",
         )
 
     def test_forbidden_stale_references_absent(self) -> None:
@@ -164,19 +164,19 @@ class CApiDocsDriftTests(unittest.TestCase):
         self.assertNotRegex(
             async_doc,
             r"\baila_set_log_level\b",
-            "docs/async-c-api.md must not reference aila_set_log_level (use aila_inference_client_set_log_level)",
+            "docs/serving/async-c-api.md must not reference aila_set_log_level (use aila_inference_client_set_log_level)",
         )
 
         for stale in ("builtin:qwen3.5-fixed", "qwen3.5-hybrid"):
             self.assertNotIn(
                 stale,
                 c_api_doc,
-                f"docs/C_API.md must not contain stale metadata string {stale!r}",
+                f"docs/serving/C_API.md must not contain stale metadata string {stale!r}",
             )
             self.assertNotIn(
                 stale,
                 chat_doc,
-                f"docs/Chat_Formatting.md must not contain stale metadata string {stale!r}",
+                f"docs/serving/Chat_Formatting.md must not contain stale metadata string {stale!r}",
             )
 
     def test_missing_symbol_detection_reports_symbol_name(self) -> None:

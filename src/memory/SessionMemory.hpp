@@ -389,4 +389,72 @@ inline Qwen4ExpSessionResidencyPlan qwen4exp_plan_session_residency(
     return {req, admitted, reservedSessionBytes, expertCacheBytes, admitted < req};
 }
 
+
+inline SessionMemoryReservation muse_glimmer_session_memory(
+    const MuseGlimmerTextConfig& config, int capacity) {
+    const size_t layers = positive_memory_dimension(config.num_hidden_layers);
+    const size_t kvHeads = positive_memory_dimension(config.num_key_value_heads);
+    const size_t headDim = positive_memory_dimension(config.head_dim);
+    const size_t cap = positive_memory_dimension(capacity);
+    size_t total = 0;
+    for (size_t l = 0; l < layers; ++l) {
+        size_t kv_cap = cap;
+        if (config.is_sliding_layer(static_cast<int>(l)) && config.sliding_window > 0) {
+            kv_cap = std::min<size_t>(cap, static_cast<size_t>(config.sliding_window + 32));
+        }
+        const size_t layer_bytes = checked_memory_product(
+            checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                   checked_memory_product(kvHeads, headDim)),
+            kv_cap);
+        total = checked_memory_sum(total, layer_bytes);
+    }
+    return {total, 0};
+}
+
+inline SessionMemoryReservation mistral_large5_session_memory(
+    const MistralLarge5TextConfig& config, int capacity) {
+    const size_t layers = config.blocks.empty()
+        ? positive_memory_dimension(config.num_hidden_layers)
+        : positive_memory_dimension(config.blocks.size());
+    const size_t cap = positive_memory_dimension(capacity);
+    const size_t H = positive_memory_dimension(config.linear_num_key_heads);
+    const size_t nh = positive_memory_dimension(config.linear_num_householder);
+    const size_t kd = positive_memory_dimension(config.linear_key_head_dim);
+    const size_t vd = positive_memory_dimension(config.linear_value_head_dim);
+    const size_t K = positive_memory_dimension(config.linear_conv_kernel_dim);
+    const size_t conv_rows = (K > 1) ? (K - 1) : 0;
+    size_t total = 0;
+    for (size_t l = 0; l < layers; ++l) {
+        const bool is_linear = (l < config.blocks.size())
+            ? (config.blocks[l].mixer_type == "linear_attention")
+            : (l < config.hybrid_layer_pattern.size() ? (config.hybrid_layer_pattern[l] == 'L') : ((l % 4) != 3));
+        if (is_linear) {
+            const size_t q_dim = checked_memory_product(H, kd);
+            const size_t k_dim = checked_memory_product(checked_memory_product(H, nh), kd);
+            const size_t v_dim = checked_memory_product(checked_memory_product(H, nh), vd);
+            const size_t conv_cols = checked_memory_sum(checked_memory_sum(q_dim, k_dim), v_dim);
+            const size_t conv_bytes = checked_memory_product(
+                checked_memory_product(conv_rows, conv_cols), sizeof(uint16_t));
+            const size_t ssm_bytes = checked_memory_product(
+                checked_memory_product(H, checked_memory_product(vd, kd)), sizeof(float));
+            total = checked_memory_sum(total, checked_memory_sum(conv_bytes, ssm_bytes));
+        } else {
+            const size_t kvHeads = positive_memory_dimension(config.num_key_value_heads);
+            const size_t headDim = positive_memory_dimension(config.head_dim);
+            const size_t kv_bytes = checked_memory_product(
+                checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                       checked_memory_product(kvHeads, headDim)),
+                cap);
+            size_t idx_bytes = 0;
+            if (config.index_head_dim > 0) {
+                idx_bytes = checked_memory_product(
+                    checked_memory_product(static_cast<size_t>(config.index_head_dim), sizeof(uint16_t)),
+                    cap);
+            }
+            total = checked_memory_sum(total, checked_memory_sum(kv_bytes, idx_bytes));
+        }
+    }
+    return {total, 0};
+}
+
 } // namespace aila::memory

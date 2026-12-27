@@ -103,20 +103,41 @@ void Qwen4ExpAdaptiveCache::InitGeometry() {
     const int gu_rows = 2 * config_.moe_intermediate_size;
     geom_.gu_packed_bytes = static_cast<size_t>(gu_rows) * (config_.hidden_size / 2);
     geom_.gu_absmax_count = static_cast<size_t>(gu_rows) * (config_.hidden_size / config_.blocksize);
-    geom_.gu_absmax_bytes = geom_.gu_absmax_count * (config_.compact_nested ? sizeof(uint8_t) : sizeof(float));
 
     const int dn_rows = config_.hidden_size;
     geom_.dn_packed_bytes = static_cast<size_t>(dn_rows) * (config_.moe_intermediate_size / 2);
     geom_.dn_absmax_count = static_cast<size_t>(dn_rows) * (config_.moe_intermediate_size / config_.blocksize);
-    geom_.dn_absmax_bytes = geom_.dn_absmax_count * (config_.compact_nested ? sizeof(uint8_t) : sizeof(float));
 
-    geom_.compact_nested = config_.compact_nested;
+    geom_.is_mlx_affine = config_.is_mlx_affine;
+    if (config_.is_mlx_affine) {
+        geom_.compact_nested = false;
+        geom_.gu_absmax_bytes = geom_.gu_absmax_count * sizeof(bf16);
+        geom_.gu_biases_bytes = geom_.gu_absmax_count * sizeof(bf16);
+        geom_.dn_absmax_bytes = geom_.dn_absmax_count * sizeof(bf16);
+        geom_.dn_biases_bytes = geom_.dn_absmax_count * sizeof(bf16);
 
-    geom_.gu_packed_offset = 0;
-    geom_.gu_absmax_offset = geom_.gu_packed_bytes;
-    geom_.dn_packed_offset = geom_.gu_absmax_offset + geom_.gu_absmax_bytes;
-    geom_.dn_absmax_offset = geom_.dn_packed_offset + geom_.dn_packed_bytes;
-    geom_.slot_bytes = geom_.dn_absmax_offset + geom_.dn_absmax_bytes;
+        geom_.gu_packed_offset = 0;
+        geom_.gu_absmax_offset = geom_.gu_packed_offset + geom_.gu_packed_bytes;
+        geom_.gu_biases_offset = geom_.gu_absmax_offset + geom_.gu_absmax_bytes;
+        geom_.dn_packed_offset = geom_.gu_biases_offset + geom_.gu_biases_bytes;
+        geom_.dn_absmax_offset = geom_.dn_packed_offset + geom_.dn_packed_bytes;
+        geom_.dn_biases_offset = geom_.dn_absmax_offset + geom_.dn_absmax_bytes;
+        geom_.slot_bytes = geom_.dn_biases_offset + geom_.dn_biases_bytes;
+    } else {
+        geom_.gu_absmax_bytes = geom_.gu_absmax_count * (config_.compact_nested ? sizeof(uint8_t) : sizeof(float));
+        geom_.gu_biases_bytes = 0;
+        geom_.dn_absmax_bytes = geom_.dn_absmax_count * (config_.compact_nested ? sizeof(uint8_t) : sizeof(float));
+        geom_.dn_biases_bytes = 0;
+        geom_.compact_nested = config_.compact_nested;
+
+        geom_.gu_packed_offset = 0;
+        geom_.gu_absmax_offset = geom_.gu_packed_bytes;
+        geom_.gu_biases_offset = geom_.gu_absmax_offset + geom_.gu_absmax_bytes;
+        geom_.dn_packed_offset = geom_.gu_absmax_offset + geom_.gu_absmax_bytes;
+        geom_.dn_absmax_offset = geom_.dn_packed_offset + geom_.dn_packed_bytes;
+        geom_.dn_biases_offset = geom_.dn_absmax_offset + geom_.dn_absmax_bytes;
+        geom_.slot_bytes = geom_.dn_absmax_offset + geom_.dn_absmax_bytes;
+    }
 }
 
 bool Qwen4ExpAdaptiveCache::Allocate(
@@ -134,7 +155,7 @@ bool Qwen4ExpAdaptiveCache::Allocate(
         env::read_int("AILA_Q4E_PREFILL_STAGING_BANKS", config_.staging_banks),
         2, AdaptiveCacheConfig::kMaxStagingBanks);
     if (cfg.num_layers<=0 || cfg.num_experts_per_layer<=0 || cfg.hidden_size<=0 ||
-        cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || !cfg.compact_nested ||
+        cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || (!cfg.compact_nested && !cfg.is_mlx_affine) ||
         cfg.hidden_size%64 || cfg.moe_intermediate_size%64 || cfg.staging_slots_per_buffer<1 ||
         cfg.staging_slots_per_buffer>AdaptiveCacheConfig::kMaxStagingSlots || cfg.num_gpu_slots>cfg.num_layers*cfg.num_experts_per_layer) {
         if (error_message) *error_message="Invalid Qwen4Exp adaptive cache geometry";
@@ -208,7 +229,7 @@ bool Qwen4ExpAdaptiveCache::Allocate(
         env::read_int("AILA_Q4E_PREFILL_STAGING_BANKS", config_.staging_banks),
         2, AdaptiveCacheConfig::kMaxStagingBanks);
     if (cfg.num_layers<=0 || cfg.num_experts_per_layer<=0 || cfg.hidden_size<=0 ||
-        cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || !cfg.compact_nested ||
+        cfg.moe_intermediate_size<=0 || cfg.blocksize!=64 || (!cfg.compact_nested && !cfg.is_mlx_affine) ||
         cfg.hidden_size%64 || cfg.moe_intermediate_size%64 || cfg.staging_slots_per_buffer<1 ||
         cfg.staging_slots_per_buffer>AdaptiveCacheConfig::kMaxStagingSlots || cfg.num_gpu_slots>cfg.num_layers*cfg.num_experts_per_layer) {
         if (error_message) *error_message="Invalid Qwen4Exp adaptive cache geometry";
@@ -338,6 +359,17 @@ ops::MoeExpertSlotDev make_slot(const uint8_t* base, const ExpertSlotGeometry& g
                                int expert, const LayerNestedMetadata* m) {
     ops::MoeExpertSlotDev d{};
     if (!base) return d;
+    if (g.is_mlx_affine) {
+        d.gate_up_packed = base + g.gu_packed_offset;
+        d.down_packed = base + g.dn_packed_offset;
+        d.gate_up_nested.codes = base + g.gu_absmax_offset; // BF16 scales
+        d.gate_up_nested.nested_absmax = reinterpret_cast<const float*>(base + g.gu_biases_offset); // BF16 biases
+        d.gate_up_nested.blocksize = ops::kMoeMlx4SentinelBlocksize;
+        d.down_nested.codes = base + g.dn_absmax_offset; // BF16 scales
+        d.down_nested.nested_absmax = reinterpret_cast<const float*>(base + g.dn_biases_offset); // BF16 biases
+        d.down_nested.blocksize = ops::kMoeMlx4SentinelBlocksize;
+        return d;
+    }
     d.gate_up_packed=base+g.gu_packed_offset; d.down_packed=base+g.dn_packed_offset;
     d.gate_up_nested.codes=base+g.gu_absmax_offset; d.down_nested.codes=base+g.dn_absmax_offset;
     if (!m) return d; // raw payload inspection only, never used by production kernels
@@ -355,6 +387,18 @@ ops::MoeExpertSlotDev make_slot(const uint8_t* base, const ExpertSlotGeometry& g
     d.gate_up_nested.blocksize=d.down_nested.blocksize=256;
     return d;
 }
+
+aurex::MoeMlx4SlotDesc make_mlx4_slot(const uint8_t* base, const ExpertSlotGeometry& g) noexcept {
+    aurex::MoeMlx4SlotDesc d{};
+    if (!base || !g.is_mlx_affine) return d;
+    d.gate_up_weight = reinterpret_cast<const uint32_t*>(base + g.gu_packed_offset);
+    d.gate_up_scales = reinterpret_cast<const bf16*>(base + g.gu_absmax_offset);
+    d.gate_up_biases = reinterpret_cast<const bf16*>(base + g.gu_biases_offset);
+    d.down_weight    = reinterpret_cast<const uint32_t*>(base + g.dn_packed_offset);
+    d.down_scales    = reinterpret_cast<const bf16*>(base + g.dn_absmax_offset);
+    d.down_biases    = reinterpret_cast<const bf16*>(base + g.dn_biases_offset);
+    return d;
+}
 }
 ops::MoeExpertSlotDev Qwen4ExpAdaptiveCache::GetResidentSlotDev(
     int slot, const LayerNestedMetadata* nested) const {
@@ -365,6 +409,14 @@ ops::MoeExpertSlotDev Qwen4ExpAdaptiveCache::GetStagingSlotDev(
     if (slot<0 || slot>=config_.staging_slots_per_buffer) return {};
     const int bank=(pp%config_.staging_banks+config_.staging_banks)%config_.staging_banks;
     return make_slot(GetStagingSlotDevicePtr(bank,slot),geom_,staging_experts_[bank][slot],nested);
+}
+aurex::MoeMlx4SlotDesc Qwen4ExpAdaptiveCache::GetResidentMlx4SlotDesc(int slot_id) const noexcept {
+    return make_mlx4_slot(GetSlotDevicePtr(slot_id), geom_);
+}
+aurex::MoeMlx4SlotDesc Qwen4ExpAdaptiveCache::GetStagingMlx4SlotDesc(int pp, int slot) const noexcept {
+    if (slot < 0 || slot >= config_.staging_slots_per_buffer) return {};
+    const int bank = (pp % config_.staging_banks + config_.staging_banks) % config_.staging_banks;
+    return make_mlx4_slot(GetStagingSlotDevicePtr(bank, slot), geom_);
 }
 
 std::vector<uint8_t*> Qwen4ExpAdaptiveCache::InitializeResidency(

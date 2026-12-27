@@ -15,6 +15,11 @@ double InferenceEngine::benchmark_prefill(const std::vector<int>& token_ids) {
             } else if (auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get())) {
                 impl_->benchmark_seed_token_ = impl_->dflash2_->PrefillQwen35(
                     *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, ids_i32);
+            } else if (auto* mg_df = dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get())) {
+                impl_->benchmark_seed_token_ = impl_->dflash2_->PrefillMuseGlimmer(
+                    *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, ids_i32);
+            } else {
+                throw std::runtime_error("DFlash2 benchmark_prefill: unsupported backend");
             }
             impl_->ctx_->synchronize();
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -66,6 +71,10 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
             impl_->dflash2_->ResetStats();
             auto* q4e_df = dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get());
             auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get());
+            auto* mg_df = dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get());
+            if (!q4e_df && !q35_df && !mg_df) {
+                throw std::runtime_error("DFlash2 benchmark_decode: unsupported backend");
+            }
             auto never_eos = [](int32_t) { return false; };
             int32_t anchor = impl_->benchmark_seed_token_;
             int emitted = 0;
@@ -76,9 +85,13 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
                     ? impl_->dflash2_->StepGreedyQwen4Exp(
                           *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_),
                           *impl_->dflash2_state_, anchor, rem, never_eos)
-                    : impl_->dflash2_->StepGreedyQwen35(
-                          *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
-                          *impl_->dflash2_state_, anchor, rem, never_eos);
+                    : (q35_df
+                        ? impl_->dflash2_->StepGreedyQwen35(
+                              *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
+                              *impl_->dflash2_state_, anchor, rem, never_eos)
+                        : impl_->dflash2_->StepMuseGlimmer(
+                              *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_),
+                              *impl_->dflash2_state_, anchor, rem, never_eos));
                 emitted += static_cast<int>(step.emitted_tokens.size());
                 if (step.emitted_tokens.empty()) break;
                 anchor = step.next_anchor;
@@ -106,6 +119,33 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
                 Tensor& logits = q4e_bench->Forward(*impl_->ctx_, sess, dev_tok, 1, opts);
                 int next_tok = -1;
                 if (!q4e_bench->ConsumeLastL0Argmax(&next_tok)) {
+                    ops::argmax(*impl_->ctx_, logits, impl_->config_.vocab_size, dev_out);
+                    impl_->ctx_->memcpy_d2h(&next_tok, dev_out, sizeof(int));
+                }
+                cur_tok = next_tok;
+            }
+            impl_->ctx_->synchronize();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            impl_->benchmark_seed_token_ = cur_tok;
+            impl_->benchmark_seed_ready_ = true;
+            impl_->ctx_->free_device(dev_tok);
+            impl_->ctx_->free_device(dev_out);
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        if (auto* ml5_bench = dynamic_cast<MistralLarge5Backend*>(impl_->backend_.get());
+            ml5_bench != nullptr && !bench_gen_cfg.do_sample && !bench_gen_cfg.has_penalties()) {
+            int cur_tok = impl_->benchmark_seed_token_;
+            int* dev_tok = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+            int* dev_out = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+            auto& sess = ml5_bench->DefaultSession(*impl_->ctx_);
+            for (int i = 0; i < num_tokens; ++i) {
+                ForwardOptions opts;
+                opts.need_logits = true;
+                opts.host_token_ids = &cur_tok;
+                opts.skip_logits_d2d_if_l0_argmax = true;
+                Tensor& logits = ml5_bench->Forward(*impl_->ctx_, sess, dev_tok, 1, opts);
+                int next_tok = -1;
+                if (!ml5_bench->ConsumeLastL0Argmax(&next_tok)) {
                     ops::argmax(*impl_->ctx_, logits, impl_->config_.vocab_size, dev_out);
                     impl_->ctx_->memcpy_d2h(&next_tok, dev_out, sizeof(int));
                 }

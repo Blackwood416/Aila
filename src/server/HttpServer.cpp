@@ -19,6 +19,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "server/HttpServerHelpers.hpp"
 #include "core/GpuTopologyGuard.hpp"
 #include "utils/Win32Utf8.hpp"
+#include "chat/BuiltinTemplates.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/MediaWorkerClient.hpp"
@@ -399,6 +400,8 @@ public:
         chat.family = (this->options.backend == "qwen3_nf4" || this->options.backend == "qwen3_bf16")
             ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
+            : this->options.backend == "muse_glimmer_mlx4" ? ModelFamily::MuseGlimmer
+            : this->options.backend == "mistral_large5_mxfp4" ? ModelFamily::MistralLarge5
             : this->options.backend == "diffusion_gemma_nf4" ? ModelFamily::DiffusionGemma
             : ModelFamily::Qwen35Hybrid;
         persistentLoaded = this->options.persistentConfigLoaded;
@@ -412,7 +415,7 @@ public:
         cachedStreamBufferBytes.store(this->options.streamBufferBytes, std::memory_order_relaxed);
         cachedStreamStallTimeoutMs.store(this->options.streamStallTimeout.count(), std::memory_order_relaxed);
         serviceStartedAt = Clock::now();
-        engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "diffusion_gemma_nf4");
+        engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "mistral_large5_mxfp4" || this->options.backend == "diffusion_gemma_nf4");
         std::string dfModel;
         if (const auto it = this->options.env.find("AILA_DFLASH2_MODEL"); it != this->options.env.end()) {
             dfModel = it->second;
@@ -514,9 +517,16 @@ public:
         chat.prefillChunkSize = std::min(options.prefillChunkSize, chat.maxPromptTokens);
         chat.allowVision = hasVision;
         chat.maxVisionImages = maxVision;
-        chat.reasoningEffort = tokenizer
-            ? chat::inspect_reasoning_effort_capabilities(tokenizer->chat_template())
-            : chat::ReasoningEffortCapabilities{};
+        if (tokenizer) {
+            const std::string& tpl = !tokenizer->chat_template().empty()
+                ? tokenizer->chat_template()
+                : (chat.family == ModelFamily::MistralLarge5
+                       ? chat::mistral_tekken_v15_chat_template()
+                       : std::string());
+            chat.reasoningEffort = chat::inspect_reasoning_effort_capabilities(tpl);
+        } else {
+            chat.reasoningEffort = chat::ReasoningEffortCapabilities{};
+        }
         maxNewTokensCeiling = std::max<uint32_t>(1, newCeiling);
         if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
             options.maxNewTokens = maxNewTokensCeiling;
@@ -5893,6 +5903,8 @@ int RunHttpServer(const ServerOptions& options,
                             else if (options.backend == "qwen35_nf4") wModel = wClient->LoadQwen35(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else if (options.backend == "qwen35_bf16") wModel = wClient->LoadQwen35Bf16(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else if (options.backend == "qwen4exp_nf4") wModel = wClient->LoadQwen4Exp(options.modelDirectory.u8string(), wModelOpts, 10min);
+                            else if (options.backend == "muse_glimmer_mlx4") wModel = wClient->LoadMuseGlimmer(options.modelDirectory.u8string(), wModelOpts, 10min);
+                            else if (options.backend == "mistral_large5_mxfp4") wModel = wClient->LoadMistralLarge5(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
 
                             if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)

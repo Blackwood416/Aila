@@ -97,7 +97,11 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
     spec.quantization = {};
 
     simdjson::dom::element quant_elem;
-    if (root.at_key("quantization_config").get(quant_elem) != simdjson::SUCCESS) {
+    bool has_quant = (root.at_key("quantization_config").get(quant_elem) == simdjson::SUCCESS);
+    if (!has_quant) {
+        has_quant = (root.at_key("quantization").get(quant_elem) == simdjson::SUCCESS);
+    }
+    if (!has_quant) {
         return;
     }
 
@@ -113,6 +117,29 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
     quant.bnb_4bit_compute_dtype = read_string(quant_elem, "bnb_4bit_compute_dtype");
     quant.bnb_4bit_quant_storage = read_string(quant_elem, "bnb_4bit_quant_storage");
     read_bool(quant_elem, "bnb_4bit_use_double_quant", quant.bnb_4bit_use_double_quant);
+
+    read_int64(quant_elem, "bits", quant.bits);
+    read_int64(quant_elem, "group_size", quant.group_size);
+    quant.mode = read_string(quant_elem, "mode");
+
+    // MLX checkpoints often omit quant_method and encode {bits, group_size, mode: "affine"}
+    // under quantization / quantization_config.
+    if (quant.quant_method.empty() && quant.bits > 0 && quant.group_size > 0) {
+        if (quant.mode.empty()) {
+            quant.mode = "affine";
+        }
+        if (quant.mode == "affine" &&
+            (quant.bits == 2 || quant.bits == 3 || quant.bits == 4 ||
+             quant.bits == 5 || quant.bits == 6 || quant.bits == 8)) {
+            quant.quant_method = "mlx_affine";
+            quant.load_in_4bit = (quant.bits == 4);
+            quant.load_in_8bit = (quant.bits == 8);
+        } else if (quant.mode == "mxfp4" && quant.bits == 4 && quant.group_size == 32) {
+            quant.quant_method = "mlx_mxfp4";
+            quant.load_in_4bit = true;
+            quant.load_in_8bit = false;
+        }
+    }
 }
 
 void parse_qwen3_dense(simdjson::dom::element root, ModelSpec& spec) {
@@ -785,6 +812,232 @@ void parse_diffusion_gemma_generation_config(const std::string& model_dir,
     }
 }
 
+void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
+    spec.family = ModelFamily::MuseGlimmer;
+    auto& cfg = spec.muse_glimmer;
+
+    simdjson::dom::element tc = root;
+    simdjson::dom::element text_elem;
+    if (root.at_key("text_config").get(text_elem) == simdjson::SUCCESS &&
+        text_elem.is_object()) {
+        tc = text_elem;
+    }
+
+    read_int64(tc, "hidden_size", cfg.hidden_size);
+    read_int64(tc, "intermediate_size", cfg.intermediate_size);
+    read_int64(tc, "num_hidden_layers", cfg.num_hidden_layers);
+    read_int64(tc, "num_attention_heads", cfg.num_attention_heads);
+    read_int64(tc, "num_key_value_heads", cfg.num_key_value_heads);
+    read_int64(tc, "head_dim", cfg.head_dim);
+    read_int64(tc, "vocab_size", cfg.vocab_size);
+    read_int64(tc, "max_position_embeddings", cfg.max_position_embeddings);
+    read_int64(tc, "sliding_window", cfg.sliding_window);
+    read_float(tc, "rms_norm_eps", cfg.rms_norm_eps);
+    read_float(tc, "post_norm_eps", cfg.post_norm_eps);
+    read_float(tc, "output_multiplier", cfg.output_multiplier);
+    read_float(tc, "final_logit_softcapping", cfg.final_logit_softcapping);
+    read_bool(tc, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_int64(tc, "bos_token_id", cfg.bos_token_id);
+
+    // Normalize qk_scale_factor across raw native (~43.78) vs pre-folded HF (~3.87)
+    float explicit_scale_q = 0.0f;
+    if (read_float(tc, "scale_query_by", explicit_scale_q) && explicit_scale_q > 0.0f) {
+        cfg.qk_scale_factor = explicit_scale_q;
+    } else if (read_float(tc, "qk_scale_factor", cfg.qk_scale_factor)) {
+        const float sqrt_hd = std::sqrt(static_cast<float>(std::max(1, cfg.head_dim)));
+        if (cfg.qk_scale_factor >= sqrt_hd) {
+            cfg.qk_scale_factor /= sqrt_hd;
+        }
+    }
+
+    read_float(tc, "rope_theta", cfg.rope_theta);
+    simdjson::dom::element rp_elem;
+    if (tc.at_key("rope_parameters").get(rp_elem) == simdjson::SUCCESS && rp_elem.is_object()) {
+        read_float(rp_elem, "rope_theta", cfg.rope_theta);
+    }
+
+    cfg.eos_token_ids.clear();
+    auto append_unique_eos = [&](int id) {
+        if (id < 0) return;
+        if (std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), id) == cfg.eos_token_ids.end()) {
+            cfg.eos_token_ids.push_back(id);
+        }
+    };
+    std::vector<int> top_eos, tc_eos;
+    if (read_int64_array(root, "eos_token_id", top_eos)) {
+        for (int id : top_eos) append_unique_eos(id);
+    }
+    if (read_int64_array(tc, "eos_token_id", tc_eos)) {
+        for (int id : tc_eos) append_unique_eos(id);
+    }
+
+    cfg.layer_types.clear();
+    simdjson::dom::element lt_elem;
+    if (tc.at_key("layer_types").get(lt_elem) == simdjson::SUCCESS && lt_elem.is_array()) {
+        for (auto item : lt_elem.get_array()) {
+            std::string_view sv;
+            if (item.get_string().get(sv) == simdjson::SUCCESS) {
+                cfg.layer_types.emplace_back(sv);
+            }
+        }
+    }
+    if (static_cast<int>(cfg.layer_types.size()) != cfg.num_hidden_layers) {
+        cfg.layer_types.clear();
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_types.push_back((i % 4 == 3) ? "full_attention" : "sliding_attention");
+        }
+    }
+
+    cfg.layer_rope_theta.clear();
+    simdjson::dom::element lrt_elem;
+    if (tc.at_key("layer_rope_theta").get(lrt_elem) == simdjson::SUCCESS && lrt_elem.is_array()) {
+        for (auto item : lrt_elem.get_array()) {
+            double dv = 0.0;
+            int64_t iv = 0;
+            if (item.get_double().get(dv) == simdjson::SUCCESS) {
+                cfg.layer_rope_theta.push_back(static_cast<float>(dv));
+            } else if (item.get_int64().get(iv) == simdjson::SUCCESS) {
+                cfg.layer_rope_theta.push_back(static_cast<float>(iv));
+            }
+        }
+    }
+    if (static_cast<int>(cfg.layer_rope_theta.size()) != cfg.num_hidden_layers) {
+        cfg.layer_rope_theta.clear();
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_rope_theta.push_back(cfg.is_sliding_layer(i) ? cfg.rope_theta : 0.0f);
+        }
+    }
+}
+
+void parse_mistral_large5(simdjson::dom::element root, ModelSpec& spec) {
+    spec.family = ModelFamily::MistralLarge5;
+    auto& cfg = spec.mistral_large5;
+
+    simdjson::dom::element tc = root;
+    simdjson::dom::element text_elem;
+    if (root.at_key("text_config").get(text_elem) == simdjson::SUCCESS &&
+        text_elem.is_object()) {
+        tc = text_elem;
+    }
+
+    read_int64(tc, "hidden_size", cfg.hidden_size);
+    read_int64(tc, "intermediate_size", cfg.intermediate_size);
+    read_int64(tc, "head_dim", cfg.head_dim);
+    read_int64(tc, "num_hidden_layers", cfg.num_hidden_layers);
+    read_int64(tc, "num_attention_heads", cfg.num_attention_heads);
+    read_int64(tc, "num_key_value_heads", cfg.num_key_value_heads);
+    read_float(tc, "rms_norm_eps", cfg.rms_norm_eps);
+    read_int64(tc, "vocab_size", cfg.vocab_size);
+    read_bool(tc, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_int64(tc, "max_position_embeddings", cfg.max_position_embeddings);
+    cfg.hybrid_layer_pattern = read_string(tc, "hybrid_layer_pattern", cfg.hybrid_layer_pattern);
+    read_float(tc, "activation_tanh_clamp_scale", cfg.activation_tanh_clamp_scale);
+    read_bool(tc, "unemb_logits_in_fp32", cfg.unemb_logits_in_fp32);
+    read_int64(tc, "num_residual_streams", cfg.num_residual_streams);
+    read_float(tc, "wide_residual_max_forget", cfg.wide_residual_max_forget);
+
+    read_int64(tc, "linear_num_key_heads", cfg.linear_num_key_heads);
+    read_int64(tc, "linear_num_value_heads", cfg.linear_num_value_heads);
+    read_int64(tc, "linear_key_head_dim", cfg.linear_key_head_dim);
+    read_int64(tc, "linear_value_head_dim", cfg.linear_value_head_dim);
+    read_int64(tc, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
+    read_int64(tc, "linear_num_householder", cfg.linear_num_householder);
+    simdjson::dom::element lb_elem;
+    if (tc.at_key("linear_decay_lower_bound").get(lb_elem) == simdjson::SUCCESS && !lb_elem.is_null()) {
+        double dv = 0.0;
+        int64_t iv = 0;
+        if (lb_elem.get_double().get(dv) == simdjson::SUCCESS) {
+            cfg.has_linear_decay_lower_bound = true;
+            cfg.linear_decay_lower_bound = static_cast<float>(dv);
+        } else if (lb_elem.get_int64().get(iv) == simdjson::SUCCESS) {
+            cfg.has_linear_decay_lower_bound = true;
+            cfg.linear_decay_lower_bound = static_cast<float>(iv);
+        }
+    }
+
+    read_int64(tc, "index_topk", cfg.index_topk);
+    read_int64(tc, "index_n_heads", cfg.index_n_heads);
+    read_int64(tc, "index_head_dim", cfg.index_head_dim);
+    read_float(tc, "indexer_norm_eps", cfg.indexer_norm_eps);
+
+    read_int64(tc, "n_routed_experts", cfg.n_routed_experts);
+    read_int64(tc, "n_shared_experts", cfg.n_shared_experts);
+    read_int64(tc, "num_experts_per_tok", cfg.num_experts_per_tok);
+    read_float(tc, "routed_scaling_factor", cfg.routed_scaling_factor);
+    read_int64(tc, "moe_intermediate_size", cfg.moe_intermediate_size);
+    read_int64(tc, "moe_latent_size", cfg.moe_latent_size);
+    cfg.router_bias_space = read_string(tc, "router_bias_space", cfg.router_bias_space);
+    read_bool(tc, "norm_topk_prob", cfg.norm_topk_prob);
+
+    read_int64(root, "bos_token_id", cfg.bos_token_id);
+    read_int64(tc, "bos_token_id", cfg.bos_token_id);
+    read_int64(root, "eos_token_id", cfg.eos_token_id);
+    read_int64(tc, "eos_token_id", cfg.eos_token_id);
+
+    std::vector<std::string> layer_types;
+    std::vector<std::string> ffn_types;
+    std::vector<std::string> idx_pat;
+
+    simdjson::dom::element lt_elem;
+    if (tc.at_key("layer_types").get(lt_elem) == simdjson::SUCCESS && lt_elem.is_array()) {
+        for (auto item : lt_elem.get_array()) {
+            std::string_view sv;
+            if (item.get_string().get(sv) == simdjson::SUCCESS) layer_types.emplace_back(sv);
+        }
+    }
+    simdjson::dom::element ft_elem;
+    if (tc.at_key("ffn_layer_types").get(ft_elem) == simdjson::SUCCESS && ft_elem.is_array()) {
+        for (auto item : ft_elem.get_array()) {
+            std::string_view sv;
+            if (item.get_string().get(sv) == simdjson::SUCCESS) ffn_types.emplace_back(sv);
+        }
+    }
+    if (layer_types.empty() || ffn_types.size() != layer_types.size()) {
+        layer_types.clear();
+        ffn_types.clear();
+        for (char ch : cfg.hybrid_layer_pattern) {
+            if (ch == 'M') {
+                layer_types.emplace_back("linear_attention");
+                ffn_types.emplace_back("none");
+            } else if (ch == '*') {
+                layer_types.emplace_back("full_attention");
+                ffn_types.emplace_back("none");
+            } else if (ch == '-' && !ffn_types.empty()) {
+                ffn_types.back() = "dense";
+            } else if (ch == 'E' && !ffn_types.empty()) {
+                ffn_types.back() = "moe";
+            }
+        }
+    }
+    simdjson::dom::element ip_elem;
+    if (tc.at_key("index_topk_pattern").get(ip_elem) == simdjson::SUCCESS && ip_elem.is_array()) {
+        for (auto item : ip_elem.get_array()) {
+            std::string_view sv;
+            if (item.get_string().get(sv) == simdjson::SUCCESS) idx_pat.emplace_back(sv);
+        }
+    }
+
+    cfg.blocks.clear();
+    cfg.blocks.reserve(layer_types.size());
+    for (size_t i = 0; i < layer_types.size(); ++i) {
+        MistralLarge5BlockSpec b;
+        b.block_idx = static_cast<int>(i);
+        b.mixer_type = layer_types[i];
+        b.ffn_type = (i < ffn_types.size()) ? ffn_types[i] : "none";
+        b.has_indexer = (i < idx_pat.size()) ? (idx_pat[i] == "F") : (b.mixer_type == "full_attention");
+        cfg.blocks.push_back(std::move(b));
+    }
+    cfg.num_hidden_layers = static_cast<int>(cfg.blocks.size());
+
+    if (!spec.quantization.enabled()) {
+        spec.quantization.quant_method = "mlx_mxfp4";
+        spec.quantization.mode = "mxfp4";
+        spec.quantization.bits = 4;
+        spec.quantization.group_size = 32;
+        spec.quantization.load_in_4bit = true;
+    }
+}
+
 } // namespace
 
 bool load_from_dir(const std::string& model_dir,
@@ -846,6 +1099,10 @@ bool load_from_dir(const std::string& model_dir,
         } else if (spec.model_type == "diffusion_gemma") {
             parse_diffusion_gemma(root, spec);
             parse_diffusion_gemma_generation_config(model_dir, spec);
+        } else if (spec.model_type == "muse_glimmer" || spec.model_type == "muse_glimmer_text") {
+            parse_muse_glimmer(root, spec);
+        } else if (spec.model_type == "mistral_large5" || spec.model_type == "mistral_large5_text") {
+            parse_mistral_large5(root, spec);
         } else {
             parse_qwen3_dense(root, spec);
         }

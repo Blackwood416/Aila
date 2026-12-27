@@ -143,6 +143,21 @@ size_t ModelWeights::release_unused_shards(const std::vector<std::string>& keep_
     return released;
 }
 
+size_t ModelWeights::release_shard(size_t shard_index) {
+    if (shard_index >= mmaps_.size() || !mmaps_[shard_index]) {
+        return 0;
+    }
+    mmaps_[shard_index].reset();
+    for (auto it = host_index_.begin(); it != host_index_.end();) {
+        if (it->second.shard_index == shard_index) {
+            it = host_index_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return 1;
+}
+
 
 // ============================================================
 // DataType -> aila::DType 转换
@@ -156,6 +171,8 @@ aila::DType to_aila_dtype(DataType dt) {
         case DT_F64:  return aila::DType::f64;
         case DT_U8:   return aila::DType::u8;
         case DT_S8:   return aila::DType::s8;
+        case DT_I32:  return aila::DType::s32;
+        case DT_U32:  return aila::DType::u32;
         default:
             throw std::runtime_error("Unsupported data type");
     }
@@ -211,6 +228,7 @@ size_t safetensors_dtype_size(DataType dt) {
             return 2;
         case DT_F32:
         case DT_I32:
+        case DT_U32:
             return 4;
         case DT_F64:
         case DT_I64:
@@ -420,6 +438,8 @@ std::vector<std::string> ParseHeader(const std::string& header,
                 meta.dtype = DT_S8;
             } else if (dtype == "I32" || dtype == "int32") {
                 meta.dtype = DT_I32;
+            } else if (dtype == "U32" || dtype == "uint32") {
+                meta.dtype = DT_U32;
             } else if (dtype == "I64" || dtype == "int64") {
                 meta.dtype = DT_I64;
             } else {
@@ -1257,4 +1277,96 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
 
 ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context& ctx, bool include_visual) {
     return LoadModelWeightsLazy(model_dir, &ctx, include_visual);
+}
+
+
+bool LoadMlxAffineWeightRef(Context& ctx,
+                            ModelWeights& weights,
+                            const std::string& name,
+                            MlxAffineWeightRef& out,
+                            int bits_hint,
+                            int group_size_hint,
+                            std::string* error_message) {
+    out = {};
+    std::string prefix = name;
+    constexpr const char* kWeightSuffix = ".weight";
+    const size_t suffix_len = 7;
+    if (prefix.size() > suffix_len &&
+        prefix.compare(prefix.size() - suffix_len, suffix_len, kWeightSuffix) == 0) {
+        prefix.resize(prefix.size() - suffix_len);
+    }
+
+    const std::string weight_name = prefix + ".weight";
+    const std::string scales_name = prefix + ".scales";
+    const std::string biases_name = prefix + ".biases";
+    out.name = weight_name;
+
+    auto ensure_gpu = [&](const std::string& tensor_name) -> Tensor* {
+        if (!weights.has(tensor_name)) {
+            if (!weights.has_host(tensor_name)) {
+                return nullptr;
+            }
+            return &weights.upload(tensor_name, ctx);
+        }
+        return &weights.get(tensor_name);
+    };
+
+    Tensor* w = ensure_gpu(weight_name);
+    Tensor* s = ensure_gpu(scales_name);
+    Tensor* b = ensure_gpu(biases_name);
+    if (!w || !s || !b) {
+        set_error(error_message, "Missing MLX affine tensors (.weight/.scales/.biases) for: " + prefix);
+        return false;
+    }
+    if (w->dtype() != aila::DType::u32) {
+        set_error(error_message, "MLX affine packed weight must be U32: " + weight_name);
+        return false;
+    }
+    if (s->dtype() != b->dtype() ||
+        (s->dtype() != aila::DType::bf16 && s->dtype() != aila::DType::f32)) {
+        set_error(error_message, "MLX affine scales/biases must share BF16 or F32 dtype: " + prefix);
+        return false;
+    }
+    if (w->ndim() != 2 || s->ndim() != 2 || b->ndim() != 2) {
+        set_error(error_message, "MLX affine tensors must be 2D: " + prefix);
+        return false;
+    }
+    if (s->shape(0) != w->shape(0) || b->shape(0) != w->shape(0) || s->shape(1) != b->shape(1)) {
+        set_error(error_message, "MLX affine scales/biases shape mismatch: " + prefix);
+        return false;
+    }
+
+    int resolved_bits = 0;
+    int resolved_gs = 0;
+    int matches = 0;
+    const int bit_candidates[6] = {2, 3, 4, 5, 6, 8};
+    const int gs_candidates[3] = {32, 64, 128};
+    const int64_t total_bits = w->shape(1) * 32;
+    for (int bc : bit_candidates) {
+        if (bits_hint > 0 && bc != bits_hint) continue;
+        if ((total_bits % bc) != 0) continue;
+        const int64_t in_f = total_bits / bc;
+        for (int gc : gs_candidates) {
+            if (group_size_hint > 0 && gc != group_size_hint) continue;
+            if (s->shape(1) * gc == in_f) {
+                resolved_bits = bc;
+                resolved_gs = gc;
+                ++matches;
+            }
+        }
+    }
+    if (matches != 1) {
+        set_error(error_message,
+                  "Could not unambiguously resolve MLX affine (bits, group_size) for: " + prefix);
+        return false;
+    }
+
+    out.packed_weight = w;
+    out.scales = s;
+    out.biases = b;
+    out.bits = resolved_bits;
+    out.group_size = resolved_gs;
+    out.out_features = w->shape(0);
+    out.in_features = total_bits / resolved_bits;
+    return true;
 }

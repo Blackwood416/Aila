@@ -8,6 +8,8 @@
 #include "models/Qwen3Backend.hpp"
 #include "models/Qwen35HybridBackend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
+#include "models/MuseGlimmerBackend.hpp"
+#include "models/MistralLarge5Backend.hpp"
 #include "models/DFlash2Runtime.hpp"
 #include "models/Qwen4ExpMtpRuntime.hpp"
 #include "models/Qwen4ExpStateDigest.hpp"
@@ -390,7 +392,8 @@ public:
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
             model->device->context.check_device_allocation(model->sessionReservationBytes);
-            if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
+            if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
+                          std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                 initializedCache = ModelBackend().CreateSession(
                     model->device->context, options.maxRecurrentSnapshots);
             } else {
@@ -434,7 +437,8 @@ public:
                                                     const SamplingInput* sampling = nullptr) override {
         if (model->dflash2) {
             if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
-                          !std::is_same_v<Backend, Qwen35HybridBackend>) {
+                          !std::is_same_v<Backend, Qwen35HybridBackend> &&
+                          !std::is_same_v<Backend, MuseGlimmerBackend>) {
                 (void)pending; (void)selector; (void)maxWidth; (void)sampling;
                 return std::nullopt;
             } else {
@@ -496,8 +500,12 @@ public:
                         step = model->dflash2->StepQwen4Exp(
                             device.context, ModelBackend(), *cache, *dflash2State,
                             pending, effWidth, isStop, dfSamplePtr);
-                    } else {
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         step = model->dflash2->StepQwen35(
+                            device.context, ModelBackend(), *cache, *dflash2State,
+                            pending, effWidth, isStop, dfSamplePtr);
+                    } else {
+                        step = model->dflash2->StepMuseGlimmer(
                             device.context, ModelBackend(), *cache, *dflash2State,
                             pending, effWidth, isStop, dfSamplePtr);
                     }
@@ -565,11 +573,16 @@ public:
         }
     }
     const void* DecodeBatchKey() const noexcept override {
+        if constexpr (std::is_same_v<Backend, MuseGlimmerBackend> ||
+                      std::is_same_v<Backend, MistralLarge5Backend>) {
+            return nullptr;
+        } else {
         if (!ModelBackend().SupportsDecodeBatch()) return nullptr;
         if (model->dflash2 || model->mtp) {
             return SupportsPipelineSpecPingPong() ? model.get() : nullptr;
         }
         return model.get();
+        }
     }
 
     void Reset() override {
@@ -1186,20 +1199,22 @@ private:
                 ~DFlash2CaptureGuard() {
                     if (rt && b) {
                         if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
-                                      std::is_same_v<Backend, Qwen35HybridBackend>) {
+                                      std::is_same_v<Backend, Qwen35HybridBackend> ||
+                                      std::is_same_v<Backend, MuseGlimmerBackend>) {
                             rt->EndAuxCapture(*b);
                         }
                     }
                 }
             } dflash2Guard{};
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
-                          std::is_same_v<Backend, Qwen35HybridBackend>) {
+                          std::is_same_v<Backend, Qwen35HybridBackend> ||
+                          std::is_same_v<Backend, MuseGlimmerBackend>) {
                 SyncPendingAuxL0();
                 if (model->dflash2 && dflash2State) {
                     bool visionActive = false;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                         visionActive = cache->HasVisionOrMrope();
-                    } else {
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         visionActive = !appliedVisionSpans.empty();
                     }
                     const bool contiguous = (dflash2StartPos == 0) ||
@@ -1214,7 +1229,8 @@ private:
             }
             {
                 ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
-                if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
+                if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
+                              std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     if (sampling && sampling->legacyPrefillLogits) {
                         // The old Hybrid ABI samples row zero from its multi-row
                         // continuation output. Keep that compatibility choice
@@ -1280,6 +1296,14 @@ private:
                             static_cast<int>(tokenIds.size()), options);
                     } else if constexpr (std::is_same_v<Backend, Qwen3Backend>) {
                         ForwardOptions options;
+                        options.host_token_ids = tokenIds.data();
+                        forwardedLogits = &ModelBackend().Forward(
+                            context, *cache, slot.tokenIds.data_as<int>(),
+                            static_cast<int>(tokenIds.size()), options);
+                    } else if constexpr (std::is_same_v<Backend, MuseGlimmerBackend> ||
+                                         std::is_same_v<Backend, MistralLarge5Backend>) {
+                        ForwardOptions options;
+                        options.need_logits = (sampling != nullptr || captureLogits);
                         options.host_token_ids = tokenIds.data();
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
@@ -1946,6 +1970,10 @@ public:
         if (rows.size() == 1 && rows[0].backend == this) {
             return {Forward({rows[0].tokenId}, rows[0].sampling, rows[0].captureLogits)};
         }
+        if constexpr (std::is_same_v<Backend, MuseGlimmerBackend> ||
+                      std::is_same_v<Backend, MistralLarge5Backend>) {
+            throw Error(ErrorCode::UnsupportedModel, "Loaded model configuration does not support decode batching");
+        } else {
         if (!DecodeBatchKey()) {
             throw Error(ErrorCode::UnsupportedModel, "Loaded model configuration does not support decode batching");
         }
@@ -2158,6 +2186,7 @@ public:
                 throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
             }
         }
+        }
     }
 
 private:
@@ -2233,7 +2262,16 @@ private:
                 if (hasBanned) {
                     ops::mask_banned_logits_bf16(context, logits, 1, VocabSize(), *sampling->bannedTokenIds);
                 }
-                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                if constexpr (std::is_same_v<Backend, MistralLarge5Backend>) {
+                    int precomputed = -1;
+                    if (!hasBanned &&
+                        static_cast<MistralLarge5Backend*>(model->backend.get())->ConsumeLastL0Argmax(&precomputed)) {
+                        result.tokenId = precomputed;
+                    } else {
+                        ops::argmax(context, logits, VocabSize(), slot.sampledId.data_as<int>());
+                        context.memcpy_d2h(&result.tokenId, slot.sampledId.data(), sizeof(int));
+                    }
+                } else if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     int precomputed = -1;
                     if (!hasBanned &&
                         static_cast<Qwen4ExpBnb4Backend*>(model->backend.get())->ConsumeLastL0Argmax(&precomputed)) {
@@ -2495,6 +2533,16 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadQwen4ExpNf4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::Qwen4Exp);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerMlx4(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
+}
+
+std::shared_ptr<LoadedModel> LoadedModel::LoadMistralLarge5Mxfp4(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::MistralLarge5);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::Load(
     std::shared_ptr<DeviceRuntime> runtime,
     const std::string& modelDirectory,
@@ -2505,8 +2553,10 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     }
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
+    const bool museGlimmer = family == ModelFamily::MuseGlimmer;
+    const bool mistralLarge5 = family == ModelFamily::MistralLarge5;
     const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-    bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
+    bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid || museGlimmer);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
     bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
@@ -2537,14 +2587,24 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::InvalidArgument, error);
     }
     const auto& spec = loaded->spec;
-    if (spec.family != family || (denseWeights ? spec.is_quantized() :
-        (!spec.is_bitsandbytes_4bit() || spec.quantization.bnb_4bit_quant_type != "nf4"))) {
+    const bool supportedQuant =
+        (museGlimmer
+            ? (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64)
+            : mistralLarge5
+                ? spec.is_mlx_mxfp4()
+                : ((spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
+                   ((family == ModelFamily::Qwen3Dense || family == ModelFamily::Qwen35Hybrid ||
+                     family == ModelFamily::Qwen4Exp) &&
+                    spec.is_mlx_affine())));
+    if (spec.family != family || (denseWeights ? spec.is_quantized() : !supportedQuant)) {
         throw Error(ErrorCode::UnsupportedModel,
                     denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
                                            : "This shared-model loader requires unquantized Qwen3 BF16")
-                    : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4"
-                    : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4"
-                           : "This shared-model loader requires Qwen3 NF4");
+                    : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
+                    : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
+                    : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                    : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
+                           : "This shared-model loader requires Qwen3 NF4 or MLX affine");
     }
     aila::memory::SessionMemoryReservation reservation;
     try {
@@ -2575,6 +2635,22 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             reservation = aila::memory::qwen4exp_session_memory(
                 config, options.maxSequenceLength, options.maxRecurrentSnapshots,
                 kvElementBytes);
+            loaded->vocabSize = config.vocab_size;
+        } else if (museGlimmer) {
+            const auto& config = spec.muse_glimmer;
+            if (config.vocab_size <= 0 || config.max_position_embeddings <= 0 || config.num_hidden_layers <= 0) {
+                throw Error(ErrorCode::InvalidArgument, "Invalid MuseGlimmer model dimensions");
+            }
+            options.maxSequenceLength = std::min(options.maxSequenceLength, config.max_position_embeddings);
+            reservation = aila::memory::muse_glimmer_session_memory(config, options.maxSequenceLength);
+            loaded->vocabSize = config.vocab_size;
+        } else if (mistralLarge5) {
+            const auto& config = spec.mistral_large5;
+            if (config.vocab_size <= 0 || config.max_position_embeddings <= 0 || config.num_hidden_layers <= 0) {
+                throw Error(ErrorCode::InvalidArgument, "Invalid MistralLarge5 model dimensions");
+            }
+            options.maxSequenceLength = std::min(options.maxSequenceLength, config.max_position_embeddings);
+            reservation = aila::memory::mistral_large5_session_memory(config, options.maxSequenceLength);
             loaded->vocabSize = config.vocab_size;
         } else {
             const auto& config = spec.qwen3;
@@ -2617,7 +2693,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         const bool includeVisual =
             (hybrid && spec.vision.enabled && !skipQ35Vision) ||
             (qwen4exp && spec.vision.enabled && !skipQ4eVision);
-        loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid)
+        loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid || museGlimmer || mistralLarge5)
             ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
         // For Qwen4Exp, load the vision encoder before backend->load() so its
@@ -2681,6 +2757,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                     options.maxSessions, twoChatCache));
             loaded->backend = std::move(q4eBackend);
         }
+        else if (museGlimmer) loaded->backend = std::make_unique<MuseGlimmerBackend>();
+        else if (mistralLarge5) loaded->backend = std::make_unique<MistralLarge5Backend>();
         else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
@@ -2777,6 +2855,10 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 dfOk = dfRt->InitQwen35(
                     context, static_cast<Qwen35HybridBackend&>(*loaded->backend),
                     dflash2Dir, dfOpts, &dfErr);
+            } else if (museGlimmer) {
+                dfOk = dfRt->InitMuseGlimmer(
+                    context, static_cast<MuseGlimmerBackend&>(*loaded->backend),
+                    dflash2Dir, dfOpts, &dfErr);
             }
             if (!dfOk) {
                 throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + dfErr);
@@ -2799,14 +2881,15 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         }
         if (qwen4exp && loaded->weights) {
             const auto& q4e = static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend);
+            const std::string& w_prefix = q4e.WeightPrefix();
             std::vector<std::string> keep_prefixes;
             if (!q4e.HasResidentPleShards()) {
                 keep_prefixes.emplace_back(
-                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
             }
             if (enableMtp) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e.HasResidentEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
             }
             const size_t released_shards = loaded->weights->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {
@@ -2925,6 +3008,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 for (int row = 0; row < warmup_rows; ++row) {
                     warmup_ids[static_cast<size_t>(row)] = (row * 4099 + 12345) % warmup_vocab;
                 }
+                if (mistralLarge5) {
+                    static_cast<MistralLarge5Backend*>(warmup_state->backend.get())->SetAdaptiveEnabled(false);
+                }
                 auto session = model->CreateSession();
                 (void)session->ForwardLogits(warmup_ids);
                 const auto prefill_end = std::chrono::steady_clock::now();
@@ -2975,11 +3061,16 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             } catch (...) {
                 failure = "unknown error";
             }
+            if (mistralLarge5) {
+                static_cast<MistralLarge5Backend*>(warmup_state->backend.get())->SetAdaptiveEnabled(true);
+            }
             const double total_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - warmup_start).count();
             if (failure.empty()) {
                 AILA_LOG_INFO("[Model Warmup] family=%s prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
                               hybrid ? (denseWeights ? "qwen35_bf16" : "qwen35_nf4")
+                                     : museGlimmer ? "muse_glimmer_mlx4"
+                                     : mistralLarge5 ? "mistral_large5_mxfp4"
                                      : (denseWeights ? "qwen3_bf16" : "qwen3_nf4"),
                               prefill_ms, decode_ms, total_ms);
             } else {
@@ -2999,6 +3090,14 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
         return std::make_shared<SessionState>(std::move(backend));
     } else if (state->spec.family == ModelFamily::Qwen4Exp) {
         auto backend = std::make_unique<detail::ModelSessionBackend<Qwen4ExpBnb4Backend>>(state);
+        backend->Initialize();
+        return std::make_shared<SessionState>(std::move(backend));
+    } else if (state->spec.family == ModelFamily::MuseGlimmer) {
+        auto backend = std::make_unique<detail::ModelSessionBackend<MuseGlimmerBackend>>(state);
+        backend->Initialize();
+        return std::make_shared<SessionState>(std::move(backend));
+    } else if (state->spec.family == ModelFamily::MistralLarge5) {
+        auto backend = std::make_unique<detail::ModelSessionBackend<MistralLarge5Backend>>(state);
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));
     } else {

@@ -4,6 +4,7 @@
 #include "models/Qwen4ExpHostArena.hpp"
 #include "models/Qwen4ExpHotExperts.hpp"
 #include "ops/MoeExpertOps.hpp"
+#include <aurex/ops_mlx_quant.hpp>
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,7 @@ struct AdaptiveCacheConfig {
     int moe_intermediate_size = 640;
     int blocksize = 64;
     bool compact_nested = true;          // uint8_t codes for absmax (compact format, slot = 2,534,400 bytes)
+    bool is_mlx_affine = false;          // MLX 4-bit (group_size=64, BF16 scales + biases)
     float hysteresis_threshold = 1.5f;   // Δ > 1.5 threshold to prevent cache thrashing
     float candidate_min_usage = 2.0f;    // Minimum usage count before candidate is eligible for swap
     float decay_factor = 0.7f;           // Periodic usage decay factor
@@ -219,6 +221,10 @@ public:
         int ping_pong_index,
         int staging_slot_idx,
         const LayerNestedMetadata* nested = nullptr) const;
+
+    /// Build compact 48-byte MLX 4-bit device descriptor for a resident or staging slot
+    aurex::MoeMlx4SlotDesc GetResidentMlx4SlotDesc(int slot_id) const noexcept;
+    aurex::MoeMlx4SlotDesc GetStagingMlx4SlotDesc(int ping_pong_index, int staging_slot_idx) const noexcept;
 
     // Establish a unique initial hotset before the arena allocates its RAM
     // complement. Returned pointers are startup-only upload destinations.

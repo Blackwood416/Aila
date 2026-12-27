@@ -88,26 +88,42 @@ ReasoningEffortCapabilities compute_reasoning_effort_capabilities(std::string_vi
         const size_t window_end = std::min(template_source.size(), hit + 320);
         const std::string_view window(template_source.data() + hit, window_end - hit);
 
+        auto scan_quoted_tokens = [&](std::string_view sv) {
+            size_t i = 0;
+            while (i < sv.size()) {
+                const char q = sv[i];
+                if (q == '\'' || q == '"') {
+                    const size_t j = sv.find(q, i + 1);
+                    if (j == std::string_view::npos) break;
+                    const std::string tok = to_lower_ascii(std::string(sv.substr(i + 1, j - i - 1)));
+                    if (is_known_effort_token(tok)) {
+                        found.insert(tok);
+                    }
+                    i = j + 1;
+                } else {
+                    ++i;
+                }
+            }
+        };
         const size_t in_pos = window.find(" in (");
         if (in_pos != std::string_view::npos) {
             const size_t close_pos = window.find(')', in_pos + 5);
             if (close_pos != std::string_view::npos) {
-                const std::string_view tuple_sv = window.substr(in_pos + 5, close_pos - (in_pos + 5));
-                size_t i = 0;
-                while (i < tuple_sv.size()) {
-                    const char q = tuple_sv[i];
-                    if (q == '\'' || q == '"') {
-                        const size_t j = tuple_sv.find(q, i + 1);
-                        if (j == std::string_view::npos) break;
-                        const std::string tok = to_lower_ascii(std::string(tuple_sv.substr(i + 1, j - i - 1)));
-                        if (is_known_effort_token(tok)) {
-                            found.insert(tok);
-                        }
-                        i = j + 1;
-                    } else {
-                        ++i;
-                    }
-                }
+                scan_quoted_tokens(window.substr(in_pos + 5, close_pos - (in_pos + 5)));
+            }
+        }
+        const size_t in_list_pos = window.find(" in [");
+        if (in_list_pos != std::string_view::npos) {
+            const size_t close_pos = window.find(']', in_list_pos + 5);
+            if (close_pos != std::string_view::npos) {
+                scan_quoted_tokens(window.substr(in_list_pos + 5, close_pos - (in_list_pos + 5)));
+            }
+        }
+        const size_t map_eq_pos = window.find("= {");
+        if (map_eq_pos != std::string_view::npos && map_eq_pos < 40) {
+            const size_t close_pos = window.find('}', map_eq_pos + 3);
+            if (close_pos != std::string_view::npos) {
+                scan_quoted_tokens(window.substr(map_eq_pos + 3, close_pos - (map_eq_pos + 3)));
             }
         }
 
@@ -387,6 +403,9 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
         } else if (input.family == ModelFamily::DiffusionGemma) {
             source_view = diffusion_gemma_text_chat_template();
             name = "diffusion-gemma-text";
+        } else if (input.family == ModelFamily::MistralLarge5 && input.tokenizer_chat_template.empty()) {
+            source_view = mistral_tekken_v15_chat_template();
+            name = "mistral-tekken-v15";
         } else if (!input.tokenizer_chat_template.empty()) {
             source_view = input.tokenizer_chat_template;
             name = "tokenizer_config";

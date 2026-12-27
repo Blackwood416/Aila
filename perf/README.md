@@ -1,6 +1,6 @@
 # Performance Benchmarks & Harnesses
 
-Active benchmarking tools, shared PowerShell helpers, and microbenchmark sources for **Aila**. For general tuning knobs and methodology, see [`docs/perf-tuning.md`](../docs/perf-tuning.md) and [`docs/Qwen4Exp_A770.md`](../docs/Qwen4Exp_A770.md).
+Active benchmarking tools, shared PowerShell helpers, and microbenchmark sources for **Aila**. For general tuning knobs and methodology, see [`docs/internals/perf-tuning.md`](../docs/internals/perf-tuning.md) and [`docs/models/Qwen4Exp_A770.md`](../docs/models/Qwen4Exp_A770.md).
 
 ## Active Performance Tools
 

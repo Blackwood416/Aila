@@ -14,9 +14,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MODEL_GUIDES: tuple[str, ...] = (
-    "docs/YOLO26.md",
-    "docs/DiffusionGemma_A770.md",
-    "docs/VoxCPM2_A770.md",
+    "docs/models/YOLO26.md",
+    "docs/models/DiffusionGemma_A770.md",
+    "docs/models/VoxCPM2_A770.md",
 )
 
 REPO_PATH_RE = re.compile(
@@ -124,7 +124,7 @@ def validate_diffusion_gemma_flag_docs(
     )
     if not table_row_pat.search(env_vars_md):
         errors.append(
-            f"docs/Environment_Variables.md does not list {env_name} with default "
+            f"docs/internals/Environment_Variables.md does not list {env_name} with default "
             f"`{num_str}` ({bool_str})"
         )
 
@@ -144,7 +144,7 @@ def validate_diffusion_gemma_flag_docs(
 
 
 def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> list[str]:
-    """Validate that docs/YOLO26.md documents the exact --max-ap-loss default."""
+    """Validate that docs/models/YOLO26.md documents the exact --max-ap-loss default."""
     errors: list[str] = []
     gate_pat = re.compile(
         r"max\s+`?([0-9]+(?:\.[0-9]+)?)`?\s+absolute\s+box\s+mAP50-95\s+loss",
@@ -153,14 +153,14 @@ def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> l
     match = gate_pat.search(guide_md)
     if not match:
         errors.append(
-            "docs/YOLO26.md is missing the 'max <value> absolute box mAP50-95 loss' gate statement"
+            "docs/models/YOLO26.md is missing the 'max <value> absolute box mAP50-95 loss' gate statement"
         )
         return errors
 
     documented = float(match.group(1))
     if abs(documented - expected_default) > 1e-12:
         errors.append(
-            f"docs/YOLO26.md documents max absolute box mAP50-95 loss as {match.group(1)}, "
+            f"docs/models/YOLO26.md documents max absolute box mAP50-95 loss as {match.group(1)}, "
             f"but tools/validate_yolo26_coco.py --max-ap-loss defaults to {expected_default:g}"
         )
 
@@ -168,7 +168,7 @@ def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> l
     flag_match = flag_pat.search(guide_md)
     if flag_match and abs(float(flag_match.group(1)) - expected_default) > 1e-12:
         errors.append(
-            f"docs/YOLO26.md cites --max-ap-loss {flag_match.group(1)}, "
+            f"docs/models/YOLO26.md cites --max-ap-loss {flag_match.group(1)}, "
             f"expected {expected_default:g}"
         )
 
@@ -182,7 +182,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
             self.assertTrue(guide_path.is_file(), f"Guide not found: {rel_guide}")
             markdown = guide_path.read_text(encoding="utf-8")
             extracted = extract_repo_paths(markdown)
-            if rel_guide != "docs/DiffusionGemma_A770.md":
+            if rel_guide != "docs/models/DiffusionGemma_A770.md":
                 self.assertTrue(
                     extracted,
                     f"Expected at least one tools/, src/, or tests/ path in {rel_guide}",
@@ -197,13 +197,13 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
     def test_yolo26_max_ap_loss_default_matches_code(self) -> None:
         validator_src = (REPO_ROOT / "tools/validate_yolo26_coco.py").read_text(encoding="utf-8")
         expected_default = parse_python_arg_default(validator_src, "--max-ap-loss")
-        guide_md = (REPO_ROOT / "docs/YOLO26.md").read_text(encoding="utf-8")
+        guide_md = (REPO_ROOT / "docs/models/YOLO26.md").read_text(encoding="utf-8")
         errors = validate_yolo26_max_ap_loss_doc(guide_md, expected_default)
         self.assertEqual(errors, [], "\n".join(errors))
 
     def test_diffusion_gemma_gpu_flag_defaults_match_code(self) -> None:
-        guide_md = (REPO_ROOT / "docs/DiffusionGemma_A770.md").read_text(encoding="utf-8")
-        env_vars_md = (REPO_ROOT / "docs/Environment_Variables.md").read_text(encoding="utf-8")
+        guide_md = (REPO_ROOT / "docs/models/DiffusionGemma_A770.md").read_text(encoding="utf-8")
+        env_vars_md = (REPO_ROOT / "docs/internals/Environment_Variables.md").read_text(encoding="utf-8")
 
         moe_src = (REPO_ROOT / "src/models/DiffusionGemmaBnb4Backend.cpp").read_text(
             encoding="utf-8"
@@ -224,7 +224,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         self.assertEqual(sampling_errors, [], "\n".join(sampling_errors))
 
     def test_voxcpm2_namespace_and_cli_flags_match_code(self) -> None:
-        guide_md = (REPO_ROOT / "docs/VoxCPM2_A770.md").read_text(encoding="utf-8")
+        guide_md = (REPO_ROOT / "docs/models/VoxCPM2_A770.md").read_text(encoding="utf-8")
         engine_hpp = (REPO_ROOT / "src/models/VoxCPM2Engine.hpp").read_text(encoding="utf-8")
         cli_cpp = (REPO_ROOT / "src/cli/CLI.cpp").read_text(encoding="utf-8")
         tts_cpp = (REPO_ROOT / "tools/voxcpm2/voxcpm2_tts.cpp").read_text(encoding="utf-8")
@@ -273,7 +273,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         self.assertTrue(validate_yolo26_max_ap_loss_doc(bad_yolo_md, 0.005))
 
         bad_dg_md = "- `AILA_DG_MOE_GPU` — GPU-resident MoE execution.\n"
-        env_vars_md = (REPO_ROOT / "docs/Environment_Variables.md").read_text(encoding="utf-8")
+        env_vars_md = (REPO_ROOT / "docs/internals/Environment_Variables.md").read_text(encoding="utf-8")
         dg_errors = validate_diffusion_gemma_flag_docs(
             bad_dg_md, env_vars_md, "AILA_DG_MOE_GPU", False
         )

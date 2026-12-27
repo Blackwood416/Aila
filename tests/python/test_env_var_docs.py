@@ -1,4 +1,4 @@
-"""Stdlib-only drift check between C++ AILA_* env vars, EnvCatalog.cpp, and docs/Environment_Variables.md."""
+"""Stdlib-only drift check between C++ AILA_* env vars, EnvCatalog.cpp, and docs/internals/Environment_Variables.md."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DOCS_ENV_PATH = REPO_ROOT / "docs" / "Environment_Variables.md"
+DOCS_ENV_PATH = REPO_ROOT / "docs" / "internals" / "Environment_Variables.md"
 CATALOG_PATH = REPO_ROOT / "src" / "server" / "EnvCatalog.cpp"
 SOURCE_DIRS = ("src", "include")
 CPP_EXTENSIONS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"})
 
 # Explicit allowlist for active AILA_* identifiers intentionally excluded from
-# docs/Environment_Variables.md tables. Currently empty because internal and
+# docs/internals/Environment_Variables.md tables. Currently empty because internal and
 # diagnostic flags are documented in the "Internal and Diagnostic Flags" table.
 INTERNAL_ALLOWLIST: frozenset[str] = frozenset()
 
@@ -97,7 +97,7 @@ def validate_env_var_docs(
     internal_allowlist: frozenset[str] = INTERNAL_ALLOWLIST,
 ) -> dict[str, object]:
     """Collect all drift diagnostics between code, EnvCatalog.cpp, and docs."""
-    docs_file = docs_path or (repo_root / "docs" / "Environment_Variables.md")
+    docs_file = docs_path or (repo_root / "docs" / "internals" / "Environment_Variables.md")
     cat_file = catalog_path or (repo_root / "src" / "server" / "EnvCatalog.cpp")
 
     doc_rows = parse_doc_table_vars(docs_file.read_text(encoding="utf-8"))
@@ -141,7 +141,7 @@ class EnvVarDocsSyncTests(unittest.TestCase):
         self.assertEqual(
             undoc,
             [],
-            f"EnvCatalog.cpp AILA_* entries missing from docs/Environment_Variables.md tables: {undoc}",
+            f"EnvCatalog.cpp AILA_* entries missing from docs/internals/Environment_Variables.md tables: {undoc}",
         )
         self.assertEqual(
             inactive,
@@ -154,7 +154,7 @@ class EnvVarDocsSyncTests(unittest.TestCase):
         self.assertEqual(
             duplicates,
             {},
-            f"Duplicate AILA_* rows in docs/Environment_Variables.md: {duplicates}",
+            f"Duplicate AILA_* rows in docs/internals/Environment_Variables.md: {duplicates}",
         )
 
     def test_documented_variables_exist_in_code(self) -> None:
@@ -162,7 +162,7 @@ class EnvVarDocsSyncTests(unittest.TestCase):
         self.assertEqual(
             stale,
             [],
-            f"Stale AILA_* variables in docs/Environment_Variables.md not found in src/ or include/: {stale}",
+            f"Stale AILA_* variables in docs/internals/Environment_Variables.md not found in src/ or include/: {stale}",
         )
 
     def test_active_variables_are_documented_or_allowlisted(self) -> None:
@@ -172,7 +172,7 @@ class EnvVarDocsSyncTests(unittest.TestCase):
         self.assertEqual(
             missing,
             [],
-            "Active AILA_* variables in src/ or include/ missing from docs/Environment_Variables.md "
+            "Active AILA_* variables in src/ or include/ missing from docs/internals/Environment_Variables.md "
             f"(or INTERNAL_ALLOWLIST): {details}",
         )
 
@@ -217,7 +217,8 @@ class EnvVarScannerUnitTests(unittest.TestCase):
                 '};\n',
                 encoding="utf-8",
             )
-            (root / "docs" / "Environment_Variables.md").write_text(
+            (root / "docs" / "internals").mkdir(parents=True, exist_ok=True)
+            (root / "docs" / "internals" / "Environment_Variables.md").write_text(
                 "| Variable | Type | Default | Description |\n"
                 "|----------|------|---------|-------------|\n"
                 "| `AILA_KNOWN` | bool | `1` | first |\n"

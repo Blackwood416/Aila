@@ -21,6 +21,7 @@ struct HostArenaConfig {
     int moe_intermediate_size = 640;
     int blocksize = 64;
     bool compact_nested = true;
+    bool is_mlx_affine = false;
     size_t chunk_bytes = 256ULL * 1024 * 1024;
 };
 

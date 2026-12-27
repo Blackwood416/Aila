@@ -7,7 +7,7 @@ Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for 
 ## 1. Quick Start & Build
 
 ### Requirements
-- **OS**: Windows 10/11 x64 (primary release target) and Linux x64 (source build; see `docs/Linux-A770.md`)
+- **OS**: Windows 10/11 x64 (primary release target) and Linux x64 (source build; see `docs/getting-started/Linux-A770.md`)
 - **Toolchains**:
   - Intel oneAPI Base Toolkit 2026.2+ (`icx-cl` on Windows / `icx` & `icpx` on Linux, oneTBB, SYCL / Level Zero SDK 1.33.1+)
   - Windows host: Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex); Linux host: GCC/Clang C++17 for `AilaServer`
@@ -116,7 +116,7 @@ Artifacts produced in `build-refactor-server/`:
 ### Model Backends
 - `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
-- `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/Qwen4Exp_A770.md`.
+- `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/models/Qwen4Exp_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
 - `Qwen3ASRBackend`: Qwen3-ASR offline and streaming speech recognition backend (`src/models/Qwen3ASRBackend.hpp`).
 - `Qwen3ForceAlignerBackend`: Qwen3-ForcedAligner word/character timestamp alignment backend (`src/models/Qwen3ForceAlignerBackend.hpp`).
@@ -239,12 +239,12 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - Do not add new `tests/models/*Probe.hpp` or `*Acceptance.hpp` files included into `Qwen4ExpToleranceTests.cpp`. Add unit/operator tests to the canonical test binary for that subsystem.
    - Do not commit one-off `.py` or `.ps1` campaign wrappers into `perf/qwen4exp/`. Temporary scripts, CSVs, and logs belong exclusively in gitignored `tmp/`.
 5. **Single-Source Documentation (`docs/`)**:
-   - `docs/Qwen4Exp_A770.md` is the **single authoritative architecture and performance reference** for `Qwen4Exp`.
-   - `docs/Environment_Variables.md` is the **single authoritative registry** of active environment variables.
+   - `docs/models/Qwen4Exp_A770.md` is the **single authoritative architecture and performance reference** for `Qwen4Exp`.
+   - `docs/internals/Environment_Variables.md` is the **single authoritative registry** of active environment variables.
    - Do not create chronological session diaries, process plans, or JSON result dumps in `docs/plans/`. Update the authoritative reference in place when architecture or scoreboard numbers change.
 6. **Environment Variable Precedence Discipline**:
    - Effective precedence is strictly: `Explicit Environment Variable > CLI / Server Flag > Code Default`.
-   - Before modifying a code default, verify all call sites and update `docs/Environment_Variables.md` in the same commit.
+   - Before modifying a code default, verify all call sites and update `docs/internals/Environment_Variables.md` in the same commit.
 7. **Hardware & Numeric Safety Invariants**:
    - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1050`, DFlash 2 auto `1320`/`1620` NF4 or `1800`/`2100` BF16, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.

@@ -382,7 +382,9 @@ private:
     ModelSpec spec_{};
     Qwen35TextConfig cfg_{};
     bool is_nf4_ = false;
+    bool is_mlx_ = false;
     Tensor* embed_weight_ = nullptr;
+    MlxAffineLinear embed_mlx_;
     HostTensorView embed_host_{};
     int* embed_host_ids_ = nullptr;
     uint8_t* embed_host_rows_ = nullptr;
@@ -390,6 +392,7 @@ private:
     sycl::event embed_h2d_event_{};
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
+    MlxAffineLinear lm_head_mlx_;
     bool lm_head_q8_enabled_ = false;
     Tensor lm_head_q8_weight_;
     Tensor lm_head_q8_scale_;

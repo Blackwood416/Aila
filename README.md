@@ -5,27 +5,30 @@
 <p align="center">
   <b>High-performance LLM &amp; Multimodal Inference Engine for Intel Arc GPUs</b><br>
   <a href="README_zh.md">简体中文</a> &middot;
-  <a href="docs/inference-server.md">HTTP/SSE Server</a> &middot;
-  <a href="docs/C_API.md">C API</a> &middot;
-  <a href="docs/Environment_Variables.md">Environment Variables</a> &middot;
+  <a href="docs/getting-started/Supported_Models.md">Supported Models</a> &middot;
+  <a href="docs/models/MLX_Quantization.md">MLX Support</a> &middot;
+  <a href="docs/serving/inference-server.md">HTTP/SSE Server</a> &middot;
+  <a href="docs/serving/C_API.md">C API</a> &middot;
+  <a href="docs/internals/Environment_Variables.md">Environment Variables</a> &middot;
   <a href="docs/README.md">All Docs</a> &middot;
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
-**Aila** is a native C++ / SYCL / Level Zero inference runtime built for **Intel Arc (Xe-HPG / DG2)** GPUs and powered by **[Aurex](https://github.com/Blackwood416/Aurex)** ESIMD XMX (`dpasw`) kernels and closed native Level Zero Regular Command List Decode Graphs. It runs bitsandbytes NF4-quantized and BF16 models—including **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (MoE Hybrid)**, **Qwen3.5 Hybrid**, **Qwen3 Dense**, **DiffusionGemma**, and co-hosted **ASR / ForcedAligner / TTS / YOLO26**—through an isolated split-runtime architecture with a zero-build offline OpenAI-compatible HTTP/SSE server and live telemetry WebUI.
+**Aila** is a native C++ / SYCL / Level Zero inference runtime built for **Intel Arc (Xe-HPG / DG2)** GPUs and powered by **[Aurex](https://github.com/Blackwood416/Aurex)** ESIMD XMX (`dpasw`) kernels and closed native Level Zero Regular Command List Decode Graphs. It runs **Apple MLX (`affine` 2/3/4/5/6/8-bit &amp; `mxfp4` 4-bit) zero-conversion**, **bitsandbytes NF4**, and **BF16** models—including **NemoChonk-Nano-95B-A7B-Preview**, **Muse-Glimmer-1.5-30B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (MoE Hybrid)**, **Qwen3.5 Hybrid**, **Qwen3 Dense**, **DiffusionGemma**, and co-hosted **ASR / ForcedAligner / TTS / VoxCPM2 / YOLO26**—through an isolated split-runtime architecture with a zero-build offline OpenAI-compatible HTTP/SSE server and live telemetry WebUI.
 
 ## ✨ Highlights
 
-- **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
+- **🍎 Zero-Conversion Apple MLX Quantization (`affine` 2–8 bit &amp; `mxfp4`)** — Load `mlx-community/*` and ModelScope MLX `.safetensors` checkpoints directly with no offline conversion: **2/3/4/5/6/8-bit `mlx_affine`** on `Qwen3` / `Qwen3.5` (`MlxAffineLinear` fused projections), **4-bit `mlx_affine`** on `Qwen4-35B-A3B` and `Muse-Glimmer-1.5-30B` (sub-layer GPU/CPU MLP split, AVX2 Q8-g64 microkernel, Aurex ESIMD XMX D128 SDPA &amp; Split-K FlashDecoding, INT4 `fractional_q4` DFlash 2), and **4-bit `mlx_mxfp4`** on **NemoChonk-Nano-95B-A7B-Preview** (95B/7B hybrid GDP + sparse DSA + 512E MoE with W1-only GPU `AdaptiveCache`, LargePages `W2_col` host arena, heterogeneous prefill, and native Tekken v15 `[THINK]`/tool template). Also supports online MLX affine quantization (`--dflash2-quant mlx2..mlx8`) for DFlash 2 drafters — see [MLX Quantization](docs/models/MLX_Quantization.md).
+- **⚡ Aurex ESIMD XMX &amp; Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/MLX/W8A16 decode GEMV, ESIMD XMX QSA/GDN/GDP prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`, `MuseGlimmer`, `MistralLarge5`).
 - **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`, shared across DP/PD workers on Windows via `AILA_Q4E_PLE_SHM=1`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
-- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Supports both **greedy** and **lossless speculative rejection sampling** (`temperature > 0`, `top_p`, `top_k <= 64`), multi-turn snapshot/rollback (`SaveSnapshot`/`RestoreSnapshot`) & idle host suspend/resume (`262K` context L0 parity), online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, residency-aware adaptive 2/3/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
+- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`, BNB NF4 &amp; MLX 4-bit), `Muse-Glimmer-1.5-30B` (`B=16`, INT4 `fractional_q4` &amp; BF16), and `Qwen3.5` (`B=16`) across CLI &amp; `AilaServer`. Supports both **greedy** and **lossless speculative rejection sampling** (`temperature > 0`, `top_p`, `top_k <= 64`), multi-turn snapshot/rollback (`SaveSnapshot`/`RestoreSnapshot`) &amp; idle host suspend/resume (`262K` context L0 parity), online `Q2/nf4` (default) or `mlx2`–`mlx8` quantization, a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, residency-aware adaptive verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
 - **🌐 Unified Console WebUI & Obsidian Monochrome TUI (`AilaServer`)** — Isolated C++17 Drogon server (Windows named pipes & Linux POSIX pipes) powering `/v1/chat/completions` (SSE streaming, reasoning budget, cross-turn `tool_call_id` reuse, LCP prefix caching & snapshot preservation on cancel, up to **16 vision images**, continuous batching), `/v1/audio/*`, and `/v1/vision/detections`. Includes the redesigned **Unified Console WebUI** (Chat with `>10K` incremental Markdown streaming and pure-decode `tok/s`, live Monitor with `GET /api/telemetry` 1 Hz DXGI/PDH telemetry & MoE residency honeycomb, Media Lab, Config, Logs) plus the interactive **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`, `--tui-seam block|smooth|tri`).
 - **🐧 Native Linux Intel Arc Support** — Linux x64 support for `Qwen4Exp` (`262K` INT8 KV, DFlash 2) and native `AilaServer` / `AilaWorker`, plus batched `process_madvise` PLE page prefetching (`AILA_Q4E_PLE_PREFETCH=1`).
 - **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), VoxCPM2 (native SYCL TSLM + flow-matching DiT, 48 kHz, RTF `0.45`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
-- **🖥️ Multi-GPU Serving (`PP` / `DP` / `PD`)** — Three zero-P2P multi-GPU modes on `AilaServer` for dual Intel Arc A770 (DG2, validated with thanks to **`大地女神`** for providing the dual-A770 test host): Pipeline Parallelism (`--pp-devices`, `qwen4exp_nf4`, auto VRAM-weighted split on heterogeneous DG2) for single-stream speed & 512K VRAM pooling, Data Parallelism (`--dp-devices`) for concurrent throughput scaling, and Prefill-Decode Disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) over OS named shared memory for tail-latency SLA isolation, with complex topology guards and Windows shared-memory `--ple-host-ram` deduplication — see [docs/multi-gpu.md](docs/multi-gpu.md).
-- **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
+- **🖥️ Multi-GPU Serving (`PP` / `DP` / `PD`)** — Three zero-P2P multi-GPU modes on `AilaServer` for dual Intel Arc A770 (DG2, validated with thanks to **`大地女神`** for providing the dual-A770 test host): Pipeline Parallelism (`--pp-devices`, `qwen4exp_nf4`, auto VRAM-weighted split on heterogeneous DG2) for single-stream speed & 512K VRAM pooling, Data Parallelism (`--dp-devices`) for concurrent throughput scaling, and Prefill-Decode Disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) over OS named shared memory for tail-latency SLA isolation, with complex topology guards and Windows shared-memory `--ple-host-ram` deduplication — see [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md).
+- **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/serving/C_API.md](docs/serving/C_API.md).
 
 ---
 
@@ -51,25 +54,20 @@
 
 ---
 
-## 📦 Supported Models
+## 📦 Supported Model Families
 
-| Model | Architecture | Quantization | Vision | Audio (ASR / TTS) |
-|-------|-------------|--------------|--------|-------------------|
-| [Qwen4-35B-A3B](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) (`qwen4exp_nf4`) | MoE Hybrid (30 GDN + 10 QSA, 256E, PLE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (36 GDN + 12 QSA, 512E, PLE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid (GQA + DeltaNet) | BNB NF4, BF16 | ✅ | ❌ |
-| [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, BF16 | ❌ | ❌ |
-| [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
-| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
-| [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder (Base / CustomVoice / VoiceDesign) | BF16 | ❌ | ✅ TTS |
-| [VoxCPM2](https://huggingface.co/OpenBMB/VoxCPM2) | TSLM + RALM + LocDiT flow-matching + AudioVAE V2 | BF16 LM/DiT, FP32 VAE | ❌ | ✅ TTS (48 kHz) |
-| [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | End-to-End NMS-Free Detection (640×640) | FP16 | ✅ Detection | ❌ |
-| **DFlash 2 Drafter (Qwen4-35B-A3B)** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5-Layer Causal Parallel Drafter (`B=8`, `sw=2048`) | Online NF4 (default), BF16 | ❌ | ❌ |
-| **DFlash 2 Drafter (Qwen3.5-4B)** — [Hugging Face](https://huggingface.co/nchapman/Qwen3.5-4B-DFlash2) / [vLLM Mirror](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2) | 5-Layer Bidirectional Parallel Drafter (`B=16`) | Online NF4 (default), BF16 | ❌ | ❌ |
+Aila natively loads **Apple MLX (`affine` 2–8 bit &amp; `mxfp4`)**, **bitsandbytes NF4**, and **BF16/FP16** checkpoints across LLM, VLM, speculative drafter, audio, and detection families:
 
-> YOLO26 weights must be converted to Aila's format first; see [docs/YOLO26.md](docs/YOLO26.md).
-> VoxCPM2 requires the derived AudioVAE weights; see [docs/VoxCPM2_A770.md](docs/VoxCPM2_A770.md).
+| Family | Highlighted Models | Quantization | Backend Guide |
+| :--- | :--- | :--- | :--- |
+| **Mistral Large 5 (MoE Hybrid)** | `NemoChonk-Nano-95B-A7B-Preview` (95B / 7B active, Tekken v15) | MLX `mxfp4` (4-bit) | [MistralLarge5_A770.md](docs/models/MistralLarge5_A770.md) |
+| **Muse-Glimmer 1.5 (Dense 30B)** | `Muse-Glimmer-1.5-30B` + INT4/BF16 DFlash 2 Assistant | MLX `affine` (4-bit) | [MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md) |
+| **Qwen4 / Qwen3.8 (MoE Hybrid)** | `Qwen4-35B-A3B` (+ DFlash 2 / MTP), `Qwen3.8-Flash-Next` | BNB NF4, MLX `affine` (4-bit) | [Qwen4Exp_A770.md](docs/models/Qwen4Exp_A770.md) |
+| **Qwen3 / Qwen3.5 (Dense &amp; Hybrid)** | `Qwen3-0.6B/4B`, `Qwen3.5-0.8B/4B` (Vision + DFlash 2) | BNB NF4, MLX `affine` (2/3/4/5/6/8-bit), BF16 | [MLX_Quantization.md](docs/models/MLX_Quantization.md) |
+| **Block Diffusion** | `DiffusionGemma-26B-A4B-it` (Vision) | BNB NF4 | [DiffusionGemma_A770.md](docs/models/DiffusionGemma_A770.md) |
+| **Audio &amp; Detection** | `Qwen3-ASR`, `Qwen3-ForcedAligner`, `Qwen3-TTS`, `VoxCPM2` (48 kHz), `YOLO26` | BNB NF4, BF16, FP16 | [VoxCPM2_A770.md](docs/models/VoxCPM2_A770.md) · [YOLO26.md](docs/models/YOLO26.md) |
+
+👉 See **[docs/getting-started/Supported_Models.md](docs/getting-started/Supported_Models.md)** for the full verified checkpoint catalog, direct Hugging Face / ModelScope download links, and backend capability matrix.
 
 ---
 
@@ -96,15 +94,30 @@
 | **Qwen3.8-Flash-Next BNB NF4** | 8K Prefill (`7,764 tok`, `chunk=8192`) | **678.2 tok/s** | `11.45 s` (48L, 512E, 62 GB experts) |
 | **Qwen3.8-Flash-Next BNB NF4** | Decode B1 / MTP `T=2` | **28.4 / 30.4 tok/s** | 2-tier GPU `AdaptiveCache` + large-page `HostArena` |
 
-### TTS (`Qwen3-TTS-12Hz-0.6B-Base`)
+### Native MLX Models (`Muse-Glimmer-1.5-30B`, `NemoChonk-Nano-95B`, `Qwen4-35B-A3B MLX4`, `Qwen3` / `Qwen3.5` MLX)
+
+Measured on **Intel Arc A770 16 GB** (Windows 11, 18C Xeon / 64 GB RAM, greedy, warmup enabled). See [docs/models/MLX_Quantization.md](docs/models/MLX_Quantization.md) for the full bit-width (`3/4/6/8-bit`) breakdown.
+
+| Model | Quantization & Size | Workload | Prefill | Decode | Notes |
+|-------|---------------------|----------|--------:|-------:|-------|
+| **NemoChonk-Nano-95B-A7B-Preview** (`mistral_large5_mxfp4`) | MLX `mxfp4` 4-bit (`56.7 GB`) | `pp=2048, tg=128` | **771.7 tok/s** *(814.2 warm)* | **39.7 tok/s** *(41.4 warm)* | 95B/7B MoE Hybrid; `pp=8192`: `564.8` / `32.9 tok/s` ([MistralLarge5_A770.md](docs/models/MistralLarge5_A770.md)) |
+| **Muse-Glimmer-1.5-30B** (`muse_glimmer_mlx4`) | MLX `affine` 4-bit (`19.5 GB`) | `pp=2048, tg=128` | **700.2 tok/s** | **16.6 tok/s** | 30B Dense; `pp=8192`: `390.8` / `16.5 tok/s` flat ([MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md)) |
+| **Muse-Glimmer-1.5-30B + INT4 DFlash 2** | MLX4 + `fractional_q4` (`B=16`) | Code prompt (`tg=256`) | — | **29.3 tok/s** | **`1.76×`** vs base (`EAL=2.66`, draft VRAM `1,320 MB`) |
+| **Qwen4-35B-A3B-4bit** (`qwen4exp_nf4`) | MLX `affine` 4-bit (`32.2 GB`) | `pp=8192, tg=64` (`--ple-host-ram`) | **2,655.1 tok/s** | **84.6 tok/s** | `pp=2048, tg=128`: `1,641.0` / **`90.4 tok/s`** |
+| **Qwen4-35B-A3B-4bit + DFlash 2** (`--dflash2-quant mlx4`) | MLX4 + online MLX4 (`B=8`) | Code prompt (`tg=256`) | — | **117.1 tok/s** | `EAL=3.19`, draft VRAM `159.0 MB` |
+| **Qwen3.5-0.8B MLX** (`mlx-community`) | MLX `affine` 4-bit (`0.65 GB`) | `pp=2048, tg=256` | **7,753.6 tok/s** | **192.4 tok/s** | 3/6/8-bit: `192.5` / `174.1` / `170.8 tok/s` |
+| **Qwen3-0.6B MLX** (`mlx-community`) | MLX `affine` 4-bit (`0.35 GB`) | `pp=2048, tg=256` | **3,772.5 tok/s** | **144.4 tok/s** | 3/6/8-bit: `144.7` / `135.8` / `136.0 tok/s` |
+
+### TTS (`Qwen3-TTS-12Hz-0.6B-Base` &amp; `VoxCPM2`)
 
 | Engine | Model | RTF | Notes |
 |--------|-------|----:|-------|
-| **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | Native SG=16 BF16 GEMV (9× faster than baseline `8.08`, faster than real-time) |
+| **Aila** | VoxCPM2 (48 kHz) | **0.45** | Native SYCL TSLM + RALM + LocDiT + FP32 AudioVAE V2 (see [VoxCPM2_A770.md](docs/models/VoxCPM2_A770.md)) |
+| **Aila** | Qwen3-TTS-12Hz-0.6B-Base (24 kHz) | **0.89** | Native SG=16 BF16 GEMV (9× faster than baseline `8.08`, faster than real-time) |
 
 ### Multi-GPU Benchmarks (Dual Intel Arc A770 16 GB, Windows 11, `Qwen4-35B-A3B BNB NF4`)
 
-Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`大地女神`** for providing the dual-A770 test host. See [docs/multi-gpu.md](docs/multi-gpu.md) for full topology guards and stress-test details.
+Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`大地女神`** for providing the dual-A770 test host. See [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md) for full topology guards and stress-test details.
 
 #### Mode Comparison (`PP=2` vs `DP=2` vs `PD 1P1D`)
 
@@ -128,7 +141,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 - **GPU (Pre-built Release Archive)**: **Intel Arc Alchemist (DG2 / Xe-HPG)** — **A770 (16 GB, primary target)**, A750, A580, A380 (`≥ 8 GB VRAM`).
   > [!IMPORTANT]
   > Starting with **v0.4.0**, official Windows release bundles are compiled AOT for **DG2 (`-device dg2`)** with **Aurex ESIMD XMX (`dpasw`)** and **native Level Zero** queues/graphs. Non-DG2 GPUs (e.g., Xe-LP / UHD iGPUs, or Xe2 / Battlemage B580) are **not binary-compatible** with the pre-built DG2 AOT archive; users on other XMX-capable Intel GPUs must build from source with JIT (`-Profile Dev`) or a matching target device. The OpenCL SYCL backend is no longer supported for Aurex ESIMD/L0 graph paths.
-- **OS**: Windows 10 22H2+ / Windows 11 x64 (prebuilt release) and Linux x64 (source build; see [docs/Linux-A770.md](docs/Linux-A770.md)).
+- **OS**: Windows 10 22H2+ / Windows 11 x64 (prebuilt release) and Linux x64 (source build; see [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)).
 - **Driver**: Recent [Intel Arc Graphics Driver](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html) with Level Zero support.
 - **Runtime DLLs**: All required oneAPI 2026.2, SYCL, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
 
@@ -137,7 +150,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.2-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md)).
+2. Download and extract `Aila-v0.4.2-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
@@ -155,7 +168,7 @@ Aila-v0.4.2-win64/
 
 - `AilaServer.exe` automatically locates `aila_runtime\AilaWorker.exe` beside itself (no `--worker` flag needed in the extracted release).
 - Keep all binaries from the same release—strict `AILA_BUILD_ID` validation rejects mismatched server/proxy/worker versions.
-- For Python / ComfyUI / C ABI embedding, set `AILA_RUNTIME_DLL_DIR=aila_runtime` before loading `AilaShared.dll` or `AilaInference.dll`, and never add `aila_runtime` to the host `PATH` (see [docs/C_API.md](docs/C_API.md)).
+- For Python / ComfyUI / C ABI embedding, set `AILA_RUNTIME_DLL_DIR=aila_runtime` before loading `AilaShared.dll` or `AilaInference.dll`, and never add `aila_runtime` to the host `PATH` (see [docs/serving/C_API.md](docs/serving/C_API.md)).
 
 ---
 
@@ -173,6 +186,12 @@ Aila-v0.4.2-win64/
 # Lower CPU thermal load (limit cold-expert CPU pool to 6 threads; default is clamp(cores/2, 1, 8))
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --mtp --ple-host-ram --cpu-threads 6
 
+# Muse-Glimmer-1.5-30B MLX4 with INT4 DFlash 2 drafter (auto-detected)
+.\AilaServer.exe --model .\models\Muse-Glimmer-1.5-30B-MLX-4bit --dflash2-model .\models\Muse-Glimmer-1.5-30B-INT4-assistant --context 16384 --open
+
+# NemoChonk-Nano-95B-A7B-Preview MXFP4 (auto-detected, >= 64 GB host RAM recommended)
+.\AilaServer.exe --model .\models\NemoChonk-Nano-95B-A7B-Preview-MLX-4bit --context 16384 --open
+
 # Qwen3.5-4B Hybrid NF4 with continuous decode batching
 .\AilaServer.exe --backend qwen35_nf4 --model .\models\Qwen3.5-4B-BNB-NF4-with-vision --sessions 4 --decode-batch-size 4 --open
 
@@ -183,7 +202,7 @@ Aila-v0.4.2-win64/
     --yolo-model .\models\yolo26\aila\n --port 8080
 ```
 
-Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telemetry dashboard), **Media Lab**, **Config**, and **Logs** workbench, or run headless in the terminal with the **Obsidian Monochrome TUI** (`--tui` alongside the server, or `AilaServer top [http://host:port]` / `AilaServer --attach URL` to monitor a running instance, supporting `[1-4]` tabs, MoE residency honeycomb, live config hot-patching, and `[r]x2` restart). See [docs/inference-server.md](docs/inference-server.md) for all endpoints and options (`--api-key`, `--cors-origin`, `--config`, `--no-webui`, `--tui`).
+Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telemetry dashboard), **Media Lab**, **Config**, and **Logs** workbench, or run headless in the terminal with the **Obsidian Monochrome TUI** (`--tui` alongside the server, or `AilaServer top [http://host:port]` / `AilaServer --attach URL` to monitor a running instance, supporting `[1-4]` tabs, MoE residency honeycomb, live config hot-patching, and `[r]x2` restart). See [docs/serving/inference-server.md](docs/serving/inference-server.md) for all endpoints and options (`--api-key`, `--cors-origin`, `--config`, `--no-webui`, `--tui`).
 
 ### ⌨️ Standalone CLI (`aila_runtime\Aila.exe`)
 
@@ -207,17 +226,17 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 .\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "Hello, world." --ref ref.wav --ref-text "Reference transcript." --output-wav out.wav
 ```
 
-Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
+Key CLI & Server flags (see `--help` and [docs/internals/Environment_Variables.md](docs/internals/Environment_Variables.md) for the full reference):
 - `--kv-type auto|bf16|int8` — Auto selects INT8 KV + streaming above 64K on `Qwen4Exp`.
 - `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
-- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
+- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3|mlx2..mlx8|mlx4-all` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (`Qwen4-35B-A3B` BNB/MLX4, `Muse-Glimmer-1.5-30B` INT4/BF16, `Qwen3.5-4B`; text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
 - `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
 
 ### Multi-GPU Serving (`PP` / `DP` / `PD`)
 
-Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thanks to **`大地女神`** for lending the dual-A770 machine; full guide, topology limits & benchmarks in [docs/multi-gpu.md](docs/multi-gpu.md)):
+Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thanks to **`大地女神`** for lending the dual-A770 machine; full guide, topology limits & benchmarks in [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md)):
 
 > **Scope & limits**: Official validation covers dual **DG2 A770 16 GB** (`PP` currently supports `qwen4exp_nf4` only; `3+` cards and heterogeneous DG2 are experimental; Xe2/iGPU/non-Intel and cross-arch PP are rejected by default). On **Windows**, `--ple-host-ram` deduplicates to a single `11.92 GiB` shared arena across DP/PD workers (`AILA_Q4E_PLE_SHM=1`); on **Linux**, `--ple-host-ram` currently allocates per worker. Omit `--pp-split` on heterogeneous DG2 (e.g., A770+A750) for automatic VRAM-weighted splitting.
 
@@ -247,7 +266,7 @@ python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qw
 
 ## 🛠️ Build from Source
 
-**Prerequisites**: Windows 10/11 x64 (Visual Studio 2022+ MSVC C++17/C++20, PowerShell 7 `pwsh`) or Linux x64 (GCC/Clang C++17 for `AilaServer`; see [docs/Linux-A770.md](docs/Linux-A770.md)), Intel oneAPI Base Toolkit **2026.2+** (`icx-cl 2026.2.0` on Windows / `icx` & `icpx` on Linux, oneTBB), **Level Zero SDK 1.33+**, CMake >= 3.24, Ninja, and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
+**Prerequisites**: Windows 10/11 x64 (Visual Studio 2022+ MSVC C++17/C++20, PowerShell 7 `pwsh`) or Linux x64 (GCC/Clang C++17 for `AilaServer`; see [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)), Intel oneAPI Base Toolkit **2026.2+** (`icx-cl 2026.2.0` on Windows / `icx` & `icpx` on Linux, oneTBB), **Level Zero SDK 1.33+**, CMake >= 3.24, Ninja, and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
 
 ```powershell
 # 1. Release / DG2 AOT Worker, CLI, Shared DLLs & Tests

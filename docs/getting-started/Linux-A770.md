@@ -83,4 +83,4 @@ systemctl --user enable --now aila.service
 journalctl --user -u aila.service -f
 ```
 
-See [Qwen4Exp_A770.md](Qwen4Exp_A770.md) for architecture and memory details, and [inference-server.md](inference-server.md) for HTTP endpoints.
+See [Qwen4Exp_A770.md](../models/Qwen4Exp_A770.md) for architecture and memory details, and [inference-server.md](../serving/inference-server.md) for HTTP endpoints.

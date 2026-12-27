@@ -323,6 +323,30 @@ void run_structured_stream_parser_tests() {
                 std::string("42"));
         }
     }
+
+    // NemoChonk streaming [THINK]...[/THINK]
+    {
+        StructuredStreamParser parser;
+        std::vector<StructuredStreamEvent> events;
+        parser.push("[THI", events);
+        parser.push("NK]calc 2+2[/TH", events);
+        parser.push("INK]\n4", events);
+        parser.finish(events);
+        AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ReasoningDelta), std::string("calc 2+2"));
+        AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ContentDelta), std::string("4"));
+    }
+    // MuseGlimmer streaming recipient segments
+    {
+        StructuredStreamParser parser;
+        std::vector<StructuredStreamEvent> events;
+        parser.push(" to=", events);
+        parser.push("self<|message|>think", events);
+        parser.push("ing hard<|eom|><|start|>assistant ", events);
+        parser.push("to=user<|message|>Hello world!", events);
+        parser.finish(events);
+        AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ReasoningDelta), std::string("thinking hard"));
+        AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ContentDelta), std::string("Hello world!"));
+    }
 }
 
 } // namespace aila::chat::test

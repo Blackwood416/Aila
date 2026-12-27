@@ -2,7 +2,7 @@
 
 > **Status:** Current Architecture Reference (262K Native L0 + Device-Routed MoE + HC W8A16 + Native L0 PLE/MTP-Draft + Compact XMX MoE / ESIMD XMX QSA & GDN Prefill + **DFlash 2 Block-Parallel Speculative Decoding**).
 > `docs/plans/` intermediate logs and the legacy `Qwen4ExpExpertCache` / `Qwen4ExpLayerStage` / `Qwen4ExpLayerMajor` / `L0HostImport` / `Qwen4ExpTokenGraph*` / `Qwen4ExpWholeTokenGraph` modules have been retired.
-> Environment variable reference: [`docs/Environment_Variables.md`](Environment_Variables.md).
+> Environment variable reference: [`docs/internals/Environment_Variables.md`](../internals/Environment_Variables.md).
 
 ---
 
@@ -196,5 +196,15 @@ When running `AilaServer` (`qwen4exp_nf4`, `Qwen4-35B-A3B BNB-NF4`) unattended o
   - The built-in default (`1400 MB`, or `1200 MB` on quiet headless-like single-session setups) is comfortable at `128K`.
   - At **`256K` (`--context 262144`)**, setting `AILA_Q4E_VRAM_RESERVE_MB=1800` reserves extra DXGI headroom for DWM/desktop surfaces before capping adaptive GPU expert slots (`6,531` GPU-resident / `3,709` CPU cold experts, `ModelResidentDevice=12.37 GiB`, `SessDev=421.5 MiB`, peak DXGI dedicated VRAM `~14.4 GB` / `15.9 GB`), preventing WDDM eviction stalls while holding `86.0–87.6 tok/s` decode and `1,755–1,887.6 tok/s` 12K prefill.
 - **Daemon Recovery & Prefix-Cache Hygiene**:
-  - Set `AILA_SERVER_EXIT_ON_WORKER_FAULT=1` under Windows Task Scheduler / service wrappers so faulted workers exit with code `3` for automatic restart (see [inference-server.md](inference-server.md)).
+  - Set `AILA_SERVER_EXIT_ON_WORKER_FAULT=1` under Windows Task Scheduler / service wrappers so faulted workers exit with code `3` for automatic restart (see [inference-server.md](../serving/inference-server.md)).
   - Keep `system` prompts byte-identical across turns and append volatile state (timestamps, turn history) at the end so Hybrid GDN snapshots remain reusable under `--reuse-sessions 1`.
+
+---
+
+## 8. Native MLX 4-Bit Support (`mlx-community/Qwen4-35B-A3B-4bit`)
+
+In addition to bitsandbytes NF4, `Qwen4ExpBnb4Backend` natively loads **Apple MLX affine 4-bit (`group_size=64`)** checkpoints such as [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) zero-conversion (auto-detected via `config.json` `quantization: {bits: 4, group_size: 64, mode: "affine"}`):
+
+- **Execution Stack**: Uses Aurex ESIMD L0 decode kernels for MLX4 weights, online-dequant MLX4 XMX MoE prefill (no persistent BF16 materialization), and AVX2 Q8 cold-expert forward on `Qwen4ExpHostArena`.
+- **DFlash 2 Compatibility**: Because `mlx-community/Qwen4-35B-A3B-4bit` omits the built-in MTP head, pair it with `--dflash2-model` (`RadixArk/Qwen4-35B-A3B-Dflash2`). `--dflash2-quant` supports both default online `nf4` and online MLX affine modes (`mlx4`, `mlx4-all`, `mlx2`/`mlx3`/`mlx5`/`mlx6`/`mlx8`).
+- **Further Details**: See [MLX_Quantization.md](MLX_Quantization.md) for format details and cross-model MLX benchmarks.

@@ -12,7 +12,7 @@ SOURCES = [
     ("src/server/HttpServer.cpp", 420, 690),
     ("src/models/Qwen4ExpAdaptiveCache.cpp", 0, 260),
     ("src/models/Qwen4ExpForward.cpp", 0, 300),
-    ("docs/Qwen4Exp_A770.md", 0, 180),
+    ("docs/models/Qwen4Exp_A770.md", 0, 180),
     ("src/models/Qwen4ExpSession.cpp", 0, 260),
 ]
 TASK = "\nExplain how this inference server handles a long request and reuses state on the next turn. Identify the important validation and ownership constraints using the supplied code."

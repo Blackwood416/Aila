@@ -1,6 +1,6 @@
 # Native Multimodal HTTP/SSE Server (`AilaServer`)
 
-`AilaServer` is a cross-platform C++17 HTTP/SSE server (Windows x64 MSVC and Linux x64, see [Linux-A770.md](Linux-A770.md)) powered by Drogon. It launches isolated `AilaWorker` processes over [IPC v2](ipc-v2.md) (Windows anonymous inherited pipes via `CreatePipe()` or Linux POSIX pipes) so `AilaServer` itself links no SYCL or Level Zero libraries.
+`AilaServer` is a cross-platform C++17 HTTP/SSE server (Windows x64 MSVC and Linux x64, see [Linux-A770.md](../getting-started/Linux-A770.md)) powered by Drogon. It launches isolated `AilaWorker` processes over [IPC v2](ipc-v2.md) (Windows anonymous inherited pipes via `CreatePipe()` or Linux POSIX pipes) so `AilaServer` itself links no SYCL or Level Zero libraries.
 
 The server binds `127.0.0.1` by default (`--host 0.0.0.0` for controlled LAN access), disables cross-origin CORS by default (`--cors-origin none`), supports optional API key authentication via `Authorization: Bearer` or `X-API-Key` (`--api-key` / `AILA_SERVER_API_KEY`), and serves the zero-build offline **Unified Console WebUI** at `/` plus the **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`).
 
@@ -51,7 +51,7 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 | `--tui` / `--tui-compact` / `--tui-plain` | `false` | Run built-in terminal monitor (`--tui-seam block|smooth|tri`, `--tui-refresh-ms 250`, `--attach URL`, `top [URL]`) |
 | `--asr-model`, `--align-model`, `--tts-model`, `--yolo-model` | off | Optional co-hosted multimodal workers (with `--*-max-seq`, `--media-device-selector`) |
 | `--max-body-bytes`, `--max-output-bytes`, `--stream-buffer-bytes`, `--stream-stall-ms`, `--request-timeout-ms` | bounded defaults | Request/stream size limits, backpressure buffer, stall timeout, and request deadline |
-| `--max-device-bytes`, `--max-pinned-host-bytes`, `--max-session-host-bytes` | optional | Explicit USM/host reservation limits passed to workers (see [resources-and-tracing.md](resources-and-tracing.md)) |
+| `--max-device-bytes`, `--max-pinned-host-bytes`, `--max-session-host-bytes` | optional | Explicit USM/host reservation limits passed to workers (see [resources-and-tracing.md](../internals/resources-and-tracing.md)) |
 
 ---
 
@@ -83,7 +83,7 @@ All sampling state is request-local: a fixed seed uses the full 64-bit value and
 Repeating a request with the same binary, model files, reference audio bytes, reference text, text, clone mode, sampling parameters, and seed produces identical PCM samples; the guarantee does not cross model/binary/driver versions. Setting `temperature=0` selects deterministic greedy decoding and ignores `seed`.
 For ICL voice cloning, prepared reference codec embeddings are cached on the device with defaults of 4 entries, 16 MiB, and a 300-second idle TTL (`AILA_TTS_VOICE_CACHE*`). The cache is bounded by entry count and actual device bytes; an entry in use is never evicted.
 
-With `--tts-model` pointing at a VoxCPM2 directory (or `--backend voxcpm2 --model <dir>`), `POST /v1/audio/speech` additionally accepts optional `inference_timesteps` (1..100, default 10), `cfg_value` ((0,10], default 2.0), and `max_patches` (0 = automatic, cap 2000). Omitting `seed` selects a fresh random seed and logs `[VoxCPM2] random seed=...`; Qwen token-sampling fields (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `max_tokens`) do not apply to VoxCPM2. VoxCPM2 output is 48 kHz WAV/PCM. See [VoxCPM2_A770.md](VoxCPM2_A770.md).
+With `--tts-model` pointing at a VoxCPM2 directory (or `--backend voxcpm2 --model <dir>`), `POST /v1/audio/speech` additionally accepts optional `inference_timesteps` (1..100, default 10), `cfg_value` ((0,10], default 2.0), and `max_patches` (0 = automatic, cap 2000). Omitting `seed` selects a fresh random seed and logs `[VoxCPM2] random seed=...`; Qwen token-sampling fields (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `max_tokens`) do not apply to VoxCPM2. VoxCPM2 output is 48 kHz WAV/PCM. See [VoxCPM2_A770.md](../models/VoxCPM2_A770.md).
 
 ### Authentication & Security Guards
 
@@ -109,7 +109,7 @@ If you run `AilaServer` behind a reverse proxy that forwards to a loopback-bound
 
 - Streaming chunks use `data: <JSON>\n\n` ending with `data: [DONE]\n\n`. `finish_reason` is `stop`, `length`, or `tool_calls`. With `stream_options: {"include_usage": true}`, a final usage chunk with empty `choices` precedes `[DONE]`.
 - `messages` supports `1..16384` items with roles `system`, `developer`, `user`, `assistant`, `tool`; `tool_calls` supports `1..512` strict JSON-object calls; `tool` results allow reusing short IDs (e.g., `call_0`) across distinct assistant turns.
-- Reasoning/thinking budget fields (`max_thinking_tokens`, `thinking_budget`, `thinking_budget_tokens`, `enable_thinking`, `reasoning_effort`) are documented in [sessions-and-scheduling.md](sessions-and-scheduling.md) and [Chat_Formatting.md](Chat_Formatting.md).
+- Reasoning/thinking budget fields (`max_thinking_tokens`, `thinking_budget`, `thinking_budget_tokens`, `enable_thinking`, `reasoning_effort`) are documented in [sessions-and-scheduling.md](../internals/sessions-and-scheduling.md) and [Chat_Formatting.md](Chat_Formatting.md).
 
 ### Terminal Monitor (`--tui` / `AilaServer top`)
 

@@ -33,6 +33,80 @@ bool Projection::InitNf4(Context& ctx, const Bnb4BitWeightRef& weight,
     return true;
 }
 
+bool Projection::InitMlxAffine(Context& ctx, const MlxAffineWeightRef& weight,
+                               std::string* error_message) {
+    MlxAffineLinear mlx;
+    if (!mlx.init(ctx, weight, error_message)) {
+        impl_.emplace<std::monostate>();
+        return false;
+    }
+    impl_ = std::move(mlx);
+    return true;
+}
+
+bool Projection::InitMlxAffineFusedRows(Context& ctx,
+                                        const Projection& first,
+                                        const Projection& second,
+                                        std::string* error_message) {
+    const auto* f = first.AsMlxAffine();
+    const auto* s = second.AsMlxAffine();
+    if (!f || !s) {
+        if (error_message) *error_message = "Projection::InitMlxAffineFusedRows requires MLX affine source projections";
+        return false;
+    }
+    MlxAffineLinear mlx;
+    if (!mlx.init_fused_rows(ctx, *f, *s, error_message)) {
+        impl_.emplace<std::monostate>();
+        return false;
+    }
+    impl_ = std::move(mlx);
+    return true;
+}
+
+bool Projection::InitMlxAffineFusedRows(Context& ctx,
+                                        const Projection& first,
+                                        const Projection& second,
+                                        const Projection& third,
+                                        std::string* error_message) {
+    const auto* f = first.AsMlxAffine();
+    const auto* s = second.AsMlxAffine();
+    const auto* t = third.AsMlxAffine();
+    if (!f || !s || !t) {
+        if (error_message) *error_message = "Projection::InitMlxAffineFusedRows requires MLX affine source projections";
+        return false;
+    }
+    MlxAffineLinear mlx;
+    if (!mlx.init_fused_rows(ctx, *f, *s, *t, error_message)) {
+        impl_.emplace<std::monostate>();
+        return false;
+    }
+    impl_ = std::move(mlx);
+    return true;
+}
+
+bool Projection::InitMlxAffineFusedRows(Context& ctx,
+                                        const Projection& first,
+                                        const Projection& second,
+                                        const Projection& third,
+                                        const Projection& fourth,
+                                        std::string* error_message) {
+    const auto* f = first.AsMlxAffine();
+    const auto* s = second.AsMlxAffine();
+    const auto* t = third.AsMlxAffine();
+    const auto* q = fourth.AsMlxAffine();
+    if (!f || !s || !t || !q) {
+        if (error_message) *error_message = "Projection::InitMlxAffineFusedRows requires MLX affine source projections";
+        return false;
+    }
+    MlxAffineLinear mlx;
+    if (!mlx.init_fused_rows(ctx, *f, *s, *t, *q, error_message)) {
+        impl_.emplace<std::monostate>();
+        return false;
+    }
+    impl_ = std::move(mlx);
+    return true;
+}
+
 bool Projection::InitNf4FusedRows(Context& ctx,
                                   const Projection& first,
                                   const Projection& second,
@@ -102,6 +176,8 @@ void Projection::Forward(Context& ctx, ProjectionScratch& scratch,
         linear->forward(ctx, input, output, seq_len);
     } else if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         bnb->forward(ctx, scratch.bnb4, input, output, seq_len);
+    } else if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        mlx->forward(ctx, input, output, seq_len);
     } else {
         throw std::runtime_error("Projection::Forward called on uninitialized Projection");
     }
@@ -113,6 +189,8 @@ void Projection::ForwardDecodeRows(Context& ctx, ProjectionScratch& scratch,
         linear->ForwardDecodeRows(ctx, input, output, rows);
     } else if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         bnb->ForwardDecodeRows(ctx, scratch.bnb4, input, output, rows);
+    } else if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        mlx->ForwardDecodeRows(ctx, input, output, rows);
     } else {
         throw std::runtime_error("Projection::ForwardDecodeRows called on uninitialized Projection");
     }
@@ -129,6 +207,14 @@ bool Projection::TryForwardSwiGLU(Context& ctx, Tensor& input, Tensor& output,
         }
         return Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(
             ctx, *bnb, input, output, ff_dim, rows);
+    }
+
+    if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        if (rows <= 4) {
+            return MlxAffineLinear::try_forward_decode_gate_up_swiglu(
+                ctx, *mlx, input, output, ff_dim, rows);
+        }
+        return false;
     }
 
     if (auto* linear = std::get_if<Linear>(&impl_)) {
@@ -166,6 +252,15 @@ void Projection::ForwardBias(Context& ctx, ProjectionScratch& scratch,
                 output.data(), seq_len, bnb->out_features(), aurex::DType::BF16);
             const auto b1d = aurex::TensorView::make_1d(
                 bias.data(), bnb->out_features(), aurex::DType::BF16);
+            aurex::bias_add_bf16(ctx.aurex(), y2d, b1d, y2d);
+        }
+    } else if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        mlx->forward(ctx, input, output, seq_len);
+        if (seq_len > 0 && bias.dtype() == aila::DType::bf16) {
+            const auto y2d = aurex::TensorView::make_2d(
+                output.data(), seq_len, mlx->out_features(), aurex::DType::BF16);
+            const auto b1d = aurex::TensorView::make_1d(
+                bias.data(), mlx->out_features(), aurex::DType::BF16);
             aurex::bias_add_bf16(ctx.aurex(), y2d, b1d, y2d);
         }
     } else {
@@ -240,6 +335,9 @@ int Projection::InFeatures() const {
     if (const auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         return bnb->in_features();
     }
+    if (const auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        return mlx->in_features();
+    }
     return 0;
 }
 
@@ -249,6 +347,9 @@ int Projection::OutFeatures() const {
     }
     if (const auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         return bnb->out_features();
+    }
+    if (const auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        return mlx->out_features();
     }
     return 0;
 }

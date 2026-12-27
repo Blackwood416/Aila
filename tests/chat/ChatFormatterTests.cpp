@@ -254,6 +254,48 @@ void run_chat_formatter_tests() {
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "high").find("EFFORT:XHIGH") != std::string::npos);
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, std::nullopt).find("EFFORT:XHIGH") != std::string::npos);
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, false, "xhigh").find("<think>\n\n</think>\n\n") != std::string::npos);
+
+    // MuseGlimmer reasoning_effort_map dictionary detection
+    {
+        const std::string mg_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+            "{{- raise_exception('bad effort') -}}{%- endif -%}"
+            "STRENGTH={{ reasoning_effort_map[reasoning_effort] }}";
+        const auto caps = inspect_reasoning_effort_capabilities(mg_tpl);
+        AILA_CHAT_EXPECT_TRUE(caps.supported);
+        AILA_CHAT_EXPECT_EQ(caps.levels.size(), size_t{4});
+        AILA_CHAT_EXPECT_TRUE(render_effort(mg_tpl, true, "minimal").find("STRENGTH=8") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_effort(mg_tpl, true, "medium").find("STRENGTH=32") != std::string::npos);
+    }
+    // MistralLarge5 built-in Tekken v15 template with tools & reasoning_effort
+    {
+        ChatFormatter formatter;
+        ChatRequest req;
+        ChatMessage sys_msg; sys_msg.role = ChatRole::System; sys_msg.content.push_back(ChatContentPart{ContentType::Text, "Be concise."});
+        ChatMessage usr_msg; usr_msg.role = ChatRole::User; usr_msg.content.push_back(ChatContentPart{ContentType::Text, "What is 2+2?"});
+        req.messages.push_back(sys_msg);
+        req.messages.push_back(usr_msg);
+        req.template_options.reasoning_effort = "high";
+        ChatTool tool;
+        tool.name = "calc";
+        tool.description = "math";
+        tool.parameters_json = R"({"type":"object"})";
+        req.tools.push_back(tool);
+        ChatFormatInput in;
+        in.family = ModelFamily::MistralLarge5;
+        in.request = &req;
+        ChatFormatTextResult out;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(formatter.render_text(in, true, out, &err));
+        AILA_CHAT_EXPECT_EQ(out.template_name, std::string("mistral-tekken-v15"));
+        AILA_CHAT_EXPECT_TRUE(out.text.find("[MODEL_SETTINGS]") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(out.text.find("\"high\"") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(out.text.find("[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(out.text.find("[AVAILABLE_TOOLS]") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(out.text.find("[INST]What is 2+2?[/INST]") != std::string::npos);
+    }
 }
 
 } // namespace aila::chat::test

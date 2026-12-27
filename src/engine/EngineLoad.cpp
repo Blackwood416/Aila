@@ -103,9 +103,79 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             const auto& quant = spec.quantization;
+            if (spec.is_mlx_affine()) {
+                if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
+                    quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
+                    if (error_message) {
+                        *error_message = "MLX affine quantization supports only 2/3/4/5/6/8-bit weights";
+                    }
+                    return false;
+                }
+                if (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) {
+                    if (error_message) {
+                        *error_message = "MLX affine quantization supports only group_size 32, 64, or 128";
+                    }
+                    return false;
+                }
+                if (spec.family == ModelFamily::Qwen3Dense) {
+                    return true;
+                }
+                if (spec.family == ModelFamily::Qwen35Hybrid) {
+                    if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+                        if (error_message) {
+                            *error_message = "Qwen3.5 MLX affine currently supports only the exact supported hybrid specs";
+                        }
+                        return false;
+                    }
+                    if (!aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true)) {
+                        if (error_message) {
+                            *error_message = "Qwen3.5 MLX affine requires AILA_Q35_LINEAR_DELTA=1";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+                if (spec.family == ModelFamily::Qwen4Exp) {
+                    if (quant.bits != 4 || quant.group_size != 64) {
+                        if (error_message) {
+                            *error_message = "Qwen4Exp MLX affine currently supports only 4-bit group_size=64 weights";
+                        }
+                        return false;
+                    }
+                    if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+                        if (error_message) {
+                            *error_message = "Qwen4Exp MLX affine currently supports only the exact supported hybrid specs";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+                if (spec.family == ModelFamily::MuseGlimmer) {
+                    if (quant.bits != 4 || quant.group_size != 64) {
+                        if (error_message) {
+                            *error_message = "MuseGlimmer MLX affine currently supports only 4-bit group_size=64 weights";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+                if (error_message) {
+                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, and MuseGlimmer models";
+                }
+                return false;
+            }
+            if (spec.is_mlx_mxfp4()) {
+                if (spec.family == ModelFamily::MistralLarge5) {
+                    return true;
+                }
+                if (error_message) {
+                    *error_message = "MLX MXFP4 quantization is currently supported only for MistralLarge5 models";
+                }
+                return false;
+            }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
-                    *error_message = "Only bitsandbytes 4-bit checkpoints are supported in the quantized path";
+                    *error_message = "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path";
                 }
                 return false;
             }
@@ -271,6 +341,53 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
                               impl_->config_.vocab_size,
                               impl_->model_spec_.diffusion_gemma.canvas_length);
+            } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+                const auto& mg_cfg = impl_->model_spec_.muse_glimmer;
+                impl_->config_.hidden_size = mg_cfg.hidden_size;
+                impl_->config_.num_hidden_layers = mg_cfg.num_hidden_layers;
+                impl_->config_.num_attention_heads = mg_cfg.num_attention_heads;
+                impl_->config_.num_key_value_heads = mg_cfg.num_key_value_heads;
+                impl_->config_.head_dim = mg_cfg.head_dim;
+                impl_->config_.intermediate_size = mg_cfg.intermediate_size;
+                impl_->config_.vocab_size = mg_cfg.vocab_size;
+                impl_->config_.max_position_embeddings = mg_cfg.max_position_embeddings;
+                impl_->config_.rope_theta = mg_cfg.rope_theta;
+                impl_->config_.rms_norm_eps = mg_cfg.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = mg_cfg.tie_word_embeddings;
+                impl_->config_.bos_token_id = mg_cfg.bos_token_id;
+                if (!mg_cfg.eos_token_ids.empty()) {
+                    impl_->config_.eos_token_id = mg_cfg.eos_token_ids[0];
+                    for (int eos_id : mg_cfg.eos_token_ids) {
+                        impl_->tokenizer_.register_eos_token(eos_id);
+                    }
+                }
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=muse_glimmer text_hidden=%d layers=%d vocab=%d sw=%d qk_scale=%.4f mult=%.6f cap=%.1f eos_count=%zu",
+                              impl_->model_spec_.model_type.c_str(),
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
+                              impl_->config_.vocab_size, mg_cfg.sliding_window,
+                              mg_cfg.qk_scale_factor, mg_cfg.output_multiplier,
+                              mg_cfg.final_logit_softcapping, mg_cfg.eos_token_ids.size());
+            } else if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+                const auto& ml5_cfg = impl_->model_spec_.mistral_large5;
+                impl_->config_.hidden_size = ml5_cfg.hidden_size;
+                impl_->config_.num_hidden_layers = ml5_cfg.num_hidden_layers;
+                impl_->config_.num_attention_heads = ml5_cfg.num_attention_heads;
+                impl_->config_.num_key_value_heads = ml5_cfg.num_key_value_heads;
+                impl_->config_.head_dim = ml5_cfg.head_dim;
+                impl_->config_.intermediate_size = ml5_cfg.intermediate_size;
+                impl_->config_.vocab_size = ml5_cfg.vocab_size;
+                impl_->config_.max_position_embeddings = ml5_cfg.max_position_embeddings;
+                impl_->config_.rms_norm_eps = ml5_cfg.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = ml5_cfg.tie_word_embeddings;
+                impl_->config_.bos_token_id = ml5_cfg.bos_token_id;
+                impl_->config_.eos_token_id = ml5_cfg.eos_token_id;
+                impl_->tokenizer_.register_eos_token(ml5_cfg.eos_token_id);
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=mistral_large5 text_hidden=%d layers=%d vocab=%d experts=%d topk=%d latent=%d bias_space=%s",
+                              impl_->model_spec_.model_type.c_str(),
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
+                              impl_->config_.vocab_size, ml5_cfg.n_routed_experts,
+                              ml5_cfg.num_experts_per_tok, ml5_cfg.moe_latent_size,
+                              ml5_cfg.router_bias_space.c_str());
             } else {
                 impl_->config_ = impl_->model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",
@@ -279,13 +396,20 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
 
             if (impl_->model_spec_.is_quantized()) {
-                AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
-                              impl_->model_spec_.quantization.quant_method.c_str(),
-                              impl_->model_spec_.quantization.load_in_4bit ? "true" : "false",
-                              impl_->model_spec_.quantization.bnb_4bit_quant_type.c_str(),
-                              impl_->model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
-                              impl_->model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
-                              impl_->model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
+                if (impl_->model_spec_.is_mlx_affine()) {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s",
+                                  impl_->model_spec_.quantization.bits,
+                                  impl_->model_spec_.quantization.group_size,
+                                  impl_->model_spec_.quantization.mode.c_str());
+                } else {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
+                                  impl_->model_spec_.quantization.quant_method.c_str(),
+                                  impl_->model_spec_.quantization.load_in_4bit ? "true" : "false",
+                                  impl_->model_spec_.quantization.bnb_4bit_quant_type.c_str(),
+                                  impl_->model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
+                                  impl_->model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
+                                  impl_->model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
+                }
                 std::string quant_error;
                 if (!validate_quantization(impl_->model_spec_, &quant_error)) {
                     AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
@@ -306,10 +430,16 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         const bool skip_q4e_vision = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
         const bool q35_use_lazy =
             impl_->model_spec_.family == ModelFamily::Qwen35Hybrid &&
-            (impl_->model_spec_.is_bitsandbytes_4bit() || impl_->lora_dir_.empty());
+            (impl_->model_spec_.is_bitsandbytes_4bit() || impl_->model_spec_.is_mlx_affine() || impl_->lora_dir_.empty());
         if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
             const bool include_visual = impl_->model_spec_.vision.enabled && !skip_q4e_vision;
             impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, include_visual));
+        } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+            // Text-only v1: skip ~3.6 GB vision weights completely.
+            impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, /*include_visual=*/false));
+        } else if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+            // Text-only v1: skip ~3.1 GB vision weights completely.
+            impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, /*include_visual=*/false));
         } else if (q35_use_lazy) {
             const bool include_visual = impl_->model_spec_.vision.enabled && !skip_q35_vision;
             impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, include_visual));
@@ -411,6 +541,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             impl_->backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
         } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
             impl_->backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
+        } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+            impl_->backend_ = std::make_unique<MuseGlimmerBackend>();
+        } else if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+            impl_->backend_ = std::make_unique<MistralLarge5Backend>();
         } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
             impl_->backend_ = std::make_unique<Qwen35HybridBackend>();
         } else {
@@ -527,6 +661,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 5. Warmup to amortize first-run JIT/primitive costs
         auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
+        auto* ml5_warmup_backend=dynamic_cast<MistralLarge5Backend*>(impl_->backend_.get());
+        if(ml5_warmup_backend)ml5_warmup_backend->SetAdaptiveEnabled(false);
         std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
         bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
@@ -534,7 +670,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (requested_engine_mtp && !dflash2_dir.empty()) {
             AILA_LOG_WARN("[DFlash2] Both --dflash2-model and --mtp were requested; prioritizing DFlash 2 and disabling built-in MTP");
         }
-        const bool enable_engine_mtp = requested_engine_mtp && dflash2_dir.empty();
+        const bool has_mtp_weights = impl_->weights_ && (impl_->weights_->has_host("mtp.fc_embedding.weight") ||
+                                                  impl_->weights_->has_host("mtp.layers.0.self_attn.q_proj.weight"));
+        if (requested_engine_mtp && !has_mtp_weights) {
+            AILA_LOG_WARN("[MTP] Checkpoint does not contain mtp.* weights; disabling built-in MTP");
+        }
+        const bool enable_engine_mtp = requested_engine_mtp && has_mtp_weights && dflash2_dir.empty();
         if (enable_engine_mtp) {
             const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(impl_->backend_->max_seq_len());
             if (mtp_cap >= 2 && mtp_cap <= impl_->backend_->max_seq_len()) {
@@ -555,8 +696,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 df_ok = df_rt->InitQwen4Exp(*impl_->ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
             } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get())) {
                 df_ok = df_rt->InitQwen35(*impl_->ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
+            } else if (auto* mg_b = dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get())) {
+                df_ok = df_rt->InitMuseGlimmer(*impl_->ctx_, *mg_b, dflash2_dir, df_opts, &df_err);
             } else {
-                df_err = "DFlash 2 is only supported for Qwen4Exp and Qwen35Hybrid target models";
+                df_err = "DFlash 2 is only supported for Qwen4Exp, Qwen35Hybrid, and MuseGlimmer target models";
             }
             if (!df_ok) {
                 throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);
@@ -564,19 +707,20 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             impl_->dflash2_state_ = df_rt->CreateState(*impl_->ctx_, impl_->backend_->max_seq_len());
             impl_->dflash2_ = std::move(df_rt);
             AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
-                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
+                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(impl_->dflash2_->Draft().QuantMode()),
                           df_opts.codebooks_on_host ? 1 : 0,
                           impl_->dflash2_->Draft().Config().block_size);
         }
         if (q4e_warmup_backend && impl_->weights_) {
             std::vector<std::string> keep_prefixes;
+            const std::string& w_prefix = q4e_warmup_backend->WeightPrefix();
             if (!q4e_warmup_backend->HasResidentPleShards()) {
                 keep_prefixes.emplace_back(
-                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
+                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
             }
             if (impl_->mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e_warmup_backend->HasResidentEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
             }
             const size_t released_shards = impl_->weights_->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {
@@ -865,6 +1009,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         AILA_LOG_INFO("========================================");
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(true);
+        if(ml5_warmup_backend)ml5_warmup_backend->SetAdaptiveEnabled(true);
         AILA_LOG_INFO("  Engine ready!");
         AILA_LOG_INFO("========================================");
 

@@ -7,6 +7,8 @@
 #include "models/Qwen3Backend.hpp"
 #include "models/Qwen35HybridBackend.hpp"
 #include "models/DiffusionGemmaBnb4Backend.hpp"
+#include "models/MuseGlimmerBackend.hpp"
+#include "models/MistralLarge5Backend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
 #include "models/Qwen4ExpMtpRuntime.hpp"
 #include "models/DFlash2Runtime.hpp"

@@ -199,6 +199,12 @@ public:
     std::shared_ptr<InferenceModel> LoadQwen4Exp(
         const std::string& modelDirectory, InferenceModelOptions options = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    std::shared_ptr<InferenceModel> LoadMuseGlimmer(
+        const std::string& modelDirectory, InferenceModelOptions options = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    std::shared_ptr<InferenceModel> LoadMistralLarge5(
+        const std::string& modelDirectory, InferenceModelOptions options = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     wire::WorkerInfo Query(std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Optional runtime_memory_v1. One bounded RPC; a busy execution domain is
     // reported as Busy, never as a zero or previously cached allocation count.

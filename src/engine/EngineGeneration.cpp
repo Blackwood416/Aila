@@ -75,10 +75,15 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
         }
 
         int chunk_size = len;
-        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
+        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
+            impl_->model_spec_.family == ModelFamily::MuseGlimmer || impl_->model_spec_.family == ModelFamily::MistralLarge5) {
             const int default_chunk = (impl_->model_spec_.family == ModelFamily::Qwen4Exp)
                 ? 8192
-                : (impl_->model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
+                : ((impl_->model_spec_.family == ModelFamily::MuseGlimmer)
+                       ? 512
+                       : ((impl_->model_spec_.family == ModelFamily::MistralLarge5)
+                              ? 128
+                              : (impl_->model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512)));
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
@@ -119,7 +124,9 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             // caller's vector and the backend skips the device readback. A
             // single-row slice still copies them because the opt-in
             // whole-token graph path reads the device row directly.
-            const bool host_ids = impl_->model_spec_.family == ModelFamily::Qwen4Exp;
+            const bool host_ids = (impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
+                                   impl_->model_spec_.family == ModelFamily::MuseGlimmer ||
+                                   impl_->model_spec_.family == ModelFamily::MistralLarge5);
             if (host_ids) {
                 slice_options.host_token_ids = token_ids.data() + pos;
                 if (prompt_phase && next < end) {
@@ -277,6 +284,8 @@ std::string InferenceEngine::current_model_family_name() const {
         case ModelFamily::Qwen35Hybrid: return "qwen3_5_hybrid";
         case ModelFamily::Qwen3Dense: return "qwen3";
         case ModelFamily::DiffusionGemma: return "diffusion_gemma";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case ModelFamily::MistralLarge5: return "mistral_large5";
         default: return "unknown";
         }
     }
@@ -297,6 +306,21 @@ std::string InferenceEngine::tool_policy_name(aila::chat::ToolPolicyMode policy)
 
 std::vector<int> InferenceEngine::thinking_close_token_ids() const {
         std::vector<int> ids;
+        if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+            const int end_think = impl_->tokenizer_.special_token_id("[/THINK]");
+            if (end_think >= 0) {
+                ids.push_back(end_think);
+            } else {
+                auto fallback = impl_->tokenizer_.encode("[/THINK]");
+                ids.insert(ids.end(), fallback.begin(), fallback.end());
+            }
+            return ids;
+        }
+        if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+            auto close_seq = impl_->tokenizer_.encode("<|eom|><|start|>assistant to=user<|message|>");
+            ids.insert(ids.end(), close_seq.begin(), close_seq.end());
+            return ids;
+        }
         int end_think = impl_->tokenizer_.special_token_id("</think>");
         if (end_think >= 0) {
             ids.push_back(end_think);
@@ -597,18 +621,21 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         aila::chat::ChatRequest chat_request =
             make_chat_request_from_legacy(render_messages, tuned_cfg, structured_request);
         aila::chat::ChatFormatTextResult rendered;
-        std::string render_error;
-        if (!impl_->chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
-            AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());
-            set_error(EngineErrorCode::TemplateError, render_error);
-            return "";
+        std::vector<int> full_ids;
+        {
+            std::string render_error;
+            if (!impl_->chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
+                AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());
+                set_error(EngineErrorCode::TemplateError, render_error);
+                return "";
+            }
+            impl_->last_generation_template_name_ = rendered.template_name;
+            if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
+                aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
+                AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
+            }
+            full_ids = impl_->tokenizer_.encode(rendered.text);
         }
-        impl_->last_generation_template_name_ = rendered.template_name;
-        if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
-            aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
-            AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
-        }
-        std::vector<int> full_ids = impl_->tokenizer_.encode(rendered.text);
         auto rendered_ends_with = [](const std::string& text, const std::string& suffix) -> bool {
             return text.size() >= suffix.size() &&
                    text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -966,7 +993,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&
                 (gen_config.thinking_budget_tokens <= 0) &&
-                (impl_->model_spec_.family == ModelFamily::Qwen4Exp || impl_->model_spec_.family == ModelFamily::Qwen35Hybrid);
+                (impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
+                 impl_->model_spec_.family == ModelFamily::Qwen35Hybrid ||
+                 impl_->model_spec_.family == ModelFamily::MuseGlimmer);
             if (!dflash2_eligible) {
                 if (!impl_->dflash2_fallback_logged_) {
                     AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
@@ -1000,11 +1029,16 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     ? dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get()) : nullptr;
                 auto* q35_df = (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid)
                     ? dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get()) : nullptr;
+                auto* mg_df = (impl_->model_spec_.family == ModelFamily::MuseGlimmer)
+                    ? dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get()) : nullptr;
 
                 int32_t anchor_tok = 0;
                 if (q4e_df) {
                     anchor_tok = impl_->dflash2_->PrefillQwen4Exp(
                         *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
+                } else if (mg_df) {
+                    anchor_tok = impl_->dflash2_->PrefillMuseGlimmer(
+                        *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
                 } else {
                     anchor_tok = impl_->dflash2_->PrefillQwen35(
                         *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
@@ -1074,9 +1108,13 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                             ? impl_->dflash2_->StepQwen4Exp(
                                   *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_),
                                   *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                            : impl_->dflash2_->StepQwen35(
-                                  *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
-                                  *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                            : (mg_df
+                                ? impl_->dflash2_->StepMuseGlimmer(
+                                      *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_),
+                                      *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
+                                : impl_->dflash2_->StepQwen35(
+                                      *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
+                                      *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr));
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }
@@ -1213,8 +1251,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             impl_->tokenizer_.special_token_id("</think>"));
         int effective_chunk_size = streaming ? std::max(1, tuned_cfg.stream_chunk_size)
                                              : std::max(1, tuned_cfg.decode_chunk_size);
-        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
-            // Every Qwen4Exp forward already syncs with the host per layer (expert routing),
+        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp || impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+            // Every MoE layer already syncs with the host (expert routing),
             // so decoding ahead saves nothing and an EOS inside the chunk costs a replay.
             effective_chunk_size = 1;
         }

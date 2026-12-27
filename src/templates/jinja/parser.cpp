@@ -429,8 +429,18 @@ private:
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is_stmt<identifier>(test_id)) {
+                const std::string & name = cast_stmt<identifier>(test_id)->val;
+                if (name == "sameas" || name == "eq" || name == "equalto" || name == "ne" ||
+                    name == "lt" || name == "lessthan" || name == "le" || name == "gt" ||
+                    name == "greaterthan" || name == "ge" || name == "divisibleby" || name == "in") {
+                    statements test_args;
+                    test_args.push_back(parse_filter_expression());
+                    test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(test_args));
+                }
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;

@@ -244,29 +244,109 @@ std::vector<std::pair<std::string, std::string>> parse_xml_like_attributes(const
     return attributes;
 }
 
-std::string extract_thinking(const std::string& raw_text, std::string& reasoning_content) {
+std::string extract_muse_glimmer_segments(const std::string& raw_text, std::string& reasoning_content) {
+    static constexpr std::string_view kMsgTag = "<|message|>";
+    static constexpr std::string_view kStartTag = "<|start|>";
+    static constexpr std::string_view kEomTag = "<|eom|>";
+    if (raw_text.find(kMsgTag) == std::string::npos) {
+        return raw_text;
+    }
+
     std::string content;
     size_t pos = 0;
     while (pos < raw_text.size()) {
-        const size_t begin = raw_text.find("<think>", pos);
+        const size_t msg_pos = raw_text.find(kMsgTag, pos);
+        if (msg_pos == std::string::npos) {
+            std::string tail = raw_text.substr(pos);
+            // Strip any stray trailing control markers
+            for (std::string_view tok : {kEomTag, kStartTag}) {
+                size_t p = 0;
+                while ((p = tail.find(tok, p)) != std::string::npos) {
+                    tail.erase(p, tok.size());
+                }
+            }
+            content += tail;
+            break;
+        }
+
+        // Parse header before <|message|>: e.g. " to=self", "<|start|>assistant to=user", etc.
+        std::string header = raw_text.substr(pos, msg_pos - pos);
+        std::string recipient;
+        const size_t to_pos = header.rfind("to=");
+        if (to_pos != std::string::npos) {
+            size_t r_end = to_pos + 3;
+            while (r_end < header.size() && !std::isspace(static_cast<unsigned char>(header[r_end]))) {
+                ++r_end;
+            }
+            recipient = header.substr(to_pos + 3, r_end - (to_pos + 3));
+        }
+
+        const size_t body_start = msg_pos + kMsgTag.size();
+        const size_t next_eom = raw_text.find(kEomTag, body_start);
+        const size_t next_start = raw_text.find(kStartTag, body_start);
+        size_t body_end = raw_text.size();
+        size_t next_pos = raw_text.size();
+        if (next_eom != std::string::npos && (next_start == std::string::npos || next_eom < next_start)) {
+            body_end = next_eom;
+            next_pos = next_eom + kEomTag.size();
+        } else if (next_start != std::string::npos) {
+            body_end = next_start;
+            next_pos = next_start;
+        }
+
+        std::string body = raw_text.substr(body_start, body_end - body_start);
+        if (recipient == "self") {
+            const std::string t = trim(body);
+            if (!t.empty()) {
+                if (!reasoning_content.empty()) reasoning_content += "\n";
+                reasoning_content += t;
+            }
+        } else {
+            if (!content.empty() && !body.empty()) content += "\n";
+            content += body;
+        }
+        pos = next_pos;
+    }
+    return content;
+}
+
+std::string extract_thinking(const std::string& raw_text, std::string& reasoning_content) {
+    const std::string pre = extract_muse_glimmer_segments(raw_text, reasoning_content);
+    std::string content;
+    size_t pos = 0;
+    while (pos < pre.size()) {
+        const size_t q_begin = pre.find("<think>", pos);
+        const size_t m_begin = pre.find("[THINK]", pos);
+        size_t begin = std::string::npos;
+        std::string_view open_tag;
+        std::string_view close_tag;
+        if (q_begin != std::string::npos && (m_begin == std::string::npos || q_begin < m_begin)) {
+            begin = q_begin;
+            open_tag = "<think>";
+            close_tag = "</think>";
+        } else if (m_begin != std::string::npos) {
+            begin = m_begin;
+            open_tag = "[THINK]";
+            close_tag = "[/THINK]";
+        }
         if (begin == std::string::npos) {
-            content += raw_text.substr(pos);
+            content += pre.substr(pos);
             break;
         }
 
-        const size_t inner_begin = begin + std::string("<think>").size();
-        const size_t end = raw_text.find("</think>", inner_begin);
+        const size_t inner_begin = begin + open_tag.size();
+        const size_t end = pre.find(close_tag, inner_begin);
         if (end == std::string::npos) {
-            content += raw_text.substr(pos);
+            content += pre.substr(pos);
             break;
         }
 
-        content += raw_text.substr(pos, begin - pos);
+        content += pre.substr(pos, begin - pos);
         if (!reasoning_content.empty()) {
             reasoning_content += "\n";
         }
-        reasoning_content += trim(raw_text.substr(inner_begin, end - inner_begin));
-        pos = end + std::string("</think>").size();
+        reasoning_content += trim(pre.substr(inner_begin, end - inner_begin));
+        pos = end + close_tag.size();
     }
     return content;
 }
@@ -276,6 +356,7 @@ bool find_first_think_close(const std::string& content, size_t& pos, std::string
         "</think>",
         "</thinking>",
         "</think >",
+        "[/THINK]",
     };
 
     pos = std::string::npos;
@@ -443,14 +524,27 @@ std::string extract_tool_calls(
     std::string remaining;
     size_t pos = 0;
     while (pos < content.size()) {
-        const size_t begin = content.find("<tool_call>", pos);
+        const size_t tc_begin = content.find("<tool_call>", pos);
+        const size_t atem_begin = content.find("<atem:function_calls>", pos);
+        size_t begin = std::string::npos;
+        std::string open_tc;
+        std::string close_tc;
+        if (tc_begin != std::string::npos && (atem_begin == std::string::npos || tc_begin < atem_begin)) {
+            begin = tc_begin;
+            open_tc = "<tool_call>";
+            close_tc = "</tool_call>";
+        } else if (atem_begin != std::string::npos) {
+            begin = atem_begin;
+            open_tc = "<atem:function_calls>";
+            close_tc = "</atem:function_calls>";
+        }
         if (begin == std::string::npos) {
             remaining += content.substr(pos);
             break;
         }
 
-        const size_t inner_begin = begin + std::string("<tool_call>").size();
-        const size_t end = content.find("</tool_call>", inner_begin);
+        const size_t inner_begin = begin + open_tc.size();
+        const size_t end = content.find(close_tc, inner_begin);
         if (end == std::string::npos) {
             remaining += content.substr(pos, begin - pos);
             ChatToolCall tool_call;
@@ -467,7 +561,7 @@ std::string extract_tool_calls(
         }
 
         remaining += content.substr(pos, begin - pos);
-        const size_t block_end = end + std::string("</tool_call>").size();
+        const size_t block_end = end + close_tc.size();
         const std::string block = content.substr(inner_begin, end - inner_begin);
 
         ChatToolCall tool_call;
@@ -491,6 +585,7 @@ std::string strip_leading_think_close_artifacts(std::string content) {
         "</think>",
         "</thinking>",
         "</think >",
+        "[/THINK]",
     };
 
     bool changed = true;
@@ -527,12 +622,61 @@ bool parse_tool_call_content(const std::string& content, ChatToolCall& tool_call
     return parse_tool_call_content(content, tool_call, kEmpty);
 }
 
+bool parse_atem_tool_call_block(const std::string& block,
+                                ChatToolCall& tool_call,
+                                const std::unordered_set<std::string>& string_param_names) {
+    const size_t inv_begin = block.find("<atem:invoke");
+    if (inv_begin == std::string::npos) return false;
+    const size_t inv_tag_end = block.find('>', inv_begin);
+    if (inv_tag_end == std::string::npos) return false;
+    const auto attrs = parse_xml_like_attributes(block.substr(inv_begin + 12, inv_tag_end - (inv_begin + 12)));
+    std::string fn_name;
+    for (const auto& kv : attrs) {
+        if (kv.first == "name") { fn_name = trim(kv.second); break; }
+    }
+    if (fn_name.empty()) return false;
+    const size_t inv_close = block.find("</atem:invoke>", inv_tag_end + 1);
+    const std::string body = (inv_close != std::string::npos)
+        ? block.substr(inv_tag_end + 1, inv_close - (inv_tag_end + 1))
+        : block.substr(inv_tag_end + 1);
+
+    std::string args_json = "{";
+    bool first = true;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t p_open = body.find("<atem:parameter", pos);
+        if (p_open == std::string::npos) break;
+        const size_t p_tag_end = body.find('>', p_open);
+        if (p_tag_end == std::string::npos) break;
+        const auto p_attrs = parse_xml_like_attributes(body.substr(p_open + 15, p_tag_end - (p_open + 15)));
+        std::string p_name;
+        for (const auto& kv : p_attrs) {
+            if (kv.first == "name") { p_name = trim(kv.second); break; }
+        }
+        const size_t p_close = body.find("</atem:parameter>", p_tag_end + 1);
+        if (p_close == std::string::npos) break;
+        const std::string raw_val = body.substr(p_tag_end + 1, p_close - (p_tag_end + 1));
+        if (!p_name.empty()) {
+            if (!first) args_json += ",";
+            first = false;
+            const bool force_str = string_param_names.count(p_name) > 0;
+            args_json += "\"" + escape_json_string_impl(p_name) + "\":" + json_argument_value(raw_val, force_str);
+        }
+        pos = p_close + 17;
+    }
+    args_json += "}";
+    tool_call.function.name = std::move(fn_name);
+    tool_call.function.arguments_json = std::move(args_json);
+    return true;
+}
+
 bool parse_tool_call_content(const std::string& content,
                              ChatToolCall& tool_call,
                              const std::unordered_set<std::string>& string_param_names) {
     tool_call = ChatToolCall{};
     return parse_tool_call_block(content, tool_call, string_param_names) ||
-           parse_named_xml_tool_call_block(content, tool_call, string_param_names);
+           parse_named_xml_tool_call_block(content, tool_call, string_param_names) ||
+           parse_atem_tool_call_block(content, tool_call, string_param_names);
 }
 
 AssistantChatResult parse_assistant_output(const std::string& raw_text) {

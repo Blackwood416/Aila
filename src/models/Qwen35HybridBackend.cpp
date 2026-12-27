@@ -218,7 +218,7 @@ bool Qwen35HybridBackend::use_decode_ffn_custom_path(int seq_len) const {
 }
 
 bool Qwen35HybridBackend::use_decode_jm_custom_path(int seq_len) const {
-    return !is_nf4_ && decode_ffn_custom_enabled_ && policy_.bf16_gemv && seq_len == 1;
+    return !is_nf4_ && !is_mlx_ && decode_ffn_custom_enabled_ && policy_.bf16_gemv && seq_len == 1;
 }
 
 void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_custom(
@@ -336,6 +336,10 @@ void Qwen35HybridBackend::ReleaseHostResources() noexcept {
 void Qwen35HybridBackend::EmbedTokens(
     Context& ctx, const int* token_ids_device, int count, Tensor& dst,
     const int* host_token_ids) {
+    if (embed_mlx_.valid()) {
+        embed_mlx_.embedding_lookup(ctx, token_ids_device, count, dst);
+        return;
+    }
     if (!embed_host_.valid()) {
         ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
         return;
@@ -379,6 +383,14 @@ void Qwen35HybridBackend::EmbedTokens(
 
 void Qwen35HybridBackend::ForwardLmHead(
     Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lm_head_mlx_.valid()) {
+        if (rows >= 1 && rows <= 4) {
+            lm_head_mlx_.ForwardDecodeRows(ctx, input, output, rows);
+        } else {
+            lm_head_mlx_.forward(ctx, input, output, rows);
+        }
+        return;
+    }
     if (lm_head_q8_enabled_) {
         const auto w_v = aurex::TensorView::make_2d(
             lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
@@ -862,8 +874,13 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return false;
     }
     const bool nf4 = spec.is_bitsandbytes_4bit();
-    if (nf4 && !is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
-        if (error_message) *error_message = "Qwen35HybridBackend: only the supported Qwen3.5 hybrid specs are enabled for NF4";
+    const bool mlx = spec.is_mlx_affine();
+    if ((nf4 || mlx) && !is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+        if (error_message) *error_message = "Qwen35HybridBackend: only the supported Qwen3.5 hybrid specs are enabled for quantized weights";
+        return false;
+    }
+    if (spec.is_quantized() && !nf4 && !mlx) {
+        if (error_message) *error_message = "Qwen35HybridBackend: unsupported quantization format";
         return false;
     }
     if (max_seq_len <= 0 || spec.qwen35_text.num_hidden_layers <= 0 ||
@@ -885,7 +902,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
         policy_ = aila::ExecutionPolicy::Resolve({}, "AILA_VLM_KV_QUANT");
     }
     const bool requested_delta_linear = policy_.q35_linear_delta;
-    if (nf4 && !requested_delta_linear) {
+    if ((nf4 || mlx) && !requested_delta_linear) {
         if (error_message) *error_message = "Qwen35HybridBackend: AILA_Q35_LINEAR_DELTA=1 is required";
         return false;
     }
@@ -900,12 +917,15 @@ bool Qwen35HybridBackend::load(Context& ctx,
     buf_ = Buffers();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
+    lm_head_mlx_ = MlxAffineLinear();
+    embed_mlx_ = MlxAffineLinear();
     embed_weight_ = nullptr;
     context_ = &ctx;
     profile_->decode.reset();
     profile_->prefill.reset();
 
     is_nf4_ = nf4;
+    is_mlx_ = mlx;
     spec_ = spec;
     cfg_ = spec.qwen35_text;
     legacyQuantizedKv_ = policy_.kv_quant;
@@ -939,11 +959,11 @@ bool Qwen35HybridBackend::load(Context& ctx,
     bool experimental_gqa_fastpath = policy_.q35_experimental_gqa_fastpath;
     bool experimental_grouped_linear_gpu = policy_.q35_experimental_grouped_linear_gpu;
     bool force_host_grouped_linear = policy_.q35_force_host_grouped_linear;
-    decode_ffn_custom_enabled_ = (!is_nf4_ &&
+    decode_ffn_custom_enabled_ = (!is_nf4_ && !is_mlx_ &&
                                   hidden_size_ == kDecodeFfnHidden &&
                                   ff_dim_ == kDecodeFfnIntermediate);
     bool is_exact_q35_0p8b_spec = is_exact_qwen35_hybrid_0p8b_spec(cfg_);
-    if (!is_nf4_ && !use_delta_linear_ && linear_kv_heads_ > linear_q_heads_ && !allow_unsupported_legacy_linear) {
+    if (!is_nf4_ && !is_mlx_ && !use_delta_linear_ && linear_kv_heads_ > linear_q_heads_ && !allow_unsupported_legacy_linear) {
         AILA_LOG_WARN("[Qwen3.5] Legacy linear-attn fallback is unsupported when value heads exceed key heads (q_heads=%d kv_heads=%d), forcing delta path. Set AILA_Q35_ALLOW_UNSUPPORTED_LEGACY_LINEAR=1 to override.",
                       linear_q_heads_, linear_kv_heads_);
         use_delta_linear_ = true;
@@ -974,6 +994,18 @@ bool Qwen35HybridBackend::load(Context& ctx,
     max_qkv_dim_ = std::max(full_q_proj_dim_, linear_qkv_dim_);
     max_attn_dim_ = std::max(full_q_dim_, linear_kv_dim_);
 
+    auto has_any_weight = [&](const std::string& name) -> bool {
+        return weights.has(name) || weights.has_host(name);
+    };
+    std::string lang_prefix = "model.language_model.";
+    if (!has_any_weight(lang_prefix + "embed_tokens.weight")) {
+        if (has_any_weight("language_model.model.embed_tokens.weight")) {
+            lang_prefix = "language_model.model.";
+        } else if (has_any_weight("model.embed_tokens.weight")) {
+            lang_prefix = "model.";
+        }
+    }
+
     auto ensure_weight = [&](const std::string& name) -> Tensor& {
         if (!weights.has(name) && weights.has_host(name)) {
             return weights.upload(name, ctx);
@@ -992,7 +1024,8 @@ bool Qwen35HybridBackend::load(Context& ctx,
     };
     auto plus_one_norm_weight = [&](const std::string& name) -> Tensor* {
         Tensor& src = ensure_weight(name);
-        if (src.dtype() != aila::DType::bf16) {
+        // MLX Qwen3.5 checkpoints store RMSNorm weights already shifted by +1.0.
+        if (is_mlx_ || src.dtype() != aila::DType::bf16) {
             return &src;
         }
         size_t n = (size_t)src.numel();
@@ -1030,9 +1063,35 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return &weights.get(name);
     };
     auto erase_language_weight = [&](const std::string& name) {
-        if (name.rfind("model.language_model.", 0) == 0 && weights.has(name)) {
+        if (name.rfind(lang_prefix, 0) == 0 && weights.has(name)) {
             weights.erase(name);
         }
+    };
+    auto erase_mlx_weight = [&](const std::string& name) {
+        std::string p = name;
+        const std::string suffix = ".weight";
+        if (p.size() > suffix.size() &&
+            p.compare(p.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            p.resize(p.size() - suffix.size());
+        }
+        erase_language_weight(p + ".weight");
+        erase_language_weight(p + ".scales");
+        erase_language_weight(p + ".biases");
+    };
+    auto init_mlx_proj = [&](const std::string& name, Projection& proj) -> bool {
+        MlxAffineWeightRef ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        if (!proj.InitMlxAffine(ctx, ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        return true;
     };
     auto erase_bnb_aux_only = [&](const std::string& name) {
         erase_language_weight(name + ".quant_state.bitsandbytes__nf4");
@@ -1151,25 +1210,41 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return true;
     };
 
-    const std::string embed_name = "model.language_model.embed_tokens.weight";
+    const std::string embed_name = lang_prefix + "embed_tokens.weight";
+    const bool embed_is_mlx = is_mlx_ && has_any_weight(lang_prefix + "embed_tokens.scales");
     const bool large_hybrid_model = (hidden_size_ >= 4096 || cfg_.num_hidden_layers >= 48);
-    bool want_host_embed = large_hybrid_model;
-    aila::env::read_flag_if_present("AILA_Q35_HOST_EMBED", &want_host_embed);
-    if (want_host_embed && weights.has_host(embed_name)) {
-        const HostTensorView host_view = weights.host_view(embed_name);
-        if (host_view.valid() && host_view.dtype == DT_BF16 &&
-            host_view.shape.size() == 2 && host_view.shape[1] == hidden_size_) {
-            embed_host_ = host_view;
-            embed_weight_ = nullptr;
-            if (weights.has(embed_name)) {
-                weights.erase(embed_name);
-            }
-            AILA_LOG_INFO("[Qwen3.5] embed_tokens kept on host mmap (%.1f MB VRAM saved)",
-                          static_cast<double>(host_view.bytes) / (1024.0 * 1024.0));
+    if (embed_is_mlx) {
+        MlxAffineWeightRef embed_ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, embed_name, embed_ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error) ||
+            !embed_mlx_.init(ctx, embed_ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
         }
-    }
-    if (!embed_host_.valid()) {
-        embed_weight_ = &ensure_weight(embed_name);
+        embed_weight_ = nullptr;
+        AILA_LOG_INFO("[Qwen3.5] embed_tokens loaded (mlx_%dbit, gs=%d)",
+                      embed_mlx_.bits(), embed_mlx_.group_size());
+    } else {
+        bool want_host_embed = large_hybrid_model;
+        aila::env::read_flag_if_present("AILA_Q35_HOST_EMBED", &want_host_embed);
+        if (want_host_embed && weights.has_host(embed_name)) {
+            const HostTensorView host_view = weights.host_view(embed_name);
+            if (host_view.valid() && host_view.dtype == DT_BF16 &&
+                host_view.shape.size() == 2 && host_view.shape[1] == hidden_size_) {
+                embed_host_ = host_view;
+                embed_weight_ = nullptr;
+                if (weights.has(embed_name)) {
+                    weights.erase(embed_name);
+                }
+                AILA_LOG_INFO("[Qwen3.5] embed_tokens kept on host mmap (%.1f MB VRAM saved)",
+                              static_cast<double>(host_view.bytes) / (1024.0 * 1024.0));
+            }
+        }
+        if (!embed_host_.valid()) {
+            embed_weight_ = &ensure_weight(embed_name);
+        }
     }
 
     layers_.clear();
@@ -1186,7 +1261,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
-        std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
+        std::string prefix = lang_prefix + "layers." + std::to_string(i) + ".";
         std::vector<std::string> weights_to_erase;
         std::vector<std::string> bnb_aux_to_erase;
 
@@ -1301,6 +1376,77 @@ bool Qwen35HybridBackend::load(Context& ctx,
             weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
             weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
             bnb_aux_to_erase.push_back(prefix + "mlp.down_proj.weight");
+        } else if (is_mlx_) {
+            if (is_linear) {
+                if (!init_mlx_proj(prefix + "linear_attn.out_proj.weight", layer.linear_o_proj)) {
+                    return false;
+                }
+                Projection linear_qkv_proj;
+                Projection linear_z_proj;
+                Projection linear_a_proj;
+                Projection linear_b_proj;
+                if (!init_mlx_proj(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj) ||
+                    !init_mlx_proj(prefix + "linear_attn.in_proj_z.weight", linear_z_proj) ||
+                    !init_mlx_proj(prefix + "linear_attn.in_proj_a.weight", linear_a_proj) ||
+                    !init_mlx_proj(prefix + "linear_attn.in_proj_b.weight", linear_b_proj)) {
+                    return false;
+                }
+                std::string fused_error;
+                if (!layer.linear_all_proj.InitMlxAffineFusedRows(ctx,
+                                                                  linear_qkv_proj,
+                                                                  linear_z_proj,
+                                                                  linear_a_proj,
+                                                                  linear_b_proj,
+                                                                  &fused_error)) {
+                    if (error_message) *error_message = fused_error;
+                    return false;
+                }
+                weights_to_erase.push_back(prefix + "linear_attn.in_proj_qkv.weight");
+                weights_to_erase.push_back(prefix + "linear_attn.in_proj_z.weight");
+                weights_to_erase.push_back(prefix + "linear_attn.in_proj_a.weight");
+                weights_to_erase.push_back(prefix + "linear_attn.in_proj_b.weight");
+
+                if (!populate_host_linear_params(layer, prefix)) {
+                    return false;
+                }
+            } else {
+                if (!init_mlx_proj(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
+                    return false;
+                }
+                Projection q_proj;
+                Projection k_proj;
+                Projection v_proj;
+                if (!init_mlx_proj(prefix + "self_attn.q_proj.weight", q_proj) ||
+                    !init_mlx_proj(prefix + "self_attn.k_proj.weight", k_proj) ||
+                    !init_mlx_proj(prefix + "self_attn.v_proj.weight", v_proj)) {
+                    return false;
+                }
+                std::string fused_error;
+                if (!layer.qkv_proj.InitMlxAffineFusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
+                    if (error_message) *error_message = fused_error;
+                    return false;
+                }
+                weights_to_erase.push_back(prefix + "self_attn.q_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.k_proj.weight");
+                weights_to_erase.push_back(prefix + "self_attn.v_proj.weight");
+                layer.q_norm_weight = plus_one_norm_weight(prefix + "self_attn.q_norm.weight");
+                layer.k_norm_weight = plus_one_norm_weight(prefix + "self_attn.k_norm.weight");
+            }
+
+            Projection gate_proj;
+            Projection up_proj;
+            if (!init_mlx_proj(prefix + "mlp.gate_proj.weight", gate_proj) ||
+                !init_mlx_proj(prefix + "mlp.up_proj.weight", up_proj) ||
+                !init_mlx_proj(prefix + "mlp.down_proj.weight", layer.down_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            if (!layer.gate_up_proj.InitMlxAffineFusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            weights_to_erase.push_back(prefix + "mlp.gate_proj.weight");
+            weights_to_erase.push_back(prefix + "mlp.up_proj.weight");
         } else {
             if (is_linear) {
                 Tensor* o_w = transpose_weight(prefix + "linear_attn.out_proj.weight");
@@ -1418,6 +1564,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
             ctx.synchronize();
             for (const auto& name : weights_to_erase) {
                 if (is_nf4_) erase_bnb_weight(name);
+                else if (is_mlx_) erase_mlx_weight(name);
                 else erase_language_weight(name);
             }
             for (const auto& name : bnb_aux_to_erase) {
@@ -1431,11 +1578,40 @@ bool Qwen35HybridBackend::load(Context& ctx,
                       static_cast<double>(compact_absmax_saved_bytes) / (1024.0 * 1024.0));
     }
 
-    final_norm_weight_ = plus_one_norm_weight("model.language_model.norm.weight");
+    final_norm_weight_ = plus_one_norm_weight(lang_prefix + "norm.weight");
 
     bool lm_head_loaded = false;
+    const std::string mlx_lm_head_name =
+        has_any_weight("language_model.lm_head.weight") ? "language_model.lm_head.weight" : "lm_head.weight";
+    const std::string mlx_lm_head_scales =
+        has_any_weight("language_model.lm_head.scales") ? "language_model.lm_head.scales" : "lm_head.scales";
+    if (is_mlx_ && has_any_weight(mlx_lm_head_name) && has_any_weight(mlx_lm_head_scales)) {
+        MlxAffineWeightRef lm_ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, mlx_lm_head_name, lm_ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error) ||
+            !lm_head_mlx_.init(ctx, lm_ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        lm_head_loaded = true;
+        AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone mlx_%dbit)", lm_head_mlx_.bits());
+    } else if (is_mlx_ && embed_mlx_.valid() && cfg_.tie_word_embeddings) {
+        MlxAffineWeightRef lm_ref;
+        std::string local_error;
+        if (!LoadMlxAffineWeightRef(ctx, weights, embed_name, lm_ref,
+                                    spec.quantization.bits, spec.quantization.group_size,
+                                    &local_error) ||
+            !lm_head_mlx_.init(ctx, lm_ref, &local_error)) {
+            if (error_message) *error_message = local_error;
+            return false;
+        }
+        lm_head_loaded = true;
+        AILA_LOG_INFO("[Qwen3.5] lm_head (tied, zero-copy mlx_%dbit)", lm_head_mlx_.bits());
+    }
     const bool has_standalone_lm_head =
-        weights.has("lm_head.weight") || weights.has_host("lm_head.weight");
+        !lm_head_loaded && (weights.has("lm_head.weight") || weights.has_host("lm_head.weight"));
     const bool lm_head_is_nf4 =
         weights.has("lm_head.weight.quant_state.bitsandbytes__nf4") ||
         weights.has_host("lm_head.weight.quant_state.bitsandbytes__nf4") ||
@@ -1502,7 +1678,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
             lm_head_loaded = true;
             AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone%s direct row-major)", is_nf4_ ? " dense" : "");
         }
-    } else if (!is_nf4_ || cfg_.tie_word_embeddings) {
+    } else if (!lm_head_loaded && (!is_nf4_ || cfg_.tie_word_embeddings)) {
         if (!embed_weight_) {
             embed_weight_ = &ensure_weight(embed_name);
         }
@@ -1598,9 +1774,9 @@ bool Qwen35HybridBackend::load(Context& ctx,
             aila::DType::f32);
     }
 
-    const char* tag = is_nf4_ ? "[Qwen3.5 BnB4]" : "[Qwen3.5]";
+    const char* tag = is_mlx_ ? "[Qwen3.5 MLX]" : (is_nf4_ ? "[Qwen3.5 BnB4]" : "[Qwen3.5]");
     AILA_LOG_INFO("%s Hybrid backend loaded: storage=%s layers=%d hidden=%d vocab=%d",
-                  tag, is_nf4_ ? "nf4" : "bf16",
+                  tag, is_mlx_ ? "mlx_affine" : (is_nf4_ ? "nf4" : "bf16"),
                   cfg_.num_hidden_layers, hidden_size_, cfg_.vocab_size);
     AILA_LOG_INFO("%s Full attention: q_heads=%d kv_heads=%d head_dim=%d",
                   tag, full_q_heads_, full_kv_heads_, full_head_dim_);
@@ -1792,7 +1968,7 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
         return false;
 #endif
     }
-    const bool has_embed = embed_host_.valid() ||
+    const bool has_embed = embed_host_.valid() || embed_mlx_.valid() ||
         (embed_weight_ && embed_weight_->valid() && embed_weight_->dtype() == aila::DType::bf16);
     if (!has_embed || !final_norm_weight_ || !final_norm_weight_->valid() || layers_.empty()) {
         return false;
@@ -1811,9 +1987,11 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
         full_q_heads_ <= 0 || full_kv_heads_ <= 0 || (full_q_heads_ % full_kv_heads_) != 0) {
         return false;
     }
-    // LM head must have either standalone Q8 block64 weights or a valid
+    // LM head must have MLX affine weights, standalone Q8 block64 weights, or a valid
     // [vocab_size, hidden_size] ColMajorNT BF16 GEMV weight.
-    const bool lm_has_gemv = lm_head_q8_enabled_
+    const bool lm_has_gemv = lm_head_mlx_.valid()
+        ? lm_head_mlx_.supports_decode_graph()
+        : lm_head_q8_enabled_
         ? (lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid() && (hidden_size_ % 64 == 0))
         : (lm_head_.enable_bf16_gemv() && (hidden_size_ % 8 == 0) &&
            (lm_head_.gemv_weight().valid() ||
@@ -1840,6 +2018,10 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
                    nf4->has_valid_absmax() &&
                    nf4->quant_map_tensor() && nf4->quant_map_tensor()->valid() &&
                    nf4->blocksize() > 0;
+        }
+        if (proj.IsMlxAffine()) {
+            const MlxAffineLinear* mlx = proj.AsMlxAffine();
+            return mlx && mlx->supports_decode_graph();
         }
         return false;
     };
@@ -1958,6 +2140,16 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                     proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16, aurex::BLayout::ColMajorNT));
                 return gb.gemv_bf16(tW, x);
             }
+            if (proj.IsMlxAffine()) {
+                const MlxAffineLinear* mlx = proj.AsMlxAffine();
+                auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->scales_tensor())));
+                auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->biases_tensor())));
+                return gb.gemv_mlx_affine_bf16(tW, tS, tB, x, mlx->bits(), mlx->group_size());
+            }
             const Bnb4BitLinear* nf4 = proj.AsNf4();
             const int bs = nf4->blocksize();
             auto tWp = gb.bind_external(aurex::TensorView::make_2d(
@@ -1987,6 +2179,17 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
         if (embed_host_.valid()) {
             tHidden = gb.bind_external(
                 aurex::TensorView::make_2d(hidden_dev, 1, H, aurex::DType::BF16));
+        } else if (embed_mlx_.valid()) {
+            auto tTokenId = gb.bind_external(
+                aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
+            auto tEW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.packed_weight_tensor())));
+            auto tES = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.scales_tensor())));
+            auto tEB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(embed_mlx_.biases_tensor())));
+            tHidden = gb.embedding_lookup_mlx_affine_bf16(
+                tEW, tES, tEB, tTokenId, embed_mlx_.bits(), embed_mlx_.group_size());
         } else {
             auto tTokenId = gb.bind_external(
                 aurex::TensorView::make_1d(token_id_dev, 1, aurex::DType::I32));
@@ -2159,6 +2362,16 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
                         const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
                 }
                 tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+            } else if (layer.gate_up_proj.IsMlxAffine()) {
+                const MlxAffineLinear* mlx = layer.gate_up_proj.AsMlxAffine();
+                auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->scales_tensor())));
+                auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(mlx->biases_tensor())));
+                tAct = gb.gemv_mlx_affine_gate_up_swiglu_bf16(
+                    tW, tS, tB, tNormed, mlx->bits(), mlx->group_size());
             } else {
                 auto tWgu = gb.bind_external(aurex::TensorView::make_2d(
                     bf16_gemv_weight_ptr(layer.gate_up_proj, layer.gate_up_weight_jm),
@@ -2172,7 +2385,16 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
 
         auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
             buf_.decode_logits.data(), 1, cfg_.vocab_size, aurex::DType::BF16));
-        if (lm_head_q8_enabled_) {
+        if (lm_head_mlx_.valid()) {
+            auto tLmW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(lm_head_mlx_.packed_weight_tensor())));
+            auto tLmS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(lm_head_mlx_.scales_tensor())));
+            auto tLmB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                *const_cast<Tensor*>(lm_head_mlx_.biases_tensor())));
+            gb.gemv_mlx_affine_bf16(tLmW, tLmS, tLmB, tNormed,
+                                    lm_head_mlx_.bits(), lm_head_mlx_.group_size(), tLogits);
+        } else if (lm_head_q8_enabled_) {
             auto tLmQ8 = gb.bind_external(aurex::TensorView::make_2d(
                 lm_head_q8_weight_.data(), cfg_.vocab_size, H, aurex::DType::I8));
             auto tLmScales = gb.bind_external(aurex::TensorView::make_2d(
@@ -2238,8 +2460,8 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
 
         const auto& st = exec.stats();
         AILA_LOG_INFO("[Qwen3.5] Compiled Aurex decode graph (%s%s%s%s): ops=%zu kernels=%zu arena=%.1fKB compile=%.2fms",
-                      is_nf4_ ? "nf4" : "bf16",
-                      lm_head_q8_enabled_ ? "+q8head" : "",
+                      is_mlx_ ? "mlx_affine" : (is_nf4_ ? "nf4" : "bf16"),
+                      lm_head_mlx_.valid() ? "+mlxhead" : (lm_head_q8_enabled_ ? "+q8head" : ""),
                       kv_offload_enabled_ ? "+kvoffload" : "",
                       has_argmax ? "+argmax" : "",
                       st.recorded_ops, st.lowered_kernels,
@@ -3154,6 +3376,16 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                         proj.OutFeatures(), proj.InFeatures(), aurex::DType::BF16, aurex::BLayout::ColMajorNT));
                     return gb.gemv_bf16(tW, x);
                 }
+                if (proj.IsMlxAffine()) {
+                    const MlxAffineLinear* mlx = proj.AsMlxAffine();
+                    auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                    auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->scales_tensor())));
+                    auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->biases_tensor())));
+                    return gb.gemv_mlx_affine_bf16(tW, tS, tB, x, mlx->bits(), mlx->group_size());
+                }
                 const Bnb4BitLinear* nf4 = proj.AsNf4();
                 const int bs = nf4->blocksize();
                 auto tWp = gb.bind_external(aurex::TensorView::make_2d(
@@ -3347,6 +3579,16 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                             const_cast<void*>(nf4->quant_map_tensor()->data()), 16, aurex::DType::F32));
                     }
                     tAct = gb.gemv_nf4_gate_up_swiglu_bf16(tWp, tAbs, tNormed, bs, tQmap);
+                } else if (layer.gate_up_proj.IsMlxAffine()) {
+                    const MlxAffineLinear* mlx = layer.gate_up_proj.AsMlxAffine();
+                    auto tW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->packed_weight_tensor())));
+                    auto tS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->scales_tensor())));
+                    auto tB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                        *const_cast<Tensor*>(mlx->biases_tensor())));
+                    tAct = gb.gemv_mlx_affine_gate_up_swiglu_bf16(
+                        tW, tS, tB, tNormed, mlx->bits(), mlx->group_size());
                 } else {
                     auto tGu = record_proj(layer.gate_up_proj, layer.gate_up_weight_jm, tNormed);
                     tAct = gb.fused_gate_up_swiglu_bf16(tGu);
@@ -3358,7 +3600,16 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
 
             auto tLogits = gb.bind_external(aurex::TensorView::make_2d(
                 batchLogits_.data(), count, cfg_.vocab_size, aurex::DType::BF16));
-            if (lm_head_q8_enabled_) {
+            if (lm_head_mlx_.valid()) {
+                auto tLmW = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(lm_head_mlx_.packed_weight_tensor())));
+                auto tLmS = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(lm_head_mlx_.scales_tensor())));
+                auto tLmB = gb.bind_external(aila::aurex_bridge::to_tensor_view(
+                    *const_cast<Tensor*>(lm_head_mlx_.biases_tensor())));
+                gb.gemv_mlx_affine_bf16(tLmW, tLmS, tLmB, tNormed,
+                                        lm_head_mlx_.bits(), lm_head_mlx_.group_size(), tLogits);
+            } else if (lm_head_q8_enabled_) {
                 auto tLmQ8 = gb.bind_external(aurex::TensorView::make_2d(
                     lm_head_q8_weight_.data(), cfg_.vocab_size, H, aurex::DType::I8));
                 auto tLmScales = gb.bind_external(aurex::TensorView::make_2d(

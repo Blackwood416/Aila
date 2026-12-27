@@ -12,8 +12,15 @@ namespace {
 
 constexpr const char* kThinkOpen = "<think>";
 constexpr const char* kThinkClose = "</think>";
+constexpr const char* kMistralThinkOpen = "[THINK]";
+constexpr const char* kMistralThinkClose = "[/THINK]";
 constexpr const char* kToolOpen = "<tool_call>";
 constexpr const char* kToolClose = "</tool_call>";
+constexpr const char* kAtemToolOpen = "<atem:function_calls>";
+constexpr const char* kAtemToolClose = "</atem:function_calls>";
+constexpr const char* kMuseStart = "<|start|>";
+constexpr const char* kMuseMsg = "<|message|>";
+constexpr const char* kMuseEom = "<|eom|>";
 
 std::string trim(const std::string& value) {
     size_t begin = 0;
@@ -47,7 +54,12 @@ size_t longest_suffix_matching_prefix(const std::string& value, const std::strin
 }
 
 size_t longest_content_marker_prefix_suffix(const std::string& value) {
-    const std::string markers[] = {kThinkOpen, kThinkClose, kToolOpen};
+    const std::string markers[] = {
+        kThinkOpen, kThinkClose,
+        kMistralThinkOpen, kMistralThinkClose,
+        kToolOpen, kAtemToolOpen,
+        kMuseStart, kMuseEom
+    };
     size_t best = 0;
     for (const auto& marker : markers) {
         best = std::max(best, longest_suffix_matching_prefix(value, marker));
@@ -57,18 +69,21 @@ size_t longest_content_marker_prefix_suffix(const std::string& value) {
 
 std::string unwrap_tool_call_block(const std::string& text) {
     const std::string trimmed = trim(text);
-    const std::string open = kToolOpen;
-    const std::string close = kToolClose;
-    if (trimmed.rfind(open, 0) != 0) {
-        return trimmed;
+    const std::pair<std::string, std::string> pairs[] = {
+        {kToolOpen, kToolClose},
+        {kAtemToolOpen, kAtemToolClose},
+    };
+    for (const auto& [open, close] : pairs) {
+        if (trimmed.rfind(open, 0) == 0) {
+            const size_t inner_begin = open.size();
+            const size_t close_pos = trimmed.rfind(close);
+            if (close_pos == std::string::npos || close_pos < inner_begin) {
+                return trimmed.substr(inner_begin);
+            }
+            return trimmed.substr(inner_begin, close_pos - inner_begin);
+        }
     }
-
-    const size_t inner_begin = open.size();
-    const size_t close_pos = trimmed.rfind(close);
-    if (close_pos == std::string::npos || close_pos < inner_begin) {
-        return trimmed.substr(inner_begin);
-    }
-    return trimmed.substr(inner_begin, close_pos - inner_begin);
+    return trimmed;
 }
 
 } // namespace
@@ -222,44 +237,64 @@ void StructuredStreamParser::finish_with_tool_sink(std::vector<StructuredStreamE
 void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_events,
                                      bool final,
                                      const ToolChunkSink& tool_sink) {
-    constexpr size_t kThinkOpenLen = 7;   // "<think>"
-    constexpr size_t kThinkCloseLen = 8;  // "</think>"
-    constexpr size_t kToolOpenLen = 11;   // "<tool_call>"
-    constexpr size_t kToolCloseLen = 12;  // "</tool_call>"
+    enum class ContentMarkerKind {
+        None,
+        ThinkOpen,
+        OrphanThinkClose,
+        ToolOpen,
+        MuseStart,
+        MuseEom
+    };
+
+    auto parse_muse_recipient = [](std::string_view header) -> std::string {
+        const size_t to_pos = header.rfind("to=");
+        if (to_pos == std::string_view::npos) return {};
+        size_t r_end = to_pos + 3;
+        while (r_end < header.size() && !std::isspace(static_cast<unsigned char>(header[r_end]))) {
+            ++r_end;
+        }
+        return std::string(header.substr(to_pos + 3, r_end - (to_pos + 3)));
+    };
+
     while (!buffer_.empty()) {
         if (state_ == State::Reasoning) {
+            const std::string& close_tag = active_think_close_;
+            const size_t close_tag_len = close_tag.size();
+            const bool is_control_close = (close_tag == kMuseEom);
             size_t search_pos = scan_offset_;
             size_t real_close = std::string::npos;
             bool hold_for_quote_lookahead = false;
             size_t hold_from = std::string::npos;
 
             while (search_pos < buffer_.size()) {
-                const size_t close = buffer_.find(kThinkClose, search_pos);
+                const size_t close = buffer_.find(close_tag, search_pos);
                 if (close == std::string::npos) {
                     break;
                 }
-                if (close > reasoning_tracker_.tracked_offset) {
-                    reasoning_tracker_.advance(std::string_view(buffer_).substr(
-                        reasoning_tracker_.tracked_offset, close - reasoning_tracker_.tracked_offset));
-                    reasoning_tracker_.tracked_offset = close;
-                }
-                if (reasoning_tracker_.in_fence) {
-                    search_pos = close + kThinkCloseLen;
-                    continue;
-                }
-                const bool has_before = (close > 0) || reasoning_tracker_.has_last_char;
-                const char before = (close > 0) ? buffer_[close - 1] : reasoning_tracker_.last_char;
-                if (has_before && (before == '`' || before == '"' || before == '\'')) {
-                    const size_t after_idx = close + kThinkCloseLen;
-                    if (after_idx >= buffer_.size()) {
-                        if (!final) {
-                            hold_for_quote_lookahead = true;
-                            hold_from = (close > 0) ? (close - 1) : 0;
-                            break;
-                        }
-                    } else if (buffer_[after_idx] == before) {
-                        search_pos = after_idx + 1;
+                if (!is_control_close) {
+                    if (close > reasoning_tracker_.tracked_offset) {
+                        reasoning_tracker_.advance(std::string_view(buffer_).substr(
+                            reasoning_tracker_.tracked_offset, close - reasoning_tracker_.tracked_offset));
+                        reasoning_tracker_.tracked_offset = close;
+                    }
+                    if (reasoning_tracker_.in_fence) {
+                        search_pos = close + close_tag_len;
                         continue;
+                    }
+                    const bool has_before = (close > 0) || reasoning_tracker_.has_last_char;
+                    const char before = (close > 0) ? buffer_[close - 1] : reasoning_tracker_.last_char;
+                    if (has_before && (before == '`' || before == '"' || before == '\'')) {
+                        const size_t after_idx = close + close_tag_len;
+                        if (after_idx >= buffer_.size()) {
+                            if (!final) {
+                                hold_for_quote_lookahead = true;
+                                hold_from = (close > 0) ? (close - 1) : 0;
+                                break;
+                            }
+                        } else if (buffer_[after_idx] == before) {
+                            search_pos = after_idx + 1;
+                            continue;
+                        }
                     }
                 }
                 real_close = close;
@@ -281,10 +316,10 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             }
 
             if (real_close == std::string::npos) {
-                const size_t keep = final ? 0 : longest_suffix_matching_prefix(buffer_, kThinkClose);
+                const size_t keep = final ? 0 : longest_suffix_matching_prefix(buffer_, close_tag);
                 if (buffer_.size() <= keep) {
-                    scan_offset_ = buffer_.size() > (kThinkCloseLen - 1)
-                        ? buffer_.size() - (kThinkCloseLen - 1)
+                    scan_offset_ = buffer_.size() > (close_tag_len - 1)
+                        ? buffer_.size() - (close_tag_len - 1)
                         : 0;
                     return;
                 }
@@ -299,8 +334,12 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             }
 
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, real_close)), out_events);
-            buffer_.erase(0, real_close + kThinkCloseLen);
-            trim_left_in_place(buffer_);
+            buffer_.erase(0, real_close + close_tag_len);
+            if (!is_control_close) {
+                trim_left_in_place(buffer_);
+            } else {
+                at_turn_boundary_ = true;
+            }
             reasoning_tracker_.reset();
             content_tracker_.reset();
             scan_offset_ = 0;
@@ -309,10 +348,12 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
         }
 
         if (state_ == State::ToolCall) {
-            const size_t close = buffer_.find(kToolClose, scan_offset_);
+            const std::string& close_tag = active_tool_close_;
+            const size_t close_tag_len = close_tag.size();
+            const size_t close = buffer_.find(close_tag, scan_offset_);
             if (close == std::string::npos) {
                 if (tool_sink) {
-                    const size_t keep = final ? 0 : longest_suffix_matching_prefix(buffer_, kToolClose);
+                    const size_t keep = final ? 0 : longest_suffix_matching_prefix(buffer_, close_tag);
                     if (buffer_.size() > keep) {
                         const size_t emit_len = buffer_.size() - keep;
                         tool_sink(std::string_view(buffer_.data(), emit_len), false);
@@ -321,22 +362,22 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                     scan_offset_ = 0;
                     return;
                 }
-                scan_offset_ = buffer_.size() > (kToolCloseLen - 1)
-                    ? buffer_.size() - (kToolCloseLen - 1)
+                scan_offset_ = buffer_.size() > (close_tag_len - 1)
+                    ? buffer_.size() - (close_tag_len - 1)
                     : 0;
                 return;
             }
 
             if (tool_sink) {
                 tool_sink(std::string_view(buffer_.data(), close), true);
-                buffer_.erase(0, close + kToolCloseLen);
+                buffer_.erase(0, close + close_tag_len);
                 content_tracker_.reset();
                 scan_offset_ = 0;
                 state_ = State::Content;
                 continue;
             }
 
-            const size_t block_end = close + kToolCloseLen;
+            const size_t block_end = close + close_tag_len;
             emit(StructuredStreamEventType::ToolCallDelta, buffer_.substr(0, block_end), out_events);
             buffer_.erase(0, block_end);
             content_tracker_.reset();
@@ -345,71 +386,123 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             continue;
         }
 
+        // State::Content: handle MuseGlimmer recipient header at turn boundary or <|start|>
+        {
+            const bool starts_with_muse = (buffer_.rfind(kMuseStart, 0) == 0);
+            size_t lead_ws = 0;
+            if (at_turn_boundary_) {
+                while (lead_ws < buffer_.size() && (buffer_[lead_ws] == ' ' || buffer_[lead_ws] == '\t')) {
+                    ++lead_ws;
+                }
+            }
+            const std::string_view trimmed_head = std::string_view(buffer_).substr(lead_ws);
+            const bool at_boundary_to_header = at_turn_boundary_ && (trimmed_head.rfind("to=", 0) == 0);
+            const bool at_boundary_to_prefix = at_turn_boundary_ && !final && !trimmed_head.empty() &&
+                trimmed_head.size() < 3 && std::string_view("to=").rfind(trimmed_head, 0) == 0;
+            const bool at_boundary_only_ws = at_turn_boundary_ && !final && trimmed_head.empty() && buffer_.size() <= 2;
+
+            if (at_boundary_to_prefix || at_boundary_only_ws) {
+                scan_offset_ = 0;
+                return;
+            }
+
+            if (starts_with_muse || at_boundary_to_header) {
+                const size_t msg_pos = buffer_.find(kMuseMsg);
+                if (msg_pos == std::string::npos) {
+                    if (!final && buffer_.size() < 128) {
+                        scan_offset_ = 0;
+                        return;
+                    }
+                    // Fallback if header never closes before EOF or 128 bytes
+                    if (starts_with_muse && buffer_.size() >= std::string_view(kMuseStart).size()) {
+                        buffer_.erase(0, std::string_view(kMuseStart).size());
+                        at_turn_boundary_ = false;
+                        continue;
+                    }
+                    at_turn_boundary_ = false;
+                } else {
+                    const std::string recipient = parse_muse_recipient(std::string_view(buffer_).substr(0, msg_pos));
+                    buffer_.erase(0, msg_pos + std::string_view(kMuseMsg).size());
+                    at_turn_boundary_ = false;
+                    content_tracker_.reset();
+                    scan_offset_ = 0;
+                    if (recipient == "self") {
+                        active_think_close_ = kMuseEom;
+                        reasoning_tracker_.reset();
+                        state_ = State::Reasoning;
+                    }
+                    continue;
+                }
+            }
+        }
+
         size_t search_pos = scan_offset_;
         size_t marker_pos = std::string::npos;
         size_t marker_len = 0;
-        bool marker_is_think = false;
-        bool marker_is_orphan_think_close = false;
+        ContentMarkerKind marker_kind = ContentMarkerKind::None;
+        std::string marker_close_tag;
         bool hold_for_quote_lookahead = false;
         size_t hold_from = std::string::npos;
 
         while (search_pos < buffer_.size()) {
-            const size_t think_pos = buffer_.find(kThinkOpen, search_pos);
-            const size_t think_close_pos = buffer_.find(kThinkClose, search_pos);
-            const size_t tool_pos = buffer_.find(kToolOpen, search_pos);
-            size_t cand_pos = std::string::npos;
-            size_t cand_len = 0;
-            bool cand_is_think = false;
-            bool cand_is_orphan_think_close = false;
-            if (think_pos != std::string::npos && (tool_pos == std::string::npos || think_pos < tool_pos)) {
-                cand_pos = think_pos;
-                cand_len = kThinkOpenLen;
-                cand_is_think = true;
-            } else if (tool_pos != std::string::npos) {
-                cand_pos = tool_pos;
-                cand_len = kToolOpenLen;
-            }
-            if (think_close_pos != std::string::npos &&
-                (cand_pos == std::string::npos || think_close_pos < cand_pos)) {
-                cand_pos = think_close_pos;
-                cand_len = kThinkCloseLen;
-                cand_is_think = false;
-                cand_is_orphan_think_close = true;
-            }
-            if (cand_pos == std::string::npos) {
+            struct Cand {
+                size_t pos;
+                size_t len;
+                ContentMarkerKind kind;
+                const char* close_tag;
+                bool check_fence_quote;
+            };
+            Cand best{std::string::npos, 0, ContentMarkerKind::None, "", true};
+            auto consider = [&](const char* tag, ContentMarkerKind kind, const char* close_tag, bool check_fq) {
+                const size_t p = buffer_.find(tag, search_pos);
+                if (p != std::string::npos && (best.pos == std::string::npos || p < best.pos)) {
+                    best = {p, std::char_traits<char>::length(tag), kind, close_tag, check_fq};
+                }
+            };
+            consider(kThinkOpen, ContentMarkerKind::ThinkOpen, kThinkClose, true);
+            consider(kMistralThinkOpen, ContentMarkerKind::ThinkOpen, kMistralThinkClose, true);
+            consider(kThinkClose, ContentMarkerKind::OrphanThinkClose, "", true);
+            consider(kMistralThinkClose, ContentMarkerKind::OrphanThinkClose, "", true);
+            consider(kToolOpen, ContentMarkerKind::ToolOpen, kToolClose, true);
+            consider(kAtemToolOpen, ContentMarkerKind::ToolOpen, kAtemToolClose, true);
+            consider(kMuseStart, ContentMarkerKind::MuseStart, "", false);
+            consider(kMuseEom, ContentMarkerKind::MuseEom, "", false);
+
+            if (best.pos == std::string::npos) {
                 break;
             }
-            if (cand_pos > content_tracker_.tracked_offset) {
-                content_tracker_.advance(std::string_view(buffer_).substr(
-                    content_tracker_.tracked_offset, cand_pos - content_tracker_.tracked_offset));
-                content_tracker_.tracked_offset = cand_pos;
-            }
-            if (content_tracker_.in_fence) {
-                search_pos = cand_pos + cand_len;
-                continue;
-            }
-            const bool has_before = (cand_pos > 0) || content_tracker_.has_last_char;
-            const char before = (cand_pos > 0) ? buffer_[cand_pos - 1] : content_tracker_.last_char;
-            if (has_before && (before == '`' || before == '"' || before == '\'')) {
-                const size_t after_idx = cand_pos + cand_len;
-                if (after_idx >= buffer_.size()) {
-                    if (!final) {
-                        hold_for_quote_lookahead = true;
-                        hold_from = (cand_pos > 0) ? (cand_pos - 1) : 0;
-                        break;
-                    }
-                } else if (buffer_[after_idx] == before) {
-                    search_pos = after_idx + 1;
+            if (best.check_fence_quote) {
+                if (best.pos > content_tracker_.tracked_offset) {
+                    content_tracker_.advance(std::string_view(buffer_).substr(
+                        content_tracker_.tracked_offset, best.pos - content_tracker_.tracked_offset));
+                    content_tracker_.tracked_offset = best.pos;
+                }
+                if (content_tracker_.in_fence) {
+                    search_pos = best.pos + best.len;
                     continue;
                 }
+                const bool has_before = (best.pos > 0) || content_tracker_.has_last_char;
+                const char before = (best.pos > 0) ? buffer_[best.pos - 1] : content_tracker_.last_char;
+                if (has_before && (before == '`' || before == '"' || before == '\'')) {
+                    const size_t after_idx = best.pos + best.len;
+                    if (after_idx >= buffer_.size()) {
+                        if (!final) {
+                            hold_for_quote_lookahead = true;
+                            hold_from = (best.pos > 0) ? (best.pos - 1) : 0;
+                            break;
+                        }
+                    } else if (buffer_[after_idx] == before) {
+                        search_pos = after_idx + 1;
+                        continue;
+                    }
+                }
             }
-            marker_pos = cand_pos;
-            marker_len = cand_len;
-            marker_is_think = cand_is_think;
-            marker_is_orphan_think_close = cand_is_orphan_think_close;
+            marker_pos = best.pos;
+            marker_len = best.len;
+            marker_kind = best.kind;
+            marker_close_tag = best.close_tag;
             break;
         }
-        (void)marker_len;
 
         if (hold_for_quote_lookahead) {
             if (hold_from > 0) {
@@ -417,6 +510,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 content_tracker_.record_emitted(emitted);
                 emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
                 buffer_.erase(0, hold_from);
+                at_turn_boundary_ = false;
                 content_tracker_.tracked_offset = content_tracker_.tracked_offset > hold_from
                     ? (content_tracker_.tracked_offset - hold_from)
                     : 0;
@@ -436,15 +530,17 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             content_tracker_.record_emitted(emitted);
             emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
             buffer_.erase(0, emit_len);
+            at_turn_boundary_ = false;
             content_tracker_.tracked_offset = 0;
             scan_offset_ = 0;
             return;
         }
 
-        if (marker_is_orphan_think_close) {
+        if (marker_kind == ContentMarkerKind::OrphanThinkClose) {
             emit(StructuredStreamEventType::ReasoningDelta, trim(buffer_.substr(0, marker_pos)), out_events);
-            buffer_.erase(0, marker_pos + kThinkCloseLen);
+            buffer_.erase(0, marker_pos + marker_len);
             trim_left_in_place(buffer_);
+            at_turn_boundary_ = false;
             content_tracker_.reset();
             scan_offset_ = 0;
             continue;
@@ -455,26 +551,40 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             content_tracker_.record_emitted(emitted);
             emit(StructuredStreamEventType::ContentDelta, emitted, out_events);
             buffer_.erase(0, marker_pos);
+            at_turn_boundary_ = false;
             content_tracker_.tracked_offset = 0;
             scan_offset_ = 0;
             continue;
         }
 
-        if (marker_is_think) {
-            buffer_.erase(0, kThinkOpenLen);
+        if (marker_kind == ContentMarkerKind::ThinkOpen) {
+            buffer_.erase(0, marker_len);
             trim_left_in_place(buffer_);
+            active_think_close_ = marker_close_tag;
+            at_turn_boundary_ = false;
             reasoning_tracker_.reset();
             content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::Reasoning;
-        } else {
+        } else if (marker_kind == ContentMarkerKind::ToolOpen) {
+            active_tool_close_ = marker_close_tag;
+            at_turn_boundary_ = false;
             if (tool_sink) {
-                buffer_.erase(0, kToolOpenLen);
+                buffer_.erase(0, marker_len);
                 tool_sink(std::string_view{}, false);
             }
             content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::ToolCall;
+        } else if (marker_kind == ContentMarkerKind::MuseEom) {
+            buffer_.erase(0, marker_len);
+            at_turn_boundary_ = true;
+            content_tracker_.reset();
+            scan_offset_ = 0;
+        } else if (marker_kind == ContentMarkerKind::MuseStart) {
+            // Handled at top of loop on next iteration
+            at_turn_boundary_ = true;
+            scan_offset_ = 0;
         }
     }
 }

@@ -13,7 +13,7 @@ pwsh -NoProfile -File build.ps1 -BuildDir build-dg2 -Profile Release
 .\build-dg2\Aila.exe -m "<model>" --bench --bench-pp 2048 --bench-tg 512 --bench-iters 3 --bench-warmup 1
 ```
 
-For multi-run HTTP server baseline aggregation, use `tools/server/service_benchmark.py` and `tools/server/service_baseline.py` (ensure `--reuse-sessions` matches your cold reference and check that no stray `aila-server.json` sits beside `AilaServer.exe`). For multi-GPU stress testing, use `tools/bench/multigpu_stress_bench.py` (see [multi-gpu.md](multi-gpu.md)).
+For multi-run HTTP server baseline aggregation, use `tools/server/service_benchmark.py` and `tools/server/service_baseline.py` (ensure `--reuse-sessions` matches your cold reference and check that no stray `aila-server.json` sits beside `AilaServer.exe`). For multi-GPU stress testing, use `tools/bench/multigpu_stress_bench.py` (see [multi-gpu.md](../serving/multi-gpu.md)).
 
 ## Key Metrics
 

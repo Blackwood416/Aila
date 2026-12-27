@@ -93,6 +93,14 @@ public:
         std::shared_ptr<DeviceRuntime> runtime,
         const std::string& modelDirectory,
         ModelOptions options = {});
+    static std::shared_ptr<LoadedModel> LoadMuseGlimmerMlx4(
+        std::shared_ptr<DeviceRuntime> runtime,
+        const std::string& modelDirectory,
+        ModelOptions options = {});
+    static std::shared_ptr<LoadedModel> LoadMistralLarge5Mxfp4(
+        std::shared_ptr<DeviceRuntime> runtime,
+        const std::string& modelDirectory,
+        ModelOptions options = {});
 
     std::shared_ptr<SessionState> CreateSession();
     int VocabSize() const noexcept;

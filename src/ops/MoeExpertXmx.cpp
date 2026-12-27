@@ -84,6 +84,49 @@ sycl::event submit_dequant(Context& ctx, const MoeExpertXmxScratch& s,
     const bool have_ready = ready != nullptr && *ready != sycl::event{};
     const sycl::event ready_event = have_ready ? *ready : sycl::event{};
     constexpr size_t kWg = 256;
+    if (chunk.is_mlx4 && !w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
+        const size_t gu_qwords = gu_words / 4;
+        const size_t per_expert_q = per_expert / 4;
+        const size_t per_expert_q_padded = ((per_expert_q + kWg - 1) / kWg) * kWg;
+        return ctx.queue().submit([&](sycl::handler& cgh) {
+            if (have_ready) cgh.depends_on(ready_event);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(size_t(experts), per_expert_q_padded),
+                                  sycl::range<2>(1, kWg)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const int expert = static_cast<int>(item.get_global_id(0));
+                    size_t qword = item.get_global_id(1);
+                    if (qword >= per_expert_q) return;
+                    const bool gate_up = qword < gu_qwords;
+                    if (!gate_up) qword -= gu_qwords;
+                    const size_t word_base = qword * 4;
+                    const MoeExpertSlotDev& slot = slots[expert];
+                    const uint8_t* packed = (gate_up ? slot.gate_up_packed : slot.down_packed) + word_base * 4;
+                    const bf16* scales = gate_up ? slot.mlx4_gu_scales() : slot.mlx4_dn_scales();
+                    const bf16* biases = gate_up ? slot.mlx4_gu_biases() : slot.mlx4_dn_biases();
+                    const size_t grp = qword >> 1; // 32 elems/qword, 64 elems/group
+                    const float sc = static_cast<float>(scales[grp]);
+                    const float bi = static_cast<float>(biases[grp]);
+                    const sycl::vec<uint32_t, 4> codes4 =
+                        *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(packed);
+                    w_t* out = (gate_up ? wgu + size_t(expert) * gu_elems
+                                        : wdn + size_t(expert) * dn_elems) + word_base * 8;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t codes = codes4[w];
+                        sycl::vec<w_t, 8> decoded;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (codes >> (8 * b)) & 0xFFu;
+                            // MLX 4-bit is LSB-first: low nibble = even index, high nibble = odd index.
+                            decoded[2 * b] = w_t(static_cast<float>(byte & 15u) * sc + bi);
+                            decoded[2 * b + 1] = w_t(static_cast<float>(byte >> 4) * sc + bi);
+                        }
+                        *reinterpret_cast<sycl::vec<w_t, 8>*>(out + size_t(w) * 8) = decoded;
+                    }
+                });
+        });
+    }
     if (!w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
         const size_t gu_qwords = gu_words / 4;
         const size_t per_expert_q = per_expert / 4;
@@ -203,7 +246,7 @@ sycl::event submit_gather(Context& ctx, const MoeExpertXmxScratch& s,
     const size_t vecs_per_row = size_t(hidden) / 8;
     if (vecs_per_row % 32 == 0) {
         return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.depends_on(dep);
+            if (dep != sycl::event{}) cgh.depends_on(dep);
             cgh.parallel_for(
                 sycl::nd_range<3>(sycl::range<3>(size_t(experts), size_t(rows_per_band), vecs_per_row),
                                   sycl::range<3>(1, 1, 32)),
@@ -289,7 +332,7 @@ sycl::event submit_gather_compact(Context& ctx, const MoeExpertXmxScratch& s,
     const size_t vecs_per_row = size_t(hidden) / 8;
     if (vecs_per_row % 32 == 0) {
         return ctx.queue().submit([&](sycl::handler& cgh) {
-            cgh.depends_on(dep);
+            if (dep != sycl::event{}) cgh.depends_on(dep);
             cgh.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>(size_t(total_rows), vecs_per_row),
                                   sycl::range<2>(1, 32)),
@@ -315,7 +358,7 @@ sycl::event submit_gather_compact(Context& ctx, const MoeExpertXmxScratch& s,
         });
     }
     return ctx.queue().submit([&](sycl::handler& cgh) {
-        cgh.depends_on(dep);
+        if (dep != sycl::event{}) cgh.depends_on(dep);
         cgh.parallel_for(
             sycl::range<1>(size_t(total_rows) * vecs_per_row),
             [=](sycl::id<1> idx) {
@@ -773,6 +816,24 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
     if (compact) {
         const int B = chunk.num_experts;
         const int rows = chunk.total_rows;
+        if (chunk.is_mlx4 && chunk.mlx4_slots != nullptr && !scratch.c1_f32 && !scratch.w_kn &&
+            blocksize == 64 && (intermediate % 64 == 0) && (hidden % 128 == 0)) {
+            // Online-dequant MLX4 XMX path: eliminates submit_dequant and BF16 weight DRAM round-trip.
+            // Gather runs immediately (independent of weight staging 'ready'); SwiGLU waits on 'ready'.
+            (void)submit_gather_compact<bf16>(ctx, scratch, chunk, x, hidden, sycl::event{});
+            const auto* mlx4_slots = static_cast<const aurex::MoeMlx4SlotDesc*>(chunk.mlx4_slots);
+            const sycl::event* weight_dep = (ready != nullptr && *ready != sycl::event{}) ? ready : nullptr;
+            (void)aurex::grouped_swiglu_gemm_mlx4_bf16(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a1), mlx4_slots,
+                chunk.member_row_base, static_cast<bf16*>(scratch.a2),
+                B, rows, intermediate, hidden, weight_dep);
+            sycl::event ev_down = aurex::grouped_gemm_mlx4_down_f32(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a2), mlx4_slots,
+                chunk.member_row_base, static_cast<float*>(scratch.c2),
+                B, rows, hidden, intermediate);
+            if (dequant_done != nullptr) *dequant_done = ev_down;
+            return submit_scatter_compact(ctx, scratch, chunk, down_acc, hidden);
+        }
         sycl::event last =
             submit_dequant<bf16>(ctx, scratch, chunk, bank, hidden, intermediate, blocksize, ready);
         if (dequant_done != nullptr) *dequant_done = last;

@@ -30,7 +30,7 @@ models/yolo26/.venv/Scripts/python tools/prepare_yolo26.py --with-coco
 
 `--detect` prints a machine-readable JSON line with original oriented image dimensions, scale, class count, and confidence-sorted detections. `--save-detect` writes an original-resolution PNG. EXIF orientation is applied before centered letterbox preprocessing (bilinear resize, RGB/NCHW normalization, padding value `114`).
 
-The C++ API exposes `detect_file`, `detect_encoded`, and `detect_pixels`; see [C_API.md](C_API.md) for ABI-safe equivalents. For video streams, call the raw pixel API once per frame.
+The C++ API exposes `detect_file`, `detect_encoded`, and `detect_pixels`; see [C_API.md](../serving/C_API.md) for ABI-safe equivalents. For video streams, call the raw pixel API once per frame.
 
 ## InferRef Correctness Workflow
 

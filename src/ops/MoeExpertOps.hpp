@@ -21,6 +21,8 @@ struct MoeNestedScaleDev {
     int blocksize = 0;
 };
 
+inline constexpr int kMoeMlx4SentinelBlocksize = -4;
+
 struct MoeExpertSlotDev {
     const uint8_t* gate_up_packed = nullptr; // [2 * intermediate_size, in_features / 2]
     const float* gate_up_absmax = nullptr;   // [2 * intermediate_size, in_features / blocksize]
@@ -28,6 +30,16 @@ struct MoeExpertSlotDev {
     const float* down_absmax = nullptr;      // [out_features, intermediate_size / blocksize]
     MoeNestedScaleDev gate_up_nested{};
     MoeNestedScaleDev down_nested{};
+
+    // Zero-size-overhead accessors when slot carries MLX affine 4-bit (group_size=64, BF16 scales/biases).
+    // Preserves binary compatibility with aurex::MoeNf4NestedSlotDesc.
+    bool is_mlx4() const noexcept { return gate_up_nested.blocksize == kMoeMlx4SentinelBlocksize; }
+    const uint32_t* mlx4_gu_weight() const noexcept { return reinterpret_cast<const uint32_t*>(gate_up_packed); }
+    const bf16* mlx4_gu_scales() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.codes); }
+    const bf16* mlx4_gu_biases() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.nested_absmax); }
+    const uint32_t* mlx4_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
+    const bf16* mlx4_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
+    const bf16* mlx4_dn_biases() const noexcept { return reinterpret_cast<const bf16*>(down_nested.nested_absmax); }
 };
 
 // One expert's contiguous slice of the existing token/rank map. Each tile
@@ -53,6 +65,14 @@ struct MoeExpertSlotHost {
     const float* down_absmax = nullptr;      // [out_features, intermediate_size / blocksize] (unnested)
     MoeNestedScaleHost gate_up_nested{};
     MoeNestedScaleHost down_nested{};
+
+    bool is_mlx4() const noexcept { return gate_up_nested.blocksize == kMoeMlx4SentinelBlocksize; }
+    const uint32_t* mlx4_gu_weight() const noexcept { return reinterpret_cast<const uint32_t*>(gate_up_packed); }
+    const bf16* mlx4_gu_scales() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.codes); }
+    const bf16* mlx4_gu_biases() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.nested_absmax); }
+    const uint32_t* mlx4_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
+    const bf16* mlx4_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
+    const bf16* mlx4_dn_biases() const noexcept { return reinterpret_cast<const bf16*>(down_nested.nested_absmax); }
 };
 
 // 512-expert Top-K Router (Device)

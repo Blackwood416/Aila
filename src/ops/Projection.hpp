@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Bnb4BitLinear.hpp"
+#include "MlxAffineLinear.hpp"
 #include "Ops.hpp"
 #include "../core/ExecutionPolicy.hpp"
 
@@ -31,6 +32,27 @@ public:
     // Initialize BNB NF4 quantized adapter.
     bool InitNf4(Context& ctx, const Bnb4BitWeightRef& weight,
                  std::string* error_message = nullptr);
+
+    // Initialize MLX affine 4-bit / 8-bit quantized adapter.
+    bool InitMlxAffine(Context& ctx, const MlxAffineWeightRef& weight,
+                       std::string* error_message = nullptr);
+
+    // Horizontally fuse 2..4 MLX affine projections sharing the same input dimension.
+    bool InitMlxAffineFusedRows(Context& ctx,
+                                const Projection& first,
+                                const Projection& second,
+                                std::string* error_message = nullptr);
+    bool InitMlxAffineFusedRows(Context& ctx,
+                                const Projection& first,
+                                const Projection& second,
+                                const Projection& third,
+                                std::string* error_message = nullptr);
+    bool InitMlxAffineFusedRows(Context& ctx,
+                                const Projection& first,
+                                const Projection& second,
+                                const Projection& third,
+                                const Projection& fourth,
+                                std::string* error_message = nullptr);
 
     // Horizontally fuse 2..4 NF4 projections sharing the same input dimension.
     bool InitNf4FusedRows(Context& ctx,
@@ -91,6 +113,7 @@ public:
     bool Valid() const { return !std::holds_alternative<std::monostate>(impl_); }
     bool IsBf16() const { return std::holds_alternative<Linear>(impl_); }
     bool IsNf4() const { return std::holds_alternative<Bnb4BitLinear>(impl_); }
+    bool IsMlxAffine() const { return std::holds_alternative<MlxAffineLinear>(impl_); }
 
     int InFeatures() const;
     int OutFeatures() const;
@@ -100,7 +123,9 @@ public:
     const Linear* AsBf16() const { return std::get_if<Linear>(&impl_); }
     Bnb4BitLinear* AsNf4() { return std::get_if<Bnb4BitLinear>(&impl_); }
     const Bnb4BitLinear* AsNf4() const { return std::get_if<Bnb4BitLinear>(&impl_); }
+    MlxAffineLinear* AsMlxAffine() { return std::get_if<MlxAffineLinear>(&impl_); }
+    const MlxAffineLinear* AsMlxAffine() const { return std::get_if<MlxAffineLinear>(&impl_); }
 
 private:
-    std::variant<std::monostate, Linear, Bnb4BitLinear> impl_;
+    std::variant<std::monostate, Linear, Bnb4BitLinear, MlxAffineLinear> impl_;
 };

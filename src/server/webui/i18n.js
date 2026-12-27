@@ -934,7 +934,7 @@
       cfgModelDir: 'model',
       cfgModelDirHint: '模型目录路径',
       cfgBackend: 'backend',
-      cfgBackendHint: '推理后端（auto 自动识别，或显式指定 qwen3_nf4 / qwen35_nf4 / qwen4exp_nf4 / diffusion_gemma_nf4 / 多模态）',
+      cfgBackendHint: '推理后端（auto 自动识别，或显式指定 qwen3_nf4 / qwen35_nf4 / qwen4exp_nf4 / muse_glimmer_mlx4 / mistral_large5_mxfp4 / diffusion_gemma_nf4 / 多模态）',
       cfgKvType: 'kv_type',
       cfgKvTypeHint: 'KV 缓存类型（auto / bf16 / int8；int8 仅支持 qwen4exp_nf4）',
       cfgLlmDeviceSelector: 'llm_device_selector',

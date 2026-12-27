@@ -17,11 +17,11 @@ result. Tool execution is intentionally outside the inference engine.
 | `src/chat/ChatFormatter.*` | Select the template and render text for Engine prompt construction. |
 | `src/chat/ChatSessionState.*` | Manage multi-turn conversation history, turn pruning, and reasoning-preserved vs. reasoning-stripped request construction. |
 | `src/chat/ChatStreamJson.*` | Serialize structured stream events and final assistant results into JSONL/JSON payloads. |
-| `src/chat/AssistantOutputParser.*` | Parse `<think>` and Qwen-style `<tool_call>` output blocks. |
-| `src/chat/StructuredStreamParser.*` | Split raw streaming text into reasoning, content, and tool-call deltas. |
+| `src/chat/AssistantOutputParser.*` | Parse `<think>`, `[THINK]`, Muse-Glimmer recipient channels (`to=self`/`to=user`), Qwen `<tool_call>`, and `<atem:function_calls>` blocks. |
+| `src/chat/StructuredStreamParser.*` | Split raw streaming text into reasoning, content, and tool-call deltas across Qwen, Mistral Tekken v15, and Muse-Glimmer formats. |
 | `src/chat/ThinkingBudgetController.hpp` | Track `<think>` token usage during autoregressive decoding and trigger forced `</think>` closure when a positive budget is exhausted. |
 | `src/chat/ToolPolicy.*` | Validate parsed tool calls against `tool_choice` and emit warn/strict policy diagnostics. |
-| `src/chat/BuiltinTemplates.*` | Built-in fixed templates, including the fixed Qwen3.5 template (`qwen35-fixed-v20`) and the DiffusionGemma text template (`diffusion-gemma-text`). |
+| `src/chat/BuiltinTemplates.*` | Built-in fixed templates: `qwen35-fixed-v20` (`ModelFamily::Qwen35Hybrid`), `diffusion-gemma-text` (`ModelFamily::DiffusionGemma`), and `mistral-tekken-v15` (`ModelFamily::MistralLarge5`). |
 
 ## Template Selection
 
@@ -31,15 +31,15 @@ result. Tool execution is intentionally outside the inference engine.
 2. Request `chat_template_kwargs.chat_template_path`.
 3. Environment variable `AILA_CHAT_TEMPLATE`.
 4. Environment variable `AILA_CHAT_TEMPLATE_PATH`.
-5. Built-in fixed Qwen3.5 template (`qwen35-fixed-v20`) for `ModelFamily::Qwen35Hybrid`.
-6. Built-in DiffusionGemma text template (`diffusion-gemma-text`) for `ModelFamily::DiffusionGemma`.
-7. Tokenizer-provided `chat_template`.
-8. Minimal ChatML fallback.
+5. Built-in fixed templates: `qwen35-fixed-v20` (`ModelFamily::Qwen35Hybrid`), `diffusion-gemma-text` (`ModelFamily::DiffusionGemma`), and `mistral-tekken-v15` (`ModelFamily::MistralLarge5`, used when no external template is embedded in `tokenizer_config.json`).
+6. Tokenizer-provided `chat_template` (including Muse-Glimmer's native `<|start|>`/`<|message|>`/`<|eom|>`/`<|eot|>` template with dictionary-based `reasoning_effort_map` detection).
+7. Minimal ChatML fallback.
 
-For Qwen3.5 Hybrid, `enable_thinking` defaults to `false` for the exact 0.8B
-spec and `true` for larger specs unless the request overrides it. The legacy
-`/think` and `/no_think` suffix commands are not part of the new structured
-chat API.
+### Model-Specific Framing & Reasoning Effort
+
+- **Qwen3 / Qwen3.5 / Qwen4Exp**: `<think>...</think>` reasoning blocks and `<tool_call>` XML blocks. For Qwen3.5 Hybrid, `enable_thinking` defaults to `false` for the exact 0.8B spec and `true` for larger specs unless overridden.
+- **MistralLarge5 / NemoChonk (`builtin:mistral-tekken-v15`)**: Renders `[MODEL_SETTINGS]`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`, and `[THINK]`/`[/THINK]`. Exposes `reasoning_effort_levels = ["low", "high", "max"]` (default controlled by `AILA_MISTRAL_REASONING_EFFORT=low`).
+- **Muse-Glimmer-1.5**: Keeps `<|start|>`, `<|message|>`, and `<|eom|>` visible in `Tokenizer::decode()` so `AssistantOutputParser` and `StructuredStreamParser` separate `to=self` (reasoning) from `to=user` (visible content) and parse `<atem:function_calls>` blocks. Exposes `reasoning_effort_levels = ["low", "medium", "high", "xhigh"]`.
 
 Set `AILA_DEBUG_CHAT_TEMPLATE=1` to log the selected template source, or
 `AILA_DEBUG_PROMPT_TEXT=1` to log both the source and rendered prompt text.

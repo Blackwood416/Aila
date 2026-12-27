@@ -378,13 +378,17 @@ void TestModelCapabilities() {
     current.emplace_back("vision_images_16_v1");
     current.emplace_back("qwen3_bf16_bf16_kv");
     current.emplace_back("session_state_transfer_v1");
+    current.emplace_back("muse_glimmer_mlx4_bf16_kv");
+    current.emplace_back("mistral_large5_mxfp4_bf16_kv");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
            wire::model_capability("qwen3_bf16", "bf16") == "qwen3_bf16_bf16_kv" &&
            wire::model_capability("qwen35_nf4", "bf16") == "qwen35_nf4_bf16_kv" &&
            wire::model_capability("qwen35_bf16", "bf16") == "qwen35_bf16_bf16_kv" &&
            wire::model_capability("qwen4exp_nf4", "bf16") == "qwen4exp_nf4_bf16_kv" &&
-           wire::model_capability("qwen4exp_nf4", "int8") == "qwen4exp_nf4_int8_kv",
+           wire::model_capability("qwen4exp_nf4", "int8") == "qwen4exp_nf4_int8_kv" &&
+           wire::model_capability("muse_glimmer_mlx4", "bf16") == "muse_glimmer_mlx4_bf16_kv" &&
+           wire::model_capability("mistral_large5_mxfp4", "bf16") == "mistral_large5_mxfp4_bf16_kv",
            "Backend capability mapping was incorrect");
     Expect(wire::model_capability("qwen3_bf16", "fp8").empty() &&
            wire::model_capability("qwen35_nf4", "fp8").empty() &&

@@ -17,7 +17,7 @@ $env:AILA_KV_QUANT = "0"
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_RUNTIME_DLL_DIR` | directory path | directory containing `AilaShared.dll` | Directory containing `AilaWorker.exe` and the private oneAPI runtime. Relative values resolve relative to AilaShared.dll; absolute values are accepted. The selected path is normalized to an absolute path internally. An unset or empty value enables the legacy flat layout. |
-| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](async-c-api.md). |
+| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](../serving/async-c-api.md). |
 | `AILA_LEGACY_TEXT_MAX_SESSIONS` | unsigned decimal, 1–4 | `4` | Lower the number of legacy text Sessions sharing a Model/Worker; a full owner rejects another Engine without starting an extra Worker. |
 | `AILA_LEGACY_TEXT_MAX_SESSION_CACHE_BYTES` | uint64 decimal bytes | `0` | Total reserved device cache/state payload for Sessions sharing one legacy text Model; `0` uses the Session-count bound alone. |
 | `AILA_LEGACY_TEXT_MAX_DEVICE_BYTES` | uint64 decimal bytes | `0` | Maximum explicit device USM owned by this shared legacy Worker, including weights, Session state and execution scratch. `0` disables this additional byte ceiling. |
@@ -362,14 +362,14 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 ## DFlash 2 Speculative Decoding (`AILA_DFLASH2_*`)
 
-Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) for architecture and A770 benchmark details.
+Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/models/Qwen4Exp_A770.md`](../models/Qwen4Exp_A770.md) for architecture and A770 benchmark details.
 
 > **Mutual Exclusion with Built-In MTP**: Whenever `AILA_DFLASH2_MODEL` is non-empty, built-in `Qwen4Exp` MTP (`AILA_Q4E_MTP_DRAFT` / `AILA_Q4E_SERVER_MTP`) is strictly disabled in both VRAM admission (`MTP = 0.0 MB`) and runtime loading so DFlash 2 owns the speculative VRAM budget.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables opt-in DFlash 2 speculative decoding on text-only requests for **both greedy and lossless speculative sampling** (`temperature > 0`, `top_p`, `top_k <= 64`, `seed`), with multi-turn snapshot/suspend/resume parity (penalties, `top_k > 64`, `AILA_DEVICE_SAMPLING=0`, and vision requests automatically fall back to standard single-token decode; standalone CLI also requires `thinking_budget <= 0`). CLI/Server flag: `--dflash2-model <path>`. |
-| `AILA_DFLASH2_QUANT` | string | `"nf4"` | Online drafter weight quantization mode: `nf4`/`q2` (default — 5-layer backbone + `fc` quantized to NF4 `gs=64` with compact BF16 absmax scales; `conv`/`selector`/norms stay BF16, saving `359.8 MB` on Qwen4 and `725.2 MB` on Qwen3.5), `bf16`/`q0` (full BF16), `q1` (NF4 backbone only), `q3` (NF4 all linear including conv/selector). CLI/Server flag: `--dflash2-quant <mode>`. |
+| `AILA_DFLASH2_QUANT` | string | `"nf4"` | Online drafter weight quantization mode: `nf4`/`q2` (default — 5-layer backbone + `fc` quantized to NF4 `gs=64` with compact BF16 absmax scales; `conv`/`selector`/norms stay BF16, saving `359.8 MB` on Qwen4 and `725.2 MB` on Qwen3.5), `bf16`/`q0` (full BF16), `q1` (NF4 backbone only), `q3` (NF4 all linear including conv/selector), `mlx2`/`mlx3`/`mlx4`/`mlx5`/`mlx6`/`mlx8` (online MLX affine `gs=64` on backbone + `fc`), `mlx4-all` (MLX 4-bit affine on all linear layers including conv/selector). CLI/Server flag: `--dflash2-quant <mode>`. |
 | `AILA_DFLASH2_GPU_CODEBOOKS` | bool | `0` | Keep DFlash 2 predecessor/successor selector codebooks (`~242.5 MB`) in GPU VRAM (`1`) instead of host mmap (`0`, default). CLI/Server flag: `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks`. |
 | `AILA_DFLASH2_L0_DRAFT` | bool | `1` | Run the entire 5-layer Draft + single-pass 7/8-row ESIMD W8A16 LM Head + Row Top-K + Selector hidden projection inside one persistent native Level Zero Command List (`1`, default) vs. eager SYCL (`0`, debug/parity fallback). |
 | `AILA_DFLASH2_L0_CTX` | bool | `1` | Execute `DFlash2DraftModel::TryAppendTargetContextL0` (`UpdateContext` target hidden projection + draft KV append) inside a native Level Zero Command List (`1`, default) vs. eager SYCL (`0`). |
@@ -386,6 +386,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_DFLASH2_SAMPLE_CHUNK2_Q01` | float | `0.30` (`0.45` if GPU residency `<55%`) | Speculative-sampling joint two-token draft probability threshold for shrinking to `2` rows when `q0 * q1 < Q01`. Auto-tightens to `0.45` at `< 55%` residency. |
 | `AILA_DFLASH2_SAMPLE_CHUNK3_Q012` | float | `0.25` (`0.40` if GPU residency `<55%`) | Speculative-sampling joint three-token draft probability threshold for shrinking a `4`-row chunk to `3` rows when `q0 * q1 * q2 < Q012`. Auto-tightens to `0.40` at `< 55%` residency. |
 | `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins/probabilities (`[DF2Margin]`). |
+| `AILA_DFLASH2_FRACQ4_BF16_SCALES` | bool | `1` | Store native `group_size=256` `fractional_q4` MLX4 drafter scales/biases as BF16 (`1`, default; `conv_proj` is quantized to 4-bit MLX `g64`, reducing drafter VRAM to `~1320.2 MB` on Muse-Glimmer-1.5 INT4 assistant) instead of F32 (`0`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |
@@ -510,7 +511,7 @@ an inherited path. See [resources-and-tracing.md](resources-and-tracing.md).
 | `AILA_EXECUTION_TRACE_DIR` | directory path | unset | Directory for per-domain JSONL execution traces (read once before `DeviceRuntime` creation; diagnostic only, alters host timing; see [resources-and-tracing.md](resources-and-tracing.md)). |
 | `AILA_DEBUG_PROMPT_TEXT` | bool | `false` | Log the fully rendered prompt text before prefill, including chat-template special markers such as `<|im_start|>` and `<|im_end|>` |
 | `AILA_DEBUG_CHAT_TEMPLATE` | bool | `false` | Log the selected chat template source/version without dumping the full prompt |
-| `AILA_SERVER_API_KEY` | string | `""` | HTTP Server (`AilaServer.exe`) Bearer token fallback for `/v1/*` and `/api/*` when `--api-key` is omitted and config `api_key` is empty. See [inference-server.md](inference-server.md). |
+| `AILA_SERVER_API_KEY` | string | `""` | HTTP Server (`AilaServer.exe`) Bearer token fallback for `/v1/*` and `/api/*` when `--api-key` is omitted and config `api_key` is empty. See [inference-server.md](../serving/inference-server.md). |
 | `AILA_SERVER_KV_TYPE` | string | `""` | HTTP Server (`AilaServer.exe`) KV type fallback (`auto`/`bf16`/`int8`) when `--kv-type` is not passed on CLI. |
 | `AILA_SERVER_PRIORITY` | string | `normal` | HTTP Server (`AilaServer.exe`) process scheduling priority fallback (`normal`, `above_normal`, `high`). Precedence: `--process-priority > aila-server.json > AILA_SERVER_PRIORITY > normal`. Applied before launching worker processes so Windows child workers inherit it cleanly; on Linux maps to `setpriority` (`-5`/`-10`) and logs a warning on permission failure. |
 | `AILA_TELEMETRY_GPU_LUID` | string | `""` | Windows HTTP Server telemetry override: case-insensitive DXGI adapter LUID match (e.g. `luid_0x00000000_0x00012345` or low-part hex) selecting the monitored GPU when multiple adapters exist. Defaults to preferring Intel discrete (`0x8086`, `> 2 GiB`) over non-Intel GPUs. |
@@ -549,7 +550,7 @@ an inherited path. See [resources-and-tracing.md](resources-and-tracing.md).
 
 ## Multi-GPU (PP / DP / PD)
 
-See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
+See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -580,6 +581,52 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_ALLOW_VIRTUAL_PP` | bool | `0` | Allow duplicate GPU indices in `--pp-devices` / `AILA_PP_DEVICES` for single-card virtual multi-stage PP debugging. |
 | `AILA_ALLOW_DUPLICATE_DEVICES` | bool | `0` | Allow duplicate selectors in `--dp-devices` or overlapping P/D selectors in `--pd-prefill-devices` / `--pd-decode-devices` (testing only). |
 | `AILA_SKIP_PCIE_PROBE` | bool | `0` | Skip the lightweight startup `16 MiB` H2D/D2H host-pinned PCIe bandwidth probe in multi-GPU modes. |
+
+---
+
+## MistralLarge5 (`NemoChonk-Nano-95B`, `AILA_ML5_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_ML5_GPU_SLOTS` | int | `-1` (auto) | GPU-resident W1-only MXFP4 expert slots (`-1` sizes automatically from live DXGI VRAM; full column-major `W2_col` stays permanently in the Host RAM arena, initialized in descending `router_biases` order). |
+| `AILA_ML5_STAGING_SLOTS` | int | `6` | Expert slots per ping-pong H2D staging bank (2 banks). |
+| `AILA_ML5_VRAM_RESERVE_MB` | int | `950` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
+| `AILA_ML5_PREFILL_CHUNK` | int | `1024` | Maximum prompt tokens processed per prefill chunk. |
+| `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
+| `AILA_ML5_HOST_ARENA_PREFETCH` | bool | `1` | Issue advisory `PrefetchVirtualMemory` hints (1 MiB chunks) before copying each MoE layer from safetensors shards. |
+| `AILA_ML5_ARENA_FILL_THREADS` | int | `4` | Worker threads used to copy & validate cold experts into the Host RAM arena per layer (`1..16`). |
+| `AILA_ML5_ARENA_WORKING_SET_TRIM` | bool | `auto` (`1` when large pages active) | Call `SetProcessWorkingSetSize(-1, -1)` after each MoE layer finishes to release consumed mmap source pages. |
+| `AILA_ML5_CPU_OVERLAP` | bool | `1` | Overlap AVX2 CPU cold-expert execution with GPU `self_attn` + shared expert via pre-mixer routing and pinned host output readback (`0` uses pure GPU PCIe staging). |
+| `AILA_ML5_CPU_THREADS` | int | `clamp(cores - 2, 1, 16)` | `CpuTilePool` threads for cold MXFP4 experts (`16` on an 18-core host: caller pinned to core 2, 15 workers on cores 3..17, cores 0..1 reserved for OS/WDDM). |
+| `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8/U8-AVX2 sparse-block dot products (`0`). |
+| `AILA_ML5_PREFILL_CPU_MAX_ROWS` | int | `36` | Cold-expert prefill buckets with `rows <= threshold` run asynchronously on grouped AVX2 CPU in parallel with GPU mixer/shared and zero-transpose `W2_col` XMX grouped GEMM (`0` disables). W1-hit prefill buckets automatically route sparse `W2_col` to CPU up to `max(threshold * 4, 24)` rows. |
+| `AILA_ML5_L0_DECODE` | bool | `1` | Enable monolithic single-submit native Level Zero Regular Command List decode graph (`full_cl` for `pos < index_topk`, lazily constructed pure-GPU Radix Top-K `sparse_cl` for `pos >= index_topk`) with hardware event sync (`0` falls back to Eager SYCL path). |
+| `AILA_ML5_ADAPTIVE_SWAP_FREQ` | int | `8` | Decode token interval for intra-layer hysteresis adaptive hot-expert replacement. |
+| `AILA_ML5_MAX_SWAPS` | int | `4` | Maximum total expert swaps per adaptive swap interval. |
+| `AILA_ML5_ADAPTIVE_SWAP_MIN_POS` | int | `16` | Minimum sequence length before adaptive expert swaps trigger. |
+| `AILA_ML5_ADAPTIVE_SWAP_DECAY` | float | `0.85` | Usage counter decay factor applied after each adaptive swap interval. |
+| `AILA_ML5_PROFILE` | int | `0` | Print decode/prefill timing breakdown (`0` off, `1` summary per chunk / every 32 decode tokens and at shutdown, `2` detailed per-stage synchronized prefill breakdown). |
+| `AILA_MISTRAL_REASONING_EFFORT` | string | `low` | Value written to `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` in the Tekken v15 chat template. |
+
+---
+
+## Muse-Glimmer-1.5 (`AILA_MG_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Optional override for equivalent GPU-resident MLP capacity (`-1` auto-sizes from live DXGI VRAM while keeping all 52 attention stacks GPU-resident; deficit MLP neurons are split to Host RAM in 64-neuron increments). |
+| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing sub-layer GPU-resident MLP neurons. |
+| `AILA_MG_STAGING_SLOTS` | int | `1` | Lightweight GPU chunk staging slots (`~21.9 MB` each, max `2048` neurons) used for async Copy Engine H2D during `count > 16` prefill. |
+| `AILA_MG_CPU_SPLIT_LAYERS` | int | `-1` (auto: `52` w/ DFlash2+L0, else min) | Number of uniformly interleaved layers across which Host MLP neurons are distributed in 256-neuron increments (`-1` selects all 52 layers when `AILA_DFLASH2_MODEL` and `AILA_MG_L0_GRAPH=1` are active so GPU/CPU overlap maximizes throughput, else uses minimum layers). |
+| `AILA_MG_CPU_THREADS` | int | `16` (clamped to cores) | Worker thread count for `MlxAffineCpuOps` AVX2 execution of Host MLP chunks. |
+| `AILA_MG_CPU_EXACT_F32` | bool | `0` | Use exact FP32-AVX2 dot products (`1`) instead of symmetric Q8-g64 horizontal-pack AVX2 (`0`, default) for Host MLP chunks. |
+| `AILA_MG_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MB large pages (`LargePages`) for the contiguous Host MLP arena (`0` forces `_aligned_malloc`). |
+| `AILA_MG_L0_GRAPH` | bool | `1` | Enable the native Level Zero segmented command-list engine (`LRU 16`) with 3-in-1 RMSNorm fusion and overlapped D2H/GPU-MLP/CPU-MLP execution for `1 <= count <= 16`. |
+| `AILA_MG_DFLASH2_DYN_VLEN` | bool | `1` | Enable lossless confidence-truncated DFlash 2 verification length (`V_len in {4, 8, 12, 16}`) in `StepMuseGlimmer`. |
+| `AILA_MG_DFLASH2_MARGIN_T` | float | `3.5` | Greedy Top-1/Top-2 draft logit margin threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
+| `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
+| `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
+| `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
 
 ---
 

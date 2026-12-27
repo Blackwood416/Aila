@@ -282,6 +282,7 @@ set(CORE_OPS_SOURCES
     src/lora/LoraLoader.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
+    src/ops/MlxAffineLinear.cpp
     src/ops/Projection.cpp
     src/ops/NormOps.cpp
     src/ops/AttentionOps.cpp
@@ -303,11 +304,23 @@ set(CORE_OPS_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/QsaIndexerOps.cpp
     src/ops/QsaKvStreamOps.cpp
+    src/ops/MuseGlimmerOps.cpp
+    src/ops/MuseGlimmerL0Ops.cpp
+    src/ops/MistralLarge5Ops.cpp
+    src/ops/MistralLarge5L0Ops.cpp
+    src/ops/MistralLarge5CpuExpertOps.cpp
+    src/ops/MlxAffineCpuOps.cpp
 )
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
     src/models/Qwen3Backend.cpp
+    src/models/MuseGlimmerBackend.cpp
+)
+
+set(MODEL_MISTRAL5_SOURCES
+    src/models/MistralLarge5ExpertCache.cpp
+    src/models/MistralLarge5Backend.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
@@ -640,11 +653,19 @@ target_include_directories(AilaModelDiffusion PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaModelMistral5 STATIC ${MODEL_MISTRAL5_SOURCES})
+target_compile_definitions(AilaModelMistral5 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaModelMistral5 PUBLIC AilaCoreOps)
+target_include_directories(AilaModelMistral5 PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
 add_library(AilaDFlash2Runtime STATIC
     src/models/DFlash2Runtime.cpp
 )
 target_compile_definitions(AilaDFlash2Runtime PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaDFlash2Runtime PUBLIC AilaModelQwen35 AilaModelQwen4Exp)
+target_link_libraries(AilaDFlash2Runtime PUBLIC AilaModelDense AilaModelQwen35 AilaModelQwen4Exp)
 target_include_directories(AilaDFlash2Runtime PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
@@ -659,6 +680,7 @@ target_link_libraries(AilaEngine PUBLIC
     AilaModelQwen4Exp
     AilaModelAudio
     AilaModelDiffusion
+    AilaModelMistral5
 )
 target_include_directories(AilaEngine PUBLIC
     ${PROJECT_SOURCE_DIR}/include
@@ -674,12 +696,15 @@ aila_configure_sycl_pch()
 set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
+    src/ops/MistralLarge5CpuExpertOps.cpp
+    src/ops/MlxAffineCpuOps.cpp
     src/core/ContextAurex.cpp
     src/core/InterGpuTransport.cpp
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
 aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
+aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${MODEL_MISTRAL5_SOURCES})
 aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
 set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
@@ -1330,6 +1355,37 @@ add_test(NAME AilaDFlash2Qwen4E2ETests COMMAND AilaDFlash2Qwen4E2ETests)
 set_tests_properties(AilaDFlash2Qwen4E2ETests PROPERTIES
     LABELS "gpu;models;dflash2;qwen4_exp" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+add_executable(AilaMuseGlimmerTests
+    tests/models/MuseGlimmerTests.cpp
+    src/utils/Tokenizer.cpp
+)
+target_compile_definitions(AilaMuseGlimmerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMuseGlimmerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMuseGlimmerTests PRIVATE AilaModelDense)
+add_test(NAME AilaMuseGlimmerTests COMMAND AilaMuseGlimmerTests)
+set_tests_properties(AilaMuseGlimmerTests PROPERTIES
+    LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+add_executable(AilaMistralLarge5Tests
+    tests/models/MistralLarge5Tests.cpp
+    src/utils/Tokenizer.cpp
+)
+target_compile_definitions(AilaMistralLarge5Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMistralLarge5Tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMistralLarge5Tests PRIVATE AilaModelMistral5)
+if(NOT MSVC)
+    target_compile_options(AilaMistralLarge5Tests PRIVATE -mavx2 -mfma)
+endif()
+add_test(NAME AilaMistralLarge5Tests COMMAND AilaMistralLarge5Tests)
+set_tests_properties(AilaMistralLarge5Tests PROPERTIES
+    LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp
     src/core/ExecutionTrace.cpp
@@ -1392,9 +1448,13 @@ target_link_libraries(AilaQwen4ExpCpuExpertTests PRIVATE AilaCoreOps)
 if(MSVC)
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE /arch:AVX2)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
     target_compile_options(AilaQwen4ExpCpuExpertTests PRIVATE -mavx2 -mfma)
     set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 add_test(NAME AilaQwen4ExpCpuExpertTests COMMAND AilaQwen4ExpCpuExpertTests)
 set_tests_properties(AilaQwen4ExpCpuExpertTests PROPERTIES

@@ -3,6 +3,7 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
+#include "ops/Projection.hpp"
 #include "ops/HyperConnectionOps.hpp"
 #include "utils/SafeTensors.hpp"
 
@@ -45,6 +46,13 @@ struct PleShardRef {
     const uint8_t* packed_weight = nullptr; // [rows_per_shard * 80]
     const float* absmax = nullptr;          // [rows_per_shard * 5]
     const float* quant_map = nullptr;       // [16]
+    int64_t rows = 0;
+};
+
+struct PleMlxTableRef {
+    const uint32_t* packed_weight = nullptr; // [rows, head_dim / 8] u32
+    const bf16* scales = nullptr;            // [rows, head_dim / 64] bf16
+    const bf16* biases = nullptr;            // [rows, head_dim / 64] bf16
     int64_t rows = 0;
 };
 
@@ -284,10 +292,12 @@ public:
     const std::array<int64_t, 16>& ngram_heads_vocab_sizes() const { return ngram_heads_vocab_sizes_; }
     const std::array<int64_t, 16>& ngram_heads_offsets() const { return ngram_heads_offsets_; }
 
-    Bnb4BitLinear& key_proj() { return key_proj_; }
-    Bnb4BitLinear& value_proj() { return value_proj_; }
-    const Bnb4BitLinear& key_proj() const { return key_proj_; }
-    const Bnb4BitLinear& value_proj() const { return value_proj_; }
+    Projection& key_proj() { return key_proj_; }
+    Projection& value_proj() { return value_proj_; }
+    const Projection& key_proj() const { return key_proj_; }
+    const Projection& value_proj() const { return value_proj_; }
+    bool is_mlx() const noexcept { return is_mlx_; }
+    bool norm_plus_one() const noexcept { return !is_mlx_; }
     Tensor& norm_key_weight() { return norm_key_w_; }
     Tensor& norm_query_weight() { return norm_query_w_; }
     Tensor& norm_conv_weight() { return norm_conv_w_; }
@@ -347,6 +357,8 @@ private:
     std::array<int64_t, 16> ngram_heads_offsets_{};
 
     std::vector<PleShardRef> shards_;
+    std::vector<PleMlxTableRef> mlx_tables_;
+    bool is_mlx_ = false;
     int64_t rows_per_shard_ = 0;
     void* host_shard_arena_ = nullptr;
     size_t host_shard_arena_bytes_ = 0;
@@ -354,8 +366,8 @@ private:
     bool host_shard_is_shm_ = false;
     bool resident_host_shards_ = false;
 
-    Bnb4BitLinear key_proj_;
-    Bnb4BitLinear value_proj_;
+    Projection key_proj_;
+    Projection value_proj_;
     Tensor norm_key_w_;   // [10240] f32
     Tensor norm_query_w_; // [10240] f32
     Tensor norm_conv_w_;  // [10240] f32
@@ -405,8 +417,8 @@ private:
     Tensor gv_buf_;       // [max_tokens, 10240] bf16
     Tensor gv_normed_;    // [max_tokens, 10240] bf16
 
-    Bnb4BitLinearScratch scratch_key_;
-    Bnb4BitLinearScratch scratch_val_;
+    ProjectionScratch scratch_key_;
+    ProjectionScratch scratch_val_;
 
     bool initialized_ = false;
     uint64_t workspace_generation_ = 0;
