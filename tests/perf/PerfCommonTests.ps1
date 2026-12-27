@@ -551,7 +551,7 @@ try {
             [ordered]@{ name = 'case_two'; kind = 'chat'; model = $accuracyModel; input = $accuracyInputTwo; maxTokens = 8; mode = 'greedy' }
         )
     })
-    $regressPath = Join-Path $repoRoot 'regress.ps1'
+    $regressPath = Join-Path $repoRoot 'perf\legacy\regress.ps1'
 
     Invoke-Test 'accuracy runner preserves sentinel on wrong stack preflight failure' {
         $outputDir = Join-Path $accuracyScratch 'wrong-stack'
@@ -864,7 +864,7 @@ $metadata | ConvertTo-Json -Depth 8
     }
 
     Invoke-Test 'verifier rejects a missing build directory' {
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -882,7 +882,7 @@ $metadata | ConvertTo-Json -Depth 8
     Invoke-Test 'verifier rejects a missing build info file' {
         $buildDir = Join-Path $repoScratch 'verifier-missing-build-info'
         New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -903,7 +903,7 @@ $metadata | ConvertTo-Json -Depth 8
         $releaseRoot = Join-Path $buildDir 'Release\bin'
         $proxyPath = Join-Path $releaseRoot 'AilaShared.dll'
         Copy-Item -LiteralPath (Join-Path $sourceBuildDir 'Aila.exe') -Destination $proxyPath -Force
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -923,7 +923,7 @@ $metadata | ConvertTo-Json -Depth 8
         $buildDir = New-VerifierBuildFixture -SourceBuildDir $sourceBuildDir -DestinationBuildDir (Join-Path $repoScratch 'root-runtime-dll')
         Set-Content -LiteralPath (Join-Path $buildDir 'Release\bin\svml_dispmd.dll') -Value 'sentinel' -Encoding UTF8
 
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -943,7 +943,7 @@ $metadata | ConvertTo-Json -Depth 8
         $buildDir = New-VerifierBuildFixture -SourceBuildDir $sourceBuildDir -DestinationBuildDir (Join-Path $repoScratch 'extra-root-directory')
         New-Item -ItemType Directory -Path (Join-Path $buildDir 'Release\bin\unexpected') -Force | Out-Null
 
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -969,7 +969,7 @@ $metadata | ConvertTo-Json -Depth 8
         }
         $wrongStackOutputDir = Join-Path $buildDir 'wrong-stack-output'
         $outputPath = Join-Path $wrongStackOutputDir 'oneapi_verification.json'
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -994,7 +994,7 @@ $metadata | ConvertTo-Json -Depth 8
         New-Item -ItemType Directory -Path $outsideOutputDir -Force | Out-Null
         $outputPath = Join-Path $outsideOutputDir 'oneapi_verification.json'
         Set-Content -LiteralPath $outputPath -Value 'outside-sentinel' -Encoding UTF8
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -1020,7 +1020,7 @@ $metadata | ConvertTo-Json -Depth 8
         $outputPath = Join-Path $unrelatedDir 'oneapi_verification.json'
         Set-Content -LiteralPath $outputPath -Value 'inside-repo-sentinel' -Encoding UTF8
         $sentinelHash = (Get-FileHash -LiteralPath $outputPath -Algorithm SHA256).Hash
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -1047,7 +1047,7 @@ $metadata | ConvertTo-Json -Depth 8
         $outputPath = Join-Path $buildDir 'not-owned.json'
         Set-Content -LiteralPath $outputPath -Value 'wrong-name-sentinel' -Encoding UTF8
         $sentinelHash = (Get-FileHash -LiteralPath $outputPath -Algorithm SHA256).Hash
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -1072,7 +1072,7 @@ $metadata | ConvertTo-Json -Depth 8
         $sourceBuildDir = Join-Path $repoRoot 'build'
         $buildDir = New-VerifierBuildFixture -SourceBuildDir $sourceBuildDir -DestinationBuildDir (Join-Path $repoScratch 'owned-subdirectory')
         $outputPath = Join-Path $buildDir 'attestations\oneapi_verification.json'
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         $result = Invoke-ChildPowerShellWithTimeout `
             -ScriptPath $verifierPath `
             -ArgumentList @(
@@ -1102,7 +1102,7 @@ $metadata | ConvertTo-Json -Depth 8
         $junctionPath = Join-Path $buildDir 'junction-out'
         New-Item -ItemType Junction -Path $junctionPath -Target $outsideDir | Out-Null
         try {
-            $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+            $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
             Assert-Throws {
                 $result = Invoke-ChildPowerShellWithTimeout `
                     -ScriptPath $verifierPath `
@@ -1139,7 +1139,7 @@ $metadata | ConvertTo-Json -Depth 8
         $outputPath = Join-Path $buildDir 'oneapi_verification.json'
         Set-Content -LiteralPath $outputPath -Value '{"stale":true}' -Encoding UTF8
 
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -1165,7 +1165,7 @@ $metadata | ConvertTo-Json -Depth 8
         $outputPath = Join-Path $buildDir 'oneapi_verification.json'
         Set-Content -LiteralPath $outputPath -Value '{"stale":true}' -Encoding UTF8
 
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         Assert-Throws {
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $verifierPath `
@@ -1188,7 +1188,7 @@ $metadata | ConvertTo-Json -Depth 8
         New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
         $outputPath = Join-Path $outputDir 'oneapi_verification.json'
         Set-Content -LiteralPath $outputPath -Value 'stale-sentinel' -Encoding UTF8
-        $verifierPath = Join-Path $repoRoot 'verify_oneapi_build.ps1'
+        $verifierPath = Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'
         $result = Invoke-ChildPowerShellWithTimeout `
             -ScriptPath $verifierPath `
             -ArgumentList @(
@@ -1231,7 +1231,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path (Split-Path -Parent $VerifierPath) 'perf\PerfCommon.ps1')
+. (Join-Path (Split-Path -Parent $VerifierPath) '..\PerfCommon.ps1')
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($VerifierPath, [ref]$tokens, [ref]$parseErrors)
@@ -1254,7 +1254,7 @@ Invoke-AilaOneApiBuildVerification `
     -BuildDir $BuildDir `
     -OneApiStack 'oneapi-2026.1' `
     -OutputPath $OutputPath `
-    -RepoRoot (Split-Path -Parent $VerifierPath) `
+    -RepoRoot (Get-AilaRepoRoot) `
     -DependencyInspector $inspector
 '@
 
@@ -1262,7 +1262,7 @@ Invoke-AilaOneApiBuildVerification `
             $result = Invoke-ChildPowerShellWithTimeout `
                 -ScriptPath $childScriptPath `
                 -ArgumentList @(
-                    '-VerifierPath', (Join-Path $repoRoot 'verify_oneapi_build.ps1'),
+                    '-VerifierPath', (Join-Path $repoRoot 'perf\legacy\verify_oneapi_build.ps1'),
                     '-BuildDir', $buildDir,
                     '-OutputPath', $outputPath
                 ) `

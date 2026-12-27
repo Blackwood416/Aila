@@ -128,9 +128,9 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 - **GPU (Pre-built Release Archive)**: **Intel Arc Alchemist (DG2 / Xe-HPG)** — **A770 (16 GB, primary target)**, A750, A580, A380 (`≥ 8 GB VRAM`).
   > [!IMPORTANT]
   > Starting with **v0.4.0**, official Windows release bundles are compiled AOT for **DG2 (`-device dg2`)** with **Aurex ESIMD XMX (`dpasw`)** and **native Level Zero** queues/graphs. Non-DG2 GPUs (e.g., Xe-LP / UHD iGPUs, or Xe2 / Battlemage B580) are **not binary-compatible** with the pre-built DG2 AOT archive; users on other XMX-capable Intel GPUs must build from source with JIT (`-Profile Dev`) or a matching target device. The OpenCL SYCL backend is no longer supported for Aurex ESIMD/L0 graph paths.
-- **OS**: Windows 10 22H2+ / Windows 11 x64.
+- **OS**: Windows 10 22H2+ / Windows 11 x64 (prebuilt release) and Linux x64 (source build; see [docs/Linux-A770.md](docs/Linux-A770.md)).
 - **Driver**: Recent [Intel Arc Graphics Driver](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html) with Level Zero support.
-- **Runtime DLLs**: All required oneAPI 2026.2, SYCL, oneDNN, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
+- **Runtime DLLs**: All required oneAPI 2026.2, SYCL, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
 
 ---
 
@@ -150,7 +150,7 @@ Aila-v0.4.2-win64/
     ├── AilaWorker.exe          # Isolated SYCL / Aurex / Level Zero worker
     ├── Aila.exe                # Standalone CLI executable
     ├── licenses/soxr/
-    └── <oneAPI 2026.2, SYCL, oneDNN, TBB, and runtime DLLs>
+    └── <oneAPI 2026.2, SYCL, TBB, and runtime DLLs>
 ```
 
 - `AilaServer.exe` automatically locates `aila_runtime\AilaWorker.exe` beside itself (no `--worker` flag needed in the extracted release).
@@ -223,13 +223,13 @@ Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thank
 
 ```powershell
 # Pipeline Parallelism (single-stream speed & 512K VRAM pooling, Qwen4Exp)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
 
 # Data Parallelism (aggregate concurrent throughput)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
 
 # Prefill-Decode Disaggregation (mixed burst + low-latency streaming decode)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
 ```
 
 ---
@@ -247,7 +247,7 @@ python export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-AS
 
 ## 🛠️ Build from Source
 
-**Prerequisites**: Windows 10/11 x64, Intel oneAPI Base Toolkit **2026.2** (`icx-cl 2026.2.0`, oneDNN, oneTBB), **Level Zero SDK 1.33+**, Visual Studio 2022+ (MSVC C++17/C++20), CMake >= 3.24, Ninja, PowerShell 7 (`pwsh`), and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
+**Prerequisites**: Windows 10/11 x64 (Visual Studio 2022+ MSVC C++17/C++20, PowerShell 7 `pwsh`) or Linux x64 (GCC/Clang C++17 for `AilaServer`; see [docs/Linux-A770.md](docs/Linux-A770.md)), Intel oneAPI Base Toolkit **2026.2+** (`icx-cl 2026.2.0` on Windows / `icx` & `icpx` on Linux, oneTBB), **Level Zero SDK 1.33+**, CMake >= 3.24, Ninja, and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
 
 ```powershell
 # 1. Release / DG2 AOT Worker, CLI, Shared DLLs & Tests
@@ -301,6 +301,7 @@ Thanks to everyone who has contributed to **Aila**!
 | **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux hybrid P/E-core physical topology & `pthread_setaffinity_np` pinning (`CpuTilePool`) and Level Zero Sysman live VRAM budget guard (`zesMemoryGetState`) |
 | **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Filtered Linux DRM character devices (major 226) via `fstatat` before reading `/proc/<pid>/fdinfo` in GPU telemetry, avoiding large `fanotify` reads and `kswapd` wakeups |
 | **[@rtlinux](https://github.com/rtlinux)** | **1** ([#54](https://github.com/Blackwood416/Aila/pull/54), `d8867b4`) | Relaxed `tool_call_id` validation (`/` and `:`), `cache_prompt` prefix-cache control, deferred SSE assistant role delta fixing `llama-benchy` PP metrics ([#51](https://github.com/Blackwood416/Aila/issues/51), [#52](https://github.com/Blackwood416/Aila/issues/52)), and long-session MTP diagnostics |
+| **[@NINE-99-nine](https://github.com/NINE-99-nine)** | **1** ([#76](https://github.com/Blackwood416/Aila/pull/76)) | Native C++/SYCL **VoxCPM2** 48 kHz TTS engine (TSLM/RALM/LocEnc/LocDiT/AudioVAE V2), request-level 64-bit deterministic TTS seeding, SHA-256 reference-voice VRAM caching, and Server/WebUI media job tracking |
 
 </details>
 
@@ -309,7 +310,6 @@ Thanks to everyone who has contributed to **Aila**!
 ## 🙏 Credits & License
 
 - **[Aurex](https://github.com/Blackwood416/Aurex)** — ESIMD XMX (`dpasw`) compute kernels & native Level Zero Decode Graph runtime
-- **[oneDNN](https://github.com/oneapi-src/oneDNN)** — Auxiliary deep learning primitives
 - **[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)** — NF4 quantization format & LUT reference
 - **[Drogon](https://github.com/drogonframework/drogon)** & **[simdjson](https://github.com/simdjson/simdjson)** — High-concurrency HTTP/SSE serving & fast JSON parsing
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — Native C++ Jinja chat template engine

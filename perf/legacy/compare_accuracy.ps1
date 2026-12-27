@@ -9,9 +9,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
+. (Join-Path $PSScriptRoot '..\PerfCommon.ps1')
 
-$script:RepoRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
+$script:RepoRoot = Get-AilaRepoRoot
 $script:TmpRoot = [System.IO.Path]::GetFullPath((Join-Path $script:RepoRoot 'tmp'))
 $commonDir=(& git -C $script:RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null|Out-String).Trim()
 $script:MainRepoRoot=if(-not [string]::IsNullOrWhiteSpace($commonDir) -and (Split-Path $commonDir -Leaf) -ieq '.git'){[IO.Path]::GetFullPath((Split-Path -Parent $commonDir))}else{$script:RepoRoot}
@@ -181,7 +181,7 @@ function Test-TokenTraceIntegrity {
 
 function Test-ComparatorOnlyChanges {
     param([string[]]$Paths)
-    foreach($path in $Paths){$normalized=$path.Replace('\','/');if($normalized -notin @('compare_accuracy.ps1','tools/compare_audio.py')){return $false}}
+    foreach($path in $Paths){$normalized=$path.Replace('\','/');if($normalized -notin @('perf/legacy/compare_accuracy.ps1','tools/compare_audio.py')){return $false}}
     return $true
 }
 
@@ -565,8 +565,8 @@ function Invoke-SelfTest {
     Check (-not (Test-TokenTraceIntegrity @(0,2,2) @(10,11,12) 3)) 'token trace duplicate/gap rejected'
     Check (-not (Test-TokenTraceIntegrity @(1,0,2) @(10,11,12) 3)) 'token trace out-of-order rejected'
     Check (-not (Test-TokenTraceIntegrity @(0,1,2,3) @(10,11,12,13) 3)) 'token trace cap/count mismatch rejected'
-    Check (Test-ComparatorOnlyChanges @('compare_accuracy.ps1','tools/compare_audio.py')) 'comparator-only provenance accepted'
-    Check (-not (Test-ComparatorOnlyChanges @('compare_accuracy.ps1','regress.ps1'))) 'runner provenance change rejected'
+    Check (Test-ComparatorOnlyChanges @('perf/legacy/compare_accuracy.ps1','tools/compare_audio.py')) 'comparator-only provenance accepted'
+    Check (-not (Test-ComparatorOnlyChanges @('perf/legacy/compare_accuracy.ps1','perf/legacy/regress.ps1'))) 'runner provenance change rejected'
     try{$null=Get-CaseMap ([pscustomobject]@{cases=@([pscustomobject]@{name='../escape'})}) 'unsafe';$failures.Add('unsafe case name accepted')}catch{}
     $authority=[pscustomobject]@{name='case';kind='chat';passed=$true};$embedded=[pscustomobject]@{name='case';kind='chat';passed=$false;caseResult=[pscustomobject]@{path='x'}};Check ((ConvertTo-CaseAuthorityJson $authority) -cne (ConvertTo-CaseAuthorityJson $embedded)) 'caseResult authority detects edited combined case'
     $visionBase=$base.PSObject.Copy();$visionBase.name='vision';$visionBase.config=[pscustomobject]@{expectRegex='ok'};$visionBase.expectationPassed=$true;$visionBase|Add-Member -NotePropertyName rawText -NotePropertyValue 'ok one';$visionBase|Add-Member -NotePropertyName tokenSequenceAvailable -NotePropertyValue $true;$visionBase|Add-Member -NotePropertyName generatedTokenIds -NotePropertyValue @(1,2)

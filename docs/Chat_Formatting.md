@@ -15,10 +15,13 @@ result. Tool execution is intentionally outside the inference engine.
 | `src/chat/ChatJson.*` | Parse OpenAI-style JSON requests and serialize assistant results. |
 | `src/chat/ChatTemplateEngine.*` | Render llama.cpp-style Jinja templates from structured chat values. |
 | `src/chat/ChatFormatter.*` | Select the template and render text for Engine prompt construction. |
+| `src/chat/ChatSessionState.*` | Manage multi-turn conversation history, turn pruning, and reasoning-preserved vs. reasoning-stripped request construction. |
+| `src/chat/ChatStreamJson.*` | Serialize structured stream events and final assistant results into JSONL/JSON payloads. |
 | `src/chat/AssistantOutputParser.*` | Parse `<think>` and Qwen-style `<tool_call>` output blocks. |
 | `src/chat/StructuredStreamParser.*` | Split raw streaming text into reasoning, content, and tool-call deltas. |
+| `src/chat/ThinkingBudgetController.hpp` | Track `<think>` token usage during autoregressive decoding and trigger forced `</think>` closure when a positive budget is exhausted. |
 | `src/chat/ToolPolicy.*` | Validate parsed tool calls against `tool_choice` and emit warn/strict policy diagnostics. |
-| `src/chat/BuiltinTemplates.*` | Built-in fixed templates, currently including the fixed Qwen3.5 template. |
+| `src/chat/BuiltinTemplates.*` | Built-in fixed templates, including the fixed Qwen3.5 template (`qwen35-fixed-v20`) and the DiffusionGemma text template (`diffusion-gemma-text`). |
 
 ## Template Selection
 
@@ -28,9 +31,10 @@ result. Tool execution is intentionally outside the inference engine.
 2. Request `chat_template_kwargs.chat_template_path`.
 3. Environment variable `AILA_CHAT_TEMPLATE`.
 4. Environment variable `AILA_CHAT_TEMPLATE_PATH`.
-5. Built-in fixed Qwen3.5 template for `ModelFamily::Qwen35Hybrid`.
-6. Tokenizer-provided `chat_template`.
-7. Minimal ChatML fallback.
+5. Built-in fixed Qwen3.5 template (`qwen35-fixed-v20`) for `ModelFamily::Qwen35Hybrid`.
+6. Built-in DiffusionGemma text template (`diffusion-gemma-text`) for `ModelFamily::DiffusionGemma`.
+7. Tokenizer-provided `chat_template`.
+8. Minimal ChatML fallback.
 
 For Qwen3.5 Hybrid, `enable_thinking` defaults to `false` for the exact 0.8B
 spec and `true` for larger specs unless the request overrides it. The legacy
@@ -127,8 +131,8 @@ Assistant result JSON contains:
   "finish_reason": "stop",
   "warnings": [],
   "metadata": {
-    "template_name": "builtin:qwen3.5-fixed",
-    "model_family": "qwen3.5-hybrid",
+    "template_name": "qwen35-fixed-v20",
+    "model_family": "qwen3_5_hybrid",
     "reasoning_budget_tokens": -1,
     "reasoning_budget_forced_close": false,
     "reasoning_budget_truncated": false,

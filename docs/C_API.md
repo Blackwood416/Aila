@@ -275,8 +275,8 @@ The returned JSON has this shape:
   "finish_reason": "stop",
   "warnings": [],
   "metadata": {
-    "template_name": "builtin:qwen3.5-fixed",
-    "model_family": "qwen3.5-hybrid",
+    "template_name": "qwen35-fixed-v20",
+    "model_family": "qwen3_5_hybrid",
     "reasoning_budget_tokens": -1,
     "reasoning_budget_forced_close": false,
     "reasoning_budget_truncated": false,
@@ -581,7 +581,7 @@ int aila_synthesize(
     const char* instruct_text,        // NULL or VoiceDesign style description
     const char* language,             // NULL/"auto" or language (chinese, english, japanese, korean)
     const AilaGenConfig* config,      // NULL for defaults
-    const char* output_wav_path       // output WAV file (24kHz, mono, f32 PCM)
+    const char* output_wav_path       // output WAV file (mono, 16-bit PCM; 24kHz Qwen3TTS / 48kHz VoxCPM2)
 );
 ```
 
@@ -597,9 +597,58 @@ One-shot TTS synthesis: text + optional voice cloning/style → WAV file. Intern
 
 Returns `0` on success, non-zero on error. Note that on the TTS decode path, a repetition penalty equal to `1.0` is automatically raised to `1.1`.
 
-#### `aila_synthesize_ex` & `aila_synthesize_stream_ex` (`AilaTTSOptions`)
+#### `AilaVoiceCloneMode`
 
-For explicit In-Context Learning (ICL) voice cloning or voice-clone mode control, use the `_ex` variants with `AilaTTSOptions` initialized via `aila_tts_options_default()`:
+```c
+typedef enum AilaVoiceCloneMode {
+    AILA_VOICE_CLONE_AUTO = 0,
+    AILA_VOICE_CLONE_ICL = 1,
+    AILA_VOICE_CLONE_XVECTOR_ONLY = 2,
+} AilaVoiceCloneMode;
+```
+
+#### `AilaTTSOptions`
+
+```c
+typedef struct AilaTTSOptions {
+    uint32_t struct_size;                /* set to sizeof(AilaTTSOptions) */
+    const char* reference_text;          /* UTF-8 reference transcript for ICL */
+    AilaVoiceCloneMode voice_clone_mode; /* Auto, Icl, or XVectorOnly */
+    uint64_t sampling_seed;              /* valid when use_fixed_seed != 0 */
+    int use_fixed_seed;                  /* 0=default, 1=use sampling_seed */
+    int reserved[3];                     /* must be zero */
+    /* VoxCPM2-only generation controls; zero selects the engine default. */
+    int inference_timesteps;             /* 0 = default (10), valid 1..100 */
+    float cfg_value;                     /* 0 = default (2.0), valid 0..10 */
+    int max_patches;                     /* 0 = automatic from target length */
+} AilaTTSOptions;
+```
+
+#### `aila_tts_options_default`
+
+```c
+AilaTTSOptions aila_tts_options_default(void);
+```
+
+Returns default `AilaTTSOptions` with `struct_size` initialized to `sizeof(AilaTTSOptions)` and reserved fields zeroed.
+
+#### `aila_synthesize_ex`
+
+```c
+int aila_synthesize_ex(
+    AilaEngine* engine,
+    const char* text,
+    const char* reference_audio_path,
+    const char* speaker_name,
+    const char* instruct_text,
+    const char* language,
+    const AilaGenConfig* config,
+    const AilaTTSOptions* options,
+    const char* output_wav_path
+);
+```
+
+Extended one-shot TTS synthesis accepting `AilaTTSOptions` (pass `NULL` for defaults) for explicit In-Context Learning (ICL) voice cloning, voice-clone mode selection, fixed sampling seed, and VoxCPM2 generation controls.
 
 ```c
 AilaTTSOptions opts = aila_tts_options_default();
@@ -610,9 +659,8 @@ int rc = aila_synthesize_ex(engine, "Hello!", ref_wav, NULL, NULL, "english",
 ```
 
 - `AILA_VOICE_CLONE_ICL` requires both `reference_audio_path` and non-empty `options->reference_text`.
-- `aila_synthesize_stream_ex` accepts the same `const AilaTTSOptions* options` parameter alongside `callback` and `user_data`.
 - Set `options->use_fixed_seed = 1` and `options->sampling_seed = <uint64>` to reproduce the TTS sampling stream; leave `use_fixed_seed = 0` for the engine default.
-- For VoxCPM2, `use_fixed_seed = 0` selects a fresh random seed (the worker logs it). Optional trailing fields `inference_timesteps`, `cfg_value`, and `max_patches` select CFM steps (default 10), CFG scale (default 2.0), and the auto-length patch cap (0 = automatic); zero leaves each default unchanged. Qwen3TTS ignores these three fields. VoxCPM2 output is 48 kHz mono.
+- For VoxCPM2, `use_fixed_seed = 0` selects a fresh random seed (the worker logs it). Optional trailing fields `inference_timesteps`, `cfg_value`, and `max_patches` select CFM steps (default 10), CFG scale (default 2.0), and the auto-length patch cap (0 = automatic); zero leaves each default unchanged. Qwen3TTS ignores these three fields. Output PCM audio is 24 kHz mono for Qwen3TTS and 48 kHz mono for VoxCPM2.
 
 #### Low-Level APIs
 
@@ -640,7 +688,7 @@ typedef void (*AilaAudioCallback)(const float* samples, int sample_count, void* 
 
 Callback invoked whenever a chunk of audio samples is ready. The `samples` pointer is valid only during the callback — copy the data if you need to keep it.
 
-- `samples` — Float PCM audio samples (24kHz, mono).
+- `samples` — Float PCM audio samples (mono; 24 kHz for Qwen3TTS, 48 kHz for VoxCPM2).
 - `sample_count` — Number of samples in this chunk.
 - `user_data` — Opaque pointer passed through from the API call.
 
@@ -670,6 +718,25 @@ Parameters match `aila_synthesize` with two additions:
 
 Returns a new stream handle when synthesis starts, or `NULL` on error. The caller
 must eventually pass every returned handle to `aila_stream_destroy`.
+
+##### `aila_synthesize_stream_ex`
+
+```c
+AilaTTSStream* aila_synthesize_stream_ex(
+    AilaEngine* engine,
+    const char* text,
+    const char* reference_audio_path,
+    const char* speaker_name,
+    const char* instruct_text,
+    const char* language,
+    const AilaGenConfig* config,
+    const AilaTTSOptions* options,
+    AilaAudioCallback callback,
+    void* user_data
+);
+```
+
+Extended streaming TTS synthesis accepting `const AilaTTSOptions* options` (pass `NULL` for defaults) alongside `callback` and `user_data`. Follows the same ownership, callback-thread, and lifetime rules as `aila_synthesize_stream`. Output PCM audio is mono at 24 kHz for Qwen3TTS and 48 kHz for VoxCPM2.
 
 ##### `aila_stream_wait`
 
@@ -946,6 +1013,96 @@ if rc == 0:
     lib.aila_free_aligned_words(out_words, out_count.value)
 ```
 
+### Object Detection (YOLO26)
+
+#### `AilaPixelFormat`
+
+```c
+typedef enum AilaPixelFormat {
+    AILA_PIXEL_RGB8 = 0,
+    AILA_PIXEL_BGR8 = 1,
+    AILA_PIXEL_RGBA8 = 2,
+    AILA_PIXEL_BGRA8 = 3
+} AilaPixelFormat;
+```
+
+#### `AilaDetectionConfig`
+
+```c
+typedef struct AilaDetectionConfig {
+    uint32_t struct_size;
+    float confidence_threshold;
+    int max_detections;
+    int reserved[8];
+} AilaDetectionConfig;
+```
+
+#### `AilaDetection`
+
+```c
+typedef struct AilaDetection {
+    uint32_t struct_size;
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+    float confidence;
+    int class_id;
+    const char* class_name;
+    int reserved[4];
+} AilaDetection;
+```
+
+#### `aila_default_detection_config`
+
+```c
+AilaDetectionConfig aila_default_detection_config(void);
+```
+
+Returns default `AilaDetectionConfig` with `struct_size` initialized to `sizeof(AilaDetectionConfig)` and `reserved` fields zeroed.
+
+#### `aila_detect_file`
+
+```c
+int aila_detect_file(
+    AilaEngine* engine, const char* image_path,
+    const AilaDetectionConfig* config,
+    AilaDetection** out_detections, int* out_count);
+```
+
+Runs object detection on an image file path. Passing `NULL` for `config` uses `aila_default_detection_config()`. Both `out_detections` and `out_count` must be non-NULL; on error they are reset to `NULL` and `0`. Free non-NULL results with `aila_free_detections()`. Returns `AILA_OK` (`0`) on success, non-zero on failure.
+
+#### `aila_detect_encoded`
+
+```c
+int aila_detect_encoded(
+    AilaEngine* engine, const void* encoded_bytes, size_t encoded_size,
+    const AilaDetectionConfig* config,
+    AilaDetection** out_detections, int* out_count);
+```
+
+Runs object detection on encoded image bytes (JPEG or PNG). Same `config`, output, and ownership rules as `aila_detect_file`.
+
+#### `aila_detect_pixels`
+
+```c
+int aila_detect_pixels(
+    AilaEngine* engine, const void* pixels, size_t size_bytes,
+    int width, int height, int row_stride, AilaPixelFormat format,
+    const AilaDetectionConfig* config,
+    AilaDetection** out_detections, int* out_count);
+```
+
+Runs object detection on raw packed pixel buffers (`AILA_PIXEL_RGB8`, `AILA_PIXEL_BGR8`, `AILA_PIXEL_RGBA8`, or `AILA_PIXEL_BGRA8`) with optional row padding (`size_bytes >= (height - 1) * row_stride + width * channels`). Same `config`, output, and ownership rules as `aila_detect_file`.
+
+#### `aila_free_detections`
+
+```c
+void aila_free_detections(AilaDetection* detections, int count);
+```
+
+Frees the detection array and copied UTF-8 `class_name` strings returned by `aila_detect_file`, `aila_detect_encoded`, or `aila_detect_pixels`. Passing `NULL` or `count == 0` is safe.
+
 ### Memory Management
 
 #### `aila_free_string`
@@ -1053,6 +1210,21 @@ const char* aila_last_error_message(AilaEngine* engine);
 Returns a human-readable error message. The pointer is valid until the next API call on the same engine. Returns an empty string if engine is `NULL`.
 
 ### Error Codes
+
+#### `AilaErrorCode`
+
+```c
+typedef enum AilaErrorCode {
+    AILA_OK = 0,
+    AILA_ERR_INVALID_ARGUMENT = 1,
+    AILA_ERR_TEMPLATE = 2,
+    AILA_ERR_JSON_PARSE = 3,
+    AILA_ERR_VISION_NOT_ENABLED = 4,
+    AILA_ERR_CONTEXT_OVERFLOW = 5,
+    AILA_ERR_RUNTIME = 6,
+    AILA_ERR_MODEL_CAPABILITY = 7
+} AilaErrorCode;
+```
 
 | Code | Constant | Description |
 |------|----------|-------------|

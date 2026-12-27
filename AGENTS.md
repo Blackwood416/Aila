@@ -11,7 +11,7 @@ Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for 
 - **Toolchains**:
   - Intel oneAPI Base Toolkit 2026.2+ (`icx-cl` on Windows / `icx` & `icpx` on Linux, oneTBB, SYCL / Level Zero SDK 1.33.1+)
   - Windows host: Microsoft Visual Studio 2022 / Build Tools (MSVC v143/v145, C++17 / C++20 for Aurex); Linux host: GCC/Clang C++17 for `AilaServer`
-  - CMake >= 3.24, Ninja >= 1.12, Python >= 3.10, PowerShell 7 (`pwsh`)
+  - CMake >= 3.24, Ninja >= 1.12, Python >= 3.10, Node.js >= 22 (required for `webui`, `portable`, and `all` test suites), PowerShell 7 (`pwsh`)
   - Sibling **Aurex** repo (`../Aurex` by default, override via `build.ps1 -AurexDir <path>` or `-DAILA_AUREX_DIR=<path>`)
 
 ### Building the Primary Runtime (Worker, Lib, Tests)
@@ -50,7 +50,7 @@ pwsh -NoProfile -File tools/server/build.ps1
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 ```
 Artifacts produced in `build-refactor-server/`:
-- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/oneDNN linkage).
+- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/Level Zero linkage).
 
 ---
 
@@ -79,17 +79,17 @@ Artifacts produced in `build-refactor-server/`:
 |                 Intel Arc GPU (e.g. A770 16GB)              |
 |  - Aurex ESIMD XMX GEMM & L0 Decode Graphs (GraphControl)   |
 |  - Packed NF4 GEMV / GEMM         - Multi-row Attention     |
-|  - XMX Joint Matrix Acceleration  - oneDNN (Qwen4Exp/Aux)   |
+|  - XMX Joint Matrix Acceleration  - Native L0 Replay / Copy |
 +-------------------------------------------------------------+
 ```
 
 ### Resource Ownership Hierarchy
 | Component | Responsibility & Lifetime |
 |---|---|
-| `DeviceRuntime` | Manages SYCL queue/device, shared `aurex::Context`, oneDNN engine (auxiliary), and explicit USM allocation ledger (`device_budget_`, `host_budget_`, including external Aurex decode-graph arenas via `track_external_device_bytes`). |
+| `DeviceRuntime` | Manages SYCL queue/device, shared `aurex::Context`, and explicit USM allocation ledger (`device_budget_`, `host_budget_`, including external Aurex decode-graph arenas via `track_external_device_bytes`). |
 | `ExecutionPolicy` | Immutable snapshot of runtime execution knobs captured once per backend (`src/core/ExecutionPolicy.hpp`). Fields registered in `ExecutionPolicy::Resolve` follow `Explicit Env > CLI/Server Flag > Code Default` (note: CLI `main.cpp` and `ServerMain.cpp` have documented per-flag precedence exceptions for `--kv-type`/`--prefill-chunk*`/`--mtp`, and child-worker env maps apply CLI `--env > OS env > config env`). |
 | `LoadedModel` | Read-only model configuration, fused NF4/BF16 weights, and static layer plans. Loaded once; shared across all sessions. |
-| `Session` | Per-conversation state: independent KV caches (Full Attention), DeltaNet recurrent matrix & conv history (Linear Attention), per-session `DecodeGraphCache` (holding `shared_ptr<aurex::Context>`), and checkpoint snapshots. |
+| `Session` | Per-conversation state: independent KV caches (Full Attention), DeltaNet recurrent matrix & conv history (Linear Attention), per-session `DecodeGraphWorkspace` (holding `shared_ptr<aurex::Context>`), and checkpoint snapshots. |
 | `Request` | Single generation lifecycle: input prompt token IDs, generation limits, sampling parameters (RNG seed, temp, top-k/p, penalties), thinking budget controller, and stream cancellation flags. |
 | `Scheduler` | Round-robin token/chunk scheduler running on a dedicated worker thread. Handles dynamic continuous batching, admission limits, backpressure, and fault propagation. |
 
@@ -108,7 +108,7 @@ Artifacts produced in `build-refactor-server/`:
   - NF4: `Bnb4BitLinear::ForwardDecodeRows` routes standard packed NF4 projections through Aurex NF4 GEMV (`Aurex::aurex`) when packed weight / blocksize / K alignment checks pass, and uses Aila's `packed_nf4_decode_rows_bf16<2..4>` weight-reuse path for Qwen4Exp verification windows; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
   - BF16: `Linear::ForwardDecodeRows` (`bf16_gemv_bf16` / Aurex BF16 GEMV) reuses `lm_head` and BF16 weights across 2–4 rows; `HybridDecodeBatchExecutor` dispatches per-row Aurex/Aila symmetry for mixed text+multimodal batches.
 - **Multi-Row Elementwise, Norm & DeltaNet**:
-  - `ops::rms_norm_decode_rows`, `ops::fused_add_rms_norm_decode_rows`, `ops::sigmoid_mul_rows`, `ops::decode_prepare_qkv*_rows`, and `run_linear_delta_decode_rows_gpu` eliminate per-row launch loops while preserving B=1 row arithmetic.
+  - `ops::rms_norm_decode_rows`, `ops::fused_add_rms_norm_decode_rows`, `ops::sigmoid_mul` / `aurex::sigmoid_mul_bf16`, `ops::decode_prepare_qkv*_rows`, and `run_linear_delta_decode_rows_gpu` eliminate per-row launch loops while preserving B=1 row arithmetic.
 - **Multi-Row Decode Attention (`attention_decode_rows`)**:
   - Graph-symmetric decode paths invoke Aurex SDPA per session (`Aurex/src/kernels/sdpa_bf16.cpp`).
   - Inside Aila's `attention_decode_rows`: eligible `head_dim == 256` rows at or above threshold use multi-row exact-partial-merge with private `[4, head, tile, stride]` scratch blocks; contiguous BF16 KV rows, `head_dim == 128`, window/sink, or mixed-threshold rows dispatch per-row.
@@ -118,6 +118,10 @@ Artifacts produced in `build-refactor-server/`:
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
 - `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/Qwen4Exp_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
+- `Qwen3ASRBackend`: Qwen3-ASR offline and streaming speech recognition backend (`src/models/Qwen3ASRBackend.hpp`).
+- `Qwen3ForceAlignerBackend`: Qwen3-ForcedAligner word/character timestamp alignment backend (`src/models/Qwen3ForceAlignerBackend.hpp`).
+- `Qwen3TTSBackend`: Qwen3-TTS Talker + Mimi Vocoder 24 kHz text-to-speech backend (`src/models/Qwen3TTSBackend.hpp`).
+- `voxcpm2::Engine`: Native SYCL VoxCPM2 (TSLM + RALM + LocDiT + AudioVAE V2) 48 kHz text-to-speech engine (`src/models/VoxCPM2Engine.hpp`).
 - `Gemma4VisionEncoder` / `YOLO26`: Vision tower and object detection modules.
 
 ---
@@ -142,7 +146,7 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier build -Targets Aila,AilaQwen4Ex
 # Tier 1 (Fast Inner Loop, ~2 min): Operator & kernel unit suites (Bnb4BitLinear, GDN, MoeExpertXmx, HostArena, ArenaVerify, ExpertReader)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
 
-# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (17 suites) + CTest 'cpu|abi' (32 suites)
+# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (18 suites) + CTest 'cpu|abi' (35 suites)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
 
 # Tier 3 (Real-Model & Preset Promotion Gate, ~5 min): Real-model E2E tolerance (--model), preset interior-checkpoint parity (--preset-model), and 8K prefill benchmark
@@ -150,10 +154,11 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 ```
 
 ### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test`)
-Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; use `--build-dir` / `--server-dir` to override defaults):
+Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; use `--build-dir` / `--server-dir` to override defaults). Note: `webui`, `portable`, and `all` run the Node.js WebUI tests and fail if `node` (Node.js 22+) is not in `PATH`:
 ```powershell
 python scripts/aila.py test --suite python
 python scripts/aila.py test --suite cmake-scripts
+python scripts/aila.py test --suite webui
 python scripts/aila.py test --suite portable --server-dir build-refactor-server --build-dir build-refactor
 python scripts/aila.py test --suite all --build-dir build-refactor --server-dir build-refactor-server
 ```
@@ -196,7 +201,7 @@ python tools/server/service_benchmark.py --server build-refactor-server/AilaServ
 - **SYCL Types**: `using bf16 = sycl::ext::oneapi::bfloat16;`.
 - **Sub-group Attribute**: Explicit `[[sycl::reqd_sub_group_size(16)]]` or `[[sycl::reqd_sub_group_size(8)]]`.
 - **Environment Variables**: Cached read-once static locals via `read_env_int_local` or `aila::env::read_*`.
-- **Zero Allocations on Hot Path**: Decode loops must never issue dynamic USM allocations or rebind oneDNN descriptors. Scratchpads and intermediate buffers must be pre-allocated per execution slot.
+- **Zero Allocations on Hot Path**: Decode loops must never issue dynamic USM allocations or reallocate graph workspaces. Scratchpads and intermediate buffers must be pre-allocated per execution slot.
 - **Memory Safety & Cancellation**: Canceled requests must drain submitted GPU work before freeing USM; never free device pointers while kernels may still reference them.
 
 ---
@@ -240,7 +245,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - Effective precedence is strictly: `Explicit Environment Variable > CLI / Server Flag > Code Default`.
    - Before modifying a code default, verify all call sites and update `docs/Environment_Variables.md` in the same commit.
 7. **Hardware & Numeric Safety Invariants**:
-   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1400`, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
+   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1050`, DFlash 2 auto `1320`/`1620` NF4 or `1800`/`2100` BF16, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.
    - **SLM Barrier & Control-Flow Safety**: Keep any SLM slot read as a post-barrier branch predicate strictly read-only until the next `group_barrier`; never apply `atomic_ref::fetch_add` in-place to that slot inside the branch (divergent subgroups deadlock and trigger Windows 2s TDR / `0xC0000409`). Allocate a separate SLM slot for atomic write offsets.
    - **Multi-GPU & Multi-Session Level Zero Lifecycle**: (a) Drain every owning/auxiliary device queue (including tail-stage MTP/DFlash2 queues) at the end of `Reset()` and before `sycl::free` in destructors, tearing down follower stages in reverse order (`UR_RESULT_ERROR_DEVICE_LOST`); (b) key cached L0 command lists by monotonic `state_id + buffer_gen` (never raw USM pointers alone, preventing `0xC0000005` stale-BO reuse crashes) and propagate invalidation across all PP peers; (c) allocate mutable indirect device descriptors/page tables (e.g., `d_kv_maps`) per cached CL entry rather than sharing one buffer across sessions (`ZE_RESULT_ERROR_DEVICE_LOST`).
