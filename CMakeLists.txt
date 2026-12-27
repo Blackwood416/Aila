@@ -383,6 +383,7 @@ set(MODEL_SOURCES
     ${MODEL_QWEN4EXP_SOURCES}
     ${MODEL_AUDIO_SOURCES}
     ${MODEL_DIFFUSION_SOURCES}
+    src/models/DFlash2Runtime.cpp
     ${ENGINE_SOURCES}
 )
 
@@ -1063,22 +1064,22 @@ target_include_directories(AilaQsaAttentionProbe PRIVATE
 )
 target_link_libraries(AilaQsaAttentionProbe PRIVATE
     Aurex::aurex simdjson AilaSyclOptions)
-add_executable(AilaH2DBandwidthProbe
-    tests/ops/H2DBandwidthProbe.cpp
-    src/core/ContextAurex.cpp
-    src/profile/Profiling.cpp
-    src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
-target_compile_definitions(AilaH2DBandwidthProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(AilaH2DBandwidthProbe PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
-    ${AILA_LEVEL_ZERO_INCLUDE_DIR}
-)
-target_link_libraries(AilaH2DBandwidthProbe PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
 if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
+    add_executable(AilaH2DBandwidthProbe
+        tests/ops/H2DBandwidthProbe.cpp
+        src/core/ContextAurex.cpp
+        src/profile/Profiling.cpp
+        src/core/ExecutionTrace.cpp
+        src/memory/LargePages.cpp)
+    target_compile_definitions(AilaH2DBandwidthProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(AilaH2DBandwidthProbe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
+        ${AILA_LEVEL_ZERO_INCLUDE_DIR}
+    )
+    target_link_libraries(AilaH2DBandwidthProbe PRIVATE
+        Aurex::aurex simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
     add_executable(AilaMultiGpuProbe
         tools/diagnostics/MultiGpuProbe.cpp)
     target_compile_features(AilaMultiGpuProbe PRIVATE cxx_std_17)
@@ -1514,6 +1515,9 @@ foreach(aila_sycl_test_target IN ITEMS
     AilaQwen4ExpAdaptiveCacheTests
     AilaQwen4ExpArenaVerifyTests
 )
+    if(NOT TARGET ${aila_sycl_test_target})
+        continue()
+    endif()
     if(TARGET AilaLevelZero)
         target_link_libraries(${aila_sycl_test_target} PRIVATE AilaLevelZero)
     endif()
@@ -2023,18 +2027,6 @@ if(WIN32)
     add_dependencies(AilaInferencePipeTests AilaFakeInferenceWorker)
     add_test(NAME AilaInferencePipeTests COMMAND AilaInferencePipeTests)
     set_tests_properties(AilaInferencePipeTests PROPERTIES LABELS "cpu;inference;ipc" TIMEOUT 90)
-    if(CMAKE_GENERATOR MATCHES "Ninja" AND Git_FOUND)
-        add_test(
-            NAME AilaBuildIdentityCMakeTests
-            COMMAND ${CMAKE_COMMAND}
-                "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
-                "-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-                "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
-                "-DWORKER_FILE=$<TARGET_FILE:AilaWorker>"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/BuildIdentityCMakeTests.cmake"
-        )
-        set_tests_properties(AilaBuildIdentityCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
-    endif()
 
     add_executable(AilaWorkerDispatcherTests
         tests/runtime/WorkerDispatcherTests.cpp
@@ -2157,6 +2149,19 @@ else()
     target_link_libraries(AilaWorker PRIVATE
         AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore Threads::Threads)
     message(STATUS "AilaWorker build identity: ${AILA_BUILD_ID}")
+endif()
+
+if(CMAKE_GENERATOR MATCHES "Ninja" AND Git_FOUND)
+    add_test(
+        NAME AilaBuildIdentityCMakeTests
+        COMMAND ${CMAKE_COMMAND}
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+            "-DWORKER_FILE=$<TARGET_FILE:AilaWorker>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/BuildIdentityCMakeTests.cmake"
+    )
+    set_tests_properties(AilaBuildIdentityCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
 endif()
 
 # ============================================================
