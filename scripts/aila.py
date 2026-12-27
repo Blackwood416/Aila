@@ -131,6 +131,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
+    ("tests/docs", "test_c_api_docs.py"),
     ("tools/diagnostics", "test_execution_trace.py"),
     ("tools/server", "test_gpu_run_guard.py"),
     ("tools/server", "test_service_baseline.py"),
